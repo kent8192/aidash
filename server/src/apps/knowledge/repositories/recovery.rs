@@ -3,6 +3,7 @@ use crate::{Error, Result};
 use aidash_application::ports::memory::MemoryRecovery;
 use aidash_domain::memory::{
 	Unit,
+	documents::SourceRevocationKind,
 	recovery::{Fence, Ledger},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -240,6 +241,43 @@ impl MemoryRecovery for FileRecovery {
 		if ledger.restoring {
 			return Err(aidash_application::Error::MemoryClosed);
 		}
+		Ok(())
+	}
+	fn withdrawals(
+		&self,
+		source: uuid::Uuid,
+	) -> aidash_application::Result<Vec<SourceRevocationKind>> {
+		let _guard = self.lock()?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(ledger.withdrawals.remove(&source).unwrap_or_default())
+	}
+	async fn withdraw(
+		&self,
+		source: uuid::Uuid,
+		prior: &[SourceRevocationKind],
+		kind: &SourceRevocationKind,
+	) -> aidash_application::Result<()> {
+		let _guard = self.waiting_lock().await?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		let log = ledger.withdrawals.entry(source).or_default();
+		if log.as_slice() != prior {
+			// Retry of an uncertain SQL commit can only replay the identical operation.
+			if log.split_last() == Some((kind, prior)) {
+				return Ok(());
+			}
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		log.push(kind.clone());
+		ledger.validate(&self.home)?;
+		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
 		Ok(())
 	}
 	fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {

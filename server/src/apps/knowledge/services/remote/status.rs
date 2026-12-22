@@ -41,7 +41,10 @@ pub(crate) async fn run_receipt(
 	.await
 	.map_err(Into::into);
 	let result = access.finish(result).await;
-	if matches!(&result, Err(Error::Forbidden | Error::RemoteSemantic(_))) {
+	if matches!(
+		&result,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::RemoteSemantic(_))
+	) {
 		// A denied reader cannot erase another subject's valid cache. Recheck the
 		// original worker authority after releasing the reader's transaction.
 		let scope = f.store.run_tenancy(id).await?;

@@ -74,12 +74,20 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 		}
 		"run_message_terminal_transition" => {
 			let is_v3 = data.get("settlement_version").is_some();
-			let has_reason = saved_failure.and_then(|target| target.reason()).is_some();
-			if let Some(reason) = saved_failure.and_then(|target| target.reason())
+			let reason = saved_failure
+				.and_then(|target| target.reason())
+				.or_else(|| {
+					(terminal == Some(TaskStatus::Failed)
+						&& raw.metadata.causes.ended_by()
+							== Some(crate::run_state::TerminalKind::CouldNot))
+					.then(|| crate::goal::TaskOutcome::CouldNot.as_str())
+				});
+			if let Some(reason) = reason
 				&& data["reason"] != reason
 			{
 				return false;
 			}
+			let has_reason = reason.is_some();
 			let shape: &[&str] = match (is_v3, has_reason) {
 				(true, true) => &[
 					"revision",
@@ -255,16 +263,29 @@ mod tests {
 			&RecoveryState::default(),
 		)
 		.unwrap();
-		let raw: RawRun = serde_json::from_value(json!({
+		let mut raw: RawRun = serde_json::from_value(json!({
 			"id":run,"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"WAITING","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":"saved failure",
-			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+			"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 			"context":crate::context::Context::default(),"pending":pending
 		}))
 		.unwrap();
 		let mut data = json!({"revision":4,"status":target,"run_id":run,"keys":[],"through_seq":0});
+		assert_eq!(
+			allows(&raw, &[], "run_message_terminal_transition", &data),
+			allowed
+		);
+		raw.metadata
+			.causes
+			.end(crate::run_state::TerminalCause::failed(
+				crate::run_state::TerminalKind::CouldNot,
+				"private",
+			));
+		data["reason"] = json!("private");
+		assert!(!allows(&raw, &[], "run_message_terminal_transition", &data));
+		data["reason"] = json!("could_not");
 		assert_eq!(
 			allows(&raw, &[], "run_message_terminal_transition", &data),
 			allowed
@@ -298,7 +319,7 @@ mod tests {
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"TOOL_CALL","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":null,
-			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+			"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 			"context":{"final_completion": crate::deliverable::Completion::new(
 				Uuid::from_u128(2), &format!("{run}:complete"),
 				crate::unassigned::completion_answer(text, &[], &state.tool().unwrap().abandoning), None,

@@ -98,7 +98,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -130,7 +130,9 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if optional_tool(&snapshot.agent, &saved.identity) {
+		let current = if optional_tool(&snapshot.agent, &saved.identity)
+			|| crate::registry::system::switchable(&saved.definition)
+		{
 			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,
@@ -154,7 +156,9 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(UseRecheck::Blocked(saved.identity.local()));
+			}
 			Err(error) => return Err(error),
 		};
 		// A Built-in agent is stored without binding normalization; admission

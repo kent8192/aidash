@@ -229,6 +229,36 @@ pub async fn queue_limit(
 	crate::http::json(service.queue_limit(actor, id, queue, input).await)
 }
 
+/// A person resumes a Work Queue's Breaker Hold (#1849). The failed items are
+/// retried first, from their saved work.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/resume",
+	name = "thread-queue-resume",
+	auth = "protected"
+)]
+pub async fn queue_resume(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_resume(actor, id, queue).await)
+}
+
+/// A person closes a Work Queue (#1849): pending items are cancelled and a
+/// Breaker Hold's failures become final.
+#[reinhardt::post(
+	"/api/threads/{id}/queues/{queue}/close",
+	name = "thread-queue-close",
+	auth = "protected"
+)]
+pub async fn queue_close(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path((id, queue)): Path<(Uuid, String)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.queue_close(actor, id, queue).await)
+}
+
 #[get(
 	"/api/threads/{id}/topology/history",
 	name = "thread-topology-history",

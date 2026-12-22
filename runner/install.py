@@ -19,11 +19,6 @@ import zipfile
 from pip._vendor.packaging.utils import canonicalize_name, parse_wheel_filename
 from pip._vendor.packaging.requirements import Requirement
 
-# The isolated interpreter excludes the script directory; this is the fixed,
-# read-only runner installation, never an Agent-controlled import directory.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from overlay import publish
-
 request = json.loads(base64.b64decode(sys.argv[1], validate=True))
 if not request['wheels']:
     raise ValueError('at least one wheel is required')
@@ -92,13 +87,13 @@ with tempfile.TemporaryDirectory(prefix='aidash-install-') as temporary:
             version = available.get(canonicalize_name(requirement.name))
             if version is None or version not in requirement.specifier:
                 raise ValueError('dependency must be supplied explicitly: ' + requirement.name)
-    overlay = Path('/work/.aidash-python')
+    overlay = work / '.aidash-python'
     if overlay.is_symlink():
         raise ValueError('unsafe overlay')
     # Stage the package tree and its manifest together on the same filesystem.
     # Atomic exchange keeps the old or complete new overlay usable even if the
     # process dies during publication or deletion of the obsolete tree.
-    pending = Path('/work/.aidash-python-pending')
+    pending = work / '.aidash-python-pending'
     if pending.is_symlink():
         raise ValueError('unsafe staging overlay')
     if pending.exists():
@@ -112,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='aidash-install-') as temporary:
         json.dump(report, file, sort_keys=True)
         file.flush()
         os.fsync(file.fileno())
-    publish(pending, overlay)
+    subprocess.run(['/opt/aidash/aidash-sandbox-tools', 'overlay', pending, overlay], check=True)
     if pending.exists():
         shutil.rmtree(pending)
     print(json.dumps(report, sort_keys=True))

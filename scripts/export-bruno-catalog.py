@@ -33,6 +33,8 @@ ADDITIONS = {
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
@@ -126,6 +128,8 @@ ADDITIONS = {
     ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
     ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
+    ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
+    ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

@@ -1091,7 +1091,9 @@ async fn run_shared_recall_once(
 		.await
 		{
 			Ok(value) => value,
-			Err(Error::Forbidden | Error::Conflict(_)) if foreign => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if foreign => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		if let Outcome::Recall(Recall::Ready { units }) = outcome {
@@ -1178,7 +1180,7 @@ pub(crate) async fn run_hydrate(
 	for source in sources {
 		match hydrate_unit(store, lease, run, &binding, &policy, source).await {
 			Ok(unit) => recalled.push(unit),
-			Err(Error::Forbidden | Error::Conflict(_)) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => continue,
 			Err(error) => return Err(error),
 		}
 	}
@@ -1940,7 +1942,7 @@ pub async fn participants(
 				participant: Some(id),
 			};
 			match scope(store, &mut lease, &bank, "memory.read").await {
-				Err(Error::Forbidden) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 				result => result?,
 			}
 			items.push(Participant {

@@ -31,18 +31,6 @@ SPDX-FileCopyrightText = "2025 Vectorize AI, Inc."
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = "third_party/gpt-oss/LICENSE"
-precedence = "override"
-SPDX-FileCopyrightText = "OpenAI"
-SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
-path = "third_party/gemma-4/LICENSE"
-precedence = "override"
-SPDX-FileCopyrightText = "Google LLC"
-SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
 path = [
   "crates/aidash-application/src/registry/office/**",
   "runner/office/anthropic-skills.tar.gz",
@@ -105,18 +93,6 @@ path = [
 precedence = "override"
 SPDX-FileCopyrightText = "2025 Vectorize AI, Inc."
 SPDX-License-Identifier = "MIT"
-
-[[annotations]]
-path = "crates/aidash-domain/assets/token-encodings/o200k_base.json.zst"
-precedence = "override"
-SPDX-FileCopyrightText = "OpenAI"
-SPDX-License-Identifier = "Apache-2.0"
-
-[[annotations]]
-path = "crates/aidash-domain/assets/token-encodings/gemma4.json.zst"
-precedence = "override"
-SPDX-FileCopyrightText = "Google LLC"
-SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
 path = ["third_party/simple-icons/LICENSE", "web/src/vendor-logos.ts"]

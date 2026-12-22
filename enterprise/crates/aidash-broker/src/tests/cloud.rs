@@ -268,14 +268,14 @@ impl Cloud {
 			reasoning_effort: None,
 			context_window: 32768,
 			compaction_threshold: None,
-			provider_max_output_tokens: 10,
+			provider_max_output_tokens: Some(10),
 			max_images_per_request: None,
 			modalities: vec!["text".into(), "image".into()],
 			media_routes: vec![],
 			cost: json!({}),
 			cache_mode: None,
 			provider_route: None,
-			estimate_diagnostics: None,
+
 			reasoning_passback: None,
 		}
 	}
@@ -285,7 +285,7 @@ impl Cloud {
 			instructions: "test".into(),
 			context: json!({}).into(),
 			tools: vec![],
-			max_output_tokens: 10,
+			max_output_tokens: Some(10),
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
@@ -294,9 +294,7 @@ impl Cloud {
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: Default::default(),
-			estimate: Default::default(),
 		}
 	}
 	fn scoped(&self, operation: CallOperation) -> Context {
@@ -305,7 +303,7 @@ impl Cloud {
 			provider_tools: vec![],
 			model: "author/model".into(),
 			operations: vec![operation],
-			max_output_tokens: 10,
+			max_output_tokens: Some(10),
 			cache_breakpoints: false,
 			call: None,
 			hosts: vec![],
@@ -324,6 +322,7 @@ async fn cloud_chat_accepts_the_full_raw_media_allowance_after_base64_encoding()
 	config.context_window = 131_072;
 	config.request_timeout_secs = Some(60);
 	config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "vendor/route".into(),
 		formats: vec!["image/png".into()],
 		source: "fixture".into(),
@@ -362,6 +361,140 @@ async fn cloud_chat_accepts_the_full_raw_media_allowance_after_base64_encoding()
 			.unwrap()
 			.iter()
 			.any(|p| p.ends_with("/chat/completions"))
+	);
+}
+
+#[tokio::test]
+async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduced_page_prefix() {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent, page_images::delivered_page_images},
+		media::{MediaOmission, MediaReference, ModelMedia, PageImageSelection},
+		projection::native::native_context,
+		provider::{ContentPart, ModelContext, ToolCall},
+	};
+
+	let c = Cloud::with_deadline(false, Duration::from_secs(60)).await;
+	let mut config = c.config();
+	config.request_timeout_secs = Some(60);
+	config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+		compression_opt_out: None,
+		tag: "vendor/route".into(),
+		formats: vec!["image/png".into()],
+		source: "fixture".into(),
+		verified_at: chrono::Utc::now() - chrono::Duration::seconds(10),
+		expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+	}];
+	let credential = c.context.provider_credential_id.unwrap();
+	let revision = c.repo.rows.lock().unwrap()[&credential].revision;
+	let route = &mut config.media_routes[0];
+	route.compression_opt_out = Some(aidash_domain::registry::rules::digest(&json!([
+		"openrouter/context-compression:disabled/v1",
+		credential,
+		revision,
+		config.model_id,
+		"chat",
+		null,
+		route.tag,
+		route.formats,
+		route.source,
+		route.verified_at.timestamp_millis(),
+		route.expires_at.timestamp_millis()
+	])));
+	let provider = aidash_integrations::inference::provider(
+		clients(reqwest::Client::new()),
+		config.clone(),
+		c.access.clone(),
+		c.context.clone(),
+	)
+	.unwrap();
+	let mut run = RunContext::default();
+	let mut request = Cloud::request();
+	request.max_output_tokens = None;
+	run.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: String::new(),
+		calls: vec!["read-1".into(), "read-2".into()],
+		reasoning: None,
+	});
+	for page in 1..=2 {
+		let media = MediaReference {
+			name: format!("Page {page} of book.pdf"),
+			audio: false,
+			selection: ModelMedia::PageImage(PageImageSelection {
+				page,
+				source_digest: "version".into(),
+				page_image: format!("page-{page}"),
+				visual: None,
+				origin: aidash_domain::media::PageImageOrigin::Reference {
+					path: "book.pdf".into(),
+				},
+			}),
+			unavailable: false,
+			format: None,
+		};
+		run.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: format!("read-{page}"),
+				name: "file_read".into(),
+				arguments: json!({"path":"book.pdf","page":page,"representation":"page_image"}),
+			},
+			result: json!({"status":"completed"}),
+			media: Some(Box::new(media.clone())),
+		});
+		let start = request.content_parts.len();
+		let key = run.history.last().unwrap().media().next().unwrap().key;
+		request.media_anchors.insert(key, start..start + 2);
+		// Each image is 8 MiB on wire. JSON framing puts the pair over 16 MiB.
+		let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+		bytes.resize(6 * 1024 * 1024, page as u8);
+		request.content_parts.push(ContentPart::Text(media.name));
+		request.content_parts.push(ContentPart::Image {
+			media_type: "image/png".into(),
+			bytes,
+		});
+	}
+	request.context = ModelContext::Native(native_context(&run, &Value::Null));
+	// Catalog discovery is independent of forwarding the model request.
+	let forwarded = || {
+		c.fixture
+			.provider
+			.paths
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|p| p.ends_with("/chat/completions"))
+			.count()
+	};
+	let error = provider
+		.infer(request.clone(), &NoProgress)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(error, aidash_application::Error::BrokerRequestBodyTooLarge),
+		"{error:?}"
+	);
+	assert_eq!(forwarded(), 0);
+	assert!(run.accepted_page_images.is_empty());
+
+	let trailing = run.history.last().unwrap().media().next().unwrap();
+	request.content_parts.truncate(2);
+	request
+		.content_parts
+		.push(trailing.reference.omission(MediaOmission::Limit));
+	request.media_anchors.insert(trailing.key, 2..3);
+	assert!(config.permits_delivery_evidence(&request.content_parts, Some((credential, revision))));
+	let deliveries = delivered_page_images(&request);
+	let answer = provider.infer(request, &NoProgress).await.unwrap();
+	assert_eq!(answer.text, "ok");
+	assert_eq!(forwarded(), 1);
+	run.record_accepted_page_images(&deliveries);
+	assert_eq!(
+		run.accepted_page_images
+			.iter()
+			.map(|page| page.page)
+			.collect::<Vec<_>>(),
+		vec![1]
 	);
 }
 
@@ -409,16 +542,21 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 		c.context.clone(),
 	)
 	.unwrap();
+	let mut ordinary = Cloud::request();
+	ordinary.max_output_tokens = None;
 	assert_eq!(
-		provider
-			.infer(Cloud::request(), &NoProgress)
-			.await
-			.unwrap()
-			.text,
+		provider.infer(ordinary, &NoProgress).await.unwrap().text,
 		"ok"
 	);
+	let ordinary_claims = c.signer.claims.lock().unwrap().last().unwrap().clone();
+	assert_eq!(
+		ordinary_claims.output_limit,
+		Some(aidash_capability::OutputLimit::ModelDefault)
+	);
+	assert_eq!(ordinary_claims.max_output_tokens, None);
 	let mut config = c.config();
 	config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "vendor/route".into(),
 		formats: vec!["image/png".into()],
 		source: "fixture".into(),
@@ -502,6 +640,15 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 		.count();
 	assert!((1..=2).contains(&discoveries));
 	assert_eq!(claims.len(), 4 + discoveries);
+	assert!(
+		claims
+			.iter()
+			.filter(|c| !c.ops.contains(&Operation::Chat))
+			.all(|c| c.output_limit.is_none() && c.max_output_tokens == Some(1))
+	);
+	assert!(claims.iter().any(|c| c.output_limit
+		== Some(aidash_capability::OutputLimit::Capped(10))
+		&& c.max_output_tokens.is_none()));
 	assert_eq!(
 		claims
 			.iter()
@@ -696,7 +843,7 @@ async fn an_observer_discovery_token_cannot_send_a_decision() {
 	context.observation = Some(Uuid::from_u128(42));
 	let inference = context.inference.as_mut().unwrap();
 	inference.call = Some(Uuid::from_u128(43));
-	inference.max_output_tokens = 0;
+	inference.max_output_tokens = None;
 	inference.hosts = vec!["vendor".into()];
 	let access = c
 		.access
@@ -719,8 +866,9 @@ async fn an_observer_discovery_token_cannot_send_a_decision() {
 	assert_eq!(response.status(), 200);
 	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
 	assert_eq!(claim.ops, vec![Operation::Discovery]);
+	assert_eq!(claim.output_limit, None);
 	assert!(claim.hosts.is_empty());
-	assert_eq!(claim.max_output_tokens, 1);
+	assert_eq!(claim.max_output_tokens, Some(1));
 	let response = client
 		.post(format!("{}/systemone", access.endpoint))
 		.bearer_auth(access.bearer.expose_secret())
@@ -749,7 +897,7 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 	context.observation = Some(observation);
 	let inference = context.inference.as_mut().unwrap();
 	inference.model = "typesafe/jev-1.13".into();
-	inference.max_output_tokens = 0;
+	inference.max_output_tokens = None;
 	inference.call = Some(attempt);
 	let source = AccessSource::Tenant {
 		provider: "openrouter".into(),
@@ -781,6 +929,8 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 		}
 	);
 	assert_eq!(claims.ops, vec![Operation::Decision]);
+	assert_eq!(claims.output_limit, None);
+	assert_eq!(claims.max_output_tokens, Some(0));
 	assert_eq!(claims.credential, id);
 	for change in 0..4 {
 		let mut invalid = context.clone();
@@ -791,7 +941,7 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 			3 => {
 				let inference = invalid.inference.as_mut().unwrap();
 				inference.operations = vec![CallOperation::Chat];
-				inference.max_output_tokens = 10;
+				inference.max_output_tokens = Some(10);
 			}
 			_ => unreachable!(),
 		}

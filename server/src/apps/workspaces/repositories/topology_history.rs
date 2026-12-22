@@ -66,7 +66,7 @@ struct Mark {
 async fn readable(access: &mut Access, thread: Uuid) -> Result<bool> {
 	match access.allowed(thread, "thread.read").await {
 		Ok(allowed) => Ok(allowed),
-		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -759,6 +759,7 @@ pub(crate) async fn history(
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
 			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["causes"]["current_wait"]["detail"].as_str())
 			.or_else(|| event.data["delivery_error"].as_str())
 			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)

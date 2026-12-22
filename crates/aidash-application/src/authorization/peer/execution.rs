@@ -34,9 +34,11 @@ async fn definition(
 	.map_err(|error| match error {
 		// A definition this Node lacks is refused like an unapproved one, so a peer
 		// cannot tell the two apart (#813 keeps `NotFound` for local callers only).
-		Error::Forbidden | Error::NotFound(_) => Error::RemoteExecutionRefused(
-			aidash_domain::federation::execution::Refusal::CatalogApproval,
-		),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)
+		}
 		Error::AuthorityRefused(_) => {
 			Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 		}
@@ -76,7 +78,7 @@ async fn inspect_in(
 		.require(&resource, "federation.execute")
 		.await
 		.map_err(|error| match error {
-			Error::Forbidden => {
+			Error::Forbidden | Error::ForbiddenBecause(_) => {
 				Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 			}
 			other => other,
@@ -124,16 +126,17 @@ async fn inspect_in(
 	// names the missing approval instead of an authority-approval pause.
 	if !valid_executor {
 		return match authorized {
-			Ok(()) | Err(Error::Forbidden | Error::RemoteExecutionRefused(_)) => {
-				Err(Error::RemoteExecutionRefused(
-					aidash_domain::federation::execution::Refusal::CatalogApproval,
-				))
-			}
+			Ok(())
+			| Err(
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::RemoteExecutionRefused(_),
+			) => Err(Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::CatalogApproval,
+			)),
 			Err(other) => Err(other),
 		};
 	}
 	authorized.map_err(|error| match error {
-		Error::Forbidden => {
+		Error::Forbidden | Error::ForbiddenBecause(_) => {
 			Error::RemoteExecutionRefused(aidash_domain::federation::execution::Refusal::Policy)
 		}
 		other => other,

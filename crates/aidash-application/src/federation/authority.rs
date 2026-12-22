@@ -115,7 +115,10 @@ impl Client {
 			body: &bytes,
 		};
 		let route = self.peers.route(node, &request).await.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
+			if error.is_forbidden() {
+				return error;
+			}
+			if matches!(error, Error::Unauthorized) {
 				return Error::Forbidden;
 			}
 			tracing::warn!(%node, %path, %error, "authority route failed");
@@ -143,7 +146,10 @@ impl Client {
 			request.await
 		}
 		.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
+			if error.is_forbidden() {
+				return error;
+			}
+			if matches!(error, Error::Unauthorized) {
 				return Error::Forbidden;
 			}
 			tracing::warn!(%node, %path, %error, "authority request failed");

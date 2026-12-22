@@ -144,6 +144,16 @@ impl FileScopePort for Scope {
 		}
 		Ok(entry)
 	}
+	async fn render_page(
+		&mut self,
+		file: &FileEntry,
+		page: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<PageView>> {
+		Ok(self
+			.render_reference_document_page(file, page)
+			.await?
+			.map(|(_, view)| view))
+	}
 	async fn render_reference_document_page(
 		&mut self,
 		file: &FileEntry,
@@ -854,9 +864,8 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	file.scope = FileScope::References;
@@ -1277,10 +1286,27 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 	assert_eq!(selection["page"], 4);
 	assert_eq!(selection["source_digest"], "b".repeat(64));
 	assert_eq!(
-		selection["reference_document"],
+		selection["origin"]["source"],
 		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
 	);
 	assert_eq!(result.result["page_count"], 9);
+	use aidash_domain::{media::MediaSourceRef, tool::ToolBehavior};
+	let checked=ToolBehavior::checked_page_image(&json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),&result.result).unwrap();
+	assert!(matches!(
+		checked.origin.source_ref(),
+		MediaSourceRef::ReferenceDocument { .. }
+	));
+	let file = reference_file("book.pdf", Uuid::new_v4());
+	scope.references = vec![file.clone()];
+	let args = json!({"file_id":file.file_id,"representation":"page_image","page":2});
+	let result = invoke(&mut scope, &run, "file_read", args.clone(), "reference")
+		.await
+		.unwrap();
+	let selection = ToolBehavior::checked_page_image(&args, &result.result).unwrap();
+	assert_eq!(
+		selection.origin.source_ref(),
+		MediaSourceRef::Reference { path: file.path }
+	);
 }
 
 #[tokio::test]

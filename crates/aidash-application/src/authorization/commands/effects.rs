@@ -276,6 +276,12 @@ pub async fn execute(
 			only_fields(data, &["run_id"])?;
 			scope.memory_deletion_notices(input.grant_id).await?
 		}
+		op if aidash_domain::tool::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			only_fields(data, &["run_id", "input"])?;
+			scope
+				.memory_lookup(input.grant_id, op, data["input"].clone())
+				.await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =
@@ -401,6 +407,13 @@ pub async fn execute(
 						&& value == aidash_domain::capabilities::sessions::QUEUE_LIMIT =>
 				{
 					Some(aidash_domain::capabilities::sessions::QUEUE_LIMIT)
+				}
+				Some(value)
+					if input.operation == "run_message_terminal_transition"
+						&& next == TaskStatus::Failed
+						&& value == aidash_domain::goal::TaskOutcome::CouldNot.as_str() =>
+				{
+					Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str())
 				}
 				Some(_) => return Err(Error::Invalid("invalid remote failure reason".into())),
 			};

@@ -248,6 +248,19 @@ the `connection` outcome parameter. A noscript link reaches the same destination
 See [ADR 0100](../docs/adr/0100-mcp-servers-authenticate-with-each-persons-own-oauth-connection.md) for the shared
 contract.
 
+## Dreaming document maintenance
+
+The semantic worker processes changed Personal, Node and Tenant topics after extraction.
+It consolidates recorded facts without a second provider call. Index pages link
+to topics in the same scope. A split topic records its original path in the
+new revision. Confirmed directions retain their wording and conditions.
+
+Configure the same independently retained `AIDASH_MEMORY_RECOVERY_DIR` for
+the server and workers. Keep it outside PostgreSQL backups. Document reads
+and publication check the ordered source withdrawals there against the
+database fences. After a database rewind, affected sources remain unavailable
+until their withdrawals are replayed. Preserve the existing recovery epoch.
+
 ## Resuming an interrupted upload
 
 After a lost PATCH response, use HEAD on the same upload and continue at

@@ -442,7 +442,7 @@ async fn live_supported_evidence(
 		}
 
 		let policy = match units::unexpired(lease, &support).await {
-			Err(Error::Conflict(_) | Error::Forbidden) => continue,
+			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			result => result?,
 		};
 		match units::current(
@@ -459,7 +459,7 @@ async fn live_supported_evidence(
 					return Ok(supported);
 				}
 			}
-			Err(Error::Conflict(_) | Error::Forbidden) => continue,
+			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 	}
@@ -598,7 +598,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		let result = page(&mut lease, row.try_get("id")?, Utc::now()).await;
 		match lease.finish(result).await {
 			Ok(n) => processed += n,
-			Err(Error::Forbidden | Error::Conflict(_)) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}

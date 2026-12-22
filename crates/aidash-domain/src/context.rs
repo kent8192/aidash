@@ -170,7 +170,10 @@ pub struct Context {
 	/// Source `(path, page)` pairs whose first reading must remain isolated
 	/// until the work queue releases this Participant (ADR 0211).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub independent_pages: Vec<(String, u32)>,
+	pub independent_pages: Vec<(crate::media::MediaSourceRef, u32)>,
+	/// Unqualified pre-upgrade assignments remain isolated until the host resolves them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub unresolved_independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -182,12 +185,13 @@ pub struct Context {
 	pub offloaded: Option<journal_query::Offloaded>,
 	#[serde(default, skip_serializing_if = "recovery::RecoveryState::is_initial")]
 	pub recovery: recovery::RecoveryState,
-	/// Estimate Snapshots (ADR 0017); absent until a step pins a calibrated one.
-	#[serde(
-		default,
-		skip_serializing_if = "crate::provider::estimate::EstimateState::is_initial"
-	)]
-	pub estimate: crate::provider::estimate::EstimateState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_anchor: Option<recovery::InputAnchor>,
+	/// Stable media and route digests survive acceptance of a mandatory-only retry.
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	pub rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ineffective_summary: Option<String>,
 	pub usage: Option<ContextUsage>,
 	pub compactions: u32,
 	/// Intake is counted as a compaction for recovery, even if the result
@@ -284,7 +288,9 @@ struct StoredContext {
 	#[serde(default)]
 	accepted_page_images: Vec<crate::media::PageImageSelection>,
 	#[serde(default)]
-	independent_pages: Vec<(String, u32)>,
+	independent_pages: Vec<(crate::topology::EvidenceSource, u32)>,
+	#[serde(default)]
+	unresolved_independent_pages: Vec<(String, u32)>,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -295,7 +301,15 @@ struct StoredContext {
 	#[serde(default)]
 	recovery: recovery::RecoveryState,
 	#[serde(default)]
-	estimate: crate::provider::estimate::EstimateState,
+	input_anchor: Option<recovery::InputAnchor>,
+	#[serde(default)]
+	rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default)]
+	ineffective_summary: Option<String>,
+	#[serde(default, rename = "estimate_diagnostics")]
+	_legacy_diagnostics: Option<serde::de::IgnoredAny>,
+	#[serde(default, rename = "estimate")]
+	_legacy_estimate: Option<serde::de::IgnoredAny>,
 	usage: Option<ContextUsage>,
 	compactions: u32,
 	#[serde(default)]
@@ -349,7 +363,9 @@ impl<'de> Deserialize<'de> for Context {
 		let valid = match (stored.native_revision, stored.cache_pin) {
 			(Native | NativeV4, None) => true,
 			(NativeV5, Some(pin)) => pin.features.rendering,
-			(NativeV4, Some(pin)) => !pin.features.rendering && pin.features != Default::default(),
+			(NativeV4, Some(pin)) => {
+				!pin.task_state && !pin.features.rendering && pin.features != Default::default()
+			}
 			_ => false,
 		};
 		if !valid || stored.cache_pin.is_some_and(|pin| !pin.features.valid()) {
@@ -412,6 +428,22 @@ impl<'de> Deserialize<'de> for Context {
 				));
 			}
 		};
+		let mut independent_pages = Vec::new();
+		let mut unresolved_independent_pages = stored.unresolved_independent_pages;
+		for (source, page) in stored.independent_pages {
+			use crate::topology::EvidenceSource;
+			match source {
+				EvidenceSource::Bound(target) => independent_pages.push((target, page)),
+				EvidenceSource::LegacyUnqualified(path) => {
+					if let Some(drive) = crate::media::MediaSourceRef::legacy_drive(&path) {
+						independent_pages.push((drive, page));
+					} else {
+						unresolved_independent_pages.push((path, page));
+					}
+				}
+				EvidenceSource::Input => return Err(D::Error::custom("unbound independent page")),
+			}
+		}
 		Ok(Self {
 			source_observation: stored.source_observation,
 			source_contributions: stored.source_contributions,
@@ -429,13 +461,16 @@ impl<'de> Deserialize<'de> for Context {
 			media_inferred_seq: stored.media_inferred_seq,
 			media_replay: stored.media_replay,
 			accepted_page_images: stored.accepted_page_images,
-			independent_pages: stored.independent_pages,
+			independent_pages,
+			unresolved_independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
 			offloaded: stored.offloaded,
 			recovery: stored.recovery,
-			estimate: stored.estimate,
+			input_anchor: stored.input_anchor,
+			rejected_media: stored.rejected_media,
+			ineffective_summary: stored.ineffective_summary,
 			usage: stored.usage,
 			compactions: stored.compactions,
 			intake_compactions: stored.intake_compactions,
@@ -552,7 +587,7 @@ impl Context {
 
 	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
 	pub fn is_independent_reading(&self) -> bool {
-		!self.independent_pages.is_empty()
+		!self.independent_pages.is_empty() || !self.unresolved_independent_pages.is_empty()
 	}
 
 	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
@@ -680,9 +715,6 @@ pub struct InspectionContext<'a> {
 	pub message_inference_coverage: &'a BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: &'a ExposureState,
-	/// The Run's pinned Estimate Snapshot, without its sample count.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub estimate: Option<crate::provider::estimate::EstimateView>,
 	/// The most recent Goal verdict and the current no-progress count.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub goal_judging: Option<&'a crate::goal::JudgingProgress>,
@@ -710,7 +742,6 @@ impl Context {
 			message_read_coverage: &self.message_read_coverage,
 			message_inference_coverage: &self.message_inference_coverage,
 			exposure: &self.exposure,
-			estimate: self.estimate.view(),
 			goal_judging: Some(&self.goal_judging).filter(|progress| !progress.is_empty()),
 			plugin_tools: self.plugin_tools.as_ref(),
 			standing_instructions: self.standing_instructions.as_ref(),
@@ -731,8 +762,7 @@ pub fn serialize_inspection_context<S: serde::Serializer>(
 use crate::{Error, Result, exposure::ExposureState};
 use serde_json::{Value, json};
 
-// Conservative upper bound for mixed-language text, not a provider tokenizer.
-// The budget includes system instructions, tools, thread and output reserve.
+/// Legacy text quotas count UTF-8 bytes. They do not predict provider usage.
 pub fn estimated_tokens(value: &str) -> usize {
 	estimated_tokens_for_bytes(value.len() as u64)
 }
@@ -749,11 +779,9 @@ pub fn bytes_within_tokens(tokens: usize) -> usize {
 	tokens
 }
 
-/// Estimate how much one durable event adds to a complete provider request,
-/// in the byte-quota unit of the Run's current Estimate Snapshot. Fixed instructions, tools, and pinned context cancel out, so this probe
-/// measures the same encoded context growth without storing that payload.
-/// Reserve the larger growth when Provider activity can add native Responses
-/// items. The final fitting gate measures the actual provider format.
+/// Measure the encoded growth in bytes for the tool result quota.
+/// Fixed instructions and tools cancel out. Provider activity may also
+/// produce Responses items, so reserve the larger of the two envelopes.
 pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 	use crate::provider::{InputFormat, ModelContext, ModelRequest};
 
@@ -765,10 +793,9 @@ pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 			)),
 			input_format,
 			// This is growth in the unit of the Run's current byte quotas.
-			estimate: context.estimate.current().quota(),
 			..Default::default()
 		}
-		.estimated_total_tokens()
+		.projection_bytes()
 	};
 	let base = context.isolated_for_independent_reading();
 	let mut after = base.clone();
@@ -795,10 +822,7 @@ pub struct RequestBudget<'a> {
 	pub window: usize,
 	pub instructions: &'a str,
 	pub tools: &'a [crate::provider::ToolSpec],
-	pub reply_room: u32,
 	pub projection: &'a RequestProjection,
-	/// The step's Estimate Snapshot; every request this budget builds carries it.
-	pub estimate: crate::provider::estimate::EstimateSnapshot,
 }
 
 /// The upstream tool a binding pins when it is a provider-owned tool, one the
@@ -888,36 +912,25 @@ impl RequestBudget<'_> {
 			instructions: self.instructions.into(),
 			context,
 			tools,
-			max_output_tokens: self.reply_room,
+			max_output_tokens: None,
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
-			// Set per step by the harness; salted estimates count it either way.
+			// Enabled per step by the harness.
 			cache_breakpoints: false,
 			tool_choice_none: false,
 			in_history_exposure,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: self.input_format,
-			estimate: self.estimate,
 		};
 		source::fit_declared(&mut request, context_sources, self.window);
 		request
 	}
 
-	/// The same budget under the conservative byte estimate. Run-fixed quotas
-	/// derive from it, so they never move with calibration (ADR 0017).
-	pub fn conservative(&self) -> Self {
-		Self {
-			estimate: crate::provider::estimate::EstimateSnapshot::conservative(self.estimate.step),
-			..*self
-		}
-	}
-
 	pub fn remaining(&self, context: &Context, pinned: &Value) -> usize {
 		self.window
-			.saturating_sub(self.request(context, pinned).estimated_total_tokens())
+			.saturating_sub(self.request(context, pinned).projection_bytes())
 	}
 }
 
@@ -974,10 +987,9 @@ pub(crate) fn volatile_part(pinned: &Value, extra: Option<(&str, &Value)>) -> St
 
 /// Byte quota for the Stable Prefix snapshot fields of a Native request. It
 /// depends only on Run-stable model limits, so bounding the same task yields
-/// the same bytes on every step, whatever the history, Exposure set or
-/// estimator does.
-pub fn stable_snapshot_quota(window: usize, reply_room: u32) -> usize {
-	window.saturating_sub(reply_room as usize) / 4
+/// the same bytes on every step regardless of history or Exposure changes.
+pub fn stable_snapshot_quota(window: usize) -> usize {
+	window / 4
 }
 
 /// Bound a Native snapshot: Stable Prefix fields with the Run-stable quota,
@@ -1014,36 +1026,24 @@ pub fn bound_native_snapshot(
 	stable_fit.and(volatile_fit)
 }
 
-/// Reserve room for history using the same complete request estimate as
-/// execution. Registration passes the conservative snapshot.
-// These inputs describe the same fixed request at registration and execution.
-#[allow(clippy::too_many_arguments)]
+/// Run-fixed byte quota for optional context. Never gates inference.
 pub fn request_context_budget(
 	window: usize,
-	reply_room: u32,
 	instructions: &str,
 	specifications: &[crate::provider::ToolSpec],
 	private_context: &Value,
 	projection: &RequestProjection,
 	input_format: crate::provider::InputFormat,
-	estimate: crate::provider::estimate::EstimateSnapshot,
 ) -> Result<usize> {
 	let request = RequestBudget {
 		input_format,
 		window,
 		instructions,
 		tools: specifications,
-		reply_room,
 		projection,
-		estimate,
 	}
 	.request(&Context::default(), private_context);
-	if request.ensure_fits(window).is_err() {
-		return Err(Error::Invalid(
-			"agent instructions, skills, tools and private context cannot fit the model window with its Reply Room".into(),
-		));
-	}
-	Ok(window - request.estimated_total_tokens())
+	Ok(window.saturating_sub(request.projection_bytes()))
 }
 
 /// Strip personal documents before sending pinned context to a compaction
@@ -1059,8 +1059,8 @@ pub fn compaction_snapshot(pinned: &Value) -> Value {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextUsage {
-	pub input_tokens: u64,
-	pub output_tokens: u64,
+	pub input_tokens: Option<u64>,
+	pub output_tokens: Option<u64>,
 	pub context_window: usize,
 	pub compactions: u32,
 	/// Exposure accounting of a `deferred@1` request.
@@ -1430,6 +1430,7 @@ pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
+pub mod lifecycle;
 pub mod policy;
 pub mod recovery;
 pub mod summary;
@@ -1482,7 +1483,7 @@ mod independent_reading_tests {
 		},
 		memory::{DeletionNotice, Evidence as MemoryEvidence},
 		projection::CacheScope,
-		provider::{InputFormat, ModelContext, ToolCall, ToolSpec, estimate::EstimateSnapshot},
+		provider::{InputFormat, ModelContext, ToolCall, ToolSpec},
 		registry::{
 			Entry,
 			bindings::{BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding},
@@ -1499,16 +1500,30 @@ mod independent_reading_tests {
 		let serialized = serde_json::to_value(&default).unwrap();
 		assert!(serialized.get("independent_pages").is_none());
 
-		let active = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 2)],
-			..Default::default()
-		};
-		assert!(active.is_independent_reading());
-		let stored = serde_json::to_value(&active).unwrap();
-		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
-
+		let mut stored = serialized;
+		stored["independent_pages"] = json!([
+			["docs/scan.pdf", 2],
+			["Drive able-oak-abcd1234:/docs/book.pdf", 3]
+		]);
 		let decoded: Context = serde_json::from_value(stored).unwrap();
-		assert_eq!(decoded.independent_pages, vec![("docs/scan.pdf".into(), 2)]);
+		assert!(decoded.is_independent_reading());
+		assert_eq!(
+			decoded.unresolved_independent_pages,
+			vec![("docs/scan.pdf".into(), 2)]
+		);
+		assert_eq!(
+			decoded.independent_pages,
+			vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/book.pdf").unwrap(),
+				3
+			)]
+		);
+		let again: Context = serde_json::from_value(json!(decoded)).unwrap();
+		assert_eq!(again.independent_pages, decoded.independent_pages);
+		assert_eq!(
+			again.unresolved_independent_pages,
+			decoded.unresolved_independent_pages
+		);
 	}
 
 	#[test]
@@ -1533,7 +1548,10 @@ mod independent_reading_tests {
 			version: "1.0.0".into(),
 		};
 		let mut context = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 1)],
+			independent_pages: vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				1,
+			)],
 			legacy_summary: "prior reader summary".into(),
 			run_message_summary: "other participant said hi".into(),
 			run_message_summary_seq: 3,
@@ -1675,9 +1693,8 @@ mod independent_reading_tests {
 			window: 128_000,
 			instructions: "sys",
 			tools: &tools,
-			reply_room: 1024,
+
 			projection: &projection,
-			estimate: EstimateSnapshot::conservative(1),
 		};
 
 		let request = budget.request(&context, &pinned);

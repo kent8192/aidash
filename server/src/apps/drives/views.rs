@@ -519,7 +519,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 		operation_id: None,
 	};
 	let result = db::publish(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&PublishBase::Paths(BTreeMap::from([(path, base_version)])),

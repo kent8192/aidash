@@ -73,8 +73,8 @@ impl WireRequest {
 	}
 
 	/// Replay the model-visible prefix on a compatible route. Exactly one user
-	/// item is appended; the salt, tools, session and other request fields stay
-	/// as they were. The caller rechecks the original source and route first.
+	/// item is appended. The salt, tools, session and reasoning stay as they
+	/// were. The caller rechecks the original source and route first.
 	pub fn append_user(
 		&self,
 		wire: crate::model::WireApi,
@@ -120,6 +120,27 @@ impl WireRequest {
 			return Ok(None);
 		};
 		messages.push(appended);
+		// Older captures carry a top-level output limit. It applied to the
+		// previous turn, never to Closing Extraction (ADR 0245). Keep all
+		// nested tool policy and model-visible input intact.
+		let fields = body
+			.as_object_mut()
+			.expect("request with a model and input");
+		for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+			fields.remove(key);
+		}
+		// Upgrade missing opt-outs. Existing controls are left for the
+		// transport to compare with the currently authorized route.
+		if provider == "openrouter" {
+			fields
+				.entry("plugins")
+				.or_insert_with(crate::tool::provider_tools::compression_disabled);
+			let (key, value) = match wire {
+				WireApi::Chat => ("transforms", serde_json::json!([])),
+				WireApi::Responses => ("truncation", serde_json::json!("disabled")),
+			};
+			fields.entry(key).or_insert(value);
+		}
 		Ok(Some(body))
 	}
 }
@@ -426,7 +447,7 @@ mod tests {
 	#[test]
 	fn replay_inserts_one_message_without_rewriting_the_provider_prefix() {
 		use crate::model::WireApi;
-		let original = json!({
+		let mut original = json!({
 			"model": "example",
 			"messages": [
 				{"role":"system","content":"salted instructions"},
@@ -462,6 +483,42 @@ mod tests {
 			appended["messages"].as_array_mut().unwrap().pop(),
 			Some(json!({"role":"user","content":"extract facts"}))
 		);
+		assert_eq!(wire.body, original.to_string());
+		original.as_object_mut().unwrap().remove("max_tokens");
+		original["transforms"] = json!([]);
+		original["plugins"] = json!([{"id":"context-compression","enabled":false}]);
 		assert_eq!(appended, original);
+	}
+
+	#[test]
+	fn legacy_responses_replay_preserves_reasoning_and_drops_the_output_cap() {
+		use crate::model::WireApi;
+		for provider in ["openrouter", "chatgpt"] {
+			let captured = json!({
+				"model":"example", "input":[{"role":"developer","content":"original"}],
+				"max_output_tokens": 8192, "reasoning":{"effort":"high"}
+			});
+			let wire: WireRequest = serde_json::from_value(json!({
+				"provider":provider, "wire":"responses", "body":captured.to_string(), "session":"saved"
+			}))
+			.unwrap();
+			let replay = wire
+				.append_user(WireApi::Responses, provider, "example", "extract facts")
+				.unwrap()
+				.unwrap();
+			assert!(replay.get("max_output_tokens").is_none());
+			assert_eq!(replay["input"][0], captured["input"][0]);
+			assert_eq!(replay["input"][1]["content"][0]["text"], "extract facts");
+			assert_eq!(replay["reasoning"], captured["reasoning"]);
+			if provider == "openrouter" {
+				assert_eq!(replay["truncation"], "disabled");
+				assert_eq!(
+					replay["plugins"],
+					json!([{"id":"context-compression","enabled":false}])
+				);
+			} else {
+				assert!(replay.get("plugins").is_none() && replay.get("truncation").is_none());
+			}
+		}
 	}
 }

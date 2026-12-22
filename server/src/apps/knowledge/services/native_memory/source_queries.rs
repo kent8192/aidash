@@ -102,7 +102,12 @@ async fn run_source_query_once(
 		.await;
 		match result {
 			Ok(()) => readable.push(bank),
-			Err(Error::Forbidden | Error::NotFound(_) | Error::Conflict(_)) => {}
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::NotFound(_)
+				| Error::Conflict(_),
+			) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -171,7 +176,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -219,7 +225,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}

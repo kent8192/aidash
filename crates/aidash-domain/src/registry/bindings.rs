@@ -257,6 +257,59 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
+	/// Lookup is the common prerequisite for L0, navigation and semantic search.
+	pub fn memory_lookup_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Lookup.disabled(tenant, &self.remove_default)
+	}
+
+	pub fn memory_edit_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Edit.disabled(tenant, &self.remove_default)
+	}
+
+	/// Evaluate removals by the declared operation, including aliased calls
+	/// and the legacy paths into the same data.
+	pub fn excludes_memory_tool(&self, agent: &QualifiedRef, id: &str) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		let Some(operation) = id.strip_prefix("aidash.") else {
+			return false;
+		};
+		let Some(group) = self.exposure_policy().memory_group(operation) else {
+			return false;
+		};
+		if agent.id == conductor::ID && MemoryGroup::operation(operation).is_some() {
+			return group != MemoryGroup::Lookup
+				|| !conductor::is_intake_version(&agent.version)
+				|| self
+					.remove_default
+					.iter()
+					.any(|name| MemoryGroup::switch(name) == Some(group));
+		}
+		group.disabled(&[], &self.remove_default)
+	}
+
+	/// Additional defaults are resolved against installed providers, outside
+	/// saved normalization, just like release Skills. The Conductor removed the
+	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
+	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
+		use crate::tool::preinstalled::MemoryGroup;
+		if !self.exposure_policy().is_deferred() {
+			return vec![];
+		}
+		MemoryGroup::ALL
+			.into_iter()
+			.flat_map(MemoryGroup::operations)
+			.filter_map(|operation| {
+				let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
+				(!self.excludes_memory_tool(agent, &target.id)
+					&& !self.bindings.iter().any(|item| item.target == target))
+				.then(|| NormalizedBinding {
+					binding: Binding::tool(target),
+					origin: BindingOrigin::Default,
+				})
+			})
+			.collect()
+	}
+
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill
 	/// Source.
 	pub fn has_plugin_skills(&self) -> bool {
@@ -290,6 +343,7 @@ impl AgentBindings {
 		if self.remove_default.iter().any(|name| {
 			!defaults.contains(&crate::tool::thread_tools::current(name))
 				&& !builtin_skills::IDS.contains(&name.as_str())
+				&& crate::tool::preinstalled::MemoryGroup::switch(name).is_none()
 		}) || self.remove_default.iter().collect::<BTreeSet<_>>().len()
 			!= self.remove_default.len()
 		{
@@ -538,6 +592,8 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
+						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
@@ -801,16 +857,15 @@ impl QualifiedRef {
 			// versioned learning sources (#1205) added Evidence kinds to
 			// memory_mutate after the Topology's 1.2.0.
 			version: match operation {
-				"subnode_task" => "1.4.0",
+				"subnode_task" | "topology_check" | "topology_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
+				| "goal_propose" | "task_plan_apply" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "task_plan_apply" | "skill_read" => "1.2.0",
+				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "work_handoff" | "pass" | "playbook_read" | "work_return" | "queue_enqueue"
-				| "skill_list" | "skill_load" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

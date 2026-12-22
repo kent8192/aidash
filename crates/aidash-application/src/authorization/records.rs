@@ -127,7 +127,9 @@ pub async fn messages_readable(
 	let resource = scope.thread(thread_id).await?;
 	match scope.require(&resource, "thread.read").await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::Unauthorized) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	}
 	let ledger = scope.ledger().await?;

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|forbidden-reasons|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -229,7 +229,7 @@ FORBIDDEN = {
 }
 
 
-def dependencies_of(manifest):
+def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -238,31 +238,58 @@ def dependencies_of(manifest):
     names = set()
     for table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = workspace.get(key, spec)
             names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return data.get("package", {}).get("name"), names
 
 
-def forbidden(package, banned):
+def forbidden(package, banned, frameworks):
     return package in banned or any(
-        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+        package == framework or package.startswith(framework + "-") for framework in frameworks
     )
 
 
 def check_boundaries(root):
+    root_manifest = root / "Cargo.toml"
+    root_data = tomllib.loads(root_manifest.read_text()) if root_manifest.exists() else {}
+    workspace = root_data.get("workspace", {}).get("dependencies", {})
     graph = {}
     for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
         if manifest.exists():
-            name, names = dependencies_of(manifest)
+            name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    for crate, banned in FORBIDDEN.items():
+    allowed = {"serde", "serde_json", "uuid", "thiserror"}
+    for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
+        errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
+    rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
+    runner = root / "runner"
+    manifest = runner / "Cargo.toml"
+    data = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
+    shared = data.get("workspace", {}).get("dependencies", {})
+    restricted = {
+        "aidash-pod-helper": ("kube", "k8s-openapi", "axum", "hyper", "reqwest"),
+        "aidash-node-guard": ("axum", "kube"),
+    }
+    for manifest in sorted((runner / "crates").glob("*/Cargo.toml")):
+        name, names = dependencies_of(manifest, shared)
+        if name in graph:
+            errors.append(f"{manifest}: duplicate workspace package {name}")
+            continue
+        graph[name] = names
+        rules[name] = (
+            OUTER + ("aidash-domain", "aidash-application", "aidash-harness"),
+            ("reinhardt", "sqlx", "sea-orm", "sea_orm") + restricted.get(name, ()),
+        )
+    for crate, (banned, frameworks) in rules.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
         stack, seen = [(crate, [crate])], {crate}
         while stack:
             current, path = stack.pop()
             for dependency in sorted(graph.get(current, ())):
-                if forbidden(dependency, banned):
+                if forbidden(dependency, banned, frameworks):
                     errors.append(
                         f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
                         + " -> ".join([*path, dependency])
@@ -389,18 +416,22 @@ def check_markers(root):
 
 
 def check_runner_codes(root):
-    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
-    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
-    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    """Every Runner refusal must have a typed wire mapping (ADR 0236)."""
+    contract = root / "crates/aidash-runner-protocol/src/error.rs"
+    mapping = dict(re.findall(r'"([a-z_0-9]+)"\s*=> Self::(\w+)', contract.read_text()))
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
-                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    source = root / "runner/crates/aidash-runner/src"
+    for path in sorted(source.rglob("*.rs")):
+        text = path.read_text()
+        for match in re.finditer(r'\bfail\(\s*"([^"]+)"', text):
+            if match[1] not in mapping:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {match[1]}")
+        for match in re.finditer(r'\b(?:Code|ExecutionPodErrorCode)::(\w+)', text):
+            variant = match[1]
+            if variant not in mapping.values():
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
 
 
@@ -521,32 +552,26 @@ def check_lifecycle_seam(root):
 
 
 def check_runner_identity(root):
-    """A Runner request digest must leave out the Run Credential (#1822).
-
-    The server issues a new Run Credential for each send, so a resend after a
-    lost reply differs only there. Hashing the whole request turned such a
-    resend into `command_conflict` and a failed command. A function that
-    reads `proxy_credential` from its request is checked; requests without
-    one may still bind every field.
-    """
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822)."""
+    contract = root / "crates/aidash-runner-protocol/src/canonical.rs"
+    canonical = contract.read_text()
+    runner_canonical = root / "runner/crates/aidash-runner/src/canonical.rs"
+    runner_canonical_text = runner_canonical.read_text()
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for function in ast.walk(ast.parse(path.read_text())):
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
-                    isinstance(node, ast.Constant) and node.value == "proxy_credential" for node in ast.walk(function)):
-                continue
-            for digest in ast.walk(function):
-                if not (isinstance(digest, ast.Call) and isinstance(digest.func, ast.Attribute)
-                        and digest.func.attr.startswith("sha")):
-                    continue
-                for node in ast.walk(digest):
-                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                            and node.func.attr == "dumps" and node.args
-                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "request"):
-                        errors.append(f"{path.relative_to(root)}:{node.lineno}: digest a command with "
-                                      "request_identity(request); the Run Credential changes on every resend (#1822)")
+    for path, text, function, expression in (
+        (contract, canonical, "request_wire", r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)'),
+        (runner_canonical, runner_canonical_text, "request_identity", r'Sha256::digest\(\s*request_wire\('),
+    ):
+        body = re.search(rf"fn {function}\b[^{{]*{{([^}}]*)}}", text)
+        if not body or not re.search(expression, body[1]):
+            errors.append(f"{path.relative_to(root)}: exclude proxy_credential from {function} (#1822)")
+    source = root / "runner/crates/aidash-runner/src"
+    for name, function in (("execution_pod.rs", "submit_internal"), ("guest.rs", "python")):
+        path = source / name
+        text = path.read_text()
+        body = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {function}\(.*?^\1}}", text)
+        if not body or not re.search(r'let\s+\w+\s*=\s*request_identity\(', body[0]):
+            errors.append(f"{path.relative_to(root)}: digest a command with request_identity (#1822)")
     return errors
 
 
@@ -1586,7 +1611,11 @@ def strip_rust_comments(source):
 
 def is_test_rs(rel):
     parts = pathlib.PurePosixPath(rel).parts
-    return "tests" in parts[:-1] or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
+    return (
+        any(part == "tests" or part.endswith("_tests") for part in parts[:-1])
+        or parts[-1] == "tests.rs"
+        or parts[-1].endswith("_tests.rs")
+    )
 
 
 def rust_files_under(root, *subdirs):
@@ -1885,7 +1914,7 @@ def check_no_completion_message_retry(root):
 
 
 def check_boundary_mapper_wildcards(root):
-    """Boundary error mappers must remain exhaustive with zero `_ =>` catch-all arms (ADR 0238)."""
+    """Boundary error mappers must remain exhaustive with zero `_ =>` catch-all arms (ADR 0253)."""
     rel = "crates/aidash-application/src/settlement_mappers.rs"
     path = root / rel
     if not path.is_file():
@@ -1895,75 +1924,482 @@ def check_boundary_mapper_wildcards(root):
     for match in re.finditer(r"(?m)(?:^|[\s,{])_\s*=>", cleaned):
         line = cleaned.count("\n", 0, match.start()) + 1
         errors.append(
-            f"{rel}:{line}: wildcard `_ =>` catch-all arm is forbidden in boundary mappers (ADR 0238)"
+            f"{rel}:{line}: wildcard `_ =>` catch-all arm is forbidden in boundary mappers (ADR 0253)"
         )
     return errors
 
 
-FORBIDDEN_UNSPECIFIED_BASELINE = 2653
-FORBIDDEN_UNSPECIFIED_PATTERN_RE = re.compile(
-    r"\b(?:[A-Za-z_]\w*::)*Forbidden\s*\(\s*(?:[A-Za-z_]\w*::)*Unspecified\s*\)"
-)
+# Callers that classify a temporary database failure (skip to the next pass,
+# keep the error typed) instead of waiting in place. Counts are per file. A new
+# in-place wait uses crate::database::retry, which backs off with jitter and
+# reports a long wait (#1847). Raise a count only for another classification.
+TRANSIENT_CALLERS = {
+    "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
+    "server/src/apps/execution/repositories/live_previews.rs": 1,
+    # A browser credential read that the database refused only for now is
+    # propagated so the step waits, instead of starting the Pod without it.
+    "server/src/apps/execution/repositories/operations/pods.rs": 1,
+    # The Card Writer classifies a failed try: a temporary one backs off,
+    # any other counts toward giving up (ADR 0222).
+    "server/src/apps/execution/repositories/settle.rs": 1,
+    "server/src/apps/execution/repositories/worker.rs": 1,
+    "server/src/apps/identity/repositories/secret_store.rs": 1,
+    "server/src/apps/identity/services/execution/conductor.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
+    "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
+    "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
+    "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
+    "server/src/apps/knowledge/repositories/memory_reads.rs": 1,
+    "server/src/apps/knowledge/repositories/purge.rs": 1,
+    "server/src/apps/workspaces/services/duty_scripts.rs": 2,
+    "server/src/bootstrap/migrations.rs": 1,
+    "server/src/database/retry.rs": 1,
+    "server/src/database/visibility.rs": 1,
+    "server/src/error.rs": 3,
+}
 
 
-def find_forbidden_unspecified_patterns(cleaned):
-    """Return 1-indexed line numbers where Forbidden(...Unspecified) appears in pattern position."""
-    lines = []
-    for match in FORBIDDEN_UNSPECIFIED_PATTERN_RE.finditer(cleaned):
-        start, end = match.start(), match.end()
-        before = cleaned[max(0, start - 240) : start]
-        after = cleaned[end : min(len(cleaned), end + 240)]
-        is_pattern = False
-        # Match arm head or or-pattern branch: `Forbidden(...Unspecified) => / | / if`
-        # (including closing parens for `Err(...)`).
-        if re.match(r"^(\s*\))*\s*(=>|\|(?!\|)|if\b)", after):
-            is_pattern = True
-        # `if let`, `while let`, or `let` binding pattern (no `=`, `;`, `{`, `}` before Forbidden).
-        elif re.search(r"\b(?:if\s+let|while\s+let|let)\b[^=;{}]*$", before):
-            is_pattern = True
-        else:
-            # Second (or later) top-level argument of `matches!(scrutinee, pattern)`.
-            matches_calls = list(re.finditer(r"\bmatches!\s*\(", before))
-            if matches_calls:
-                seg = before[matches_calls[-1].end() :]
-                depth = 0
-                commas = 0
-                for ch in seg:
-                    if ch in "([{":
-                        depth += 1
-                    elif ch in ")]}":
-                        depth -= 1
-                        if depth < 0:
-                            break
-                    elif ch == "," and depth == 0:
-                        commas += 1
-                if depth >= 0 and commas >= 1:
-                    is_pattern = True
-        if is_pattern:
-            lines.append(cleaned.count("\n", 0, start) + 1)
-    return lines
-
-
-def check_forbidden_unspecified(root):
-    """Ratchet ForbiddenReason::Unspecified and forbid it in pattern positions (#1736)."""
-    count = 0
+def check_transient_retries(root):
+    """Waiting out a temporary database failure goes through one helper (#1847)."""
     errors = []
-    for base in (root / "crates", root / "server/src"):
-        if not base.exists():
+    for name in tracked(root, "server/src/*.rs"):
+        if "/tests/" in name or name.endswith(("tests.rs", "_tests.rs")):
             continue
-        for path in sorted(base.rglob("*.rs")):
-            cleaned = strip_rust_comments(path.read_text())
-            count += len(re.findall(r"\bForbiddenReason::Unspecified\b", cleaned))
-            rel = path.relative_to(root).as_posix()
-            for line in find_forbidden_unspecified_patterns(cleaned):
+        count = (root / name).read_text().count("is_transient_database")
+        allowed = TRANSIENT_CALLERS.get(name, 0)
+        if count > allowed:
+            errors.append(
+                f"{name}: {count} is_transient_database call(s), {allowed} reviewed; wait with "
+                "crate::database::retry, or record a classifying caller in TRANSIENT_CALLERS (#1847)"
+            )
+    return errors
+
+
+def check_interventions(root):
+    """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
+    base = "server/src/apps/execution/repositories/"
+    owner = base + "interventions.rs"
+    writer = base + "settle/interventions.rs"
+    if not (root / owner).exists():
+        return ["missing Intervention persistence boundary"]
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = (root / name).read_text()
+        projection = name.endswith(("/kanban.rs", "/conductor/plan.rs", "/conductor/work_queues.rs"))
+        if name not in (writer, owner) and not projection and not re.search(r"intervention|Intervention", source):
+            continue
+        source = _strip_comments(_without_test_module(source))
+        for statement in source.split(";"):
+            for table, model in (("run_interventions", "RunIntervention"),
+                                 ("card_intervention_requests", "CardInterventionRequest")):
+                handoff = table.startswith("card_")
+                if table not in statement and model not in statement and not (
+                    handoff and name == writer and "REQUESTS" in statement
+                ):
+                    continue
+                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(", statement, re.I)
+                change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
+                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b", statement, re.I)
+                if (insert and name != owner) or (change and name != (writer if handoff else owner)):
+                    errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
+                if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
+                    errors.append(f"{name}: Intervention handoff must never upsert")
+                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b", statement, re.I):
+                    errors.append(f"{name}: Intervention projections must use MVCC")
+        if projection:
+            for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
+                if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
+                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run", item):
+                        errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
+        if name == writer:
+            if re.search(r"control_in|interventions::transition|locked_run|task_protected", source):
+                errors.append(f"{name}: Card delivery cannot control or lock the source Run")
+            for statement in source.split(";"):
+                if "task_executions" in statement and re.search(
+                    r"\.lock\(|select_for_update|Query::(?:update|delete)|(?:update|delete from)\s+(?:public\.)?task_executions|\bfor\s+(?:no key )?(?:update|share)", statement, re.I
+                ):
+                    errors.append(f"{name}: use MVCC to read source Runs")
+        if name == owner:
+            projection = source.split("pub(crate) async fn protected(")[0]
+            if re.search(r"\.lock\(|select_for_update|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
+                errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
+    sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
+    sql = " ".join(sql.lower().split())
+    classification = (root / "server/src/database/classification.rs").read_text()
+    node = (root / "server/src/database/classification/node.rs").read_text()
+    for table in ("run_interventions", "card_intervention_requests"):
+        if f'table("execution", "{table}", TenantOwned)' not in classification or not re.search(
+            rf'"{table}"[^=]*=> Link\("run_id", Run\)', node
+        ):
+            errors.append(f"{table}: register TenantOwned and Run-based Node scope")
+        for required in (f"alter table public.{table} enable row level security",
+                         f"alter table public.{table} force row level security",
+                         f"create policy tenant_isolation on public.{table}",
+                         f"alter table public.{table} add constraint {table}_run_fkey foreign key (tenant, run_id) "
+                         "references public.task_executions (tenant, id) on delete cascade on update restrict",
+                         f"alter table public.{table} add constraint {table}_tenant_fkey foreign key (tenant) references public.tenants(name)"):
+            if required not in sql:
+                errors.append(f"{table}: missing {required}")
+    if any(field in (root / "server/src/apps/execution/models/run_interventions.rs").read_text()
+           for field in ("delivered_at", "delivered_to", "notified_conductor", "hold_applied")):
+        errors.append("Run history must not own Card receipts")
+    if sql.count("references ") != 4 or sql.count("tenant = (select public.aidash_scope_tenant())") != 4:
+        errors.append("Intervention tables must reference only Tenant and Run and isolate reads and writes")
+    if ("unique (tenant, run_id, generation)" not in sql or
+            "unique (tenant, intervention_id, generation, change_kind)" not in sql or
+            "unique index run_interventions_open_idx on public.run_interventions (tenant, run_id) where state = 'open'" not in sql or
+            re.search(r"unique[^;]*\([^)]*card_id", sql)):
+        errors.append("expected one open Intervention per Run and per-change handoff uniqueness")
+    return errors
+
+
+def check_wait_resolvers(root):
+    """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
+    allowed_paused_writers = {
+        "server/src/apps/execution/repositories/store.rs",
+        "server/src/apps/identity/repositories/tenant_deletions.rs",
+        "server/src/apps/identity/models/dashboard_execution_origins.rs",
+    }
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = _strip_comments(_without_test_module((root / name).read_text()))
+        if re.search(r"causes\s*->\s*'current_wait'\s*->>\s*'detail'", source):
+            errors.append(
+                f"{name}: do not gate execution on diagnostic causes.current_wait.detail (ADR 0231)"
+            )
+        for statement in source.split(";"):
+            if "task_executions" not in statement or not re.search(
+                r"Query::update\s*\(|\bupdate\s+(?:public\.)?task_executions\b", statement, re.I
+            ):
+                continue
+            assignment = re.search(
+                r'\.(?:value|value_expr)\s*\(\s*(?:(?:reinhardt::query::)?Alias::new\s*\(\s*)?"control"\s*\)?\s*,(.*?)(?=\.(?:value|and_where|returning|build|to_string)|$)'
+                r"|\bset\b[^;]*?\bcontrol\s*=\s*([^,]*)",
+                statement, re.I | re.S,
+            )
+            if not assignment or not re.search(r"""["']PAUSED["']""", assignment.group(), re.I):
+                continue
+            if name not in allowed_paused_writers:
                 errors.append(
-                    f"{rel}:{line}: Forbidden(ForbiddenReason::Unspecified) in pattern position "
-                    "drops typed ForbiddenReason variants; match Forbidden(_) instead (#1736)"
+                    f"{name}: unauthorized direct PAUSED write to task_executions; route through authorized transition boundary (ADR 0231)"
                 )
-    if count > FORBIDDEN_UNSPECIFIED_BASELINE:
+            # Tenant Deletion owns a bulk pause fenced by pending.tenant_deletion.
+            elif name != "server/src/apps/identity/repositories/tenant_deletions.rs" and not re.search(
+                r'(?:\.value(?:_expr)?\s*\([^,]*"control_revision"[^,]*,|\bcontrol_revision\s*=)'
+                r'[^;]*?(?:\bcontrol_revision\s*\+\s*1\b|Expr::col\("control_revision"\)\s*\.add\(Expr::value\(1(?:_i64)?\)\))',
+                statement, re.I,
+            ):
+                errors.append(f"{name}: direct PAUSED write must increment control_revision (ADR 0231)")
+    return errors
+
+
+# Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
+# (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
+# a change that removes constructions lowers it by as many.
+FORBIDDEN_BASELINE = 2881
+# These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
+OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
+ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
+RUST_LEXEME = re.compile(
+    r"""(?P<space>\s+|//[^\n]*)
+    |(?P<comment>/\*)
+    |(?P<token>
+        (?:b|c)?r(?P<hashes>\#*)"[\s\S]*?"(?P=hashes)
+        |(?:b|c)?"(?:\\[\s\S]|[^"\\])*"
+        |b?'(?:\\u\{[^}]*\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'])'
+        |'\w+
+        |(?:r\#)?\w+
+        |::|=>|->|\.\.=|\.\.|==|!=|<=|>=|&&|\|\||[-+*/%^&|]=
+        |[\s\S]
+    )""",
+    re.X,
+)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+BLOCK_LIKE = {"{", "if", "match", "while", "loop", "for", "unsafe"}
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*\Z")
+
+
+class RustTokens:
+    """The tokens of one Rust file and the delimiters around them, enough to tell a pattern from
+    an expression. It never looks at a fixed window, so nesting and length do not matter."""
+
+    def __init__(self, source):
+        self.text, self.offset = [], []
+        position = 0
+        while position < len(source):
+            found = RUST_LEXEME.match(source, position)
+            position = found.end()
+            if found["comment"]:
+                depth = 1
+                while depth:
+                    edge = BLOCK_COMMENT_EDGE.search(source, position)
+                    if edge is None:
+                        position = len(source)
+                        break
+                    depth += 1 if edge.group() == "/*" else -1
+                    position = edge.end()
+            elif found["token"]:
+                self.text.append(found["token"])
+                self.offset.append(found.start())
+        self.parent, self.closer, stack = [], {}, []
+        for index, text in enumerate(self.text):
+            if text in (")", "]", "}") and stack:
+                self.closer[stack.pop()] = index
+            self.parent.append(stack[-1] if stack else -1)
+            if text in ("(", "[", "{"):
+                stack.append(index)
+        self._children, self._arms = {}, {}
+
+    def at(self, index):
+        return self.text[index] if 0 <= index < len(self.text) else ""
+
+    def end(self, opener):
+        return len(self.text) if opener < 0 else self.closer.get(opener, len(self.text))
+
+    def children(self, opener):
+        """Token indices directly inside `opener`; a nested group appears as its opener only."""
+        if opener not in self._children:
+            found, index, end = [], opener + 1, self.end(opener)
+            while index < end:
+                found.append(index)
+                index = self.closer.get(index, index) + 1
+            self._children[opener] = found
+        return self._children[opener]
+
+    def commas(self, indices):
+        """The commas among `indices` that separate items, not turbofish arguments."""
+        found, angle = [], 0
+        for index in indices:
+            text = self.text[index]
+            if text == "<" and (angle or self.at(index - 1) == "::"):
+                angle += 1
+            elif text == ">" and angle:
+                angle -= 1
+            elif text == "," and not angle:
+                found.append(index)
+        return found
+
+    def path(self, index):
+        """The `a::b::C` path that ends at `index`."""
+        segments = [self.text[index]]
+        while self.at(index - 1) == "::" and IDENTIFIER.match(self.at(index - 2)):
+            index -= 2
+            segments.insert(0, self.text[index])
+        return segments
+
+    def arms(self, opener):
+        """(start, end, guarded) of each arm pattern in a `match` or `select!` body, or []."""
+        if opener not in self._arms:
+            self._arms[opener] = self._parse_arms(opener)
+        return self._arms[opener]
+
+    def _parse_arms(self, opener):
+        children = self.children(opener)
+        if self.at(opener) != "{" or not any(self.text[index] == "=>" for index in children):
+            return []
+        arms, start, end, body = [], None, None, None
+        commas = set(self.commas(children))
+        for position, index in enumerate(children):
+            text = self.text[index]
+            following = self.text[children[position + 1]] if position + 1 < len(children) else ""
+            if body is not None:
+                block_ends = (
+                    text == "{"
+                    and self.text[body] in BLOCK_LIKE
+                    and following not in ("else", ".", "?", "=", ",")
+                )
+                if index in commas or block_ends:
+                    start = end = body = None
+                continue
+            if start is None:
+                start = index
+            if end is None and text in ("if", "=", "=>"):
+                end, guarded = index, text == "if"
+            if text == "=>":
+                arms.append((start, end, guarded))
+                body = children[position + 1] if following else index
+        return arms
+
+    def pattern(self, index):
+        """The pattern around `index` as (start, end, enclosing group, sibling arms), or None when
+        `index` is in an expression."""
+        node = index
+        while True:
+            opener = self.parent[node]
+            children = self.children(opener)
+            for start, end, _ in self.arms(opener):
+                if start <= node < end:
+                    return start, end, opener, self.arms(opener)
+            if self.at(opener - 1) == "!" and self.at(opener - 2).endswith("matches"):
+                commas = self.commas(children)
+                if commas and commas[0] < node:
+                    end = next(
+                        (i for i in children if i > commas[0] and (i in commas[1:] or self.text[i] == "if")),
+                        self.end(opener),
+                    )
+                    if node < end:
+                        return commas[0] + 1, end, opener, []
+            binding = None
+            for child in children:
+                if child > node:
+                    break
+                if self.text[child] == "let":
+                    binding = child
+                elif self.text[child] in ("=", ":", ";"):
+                    binding = None
+            if binding is not None:
+                end = next(
+                    (i for i in children if i > node and self.text[i] in ("=", ":", ";")), self.end(opener)
+                )
+                return binding + 1, end, opener, []
+            if opener < 0:
+                return None
+            node = opener
+
+    def place(self, index, group):
+        """Where `index` sits inside a pattern whose enclosing group is `group`: the constructor and
+        field of each level, such as (("Err", 0),). Grouping parentheses do not count."""
+        found = []
+        while self.parent[index] != group:
+            opener = self.parent[index]
+            commas = self.commas(self.children(opener))
+            head = self.at(opener - 1) if IDENTIFIER.match(self.at(opener - 1)) else ""
+            field = sum(comma < index for comma in commas)
+            if self.text[opener] == "{":
+                first = max((comma for comma in commas if comma < index), default=opener) + 1
+                field = self.text[first]
+            if head or commas or self.text[opener] != "(":
+                found.insert(0, (head, field))
+            index = opener
+        return found
+
+    def takes_any_reason(self, index):
+        """Whether the `ForbiddenBecause` pattern at `index` matches every reason."""
+        opener = index + 1
+        if self.at(opener) != "(":
+            return False
+        inner = self.text[opener + 1 : self.end(opener)]
+        return inner == [".."] or (
+            len(inner) == 1 and bool(IDENTIFIER.match(inner[0])) and inner[0] == inner[0].lower()
+        )
+
+    def covered(self, index, pattern):
+        """Whether the pattern, or an unguarded sibling arm, takes `ForbiddenBecause` in the same place.
+
+        A guarded arm answers for itself: a sibling cannot take what its guard would have."""
+        start, end, group, arms = pattern
+        spans = [(start, end)]
+        if (start, end, True) not in arms:
+            spans += [(first, last) for first, last, guarded in arms if not guarded]
+        place = self.place(index, group)
+        return any(
+            self.text[other] == "ForbiddenBecause"
+            and self.takes_any_reason(other)
+            and self.place(other, group) == place
+            for first, last in spans
+            for other in range(first, last)
+        )
+
+    def test_items(self):
+        """(start, end) of each item, field or arm under a `#[cfg(test)]` attribute."""
+        found = []
+        for index, text in enumerate(self.text):
+            if text != "cfg" or self.at(index - 1) != "[" or self.at(index - 2) != "#":
+                continue
+            condition = self.text[index + 1 : self.end(index + 1)]
+            if "test" not in condition or "not" in condition:
+                continue
+            attribute, angle = index - 1, 0
+            siblings = self.children(self.parent[index - 2])
+            last = attribute
+            for last in siblings[siblings.index(attribute) + 1 :]:
+                word = self.text[last]
+                angle += (word == "<") - (word == ">")
+                if word in (";", "{") or (word == "," and angle <= 0):
+                    break
+            found.append((index, self.closer.get(last, last) + 1))
+        return found
+
+    def implementing(self, index):
+        """The last word of the type whose `impl` block holds `index`."""
+        opener = self.parent[index]
+        while opener >= 0:
+            if self.text[opener] == "{":
+                first = opener
+                while first > 0 and self.text[first - 1] not in ("{", "}", ";"):
+                    first -= 1
+                header = self.text[first:opener]
+                if "impl" in header:
+                    if "where" in header:
+                        header = header[: header.index("where")]
+                    return header[-1]
+            opener = self.parent[opener]
+        return ""
+
+
+def forbidden_uses(rel, source):
+    """(line, is construction, misses a reason) of each reasonless `Error::Forbidden` in a file.
+
+    Only a production pattern can miss a reason: one that does not take `ForbiddenBecause` too."""
+    names = {"Error", *ERROR_ALIAS.findall(source)}
+    aliases = names - {"Error"}
+    tokens = RustTokens(source)
+    test_items = tokens.test_items()
+    found = []
+    for index, text in enumerate(tokens.text):
+        if text != "Forbidden" or tokens.at(index - 1) != "::":
+            continue
+        path = tokens.path(index)
+        owner = path[-2] if len(path) > 1 else ""
+        if rel.startswith(OWN_ERROR_CRATES):
+            counts = owner in aliases or (owner == "Error" and path[0].startswith("aidash_"))
+        else:
+            counts = owner in names or (owner == "Self" and tokens.implementing(index) in names)
+        if not counts:
+            continue
+        pattern = tokens.pattern(index)
+        line = source.count("\n", 0, tokens.offset[index]) + 1
+        misses = (
+            pattern is not None
+            and not is_test_rs(rel)
+            and not any(first <= index < last for first, last in test_items)
+            and not tokens.covered(index, pattern)
+        )
+        found.append((line, pattern is None, misses))
+    return found
+
+
+def check_forbidden_reasons(root):
+    """A refusal names its reason, and no branch on `Error::Forbidden` misses one that does (#2075).
+
+    Constructions of the reasonless variant, tests included, may only decrease. A production pattern
+    that takes `Error::Forbidden` must take `Error::ForbiddenBecause(_)` too, or a call site that
+    gains a reason would silently leave that branch. A test's pattern states the exact error it
+    expects and fails when the error changes, so tests are free to match one variant."""
+    errors, constructions = [], 0
+    for name in tracked(root, "*.rs"):
+        source = (root / name).read_text()
+        if "Forbidden" not in source:
+            continue
+        for line, constructed, misses in forbidden_uses(name, source):
+            constructions += constructed
+            if misses:
+                errors.append(
+                    f"{name}:{line}: this pattern takes Error::Forbidden but not "
+                    "Error::ForbiddenBecause(_), so a refusal with a reason skips the branch; "
+                    "match both or call is_forbidden() (#2075)"
+                )
+    if constructions > FORBIDDEN_BASELINE:
         errors.append(
-            f"ForbiddenReason::Unspecified count grew from {FORBIDDEN_UNSPECIFIED_BASELINE} to {count}; "
-            "assign a specific ForbiddenReason variant (#1736)"
+            f"Error::Forbidden is constructed {constructions} times, up from {FORBIDDEN_BASELINE}; "
+            "return Error::ForbiddenBecause(ForbiddenReason::...) instead (#2075)"
         )
     return errors
 
@@ -1971,10 +2407,12 @@ def check_forbidden_unspecified(root):
 CHECKS = {
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
-    "forbidden-unspecified": check_forbidden_unspecified,
+    "interventions": check_interventions,
+    "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
+    "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
@@ -1994,6 +2432,7 @@ CHECKS = {
     "runner-outside-locks": check_runner_outside_locks,
     "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
+    "forbidden-reasons": check_forbidden_reasons,
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
