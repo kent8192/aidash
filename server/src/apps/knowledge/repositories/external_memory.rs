@@ -51,6 +51,13 @@ impl RunSources {
 	/// The invocation ledger retains provenance when the corresponding Journal
 	/// events expire. Plugin MCP rounds store the model-facing alias in their input.
 	pub(super) async fn load(lease: &mut Lease<'_>, run: &Run) -> Result<Self> {
+		Self::load_with_tx(&mut **lease.tx(), run).await
+	}
+
+	pub(crate) async fn load_with_tx(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: &Run,
+	) -> Result<Self> {
 		let known = tool_aliases(run);
 		let invocations = native::query(
 			&Query::select()
@@ -72,7 +79,7 @@ impl RunSources {
 				.limit(10_001)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut **lease.tx())
+		.fetch_all(tx)
 		.await?;
 		if invocations.len() > 10_000 {
 			return Err(Error::Invalid(
@@ -139,7 +146,7 @@ async fn require_connection(
 	let row = lock_order::queries::gateway_select_optional(
 		&mut access.tx,
 		query,
-		GatewayLock::OauthConnection(id),
+		GatewayLock::OauthConnection(id).late(),
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
@@ -215,7 +222,7 @@ pub(super) async fn source(
 			})
 		})
 		.ok_or(Error::Forbidden)?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if binding.identity.registry_deployment != access.node_id {
 		return Err(Error::Forbidden);
 	}
@@ -232,7 +239,7 @@ pub(super) async fn source(
 	let invocation = lock_order::queries::gateway_select_optional(
 		lease.tx(),
 		inv_query,
-		GatewayLock::ExternalInvocation(key.to_owned()),
+		GatewayLock::ExternalInvocation(key.to_owned()).late(),
 	)
 	.await?
 	.ok_or_else(|| Error::Conflict("memory external source removed".into()))?;
@@ -243,7 +250,7 @@ pub(super) async fn source(
 	{
 		return Err(Error::Conflict("memory external source changed".into()));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let current =
 		crate::apps::identity::services::catalog::entry(access, &scope.tool, "tool.invoke").await?;
 	if current.config != binding.definition.config {

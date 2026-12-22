@@ -19,6 +19,7 @@ use aidash_server::{
 use chrono::{Duration, Utc};
 use common::{TestEnvironment, test_environment};
 use reinhardt::db::orm::DatabaseConnectionLease;
+use reinhardt::query::Expr;
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2442,7 +2443,7 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	#[future(awt)] pair: Pair,
 ) {
-	use reinhardt::query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query};
 	use std::time::Duration as Wait;
 	let (a, b, manifest, _, _) = pair;
 	let (status, sibling) = a

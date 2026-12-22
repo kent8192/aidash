@@ -195,12 +195,20 @@ impl Fixture {
 
 /// A Run that read `reads` Messages and one of each other kind of record.
 async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
+	// Memory with sources is readable only next to the withdrawal ledger.
+	let ledger = crate::apps::knowledge::repositories::recovery::FileRecovery::new(
+		database.recovery_directory.path().join("read-recheck"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	ledger.initialize(&[]).await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
@@ -1471,6 +1479,15 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,
@@ -1827,6 +1844,15 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space_id)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let binding = crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,
@@ -4770,6 +4796,9 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_lookup.rs"]
+mod memory_lookup;
+
 /// Publish a manifest on the Node's actual Drive and record the Run's file reads.
 async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
@@ -4830,8 +4859,8 @@ async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("core_blobs")
-			.columns(["tenant", "digest", "size"])
-			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into()])
+			.columns(["tenant", "digest", "size", "storage_generation"])
+			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into(), 1_i64.into()])
 			.to_string(PostgresQueryBuilder),
 		Query::insert()
 			.into_table("drive_versions")
@@ -5703,7 +5732,7 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 		.unwrap();
 	let digest = "a".repeat(64);
 	sqlx::query(
-		"INSERT INTO core_blobs (tenant,digest,size) VALUES ('acme',$1,4) ON CONFLICT DO NOTHING",
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1) ON CONFLICT DO NOTHING",
 	)
 	.bind(&digest)
 	.execute(f.driver())
@@ -5892,3 +5921,9 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 
 	access.finish(Ok(())).await.unwrap();
 }
+
+#[path = "read_recheck_tests/memory_l0.rs"]
+mod memory_l0;
+
+#[path = "read_recheck_tests/memory_edit.rs"]
+mod memory_edit;

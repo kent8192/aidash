@@ -12,20 +12,23 @@ fn blob_path(root: &std::path::Path, tenant: &str, file: Uuid) -> std::path::Pat
 		.join(aidash_server::capabilities::objects::digest(
 			tenant.as_bytes(),
 		))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn seed_blob(d: &Deployment, tenant: &str, file: Uuid) {
 	let bytes = fixture_bytes(file);
 	let digest = aidash_server::capabilities::objects::digest(&bytes);
-	sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,4)")
-		.bind(tenant)
-		.bind(digest)
-		.execute(d.federation.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,4,1)",
+	)
+	.bind(tenant)
+	.bind(digest)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let path = blob_path(&d.federation.store.capabilities.0.storage, tenant, file);
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
@@ -2364,10 +2367,16 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	d.finish().await;
 }
 
+/// The purge commits a deleting marker before it deletes an object. When the
+/// store does not confirm the delete, the marker stays: no writer can adopt the
+/// generation that the delete may still reach.
 #[rstest::rstest]
+#[case::deleted(false)]
+#[case::delete_not_confirmed(true)]
 #[tokio::test]
 async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] unconfirmed: bool,
 ) {
 	async fn seed_receipt(
 		d: &Deployment,
@@ -2392,15 +2401,16 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 				.join(aidash_server::capabilities::objects::digest(
 					tenant.as_bytes(),
 				))
-				.join("sha256")
+				.join("sha256-g")
 				.join(&digest[..2])
 				.join(&digest[2..4])
-				.join(&digest);
+				.join(&digest)
+				.join("g1");
 			tokio::fs::create_dir_all(path.parent().unwrap())
 				.await
 				.unwrap();
 			tokio::fs::write(path, bytes).await.unwrap();
-			sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3) ON CONFLICT (tenant,digest) DO NOTHING")
+			sqlx::query("INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,$3,1) ON CONFLICT (tenant,digest) DO NOTHING")
                 .bind(tenant).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
 			sqlx::query("INSERT INTO core_objects (id,tenant,area_id,kind,digest,size) VALUES ($1,$2,$3,'working',$4,$5)")
                 .bind(id).bind(tenant).bind(area).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
@@ -2474,9 +2484,6 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
 	let exclusive_digest = aidash_server::capabilities::objects::digest(exclusive);
 	let shared_digest = aidash_server::capabilities::objects::digest(shared);
 	let path = |digest: &str| {
@@ -2486,11 +2493,43 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
 			.join(digest)
+			.join("g1")
 	};
+	if unconfirmed {
+		// A directory in the object's place cannot be deleted as a file.
+		let object = path(&exclusive_digest);
+		tokio::fs::remove_file(&object).await.unwrap();
+		tokio::fs::create_dir(&object).await.unwrap();
+		assert!(
+			node_purge::purge_node(&d.federation.store, claimed)
+				.await
+				.is_err()
+		);
+		let marked: Vec<(String, i64)> = sqlx::query_as(
+			"SELECT digest, storage_generation FROM core_blob_deletions WHERE tenant=$1",
+		)
+		.bind(&tenant)
+		.fetch_all(pool)
+		.await
+		.unwrap();
+		assert_eq!(marked, vec![(exclusive_digest, 1)]);
+		let catalogued: Vec<String> =
+			sqlx::query_scalar("SELECT digest FROM core_blobs WHERE tenant=$1")
+				.bind(&tenant)
+				.fetch_all(pool)
+				.await
+				.unwrap();
+		assert_eq!(catalogued, vec![shared_digest]);
+		d.finish().await;
+		return;
+	}
+	node_purge::purge_node(&d.federation.store, claimed)
+		.await
+		.unwrap();
 	assert!(!path(&exclusive_digest).exists());
 	assert_eq!(tokio::fs::read(path(&shared_digest)).await.unwrap(), shared);
 	let refs: i64 = sqlx::query_scalar(

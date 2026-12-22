@@ -240,6 +240,23 @@ pub async fn manifest_page(
 	)
 }
 
+/// Read only the manifest metadata and first `header_bytes` (e.g. 12 bytes for
+/// magic signature validation) of a Scratch Space file without downloading the
+/// whole file into worker RAM (ADR 0246).
+pub async fn read_header(
+	context: &PodContext,
+	path: &str,
+	header_bytes: u32,
+) -> Result<(ManifestFile, Vec<u8>)> {
+	let file = snapshot_file(context, path).await?;
+	let head = if file.size == 0 || header_bytes == 0 {
+		Vec::new()
+	} else {
+		read_part_bounded(context, &file, 0, header_bytes).await?
+	};
+	Ok((file, head))
+}
+
 /// Snapshot a single named file. Verify the bytes after the chunked read
 /// against the Runner's manifest so edits during a read cannot mix versions.
 pub async fn read_snapshot(

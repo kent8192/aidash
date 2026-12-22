@@ -6,6 +6,7 @@ use aidash_server::apps::execution::models::HumanRequest;
 use aidash_server::apps::identity::models::AuthorizationExecution;
 use aidash_server::{domain::Run, harness::Harness};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;

@@ -41,7 +41,7 @@ async fn permitted(access: &mut Access, grant: &db::Grant, request: &Pending) ->
 	}
 	match db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await {
 		Ok(visible) => verified(access, visible),
-		Err(Error::Forbidden) => verified(access, false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => verified(access, false),
 		Err(error) => Err(error),
 	}
 }
@@ -198,7 +198,7 @@ pub(super) async fn requester(
 	let mut access =
 		match Access::begin_subject(store, &request.tenant, &request.requester, false).await {
 			Ok(access) => access,
-			Err(Error::Forbidden) => {
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				store
 					.pool
 					.atomic(&TenancyScope::tenant(&request.tenant)?, async |tx| {
@@ -213,7 +213,7 @@ pub(super) async fn requester(
 	access.durable_audit = true;
 	match check(&mut access, request).await {
 		Ok(Some(node)) => Ok(Some((access, node))),
-		Ok(None) | Err(Error::Forbidden) => {
+		Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			let result = end(access.tx.as_mut(), request).await;
 			access.finish(result).await?;
 			Ok(None)

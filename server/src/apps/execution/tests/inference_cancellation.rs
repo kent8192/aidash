@@ -310,7 +310,12 @@ async fn model_completion_save_cannot_overwrite_a_committed_cancellation(
 	}))));
 	let saved = f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await;
 	assert!(
 		matches!(saved, Err(aidash_server::Error::Conflict(_))),

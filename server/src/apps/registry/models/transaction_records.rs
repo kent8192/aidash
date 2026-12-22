@@ -100,7 +100,7 @@ pub(crate) async fn definition(
 	id: &str,
 	version: &str,
 ) -> Result<Definition> {
-	if !crate::database::lock_order::gateway_found(
+	if !crate::database::lock_order::gateway_found_late(
 		tx,
 		crate::database::lock_order::GatewayLock::Definition {
 			id: id.to_owned(),
@@ -147,14 +147,15 @@ async fn definition_where(
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("version").eq(Expr::value(version)));
 	let row = if direct_lock {
-		crate::database::lock_order::query_optional(
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let keys = vec![LockKey::Text(format!("{id}@{version}"))];
+		let behavior = lock_order::late_in(tx, LockResource::Registry, &keys).await?;
+		lock_order::query_optional(
 			tx,
-			crate::database::lock_order::LockResource::Registry,
-			vec![crate::database::lock_order::LockKey::Text(format!(
-				"{id}@{version}"
-			))],
-			crate::database::lock_order::LockMode::Share,
-			None,
+			LockResource::Registry,
+			keys,
+			LockMode::Share,
+			behavior,
 			selection,
 			None,
 		)

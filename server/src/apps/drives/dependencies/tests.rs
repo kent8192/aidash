@@ -61,8 +61,13 @@ impl Fixture {
 			db::insert(
 				tx.as_mut(),
 				"core_blobs",
-				["tenant", "digest", "size"],
-				["acme".into(), nibble.repeat(64).into(), 1_i64.into()],
+				["tenant", "digest", "size", "storage_generation"],
+				[
+					"acme".into(),
+					nibble.repeat(64).into(),
+					1_i64.into(),
+					1_i64.into(),
+				],
 			)
 			.await
 			.unwrap();
@@ -137,7 +142,7 @@ impl Fixture {
 			.await
 			.unwrap();
 		let result = db::publish_checked(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&PublishBase::Paths(BTreeMap::from([(path.into(), base)])),
@@ -148,6 +153,7 @@ impl Fixture {
 				task_id: Some(run.task_id),
 				run_id: Some(run.id),
 				operation_id: Some(operation),
+				sources: None,
 			},
 			evidence,
 		)
@@ -201,11 +207,12 @@ async fn drive_file_read_paginates_from_inside_a_utf8_character(
 	db::insert(
 		tx.as_mut(),
 		"core_blobs",
-		["tenant", "digest", "size"],
+		["tenant", "digest", "size", "storage_generation"],
 		[
 			"acme".into(),
 			digest.to_string().into(),
 			(size as i64).into(),
+			1_i64.into(),
 		],
 	)
 	.await

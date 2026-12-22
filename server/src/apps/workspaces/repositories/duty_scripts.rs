@@ -233,25 +233,12 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	crate::database::lock_order::execute_update_for_mode(
+	let cancelled = crate::database::lock_order::execute_ordered_update_ids(
 		&mut *tx,
 		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::All],
 		crate::database::lock_order::LockMode::Update,
-		true,
-		|update| {
-			update
-				.value(Alias::new("control"), "CANCELLED")
-				.value(
-					Alias::new("control_source"),
-					aidash_domain::entities::ControlSource::System.as_str(),
-				)
-				.value_expr(
-					Alias::new("control_revision"),
-					Expr::col("control_revision").add(Expr::value(1_i64)),
-				)
-				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		|runs| {
+			runs.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 				.and_where(
 					Expr::col("task_id").in_subquery(
 						Query::select()
@@ -266,8 +253,31 @@ pub(crate) async fn cancel_open(
 				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 				.and_where(Expr::col("control").ne("CANCELLED"));
 		},
+		|update| {
+			update
+				.value(Alias::new("control"), "CANCELLED")
+				.value(
+					Alias::new("control_source"),
+					aidash_domain::entities::ControlSource::System.as_str(),
+				)
+				.value_expr(
+					Alias::new("control_revision"),
+					Expr::col("control_revision").add(Expr::value(1_i64)),
+				)
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp());
+		},
 	)
 	.await?;
+	for run in cancelled {
+		crate::apps::execution::repositories::interventions::transition(
+			tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
+	}
 	Ok(())
 }
 

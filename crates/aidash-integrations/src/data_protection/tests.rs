@@ -95,7 +95,7 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		instructions: "Answer".into(),
 		context: json!({"history":[]}).into(),
 		tools: vec![],
-		max_output_tokens: 32,
+		max_output_tokens: Some(32),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -104,9 +104,7 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	for level in [
 		Level::NoTraining,
@@ -264,7 +262,7 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 		instructions: "Answer".into(),
 		context: json!({"history":[]}).into(),
 		tools: vec![],
-		max_output_tokens: 32,
+		max_output_tokens: Some(32),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -273,9 +271,7 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	provider.infer(request.clone(), &NoProgress).await.unwrap();
 	for level in [

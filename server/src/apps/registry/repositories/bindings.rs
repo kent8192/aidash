@@ -166,7 +166,7 @@ pub(crate) async fn snapshot_mode_with_embeddings(
 )> {
 	// Discover the binding closure without taking Registry locks, then lock
 	// every referenced Registry (1300) key (plus any Tenant embedding refs) in
-	// ascending "{id}@{version}" order and verify none changed (ADR 0231).
+	// ascending "{id}@{version}" order and verify none changed (ADR 0256).
 	let (snapshot, discovered) = {
 		let mut definitions = DiscoveringScope {
 			tx,
@@ -308,31 +308,74 @@ pub(crate) async fn installation_executor(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	projection: &Projection,
 ) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::{
 		core::exception::Error as FrameworkError,
 		query::{Alias, ColumnRef, Expr, ExprTrait, Query},
 	};
-	crate::database::lock_order::advisory_xact_shared(
+	lock_order::advisory_xact_shared(
 		tx,
-		crate::database::lock_order::LockResource::AdvisoryDistribution,
-		crate::database::lock_order::LockKey::Int(74_003_201),
+		LockResource::AdvisoryDistribution,
+		LockKey::Int(74_003_201),
 		vec![Expr::value(74_003_201_i64).into()],
 	)
 	.await?;
 	if projection.contract != 1 {
 		return Err(Error::Forbidden);
 	}
+	// A published revision never changes, so it names the approval before either
+	// row is locked. The approval ranks before the installation (ADR 0256), and
+	// a closure with several installed entries reaches later approvals late.
+	let row = InstalledRevision::objects()
+		.filter(
+			InstalledRevision::field_key()
+				.eq(key(&(&projection.installation, projection.revision))),
+		)
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	let revision: Revision = serde_json::from_value(row.document.0)?;
+	let approval = vec![LockKey::Text(format!(
+		"{}:{}@{}",
+		projection.tenant, revision.entry.id, revision.entry.version
+	))];
+	let behavior = lock_order::late_in(tx, LockResource::AuthorizationCatalog, &approval).await?;
+	let approved = lock_order::query_all(
+		tx,
+		LockResource::AuthorizationCatalog,
+		approval,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(AuthorizationCatalog::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(&projection.tenant)))
+			.and_where(Expr::col("entry_id").eq(Expr::value(&revision.entry.id)))
+			.and_where(Expr::col("entry_version").eq(Expr::value(&revision.entry.version)))
+			.and_where(Expr::col("enabled").eq(true))
+			.order_by(Alias::new("node"), reinhardt::query::Order::Asc)
+			.to_owned(),
+		None,
+		None,
+	)
+	.await?;
+	if approved.is_empty() {
+		return Err(Error::Forbidden);
+	}
 	// Validation is read-only. Shared row leases fence activation changes while
 	// allowing a Host operation's inherited transaction to recheck the same
 	// installed definition without waiting on its own outer authority lease.
-	let row: InstalledPackage = crate::database::lock_order::queries::query_optional_model(
+	let installation = vec![LockKey::Text(projection.installation.clone())];
+	let behavior =
+		lock_order::late_in(tx, LockResource::MarketplaceInstallations, &installation).await?;
+	let row: InstalledPackage = lock_order::queries::query_optional_model(
 		tx,
-		crate::database::lock_order::LockResource::MarketplaceInstallations,
-		vec![crate::database::lock_order::LockKey::Text(
-			projection.installation.clone(),
-		)],
-		crate::database::lock_order::LockMode::Share,
-		None,
+		LockResource::MarketplaceInstallations,
+		installation,
+		LockMode::Share,
+		behavior,
 		Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(InstalledPackage::table_name()))
@@ -345,40 +388,6 @@ pub(crate) async fn installation_executor(
 	if installed.tenant != projection.tenant
 		|| installed.active_revision != Some(projection.revision)
 	{
-		return Err(Error::Forbidden);
-	}
-	let row = InstalledRevision::objects()
-		.filter(
-			InstalledRevision::field_key()
-				.eq(key(&(&projection.installation, projection.revision))),
-		)
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
-	let revision: Revision = serde_json::from_value(row.document.0)?;
-	let approved = crate::database::lock_order::query_optional(
-		tx,
-		crate::database::lock_order::LockResource::AuthorizationCatalog,
-		vec![crate::database::lock_order::LockKey::Text(format!(
-			"{}:{}@{}",
-			projection.tenant, revision.entry.id, revision.entry.version
-		))],
-		crate::database::lock_order::LockMode::Share,
-		None,
-		Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new(AuthorizationCatalog::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(&projection.tenant)))
-			.and_where(Expr::col("entry_id").eq(Expr::value(&revision.entry.id)))
-			.and_where(Expr::col("entry_version").eq(Expr::value(&revision.entry.version)))
-			.and_where(Expr::col("enabled").eq(true))
-			.to_owned(),
-		None,
-	)
-	.await?;
-	if approved.is_none() {
 		return Err(Error::Forbidden);
 	}
 	Ok(())
@@ -469,10 +478,12 @@ pub(crate) async fn check_task_model(
 				result => result,
 			}
 		}
-		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
-			reasons: vec!["The current authority cannot use this model".into()],
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::AuthorityRefused(_)) => {
+			Err(TaskModelUnusable {
+				reasons: vec!["The current authority cannot use this model".into()],
+			}
+			.into())
 		}
-		.into()),
 		Err(error) => Err(error),
 	}
 }
@@ -580,7 +591,9 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = if optional_tool(&snapshot.agent, &definition.identity) {
+		let current = if optional_tool(&snapshot.agent, &definition.identity)
+			|| aidash_application::registry::system::switchable(&definition.definition)
+		{
 			// Pin readable metadata before the first Catalog Approval. Dispatch
 			// still requires the ordinary approval on each use.
 			crate::authorization::catalog::readable(access, &reference).await

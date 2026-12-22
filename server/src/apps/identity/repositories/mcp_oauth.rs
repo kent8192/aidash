@@ -462,7 +462,9 @@ pub(crate) enum TokenError {
 impl From<Error> for TokenError {
 	fn from(error: Error) -> Self {
 		match error {
-			Error::Unauthorized | Error::Forbidden => Self::InvalidGrant,
+			Error::Unauthorized | Error::Forbidden | Error::ForbiddenBecause(_) => {
+				Self::InvalidGrant
+			}
 			other => Self::Server(other),
 		}
 	}

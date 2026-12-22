@@ -70,12 +70,13 @@ fn domain(row: RequestRow) -> Result<Request> {
 	})
 }
 
-/// Serializes create for one Tenant so the unique open request cannot race.
+/// Serializes create for one Tenant so the unique open request cannot race. Its caller
+/// drafts from documents it has locked already, so a busy key refuses it (ADR 0256 §1.8).
 pub(crate) async fn lock(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<()> {
-	lock_order::advisory_xact(
+	lock_order::queries::advisory_xact_late(
 		&mut **tx,
 		LockResource::AdvisoryCatalogRequest,
 		LockKey::Text(tenant.to_owned()),
@@ -206,6 +207,27 @@ pub(crate) async fn mine(
 		.order_by(Alias::new("id"), Order::Desc)
 		.offset(offset)
 		.limit(limit)
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_as(&query)
+		.fetch_all(&mut **tx)
+		.await?
+		.into_iter()
+		.map(domain)
+		.collect()
+}
+
+/// Exact requests previously read on this Node, including final decisions.
+/// Read Recheck needs neither the pending filter nor a write lock.
+pub(crate) async fn recorded(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &NodeName,
+	ids: &std::collections::BTreeSet<uuid::Uuid>,
+) -> Result<Vec<Request>> {
+	let query = select_request()
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("node").eq(node.as_str().to_owned()))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query_as(&query)
 		.fetch_all(&mut **tx)

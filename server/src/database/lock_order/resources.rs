@@ -1,4 +1,4 @@
-//! ADR 0231. Explicit linear extension of the wait graph. Atomic gate trigger is
+//! ADR 0256. Explicit linear extension of the wait graph. Atomic gate trigger is
 //! NOWAIT-only. Event FK checks use Tenants, NodeNames and Threads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Rank(pub u16);
@@ -44,6 +44,8 @@ resources! {
 	NodeDeletions = 210 => "node_deletions",
 	TenantDeletions = 220 => "tenant_deletions",
 	CellNodeCopies = 230 => "cell_node_copies",
+	CellHomeRevisions = 232 => "cell_home_revisions",
+	CellDirectoryCells = 234 => "cell_directory_cells",
 	NodeCancellationJobs = 240 => "node_cancellation_jobs",
 	TenantExecutionSettings = 250 => "tenant_execution_settings",
 	TenantEmbeddingSettings = 260 => "tenant_embedding_settings",
@@ -56,7 +58,6 @@ resources! {
 	AdvisorySiteSignin = 330 => "@site_signin hash(key,1183001)",
 	AdvisoryInvitation = 340 => "@invitation hash(tenant,23800239)",
 	AdvisoryApprovalPreference = 350 => "@approval_preference hash(owner,408001)",
-	AdvisoryCatalogRequest = 370 => "@catalog_request catalog-approval-requests:{tenant}",
 	AdvisoryProviderAuthorization = 380 => "@provider_authorization 71003258",
 	AdvisoryProviderCredential = 390 => "@provider_credential hash(tenant,71003236)",
 	AdvisoryPlanPending = 400 => "@plan_pending 159002",
@@ -150,10 +151,14 @@ resources! {
 	MarketplaceRevisions = 1270 => "marketplace_revisions",
 	MarketplaceProvenance = 1280 => "marketplace_provenance",
 	MarketplacePluginRecalls = 1290 => "marketplace_plugin_recalls",
+	MarketplacePlaybookRecalls = 1295 => "marketplace_playbook_recalls",
 	Registry = 1300 => "registry",
 	RegistryRequests = 1310 => "registry_requests",
 	RegistryAgentModelRefs = 1320 => "registry_agent_model_refs",
 	RegistryAgentResourceRefs = 1330 => "registry_agent_resource_refs",
+	RegistryMemoryRoleRefs = 1335 => "registry_memory_role_refs",
+	// A request is written after the review that read its Registry closure.
+	AdvisoryCatalogRequest = 1338 => "@catalog_request catalog-approval-requests:{tenant}",
 	CatalogApprovalRequests = 1340 => "catalog_approval_requests",
 	AgentDrafts = 1350 => "agent_drafts",
 	AgentDraftRegistrations = 1360 => "agent_draft_registrations",
@@ -181,6 +186,7 @@ resources! {
 	DutyTicks = 1590 => "duty_ticks",
 	DutyTriggers = 1600 => "duty_triggers",
 	DutyEvents = 1610 => "duty_events",
+	DutyDeliveries = 1615 => "duty_deliveries",
 	DutyDelayedEvents = 1620 => "duty_delayed_events",
 	DutyWebhookSecretDeletions = 1630 => "duty_webhook_secret_deletions",
 	DutyBookings = 1640 => "duty_bookings",
@@ -191,7 +197,9 @@ resources! {
 	Tasks = 1690 => "tasks",
 	TaskDependencies = 1700 => "task_dependencies",
 	TaskPlanRevisions = 1710 => "task_plan_revisions",
+	AdvisoryRunRevocation = 1715 => "@run_revocation (2101001, hash(run))",
 	TaskExecutions = 1720 => "task_executions",
+	Stints = 1725 => "stints",
 	Subnodes = 1730 => "subnodes",
 	SubnodeMembers = 1740 => "subnode_members",
 	SubnodeLimits = 1750 => "subnode_limits",
@@ -201,6 +209,7 @@ resources! {
 	SubnodeJournalEvents = 1790 => "subnode_journal_events",
 	SettleRequests = 1800 => "settle_requests",
 	CardEffects = 1810 => "card_effects",
+	RunInterventions = 1815 => "run_interventions",
 	CardInterventionRequests = 1820 => "card_intervention_requests",
 	CardJudgeRequests = 1830 => "card_judge_requests",
 	RunLeases = 1840 => "run_leases",
@@ -210,6 +219,7 @@ resources! {
 	RunTaskSnapshots = 1880 => "run_task_snapshots",
 	RunPlanConnections = 1890 => "run_plan_connections",
 	RunProviderCredentials = 1900 => "run_provider_credentials",
+	RunContextJournals = 1905 => "run_context_journals",
 	RunContextEvents = 1910 => "run_context_events",
 	AdvisorySafetyStop = 1920 => "@safety_stop hash(tenant/caller,485001)",
 	RunSafetyStops = 1930 => "run_safety_stops",
@@ -220,13 +230,14 @@ resources! {
 	MessageFileVersions = 1980 => "message_file_versions",
 	Conversations = 1990 => "conversations",
 	Inbox = 2000 => "inbox",
+	ExternalAgentProfiles = 2005 => "external_agent_profiles",
 	HumanRequests = 2010 => "human_requests",
 	Delegations = 2020 => "delegations",
 	UrlIntents = 2030 => "url_intents",
 	AdvisoryRunInput = 2035 => "@run_input hash(aidash:thread-audience:{thread},71500221)",
-	AdvisoryUploadQuota = 2040 => "@upload_quota core-upload-quota:{tenant}",
 	AdvisoryCapabilityObject = 2050 => "@capability_object core-object:{id}",
 	AdvisoryBlob = 2060 => "@blob core-blob:{tenant}:{digest}",
+	AdvisoryUploadQuota = 2065 => "@upload_quota core-upload-quota:{tenant}",
 	AdvisoryTransfer = 2070 => "@transfer storage-id",
 	AdvisoryConversion = 2080 => "@conversion core-transfer-conversion:{tenant}",
 	AdvisoryExtraction = 2090 => "@extraction page-images:{id}[:key]",
@@ -241,8 +252,13 @@ resources! {
 	ScratchSpaceHeartbeats = 2180 => "scratch_space_heartbeats",
 	ExecutionTaskPods = 2190 => "execution_task_pods",
 	ExecutionTaskLayers = 2200 => "execution_task_layers",
+	ExecutionTaskLayerSources = 2205 => "execution_task_layer_sources",
 	ExecutionTaskLayerCommands = 2210 => "execution_task_layer_commands",
 	ExecutionLayerCheckpoints = 2220 => "execution_layer_checkpoints",
+	// The claimed command of a Checkpoint Tree is locked after its Layer. Only its
+	// Materializer and that Materializer's heartbeat write it, and no other
+	// command kind has a claim, so it is a resource of its own.
+	MaterializeClaims = 2225 => "@materialize_claims claimed rows of execution_task_layer_commands",
 	ExecutionLayerCaptures = 2230 => "execution_layer_captures",
 	ExecutionLayerStintEnds = 2240 => "execution_layer_stint_ends",
 	ExecutionSpaceBaseVersions = 2250 => "execution_space_base_versions",
@@ -250,10 +266,12 @@ resources! {
 	ExecutionTaskCapacityWaits = 2270 => "execution_task_capacity_waits",
 	RunnerAllocationJournals = 2280 => "runner_allocation_journals",
 	CoreCapacityLimits = 2290 => "core_capacity_limits",
+	CoreBlobDeletions = 2292 => "core_blob_deletions",
+	CoreBlobUploads = 2295 => "core_blob_uploads",
 	CoreQuotas = 2300 => "core_quotas",
 	CoreObjects = 2310 => "core_objects",
 	CoreBlobs = 2320 => "core_blobs",
-	CoreBlobUploads = 2330 => "core_blob_uploads",
+	CoreBlobReferences = 2335 => "core_blob_references",
 	CoreTusUploads = 2340 => "core_tus_uploads",
 	CoreTusUploadParts = 2350 => "core_tus_upload_parts",
 	CoreRecords = 2360 => "core_records",
@@ -280,7 +298,17 @@ resources! {
 	DriveSnapshotPins = 2570 => "drive_snapshot_pins",
 	DriveReadDependencies = 2580 => "drive_read_dependencies",
 	DriveRunReads = 2590 => "drive_run_reads",
+	AdvisoryDriveDeletion = 2595 => "@drive_deletion hash(drive-deletion:{drive},0)",
 	DriveTrash = 2600 => "drive_trash",
+	WorkspaceDeliverableLineageEvents = 2601 => "workspace_deliverable_lineage_events",
+	Collections = 2602 => "collections",
+	CollectionRules = 2603 => "collection_rules",
+	CollectionRecords = 2604 => "collection_records",
+	CollectionRecordVersions = 2605 => "collection_record_versions",
+	CollectionUniqueValues = 2606 => "collection_unique_values",
+	AppNotifications = 2607 => "app_notifications",
+	AppReadAudit = 2608 => "app_read_audit",
+	AppRunReads = 2609 => "app_run_reads",
 	AdvisoryMemoryModel = 2610 => "@memory_model bank-prefix-xor-1250015",
 	AdvisoryPaidAdmission = 2620 => "@paid_admission hash(tenant/key,1267001)",
 	AdvisoryLegacyReembedding = 2630 => "@legacy_reembedding hash(tenant,1019022)",
@@ -312,14 +340,34 @@ resources! {
 	MemoryRemoteReads = 2880 => "memory_remote_reads",
 	MemoryReceiverCaches = 2890 => "memory_receiver_caches",
 	MemoryHistory = 2900 => "memory_history",
+	MemorySynonyms = 2905 => "memory_synonyms",
 	MemoryDependencies = 2910 => "memory_dependencies",
+	// A reader keeps a document only against its deletion. `FOR KEY SHARE` does not
+	// conflict with the lock of a writer, so it is a resource of its own.
+	MemoryDocumentReaders = 2911 => "@memory_document_readers key share of memory_documents",
+	MemoryDocumentVersions = 2912 => "memory_document_versions",
+	MemoryDocumentSources = 2913 => "memory_document_sources",
+	MemorySources = 2914 => "memory_sources",
+	MemorySharingGrants = 2915 => "memory_sharing_grants",
+	AdvisoryMemoryTopic = 2916 => "@memory_topic hash([tenant,scope,path],1976)",
+	AdvisoryMemoryIndex = 2917 => "@memory_index hash([tenant,scope,\"\"],1976)",
+	MemoryDocuments = 2918 => "memory_documents",
+	MemoryAmendments = 2919 => "memory_amendments",
 	MemoryCandidates = 2920 => "memory_candidates",
+	MemoryRevocationFences = 2921 => "memory_revocation_fences",
+	MemoryDistilledCandidates = 2922 => "memory_distilled_candidates",
+	MemoryDistilledCandidateSources = 2923 => "memory_distilled_candidate_sources",
+	MemoryDocumentReads = 2924 => "memory_document_reads",
+	MemoryRemoteDocumentReads = 2925 => "memory_remote_document_reads",
 	MemoryCandidateReviews = 2930 => "memory_candidate_reviews",
 	MemoryLearningDiscovery = 2940 => "memory_learning_discovery",
 	MemoryLearningEnrollments = 2950 => "memory_learning_enrollments",
+	MemoryDreamingRoutes = 2952 => "memory_dreaming_routes",
+	MemoryDreamingUsage = 2954 => "memory_dreaming_usage",
 	MemoryModelOperations = 2960 => "memory_model_operations",
 	MemoryModelAttempts = 2970 => "memory_model_attempts",
 	MemoryPurgeJobs = 2980 => "memory_purge_jobs",
+	MemoryClosingPrefixes = 2985 => "memory_closing_prefixes",
 	SemanticHistory = 2990 => "semantic_history",
 	SemanticImageLedgers = 3000 => "semantic_image_ledgers",
 	SemanticImagePublications = 3010 => "semantic_image_publications",
@@ -332,6 +380,8 @@ resources! {
 	GenerationPolicies = 3080 => "generation_policies",
 	GenerationPolicyHistory = 3090 => "generation_policy_history",
 	Budgets = 3100 => "budgets",
+	BudgetSpend = 3102 => "budget_spend",
+	BudgetLineage = 3104 => "budget_lineage",
 	GenerationBudgets = 3110 => "generation_budgets",
 	GenerationRequests = 3120 => "generation_requests",
 	GenerationRemoteIntents = 3130 => "generation_remote_intents",
@@ -351,6 +401,10 @@ resources! {
 	DecisionEvidence = 3270 => "decision_evidence",
 	ContextCompactionAttempts = 3280 => "context_compaction_attempts",
 	DependencyOutages = 3290 => "dependency_outages",
+	ExternalAgentProfileWaits = 3295 => "external_agent_profile_waits",
+	ExternalAgentAimdSignals = 3297 => "external_agent_aimd_signals",
+	ExecutionTaskSettlements = 3292 => "execution_task_settlements",
+	ExecutionExternalEffectAcknowledgements = 3294 => "execution_external_effect_acknowledgements",
 	ExternalAgentExchanges = 3300 => "external_agent_exchanges",
 	RemoteConnectionCalls = 3310 => "remote_connection_calls",
 	BudgetNotices = 3320 => "budget_notices",
@@ -372,8 +426,32 @@ resources! {
 	DemoDataLoads = 3480 => "demo_data_loads",
 	Events = 3490 => "events",
 	RunInboxHeads = 3500 => "run_inbox_heads",
+	ConductorRequestLedgers = 3505 => "conductor_request_ledgers",
 	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence",
 	AdvisoryAuthorizationDecision = 3520 => "@authorization_decision 71003202,hashtext(tenant)",
 	AuthorizationDecisions = 3530 => "authorization_decisions",
 	AuthorizationDecisionCounts = 3540 => "authorization_decision_counts",
+	ExtensionTables = 3550 => "@extension_tables table name",
+}
+
+impl LockResource {
+	/// The resource and key of all rows of a table known only by its name, as
+	/// the purges know theirs. Tables that a build adds to Community's share one
+	/// resource after every other one and are told apart by their name.
+	pub fn whole_table(table: &str) -> Option<(Self, super::LockKey)> {
+		if let Some(resource) = Self::from_table(table) {
+			return Some((resource, super::LockKey::All));
+		}
+		crate::bootstrap::build::current()
+			.extension
+			.tables()
+			.iter()
+			.any(|extra| extra.name == table)
+			.then(|| {
+				(
+					Self::ExtensionTables,
+					super::LockKey::Text(table.to_owned()),
+				)
+			})
+	}
 }

@@ -8,7 +8,6 @@ use aidash_server::{
 	store::Store,
 };
 use chrono::Utc;
-use reinhardt::db::orm::Model;
 use reinhardt::query::{Alias, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 use rstest::rstest;
 use serde_json::json;

@@ -13,16 +13,13 @@ ALTER TABLE public.run_leases
         REFERENCES public.task_executions (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,
     ADD CONSTRAINT run_leases_until_finite CHECK (isfinite(until));
 ALTER TABLE public.run_leases ADD CONSTRAINT run_leases_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name);
-CREATE INDEX run_leases_until_idx ON public.run_leases (until);
 ALTER TABLE public.run_leases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.run_leases FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.run_leases AS PERMISSIVE FOR ALL TO PUBLIC
     USING ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()))
     WITH CHECK ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()));
 
-INSERT INTO public.run_leases (run_id, tenant, owner, until)
-SELECT id, tenant, lease_owner, lease_until FROM public.task_executions
-WHERE lease_owner IS NOT NULL AND lease_until IS NOT NULL;
+INSERT INTO "public"."run_leases" ("run_id", "tenant", "owner", "until") SELECT "id", "tenant", "lease_owner", "lease_until" FROM "public"."task_executions" WHERE "lease_owner" IS NOT NULL AND "lease_until" IS NOT NULL;
 
 ALTER TABLE public.task_executions DROP CONSTRAINT task_executions_lease;
 

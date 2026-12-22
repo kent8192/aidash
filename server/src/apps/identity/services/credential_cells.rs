@@ -286,7 +286,7 @@ impl<'a> Routes<'a> {
 				error
 			}
 		};
-		// Lock Tenants (160) before NodeNames (170) to match ADR 0231.
+		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
 		let row = crate::database::lock_order::query_one(
 			&mut *directory,
 			crate::database::lock_order::LockResource::Tenants,

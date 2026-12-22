@@ -111,12 +111,15 @@ impl Run {
 			.column(Alias::new("id"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(worker_lease(id, worker));
+		// An operation that checked its Subnode first reaches the Run late.
+		let keys = vec![LockKey::Uuid(id)];
+		let behavior = lock_order::late_in(tx, LockResource::TaskExecutions, &keys).await?;
 		Ok(lock_order::query_optional(
 			tx,
 			LockResource::TaskExecutions,
-			vec![LockKey::Uuid(id)],
+			keys,
 			LockMode::NoKeyUpdate,
-			None,
+			behavior,
 			query,
 			None,
 		)
