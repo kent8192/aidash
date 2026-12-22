@@ -1,5 +1,5 @@
 //! Immutable Task Settlement records, subject-coupled dispositions, and
-//! live resume-time authorization tokens (ADR 0238, #1621, #1952).
+//! live resume-time authorization tokens (ADR 0253, #1621, #1952).
 
 use super::{
 	failure::{BoundaryFailure, RetryClass},
@@ -159,6 +159,108 @@ impl From<NonEmptyReason> for String {
 	}
 }
 
+/// Digest of everything a Goal verdict was judged against: the Goal revision,
+/// the attempt, the evidence set and the submitted content. A separate type
+/// keeps it apart from the content digest of a Deliverable.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct EvidenceFingerprint(Sha256Digest);
+
+impl EvidenceFingerprint {
+	pub fn new(digest: Sha256Digest) -> Self {
+		Self(digest)
+	}
+
+	pub fn as_digest(&self) -> &Sha256Digest {
+		&self.0
+	}
+}
+
+/// Reference to the Goal verdict that was *adopted* for one attempt and one
+/// Goal revision. A recorded verdict that nobody adopted yet has no such
+/// reference, and the settlement transaction checks the adoption again.
+///
+/// A Message ID, or any other bare UUID, is not a verdict reference:
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::RunDisposition;
+/// let completion_message_id = uuid::Uuid::nil();
+/// let _ = RunDisposition::GoalImpossible { verdict_ref: completion_message_id };
+/// ```
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::QueueItemDisposition;
+/// let completion_message_id = uuid::Uuid::nil();
+/// let _ = QueueItemDisposition::Completed { verdict_ref: Some(completion_message_id) };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "AdoptedVerdictRefWire")]
+pub struct AdoptedVerdictRef {
+	verdict_id: Uuid,
+	attempt_id: AttemptId,
+	goal_revision: u64,
+	evidence_fingerprint: EvidenceFingerprint,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AdoptedVerdictRefWire {
+	verdict_id: Uuid,
+	attempt_id: AttemptId,
+	goal_revision: u64,
+	evidence_fingerprint: EvidenceFingerprint,
+}
+
+impl TryFrom<AdoptedVerdictRefWire> for AdoptedVerdictRef {
+	type Error = Error;
+
+	fn try_from(wire: AdoptedVerdictRefWire) -> Result<Self> {
+		Self::new(
+			wire.verdict_id,
+			wire.attempt_id,
+			wire.goal_revision,
+			wire.evidence_fingerprint,
+		)
+	}
+}
+
+impl AdoptedVerdictRef {
+	pub fn new(
+		verdict_id: Uuid,
+		attempt_id: AttemptId,
+		goal_revision: u64,
+		evidence_fingerprint: EvidenceFingerprint,
+	) -> Result<Self> {
+		if verdict_id.is_nil() {
+			return Err(Error::Invalid(
+				"Adopted verdict reference requires a verdict ID".into(),
+			));
+		}
+		Ok(Self {
+			verdict_id,
+			attempt_id,
+			goal_revision,
+			evidence_fingerprint,
+		})
+	}
+
+	pub fn verdict_id(&self) -> Uuid {
+		self.verdict_id
+	}
+
+	pub fn attempt_id(&self) -> AttemptId {
+		self.attempt_id
+	}
+
+	pub fn goal_revision(&self) -> u64 {
+		self.goal_revision
+	}
+
+	pub fn evidence_fingerprint(&self) -> &EvidenceFingerprint {
+		&self.evidence_fingerprint
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CancelReason {
@@ -179,16 +281,37 @@ pub enum PreStartTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum RunDisposition {
-	Completed { verdict_ref: Option<Uuid> },
-	CouldNot { reason: NonEmptyReason },
-	GoalImpossible { verdict_ref: Uuid },
+	Completed {
+		verdict_ref: Option<AdoptedVerdictRef>,
+	},
+	CouldNot {
+		reason: NonEmptyReason,
+	},
+	GoalImpossible {
+		verdict_ref: AdoptedVerdictRef,
+	},
 	BudgetStop,
-	Cancelled { reason: CancelReason },
-	OrphanedWork { reason: NonEmptyReason },
-	Failed { failure: BoundaryFailure },
+	Cancelled {
+		reason: CancelReason,
+	},
+	OrphanedWork {
+		reason: NonEmptyReason,
+	},
+	Failed {
+		failure: BoundaryFailure,
+	},
 }
 
 impl RunDisposition {
+	/// The adopted verdict this disposition rests on, when a judge decided it.
+	pub fn verdict_ref(&self) -> Option<&AdoptedVerdictRef> {
+		match self {
+			Self::Completed { verdict_ref } => verdict_ref.as_ref(),
+			Self::GoalImpossible { verdict_ref } => Some(verdict_ref),
+			_ => None,
+		}
+	}
+
 	pub fn retry_class(&self) -> RetryClass {
 		match self {
 			Self::Completed { .. } | Self::Cancelled { .. } => RetryClass::Never,
@@ -204,14 +327,33 @@ impl RunDisposition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum QueueItemDisposition {
-	Completed { verdict_ref: Option<Uuid> },
-	CouldNot { reason: NonEmptyReason },
-	GoalImpossible { verdict_ref: Uuid },
-	Cancelled { reason: CancelReason },
-	Failed { failure: BoundaryFailure },
+	Completed {
+		verdict_ref: Option<AdoptedVerdictRef>,
+	},
+	CouldNot {
+		reason: NonEmptyReason,
+	},
+	GoalImpossible {
+		verdict_ref: AdoptedVerdictRef,
+	},
+	Cancelled {
+		reason: CancelReason,
+	},
+	Failed {
+		failure: BoundaryFailure,
+	},
 }
 
 impl QueueItemDisposition {
+	/// The adopted verdict this disposition rests on, when a judge decided it.
+	pub fn verdict_ref(&self) -> Option<&AdoptedVerdictRef> {
+		match self {
+			Self::Completed { verdict_ref } => verdict_ref.as_ref(),
+			Self::GoalImpossible { verdict_ref } => Some(verdict_ref),
+			_ => None,
+		}
+	}
+
 	pub fn retry_class(&self) -> RetryClass {
 		match self {
 			Self::Completed { .. } | Self::Cancelled { .. } => RetryClass::Never,
@@ -243,7 +385,7 @@ impl PreStartDisposition {
 /// Subject-coupled terminal outcome.
 ///
 /// Pairing a pre-start termination with a run-only disposition such as
-/// `GoalImpossible` fails to compile:
+/// `BudgetStop` fails to compile:
 ///
 /// ```compile_fail
 /// use aidash_domain::settlement::{
@@ -253,7 +395,7 @@ impl PreStartDisposition {
 ///
 /// let _ = SettlementOutcome::PreStartTermination {
 ///     target: PreStartTarget::Task { task_id: Uuid::nil() },
-///     disposition: RunDisposition::GoalImpossible { verdict_ref: Uuid::nil() },
+///     disposition: RunDisposition::BudgetStop,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -299,6 +441,14 @@ impl SettlementOutcome {
 		)
 	}
 
+	pub fn verdict_ref(&self) -> Option<&AdoptedVerdictRef> {
+		match self {
+			Self::RunAttempt { disposition, .. } => disposition.verdict_ref(),
+			Self::QueueItemAttempt { disposition, .. } => disposition.verdict_ref(),
+			Self::PreStartTermination { .. } => None,
+		}
+	}
+
 	pub fn attempt_id(&self) -> Option<AttemptId> {
 		match self {
 			Self::RunAttempt { attempt_id, .. } | Self::QueueItemAttempt { attempt_id, .. } => {
@@ -341,23 +491,53 @@ pub struct AbandonedChildRecord {
 /// Immutable terminal settlement record.
 ///
 /// Fields are private so callers must validate invariants via
-/// [`SettlementRecord::new`]:
+/// [`SettlementRecord::new`]. Deserialization runs the same constructor, so a
+/// stored row or a peer payload cannot carry an invalid record either:
 ///
 /// ```compile_fail
 /// use aidash_domain::settlement::SettlementRecord;
 /// let _ = SettlementRecord { id: todo!(), ..todo!() };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SettlementRecordWire")]
 pub struct SettlementRecord {
 	id: SettlementId,
 	outcome: SettlementOutcome,
 	produced_deliverables: Vec<ProducedDeliverable>,
 	abandoned_children: Vec<AbandonedChildRecord>,
 	unrecorded_calls: Vec<UnrecordedCallRecord>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	completion_message_id: Option<Uuid>,
 	settled_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SettlementRecordWire {
+	id: SettlementId,
+	outcome: SettlementOutcome,
+	produced_deliverables: Vec<ProducedDeliverable>,
+	abandoned_children: Vec<AbandonedChildRecord>,
+	unrecorded_calls: Vec<UnrecordedCallRecord>,
+	#[serde(default)]
+	completion_message_id: Option<Uuid>,
+	settled_at: DateTime<Utc>,
+}
+
+impl TryFrom<SettlementRecordWire> for SettlementRecord {
+	type Error = Error;
+
+	fn try_from(wire: SettlementRecordWire) -> Result<Self> {
+		Self::new(
+			wire.id,
+			wire.outcome,
+			wire.produced_deliverables,
+			wire.abandoned_children,
+			wire.unrecorded_calls,
+			wire.completion_message_id,
+			wire.settled_at,
+		)
+	}
 }
 
 impl SettlementRecord {
@@ -384,6 +564,13 @@ impl SettlementRecord {
 			}
 		}
 		let expected_attempt = outcome.attempt_id();
+		if let Some(verdict) = outcome.verdict_ref()
+			&& Some(verdict.attempt_id()) != expected_attempt
+		{
+			return Err(Error::Invalid(
+				"Adopted verdict must belong to the settled attempt".into(),
+			));
+		}
 		let mut seen_deliverables = BTreeSet::new();
 		for deliverable in &produced_deliverables {
 			if Some(deliverable.producer_attempt()) != expected_attempt {
@@ -488,7 +675,7 @@ impl SettlementRecord {
 }
 
 /// Terminal state derived from a [`SettlementOutcome`] inside a single
-/// [`TerminalTransition`] value (ADR 0238 Section 5.1).
+/// [`TerminalTransition`] value (ADR 0253 Section 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TerminalTargetState {
@@ -507,7 +694,7 @@ pub enum TerminalTargetState {
 /// Single combined terminal transition value carrying both the derived
 /// terminal state and its immutable [`SettlementRecord`] payload so PR 2 can
 /// embed it into `RunSlot FSM`, Card Writer, and the single terminal
-/// persistence port (ADR 0238 Section 5.1).
+/// persistence port (ADR 0253 Section 5.1).
 ///
 /// Fields are private so a terminal state cannot be constructed without a
 /// matching [`SettlementRecord`]:
@@ -516,8 +703,16 @@ pub enum TerminalTargetState {
 /// use aidash_domain::settlement::TerminalTransition;
 /// let _ = TerminalTransition { next_state: todo!(), settlement: todo!() };
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+///
+/// It is not a wire type. Reading one back could pair a record with a state it
+/// does not lead to, so only the record is read and the state derived again:
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::TerminalTransition;
+/// fn wire<T: serde::de::DeserializeOwned>() {}
+/// wire::<TerminalTransition>();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TerminalTransition {
 	next_state: TerminalTargetState,
 	settlement: SettlementRecord,

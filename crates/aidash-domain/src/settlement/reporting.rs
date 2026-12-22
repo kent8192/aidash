@@ -1,5 +1,5 @@
 //! Viewer-scoped pure status rollups shared by Conductor, Kanban, and
-//! ADR 0227 App API / Reports (#1868, #1902, ADR 0238).
+//! the App API / Reports of ADR 0247 and 0248 (#1868, #1902, ADR 0253).
 
 use super::{
 	failure::RetryClass,

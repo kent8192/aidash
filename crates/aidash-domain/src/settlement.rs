@@ -1,6 +1,6 @@
 //! Canonical domain core for Task Settlement, nested Boundary Failures,
 //! generation-time Deliverable lineage, deadlock-free Pilot Gate admission,
-//! and viewer-scoped status rollups (ADR 0238, #2075).
+//! and viewer-scoped status rollups (ADR 0253, #2075).
 
 pub mod failure;
 pub mod lineage;
@@ -24,15 +24,19 @@ pub use lineage::{
 	WaiverOperation,
 };
 pub use pilot::{
-	ConsumerReceipt, DispatchRole, PilotClearance, PilotGateConfig, PilotInterventionReason,
-	PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput, UnverifiableReason,
-	VerificationAuthority, evaluate_queue_admission,
+	ActiveGateInput, AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator,
+	GateOperatorKind, GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis,
+	PilotDelivery, PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent,
+	PilotGateInput, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
+	QueueAdmissionDecision, QueueAdmissionInput, QueueConditions, QueueId, UnverifiableReason,
+	UnverifiableWindow, VerificationAuthority, evaluate_queue_admission,
 };
 pub use record::{
-	AbandonedChildRecord, AttemptId, AuthorizedResume, CancelReason, ExternalEffectAcknowledgement,
-	GoalChange, LiveResumeCheck, NonEmptyReason, PreStartDisposition, PreStartTarget,
-	QueueItemDisposition, ResumeDenied, RunDisposition, SettlementId, SettlementOutcome,
-	SettlementRecord, Sha256Digest, TerminalTargetState, TerminalTransition, UnrecordedCallRecord,
+	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,
+	EvidenceFingerprint, ExternalEffectAcknowledgement, GoalChange, LiveResumeCheck,
+	NonEmptyReason, PreStartDisposition, PreStartTarget, QueueItemDisposition, ResumeDenied,
+	RunDisposition, SettlementId, SettlementOutcome, SettlementRecord, Sha256Digest,
+	TerminalTargetState, TerminalTransition, UnrecordedCallRecord,
 };
 pub use reporting::{
 	CurrentWorkState, KanbanColumnCounts, QueueOutcomeCounts, ReportSnapshot, ScopedWorkProjection,

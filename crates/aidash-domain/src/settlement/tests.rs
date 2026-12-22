@@ -1,6 +1,7 @@
 use super::*;
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
+use rstest::rstest;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -89,9 +90,9 @@ fn boundary_failure_codes_stay_distinct_and_collapse_authority_outwardly() {
 	assert_eq!(auth.retry_class(), RetryClass::RequiresHuman);
 	let hidden =
 		auth.disclose_same_node_authorized(Some(Uuid::new_v4()), Some("secret".into()), false);
-	assert_eq!(hidden.public_code, "authority.denied");
-	assert!(hidden.same_node_failure.is_none());
-	assert!(hidden.scoped_detail.is_none());
+	assert_eq!(hidden.public_code(), "authority.denied");
+	assert!(hidden.same_node_failure().is_none());
+	assert!(hidden.scoped_detail().is_none());
 
 	let unknown = BoundaryFailure::UnknownProtocol {
 		boundary: ProtocolBoundary::Runner,
@@ -375,7 +376,7 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	// Scoped waiver clears task-b for Dispatch on del_a, without clearing ReuseDeliverable.
 	graph
 		.record_waiver(TaintWaiver {
-			taint_source_event_id: corr_event,
+			taint_id: TaintId::from_source_event(corr_event, del_a),
 			target: TaintTarget::Task {
 				task_id: "task-b".into(),
 			},
@@ -415,117 +416,446 @@ fn same_message_two_deliverables_taint_only_invalidated_output_and_ordinary_repl
 	);
 }
 
-#[test]
-fn pilot_gate_avoids_wave_deadlock_blocks_small_wave_bypass_and_escalates_finitely() {
-	let now = Utc::now();
-	let mut input = QueueAdmissionInput {
-		breaker_held: false,
-		config: PilotGateConfig {
-			bulk_threshold: 10,
-			max_repair_attempts: 2,
-			unverifiable_deadline_secs: 600,
-		},
-		cumulative_submitted_items: 948,
-		producer: "ocr-reader".into(),
-		consumer: "ocr-writer".into(),
-		tools_fingerprint: "tools-v1".into(),
-		destination: "drive/results".into(),
-		config_generation: 1,
-		verification: PilotVerificationOutcome::PendingPilot,
-		role: DispatchRole::PilotSample,
-	};
+/// One live gate situation, changed field by field to show what admission needs.
+struct GateCase {
+	queue: QueueId,
+	endpoints: PilotEndpoints,
+	config_generation: u64,
+	delivery: PilotDelivery,
+	submitted: u32,
+	role: DispatchRole,
+	conditions: QueueConditions,
+}
 
-	// Pilot and verifying consumer always pass even in a 948-item wave.
-	assert_eq!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::Admit(PilotClearance::PilotPath)
-	);
-	input.role = DispatchRole::PilotVerifierConsumer;
-	assert_eq!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::Admit(PilotClearance::PilotPath)
-	);
-
-	// Bulk items wait until pilot clears.
-	input.role = DispatchRole::BulkItem;
-	assert_eq!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::HoldWaitingForPilot {
-			wake_conductor_on_pilot_end: true,
+impl GateCase {
+	fn new() -> Self {
+		Self {
+			queue: QueueId::new("tenant-1", Uuid::from_u128(1), "ocr").unwrap(),
+			endpoints: PilotEndpoints::new("ocr-reader", "ocr-writer", "tools-v1", "drive/results")
+				.unwrap(),
+			config_generation: 1,
+			delivery: PilotDelivery {
+				item_id: "page-1".into(),
+				attempt_id: AttemptId::from_uuid(Uuid::from_u128(2)),
+				deliverable_id: DeliverableId::from_uuid(Uuid::from_u128(3)),
+				delivery_version: 1,
+				digest: sample_digest('c'),
+			},
+			submitted: 948,
+			role: DispatchRole::BulkItem,
+			conditions: QueueConditions::default(),
 		}
-	);
+	}
 
-	// Small waves stay admitted only while cumulative submissions remain <= threshold.
-	input.cumulative_submitted_items = 5;
-	assert!(matches!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::Admit(PilotClearance::WithinCumulativeThreshold { .. })
-	));
-	input.cumulative_submitted_items = 11;
-	assert!(matches!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::HoldWaitingForPilot { .. }
-	));
+	fn receipt(&self) -> ConsumerReceipt {
+		ConsumerReceipt::new(
+			PilotBinding {
+				route: PilotRoute {
+					queue: self.queue.clone(),
+					endpoints: self.endpoints.clone(),
+					config_generation: self.config_generation,
+				},
+				delivery: self.delivery.clone(),
+			},
+			VerificationAuthority::IntendedConsumerRole {
+				role: "ocr-writer".into(),
+			},
+			Utc::now(),
+		)
+		.unwrap()
+	}
 
-	// ConsumerReceipt clears bulk items for matching binding, and invalidates on config_generation bump.
-	let receipt = ConsumerReceipt::new(
-		DeliverableId::new(),
-		"ocr-reader",
-		"ocr-writer",
-		"tools-v1",
-		"drive/results",
-		1,
-		sample_digest('c'),
-		VerificationAuthority::IntendedConsumerRole {
-			role: "ocr-writer".into(),
-		},
-		now,
-	)
-	.unwrap();
-	input.verification = PilotVerificationOutcome::Verified {
-		receipt: receipt.clone(),
+	fn decide(&self, verification: &PilotVerificationOutcome) -> QueueAdmissionDecision {
+		evaluate_queue_admission(
+			&QueueAdmissionInput {
+				queue: &self.queue,
+				item_id: "page-2",
+				role: self.role,
+				conditions: self.conditions,
+				cumulative_submitted_items: self.submitted,
+				gate: Some(ActiveGateInput {
+					config: PilotGateConfig {
+						bulk_threshold: 10,
+						max_repair_attempts: 2,
+						unverifiable_deadline_secs: 600,
+					},
+					endpoints: &self.endpoints,
+					config_generation: self.config_generation,
+					delivery: Some(&self.delivery),
+					verification,
+				}),
+			},
+			Utc::now(),
+		)
+	}
+
+	fn basis(&self, verification: &PilotVerificationOutcome) -> Option<PilotClearanceBasis> {
+		match self.decide(verification) {
+			QueueAdmissionDecision::Admit(clearance) => Some(clearance.basis().clone()),
+			_ => None,
+		}
+	}
+}
+
+#[test]
+fn admission_orders_queue_holds_before_the_pilot_and_escalates_finitely() {
+	let pending = PilotVerificationOutcome::PendingPilot;
+	let mut case = GateCase::new();
+	for role in [
+		DispatchRole::PilotSample,
+		DispatchRole::PilotVerifierConsumer,
+	] {
+		case.role = role;
+		assert_eq!(case.basis(&pending), Some(PilotClearanceBasis::PilotPath));
+	}
+	// A Breaker Hold and a taint stop the sample too, and closing beats both.
+	case.role = DispatchRole::PilotSample;
+	case.conditions.item_tainted = true;
+	assert_eq!(case.decide(&pending), QueueAdmissionDecision::HeldByTaint);
+	case.conditions.breaker_held = true;
+	assert_eq!(case.decide(&pending), QueueAdmissionDecision::HeldByBreaker);
+	case.conditions.closed = true;
+	assert_eq!(case.decide(&pending), QueueAdmissionDecision::QueueClosed);
+
+	let mut case = GateCase::new();
+	let wait = QueueAdmissionDecision::HoldWaitingForPilot {
+		wake_conductor_on_pilot_end: true,
 	};
+	assert_eq!(case.decide(&pending), wait);
+	case.submitted = 11;
+	assert_eq!(case.decide(&pending), wait);
+	case.submitted = 10;
 	assert_eq!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::Admit(PilotClearance::Verified(receipt))
+		case.basis(&pending),
+		Some(PilotClearanceBasis::WithinCumulativeThreshold { threshold: 10 })
 	);
-	input.config_generation = 2;
-	assert!(matches!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::HoldWaitingForPilot { .. }
-	));
 
-	// RepairableFailure and Unverifiable both reach explicit Intervention finitely.
-	input.verification = PilotVerificationOutcome::RepairableFailure {
-		attempts: 2,
+	case.submitted = 948;
+	let failed = |attempts| PilotVerificationOutcome::RepairableFailure {
+		attempts,
 		reason: reason("Missing expected output file"),
 	};
 	assert_eq!(
-		evaluate_queue_admission(&input, now),
+		case.decide(&failed(1)),
+		QueueAdmissionDecision::HoldForPilotRepair {
+			attempt: 1,
+			max_attempts: 2,
+		}
+	);
+	assert_eq!(
+		case.decide(&failed(2)),
 		QueueAdmissionDecision::RequireIntervention {
 			reason: PilotInterventionReason::RepairBudgetExhausted,
 		}
 	);
-
-	let observed = now - Duration::seconds(601);
-	input.verification = PilotVerificationOutcome::Unverifiable {
-		attempts: 4,
-		first_observed_at: observed,
-		reason: UnverifiableReason::SilentNode,
-	};
+	let observed = Utc::now() - Duration::seconds(601);
 	assert_eq!(
-		evaluate_queue_admission(&input, now),
+		case.decide(&PilotVerificationOutcome::Unverifiable {
+			first_observed_at: observed,
+			deadline_at: observed + Duration::seconds(600),
+			reason: UnverifiableReason::SilentNode,
+		}),
 		QueueAdmissionDecision::RequireIntervention {
 			reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
 		}
 	);
+}
 
-	// BreakerHold takes precedence across unified queue admission.
-	input.breaker_held = true;
+/// A receipt admits bulk items only while every fact it names is still live.
+#[rstest]
+#[case::another_queue(|case: &mut GateCase| {
+	case.queue = QueueId::new("tenant-1", Uuid::from_u128(9), "ocr").unwrap();
+})]
+#[case::another_item(|case: &mut GateCase| case.delivery.item_id = "page-3".into())]
+#[case::another_attempt(|case: &mut GateCase| case.delivery.attempt_id = AttemptId::new())]
+#[case::another_deliverable(|case: &mut GateCase| {
+	case.delivery.deliverable_id = DeliverableId::new();
+})]
+#[case::another_version(|case: &mut GateCase| case.delivery.delivery_version = 2)]
+#[case::another_content(|case: &mut GateCase| case.delivery.digest = sample_digest('d'))]
+#[case::another_producer(|case: &mut GateCase| {
+	case.endpoints = PilotEndpoints::new("a", "ocr-writer", "tools-v1", "drive/results").unwrap();
+})]
+#[case::another_consumer(|case: &mut GateCase| {
+	case.endpoints = PilotEndpoints::new("ocr-reader", "b", "tools-v1", "drive/results").unwrap();
+})]
+#[case::other_tools(|case: &mut GateCase| {
+	case.endpoints =
+		PilotEndpoints::new("ocr-reader", "ocr-writer", "tools-v2", "drive/results").unwrap();
+})]
+#[case::another_destination(|case: &mut GateCase| {
+	case.endpoints = PilotEndpoints::new("ocr-reader", "ocr-writer", "tools-v1", "c").unwrap();
+})]
+#[case::another_configuration(|case: &mut GateCase| case.config_generation = 2)]
+fn a_receipt_is_bound_to_every_live_fact(#[case] change: fn(&mut GateCase)) {
+	let mut case = GateCase::new();
+	let receipt = case.receipt();
+	let verified = PilotVerificationOutcome::Verified {
+		receipt: Box::new(receipt.clone()),
+	};
 	assert_eq!(
-		evaluate_queue_admission(&input, now),
-		QueueAdmissionDecision::HeldByBreaker
+		case.basis(&verified),
+		Some(PilotClearanceBasis::Verified(Box::new(receipt)))
 	);
+	change(&mut case);
+	assert_eq!(
+		case.decide(&verified),
+		QueueAdmissionDecision::HoldWaitingForPilot {
+			wake_conductor_on_pilot_end: true,
+		}
+	);
+}
+
+/// Change one field of a valid payload. Reading it must fail, while the valid
+/// payload still reads back to the same value.
+fn assert_wire_refuses<T>(valid: &T, change: impl FnOnce(&mut serde_json::Value))
+where
+	T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+	let mut payload = serde_json::to_value(valid).unwrap();
+	assert_eq!(
+		&serde_json::from_value::<T>(payload.clone()).unwrap(),
+		valid
+	);
+	change(&mut payload);
+	assert!(
+		serde_json::from_value::<T>(payload.clone()).is_err(),
+		"accepted {payload}"
+	);
+}
+
+fn produced(attempt: AttemptId, digest: char) -> ProducedDeliverable {
+	ProducedDeliverable::new(
+		DeliverableId::new(),
+		attempt,
+		"task-a",
+		DeliverableKind::DriveFile,
+		Some(sample_digest(digest)),
+		Some(10),
+	)
+	.unwrap()
+}
+
+fn verdict_for(attempt: AttemptId) -> AdoptedVerdictRef {
+	AdoptedVerdictRef::new(
+		Uuid::from_u128(7),
+		attempt,
+		2,
+		EvidenceFingerprint::new(sample_digest('f')),
+	)
+	.unwrap()
+}
+
+fn completed_record() -> SettlementRecord {
+	let attempt_id = AttemptId::new();
+	SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::RunAttempt {
+			task_id: Uuid::new_v4(),
+			run_id: Uuid::new_v4(),
+			attempt_id,
+			disposition: RunDisposition::Completed {
+				verdict_ref: Some(verdict_for(attempt_id)),
+			},
+		},
+		vec![produced(attempt_id, 'a')],
+		vec![],
+		vec![UnrecordedCallRecord {
+			invocation_id: Uuid::new_v4(),
+			tool: "http_post".into(),
+			moved_on: false,
+		}],
+		None,
+		Utc::now(),
+	)
+	.unwrap()
+}
+
+/// Reading a record runs the same checks as making one, so a stored row or a
+/// peer cannot bring in what the constructors refuse.
+#[test]
+fn stored_payloads_cannot_bypass_the_constructors() {
+	use serde_json::json;
+
+	let record = completed_record();
+	let other_attempt = json!(Uuid::new_v4());
+	assert_wire_refuses(&record, |payload| {
+		payload["produced_deliverables"][0]["producer_attempt"] = other_attempt.clone();
+	});
+	assert_wire_refuses(&record, |payload| {
+		payload["outcome"]["disposition"]["verdict_ref"]["attempt_id"] = other_attempt.clone();
+	});
+	assert_wire_refuses(&record, |payload| {
+		let call = payload["unrecorded_calls"][0].clone();
+		payload["unrecorded_calls"] = json!([call, call]);
+	});
+	assert_wire_refuses(&record, |payload| {
+		payload["outcome"] = json!({
+			"subject": "pre_start_termination",
+			"target": { "kind": "task", "task_id": Uuid::new_v4() },
+			"disposition": {
+				"disposition": "cancelled",
+				"reason": { "kind": "requester_cancelled" },
+			},
+		});
+	});
+
+	let attempt = AttemptId::new();
+	assert_wire_refuses(&produced(attempt, 'a'), |payload| {
+		payload["digest"] = serde_json::Value::Null;
+	});
+	assert_wire_refuses(&produced(attempt, 'a'), |payload| {
+		payload["producer_task"] = json!("  ");
+	});
+	assert_wire_refuses(&verdict_for(attempt), |payload| {
+		payload["verdict_id"] = json!(Uuid::nil());
+	});
+
+	let receipt = GateCase::new().receipt();
+	assert_wire_refuses(&receipt, |payload| {
+		payload["authority"]["role"] = json!("ocr-reader");
+	});
+	assert_wire_refuses(&receipt, |payload| {
+		payload["binding"]["route"]["endpoints"]["tools_fingerprint"] = json!("");
+	});
+	assert_wire_refuses(&receipt, |payload| {
+		payload["binding"]["route"]["queue"]["queue"] = json!(" ");
+	});
+
+	let failure = BoundaryFailure::Fold(FoldFailureCode::Conflict);
+	let detailed = failure.disclose_same_node_authorized(None, Some("a.csv".into()), true);
+	assert_wire_refuses(&detailed, |payload| {
+		payload["public_code"] = json!("runner.disk_full");
+	});
+	assert_wire_refuses(&failure.disclose_external_or_model(), |payload| {
+		payload["scoped_detail"] = json!("a.csv");
+	});
+	assert_wire_refuses(&failure.disclose_external_or_model(), |payload| {
+		payload["public_code"] = json!("The fold of a.csv failed");
+	});
+	let denied = BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed);
+	assert_wire_refuses(&denied.disclose_external_or_model(), |payload| {
+		payload["retry_class"] = json!(RetryClass::SameGoalEligible);
+	});
+}
+
+#[test]
+fn a_verdict_of_another_attempt_settles_nothing() {
+	let result = SettlementRecord::new(
+		SettlementId::new(),
+		SettlementOutcome::QueueItemAttempt {
+			queue: "ocr".into(),
+			item_id: "page-1".into(),
+			attempt_id: AttemptId::new(),
+			disposition: QueueItemDisposition::GoalImpossible {
+				verdict_ref: verdict_for(AttemptId::new()),
+			},
+		},
+		vec![],
+		vec![],
+		vec![],
+		None,
+		Utc::now(),
+	);
+	assert!(result.is_err());
+}
+
+/// One Replace taints two inputs of the same consumer. The waiver of one leaves
+/// the other in force, also after the event is delivered again.
+#[test]
+fn a_waiver_covers_one_of_two_taints_from_one_event() {
+	let now = Utc::now();
+	let attempt = AttemptId::new();
+	let (first, second, derived, unrelated) = (
+		produced(attempt, 'a'),
+		produced(attempt, 'b'),
+		produced(attempt, 'c'),
+		produced(attempt, 'd'),
+	);
+	let ids = [first.id(), second.id()];
+	let (pinned, unrelated_id) = (derived.id(), unrelated.id());
+	let mut graph = LineageGraph::new();
+	for deliverable in [first, second, derived, unrelated] {
+		graph.record_produced(deliverable).unwrap();
+	}
+	graph
+		.record_derivation(pinned, BTreeSet::from(ids))
+		.unwrap();
+	let event = Uuid::new_v4();
+	let replace = |graph: &mut LineageGraph| {
+		graph
+			.apply_replace("task-a", &ids, event, reason("Wrong source"), now)
+			.unwrap()
+	};
+	let taints = replace(&mut graph);
+	assert_ne!(taints[0].taint_id, taints[1].taint_id);
+
+	let target = TaintTarget::Task {
+		task_id: "task-b".into(),
+	};
+	let waiver = |taint_id, pinned_input| TaintWaiver {
+		taint_id,
+		target: target.clone(),
+		operation: WaiverOperation::Dispatch,
+		pinned_input,
+		reason: reason("The difference does not matter here"),
+		waived_by: "conductor".into(),
+		waived_at: now,
+	};
+	assert!(
+		graph
+			.record_waiver(waiver(taints[0].taint_id, unrelated_id))
+			.is_err()
+	);
+	graph
+		.record_waiver(waiver(taints[0].taint_id, pinned))
+		.unwrap();
+	for _ in 0..2 {
+		assert_eq!(
+			graph.evaluate_taint(
+				&target,
+				WaiverOperation::Dispatch,
+				&BTreeSet::from([pinned])
+			),
+			TaintEvaluation::Blocked {
+				unresolved_taints: vec![taints[1].clone()],
+			}
+		);
+		assert_eq!(replace(&mut graph), taints);
+	}
+	graph
+		.record_waiver(waiver(taints[1].taint_id, pinned))
+		.unwrap();
+	assert!(
+		graph
+			.evaluate_taint(
+				&target,
+				WaiverOperation::Dispatch,
+				&BTreeSet::from([pinned])
+			)
+			.is_clear()
+	);
+
+	assert_wire_refuses(&taints[0], |payload| {
+		payload["taint_id"] = serde_json::json!(taints[1].taint_id);
+	});
+}
+
+#[test]
+fn a_replace_with_an_unknown_target_taints_nothing() {
+	let known = produced(AttemptId::new(), 'a');
+	let id = known.id();
+	let mut graph = LineageGraph::new();
+	graph.record_produced(known).unwrap();
+	let result = graph.apply_replace(
+		"task-a",
+		&[id, DeliverableId::new()],
+		Uuid::new_v4(),
+		reason("Wrong source"),
+		Utc::now(),
+	);
+	assert!(result.is_err());
+	assert!(graph.taints().is_empty());
 }
 
 #[test]
@@ -737,7 +1067,7 @@ fn batch_waivers_are_atomic_and_goal_rewrite_rejects_whitespace_only_change() {
 	// Second waiver has an unknown DeliverableId, so the first must not be persisted.
 	let err = graph.record_batch_waivers(vec![
 		TaintWaiver {
-			taint_source_event_id: source_event_id,
+			taint_id: TaintId::from_source_event(source_event_id, del),
 			target: target.clone(),
 			operation: WaiverOperation::Dispatch,
 			pinned_input: del,
@@ -746,7 +1076,7 @@ fn batch_waivers_are_atomic_and_goal_rewrite_rejects_whitespace_only_change() {
 			waived_at: now,
 		},
 		TaintWaiver {
-			taint_source_event_id: source_event_id,
+			taint_id: TaintId::from_source_event(source_event_id, del),
 			target: target.clone(),
 			operation: WaiverOperation::ReuseDeliverable,
 			pinned_input: DeliverableId::new(),
@@ -1177,7 +1507,7 @@ proptest! {
 		if waive_leaf {
 			graph
 				.record_waiver(TaintWaiver {
-					taint_source_event_id: source_event_id,
+					taint_id: TaintId::from_source_event(source_event_id, target_id),
 					target: target.clone(),
 					operation: WaiverOperation::CompleteParent,
 					pinned_input: leaf,

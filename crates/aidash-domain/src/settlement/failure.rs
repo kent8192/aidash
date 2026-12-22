@@ -1,5 +1,5 @@
 //! Origin-indexed nested technical failures, retry classification, and
-//! three-tier disclosure boundaries (ADR 0196, ADR 0238, #1736).
+//! three-tier disclosure boundaries (ADR 0196, ADR 0253, #1736).
 
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const MAX_REDACTED_CODE_LEN: usize = 64;
+/// The one public code every authority denial collapses to (ADR 0120).
+const AUTHORITY_DENIED: &str = "authority.denied";
 
 /// Failure-time retry classification. Whether a retry is allowed *now* is still
 /// computed at resume time into [`super::AuthorizedResume`].
@@ -344,7 +346,7 @@ impl BoundaryFailure {
 				"tool.invalid_receipt_authority"
 			}
 			Self::Tool(ToolFailureCode::ExecutionFailed) => "tool.execution_failed",
-			Self::Authority(_) => "authority.denied",
+			Self::Authority(_) => AUTHORITY_DENIED,
 			Self::Fold(FoldFailureCode::Conflict) => "fold.conflict",
 			Self::Fold(FoldFailureCode::VolumeUnavailable) => "fold.volume_unavailable",
 			Self::Fold(FoldFailureCode::DigestMismatch) => "fold.digest_mismatch",
@@ -441,15 +443,118 @@ impl BoundaryFailure {
 }
 
 /// Three-tier disclosure view of a [`BoundaryFailure`].
+///
+/// Only the `disclose_*` functions build one, and deserialization checks the
+/// same rules, so a view can neither carry detail its tier hides nor name a
+/// code its failure does not have:
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::FailureDisclosure;
+/// let _ = FailureDisclosure { public_code: "authority.denied".into(), ..todo!() };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "FailureDisclosureWire")]
 pub struct FailureDisclosure {
-	pub public_code: String,
-	pub retry_class: RetryClass,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub same_node_failure: Option<BoundaryFailure>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub scoped_detail: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub subject_thread_id: Option<Uuid>,
+	public_code: String,
+	retry_class: RetryClass,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	same_node_failure: Option<BoundaryFailure>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	scoped_detail: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	subject_thread_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FailureDisclosureWire {
+	public_code: String,
+	retry_class: RetryClass,
+	#[serde(default)]
+	same_node_failure: Option<BoundaryFailure>,
+	#[serde(default)]
+	scoped_detail: Option<String>,
+	#[serde(default)]
+	subject_thread_id: Option<Uuid>,
+}
+
+impl TryFrom<FailureDisclosureWire> for FailureDisclosure {
+	type Error = Error;
+
+	fn try_from(wire: FailureDisclosureWire) -> Result<Self> {
+		match &wire.same_node_failure {
+			Some(failure) => {
+				if wire.public_code != failure.public_code()
+					|| wire.retry_class != failure.retry_class()
+				{
+					return Err(Error::Invalid(
+						"Failure disclosure does not match the failure it names".into(),
+					));
+				}
+			}
+			None => {
+				if !is_public_code(&wire.public_code) {
+					return Err(Error::Invalid(
+						"Failure disclosure requires a fixed public code".into(),
+					));
+				}
+				if wire.scoped_detail.is_some() {
+					return Err(Error::Invalid(
+						"Failure disclosure carries detail its tier hides".into(),
+					));
+				}
+				if wire.public_code == AUTHORITY_DENIED
+					&& wire.retry_class != RetryClass::RequiresHuman
+				{
+					return Err(Error::Invalid(
+						"A denied authority always requires a person".into(),
+					));
+				}
+			}
+		}
+		Ok(Self {
+			public_code: wire.public_code,
+			retry_class: wire.retry_class,
+			same_node_failure: wire.same_node_failure,
+			scoped_detail: wire.scoped_detail,
+			subject_thread_id: wire.subject_thread_id,
+		})
+	}
+}
+
+/// Whether `code` has the fixed `origin.code` shape. A newer peer may send a
+/// code this build does not list, but never prose.
+fn is_public_code(code: &str) -> bool {
+	let part = |part: &str| {
+		!part.is_empty()
+			&& part
+				.bytes()
+				.all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+	};
+	code.len() <= MAX_REDACTED_CODE_LEN
+		&& code
+			.split_once('.')
+			.is_some_and(|(origin, name)| part(origin) && part(name))
+}
+
+impl FailureDisclosure {
+	pub fn public_code(&self) -> &str {
+		&self.public_code
+	}
+
+	pub fn retry_class(&self) -> RetryClass {
+		self.retry_class
+	}
+
+	pub fn same_node_failure(&self) -> Option<&BoundaryFailure> {
+		self.same_node_failure.as_ref()
+	}
+
+	pub fn scoped_detail(&self) -> Option<&str> {
+		self.scoped_detail.as_deref()
+	}
+
+	pub fn subject_thread_id(&self) -> Option<Uuid> {
+		self.subject_thread_id
+	}
 }
