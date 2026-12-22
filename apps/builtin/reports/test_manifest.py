@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manifest, Duty template, static-shell, and Python bundled tool tests for built-in Reports app (#1868)."""
+"""Manifest, Duty template, and static-shell tests for built-in Reports app (#1868)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ import copy
 import json
 import pathlib
 import re
-import subprocess
-import sys
 import unittest
 from urllib.parse import urlparse
 
@@ -18,7 +16,6 @@ MANIFEST_PATH = APP_DIR / "app.json"
 INDEX_HTML_PATH = APP_DIR / "static" / "index.html"
 STYLES_CSS_PATH = APP_DIR / "static" / "styles.css"
 REPORTS_JS_PATH = APP_DIR / "static" / "reports.js"
-MEASURE_TOOL_PATH = APP_DIR / "tools" / "measure_throughput.py"
 
 ALLOWED_CDN_HOSTS = frozenset(
     {"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com"}
@@ -66,148 +63,6 @@ SEMVER_RE = re.compile(
 APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 INLINE_HANDLER_RE = re.compile(r"\son[a-z]+\s*=", re.IGNORECASE)
-
-MEASURE_OUTPUT_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "indicator_id",
-        "node",
-        "value",
-        "unit",
-        "sample_count",
-        "status",
-        "measured_at",
-        "period_start",
-        "period_end",
-        "script_tool_version",
-        "record_payload",
-        "uses_model",
-    ],
-    "properties": {
-        "indicator_id": {"type": "string"},
-        "node": {"type": "string"},
-        "value": {"type": ["number", "null"]},
-        "unit": {"type": "string"},
-        "sample_count": {"type": "integer", "minimum": 0},
-        "status": {"type": "string", "enum": ["ok", "failed"]},
-        "measured_at": {"type": "string"},
-        "period_start": {"type": ["string", "null"]},
-        "period_end": {"type": ["string", "null"]},
-        "script_tool_version": {"type": "string"},
-        "record_payload": {"type": "object"},
-        "uses_model": {"const": False},
-    },
-}
-
-MEASURE_EXAMPLE_TESTS = [
-    {
-        "name": "counts_done_tasks_in_period",
-        "input": {
-            "indicator_id": "kgi-throughput",
-            "node": "default",
-            "aggregation": "count",
-            "unit": "tasks",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "tasks": [
-                {
-                    "id": "t-1",
-                    "status": "done",
-                    "completed_at": "2026-12-05T10:00:00Z",
-                },
-                {
-                    "id": "t-2",
-                    "status": "done",
-                    "completed_at": "2026-12-12T10:00:00Z",
-                },
-                {
-                    "id": "t-3",
-                    "status": "running",
-                    "completed_at": None,
-                },
-                {
-                    "id": "t-4",
-                    "status": "done",
-                    "completed_at": "2026-11-28T10:00:00Z",
-                },
-            ],
-        },
-        "expected_output": {
-            "indicator_id": "kgi-throughput",
-            "node": "default",
-            "value": 2,
-            "unit": "tasks",
-            "sample_count": 2,
-            "status": "ok",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            "record_payload": {
-                "indicator_id": "kgi-throughput",
-                "value": 2,
-                "unit": "tasks",
-                "status": "ok",
-                "measured_at": "2026-12-19T03:00:00Z",
-                "sample_count": 2,
-                "source_kind": "script_tool",
-                "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            },
-            "uses_model": False,
-        },
-    },
-    {
-        "name": "sums_numeric_values",
-        "input": {
-            "indicator_id": "kgi-points",
-            "node": "node-eng",
-            "aggregation": "sum",
-            "unit": "points",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "tasks": [
-                {
-                    "id": "t-1",
-                    "status": "done",
-                    "value": 3,
-                    "completed_at": "2026-12-02T00:00:00Z",
-                },
-                {
-                    "id": "t-2",
-                    "status": "done",
-                    "value": 5.5,
-                    "completed_at": "2026-12-03T00:00:00Z",
-                },
-            ],
-        },
-        "expected_output": {
-            "indicator_id": "kgi-points",
-            "node": "node-eng",
-            "value": 8.5,
-            "unit": "points",
-            "sample_count": 2,
-            "status": "ok",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            "record_payload": {
-                "indicator_id": "kgi-points",
-                "value": 8.5,
-                "unit": "points",
-                "status": "ok",
-                "measured_at": "2026-12-19T03:00:00Z",
-                "sample_count": 2,
-                "source_kind": "script_tool",
-                "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            },
-            "uses_model": False,
-        },
-    },
-]
 
 
 def is_safe_relative_path(path: str) -> bool:
@@ -527,10 +382,16 @@ class ReportsManifestTest(unittest.TestCase):
 
     def test_bundled_tools_policy(self) -> None:
         tools = {t["name"]: t for t in self.manifest["bundled_tools"]}
-        self.assertEqual(set(tools.keys()), {"report-router", "measure-throughput"})
+        self.assertEqual(set(tools.keys()), {"report-router", "report-clock", "measure-throughput"})
         self.assertEqual(tools["report-router"]["runtime"], "deno")
         self.assertEqual(tools["measure-throughput"]["runtime"], "python")
-        self.assertNotIn("records:write", tools["report-router"]["declared_effects"])
+        self.assertEqual(tools["report-clock"]["runtime"], "deno")
+        # Both write Records themselves, so that the server records their version.
+        for name in ("report-router", "measure-throughput"):
+            self.assertIn("records:write", tools[name]["declared_effects"])
+        self.assertIn("notify", tools["report-router"]["declared_effects"])
+        self.assertNotIn("notify", tools["measure-throughput"]["declared_effects"])
+        self.assertEqual(tools["report-clock"]["declared_effects"], [])
 
         for name, tool in tools.items():
             with self.subTest(tool=name):
@@ -554,7 +415,10 @@ class ReportsManifestTest(unittest.TestCase):
 
         meas = json.loads(meas_path.read_text(encoding="utf-8"))
         self.assertEqual(meas["id"], "reports.measurement")
-        self.assertEqual(meas["script_tool"], "aidash.reports.measure-throughput@1.0.0")
+        self.assertEqual(meas["default_script_tool"], "aidash.reports.measure-throughput@1.0.0")
+        self.assertIn(meas["script_tool_param"], meas["parameters"]["required"])
+        tool = next(t for t in self.manifest["bundled_tools"] if t["name"] == "measure-throughput")
+        self.assertEqual(meas["parameters"]["tool_input"], tool["input_schema"]["required"])
         self.assertEqual(meas["trigger"]["default_schedule"]["cron"], "0 3 * * *")
         self.assertEqual(meas["trigger"]["min_interval_minutes"], 15)
         self.assertIs(meas["uses_model"], False)
@@ -563,13 +427,18 @@ class ReportsManifestTest(unittest.TestCase):
         self.assertEqual(follow["id"], "reports.follow")
         self.assertEqual(follow["node_policy"], "tenant_default")
         self.assertEqual(follow["script_tool"], "aidash.reports.report-router@1.0.0")
+        self.assertEqual(follow["watcher_tool"], "aidash.reports.report-clock@1.0.0")
         self.assertEqual(follow["delivery"], {"channel": "bell", "mail": False})
         self.assertIs(follow["uses_model"], False)
         duty_trigger = next(t for t in follow["triggers"] if t["kind"] == "duty_completed")
         self.assertEqual(duty_trigger["batching"]["min_minutes"], 1)
         self.assertEqual(duty_trigger["batching"]["max_minutes"], 10080)
         self.assertEqual(duty_trigger["batching"]["default_minutes"], 60)
-        pace_trigger = next(t for t in follow["triggers"] if t["kind"] == "schedule")
+        delivery = next(t for t in follow["triggers"] if t["kind"] == "topic")
+        self.assertIs(delivery["allow_own_events"], True)
+        # A time Trigger would start an Agent Task instead of the Router.
+        self.assertNotIn("schedule", {t["kind"] for t in follow["triggers"]})
+        pace_trigger = next(t for t in follow["triggers"] if t["kind"] == "watcher")
         self.assertEqual(pace_trigger["default_pace_threshold_ratio"], 0.2)
 
     def test_cdn_dependencies_and_static_shell(self) -> None:
@@ -629,71 +498,6 @@ class ReportsManifestTest(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertNotEqual(validate_against_schema(bad, self.schema), [])
-
-    def test_measure_throughput_examples_and_edge_cases(self) -> None:
-        tool = next(
-            t for t in self.manifest["bundled_tools"] if t["name"] == "measure-throughput"
-        )
-        for example in MEASURE_EXAMPLE_TESTS:
-            with self.subTest(example=example["name"]):
-                proc = subprocess.run(
-                    [sys.executable, "-I", str(MEASURE_TOOL_PATH)],
-                    input=json.dumps(example["input"]),
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                )
-                actual = json.loads(proc.stdout)
-                self.assertEqual(actual, example["expected_output"])
-                self.assertEqual(
-                    validate_against_schema(example["input"], tool["input_schema"]),
-                    [],
-                )
-                self.assertEqual(
-                    validate_against_schema(actual, MEASURE_OUTPUT_SCHEMA),
-                    [],
-                )
-
-        # Latest aggregation picks chronologically latest completed task
-        latest_proc = subprocess.run(
-            [sys.executable, "-I", str(MEASURE_TOOL_PATH)],
-            input=json.dumps(
-                {
-                    "indicator_id": "kgi-lat",
-                    "node": "default",
-                    "aggregation": "latest",
-                    "unit": "ms",
-                    "measured_at": "2026-12-19T03:00:00Z",
-                    "tasks": [
-                        {"id": "a", "status": "done", "value": 120, "completed_at": "2026-12-10T00:00:00Z"},
-                        {"id": "b", "status": "done", "value": 95, "completed_at": "2026-12-15T00:00:00Z"},
-                    ],
-                }
-            ),
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertEqual(json.loads(latest_proc.stdout)["value"], 95)
-
-        # Invalid aggregation exits non-zero with structured error
-        bad_proc = subprocess.run(
-            [sys.executable, "-I", str(MEASURE_TOOL_PATH)],
-            input=json.dumps(
-                {
-                    "indicator_id": "kgi-bad",
-                    "node": "default",
-                    "aggregation": "median",
-                    "measured_at": "2026-12-19T03:00:00Z",
-                    "tasks": [],
-                }
-            ),
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertNotEqual(bad_proc.returncode, 0)
-        self.assertEqual(json.loads(bad_proc.stderr)["uses_model"], False)
 
 
 if __name__ == "__main__":

@@ -22,11 +22,12 @@
   "bundled_tools": [
     {
       "name": "report-router",
-      "description": "Model-free Report Duty router that compares followed snapshots and emits bell-only notices strictly on changes or KGI pace thresholds.",
+      "description": "Model-free Router of a Report Duty: compares what the follower follows with the previous firing and rings their bell only when something changed or a KGI fell behind its pace.",
       "runtime": "deno",
       "entry": "tools/report_router.ts",
       "declared_effects": [
         "records:read",
+        "records:write",
         "aidash:tasks",
         "aidash:runs",
         "aidash:people",
@@ -39,82 +40,76 @@
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["current_snapshot", "scope"],
+        "required": ["event", "trigger", "open_tasks"],
         "properties": {
-          "previous_snapshot": {
-            "type": ["object", "null"]
+          "event": {
+            "description": "The event that fired the Duty."
           },
-          "current_snapshot": {
-            "type": "object"
-          },
-          "scope": {
+          "trigger": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["mode"],
+            "required": ["id", "kind"],
             "properties": {
-              "mode": {
+              "id": {
                 "type": "string",
-                "enum": ["all_followed", "selected"]
+                "minLength": 1
               },
-              "kgi_ids": {
-                "type": "array",
-                "items": { "type": "string" }
-              },
-              "node_ids": {
-                "type": "array",
-                "items": { "type": "string" }
-              },
-              "duty_ids": {
-                "type": "array",
-                "items": { "type": "string" }
+              "kind": {
+                "type": "string",
+                "minLength": 1
               }
             }
           },
-          "check_pace": {
-            "type": "boolean"
-          },
-          "now": {
-            "type": "string"
-          },
-          "report_link": {
-            "type": "string"
+          "open_tasks": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         }
       }
     },
     {
-      "name": "measure-throughput",
-      "description": "Deterministic throughput measurement Script tool that computes KGI/KPI values from completed Tasks and emits a measurement Record payload.",
-      "runtime": "python",
-      "entry": "tools/measure_throughput.py",
-      "declared_effects": ["records:read", "records:write", "aidash:tasks"],
+      "name": "report-clock",
+      "description": "Watcher of a Report Duty: emits one event per check, so its Router compares KGIs with their pace once a day.",
+      "runtime": "deno",
+      "entry": "tools/report_clock.ts",
+      "declared_effects": [],
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["indicator_id", "node", "tasks", "measured_at"],
+        "properties": {}
+      }
+    },
+    {
+      "name": "measure-throughput",
+      "description": "Counts completed Tasks for one KGI or KPI and writes the measurement Record with this tool's version as its writer.",
+      "runtime": "python",
+      "entry": "tools/measure_throughput.py",
+      "declared_effects": [
+        "records:read",
+        "records:write",
+        "aidash:tasks",
+        "aidash:runs",
+        "aidash:people",
+        "aidash:duties"
+      ],
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node", "indicator_id", "indicator_kind"],
         "properties": {
-          "indicator_id": { "type": "string", "minLength": 1 },
-          "node": { "type": "string", "minLength": 1 },
-          "aggregation": {
+          "node": {
             "type": "string",
-            "enum": ["count", "sum", "average", "latest"]
+            "minLength": 1
           },
-          "unit": { "type": "string" },
-          "period_start": { "type": ["string", "null"] },
-          "period_end": { "type": ["string", "null"] },
-          "script_tool_version": { "type": "string" },
-          "measured_at": { "type": "string", "minLength": 1 },
-          "tasks": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": { "type": "string" },
-                "status": { "type": "string" },
-                "value": { "type": ["number", "null"] },
-                "completed_at": { "type": ["string", "null"] }
-              }
-            }
+          "indicator_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "indicator_kind": {
+            "type": "string",
+            "enum": ["kgi", "kpi"]
           }
         }
       }

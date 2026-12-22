@@ -1,0 +1,294 @@
+/**
+ * Runs the shipped measurement tool as a Duty does, with its requester's token,
+ * and reads the outcome on the shipped Reports page.
+ */
+
+import {
+  createFakeTenant,
+  type FakeAppApi,
+  type FakeCaller,
+  MEASURE_TOOL,
+  viaReports,
+} from "./testing/fake_app_api.ts";
+import {
+  addDuty,
+  addKgi,
+  addKpi,
+  addMeasurement,
+  addTask,
+  assert,
+  assertEquals,
+  assertIncludes,
+  card,
+  visit,
+} from "./testing/harness.ts";
+
+const TOOL = new URL("./tools/measure_throughput.py", import.meta.url).pathname;
+const SDK = new URL("../../../runner/sdk/python", import.meta.url).pathname;
+const MINUTE = 60_000;
+const script = (subject: string): FakeCaller => ({
+  subject,
+  scriptToolVersion: MEASURE_TOOL,
+});
+
+/** The tool reads the real clock, so the Tenant lives now too. */
+function tenant(): FakeAppApi {
+  const api = createFakeTenant();
+  api.now = new Date();
+  return api;
+}
+
+const ago = (api: FakeAppApi, minutes: number) =>
+  new Date(api.now.getTime() - minutes * MINUTE).toISOString();
+
+/** One KGI over its whole life, so no test depends on the day of the month. */
+function kgiOf(api: FakeAppApi, subject: string, data: object = {}): string {
+  return addKgi(
+    api,
+    "eng",
+    { period: "cumulative", ...data },
+    viaReports(subject),
+    ago(api, 60 * 24 * 40),
+  );
+}
+
+async function run(
+  api: FakeAppApi,
+  subject: string,
+  input: { node: string; indicator_id: string; indicator_kind: "kgi" | "kpi" },
+): Promise<{ code: number; result: Record<string, unknown> }> {
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    (request) => api.fetch(request),
+  );
+  try {
+    const child = new Deno.Command("python3", {
+      args: ["-B", TOOL],
+      env: {
+        PYTHONPATH: SDK,
+        AIDASH_API_URL: `http://127.0.0.1:${server.addr.port}/`,
+        AIDASH_APP_TOKEN: `measure-${subject}`,
+        no_proxy: "127.0.0.1",
+      },
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(JSON.stringify(input)));
+    await writer.close();
+    const { code, stdout, stderr } = await child.output();
+    const text = new TextDecoder().decode(code === 0 ? stdout : stderr);
+    try {
+      return { code, result: JSON.parse(text) };
+    } catch {
+      throw new Error(`the tool printed:\n${text}`);
+    }
+  } finally {
+    await server.shutdown();
+  }
+}
+
+const values = (api: FakeAppApi, node = "eng") =>
+  api
+    .live(node, "measurement")
+    .filter((r) => r.recordKind !== "aidash.reports.collection");
+
+Deno.test(
+  "a KGI's setter measures it, and the page counts the value",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    addTask(api, "1", "eng", { endedAt: ago(api, 60) });
+    addTask(api, "2", "eng", { endedAt: ago(api, 90) });
+    addTask(api, "3", "eng");
+    addTask(api, "4", "default", { endedAt: ago(api, 60) });
+    const input = {
+      node: "eng",
+      indicator_id: kgi,
+      indicator_kind: "kgi",
+    } as const;
+    const { code, result } = await run(api, "bob", input);
+    assertEquals([code, result.status, result.value], [0, "ok", 2]);
+
+    const [stored] = values(api);
+    assertEquals(
+      [stored.indicatorId, stored.value, stored.unit, stored.status],
+      [kgi, 2, "tasks", "ok"],
+    );
+    assertEquals(
+      api.latest(api.record(stored.id)).provenance.scriptToolVersion,
+      MEASURE_TOOL,
+    );
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(card(html, "kgi", kgi), "2 <small>tasks</small>");
+
+    // Again within 15 minutes: nothing is counted twice.
+    assertEquals((await run(api, "bob", input)).result.status, "skipped");
+    assertEquals(values(api).length, 1);
+  },
+);
+
+Deno.test(
+  "each run counts only what finished since the last good one",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    addMeasurement(api, "eng", kgi, 7, script("bob"), ago(api, 60), {
+      sourceKind: "script_tool",
+    });
+    // A failure in between moves nothing.
+    addMeasurement(api, "eng", kgi, null, script("bob"), ago(api, 30), {
+      sourceKind: "script_tool",
+      status: "failed",
+      error: "down",
+    });
+    addTask(api, "old", "eng", { endedAt: ago(api, 90) });
+    addTask(api, "new", "eng", { endedAt: ago(api, 45) });
+    const { result } = await run(api, "bob", {
+      node: "eng",
+      indicator_id: kgi,
+      indicator_kind: "kgi",
+    });
+    assertEquals([result.status, result.value], ["ok", 1]);
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(card(html, "kgi", kgi), "8 <small>tasks</small>");
+  },
+);
+
+Deno.test(
+  "a KPI counts its Duty's Tasks, for that Duty's requester",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    addDuty(api, "d-eng", "eng", "dave");
+    const kpi = addKpi(
+      api,
+      "eng",
+      { kgiId: kgi, dutyId: "d-eng", period: "cumulative" },
+      viaReports("dave"),
+      ago(api, 60 * 24 * 40),
+    );
+    addTask(api, "1", "eng", { startedByDuty: "d-eng", endedAt: ago(api, 60) });
+    addTask(api, "2", "eng", { endedAt: ago(api, 60) });
+    const input = {
+      node: "eng",
+      indicator_id: kpi,
+      indicator_kind: "kpi",
+    } as const;
+    const refused = await run(api, "bob", input);
+    assertEquals(refused.code, 1);
+    assertIncludes(String(refused.result.error), "requester of the KPI's Duty");
+    assertEquals((await run(api, "dave", input)).result.value, 1);
+  },
+);
+
+Deno.test(
+  "others' KGIs, ended KGIs and another Node's are refused without a Record",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob");
+    const ended = kgiOf(api, "bob");
+    api.update(ended, { status: "ended" }, viaReports("bob"));
+    // Written back outside Reports; the end still stands.
+    api.update(ended, { status: "active" }, { subject: "bob" });
+    const attempts = [
+      ["alice", "eng", kgi, "Only the KGI's setter"],
+      ["bob", "eng", ended, "has ended"],
+      ["bob", "default", kgi, ""],
+    ] as const;
+    await Promise.all(
+      attempts.map(async ([subject, node, indicator_id, reason]) => {
+        const { code, result } = await run(api, subject, {
+          node,
+          indicator_id,
+          indicator_kind: "kgi",
+        });
+        assertEquals(code, 1);
+        assertIncludes(String(result.error), reason);
+      }),
+    );
+    assertEquals([...values(api), ...values(api, "default")], []);
+  },
+);
+
+Deno.test("a successor may measure only once the setter has left", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob", { successorId: "alice" });
+  const input = {
+    node: "eng",
+    indicator_id: kgi,
+    indicator_kind: "kgi",
+  } as const;
+  assertEquals((await run(api, "alice", input)).code, 1);
+  const bob = api.members.find((m) => m.subject === "bob");
+  assert(bob);
+  bob.nodeRoles = {};
+  assertEquals((await run(api, "alice", input)).result.status, "ok");
+});
+
+Deno.test(
+  "a measurement that cannot be made is stored as failed and shown",
+  async () => {
+    const api = tenant();
+    const kgi = kgiOf(api, "bob", { aggregation: "count" });
+    const { code, result } = await run(api, "bob", {
+      node: "eng",
+      indicator_id: kgi,
+      indicator_kind: "kgi",
+    });
+    assertEquals([code, result.status, result.value], [0, "failed", null]);
+    assertEquals(
+      values(api).map((r) => r.status),
+      ["failed"],
+    );
+    api.now = new Date();
+    const { html } = await visit(api, "bob").get("/view");
+    assertIncludes(card(html, "kgi", kgi), "counts measurements, not Tasks");
+  },
+);
+
+Deno.test("only Reports' own Collection is written or expired", async () => {
+  const api = tenant();
+  const kgi = kgiOf(api, "bob");
+  const year = 60 * 24 * 365;
+  const old = addMeasurement(
+    api,
+    "eng",
+    kgi,
+    1,
+    script("bob"),
+    ago(api, 2 * year),
+  );
+  const input = {
+    node: "eng",
+    indicator_id: kgi,
+    indicator_kind: "kgi",
+  } as const;
+  const { result } = await run(api, "bob", input);
+  assertEquals(result.expired, 1);
+  assertEquals(api.latest(api.record(old)).changeKind, "DELETED");
+
+  // The same name without the marker is somebody else's Collection.
+  const foreign = tenant();
+  const own = kgiOf(foreign, "bob");
+  for (const marker of foreign
+    .live("eng", "measurement")
+    .filter((r) => r.recordKind === "aidash.reports.collection")) {
+    foreign.remove(marker.id, viaReports("bob"));
+  }
+  const theirs = addMeasurement(
+    foreign,
+    "eng",
+    own,
+    1,
+    script("bob"),
+    ago(foreign, 2 * year),
+  );
+  const refused = await run(foreign, "bob", { ...input, indicator_id: own });
+  assertEquals(refused.code, 1);
+  assertIncludes(String(refused.result.error), "not Reports' own");
+  assertEquals(foreign.record(theirs).versions.length, 1);
+});

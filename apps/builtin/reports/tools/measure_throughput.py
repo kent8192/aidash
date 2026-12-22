@@ -1,164 +1,463 @@
 #!/usr/bin/env python3
 """Bundled throughput measurement Script tool (aidash.reports.measure-throughput@1.0.0).
 
-Contract: JSON on stdin -> JSON on stdout. Uses Python standard library only,
-zero model calls, zero shell, zero external services, and zero Agent calls (#1868).
+Counts completed Tasks for one KGI or KPI and writes the measurement Record
+itself, through the App API and with its caller's own authority (#1868 d10-d13).
+Aidash records this tool's version on the write; that, and never a field of the
+Record, is what lets a value count for a KGI.
+
+Input (stdin):  {"node", "indicator_id", "indicator_kind": "kgi" | "kpi"}
+Output (stdout): {"status": "ok" | "failed" | "skipped", ...}
+
+Standard library and the Aidash SDK only; no model, no shell.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import math
 import sys
-from datetime import datetime, timezone
-from typing import Any
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-DEFAULT_SCRIPT_TOOL_VERSION = "aidash.reports.measure-throughput@1.0.0"
-VALID_AGGREGATIONS = frozenset({"count", "sum", "average", "latest"})
-DONE_STATUSES = frozenset({"done", "completed", "succeeded"})
+from aidash import data as aidash_data
+from aidash.client import AidashError, AppClient, get_client
+from aidash.me import me
 
+TOOL_VERSION = "aidash.reports.measure-throughput@1.0.0"
+# Reports releases whose writes count as the app's own (`history.ts`).
+REPORTS_RELEASES = ("aidash.reports@1.0.0",)
+MARKER_RECORD_KIND = "aidash.reports.collection"
+MIN_INTERVAL = timedelta(minutes=15)
+TICK = timedelta(microseconds=1)
+PAGE = 1000
+VERSION_PAGE = 100
+PAGING_ATTEMPTS = 3
+DELETE_BATCH = 200
 
-def _parse_iso(raw: str | None) -> datetime | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def _round_value(value: float) -> int | float:
-    rounded = round(value, 4)
-    if rounded.is_integer():
-        return int(rounded)
-    return rounded
+records = aidash_data.records
 
 
-def measure_throughput(payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise ValueError("Input must be a JSON object.")
+class Refused(Exception):
+    """This measurement must not run at all, so no Record is written."""
 
-    indicator_id = payload.get("indicator_id")
-    node = payload.get("node")
-    measured_at = payload.get("measured_at")
-    tasks = payload.get("tasks")
 
-    if not isinstance(indicator_id, str) or not indicator_id.strip():
-        raise ValueError("'indicator_id' must be a non-empty string.")
-    if not isinstance(node, str) or not node.strip():
-        raise ValueError("'node' must be a non-empty string.")
-    if not isinstance(measured_at, str) or not measured_at.strip():
-        raise ValueError("'measured_at' must be a non-empty ISO-8601 timestamp string.")
-    if not isinstance(tasks, list):
-        raise ValueError("'tasks' must be an array.")
+class Unmeasurable(Exception):
+    """The measurement ran and failed; the reason goes into the Record."""
 
-    aggregation = payload.get("aggregation", "count")
-    if aggregation not in VALID_AGGREGATIONS:
-        raise ValueError(
-            f"Invalid aggregation {aggregation!r}; expected one of {sorted(VALID_AGGREGATIONS)}."
-        )
 
-    unit = payload.get("unit", "tasks")
-    if not isinstance(unit, str):
-        raise ValueError("'unit' must be a string.")
+def builtin_version_id(release: str) -> str:
+    """The App Version id Aidash derives for a built-in release."""
+    raw = bytearray(hashlib.sha256(f"aidash:builtin:{release}".encode()).digest()[:16])
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
 
-    period_start = payload.get("period_start")
-    period_end = payload.get("period_end")
-    start_dt = _parse_iso(period_start) if period_start is not None else None
-    end_dt = _parse_iso(period_end) if period_end is not None else None
 
-    script_tool_version = payload.get("script_tool_version", DEFAULT_SCRIPT_TOOL_VERSION)
-    if not isinstance(script_tool_version, str) or not script_tool_version.strip():
-        raise ValueError("'script_tool_version' must be a non-empty string.")
+REPORTS_VERSION_IDS = frozenset(builtin_version_id(r) for r in REPORTS_RELEASES)
 
-    matched: list[tuple[datetime | None, float | None]] = []
-    for idx, task in enumerate(tasks):
-        if not isinstance(task, dict):
-            raise ValueError(f"tasks[{idx}] must be an object.")
-        status = str(task.get("status", "")).lower().strip()
-        if status not in DONE_STATUSES:
-            continue
-        completed_dt = _parse_iso(task.get("completed_at"))
-        if start_dt is not None or end_dt is not None:
-            if completed_dt is None:
-                continue
-            if start_dt is not None and completed_dt < start_dt:
-                continue
-            if end_dt is not None and completed_dt > end_dt:
-                continue
 
-        raw_val = task.get("value")
-        num_val: float | None = None
-        if raw_val is not None:
-            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-                raise ValueError(f"tasks[{idx}].value must be a number or null.")
-            if not math.isfinite(float(raw_val)):
-                raise ValueError(f"tasks[{idx}].value must be finite.")
-            num_val = float(raw_val)
-        matched.append((completed_dt, num_val))
+def parse_time(raw: str) -> datetime:
+    at = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
-    value: int | float | None
-    sample_count = len(matched)
-    if aggregation == "count":
-        value = sample_count
-    else:
-        numeric = [
-            (dt, val) for dt, val in matched if val is not None
-        ]
-        sample_count = len(numeric)
-        if not numeric:
-            value = None
-        elif aggregation == "sum":
-            value = _round_value(sum(val for _, val in numeric))
-        elif aggregation == "average":
-            value = _round_value(sum(val for _, val in numeric) / len(numeric))
-        else:  # latest
-            numeric.sort(
-                key=lambda item: item[0] or datetime.min.replace(tzinfo=timezone.utc)
+
+def is_time(raw: Any) -> bool:
+    try:
+        parse_time(raw)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def format_time(at: datetime) -> str:
+    text = at.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+    return text.replace("+00:00", "Z")
+
+
+def text_equals(field: str, value: str) -> dict[str, Any]:
+    return {"condition": {"field": field, "value_type": "text", "op": "exact", "value": value}}
+
+
+def read_all(fetch: Callable[[int], tuple[list[dict[str, Any]], int]]) -> list[dict[str, Any]]:
+    """Reads every page, and again from the start when the list changed meanwhile."""
+    for _ in range(PAGING_ATTEMPTS):
+        found: dict[str, dict[str, Any]] = {}
+        offset = 0
+        while True:
+            items, total = fetch(offset)
+            found.update((item["id"], item) for item in items)
+            offset += len(items)
+            if offset >= total or not items:
+                break
+        if len(found) == total:
+            return list(found.values())
+    raise Unmeasurable("the data kept changing while it was read")
+
+
+class Collection:
+    """A Collection that Reports owns, addressed by its ID and never by name."""
+
+    def __init__(self, client: AppClient, node: str, collection_id: str, retention_days: int | None):
+        self.client = client
+        self.node = node
+        self.id = collection_id
+        self.retention_days = retention_days
+
+    def query(self, filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        def fetch(offset: int) -> tuple[list[dict[str, Any]], int]:
+            page = records.query(
+                collection_id=self.id,
+                node=self.node,
+                filter=filter,
+                limit=PAGE,
+                offset=offset,
+                client=self.client,
             )
-            value = _round_value(numeric[-1][1])
+            return page["records"], page["total"]
 
-    record_payload = {
-        "indicator_id": indicator_id.strip(),
-        "value": value,
-        "unit": unit,
-        "status": "ok",
-        "measured_at": measured_at.strip(),
-        "sample_count": sample_count,
-        "source_kind": "script_tool",
-        "script_tool_version": script_tool_version.strip(),
-    }
+        return read_all(fetch)
 
-    return {
-        "indicator_id": indicator_id.strip(),
-        "node": node.strip(),
-        "value": value,
-        "unit": unit,
-        "sample_count": sample_count,
-        "status": "ok",
-        "measured_at": measured_at.strip(),
-        "period_start": period_start,
-        "period_end": period_end,
-        "script_tool_version": script_tool_version.strip(),
-        "record_payload": record_payload,
-        "uses_model": False,
+    def history(self, record_id: str) -> Iterator[dict[str, Any]]:
+        """The kept versions of one Record, newest first."""
+        offset = 0
+        while True:
+            page = records.versions(
+                None,
+                record_id,
+                collection_id=self.id,
+                node=self.node,
+                limit=VERSION_PAGE,
+                offset=offset,
+                client=self.client,
+            )
+            yield from page
+            if len(page) < VERSION_PAGE:
+                return
+            offset += len(page)
+
+    def batch(self, operations: list[dict[str, Any]]) -> None:
+        records.batch(None, operations, collection_id=self.id, node=self.node, client=self.client)
+
+
+def field_provenance(history: Iterable[dict[str, Any]], field: str) -> dict[str, Any]:
+    """Who wrote the current value of `field`: a merge patch keeps the others."""
+    expected: int | None = None
+    for row in history:
+        if expected is not None and row["version"] != expected:
+            break
+        kind = row["changeKind"].lower()
+        if kind == "inserted" or (kind == "updated" and field in row["changedFields"]):
+            return row.get("provenance") or {}
+        expected = row["version"] - 1
+    return {}
+
+
+def written_by_reports(provenance: dict[str, Any]) -> bool:
+    return (
+        bool(provenance.get("changedBy"))
+        and not provenance.get("runId")
+        and not provenance.get("scriptToolVersion")
+        and str(provenance.get("appVersionId") or "").lower() in REPORTS_VERSION_IDS
+    )
+
+
+def own_collection(client: AppClient, node: str, kind: str) -> Collection:
+    listed = client.graphql(
+        "query Reports_collections($node: String!) { collections(node: $node) { id name retentionDays } }",
+        {"node": node},
+    )["collections"]
+    for entry in listed:
+        if entry["name"] != kind:
+            continue
+        collection = Collection(client, node, entry["id"], entry["retentionDays"])
+        for marker in collection.query(text_equals("recordKind", MARKER_RECORD_KIND)):
+            if marker["data"].get("collectionId") != entry["id"]:
+                continue
+            if marker["data"].get("collectionKind") != kind:
+                continue
+            history = list(collection.history(marker["id"]))
+            if all(
+                written_by_reports(field_provenance(history, field))
+                for field in ("recordKind", "collectionKind", "collectionId")
+            ):
+                return collection
+        raise Refused(f'The "{kind}" Collection of {node} is not Reports\' own.')
+    raise Refused(f"Reports is not set up in {node}: it has no {kind} Collection.")
+
+
+def read_kind(client: AppClient, kind: str, selection: str, filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Every item of an Aidash data kind in the caller's view, on any Node."""
+    query = (
+        f"query Reports_{kind}($limit: Int, $offset: Int, $filter: JSON) {{ "
+        f"{kind}(limit: $limit, offset: $offset, filter: $filter, "
+        'sort: [{ field: "id", valueType: TEXT, direction: ASC }]) '
+        f"{{ items {{ {selection} }} total }} }}"
+    )
+
+    def fetch(offset: int) -> tuple[list[dict[str, Any]], int]:
+        page = client.graphql(query, {"limit": PAGE, "offset": offset, "filter": filter})[kind]
+        return page["items"], page["total"]
+
+    return read_all(fetch)
+
+
+def has_left(client: AppClient, subject: str, node: str) -> bool:
+    offset = 0
+    while True:
+        members = client.graphql(
+            "query Reports_people($limit: Int, $offset: Int) { people(limit: $limit, offset: $offset) "
+            "{ members { subject nodeRoles } } }",
+            {"limit": PAGE, "offset": offset},
+        )["people"]["members"]
+        for member in members:
+            if member["subject"] == subject:
+                return not (member["nodeRoles"] or {}).get(node)
+        if len(members) < PAGE:
+            return True
+        offset += len(members)
+
+
+def require_requester(client: AppClient, indicator: dict[str, Any], kind: str, collection: Collection) -> None:
+    """A KGI is measured for its setter, a KPI for its Duty's requester (d12)."""
+    subject = me(client=client)["subject"]
+    data = indicator["data"]
+    if kind == "kpi":
+        if data.get("status") == "ended":
+            raise Refused("The KPI has ended.")
+        duties = read_kind(client, "duties", "id node requester")
+        duty = next((d for d in duties if d["id"] == data.get("dutyId")), None)
+        if duty is None or duty["node"] != collection.node:
+            raise Refused("The KPI's Duty is not in this Node, or not in view.")
+        if duty["requester"] != subject:
+            raise Refused("Only the requester of the KPI's Duty may measure it.")
+        return
+    history = list(collection.history(indicator["id"]))
+    ended = data.get("status") == "ended" or any(
+        (row["data"] or {}).get("status") == "ended"
+        and written_by_reports(field_provenance(history[at:], "status"))
+        for at, row in enumerate(history)
+    )
+    if ended:
+        raise Refused("The KGI has ended.")
+    owner = data.get("ownerId") or field_provenance(history, "name").get("changedBy")
+    if subject == owner:
+        return
+    if subject == data.get("successorId") and has_left(client, owner, collection.node):
+        return
+    raise Refused("Only the KGI's setter, or their successor once they left, may measure it.")
+
+
+def period_start(period: str, at: datetime, zone: ZoneInfo) -> datetime | None:
+    """The start of the calendar period around `at`; None for a cumulative one."""
+    local = at.astimezone(zone)
+    day = datetime(local.year, local.month, local.day, tzinfo=zone)
+    if period == "week":
+        monday = day.date() - timedelta(days=day.weekday())
+        return datetime(monday.year, monday.month, monday.day, tzinfo=zone)
+    if period == "month":
+        return day.replace(day=1)
+    if period == "quarter":
+        return day.replace(month=(day.month - 1) // 3 * 3 + 1, day=1)
+    return None
+
+
+def next_period_start(period: str, start: datetime, zone: ZoneInfo) -> datetime:
+    # Far enough into the next period for any length, before the one after it.
+    skip = {"week": 10, "month": 45, "quarter": 135}[period]
+    following = period_start(period, start + timedelta(days=skip), zone)
+    assert following is not None
+    return following
+
+
+class Window(NamedTuple):
+    """One value to write. It counts `since <= t < until`, or from `start`."""
+
+    start: datetime
+    since: datetime
+    until: datetime
+    measured_at: datetime
+
+
+def windows(indicator: dict[str, Any], last_good: datetime | None, now: datetime) -> list[Window]:
+    """The windows since the last good measurement.
+
+    A run after midnight on the first of the month first closes the month
+    before, so completions since the last run are lost by neither.
+    """
+    data = indicator["data"]
+    try:
+        zone = ZoneInfo(data.get("timeZone") or "UTC")
+    except (ZoneInfoNotFoundError, ValueError) as err:
+        raise Unmeasurable(f"time zone {data.get('timeZone')!r} is not known") from err
+    created = parse_time(indicator["createdAt"])
+    period = data["period"]
+    current = period_start(period, now, zone)
+    after_last = last_good + TICK if last_good else None
+    if current is None:
+        return [Window(created, after_last or created, now + TICK, now)]
+    start = period_start(period, last_good, zone) if last_good else current
+    assert start is not None
+    result: list[Window] = []
+    while start < current:
+        following = next_period_start(period, start, zone)
+        result.append(
+            Window(start, max(start, after_last or start), following, following - timedelta(milliseconds=1))
+        )
+        start = following
+    result.append(Window(current, max(current, after_last or current), now + TICK, now))
+    return result
+
+
+def completion_times(client: AppClient, indicator: dict[str, Any], kind: str, node: str) -> tuple[list[datetime], int]:
+    """When each Task that counts was completed, and how many have no known time."""
+    tasks = read_kind(client, "tasks", "id node status startedByDuty")
+    data = indicator["data"]
+
+    def counts(task: dict[str, Any]) -> bool:
+        if task["status"].lower() != "completed":
+            return False
+        if kind == "kpi":
+            return task["startedByDuty"] == data["dutyId"]
+        return data["scope"] == "tenant" or task["node"] == node
+
+    wanted = {task["id"] for task in tasks if counts(task)}
+    ended: dict[str, datetime] = {}
+    for run in read_kind(client, "runs", "id taskId endedAt"):
+        if run["taskId"] in wanted and run["endedAt"]:
+            at = parse_time(run["endedAt"])
+            ended[run["taskId"]] = max(at, ended.get(run["taskId"], at))
+    return list(ended.values()), len(wanted) - len(ended)
+
+
+def is_measurement(record: dict[str, Any]) -> bool:
+    data = record["data"]
+    return (
+        data.get("recordKind") != MARKER_RECORD_KIND
+        and isinstance(data.get("indicatorId"), str)
+        and is_time(data.get("measuredAt"))
+        and data.get("status", "ok") in ("ok", "failed")
+        and (data.get("status") == "failed" or type(data.get("value")) in (int, float))
+    )
+
+
+def scripted(collection: Collection, existing: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """The measurements a Script tool really wrote, newest first."""
+    # Values written together share their creation time.
+    def written(record: dict[str, Any]) -> tuple[datetime, datetime]:
+        return parse_time(record["createdAt"]), parse_time(record["data"]["measuredAt"])
+
+    for record in sorted(existing, key=written, reverse=True):
+        if record["data"].get("sourceKind") != "script_tool":
+            continue
+        if field_provenance(collection.history(record["id"]), "measuredAt").get("scriptToolVersion"):
+            yield record
+
+
+def expire(collection: Collection, existing: list[dict[str, Any]], now: datetime) -> int:
+    """Soft-deletes measurements past the Collection's own retention period."""
+    if not collection.retention_days:
+        return 0
+    cutoff = now - timedelta(days=collection.retention_days)
+    old = [
+        record
+        for record in existing
+        if parse_time(record["data"]["measuredAt"]) < cutoff and parse_time(record["createdAt"]) < cutoff
+    ]
+    for at in range(0, len(old), DELETE_BATCH):
+        collection.batch(
+            [
+                {"op": "delete", "id": record["id"], "expected_version": record["version"]}
+                for record in old[at : at + DELETE_BATCH]
+            ]
+        )
+    return len(old)
+
+
+def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise Refused("The input must be a JSON object.")
+    # Records keep milliseconds; counting finer would count a Task twice.
+    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+    node, indicator_id, kind = (payload.get(k) for k in ("node", "indicator_id", "indicator_kind"))
+    if not (isinstance(node, str) and node and isinstance(indicator_id, str) and indicator_id):
+        raise Refused("node and indicator_id are required.")
+    if kind not in ("kgi", "kpi"):
+        raise Refused("indicator_kind must be kgi or kpi.")
+
+    indicators = own_collection(client, node, kind)
+    measurements = own_collection(client, node, "measurement")
+    indicator = records.get(None, indicator_id, collection_id=indicators.id, node=node, client=client)
+    if indicator is None or indicator["data"].get("recordKind") == MARKER_RECORD_KIND:
+        raise Refused(f"No {kind.upper()} {indicator_id} in {node}.")
+    require_requester(client, indicator, kind, indicators)
+
+    everything = [record for record in measurements.query() if is_measurement(record)]
+    history = [r for r in everything if r["data"]["indicatorId"] == indicator_id]
+    last = next(scripted(measurements, history), None)
+    if last and now - parse_time(last["createdAt"]) < MIN_INTERVAL:
+        return {"status": "skipped", "reason": "measured within the last 15 minutes"}
+    good = [r for r in history if r["data"].get("status", "ok") == "ok"]
+    last_good_record = next(scripted(measurements, good), None)
+    last_good = parse_time(last_good_record["data"]["measuredAt"]) if last_good_record else None
+
+    common = {
+        "indicatorId": indicator_id,
+        "unit": indicator["data"].get("unit"),
+        "sourceKind": "script_tool",
+        "scriptToolVersion": TOOL_VERSION,
     }
+    undated = 0
+    try:
+        aggregation = indicator["data"].get("aggregation")
+        if aggregation == "count":
+            raise Unmeasurable(
+                'aggregation "count" counts measurements, not Tasks; use "sum" or "latest"'
+            )
+        spans = windows(indicator, last_good, now)
+        completed, undated = completion_times(client, indicator, kind, node)
+        written = []
+        for window in spans:
+            # "latest" needs the whole period so far; "sum" and "average" what is new.
+            first = window.start if aggregation == "latest" else window.since
+            value = sum(first <= at < window.until for at in completed)
+            measured_at = format_time(window.measured_at)
+            written.append({**common, "status": "ok", "value": value, "error": None, "measuredAt": measured_at})
+    except (Unmeasurable, AidashError, KeyError, TypeError, ValueError) as err:
+        # The Report shows the failure next to the last good value (d2).
+        reason = str(err) if isinstance(err, (Unmeasurable, AidashError)) else f"unexpected data: {err!r}"
+        written = [
+            {**common, "status": "failed", "value": None, "error": reason[:500], "measuredAt": format_time(now)}
+        ]
+    measurements.batch([{"op": "insert", "data": entry} for entry in written])
+
+    result = {
+        "status": written[-1]["status"],
+        "indicator_id": indicator_id,
+        "node": node,
+        "value": written[-1]["value"],
+        "error": written[-1]["error"],
+        "measured_at": written[-1]["measuredAt"],
+        "written": len(written),
+        "tasks_without_completion_time": undated,
+    }
+    try:
+        result["expired"] = expire(measurements, everything, now)
+    except AidashError as err:
+        # The value is stored already; the next run tries the old ones again.
+        result["expiry_error"] = str(err)
+    return result
 
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw or "{}")
-        result = measure_throughput(payload)
-    except Exception as exc:  # noqa: BLE001 - structured CLI boundary
-        sys.stderr.write(json.dumps({"status": "failed", "error": str(exc), "uses_model": False}) + "\n")
+        result = measure(json.load(sys.stdin), client=get_client(), now=datetime.now(timezone.utc))
+    except (Refused, Unmeasurable, AidashError, ValueError) as err:
+        print(json.dumps({"status": "refused", "error": str(err)}), file=sys.stderr)
         return 1
-    sys.stdout.write(json.dumps(result) + "\n")
+    print(json.dumps(result))
     return 0
 
 
