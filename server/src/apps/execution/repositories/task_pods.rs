@@ -38,79 +38,49 @@ pub(crate) async fn lock_generation(
 	tenant: &str,
 	fence: ExecutionFence,
 ) -> Result<()> {
-	use crate::database::native::query_scalar;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, Query};
 	// A caller can already hold a Drive job or a Layer publication. Never
 	// wait for a retiring incarnation to finish before checking the receipt.
 	let pod_generation = i64::try_from(fence.pod_generation.get())
 		.map_err(|_| Error::Conflict("stale Pod generation".into()))?;
 	let task_generation = i64::try_from(fence.task_generation.get())
 		.map_err(|_| Error::Conflict("stale Task generation".into()))?;
-	let layer = query_scalar::<Option<Uuid>>(
-		&Query::select()
+	let layer = crate::database::lock_order::scalar_optional::<Option<Uuid>>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(fence.pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column("layer_id")
 			.from("execution_task_pods")
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(fence.pod_id)))
 			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
 			.and_where(Expr::col("generation").eq(pod_generation))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
 	.ok_or(Error::Forbidden)?;
-	query_scalar::<Uuid>(
-		&Query::select()
+	crate::database::lock_order::scalar_optional::<Uuid>(
+		tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(layer)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column("id")
 			.from("execution_task_layers")
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("id").eq(Expr::value(layer)))
 			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
 			.and_where(Expr::col("task_generation").eq(task_generation))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("stale Task generation".into()))?;
 	Ok(())
-}
-
-#[cfg(test)]
-pub(super) async fn base(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	let blobs = store.capabilities.blob_store().await?;
-	base_with(blobs.as_ref(), tx, tenant, space).await
-}
-
-async fn base_with(
-	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	if let Some(version) = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	{
-		return Ok(version);
-	}
-	bases::install_with(blobs, tx, tenant, space, &SpaceBaseManifest::default()).await
 }
 
 pub(super) fn to_binding(
@@ -292,21 +262,24 @@ pub(crate) async fn hand_over(
 ) -> Result<bool> {
 	// A restarted participant must not seize a Layer which another
 	// hand-over or a release changed since discovery. Include the podless case.
-	use reinhardt::query::{
-		Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
-	crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
+	use reinhardt::query::{Expr, ExprTrait as _, Order, Query};
+	let ids = crate::database::lock_order::SortedIds::new(vec![from, to]);
+	crate::database::lock_order::scalar_all::<Uuid>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		ids.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column("id")
 			.from("tasks")
-			.and_where(Expr::col("id").is_in([Expr::value(from), Expr::value(to)]))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 			.order_by("id", Order::Asc)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_all(&mut **tx)
 	.await?;
 	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(from))
@@ -374,7 +347,16 @@ pub(crate) async fn hand_over(
 	Ok(true)
 }
 
+/// Give `space` its first base, which [`place`] refuses to do without.
+#[cfg(test)]
+pub(crate) async fn ensure_base(store: &Store, tenant: &str, space: Uuid) {
+	bases::ensure(store, tenant, space).await.unwrap();
+}
+
 /// A wipe can retry any deferred placement without reclaiming other Pods.
+/// The caller owns `tx`, so a placement that must first prepare an inherited
+/// Checkpoint Tree outside any transaction is refused; [`try_place`] lets
+/// its owner prepare and place again.
 pub(crate) async fn place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -383,9 +365,13 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
-	Ok(try_place(store, tx, tenant, space, task, settings)
-		.await?
-		.ok())
+	match try_place(store, tx, tenant, space, task, settings, None).await? {
+		Ok(placement) => Ok(Some(placement)),
+		Err(PlacementWait::Prepare(_)) => Err(Error::Conflict(format!(
+			"Task {task} starts from files that must be prepared outside this transaction"
+		))),
+		Err(_) => Ok(None),
+	}
 }
 
 /// An expected placement delay. Only resource shortages can benefit from
@@ -394,7 +380,32 @@ pub(crate) async fn place(
 pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
-	Checkpoint,
+	/// The Task waits for a checkpoint: the copy it asked another Layer for,
+	/// when it knows which one (ADR 0255 §3c), or its own Layer's save.
+	Checkpoint(Option<Uuid>),
+	/// The files the Task starts from need blob work first. The transaction's
+	/// owner rolls back, runs [`inherit::prepare`] outside any transaction and
+	/// places again with the result.
+	Prepare(Box<inherit::Preparation>),
+}
+
+impl PlacementWait {
+	/// The checkpoint this wait is on, if it names one.
+	pub(crate) fn checkpoint(&self) -> Option<Option<Uuid>> {
+		match self {
+			Self::Checkpoint(pinned) => Some(*pinned),
+			Self::Prepare(preparation) => Some(preparation.checkpoint()),
+			Self::Budget | Self::Cluster(_) => None,
+		}
+	}
+}
+
+/// Wake the loops a checkpoint wait depends on, after the transaction that
+/// recorded it committed: the Layer outbox captures the copy and the
+/// Materializer builds its tree.
+pub(crate) fn wake_checkpoint_work() {
+	outbox::wake();
+	materialize::wake();
 }
 
 #[derive(Clone, Copy)]
@@ -412,6 +423,7 @@ pub(super) async fn place_for_tool(
 	space: Uuid,
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	// A foreign key, unique index or nested write can still acquire a lock
@@ -425,11 +437,12 @@ pub(super) async fn place_for_tool(
 		space,
 		task,
 		settings,
-		// The Tool may still hold Access. Read the detached poll once so
-		// adaptive sizing and the shortage decision use the same sample.
+		// Read the detached poll once so adaptive sizing and the shortage
+		// decision use the same sample.
 		PlacementMode::Tool {
 			capacity: cluster::cached(store),
 		},
+		prepared,
 	))
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
@@ -458,6 +471,7 @@ pub(crate) async fn try_place(
 	space: Uuid,
 	task: Uuid,
 	settings: &ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	allocate(
 		store,
@@ -467,6 +481,7 @@ pub(crate) async fn try_place(
 		task,
 		&mut settings.clone(),
 		PlacementMode::Maintenance,
+		prepared,
 	)
 	.await
 }
@@ -479,11 +494,14 @@ async fn allocate(
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = store.capabilities.blob_store().await?;
+	if let Some(prepared) = prepared {
+		prepared.lock(tx).await?;
+	}
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
-		.with_blobs(blobs)
+		.with_prepared(prepared.cloned())
 		.with_deployment(store.deployment.clone())
 		.with_storage(
 			match mode {
@@ -506,24 +524,28 @@ async fn place_locked(
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
-	let ledger = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.order_by(&["id"]);
-	let mut pods = if crate::database::sweep::active() {
-		ledger
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut **tx)
-			.await
-	} else {
-		// lock-wait: interactive placement must charge the complete Pod budget.
-		let locked = ledger.select_for_update();
-		locked.all_with_executor(&mut **tx).await
-	}
-	.map_err(DbError::from)?;
+	let behavior = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	let mut pods: Vec<TaskPod> = {
+		use reinhardt::query::{Expr, ExprTrait as _};
+		crate::database::lock_order::queries::query_all_models(
+			&mut **tx,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
+	};
 	// An expired sibling is still charged until its retirement is observed.
 	// Fence it through the same reducer and roll back the entire attempt on
 	// a busy Layer, including any earlier ticks in this ledger.
@@ -566,7 +588,7 @@ async fn place_locked(
 			}
 			// The volume is being saved, verified or deleted; the Task gets a
 			// Pod once the Layer is Active or Stowed again.
-			_ => return Ok(Err(PlacementWait::Checkpoint)),
+			_ => return Ok(Err(PlacementWait::Checkpoint(None))),
 		}
 	}
 	// A Pod whose lease ran out is Lost before it is reused.
@@ -598,7 +620,7 @@ async fn place_locked(
 		&& live(pod)
 	{
 		if pod.state == PodState::Draining.as_str() {
-			return Ok(Err(PlacementWait::Checkpoint));
+			return Ok(Err(PlacementWait::Checkpoint(None)));
 		}
 		// A Pod the node cannot schedule or grow holds new commands under the
 		// capacity deadline (#1503 decision 9).
@@ -614,7 +636,7 @@ async fn place_locked(
 	let mut sizing = None;
 	let mut warm = size;
 	if !has_volume {
-		let target = storage::size(
+		let target = match storage::size(
 			locked,
 			tenant,
 			space,
@@ -622,7 +644,13 @@ async fn place_locked(
 			size.storage_bytes,
 			rows.as_ref().map(|r| &r.layer),
 		)
-		.await?;
+		.await?
+		{
+			storage::Sizing::Volume(target) => target,
+			storage::Sizing::Checkpoint(checkpoint) => {
+				return Ok(Err(PlacementWait::Checkpoint(Some(checkpoint))));
+			}
+		};
 		size.storage_bytes = target.bytes;
 		if let PlacementMode::Tool { .. } = mode {
 			settings.task_capacity = Some(size);
@@ -741,12 +769,42 @@ async fn place_locked(
 		}
 		None => {
 			let waiting = stint::pending_for(tx, space, task).await?;
-			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
+			let children = stint::child_inputs(tx, &waiting).await?;
+			let Some(version) = bases::current_version(&mut **tx, space).await? else {
+				return Ok(Err(PlacementWait::Prepare(inherit::Preparation::new(
+					tenant,
+					space,
+					inherit::Lower::Empty,
+				))));
+			};
 			let (space_ancestor, version, inherited, retry_notice) =
 				match fold::child_base(locked, tenant, space, task, version).await? {
 					Ok(base) => base,
+					Err(PlacementWait::Prepare(preparation)) => {
+						return Ok(Err(PlacementWait::Prepare(
+							preparation.with_children(children),
+						)));
+					}
 					Err(wait) => return Ok(Err(wait)),
 				};
+			// Completed children lie over the first lower; merging them reads
+			// blobs, so it was prepared for exactly this lower and these results.
+			let first = if children.is_empty() {
+				None
+			} else {
+				let prepared = locked.prepared();
+				let Some(first) = prepared.and_then(|p| p.first(&version, &children)) else {
+					let lower = prepared
+						.and_then(|p| p.source_of(&version))
+						.unwrap_or(inherit::Lower::Stored(version));
+					return Ok(Err(PlacementWait::Prepare(
+						inherit::Preparation::new(tenant, space, lower).with_children(children),
+					)));
+				};
+				let first = first.clone();
+				locked.promote_prepared().await?;
+				Some(first)
+			};
 			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
@@ -761,7 +819,9 @@ async fn place_locked(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(blobs.as_ref(), tx, &mut l, &version, waiting).await?;
+			if let Some(first) = &first {
+				stint::apply_first(tx, &mut l, first, waiting).await?;
+			}
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -959,6 +1019,11 @@ impl PodCapacityReport {
 			Self::Evicted => "The Task's Pod was evicted or ended under memory pressure.",
 		}
 	}
+}
+
+/// Fail process start when Task Layer archives cannot be spooled here.
+pub(crate) async fn check_spool() -> Result<()> {
+	snapshot::check_spool().await
 }
 
 /// The lease reconciliation pass: Runner observations, then the server clock
@@ -1185,9 +1250,11 @@ mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
+pub(crate) mod materialize;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
 /// Hold `space` until the transaction ends, so that nobody publishes a Base in it
@@ -1204,6 +1271,7 @@ pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
+mod publication;
 mod snapshot;
 pub(crate) mod stint;
 mod unchanged;
@@ -1341,31 +1409,27 @@ pub(crate) async fn purge_space(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	for layer in layers {
-		if !layer.thread_deleted
-			|| !layer.discarded
-			|| !layer.task_ended
-			|| layer.state == LayerState::Released.as_str()
-		{
-			lifecycle::apply(tx, layer.id, &Event::ThreadDeleted, now).await?;
-		}
+	let purge_layer_ids: Vec<Uuid> = layers
+		.into_iter()
+		.filter(|layer| {
+			!layer.thread_deleted
+				|| !layer.discarded
+				|| !layer.task_ended
+				|| layer.state == LayerState::Released.as_str()
+		})
+		.map(|layer| layer.id)
+		.collect();
+	let (layer_rows, warm_pods) =
+		lifecycle::load_for_purge(&mut **tx, tenant, space, &purge_layer_ids).await?;
+	for rows in layer_rows {
+		lifecycle::apply_rows(&mut **tx, rows, &Event::ThreadDeleted, now).await?;
 	}
-	let warm_pods = TaskPod::objects()
-		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_layer_id().is_null())
-		.order_by(&["id"])
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?;
 	for pod in warm_pods {
 		let state = PodState::parse(&pod.state);
 		if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
-			lifecycle::retire_warm(tx, pod.id, now).await?;
+			lifecycle::retire_warm_row(&mut **tx, pod, now).await?;
 		} else if state.is_some_and(|s| !s.live()) && !retiring(&pod) {
-			lifecycle::apply_warm(tx, pod.id, None, now).await?;
+			lifecycle::apply_warm_row(&mut **tx, pod, None, now).await?;
 		}
 	}
 	use reinhardt::query::{

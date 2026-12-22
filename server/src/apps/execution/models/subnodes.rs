@@ -175,6 +175,7 @@ pub struct SubnodeLimitRecord {
 	pub updated_by: String,
 }
 
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	registry::EntityRef,
@@ -185,7 +186,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -319,19 +320,25 @@ impl SubnodeLimitRecord {
 		tenant: &str,
 		exclusive: bool,
 	) -> Result<()> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("name"))
 			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+			.and_where(Expr::col("name").eq(tenant.to_owned()));
+		lock_order::scalar_optional::<String>(
+			tx,
+			LockResource::Tenants,
+			vec![LockKey::Text(tenant.to_owned())],
+			if exclusive {
+				LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(Error::Forbidden)?;
+				LockMode::Share
+			},
+			None,
+			query,
+		)
+		.await?
+		.ok_or(Error::Forbidden)?;
 		Ok(())
 	}
 	pub(crate) async fn get(

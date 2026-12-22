@@ -18,7 +18,7 @@ use openidconnect::{
 	core::{CoreJsonWebKeySet, CoreRsaPrivateSigningKey},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -438,15 +438,30 @@ async fn backchannel_logout_revokes_a_concurrently_issued_desktop_session(
 		.execute(fixture.f.store.pool.driver())
 		.await
 		.unwrap();
-	let mut tx = fixture.f.store.pool.driver().begin().await.unwrap();
+	let mut tx = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
 	// The exchange obtains identity SHARE before waiting for this browser row.
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_sessions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardSessions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			fixture.browser,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let issuing = tokio::spawn({
 		let app = app.clone();
 		async move { exchange(&app, input).await }
@@ -505,14 +520,29 @@ async fn handoff_cannot_issue_after_backchannel_logout_wins_identity_lock(
 ) {
 	let input = fixture.handoff().await;
 	let app = fixture.app.clone();
-	let mut tx = fixture.f.store.pool.driver().begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("dashboard_sessions"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock).fetch_one(&mut *tx).await.unwrap();
+	let mut tx = fixture
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<uuid::Uuid>(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::DashboardSessions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			fixture.browser,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("dashboard_sessions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(fixture.browser)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let revoking = tokio::spawn({
 		let app = app.clone();
 		let token = fixture.logout_token("both");

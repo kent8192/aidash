@@ -144,12 +144,26 @@ async fn worker_delegates_to_an_agent_on_a_sibling_node(
 	let pending = common::tool_pending(
 		json!({"response":response,"cursor":0,"request_window":120000,"request_tokens":0}),
 	);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(pending)
-		.bind(run.id)
-		.execute(f.store.pool.fixture_driver())
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value(Alias::new("pending"), pending)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(
 		Harness {
 			federation: f.clone()
@@ -1308,17 +1322,23 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	// a distribution writer queues. New child definitions must then be checked
 	// on that outer transaction, never by taking another inner shared lease.
 	let mut approval = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	aidash_server::database::native::query(
-		&reinhardt::query::Query::select()
+	aidash_server::database::lock_order::scalar_one::<bool>(
+		approval.as_mut(),
+		aidash_server::database::lock_order::LockResource::AuthorizationCatalog,
+		vec![aidash_server::database::lock_order::LockKey::Text(format!(
+			"{}:child@1.0.0",
+			aidash_domain::nodes::NodeName::derived("acme")
+		))],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
 			.column(reinhardt::query::Alias::new("enabled"))
 			.from(reinhardt::query::Alias::new("authorization_catalog"))
 			.and_where(Expr::col("tenant").eq("acme"))
 			.and_where(Expr::col("entry_id").eq("child"))
 			.and_where(Expr::col("entry_version").eq("1.0.0"))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(reinhardt::query::PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.execute(&mut *approval)
 	.await
 	.unwrap();
 	let mut concurrent = tokio::task::JoinSet::new();
@@ -1347,15 +1367,12 @@ async fn child_execution_retains_parent_authority_and_supports_credential_rotati
 	.await
 	.unwrap();
 	concurrent.spawn(async move {
-		aidash_server::database::native::query(
-			&reinhardt::query::Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					reinhardt::query::IntoIden::into_iden("pg_advisory_xact_lock"),
-					vec![Expr::value(74003201_i64).into()],
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
+		aidash_server::database::lock_order::advisory_xact(
+			writer.as_mut(),
+			aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+			aidash_server::database::lock_order::LockKey::Int(74_003_201),
+			vec![Expr::value(74_003_201_i64).into()],
 		)
-		.execute(&mut *writer)
 		.await?;
 		writer.commit().await
 	});
@@ -1997,12 +2014,25 @@ async fn legacy_pinned_skills_leave_the_node_state_readable(
 		.find(|definition| definition["definition"]["kind"] == "agent")
 		.expect("the admitted Run pins its Agent");
 	pinned_agent["definition"]["skills"] = json!(["historical-skill"]);
-	sqlx::query("UPDATE task_executions SET context = $1 WHERE id = $2")
-		.bind(&context)
-		.bind(run.id)
-		.execute(f.store.pool.fixture_driver())
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("context"), context.clone())
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 
 	let (status, state) = request(&app, &token, "GET", "/api/state", Value::Null).await;
 	assert_eq!(status, 200, "{state}");
@@ -2044,52 +2074,66 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	let visible = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let denied: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
 	{
-		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
-		let mut insert = Query::insert();
-		insert.into_table(Alias::new("task_executions")).columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"updated_at",
-				"tenant",
-			]
-			.map(Alias::new),
-		);
+		use reinhardt::query::{Alias, IntoValue, Query};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let newer = chrono::Utc::now() + chrono::Duration::seconds(1);
-		for id in &denied {
-			insert
-				.values_expr(vec![
-					IntoValue::into_value(*id).into(),
-					IntoValue::into_value(Uuid::new_v4()).into(),
-					IntoValue::into_value(visible.thread_id).into(),
-					IntoValue::into_value(
-						aidash_domain::nodes::NodeAddress::derived(
-							f.config.deployment.as_str(),
-							"acme",
-						)
-						.to_string(),
-					)
-					.into(),
-					IntoValue::into_value(
-						aidash_domain::nodes::NodeName::derived("acme").to_string(),
-					)
-					.into(),
-					IntoValue::into_value("research").into(),
-					IntoValue::into_value("1.0.0").into(),
-					IntoValue::into_value(newer).into(),
-					Expr::value("acme").into(),
-				])
-				.expect("one value per column");
-		}
-		sqlx::query(&insert.to_string(PostgresQueryBuilder))
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut sorted = denied.clone();
+		sorted.sort();
+		aidash_server::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			sorted
+				.iter()
+				.copied()
+				.map(aidash_server::database::lock_order::LockKey::Uuid)
+				.collect(),
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"updated_at",
+						"tenant",
+					]
+					.map(Alias::new),
+				);
+				for id in &sorted {
+					insert
+						.values_expr(vec![
+							IntoValue::into_value(*id).into(),
+							IntoValue::into_value(Uuid::new_v4()).into(),
+							IntoValue::into_value(visible.thread_id).into(),
+							IntoValue::into_value(
+								aidash_domain::nodes::NodeAddress::derived(
+									f.config.deployment.as_str(),
+									"acme",
+								)
+								.to_string(),
+							)
+							.into(),
+							IntoValue::into_value(
+								aidash_domain::nodes::NodeName::derived("acme").to_string(),
+							)
+							.into(),
+							IntoValue::into_value("research").into(),
+							IntoValue::into_value("1.0.0").into(),
+							IntoValue::into_value(newer).into(),
+							Expr::value("acme").into(),
+						])
+						.expect("one value per column");
+				}
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"hidden-runs","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"],"ids":denied}}));
 	assert_eq!(
@@ -4214,20 +4258,27 @@ mod approval_modes {
 	/// Moves the Answer Deadline of the question the Run waits on into the past,
 	/// as if the person's time to answer had run out.
 	async fn let_the_deadline_pass(f: &aidash_server::federation::Federation, run: Uuid) {
-		execute(
-			f,
-			Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(
-					Alias::new("pending"),
-					Expr::cust(
-						"jsonb_set(pending, '{data,answer_by}', to_jsonb(clock_timestamp() - interval '1 second'))",
-					),
-				)
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::val(run)))
-				.to_string(PostgresQueryBuilder),
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{data,answer_by}', to_jsonb(clock_timestamp() - interval '1 second'))",
+						),
+					)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+			},
 		)
-		.await;
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// The stored answer to the Run's question and who gave it.
@@ -7559,12 +7610,23 @@ impl SubnodeRig {
 	}
 
 	async fn set_run_control(&self, run: Uuid, control: &str) {
-		sqlx::query("UPDATE task_executions SET control = $1 WHERE id = $2")
-			.bind(control)
-			.bind(run)
-			.execute(self.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = self.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), control)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 }
 
@@ -8326,11 +8388,26 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		.expect("leader Run admitted");
 	assert_eq!(child.thread_id, thread);
 	// Select the creator for its thread read before exercising the member.
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
+	let set_control = async |id: Uuid, control: &str| {
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), control)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	};
+	set_control(child.id, "PAUSED").await;
 	let read = inject(
 		"thread_read",
 		json!({"thread_id":thread,"kind":"task","id":child_task}),
@@ -8341,41 +8418,49 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 		read.to_string().contains("Investigate"),
 		"creator read: {read}"
 	);
-	sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	set_control(child.id, "ACTIVE").await;
 	// Fence the creator in this fixture so worker_once selects the member Run.
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(creator_run)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	set_control(creator_run, "PAUSED").await;
 	let pending = common::tool_pending(
 		json!({"response":{"text":"","tool_calls":[{"id":"message-creator","name":"subnode_message","arguments":{"content":"Investigation complete"}}],"input_tokens":0,"output_tokens":0},"cursor":0,"request_window":120000,"request_tokens":0}),
 	);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(pending)
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "TOOL_CALL")
+					.value(Alias::new("pending"), pending)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(child.id)));
+			},
+		)
 		.await
 		.unwrap();
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+		tx.commit().await.unwrap();
+	}
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	// A creator worker retains a key-share lock on its Run during provider I/O.
-	let mut creator_authority = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut creator_authority = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		creator_authority.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			creator_run,
+		)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(creator_run)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *creator_authority)
 	.await
 	.unwrap();
 	// The recovery cursor already passed this older Run; the second pass wraps.
@@ -8435,19 +8520,11 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	)
 	.await;
 	assert_eq!(status, 200, "member Run: {body}");
-	sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
-		.bind(creator_run)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	set_control(creator_run, "ACTIVE").await;
 	// The creator now writes to its Thread and observes it, events included. The
 	// member's message event names a Run of the Subnode's Thread, which the
 	// creator's recorded reads must not treat as a vanished source.
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	set_control(child.id, "PAUSED").await;
 	let note = inject(
 		"thread_message",
 		json!({"content":"Creator note"}),
@@ -8461,11 +8538,7 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 			&& observed.to_string().contains("Investigation complete"),
 		"creator observation: {observed}"
 	);
-	sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
-		.bind(child.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	set_control(child.id, "ACTIVE").await;
 	let (status, body) = request(
 		app,
 		token,
@@ -8510,16 +8583,19 @@ async fn subnode_creation_task_and_creator_cancellation_share_the_real_authority
 	assert_eq!(body[0]["id"], json!(subnode));
 	assert_eq!(body[0]["member_runs"][0]["id"], json!(child.id));
 	// A member worker retains this lock through its authority transaction.
-	let mut authority = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut authority = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		authority.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(child.id)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(child.id)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *authority)
 	.await
 	.unwrap();
 	let (status, body) = tokio::time::timeout(
@@ -9180,16 +9256,24 @@ impl LateFiles {
 		.await;
 		assert_eq!(status, 200, "scratch space: {space}");
 		let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
-		sqlx::query(
-			&Query::update()
-				.table("threads")
-				.value("scratch_space_id", space)
-				.and_where(Expr::col("id").eq(Expr::value(late.thread)))
-				.to_string(PostgresQueryBuilder),
+		let mut tx = rig.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				late.thread,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value("scratch_space_id", space)
+					.and_where(Expr::col("id").eq(Expr::value(late.thread)));
+			},
 		)
-		.execute(rig.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 		let files = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
 			String,
 			Vec<u8>,
@@ -9334,36 +9418,41 @@ async fn hold_file_write(
 	rig: &SubnodeRig,
 	files: &LateFiles,
 	call: LateCall,
-) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
-	use reinhardt::query::{LockType, PostgresQueryBuilder, Query};
+) -> (aidash_server::database::native::Transaction, i32) {
+	use reinhardt::query::Query;
 
-	let mut tx = rig.f.store.pool.fixture_driver().begin().await.unwrap();
+	let mut tx = rig.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	match call {
 		LateCall::Copy => {
-			sqlx::query(
-				&Query::select()
+			aidash_server::database::lock_order::scalar_one::<Uuid>(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::ScratchSpaces,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					files.space,
+				)],
+				aidash_server::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
 					.column("id")
 					.from("scratch_spaces")
 					.and_where(Expr::col("id").eq(Expr::value(files.space)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.fetch_one(&mut *tx)
 			.await
 			.unwrap();
 		}
 		LateCall::Message => {
 			// Reinhardt Query has no table-lock statement. This fixture-only
 			// lock blocks INSERT without blocking earlier authorization reads.
-			sqlx::query("LOCK TABLE channel_attachments IN SHARE MODE")
+			aidash_server::database::native::query("LOCK TABLE channel_attachments IN SHARE MODE")
 				.execute(&mut *tx)
 				.await
 				.unwrap();
 		}
 	}
 
-	let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *tx)
+	let pid = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *tx)
 		.await
 		.unwrap();
 	(tx, pid)
@@ -9562,23 +9651,48 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 			.unwrap();
 	// The end is written in a transaction of its own and committed after the
 	// call has passed the entrance and reached the write.
-	let mut ending = f.store.pool.fixture_driver().begin().await.unwrap();
-	let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *ending)
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let holder: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *ending)
 		.await
 		.unwrap();
-	sqlx::query("SELECT id FROM subnodes WHERE id = $1 FOR UPDATE")
-		.bind(files.late.subnode)
-		.fetch_one(&mut *ending)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			ending.as_mut(),
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				files.late.subnode,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.subnode)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
-	sqlx::query(
-		"UPDATE subnodes SET state = 'dissolved', ended_at = now(), ended_reason = 'dissolved' WHERE id = $1",
-	)
-	.bind(files.late.subnode)
-	.execute(&mut *ending)
-	.await
-	.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			ending.as_mut(),
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				files.late.subnode,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("state"), "dissolved")
+					.value_expr(Alias::new("ended_at"), Expr::cust("now()"))
+					.value(Alias::new("ended_reason"), "dissolved")
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.subnode)));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	files.stage(&rig, call).await;
 	let worker = start_worker(&rig);
 	until_waiting(
@@ -9601,11 +9715,25 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 			.all(|query| query.contains("subnodes") && query.contains("FOR SHARE")),
 		"the call must wait at the Subnode check: {waiting:?}"
 	);
-	sqlx::query("UPDATE task_executions SET control = 'CANCELLED' WHERE id = $1")
-		.bind(files.late.member.id)
-		.execute(&mut *ending)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		aidash_server::database::lock_order::execute_update_for_mode(
+			ending.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				files.late.member.id,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "CANCELLED")
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(files.late.member.id)));
+			},
+		)
 		.await
 		.unwrap();
+	}
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(
@@ -9672,23 +9800,44 @@ async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
 	let node = rig.node.node.to_string();
 	let browser = common::BrowserMapping::new(&f, "acme", "alice").await;
 	// Put the creating Run after its member in the physical scan of pending Runs.
-	sqlx::query("UPDATE task_executions SET revision = revision WHERE id = $1")
-		.bind(rig.creator_run)
-		.execute(f.store.pool.fixture_driver())
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				rig.creator_run,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("revision"), Expr::cust("revision"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.creator_run)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	// A member's write keeps this shared lock until its event is published.
 	let mut write = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	use reinhardt::query::{LockType, PostgresQueryBuilder, Query};
-	aidash_server::database::native::query_scalar::<Uuid>(
-		&Query::select()
+	use reinhardt::query::Query;
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		write.as_mut(),
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			subnode.subnode,
+		)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.column("id")
 			.from("subnodes")
 			.and_where(Expr::col("id").eq(Expr::value(subnode.subnode)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_one(&mut *write)
 	.await
 	.unwrap();
 	let holder = aidash_server::database::native::query_scalar::<i32>(
@@ -10567,12 +10716,26 @@ async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 	entry.id = "new-model-without-carry-source".into();
-	let mut held = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT tenant FROM authorization_bundles WHERE tenant = $1 FOR SHARE")
-		.bind("acme")
-		.execute(&mut *held)
+	let mut held = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<String>(
+			held.as_mut(),
+			aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+			vec![aidash_server::database::lock_order::LockKey::Text(
+				"acme".to_owned(),
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("authorization_bundles"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value("acme")))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
+	}
 	let result = tokio::time::timeout(
 		std::time::Duration::from_secs(30),
 		request(
@@ -11156,13 +11319,24 @@ async fn stints_follow_waking_and_sleeping(
 			}
 			None => "jsonb_set(pending, '{data}', '{}'::jsonb)".to_owned(),
 		};
-		sqlx::query(&format!(
-			"UPDATE task_executions SET phase = '{phase}', pending = {pending} WHERE id = '{}'",
-			run.id
-		))
-		.execute(driver)
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), phase)
+					.value_expr(Alias::new("pending"), Expr::cust(pending))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	};
 	assert!(stints(run.id).await.is_empty());
 	assert!(worker.worker_once().await.unwrap());
@@ -11223,22 +11397,37 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 	assert!(worker.worker_once().await.unwrap());
 	// Lease writes pass the input ledger gate as an upgraded worker's do.
 	let lease = async |owner: Option<Uuid>| {
-		let mut tx = driver.begin().await.unwrap();
-		sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-		// The owner stays on the Run row; the lease clock lives in run_leases.
-		sqlx::query(
-			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) \
-			 UPDATE task_executions SET lease_owner = $2 WHERE id = $1",
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::native::query(
+			"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
 		)
-		.bind(run.id)
-		.bind(owner)
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-		sqlx::query(
+		// The owner stays on the Run row; the lease clock lives in run_leases.
+		aidash_server::database::native::query("DELETE FROM run_leases WHERE run_id = $1")
+			.bind(run.id)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		{
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("lease_owner"), owner)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+				},
+			)
+			.await
+			.unwrap();
+		}
+		aidash_server::database::native::query(
 			"INSERT INTO run_leases (run_id, tenant, owner, until) \
 			 SELECT id, tenant, lease_owner, CURRENT_TIMESTAMP + interval '5 minutes' \
 			 FROM task_executions WHERE id = $1 AND lease_owner IS NOT NULL",
@@ -11271,20 +11460,51 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 
 	// Assert
 	assert_eq!(stints().await, [(false, Some(third.to_string()), 2)]);
-	sqlx::query(&format!(
-		"UPDATE task_executions SET phase = 'WAITING', pending = jsonb_set(pending, '{{data}}', jsonb_build_object('reason', 'human')) WHERE id = '{}'",
-		run.id
-	))
-	.execute(driver)
-	.await
-	.unwrap();
-	sqlx::query(&format!(
-		"UPDATE task_executions SET phase = 'READY', pending = jsonb_set(pending, '{{data}}', '{{}}'::jsonb) WHERE id = '{}'",
-		run.id
-	))
-	.execute(driver)
-	.await
-	.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "WAITING")
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{data}', jsonb_build_object('reason', 'human'))",
+						),
+					)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "READY")
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust("jsonb_set(pending, '{data}', '{}'::jsonb)"),
+					)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(worker.worker_once().await.unwrap());
 	let recorded = stints().await;
 	assert_eq!(recorded.len(), 2);
@@ -11353,13 +11573,25 @@ async fn a_pause_ends_the_stint_and_a_resume_opens_the_next(
 	// Act and Assert: a person pauses the Run.
 	control("pause").await;
 	assert_eq!(stints().await, [(true, Some("paused".into()))]);
-	sqlx::query(&format!(
-		"UPDATE task_executions SET pending = pending WHERE id = '{}'",
-		run.id
-	))
-	.execute(driver)
-	.await
-	.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("pending"), Expr::cust("pending"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert_eq!(
 		stints().await,
 		[(true, Some("paused".into()))],

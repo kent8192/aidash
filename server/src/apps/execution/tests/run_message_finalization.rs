@@ -2,6 +2,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
@@ -541,12 +542,22 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
-	sqlx::query("UPDATE task_executions SET lease_owner = $2 WHERE id = $1")
-		.bind(run.id)
-		.bind(old_worker)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("lease_owner", old_worker).and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	lease_clock(
 		f.store.pool.fixture_driver(),
 		run.id,
@@ -2454,36 +2465,75 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
 	let pool = f.store.pool.fixture_driver();
-	let mut worker = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(run.id)
-		.execute(&mut *worker)
-		.await
-		.unwrap();
-	let end = "UPDATE tasks SET status = 'FAILED', revision = revision + 1 WHERE id = $1";
+	let mut worker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *worker,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	// Act: end the Task while the worker holds the Run row.
-	let mut ending = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL lock_timeout = '2s'")
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query("SET LOCAL lock_timeout = '2s'")
 		.execute(&mut *ending)
 		.await
 		.unwrap();
-	let past_worker = sqlx::query(end)
-		.bind(run.task_id)
-		.execute(&mut *ending)
-		.await;
+	let past_worker = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *ending,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			run.task_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "FAILED")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+		},
+	)
+	.await;
 	ending.rollback().await.unwrap();
 	worker.rollback().await.unwrap();
 	// Act: end it while a sender holds the inbox head.
-	let mut sender = pool.begin().await.unwrap();
-	sqlx::query(
-		"INSERT INTO run_inbox_heads (run_id, tenant) SELECT id, tenant FROM task_executions \
-		 WHERE id = $1 ON CONFLICT (run_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	let mut sender = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let source = Query::select()
+		.columns(["id", "tenant"])
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *sender,
+		aidash_server::database::lock_order::LockResource::RunInboxHeads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_column("tenant")
+						.to_owned(),
+				);
+		},
 	)
-	.bind(run.id)
-	.execute(&mut *sender)
 	.await
 	.unwrap();
-	let mut ending = pool.begin().await.unwrap();
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	sqlx::query("SET LOCAL lock_timeout = '200ms'")
 		.execute(&mut *ending)
 		.await

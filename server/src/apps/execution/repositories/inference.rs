@@ -8,7 +8,10 @@ use crate::apps::execution::models::{
 	event_records,
 	inference::{InferenceAttempt, InferenceProgressRecord},
 };
-use crate::database::native::{Decode, Executor};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	native::{Decode, Executor},
+};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::provider::progress::{
@@ -19,8 +22,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, Func, IntoIden, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Func, IntoIden, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -281,14 +284,22 @@ pub(crate) async fn close_pending(
 	run: Uuid,
 	outcome: Option<ProgressOutcome>,
 ) -> Result<Vec<ProgressOutcome>> {
-	let pending = rows::<PendingAttempt>(
+	// close_pending runs after run_inbox_heads (3500) in save_run_fenced and
+	// settle::step; keep this acquire non-blocking.
+	let pending = lock_order::queries::query_all_as::<PendingAttempt>(
 		&mut *tx,
+		LockResource::InferenceAttempts,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new(InferenceAttempt::table_name()))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("outcome").is_null())
-			.lock(LockType::Update),
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned(),
+		Some("id"),
 	)
 	.await?;
 	if pending.is_empty() {
@@ -313,8 +324,12 @@ pub(crate) async fn close_orphans(
 	node: &str,
 ) -> Result<Vec<ProgressOutcome>> {
 	let attempts = Alias::new(InferenceAttempt::table_name());
-	let runs = rows::<OrphanedRun>(
+	let runs = lock_order::queries::query_all_as::<OrphanedRun>(
 		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
 		Query::select()
 			.column((Alias::new("task_executions"), Alias::new("id")))
 			.from(Alias::new("task_executions"))
@@ -332,9 +347,13 @@ pub(crate) async fn close_orphans(
 					.and_where(Expr::col((attempts, Alias::new("outcome"))).is_null())
 					.to_owned(),
 			))
+			.order_by(
+				(Alias::new("task_executions"), Alias::new("id")),
+				Order::Asc,
+			)
 			.limit(ORPHAN_BATCH)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked),
+			.to_owned(),
+		Some("id"),
 	)
 	.await?;
 	let mut closed = Vec::new();
@@ -476,15 +495,20 @@ pub(crate) async fn append(
 	attempt: InferenceAttemptId,
 	batch: &[InferenceProgress],
 ) -> Result<()> {
-	let pending = rows::<PendingAttempt>(
+	let pending = lock_order::queries::query_all_as::<PendingAttempt>(
 		&mut *tx,
+		LockResource::InferenceAttempts,
+		vec![LockKey::Uuid(attempt.0)],
+		LockMode::Update,
+		None,
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new(InferenceAttempt::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(attempt.0)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("outcome").is_null())
-			.lock(LockType::Update),
+			.to_owned(),
+		None,
 	)
 	.await?;
 	if pending.is_empty() {
@@ -542,8 +566,12 @@ pub(crate) async fn accept_sampling(
 /// window ago. `started` and `outcome` rows live as long as the Run.
 pub(crate) async fn prune(tx: &mut dyn TransactionExecutor) -> Result<u64> {
 	let retention = Expr::value(format!("{} seconds", RETENTION.as_secs())).cast_as("interval");
-	let due = rows::<PendingAttempt>(
+	let due = lock_order::queries::query_all_as::<PendingAttempt>(
 		&mut *tx,
+		LockResource::InferenceAttempts,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new(InferenceAttempt::table_name()))
@@ -554,9 +582,10 @@ pub(crate) async fn prune(tx: &mut dyn TransactionExecutor) -> Result<u64> {
 					.lt(Expr::current_timestamp().sub(retention)),
 			)
 			.order_by(Alias::new("finished_at"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
 			.limit(PRUNE_BATCH)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked),
+			.to_owned(),
+		Some("id"),
 	)
 	.await?;
 	if due.is_empty() {

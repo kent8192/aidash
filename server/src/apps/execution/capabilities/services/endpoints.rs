@@ -155,6 +155,10 @@ pub(crate) async fn file_search(
 ) -> Result<Envelope> {
 	dispatch(f, actor, id, "file_search", json!(input)).await
 }
+/// The most rounds of outside work one file call runs: placing its Task Pod,
+/// then drawing a page or reading a saved tree.
+const OUTSIDE_ROUNDS: usize = 3;
+
 async fn dispatch(
 	f: Federation,
 	actor: Actor,
@@ -165,40 +169,48 @@ async fn dispatch(
 	use super::service::Invocation;
 	use crate::apps::execution::repositories::subnodes;
 
-	let (mut access, run) = run_access(&f, actor.clone(), id).await?;
+	let (mut access, mut run) = run_access(&f, actor.clone(), id).await?;
 	let key = Uuid::new_v4().to_string();
 	let writes = !matches!(
 		name,
 		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
 	);
-	let result = async {
-		if writes {
-			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-		}
-		service::invoke(&f.store, &mut access, &run, name, input.clone(), &key, None).await
-	}
-	.await;
 	let policy_revision = access.snapshot.revision;
-	let request = match access.finish(result).await? {
-		Invocation::Complete(output) => return Ok(*output),
-		Invocation::Page(plan) => {
-			let drawn = plan.execute(&f.store).await?;
-			let (mut access, run) = run_access(&f, actor, id).await?;
-			let result = async {
-				if access.snapshot.revision != policy_revision {
-					return Err(Error::Forbidden);
-				}
-				match service::invoke(&f.store, &mut access, &run, name, input, &key, Some(drawn))
-					.await?
-				{
-					Invocation::Complete(output) => Ok(*output),
-					_ => Err(Error::Conflict("FILE_CHANGED".into())),
-				}
+	// Work the call runs outside its transaction (a page to draw, a Task Pod
+	// to place, a saved tree to read) is run here with the authority
+	// committed, then the call is made again under a fresh one.
+	let mut drawn = None;
+	let mut rounds = 0;
+	let request = loop {
+		let result = async {
+			if access.snapshot.revision != policy_revision {
+				return Err(Error::Forbidden);
 			}
-			.await;
-			return access.finish(result).await;
+			if writes {
+				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+			}
+			service::invoke(
+				&f.store,
+				&mut access,
+				&run,
+				name,
+				input.clone(),
+				&key,
+				drawn.take(),
+			)
+			.await
 		}
-		Invocation::Pod(request) => request,
+		.await;
+		match access.finish(result).await? {
+			Invocation::Complete(output) => return Ok(*output),
+			Invocation::Pod(request) => break request,
+			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
+				rounds += 1;
+				drawn = Some(work.execute(&f.store).await?);
+				(access, run) = run_access(&f, actor.clone(), id).await?;
+			}
+			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
+		}
 	};
 	let ran = request.execute(&run.metadata()).await;
 	let (mut access, run) = run_access(&f, actor, id).await?;
@@ -1446,13 +1458,31 @@ pub(crate) async fn set_preview_limits(
 			COLLECTION,
 		)
 		.await?;
-	let stored = CorePreviewLimits::objects()
-		.filter(CorePreviewLimits::field_tenant().eq(&input.tenant))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
+	use reinhardt::query::{ColumnRef, ExprTrait as _, Query};
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new(CorePreviewLimits::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::value(input.tenant.clone())));
+	let stored = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CorePreviewLimits,
+		vec![crate::database::lock_order::LockKey::Text(
+			input.tenant.clone(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<CorePreviewLimits>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(Error::from)
+	})
+	.transpose()?;
 	if stored
 		.as_ref()
 		.is_some_and(|row| row.revision != input.expected_revision)

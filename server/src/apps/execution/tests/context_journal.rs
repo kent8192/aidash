@@ -344,12 +344,24 @@ async fn a_remote_run_reads_only_its_own_journal(
 	let (_policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (remote, remote_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
-	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")
-		.bind("aidash://elsewhere")
-		.bind(remote.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			remote.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("home_node", "aidash://elsewhere").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(remote.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	f.store
 		.export(&TEST_FIXTURE, remote.id, remote.id, None)
 		.await
@@ -1211,39 +1223,132 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 		.journal_context(&run, worker)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE task_executions SET phase='FAILED', control='PAUSED' WHERE id=$1")
-		.bind(run.id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("phase"), "FAILED")
+					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
-	sqlx::query("UPDATE task_executions SET control='ACTIVE' WHERE id=$1")
-		.bind(run.id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(released(&f.store, run.id).await);
 	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
-	sqlx::query("UPDATE tasks SET journal_range=$2 WHERE id=$1")
-		.bind(run.task_id)
-		.bind(json!({"from_seq":1,"through_seq":3}))
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("journal_range"),
+						json!({"from_seq":1,"through_seq":3}),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.task_id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
-	sqlx::query(
-		"UPDATE subnodes SET state='dissolved', ended_reason='dissolved', ended_at=now() WHERE id=$1",
-	)
-	.bind(subnode)
-	.execute(pool)
-	.await
-	.unwrap();
-	assert!(released(&f.store, run.id).await);
-	sqlx::query("UPDATE tasks SET work_queue_item_task_id=id WHERE id=$1")
-		.bind(run.task_id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(subnode)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("state"), "dissolved")
+					.value(reinhardt::query::Alias::new("ended_reason"), "dissolved")
+					.value_expr(
+						reinhardt::query::Alias::new("ended_at"),
+						reinhardt::query::Expr::cust("now()"),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(subnode)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert!(released(&f.store, run.id).await);
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("work_queue_item_task_id"),
+						run.task_id,
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.task_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
 	sqlx::query("INSERT INTO subnode_journal_items (subnode,tenant,node,card,queue,item,child_task,status,record) SELECT thread_id,tenant,node,thread_id,'evidence','page',task_id,'running','{}' FROM task_executions WHERE id=$1")
 		.bind(run.id).execute(pool).await.unwrap();

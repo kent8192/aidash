@@ -106,14 +106,6 @@ pub(super) async fn plan(
 	Ok(Plan { materials, roots })
 }
 
-/// The Pod that lists the files of a plan with roots.
-pub(super) async fn pod(store: &Store, access: &mut Access, run: &Run) -> Result<PodContext> {
-	crate::bootstrap::file_scope(Some(store), access, Some(run))
-		.pod(&run.metadata())
-		.await?
-		.ok_or_else(|| Error::Conflict("Scratch Space is unavailable".into()))
-}
-
 /// The current version of every Scratch Space file below `roots`. The caller holds
 /// no transaction. Staging refuses a file that changes after this.
 pub(super) async fn scratch_files(

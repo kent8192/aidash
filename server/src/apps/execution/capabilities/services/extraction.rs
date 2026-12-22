@@ -267,18 +267,17 @@ fn cache_id(tenant: &str, digest: &str) -> Uuid {
 }
 
 async fn cache_lock(tx: &mut crate::database::native::Transaction, lock: String) -> Result<()> {
-	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-	crate::database::native::query(
-		&Query::select()
-			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-				vec![Expr::value(lock).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
+	crate::database::lock_order::advisory_xact(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryExtraction,
+		crate::database::lock_order::LockKey::Text(lock.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 /// Only equal targets wait for each other to draw. A nonlocking probe

@@ -72,24 +72,41 @@ fn eligible_terminal(state: &RunState) -> bool {
 async fn events(
 	lease: &mut Lease<'_>,
 	run: Uuid,
+	deadline: Option<&SettlementDeadline>,
 ) -> Result<(Vec<HistoryEntry>, BTreeMap<u64, DateTime<Utc>>)> {
 	let mut entries = Vec::new();
 	let mut times = BTreeMap::new();
 	let mut after = 0i64;
 	loop {
-		let rows = native::query(
-			&Query::select()
-				.columns(["seq", "event", "created_at"])
-				.from(crate::apps::execution::repositories::context_journal::EVENTS)
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("seq").gt(after))
-				.order_by("seq", Order::Asc)
-				.limit(PAGE)
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+		let mut query = Query::select();
+		query
+			.columns(["seq", "event", "created_at"])
+			.from(crate::apps::execution::repositories::context_journal::EVENTS)
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("seq").gt(after))
+			.order_by("seq", Order::Asc)
+			.limit(PAGE);
+		let guard = match deadline {
+			Some(deadline) => Some(
+				deadline
+					.begin_lock("engine_job_closing_events", lease.tx().as_mut())
+					.await?,
+			),
+			None => None,
+		};
+		let held = lock_order::late::query_all(
+			lease.tx().as_mut(),
+			LockResource::RunContextEvents,
+			vec![LockKey::All],
+			LockMode::Share,
+			query,
+			None,
 		)
-		.fetch_all(&mut **lease.tx())
-		.await?;
+		.await;
+		let rows = match guard {
+			Some(guard) => guard.settle(lease.tx().as_mut(), held).await?,
+			None => held?,
+		};
 		for row in &rows {
 			after = row.try_get("seq")?;
 			times.insert(after as u64, row.try_get("created_at")?);
@@ -102,9 +119,13 @@ async fn events(
 	Ok((entries, times))
 }
 
-pub(super) async fn eligible(lease: &mut Lease<'_>, run: &Run) -> Result<Vec<Citation>> {
+async fn eligible(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	deadline: &SettlementDeadline,
+) -> Result<Vec<Citation>> {
 	let coverage = Default::default();
-	let (entries, _) = events(lease, run.id).await?;
+	let (entries, _) = events(lease, run.id, Some(deadline)).await?;
 	let sources = external_memory::RunSources::load(lease, run).await?;
 	let entries = retain_eligible(entries, &sources);
 	Ok(closing::eligible_ranges(&entries, &coverage)
@@ -150,7 +171,7 @@ pub(super) async fn learn(
 	if !unchanged(&record, revision, bank) {
 		return Err(Error::Forbidden);
 	}
-	let access = scope.lease.access().ok_or(Error::Forbidden)?;
+	let access = scope.lease.require_access()?;
 	if !access.run_visible(&record).await? {
 		return Err(Error::Forbidden);
 	}
@@ -171,7 +192,7 @@ pub(super) async fn learn(
 		)
 		.await?;
 	}
-	let (entries, times) = events(scope.lease, run).await?;
+	let (entries, times) = events(scope.lease, run, None).await?;
 	let sources = external_memory::RunSources::load(scope.lease, &record).await?;
 	let external =
 		sources.has_external_invocation || entries.iter().any(|e| sources.is_external(&e.event));
@@ -281,7 +302,7 @@ pub(super) async fn learn(
 			crate::apps::execution::models::context_journal::RunContextJournal::require_events(
 				&mut **scope.lease.tx(),
 				run,
-				LockType::Share,
+				LockMode::Share,
 			)
 			.await?;
 			super::require_hints(scope.lease, scope.models).await?;
@@ -467,22 +488,47 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 		identity.credential_id = credential;
 	}
 	tx.commit().await?;
+	// The route is settled on its own. The job below takes the Thread and the
+	// Journal first, and they come before the enrollment in the lock order.
 	let mut access = Access::begin(store, &identity).await?;
 	access.worker();
-	access.use_node(node.clone()).await?;
-	let enrollment = super::super::memory_enrollment::lock(&mut access, &node).await?;
-	memory_learning::dreaming::ensure(&mut access, store, &node, &enrollment).await?;
-	let pin = DutyPin {
-		duty: enrollment.duty.unwrap_or_default(),
-		revision: enrollment.revision,
-		stage: LearningStage::Extraction,
-	};
-	let mut lease = Lease::Scoped(Box::new(access));
-	let result = prepare(store, &mut lease, id, pin).await;
-	lease.finish(result).await
+	let result = async {
+		access.use_node(node.clone()).await?;
+		let enrollment = super::super::memory_enrollment::lock(&mut access, &node).await?;
+		memory_learning::dreaming::ensure(&mut access, store, &node, &enrollment).await?;
+		Ok(DutyPin {
+			duty: enrollment.duty.unwrap_or_default(),
+			revision: enrollment.revision,
+			stage: LearningStage::Extraction,
+		})
+	}
+	.await;
+	let pin = access.finish(result).await?;
+	leased_settlement::retry_settlement("engine_job_closing_schedule", SETTLE_POLICY, |deadline| {
+		let identity = &identity;
+		let pin = &pin;
+		let node = &node;
+		async move {
+			let mut access = Access::begin(store, identity).await?;
+			access.worker();
+			access.use_node(node.clone()).await?;
+			let mut lease = Lease::Scoped(Box::new(access));
+			let result = prepare(store, &mut lease, id, node, pin.clone(), &deadline).await;
+			lease.finish(result).await
+		}
+	})
+	.await
+	.map_err(SettlementError::into_error)
 }
 
-async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) -> Result<()> {
+async fn prepare(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	node: &aidash_domain::nodes::NodeName,
+	duty: DutyPin,
+	deadline: &SettlementDeadline,
+) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	use reinhardt::query::{BinOper, types::PgBinOper};
 	let run: Run = crate::database::query_as(
@@ -497,11 +543,18 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !terminal(&run) || !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !access.run_visible(&run).await? {
 		return Err(Error::Forbidden);
 	}
-	repository::lock_thread(lease, run.thread_id, true).await?;
+	lock_thread_with_deadline(
+		lease,
+		Some(deadline),
+		"engine_job_closing_schedule",
+		run.thread_id,
+		true,
+	)
+	.await?;
 	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
 		return Ok(());
 	};
@@ -564,18 +617,24 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !policy.learn_from_runs {
 		return Ok(());
 	}
-	let ranges = eligible(lease, &run).await?;
+	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {
 		participant: None,
 		..binding.bank
 	};
 	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
+	// The pin was read in an earlier transaction.
+	let access = lease.require_access()?;
+	let enrollment = super::super::memory_enrollment::read_for_dispatch(access, node).await?;
+	if enrollment.revision != duty.revision || enrollment.duty.unwrap_or_default() != duty.duty {
+		return Err(Error::Conflict("memory enrollment changed".into()));
+	}
 	let episode = episodes::describe(lease, &bank, Some(id), None).await?;
 	if !episode.pending(lease, &bank, None).await? {
 		return Ok(());
 	}
-	enqueue(
+	enqueue_with_deadline(
 		lease,
 		&bank,
 		&binding.provider,
@@ -590,6 +649,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		},
 		"pending",
 		None,
+		Some(deadline),
 	)
 	.await
 }

@@ -124,6 +124,224 @@ async fn every_unit_change_takes_a_new_revision_regardless_of_its_shape(
 	}
 }
 
+/// A batch names its Units in any order, and a fact may depend on a Unit with a
+/// larger ID. The write takes the rows in lock order whatever the caller chose.
+#[rstest]
+#[tokio::test]
+async fn a_batch_deletes_units_in_any_order_with_their_dependents(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let agent = reference("a");
+	let bank =
+		memory::create_participant(&store, &actor, thread, memory::CreateParticipant { agent })
+			.await
+			.unwrap()
+			.bank;
+	let mut ids = [(); 3].map(|()| Uuid::now_v7());
+	ids.sort_unstable();
+	let [dependent, low, high] = ids;
+	let derived = Content {
+		evidence: vec![Evidence::Unit {
+			bank: bank.clone(),
+			id: high,
+			revision: 1,
+		}],
+		..content("Deployments leave from a reviewed branch.")
+	};
+	for (id, content) in [
+		(high, content("Deploy from the release branch only.")),
+		(low, content("Tag every release.")),
+		(dependent, derived),
+	] {
+		memory::mutate(&store, &actor, mutation(&bank, Change::Add { id, content }))
+			.await
+			.unwrap();
+	}
+
+	let written = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			changes: [high, low]
+				.map(|id| Change::Delete {
+					id,
+					expected_revision: 1,
+				})
+				.into(),
+			..mutation(
+				&bank,
+				Change::Delete {
+					id: high,
+					expected_revision: 1,
+				},
+			)
+		},
+	)
+	.await
+	.unwrap();
+
+	let mut deleted: Vec<_> = written
+		.iter()
+		.filter(|unit| unit.deleted)
+		.map(|unit| unit.id)
+		.collect();
+	deleted.sort_unstable();
+	assert_eq!(deleted, [low, high]);
+	let visible = memory::list(
+		&store,
+		&actor,
+		memory::ReadBank {
+			provider: builtin_memory(),
+			bank,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		visible.iter().all(|unit| unit.id == dependent),
+		"{visible:?}"
+	);
+}
+
+/// A batch adds Units in any order, although their IDs are claimed in lock order.
+#[rstest]
+#[tokio::test]
+async fn a_batch_adds_units_in_any_order(#[future] database: DatabaseFixture, bounds: Bounds) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let bank = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let mut ids = [(); 3].map(|()| Uuid::now_v7());
+	ids.sort_unstable();
+	let [low, middle, high] = ids;
+	let add = |id| Change::Add {
+		id,
+		content: content(&format!("Fact {id}")),
+	};
+	let written = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			changes: vec![add(high), add(low), add(middle)],
+			..mutation(&bank, add(high))
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		written.iter().map(|unit| unit.id).collect::<Vec<_>>(),
+		[high, low, middle]
+	);
+}
+
+/// A Unit may support a Unit of another bank, as a publication does. Correcting
+/// it writes that bank too, whose lock must not start as a reader's.
+#[rstest]
+#[tokio::test]
+async fn correcting_a_unit_reaches_its_dependent_in_another_bank(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use aidash_server::database::native;
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let actor = administrator(&store).await;
+	let private = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let shared = Bank {
+		participant: None,
+		..private.clone()
+	};
+	let (source, dependent) = (Uuid::now_v7(), Uuid::now_v7());
+	for (bank, id) in [(&private, source), (&shared, dependent)] {
+		let content = content("Deploy from the release branch only.");
+		memory::mutate(&store, &actor, mutation(bank, Change::Add { id, content }))
+			.await
+			.unwrap();
+	}
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("memory_dependencies"))
+			.columns(
+				[
+					"unit_id",
+					"bank_id",
+					"tenant",
+					"source_kind",
+					"source_id",
+					"source_revision",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.columns(["id", "bank_id", "tenant"].map(Alias::new))
+					.expr(Expr::value("unit"))
+					.expr(Expr::value(source))
+					.expr(Expr::value(1_i64))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("id").eq(Expr::value(dependent)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	memory::mutate(
+		&store,
+		&actor,
+		mutation(
+			&private,
+			Change::Correct {
+				id: source,
+				expected_revision: 1,
+				content: content("Deploy from any reviewed branch."),
+			},
+		),
+	)
+	.await
+	.unwrap();
+
+	let stale: bool = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("stale"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").eq(Expr::value(dependent)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert!(stale, "the other bank's Unit must not outlive its source");
+}
+
 /// A stale observed revision is rejected by compare-and-set: the caller cannot
 /// override another writer's change by restating the revision it last saw.
 /// Readers of revision 1 are forgiven by Built-in Memory, not fenced (#852

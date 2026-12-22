@@ -18,44 +18,48 @@ use uuid::Uuid;
 const TABLE: &str = "memory_closing_prefixes";
 
 async fn opted_in(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
-			.column(("task_executions", "id"))
-			.from(Alias::new("task_executions"))
-			.inner_join(
-				Alias::new("authorization_execution"),
-				Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
-			)
-			.inner_join(
-				Alias::new("memory_learning_enrollments"),
-				Condition::all()
-					.add(
-						Expr::col(("memory_learning_enrollments", "tenant"))
-							.equals(("task_executions", "tenant")),
-					)
-					.add(
-						Expr::col(("memory_learning_enrollments", "node"))
-							.equals(("task_executions", "node")),
-					)
-					.add(
-						Expr::col(("memory_learning_enrollments", "requester"))
-							.equals(("authorization_execution", "root_subject")),
-					),
-			)
-			.inner_join(
-				Alias::new("duties"),
-				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
-			)
-			.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
-			.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
-			.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
-			.and_where(Expr::col(("duties", "halt")).is_null())
-			.limit(1)
-			.lock(reinhardt::query::LockType::Share)
-			.lock_tables([Alias::new("memory_learning_enrollments")])
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(("task_executions", "id"))
+		.from(Alias::new("task_executions"))
+		.inner_join(
+			Alias::new("authorization_execution"),
+			Expr::col(("authorization_execution", "run_id")).equals(("task_executions", "id")),
+		)
+		.inner_join(
+			Alias::new("memory_learning_enrollments"),
+			Condition::all()
+				.add(
+					Expr::col(("memory_learning_enrollments", "tenant"))
+						.equals(("task_executions", "tenant")),
+				)
+				.add(
+					Expr::col(("memory_learning_enrollments", "node"))
+						.equals(("task_executions", "node")),
+				)
+				.add(
+					Expr::col(("memory_learning_enrollments", "requester"))
+						.equals(("authorization_execution", "root_subject")),
+				),
+		)
+		.inner_join(
+			Alias::new("duties"),
+			Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
+		)
+		.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+		.and_where(Expr::col(("memory_learning_enrollments", "selection")).is_not_null())
+		.and_where(Expr::col(("memory_learning_enrollments", "payer")).is_not_null())
+		.and_where(Expr::col(("duties", "halt")).is_null())
+		.limit(1);
+	Ok(crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::MemoryLearningEnrollments,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+		Some(&["memory_learning_enrollments"]),
 	)
-	.fetch_optional(tx)
 	.await?
 	.is_some())
 }

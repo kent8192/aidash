@@ -18,7 +18,10 @@ use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	capabilities::multipart::{self, AppendRefusal, Metadata, SNIFF_BYTES, Span},
-	ports::{blob_store::BlobStore, uploads::UploadedFile},
+	ports::{
+		blob_store::{BlobStore, FencedBlobs as _, StorageGeneration},
+		uploads::UploadedFile,
+	},
 };
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{Expr, ExprTrait};
@@ -913,13 +916,32 @@ pub(crate) async fn claim_attachment(
 	.await
 }
 
+/// The generation the home Cell's catalogue names for a digest it shares.
+pub(crate) async fn shared_generation(
+	home: &mut Access,
+	digest: &str,
+) -> Result<StorageGeneration> {
+	let tenant = home.identity.tenant.clone();
+	crate::apps::execution::repositories::blob_fencing::catalogued(
+		home.tx.native_mut(),
+		&tenant,
+		digest,
+	)
+	.await?
+	.map(|(_, generation)| generation)
+	.ok_or_else(unavailable)
+}
+
 /// Receive a verified upload on the Thread's transaction. The Federation
 /// shares one content-addressed store across Cells. A fresh upload would
-/// discard the existing physical bytes when the local catalog is empty.
+/// discard the existing physical bytes when the local catalog is empty, so
+/// this Cell's row names `shared`, the home Cell's object. Without a home Cell
+/// the digest is already catalogued here.
 pub(crate) async fn receive_attachment(
 	store: &Store,
 	access: &mut Access,
 	file: &UploadedFile,
+	shared: Option<StorageGeneration>,
 ) -> Result<Uuid> {
 	let tenant = access.identity.tenant.clone();
 	let size = i64::try_from(file.size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
@@ -929,9 +951,13 @@ pub(crate) async fn receive_attachment(
 		&file.digest,
 	)
 	.await?;
-	if prior.is_some_and(|stored| stored != size) {
+	if prior.is_some_and(|(stored, _)| stored != size) {
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
+	let generation = match prior {
+		Some((_, generation)) => generation,
+		None => shared.ok_or_else(unavailable)?,
+	};
 	if prior.is_none() {
 		store
 			.capabilities
@@ -947,11 +973,12 @@ pub(crate) async fn receive_attachment(
 		db::insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
+			["tenant", "digest", "size", "storage_generation"],
 			[
 				tenant.clone().into(),
 				file.digest.clone().into(),
 				size.into(),
+				generation.get().into(),
 			],
 		)
 		.await?;
@@ -971,13 +998,16 @@ pub(crate) async fn receive_attachment(
 		.digest
 		.parse()
 		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	if !store
-		.capabilities
-		.blob_store()
-		.await?
-		.exists(&tenant, digest)
-		.await?
-	{
+	let blobs = store.capabilities.blob_store().await?;
+	let stored = crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move {
+			blobs
+				.exists_generation(outside, &tenant, digest, generation)
+				.await
+		})
+	})
+	.await?;
+	if !stored {
 		return Err(unavailable());
 	}
 	Ok(object)

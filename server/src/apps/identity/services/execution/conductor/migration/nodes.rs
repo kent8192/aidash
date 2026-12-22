@@ -28,7 +28,7 @@ use aidash_domain::topology::{
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,23 +210,27 @@ async fn resolve_admitted_subnode(
 	if req.share.stop_tasks.len() != 1 || !req.share.stop_tasks.contains(&task_id) {
 		return Err(Error::Forbidden);
 	}
-	let admission: Option<(Uuid, bool, Value)> = native::query_as(
-		&Query::select()
-			.columns(["id", "cancelled", "description"].map(Alias::new))
-			.from(Alias::new("authorization_remote_admissions"))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("node").eq(Expr::value(receiver_node)))
-			.and_where(Expr::col("source_node").eq(Expr::value(sender.to_string())))
-			.and_where(Expr::col("grant_id").eq(Expr::value(grant_id)))
-			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-			.order_by(Alias::new("created_at"), Order::Desc)
-			.limit(1)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["id", "cancelled", "description"])
-	.fetch_optional(&mut *tx)
-	.await?;
+	let admission: Option<(Uuid, bool, Value)> =
+		crate::database::lock_order::queries::query_optional_columns(
+			&mut *tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.columns(["id", "cancelled", "description"].map(Alias::new))
+				.from(Alias::new("authorization_remote_admissions"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("node").eq(Expr::value(receiver_node)))
+				.and_where(Expr::col("source_node").eq(Expr::value(sender.to_string())))
+				.and_where(Expr::col("grant_id").eq(Expr::value(grant_id)))
+				.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+				.order_by(Alias::new("created_at"), Order::Desc)
+				.limit(1)
+				.to_owned(),
+			&["id", "cancelled", "description"],
+		)
+		.await?;
 	let Some((admission_id, admission_cancelled, description)) = admission else {
 		return Err(Error::Forbidden);
 	};
@@ -271,8 +275,13 @@ async fn locked_participant_executions(
 	local_thread: Uuid,
 	admission_id: Uuid,
 ) -> Result<Vec<ExecutionRow>> {
-	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = native::query_as(
-		&Query::select()
+	let raw_rows = crate::database::lock_order::query_all(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.columns(["id", "phase", "control", "control_source", "lease_owner"].map(Alias::new))
 			.from(Alias::new("task_executions"))
 			.and_where(
@@ -287,12 +296,24 @@ async fn locked_participant_executions(
 					))
 					.or(Expr::col("id").eq(Expr::value(admission_id))),
 			)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned(),
+		None,
+		Some("id"),
 	)
-	.columns(&["id", "phase", "control", "control_source", "lease_owner"])
-	.fetch_all(&mut *tx)
 	.await?;
+	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = raw_rows
+		.iter()
+		.map(|row| {
+			Ok((
+				row.try_get("id")?,
+				row.try_get("phase")?,
+				row.try_get("control")?,
+				row.try_get("control_source")?,
+				row.try_get("lease_owner")?,
+			))
+		})
+		.collect::<Result<_>>()?;
 	Ok(rows
 		.into_iter()
 		.map(
@@ -1697,14 +1718,20 @@ mod tests {
 			.await
 			.unwrap();
 
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("incoming_admission"), Expr::value(admission_id))
-			.and_where(Expr::col("id").eq(Expr::value(subnode)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(subnode)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("incoming_admission"), Expr::value(admission_id))
+					.and_where(Expr::col("id").eq(Expr::value(subnode)));
+			},
+		)
+		.await
+		.unwrap();
 	}
 
 	#[allow(
@@ -1724,49 +1751,54 @@ mod tests {
 		control_source: &str,
 		lease_owner: Option<Uuid>,
 	) {
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"control_source",
-					"context",
-					"pending",
-					"created_at",
-					"lease_owner",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				Expr::value(run_id),
-				Expr::value(tenant),
-				Expr::value(task_id),
-				Expr::value(thread_id),
-				Expr::value(node),
-				Expr::value(home_node),
-				Expr::value("conductor"),
-				Expr::value("2.0.0"),
-				Expr::value(phase),
-				Expr::value(control),
-				Expr::value(control_source),
-				Expr::value(json!({})),
-				Expr::value(json!({})),
-				Expr::value(Utc::now()),
-				Expr::value(lease_owner),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"control_source",
+							"context",
+							"pending",
+							"created_at",
+							"lease_owner",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value(tenant),
+						Expr::value(task_id),
+						Expr::value(thread_id),
+						Expr::value(node),
+						Expr::value(home_node),
+						Expr::value("conductor"),
+						Expr::value("2.0.0"),
+						Expr::value(phase),
+						Expr::value(control),
+						Expr::value(control_source),
+						Expr::value(json!({})),
+						Expr::value(json!({})),
+						Expr::value(Utc::now()),
+						Expr::value(lease_owner),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 		if let Some(owner) = lease_owner {
 			assert!(
 				crate::apps::execution::models::RunLease::take(tx, run_id, owner, 60)
@@ -2195,16 +2227,22 @@ mod tests {
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.unwrap();
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), Expr::value("CANCELLED"))
-			.value(Alias::new("control"), Expr::value("CANCELLED"))
-			.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
-			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(admission_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), Expr::value("CANCELLED"))
+					.value(Alias::new("control"), Expr::value("CANCELLED"))
+					.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+					.and_where(Expr::col("id").eq(Expr::value(admission_id)));
+			},
+		)
+		.await
+		.unwrap();
 		crate::apps::execution::models::RunLease::clear(&mut *tx, admission_id)
 			.await
 			.unwrap();

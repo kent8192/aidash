@@ -564,8 +564,23 @@ pub enum Change {
 #[serde(rename_all = "snake_case")]
 pub enum JudgeAction {
 	Reserve,
+	AuthorizeDispatch,
+	OutcomeUnknown,
+	HandoffCommitted,
 	Release,
 	NotYet,
+	LocalNotYet,
+}
+
+/// Durable judge dispatch state mirrored into the Journal so natural
+/// `judge_until` expiry cannot reopen or increment `judge_generation` for an
+/// authorized, dispatched, outcome-unknown, or handed-off attempt (ADR 0233 §1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeDispatchState {
+	DispatchAuthorized,
+	DispatchedOutcomeUnknown,
+	HandoffCommitted,
 }
 
 /// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).
@@ -659,6 +674,8 @@ pub struct AttemptRecord {
 	pub judge_retry_at: Option<DateTime<Utc>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub last_judge_error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_dispatch_state: Option<JudgeDispatchState>,
 }
 
 impl AttemptRecord {
@@ -672,6 +689,7 @@ impl AttemptRecord {
 			judge_failures: 0,
 			judge_retry_at: None,
 			last_judge_error: None,
+			judge_dispatch_state: None,
 		}
 	}
 
@@ -827,6 +845,8 @@ pub struct ItemExecutionProgress {
 	pub next_seq: u64,
 	#[serde(default)]
 	pub pending_notices: Vec<execution::PendingItemNotice>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<execution::HeldPiece>,
 }
 
 impl ItemExecutionProgress {
@@ -863,6 +883,7 @@ impl ItemExecutionProgress {
 			history: exec.history.clone(),
 			next_seq: exec.next_seq,
 			pending_notices: exec.pending_notices.clone(),
+			held_pieces: exec.held_pieces.clone(),
 		}
 	}
 
@@ -902,6 +923,7 @@ impl ItemExecutionProgress {
 		exec.history.clone_from(&self.history);
 		exec.next_seq = self.next_seq;
 		exec.pending_notices.clone_from(&self.pending_notices);
+		exec.held_pieces.clone_from(&self.held_pieces);
 	}
 }
 

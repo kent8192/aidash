@@ -60,6 +60,11 @@ pub enum Ownership {
 use Ownership::*;
 use Root::*;
 
+/// Whether a Node purge deletes this table's rows of the Node.
+pub fn erased(name: &str) -> bool {
+	ownership(name).is_ok_and(|owner| !matches!(owner, Shared | Recovery | Audit | Objects))
+}
+
 /// Tenant-owned tables require an explicit decision. Canonical DeploymentWide
 /// classification is itself proof that a reviewed table survives Node purge.
 pub fn ownership(name: &str) -> Result<Ownership> {
@@ -208,6 +213,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "settle_requests"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
+		"card_judge_requests" => Link("creator_run_id", Run),
 		// The executing Node holds the Run and the Home the Task, so a settlement
 		// is found by whichever of them is here.
 		"execution_task_settlements" | "execution_external_effect_acknowledgements" => Either("run_id", Run, "task_id", Task),
@@ -383,6 +389,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// a blob goes when no object, reference or upload names its digest.
 		| "core_blobs"
 		| "core_blob_uploads"
+		// A deleting marker fences collection of a Tenant-wide digest (ADR 0255).
+		| "core_blob_deletions"
 		// A resumable upload belongs to the person who started it, not to a
 		// Node, and expires on its own (ADR 0168).
 		| "core_tus_uploads"

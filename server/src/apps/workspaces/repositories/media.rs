@@ -6,8 +6,7 @@ use aidash_application::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use uuid::Uuid;
 
@@ -556,17 +555,27 @@ impl MediaAttachments for ScopedMedia<'_> {
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(meta.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let row: Option<Rendition> = crate::database::native::query_as(&locked)
-					.columns(&[
-						"sha256",
-						"size_bytes",
-						"wav_object_id",
-						"wav_sha256",
-						"wav_size_bytes",
-					])
-					.fetch_optional(&mut **cache_access.tx)
+					.to_owned();
+				let resource = crate::database::lock_order::LockResource::ChannelAttachments;
+				let keys = vec![crate::database::lock_order::LockKey::Uuid(meta.id)];
+				let behavior =
+					crate::database::lock_order::late(&mut cache_access.tx, resource, &keys);
+				let row: Option<Rendition> =
+					crate::database::lock_order::queries::query_optional_columns(
+						&mut **cache_access.tx,
+						resource,
+						keys,
+						crate::database::lock_order::LockMode::Update,
+						behavior,
+						locked,
+						&[
+							"sha256",
+							"size_bytes",
+							"wav_object_id",
+							"wav_sha256",
+							"wav_size_bytes",
+						],
+					)
 					.await?;
 				let row =
 					row.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
@@ -713,17 +722,23 @@ impl MediaAttachments for ScopedMedia<'_> {
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(attachment.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let row: Option<Rendition> = crate::database::native::query_as(&locked)
-					.columns(&[
-						"sha256",
-						"size_bytes",
-						"wav_object_id",
-						"wav_sha256",
-						"wav_size_bytes",
-					])
-					.fetch_optional(&mut **cache_access.tx)
+					.to_owned();
+				let row: Option<Rendition> =
+					crate::database::lock_order::queries::query_optional_columns(
+						&mut **cache_access.tx,
+						crate::database::lock_order::LockResource::ChannelAttachments,
+						vec![crate::database::lock_order::LockKey::Uuid(attachment.id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						locked,
+						&[
+							"sha256",
+							"size_bytes",
+							"wav_object_id",
+							"wav_sha256",
+							"wav_size_bytes",
+						],
+					)
 					.await?;
 				let row =
 					row.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
@@ -896,6 +911,8 @@ pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) run: &'a Run,
 	pub(crate) access: Arc<RwLock<Access>>,
+	/// The same lease, which places the Task Pod with its transaction released.
+	authority: crate::apps::identity::services::execution::WorkerAuthority,
 	lease: Option<OwnedRwLockWriteGuard<Access>>,
 	files: Vec<FileEntry>,
 	home: Option<crate::federation::Home>,
@@ -904,13 +921,14 @@ impl<'a> SelectedMedia<'a> {
 	pub(crate) fn new(
 		store: &'a Store,
 		run: &'a Run,
-		access: Arc<RwLock<Access>>,
+		authority: crate::apps::identity::services::execution::WorkerAuthority,
 		home: Option<crate::federation::Home>,
 	) -> Self {
 		Self {
 			store,
 			run,
-			access,
+			access: authority.lease(),
+			authority,
 			lease: None,
 			files: vec![],
 			home,
@@ -1401,14 +1419,33 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
+		let pod = self
+			.authority
+			.task_pod(self.store, access, self.run)
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
+		// The Runner is read with the Run's lease released, as a Pod file
+		// call reads it (ADR 0255 §4).
+		let (snapshot, _visibility) = self
+			.authority
+			.without_pod_file_authority(
+				access,
+				self.store,
+				self.run,
+				|| crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes),
+			)
+			.await?;
+		// The refreshed lease does not say whether the Run's starter may still
+		// use the Scratch Space, nor whether it was wiped meanwhile.
+		crate::apps::execution::repositories::operations::pods::recheck_attachment_space(
 			self.store,
 			access,
 			&self.run.metadata(),
+			&pod,
 		)
-		.await?
-		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes).await
+		.await?;
+		Ok(snapshot)
 	}
 	async fn reference_document_readable(
 		&mut self,

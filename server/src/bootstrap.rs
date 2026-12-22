@@ -157,6 +157,7 @@ async fn initialize_as(
 	}
 	let mut store = match database {
 		DatabaseSource::Process => {
+			crate::apps::execution::repositories::task_pods::check_spool().await?;
 			let pools = ProcessPools::connect(&config.database_url).await?;
 			let store = Store::from_process_pools(pools, config.deployment.clone()).await?;
 			let scope = aidash_application::tenancy::TenancyScope::Deployment(
@@ -848,9 +849,12 @@ impl RuntimeTasks {
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			let (observer, shutdown) = (store.clone(), stopping.clone());
+			let commits = recovery_runtime.notify.clone();
 			tasks.spawn_service("Task Pod placement", async move {
-				crate::apps::execution::repositories::placement::watch_releases(&observer, shutdown)
-					.await
+				crate::apps::execution::repositories::placement::watch_releases(
+					&observer, commits, shutdown,
+				)
+				.await
 			});
 			tasks.spawn_service("Task Pod leases", async move {
 				crate::apps::execution::capabilities::services::operations::task_pod_leases(
@@ -907,6 +911,31 @@ impl RuntimeTasks {
 				)
 				.await
 			});
+			// The Checkpoint Tree Materializer runs beside, never inside, the
+			// Layer outbox (ADR 0255 §3b).
+			{
+				use crate::apps::execution::repositories::task_pods::{fold, materialize};
+				for _ in 0..fold::WORKERS {
+					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+					tasks.spawn_service("Task Layer Fold", async move {
+						fold::worker(&store, stopping).await
+					});
+				}
+				for _ in 0..materialize::WORKERS {
+					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+					tasks.spawn_service("Checkpoint Tree materializer", async move {
+						materialize::worker(&store, stopping).await
+					});
+				}
+				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+				tasks.spawn_service("Checkpoint Tree claim heartbeat", async move {
+					materialize::heartbeat(&store, stopping).await
+				});
+				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+				tasks.spawn_service("Checkpoint Tree maintenance", async move {
+					materialize::maintenance(&store, stopping).await
+				});
+			}
 		}
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
@@ -2092,7 +2121,11 @@ pub(crate) fn execution_admission_scope<'a>(
 	f: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::admission::Admission<'a> {
-	crate::apps::identity::repositories::admission::Admission { f, access }
+	crate::apps::identity::repositories::admission::Admission {
+		f,
+		access,
+		pending_claim: None,
+	}
 }
 
 /// Disclosure adapters borrow the caller's transaction; no second policy lease is opened.
@@ -2180,10 +2213,10 @@ pub(crate) fn scoped_media<'a>(
 pub(crate) fn selected_media<'a>(
 	store: &'a Store,
 	run: &'a aidash_domain::Run,
-	access: Arc<tokio::sync::RwLock<crate::authorization::access::Access>>,
+	authority: crate::apps::identity::services::execution::WorkerAuthority,
 	home: Option<crate::federation::Home>,
 ) -> crate::apps::workspaces::repositories::media::SelectedMedia<'a> {
-	crate::apps::workspaces::repositories::media::SelectedMedia::new(store, run, access, home)
+	crate::apps::workspaces::repositories::media::SelectedMedia::new(store, run, authority, home)
 }
 
 /// Current builtin and plugin authority borrows the same worker Access object.
@@ -2313,12 +2346,14 @@ pub(crate) fn operation_admission_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 	run: &'a crate::domain::Run,
 	area: &'a mut crate::capabilities::contracts::Area,
+	outside: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
 ) -> crate::apps::execution::repositories::capabilities::Admission<'a> {
 	crate::apps::execution::repositories::capabilities::Admission {
 		store,
 		access,
 		run,
 		area,
+		outside,
 	}
 }
 
@@ -2653,6 +2688,7 @@ pub(crate) fn file_scope<'a>(
 		run,
 		draw: None,
 		drawn: None,
+		outside: None,
 	}
 }
 
@@ -2673,7 +2709,11 @@ pub(crate) fn semantic_journal_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
 ) -> crate::apps::knowledge::repositories::remote_journal::Repository<'_> {
-	crate::apps::knowledge::repositories::remote_journal::Repository { store, scope }
+	crate::apps::knowledge::repositories::remote_journal::Repository {
+		store,
+		scope,
+		deadline: None,
+	}
 }
 pub(crate) fn semantic_journal_scope<'a>(
 	store: &'a Store,
@@ -2684,6 +2724,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
 			tx,
 		),
+		deadline: None,
 	}
 }
 

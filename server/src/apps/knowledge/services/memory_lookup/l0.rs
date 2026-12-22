@@ -20,9 +20,7 @@ use aidash_domain::{
 	semantic::remote::Binding as RemoteSemanticBinding,
 	tool::conductor,
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
@@ -105,15 +103,17 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let tenant = access.identity.tenant.clone();
-	let saved: Option<Value> = native::query_scalar(
-		&Query::select()
+	let saved: Option<Value> = crate::database::lock_order::late::scalar_optional(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(grant)],
+		crate::database::lock_order::LockMode::Share,
+		Query::select()
 			.column(Alias::new("semantic"))
 			.from(Alias::new("authorization_remote_grants"))
 			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	let Some(saved) = saved else {
 		return Ok(None);
@@ -132,7 +132,8 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding =
+		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
@@ -196,7 +197,8 @@ pub(crate) async fn remote_hydrate_l0(
 		return Ok(json!({"status": "disabled"}));
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding =
+		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank().clone();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action).await?;

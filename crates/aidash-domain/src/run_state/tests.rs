@@ -95,6 +95,26 @@ fn settle_wait_round_trips_all_resume_states_and_keeps_stint_open() {
 		assert!(decode(RunPhase::Waiting, envelope(invalid)).is_err());
 	}
 }
+/// Every wait that continues from a ToolCall checks its progress, also the waits
+/// for an Operation and for the team.
+#[rstest::rstest]
+#[case::operation(json!({"reason":"operation","operation_id":"0b31d0f7-cd83-4f5a-adb8-0d23abb44ebf","wake_at":"2030-01-01T00:00:00Z"}), false)]
+#[case::task_wait(json!({"reason":"task_wait","cursor":1,"wake_at":"2030-01-01T00:00:00Z"}), true)]
+#[case::settle(json!({"reason":"settle","request_id":"0b31d0f7-cd83-4f5a-adb8-0d23abb44ebf"}), true)]
+fn a_wait_with_a_cursor_past_its_calls_is_invalid(#[case] wait: Value, #[case] tagged: bool) {
+	let mut wait = wait;
+	for (cursor, valid) in [(1, true), (2, false)] {
+		let mut tool = tool_data();
+		tool["cursor"] = json!(cursor);
+		wait["resume"] = if tagged {
+			json!({"phase":"TOOL_CALL","data":tool})
+		} else {
+			tool
+		};
+		let state = RunState::Waiting(Box::new(serde_json::from_value(wait.clone()).unwrap()));
+		assert_eq!(state.validate().is_ok(), valid, "cursor {cursor}");
+	}
+}
 #[rstest::rstest]
 fn unsupported_or_incomplete_machine_payloads_cannot_become_executable() {
 	for input in [

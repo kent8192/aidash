@@ -224,7 +224,8 @@ impl Turn {
 			Err(Error::NotFound(_)) => return Ok(None),
 			Err(e) => return Err(e),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator, evaluation.is_some()).await?
+		let Some(mut access) =
+			super::pass_access(&f.store, &creator, self.root, evaluation.is_some(), None).await?
 		else {
 			return Ok(None);
 		};

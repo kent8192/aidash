@@ -149,6 +149,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "core_execution_scopes", TenantOwned),
 	table("execution", "core_blobs", TenantOwned),
 	table("execution", "core_blob_uploads", TenantOwned),
+	table("execution", "core_blob_deletions", TenantOwned),
 	table("execution", "core_tus_uploads", TenantOwned),
 	table("execution", "core_tus_upload_parts", TenantOwned),
 	table("execution", "core_blob_references", TenantOwned),
@@ -249,6 +250,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "conductor_request_ledgers", TenantOwned),
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
+	// a Work Queue judgment handoff applied by the Card Writer (#2016, ADR 0233)
+	table("execution", "card_judge_requests", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
 	table("execution", "run_interventions", TenantOwned),
 	table("execution", "card_intervention_requests", TenantOwned),

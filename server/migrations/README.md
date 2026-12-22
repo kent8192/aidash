@@ -121,6 +121,12 @@ without it every Tenant creation fails the `registry_tool_config` check. The
 reverse migration checks every Tenant and refuses while any registered tool
 declares `request_reply`.
 
+For #2016, `registry/0135_extraction_claims` adds `claim_id` to
+`agent_knowledge_extractions`. The ID names one claim of a Reference Document
+extraction, so a worker can tell its own claim from a later one after a lapse,
+a cancellation or a lost COMMIT reply (ADR 0233, section 4). A typed operation
+adds the nullable column; there is no backfill.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
@@ -1651,3 +1657,86 @@ and the partial index the 30-second Card sweep reads, which Reinhardt has no
 typed operations for. Nothing is backfilled: a Card gets its row when its
 Conductor (0.1.17 or later) runs with `[deployment] conductor_requests_enabled`.
 Roll back the writers before reversing it; reversal drops every open request.
+
+`execution/0328_blob_deletion_fencing` (after `execution/0327_conductor_request_ledgers`)
+prepares blob I/O outside transactions (ADR 0255, #2101, #1903). Every
+`core_blob_uploads` reservation now names its `purpose`: existing rows are
+backfilled to `object`, or `tus` when they carry a transfer ID. Staging
+reservations (`snapshot`, `checkpoint_tree`, `fold`, `stint_rebase`,
+`space_base`) must also name an `owner_id`, a digest, a lease and a positive
+`storage_generation`; object and tus reservations get theirs together with
+their digest. `core_blobs.storage_generation` names the generation-scoped key a
+catalogued blob lives under. It has no default and is `NOT NULL`: a store
+written by an earlier build is not supported, so the migration refuses a
+database that catalogues any blob. Create such a database again.
+`core_blob_deletions` holds one deleting marker per Tenant digest while a
+collector deletes one generation's object outside any transaction; it has the
+same forced Tenant row policy as the other blob tables. The server draws
+storage and deletion generations at random, so that Cells with their own
+databases never pick the same key on shared object storage; the database holds
+no allocator. Typed operations create the columns, checks, indexes and table.
+`purpose` has no default and an older binary neither writes it nor honours
+markers and generation keys, so this migration needs the standard upgrade
+order: scale the server and every worker to zero, let them drain, migrate, then
+start the new version. Raw SQL is used only for the row policy
+and the purpose backfill, which Reinhardt cannot express, and for the
+reverse-only preconditions. Before reversing, stop every writer and let
+collection finish: the downgrade refuses while any reservation bound to a
+generation, catalogued blob or deleting marker remains, because an older binary
+reads no generation keys and knows no markers. Once the new version has stored a
+blob, go back by restoring the backup taken before the upgrade.
+
+`execution/0329_checkpoint_trees` (after `execution/0328_blob_deletion_fencing`)
+and its state-only companion `execution/0330_checkpoint_trees_state` add
+Checkpoint Trees (ADR 0255, #2101, #1903). A saved checkpoint records
+its fixed capture provenance (input base and inherited versions, Space
+ancestor with its position in the lineage log, patch provenance as JSON, capture Task generation, derivation
+format and archive size) and its materialization (state, counted attempts,
+error, request and update times, the three published versions and the
+retained and restore byte counts). CHECKs tie the states together: a ready
+tree names all three versions and both byte counts, only a saved checkpoint
+has an in-flight or published tree, and an error kind always comes with
+its detail. Tenant-scoped foreign keys pin every input and output version.
+`execution_space_base_versions.constructing_for` names the checkpoint whose
+tree is still building a version; the version collector keeps such a row
+only while that tree is pending. Layer commands gain `command_kind`
+(`lifecycle` or `materialize_checkpoint`), a cascading `checkpoint_id` and a
+claim token and expiry, so the Layer outbox never runs a materialize command
+and the dedicated Materializer claims at most one per checkpoint. A
+snapshot's input pin in `execution_layer_captures` also records the Space
+ancestor and patch version, so a rebase while the snapshot streams cannot
+collect a version its capture provenance is about to name. Capacity
+waits gain the checkpoint they pinned, so a capacity deadline never bounces a
+wait whose checkpoint is still being captured or materialized, and a shortage
+in between does not lose the pin. Commands and waits name a checkpoint of
+their own Tenant. Typed operations create every column and index and every
+other constraint. Raw SQL is used only for the wait's foreign key, whose
+`SET NULL (checkpoint_id)` keeps the Tenant and has no typed form, and for the
+reverse-only drain checks. An older binary cannot read a materialize command and
+would collect the inputs of a pending tree, so the upgrade order of 0328 applies:
+drain the server and every worker, migrate, then start the new version (ADR 0255,
+Compatibility gate). Before
+reversing, stop the
+Materializer and let it drain: the downgrade refuses while any materialize
+command or version under construction remains, because an older binary
+cannot parse the command and would read the version as published.
+
+For #2016, `execution/0331_activation_wake_schedule` stores on each Run what
+wakes it (`wake_kind`) and when (`next_wake_at`), so that an activation scan
+finds its candidates read-only through an index (ADR 0257). Typed operations add
+both columns. Raw SQL is used for the CHECK constraint, the partial and
+expression indexes, the PL/pgSQL functions and triggers that keep the columns
+current, and the backfill of existing Runs. A wait that the domain cannot decode
+is due at once, so that it is repaired. `aidash_compute_task_execution_wake`
+repeats the domain's wake rules: a change to `due()` or to a waiting state needs
+a migration that replaces the function. The reverse migration restores the
+earlier activation triggers.
+
+`execution/0332_card_judge_requests` adds the queue through which a Work Queue
+judgment reaches the Card Writer (ADR 0233, section 3). Its `card_id` only
+routes the request and has no foreign key, because a worker that adds a request
+must not lock the Card. A typed operation creates the table. Raw SQL is used for
+the Tenant-scoped foreign keys, the CHECK and uniqueness constraints, the
+partial indexes, the default of `created_at` and row level security. Before
+reversing, stop the judges and let the Card Writer apply every waiting request:
+the reverse migration drops the table with the requests it still holds.

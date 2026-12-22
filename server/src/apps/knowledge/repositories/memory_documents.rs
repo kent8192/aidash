@@ -4,6 +4,7 @@
 use crate::apps::knowledge::models::memory_documents::{
 	MemoryDocument as Document, MemoryDocumentVersion as Version,
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::memory::documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner};
 use chrono::Utc;
@@ -14,7 +15,7 @@ use reinhardt::db::{
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use uuid::Uuid;
 
@@ -42,14 +43,20 @@ impl Address<'_> {
 			if !lock || locked == Some(row.id) {
 				return Ok(Some(row));
 			}
-			let (sql, values) = Query::select()
+			let query = Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new(Document::table_name()))
 				.and_where(Expr::col("tenant").eq(self.tenant))
 				.and_where(Expr::col("id").eq(Expr::value(row.id)))
-				.lock(LockType::NoKeyUpdate)
-				.build(PostgresQueryBuilder);
-			tx.fetch_optional(&sql, convert_values(values)).await?;
+				.to_owned();
+			lock_order::late::query_optional(
+				&mut *tx,
+				LockResource::MemoryDocuments,
+				vec![LockKey::Uuid(row.id)],
+				LockMode::NoKeyUpdate,
+				query,
+			)
+			.await?;
 			locked = Some(row.id);
 		}
 	}

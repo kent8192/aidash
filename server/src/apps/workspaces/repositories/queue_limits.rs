@@ -7,7 +7,7 @@ use aidash_domain::topology::work_queue::QueueLimit;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -101,20 +101,23 @@ pub(crate) async fn write(
 	expected_revision: i64,
 	by: &str,
 ) -> Result<Applied> {
-	let stored: Option<i64> = native::query(
-		&Query::select()
+	let stored: Option<i64> = crate::database::lock_order::scalar_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ThreadQueueLimits,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"{tenant}:{thread}:{queue}"
+		))],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("revision"))
 			.from(Alias::new("thread_queue_limits"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("queue").eq(queue.to_owned()))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
-	.await?
-	.map(|row| row.try_get("revision"))
-	.transpose()?;
+	.await?;
 	if stored.unwrap_or(0) != expected_revision {
 		return Err(Error::Conflict(
 			"Read the current queue limit before changing it.".into(),

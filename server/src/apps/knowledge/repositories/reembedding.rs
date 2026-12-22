@@ -22,8 +22,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::semantic::indexing::IndexingSpec;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -228,13 +227,21 @@ async fn sources(
 		.and_where(Expr::col("deleted").eq(false))
 		.order_by(Alias::new("id"), Order::Asc);
 	if lock {
-		query
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait);
-	}
-	native::query_as(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(tx)
+		crate::database::lock_order::queries::query_all_as(
+			tx,
+			crate::database::lock_order::LockResource::SemanticEntries,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			Some("id"),
+		)
 		.await
+	} else {
+		native::query_as(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(tx)
+			.await
+	}
 }
 
 /// Use the authority transaction itself for publication. Never keep a second
@@ -312,17 +319,23 @@ async fn activate(
 
 async fn lock_generation(tx: &mut dyn TransactionExecutor, plan: &Generation) -> Result<()> {
 	let thread = plan.index.thread_id;
-	let sql = Query::select()
+	let mut query = Query::select();
+	query
 		.column(Alias::new("thread_id"))
 		.from(Alias::new("semantic_indexes"))
 		.and_where(Expr::col("tenant").eq(plan.index.tenant.as_str()))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.and_where(Expr::col("revision").eq(plan.index.revision))
-		.and_where(Expr::col("collection").eq(plan.index.collection.as_str()))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql).fetch_one(&mut *tx).await?;
+		.and_where(Expr::col("collection").eq(plan.index.collection.as_str()));
+	crate::database::lock_order::query_one(
+		tx,
+		crate::database::lock_order::LockResource::SemanticIndexes,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+	)
+	.await?;
 	mutations::check_memory_pins(tx, thread, &plan.spec).await?;
 	let entries = sources(tx, &plan.index, true).await?;
 	if entries.len() != plan.points.len() {

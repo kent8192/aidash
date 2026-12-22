@@ -218,12 +218,13 @@ impl FileScopePort for Scope {
 		&mut self,
 		_: &RunMetadata,
 		task: Option<&str>,
+		query: &ScratchQuery,
 	) -> Result<ScratchSource> {
 		let Some(target) = task else {
 			return Ok(ScratchSource::Own);
 		};
 		Ok(ScratchSource::Elsewhere {
-			context: Box::new(self.pod.clone().unwrap()),
+			value: query.run(self.pod.as_ref().unwrap()).await?,
 			read: json!({"source":"task_layer","task":target,"live":true}),
 			unfolded: Vec::new(),
 		})

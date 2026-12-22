@@ -2,16 +2,15 @@
 //! Stop (ADR 0101). `run_id` has no foreign key: the record is audit history
 //! and outlives the Run, its Thread and the purge of its Tenant.
 use crate::Result;
+use crate::database::lock_order::{self, LockKey, LockResource};
 use aidash_application::safety_stop::{Receipt, Stored};
 use aidash_domain::safety_stop::{Action, Actor, Command, Outcome, Record};
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{Model, execution::convert_values};
+use reinhardt::db::orm::Model;
 use reinhardt::model;
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-};
+use reinhardt::query::{Expr, IntoIden, SimpleExpr};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -63,19 +62,20 @@ impl RunSafetyStop {
 		caller_key: &str,
 		operation: Uuid,
 	) -> Result<Option<Stored>> {
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("{tenant}\u{1f}{caller_key}\u{1f}{operation}")).into(),
-						Expr::value(OPERATION_LOCK).into(),
-					],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		let advisory_key = format!("{tenant}\u{1f}{caller_key}\u{1f}{operation}");
+		lock_order::advisory_xact(
+			tx,
+			LockResource::AdvisorySafetyStop,
+			LockKey::Text(advisory_key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![
+					Expr::value(advisory_key).into(),
+					Expr::value(OPERATION_LOCK).into(),
+				],
+			)],
+		)
+		.await?;
 		Self::objects()
 			.filter(Self::field_tenant().eq(tenant.to_owned()))
 			.filter(Self::field_caller_key().eq(caller_key.to_owned()))

@@ -495,9 +495,7 @@ async fn stage_completion(
 	parts: Vec<Vec<MountedFile>>,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 	let (mut access, _) = super::super::delivery_lease(f, node, input.grant_id).await?;
 	let result = async {
 		let resource = access.thread(admission.thread).await?;
@@ -512,14 +510,22 @@ async fn stage_completion(
 		let mut credit = 0_i64;
 		for (file, parts) in description.files.iter().zip(parts) {
 			let id = Uuid::new_v5(&message, file.path.as_bytes());
-			let saved: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select().column(Alias::new("id")).from(Alias::new("channel_attachments"))
+			let saved: Option<Uuid> = crate::database::lock_order::scalar_optional(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::ChannelAttachments,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.and_where(Expr::col("thread_id").eq(Expr::value(admission.thread)))
 					.and_where(Expr::col("uploaded_by").eq(admission.owner.clone()))
 					.and_where(Expr::col("sha256").eq(file.digest.clone()))
-					.lock(LockType::Update).to_string(PostgresQueryBuilder),
-			).scalar_optional(&mut **access.tx).await?;
+					.to_owned(),
+			)
+			.await?;
 			credit += file.size as i64;
 			if saved.is_none() {
 				let mut object = f.store.capabilities.begin_object_converting(

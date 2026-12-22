@@ -2,7 +2,10 @@
 use super::QueueEvent;
 use crate::{
 	role_prompts::Pinned as RolePrompt,
-	topology::{Topology, team::Work},
+	topology::{
+		Topology,
+		team::{PieceContent, Work},
+	},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +21,9 @@ pub struct Exchange {
 	/// The Ask these files belong to. Its receiver must not use them for another one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub request_id: Option<String>,
+	/// How many files `source` was stored with, or 0 when this is not known.
+	#[serde(default)]
+	pub files: usize,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -38,6 +44,22 @@ pub enum ItemPhase {
 }
 
 impl ItemPhase {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::Running => "running",
+			Self::ReadyForCrossQueue => "ready_for_cross_queue",
+			Self::WaitingForCorrection => "waiting_for_correction",
+			Self::WaitingForRecovery => "waiting_for_recovery",
+			Self::ReadyToJudge => "ready_to_judge",
+			Self::JudgmentHold => "judgment_hold",
+			Self::AwaitingFold => "awaiting_fold",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+
 	pub fn is_terminal(self) -> bool {
 		matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
 	}
@@ -286,6 +308,20 @@ pub struct ItemExecution {
 	pub last_error: Option<String>,
 	#[serde(default)]
 	pub pending_notices: Vec<PendingItemNotice>,
+	/// What the pieces named in `pending_notices` are. The recipient can end its turn while
+	/// a notice is held back, and its work, which has this record until then, goes with
+	/// that turn.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<HeldPiece>,
+}
+
+/// One piece of a held notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPiece {
+	/// The seat whose work numbered the piece.
+	pub seat: String,
+	pub piece: u64,
+	pub content: PieceContent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -428,6 +464,7 @@ impl ItemExecution {
 			next_seq: 0,
 			last_error: None,
 			pending_notices: Vec::new(),
+			held_pieces: Vec::new(),
 		}
 	}
 
@@ -568,6 +605,7 @@ mod tests {
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
 			request_id: None,
+			files: 0,
 		}
 	}
 

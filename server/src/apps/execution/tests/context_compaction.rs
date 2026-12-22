@@ -526,30 +526,33 @@ async fn zero_retries_pauses_the_child_and_wakes_its_waiting_parent_once_across_
 		.await;
 	assert_eq!(rejected.context.recovery.rejected.len(), 1);
 	{
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		};
-		let update = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("context"),
-				common::fixture_json_set(
-					Expr::col("context").into(),
-					&["recovery", "retry_limit"],
-					json!(0),
-				),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(child.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(rejected.revision)))
-			.to_string(PostgresQueryBuilder);
-		assert_eq!(
-			sqlx::query(&update)
-				.execute(l.f.store.pool.fixture_driver())
-				.await
-				.unwrap()
-				.rows_affected(),
-			1
-		);
+		use aidash_server::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = l.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let changed = lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(child.id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("context"),
+						common::fixture_json_set(
+							Expr::col("context").into(),
+							&["recovery", "retry_limit"],
+							json!(0),
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(child.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(rejected.revision)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(changed, 1);
 	}
 	let calls_before_resume = l.model_calls().len();
 	let paused = l

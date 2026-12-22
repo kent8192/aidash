@@ -163,14 +163,25 @@ impl Tenants {
 					tenants::lock_creator(tx, identity).await?;
 					// Locked as Personal Tenant provisioning locks it: a
 					// disablement committing meanwhile waits, or is seen here.
-					let account = DashboardIdentity::objects()
-						.filter(DashboardIdentity::field_id().eq(identity))
-						.select_for_update()
-						.all_with_executor(tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?
-						.pop()
-						.ok_or(Error::Unauthorized)?;
+					let account = crate::database::lock_order::queries::query_optional_model::<
+						DashboardIdentity,
+					>(
+						tx,
+						crate::database::lock_order::LockResource::DashboardIdentities,
+						vec![crate::database::lock_order::LockKey::Uuid(identity)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						reinhardt::query::Query::select()
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(DashboardIdentity::table_name()))
+							.and_where(reinhardt::query::ExprTrait::eq(
+								reinhardt::query::Expr::col("id"),
+								reinhardt::query::Expr::value(identity),
+							))
+							.to_owned(),
+					)
+					.await?
+					.ok_or(Error::Unauthorized)?;
 					if account.disabled_at.is_some()
 						|| !f
 							.config

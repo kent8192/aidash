@@ -3,10 +3,11 @@
 //! One row per Card, keyed by the local Card and never by a federation trace.
 //! The Card Writer is its only writer and changes it only while it holds the
 //! Card's head row ([`super::CardHead`]), so a read under the head is the
-//! current ledger and a write needs no lock of its own. A Card has a row once
+//! current ledger and a write never waits for another one. A Card has a row once
 //! its Conductor runs the request contract; a Card without one keeps the
 //! legacy behavior.
 use super::RunInput;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::{
 	conductor_request::{ClaimedInput, ConductorRequestLedger, ConductorWake},
@@ -134,30 +135,33 @@ impl ConductorRequestLedgerRow {
 			"revision",
 			"updated_at",
 		];
-		let sql = Query::insert()
-			.into_table(Alias::new("conductor_request_ledgers"))
-			.columns(columns.map(Alias::new))
-			.from_subquery(source)
-			.on_conflict(
-				OnConflict::column(Alias::new("card_id"))
-					.update_columns(
-						[
-							"ledger",
-							"open_requests",
-							"owes_delivery",
-							"revision",
-							"updated_at",
-						]
-						.map(Alias::new),
-					)
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
-		Ok(crate::database::native::query(&sql)
-			.execute(&mut *tx)
-			.await?
-			.rows_affected()
-			== 1)
+		let affected = lock_order::queries::execute_insert_late(
+			tx,
+			LockResource::ConductorRequestLedgers,
+			LockKey::Uuid(ledger.card()),
+			LockMode::NoKeyUpdate,
+			|insert| {
+				insert
+					.columns(columns.map(Alias::new))
+					.from_subquery(source)
+					.on_conflict(
+						OnConflict::column(Alias::new("card_id"))
+							.update_columns(
+								[
+									"ledger",
+									"open_requests",
+									"owes_delivery",
+									"revision",
+									"updated_at",
+								]
+								.map(Alias::new),
+							)
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		Ok(affected == 1)
 	}
 
 	/// One page of the Cards whose ledgers have open requests or owe a

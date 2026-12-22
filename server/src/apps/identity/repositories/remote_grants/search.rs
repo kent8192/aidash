@@ -33,9 +33,7 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
@@ -219,15 +217,18 @@ impl SemanticSearchScope for Scope {
 		// refuse the answer if the grant is gone or revoked.
 		let access = self.access()?;
 		let grant = access.read_grant.ok_or(NativeError::Forbidden)?;
-		let revoked = crate::database::native::query_scalar::<bool>(
-			&Query::select()
+		let revoked = crate::database::lock_order::scalar_optional::<bool>(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(grant)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
 				.column(Alias::new("revoked"))
 				.from(Alias::new("authorization_remote_grants"))
 				.and_where(Expr::col("id").eq(Expr::value(grant)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **access.tx)
 		.await?;
 		if revoked != Some(false) {
 			return Err(NativeError::Forbidden.into());

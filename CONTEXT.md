@@ -1588,8 +1588,8 @@ _Avoid_: finished, settling (as a Run status), pending
 What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
 _Avoid_: settlement job, settle event
 
-**Card Writer** (#1847, #1934; ADR 0222):
-Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
+**Card Writer** (#1847, #1934, #2016; ADRs 0222, 0227 and 0233):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197, 0218 and 0240):
@@ -1705,6 +1705,10 @@ _Avoid_: Task Pod reservation (CPU and memory), bytes used
 **Task Layer checkpoint** (#1577):
 A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
 _Avoid_: Fold, Space Base
+
+**Checkpoint Tree** (#2101, #1903, ADR 0255):
+An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
+_Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
 
 **Runner archive** (#1710):
 The copy of a Task Layer checkpoint that the Runner keeps for each Task Pod. It is separate from the checkpoint saved in the Tenant's storage. It can outlive the Pod's replacement, so a replaced Pod's Runner archives still count as a copy location.

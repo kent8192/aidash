@@ -29,7 +29,7 @@ mod drive;
 #[path = "visibility.rs"]
 mod visibility;
 
-pub(super) fn subnode_thread_write(action: &str) -> bool {
+pub(crate) fn subnode_thread_write(action: &str) -> bool {
 	matches!(
 		action,
 		"thread.update"
@@ -168,6 +168,14 @@ impl AccessTransaction {
 
 	pub(crate) fn is_active(&self) -> bool {
 		self.transaction.is_some()
+	}
+
+	/// Whether this holds a transaction it may end itself: one lent by a
+	/// caller goes back to it.
+	fn owns(&self) -> bool {
+		self.transaction
+			.as_ref()
+			.is_some_and(|transaction| !transaction.is_lent())
 	}
 
 	/// Independent evidence is a prerequisite of any effect on a live owner.
@@ -532,6 +540,9 @@ pub(crate) struct Access {
 	pub(crate) dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
 	/// Each open Run lends only its own Threads to the current walk.
 	pub(crate) recheck_threads: Vec<Arc<BTreeSet<Uuid>>>,
+	/// Threads confirmed non-conducted in this transaction so repeated checks
+	/// skip re-locking `threads` after higher-ranked locks are held.
+	plain_threads: BTreeSet<Uuid>,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: PolicySnapshot,
@@ -916,6 +927,7 @@ impl Access {
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
+			plain_threads: Default::default(),
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -1187,6 +1199,7 @@ impl Access {
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
+			plain_threads: Default::default(),
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
@@ -1220,6 +1233,13 @@ impl Access {
 			home_tool_request: None,
 			environment: lease.environment.clone(),
 		}
+	}
+
+	/// Whether suspending this authority releases every transaction behind
+	/// it: it holds its own, not one lent by a caller or forked under a lease
+	/// that stays open.
+	pub(crate) fn owns_transaction(&self) -> bool {
+		!self.inherited_lease && self.tx.owns()
 	}
 
 	pub(crate) async fn resume_inherited(&mut self) -> Result<()> {
@@ -1358,6 +1378,7 @@ impl Access {
 		// worker check must use its own item and only the Threads it opens.
 		self.walking_run = None;
 		self.recheck_threads.clear();
+		self.plain_threads.clear();
 		self.walk_root = None;
 		self.recheck_owner = None;
 		self.dependency_frontier = None;
@@ -1540,28 +1561,53 @@ impl Access {
 		thread: Uuid,
 		action: &str,
 	) -> Result<()> {
-		use reinhardt::db::orm::{QueryRow, execution::convert_values};
-		use reinhardt::query::LockType;
-		if crate::apps::workspaces::repositories::conducted::closed(&mut self.tx, thread).await?
-			&& (action != "message.create" || self.read_run.is_some() || self.inherited_lease)
-		{
-			return Err(crate::Error::Conflict("thread is closed".into()));
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		if !self.plain_threads.contains(&thread) {
+			match crate::apps::workspaces::repositories::conducted::check(&mut self.tx, thread)
+				.await?
+			{
+				crate::apps::workspaces::repositories::conducted::ThreadState::Plain => {
+					self.plain_threads.insert(thread);
+				}
+				crate::apps::workspaces::repositories::conducted::ThreadState::Closed
+					if action != "message.create"
+						|| self.read_run.is_some()
+						|| self.inherited_lease =>
+				{
+					return Err(crate::Error::Conflict("thread is closed".into()));
+				}
+				crate::apps::workspaces::repositories::conducted::ThreadState::Open
+				| crate::apps::workspaces::repositories::conducted::ThreadState::Closed => {}
+			}
 		}
-		let (sql, values) = Query::select()
-			.column(Alias::new("state"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		if let Some(row) = self
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
+		let subnode_id: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("subnodes"))
+				.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(self.tx.native_mut())
+		.await?;
+		if let Some(subnode_id) = subnode_id
+			&& let Some(row) = lock_order::query_optional(
+				self.tx.native_mut(),
+				LockResource::Subnodes,
+				vec![LockKey::Uuid(subnode_id)],
+				LockMode::Share,
+				None,
+				Query::select()
+					.column(Alias::new("state"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(subnode_id)))
+					.to_owned(),
+				None,
+			)
 			.await?
 		{
-			let row = QueryRow::from_backend_row(row);
-			let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
+			let state: String = row.try_get("state")?;
 			if state != "active" {
 				return Err(Error::Forbidden);
 			}

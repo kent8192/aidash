@@ -146,11 +146,31 @@ async fn state_projects_node_conversations_alongside_archived_agent_rows(
 			.execute(pool)
 			.await
 			.unwrap();
-			sqlx::query("UPDATE threads SET archived_at = clock_timestamp() WHERE id = $1")
-				.bind(thread)
-				.execute(pool)
+			let mut tx =
+				t.d.federation
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+			{
+				use reinhardt::query::{Alias, Expr, ExprTrait as _};
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(Alias::new("archived_at"), Expr::cust("clock_timestamp()"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)));
+					},
+				)
 				.await
 				.unwrap();
+			}
+			tx.commit().await.unwrap();
 		}
 		ids.push(id);
 	}
@@ -2453,19 +2473,70 @@ async fn configurator_context(
 	let home = format!("{}/{}", f.config.deployment, t.node);
 	let executor = aidash_domain::agent_subject(&home, ID, VERSION);
 	let mapping: Uuid = Team::mapping(person_context).parse().unwrap();
-	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT set_config('aidash.input_ledger_worker','true',true)")
-		.execute(&mut *tx)
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,task_id,thread_id,home_node,node,agent_id,agent_version,phase,control,context,pending,tenant) VALUES ($1,$2,$3,$4,$5,$6,$7,'TOOL_CALL','ACTIVE',$8,$9,$10)")
-        .bind(id).bind(task).bind(thread).bind(home).bind(&t.node).bind(ID).bind(VERSION)
-        .bind(common::context(json!({}))).bind(common::tool_pending(json!({}))).bind(&t.tenant).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO authorization_execution (run_id,task_id,thread_id,tenant,credential_id,root_subject,subject_chain) SELECT $1,$2,$3,tenant,credential_id,subject,ARRAY[subject,$4] FROM dashboard_mappings WHERE id=$5")
-        .bind(id).bind(task).bind(thread).bind(executor).bind(mapping).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id) SELECT $1,tenant,identity_id,id FROM dashboard_mappings WHERE id=$2")
-        .bind(id).bind(mapping).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) SELECT $1,tenant,id,scratch_space_id,$2,'agent',created_by FROM threads WHERE id=$3")
+	aidash_server::database::native::query(
+		"SELECT set_config('aidash.input_ledger_worker','true',true)",
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	{
+		use reinhardt::query::{Alias, Expr};
+		aidash_server::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"context",
+							"pending",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.values_expr(vec![
+						Expr::value(id).into(),
+						Expr::value(task).into(),
+						Expr::value(thread).into(),
+						Expr::value(home.as_str()).into(),
+						Expr::value(t.node.as_str()).into(),
+						Expr::value(ID).into(),
+						Expr::value(VERSION).into(),
+						Expr::value("TOOL_CALL").into(),
+						Expr::value("ACTIVE").into(),
+						Expr::value(common::context(json!({}))).into(),
+						Expr::value(common::tool_pending(json!({}))).into(),
+						Expr::value(t.tenant.as_str()).into(),
+					])
+					.unwrap();
+			},
+		)
+		.await
+		.unwrap();
+	}
+	aidash_server::database::native::query("INSERT INTO authorization_execution (run_id,task_id,thread_id,tenant,credential_id,root_subject,subject_chain) SELECT $1,$2,$3,tenant,credential_id,subject,ARRAY[subject,$4] FROM dashboard_mappings WHERE id=$5")
+		.bind(id).bind(task).bind(thread).bind(executor).bind(mapping).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id) SELECT $1,tenant,identity_id,id FROM dashboard_mappings WHERE id=$2")
+		.bind(id).bind(mapping).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) SELECT $1,tenant,id,scratch_space_id,$2,'agent',created_by FROM threads WHERE id=$3")
 		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
@@ -2708,17 +2779,29 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let pending = common::tool_pending(
 		json!({"response":{"tool_calls":tool_calls},"included_input_seq":notice}),
 	);
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "TOOL_CALL")
-		.value(Alias::new("pending"), pending)
-		.value(Alias::new("observed_input_seq"), notice)
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "TOOL_CALL")
+				.value(Alias::new("pending"), pending)
+				.value(Alias::new("observed_input_seq"), notice)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	for (name, _, field, expected) in calls {
 		let current = advance_call(run.id, name).await;
 		let result = current

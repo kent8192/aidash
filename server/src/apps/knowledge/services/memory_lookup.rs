@@ -155,7 +155,7 @@ pub(crate) async fn remote(
 	ere: Option<Ere>,
 ) -> Result<Data> {
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding = super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank();
 	if !binding
 		.read_banks()

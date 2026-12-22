@@ -71,6 +71,7 @@ pub(super) async fn archive(
 		publisher: run.id,
 		sender,
 		request_id: None,
+		files: files.len(),
 	})
 }
 
@@ -106,9 +107,18 @@ async fn sources(
 	tx: &mut crate::database::native::Transaction,
 	exchange: &Exchange,
 ) -> Result<Vec<ChannelAttachment>> {
+	attached(tx, exchange.thread, exchange.source).await
+}
+
+/// The files of a stored message, in the order its sender gave them.
+pub(super) async fn attached(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	message: Uuid,
+) -> Result<Vec<ChannelAttachment>> {
 	let mut files = ChannelAttachment::objects()
-		.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
-		.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
+		.filter(ChannelAttachment::field_thread_id().eq(thread))
+		.filter(ChannelAttachment::field_message_key().eq(Some(message)))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?;
@@ -131,7 +141,15 @@ pub(super) async fn deliver(
 	exchange: &Exchange,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let run = RunInput::inbox_receiver(&mut **tx, receiver).await?;
+	let run = RunInput::read_run(&mut **tx, receiver).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **tx,
+		receiver,
+		run.thread_id,
+	)
+	.await?;
 	let key = aidash_domain::run_input::ask_notice_key(
 		&format!(
 			"{}item-files:{}:{receiver}{}",
@@ -142,7 +160,7 @@ pub(super) async fn deliver(
 		exchange.request_id.as_deref(),
 	);
 	let files = sources(tx, exchange).await?;
-	if files.is_empty() {
+	if files.is_empty() || (exchange.files != 0 && files.len() != exchange.files) {
 		return Err(Error::Conflict(
 			"The source attachments are no longer available.".into(),
 		));
@@ -171,6 +189,10 @@ pub(super) async fn deliver(
 	.await?;
 	if inserted {
 		ChannelAttachment::copy_exchange(&mut **tx, &files, &message, &key).await?;
+	} else if attached(tx, message.thread_id, message.id).await?.len() != files.len() {
+		return Err(Error::Conflict(
+			"The delivered attachments are no longer complete.".into(),
+		));
 	}
 	RunInput::team_message(
 		&mut **tx,

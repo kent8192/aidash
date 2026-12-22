@@ -413,8 +413,8 @@ impl State {
 				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
 				let record = q
 					.attempts
-					.get(item)
-					.and_then(|a| a.get(attempt))
+					.get_mut(item)
+					.and_then(|a| a.get_mut(attempt))
 					.ok_or(Refusal::StaleHolder)?;
 				let exec = q.executions.get_mut(item).ok_or(Refusal::UnknownItem)?;
 				if row.status.is_terminal() || record.item_task_ended {
@@ -423,16 +423,25 @@ impl State {
 				if row.attempts != *attempt
 					|| row.child_task_id != Some(*task)
 					|| record.item_task != *task
-					|| !matches!(
-						exec.phase,
-						execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
-					) {
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				// A lease can always end, even after its item left the judgeable
+				// phases, or it would block the item when it comes back.
+				let judgeable = matches!(
+					exec.phase,
+					execution::ItemPhase::ReadyToJudge | execution::ItemPhase::JudgmentHold
+				);
+				if !judgeable
+					&& !matches!(action, JudgeAction::Release | JudgeAction::HandoffCommitted)
+				{
 					return Err(Refusal::StaleHolder);
 				}
 				match action {
 					JudgeAction::Reserve => {
 						if exec.judge_generation.checked_add(1) != Some(*generation)
 							|| exec.judge_until.is_some_and(|until| until > now)
+							|| record.judge_dispatch_state.is_some()
 							|| record.judge_retry_at.is_some_and(|at| at > now)
 							|| record.judge_failures > 3
 						{
@@ -444,17 +453,69 @@ impl State {
 								.ok_or(Refusal::StaleHolder)?,
 						);
 					}
+					JudgeAction::AuthorizeDispatch => {
+						if exec.judge_generation != *generation
+							|| exec.judge_until.is_none()
+							|| record.judge_dispatch_state.is_some()
+						{
+							return Err(Refusal::StaleHolder);
+						}
+						record.judge_dispatch_state = Some(JudgeDispatchState::DispatchAuthorized);
+					}
+					JudgeAction::OutcomeUnknown => {
+						if exec.judge_generation != *generation
+							|| exec.judge_until.is_none()
+							|| !matches!(
+								record.judge_dispatch_state,
+								Some(
+									JudgeDispatchState::DispatchAuthorized
+										| JudgeDispatchState::DispatchedOutcomeUnknown
+								)
+							) {
+							return Err(Refusal::StaleHolder);
+						}
+						record.judge_dispatch_state =
+							Some(JudgeDispatchState::DispatchedOutcomeUnknown);
+					}
+					JudgeAction::HandoffCommitted => {
+						if exec.judge_generation != *generation || exec.judge_until.is_none() {
+							return Err(Refusal::StaleHolder);
+						}
+						record.judge_dispatch_state = Some(JudgeDispatchState::HandoffCommitted);
+					}
 					JudgeAction::Release | JudgeAction::NotYet => {
 						if exec.judge_generation != *generation || exec.judge_until.is_none() {
 							return Err(Refusal::StaleHolder);
 						}
 						exec.judge_until = None;
+						// A handed-off judgment keeps its generation for good
+						// (ADR 0233 §3). The item's next judgment needs another.
+						if record.judge_dispatch_state.take()
+							== Some(JudgeDispatchState::HandoffCommitted)
+						{
+							exec.judge_generation = exec
+								.judge_generation
+								.checked_add(1)
+								.ok_or(Refusal::StaleHolder)?;
+						}
 						if *action == JudgeAction::NotYet {
 							exec.judge_not_yet_attempts = exec
 								.judge_not_yet_attempts
 								.checked_add(1)
 								.ok_or(Refusal::StaleHolder)?;
 						}
+					}
+					JudgeAction::LocalNotYet => {
+						if exec.judge_generation != *generation
+							|| exec.judge_until.is_some()
+							|| record.judge_dispatch_state.is_some()
+						{
+							return Err(Refusal::StaleHolder);
+						}
+						exec.judge_not_yet_attempts = exec
+							.judge_not_yet_attempts
+							.checked_add(1)
+							.ok_or(Refusal::StaleHolder)?;
 					}
 				}
 			}

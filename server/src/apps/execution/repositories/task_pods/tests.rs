@@ -1,4 +1,5 @@
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::scratch::space_base::SpaceBaseRepository;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};
@@ -62,6 +63,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
+	ensure_base(&store, "acme", space).await;
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let below_minimum = ExecutionPodSettings {
@@ -653,31 +655,16 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		expected
 	);
 
-	let file = b"pinned file";
-	let hash = Digest::from_bytes(sha2::Sha256::digest(file).into());
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	bases::store_content(
-		&store,
-		&mut tx,
-		"acme",
-		hash,
-		file.len() as u64,
-		Box::pin(std::io::Cursor::new(file)),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let hash = fixtures::store_blobs(&store, "acme", [b"pinned file".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), hash)].into()).unwrap();
 	let next_digest = store
 		.publish("acme", space, Some(expected), &next)
 		.await
 		.unwrap();
 	// A detached child result pins content without advancing the Space Base.
-	let private = SpaceBaseManifest::new([("child/file".to_owned(), hash)].into()).unwrap();
+	let private = [("child/file".to_owned(), hash)].into();
+	let detached = fixtures::store_version(&store, "acme", space, private, false).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let detached = bases::version(&store, &mut tx, "acme", space, &private, false)
-		.await
-		.unwrap();
 	assert!(!detached.is_current);
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(resumed.layer_id))
@@ -693,7 +680,11 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.unwrap();
 	bases::collect_versions(&mut *tx, space).await.unwrap();
 	assert_eq!(
-		base(&store, &mut tx, "acme", space).await.unwrap().digest,
+		bases::current_version(&mut *tx, space)
+			.await
+			.unwrap()
+			.unwrap()
+			.digest,
 		next_digest.to_string()
 	);
 	assert_eq!(
@@ -932,6 +923,7 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 		tenant_id: Some("acme".into()),
 	};
 	let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old, &settings)
 		.await
@@ -1044,33 +1036,17 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old.id, &settings)
 		.await
 		.unwrap()
 		.unwrap();
-	let bytes = b"first completion";
-	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-	bases::store_content(
-		&store,
-		&mut tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes)),
-	)
-	.await
-	.unwrap();
-	let result_version = bases::version(
-		&store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new([("out.txt".into(), digest)].into()).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
+	tx.commit().await.unwrap();
+	let digest = fixtures::store_blobs(&store, "acme", [b"first completion".to_vec()]).await[0];
+	let result = [("out.txt".to_owned(), digest)].into();
+	let result_version = fixtures::store_version(&store, "acme", space, result, false).await;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(placed.layer_id))
 		.all_with_executor(&mut *tx)
@@ -1316,8 +1292,9 @@ async fn stow(
 }
 
 mod adaptive_storage;
+pub(super) mod counting;
 mod final_completion;
-mod machines;
+pub(super) mod machines;
 mod ported_lease_isolation;
 mod ported_missing_volumes;
 mod ported_unsaved_layers;
@@ -1330,6 +1307,57 @@ mod sweeps;
 mod stint_rebase;
 mod wait_release;
 mod wipe;
+
+/// Run the Materializer until no command is due, and the Folds its trees
+/// unblock, as their workers would.
+pub(super) async fn settle_trees(store: &Store) {
+	let (_stop, stopping) = tokio::sync::watch::channel(false);
+	let timing = materialize::Timing {
+		busy_retry: std::time::Duration::ZERO,
+		quota_retry: std::time::Duration::ZERO,
+		..materialize::Timing::PRODUCTION
+	};
+	for _ in 0..16 {
+		if !materialize::once(store, timing, &stopping).await.unwrap() {
+			return events::folds(store).await.unwrap();
+		}
+	}
+	panic!("the Materializer kept finding work");
+}
+
+/// Place `task` as production placement does (ADR 0255 §4): each attempt
+/// in a transaction of its own, rolled back when it asks for a tree to be
+/// prepared, which runs between attempts with no transaction open.
+pub(super) async fn place_inheriting(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let mut attempts = inherit::Attempts::default();
+	loop {
+		let prepared = attempts.prepared();
+		let may_prepare = attempts.may_prepare();
+		let attempt = async {
+			let mut tx = store.control_pool.begin(scope).await?;
+			match try_place(store, &mut tx, "acme", space, task, settings, prepared).await? {
+				Err(PlacementWait::Prepare(preparation)) if may_prepare => {
+					tx.rollback().await?;
+					Ok(inherit::Attempt::Prepare(preparation))
+				}
+				result => {
+					tx.commit().await?;
+					Ok(inherit::Attempt::Done(result))
+				}
+			}
+		}
+		.await;
+		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+			return outcome;
+		}
+	}
+}
 
 /// A Pod row with a reservation the budget and the backoff read (#1503).
 fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) -> TaskPod {
@@ -1536,6 +1564,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let first = place(&store, &mut tx, "acme", space, task.id, &settings)
 		.await
@@ -1662,6 +1691,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
 		.await
@@ -1802,6 +1832,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	work_queue_signals::mark_work_queue_item(&mut tx, "acme", worker.id)
 		.await

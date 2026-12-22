@@ -2,7 +2,7 @@
 use crate::{Result, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -37,11 +37,17 @@ pub(crate) async fn run(store: &Store) -> Result<()> {
 			.and_where(Expr::col(Alias::new("content")).is_not_null())
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(1)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder);
-		let row: Option<LegacyAttachment> = crate::database::native::query_as(&query)
-			.columns(&["id", "tenant", "sha256", "size_bytes", "content"])
-			.fetch_optional(&mut *tx)
+			.to_owned();
+		let row: Option<LegacyAttachment> =
+			crate::database::lock_order::queries::query_optional_columns(
+				&mut *tx,
+				crate::database::lock_order::LockResource::ChannelAttachments,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				&["id", "tenant", "sha256", "size_bytes", "content"],
+			)
 			.await?;
 		let Some(row) = row else {
 			tx.commit().await?;

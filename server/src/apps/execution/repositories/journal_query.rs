@@ -47,20 +47,21 @@ async fn acknowledge_runner(
 }
 
 async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
-	let phase: Option<String> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("phase"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("control").eq("ACTIVE"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut phase_query = Query::select();
+	phase_query
+		.column(Alias::new("phase"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(Expr::col("control").eq("ACTIVE"));
+	let phase: Option<String> = crate::database::lock_order::scalar_optional(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		phase_query,
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
@@ -502,17 +503,19 @@ async fn lock_record(
 	tx: &mut crate::database::native::Transaction,
 	id: Uuid,
 ) -> Result<Option<Record>> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, QueryStatementBuilder as _,
-	};
-	crate::database::native::query_as(
-		&super::sessions::select("core_records")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("kind").eq("journal_session"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let query = super::sessions::select("core_records")
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("kind").eq("journal_session"))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_as::<Record>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreRecords,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
 	)
-	.fetch_optional(&mut **tx)
 	.await
 	.map_err(Into::into)
 }
@@ -683,20 +686,21 @@ async fn cleanup_record(
 	run: Uuid,
 	terminal: bool,
 ) -> Result<Option<Record>> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	if terminal {
-		let phase: Option<String> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("phase"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut phase_query = Query::select();
+		phase_query
+			.column(Alias::new("phase"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)));
+		let phase: Option<String> = crate::database::lock_order::scalar_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			phase_query,
 		)
-		.scalar_optional(&mut **tx)
 		.await?;
 		if !is_terminal(phase.as_deref()) {
 			return Ok(None);

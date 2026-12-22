@@ -494,12 +494,13 @@ impl ExecutionStore for RunStore {
 		let scope = self.scope.clone();
 		let run_id = run.id;
 		let batch = batch.to_vec();
-		crate::database::provider_io::isolated_task(async move {
+		crate::database::provider_io::try_isolated_task(async move {
 			Store::append_inference_progress(&store, &scope, run_id, token, attempt, &batch)
 				.await
 				.map_err(Into::into)
 		})
 		.await
+		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
 	}
 	async fn finish_inference(
 		&self,
@@ -1126,10 +1127,24 @@ struct Authority<'a> {
 	// The worker suspends or resumes after selecting the provider. Wait
 	// for the aborted recheck to drop its transaction before proceeding.
 	recheck: Arc<tokio::sync::Mutex<()>>,
+	// Surviving cleanup owner that aborts and drains any cancelled recheck child
+	// before advancing generation and re-acquiring authority (ADR 0234, #1967).
+	recheck_drain: Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
 	#[cfg(test)]
 	rechecked: Option<Arc<tokio::sync::Notify>>,
 	guard: &'a Guard,
 	federation: &'a Federation,
+}
+
+impl Authority<'_> {
+	async fn drain_recheck(&self) {
+		let mut slot = self.recheck_drain.lock().await;
+		let drained = slot.abort_and_drain().await;
+		let next = slot
+			.next_generation(drained)
+			.expect("recheck drain supervisor advances once after draining");
+		*slot = next;
+	}
 }
 
 #[async_trait]
@@ -1294,6 +1309,7 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn suspend(&self) -> Result<()> {
+		self.drain_recheck().await;
 		let _idle = self.recheck.lock().await;
 		self.guard.suspend().await.map_err(Into::into)
 	}
@@ -1303,10 +1319,11 @@ impl ExecutionAuthority for Authority<'_> {
 		#[cfg(test)]
 		let rechecked = self.rechecked.clone();
 		let completion = self.recheck.clone().lock_owned().await;
+		let supervisor = self.recheck_drain.lock().await.clone();
 		let isolated = self.guard.for_inference_recheck().await;
 		let federation = self.federation.clone();
-		let (result, note) = crate::database::provider_io::isolated_task(
-			aidash_application::authorization::refusal_note::scoped(async move {
+		let outcome = std::panic::AssertUnwindSafe(
+			crate::database::provider_io::isolated_task_under(&supervisor, async move {
 				// Reverse drop order also applies when Tokio cancels this future.
 				let _completion = completion;
 				let guard = isolated;
@@ -1327,14 +1344,22 @@ impl ExecutionAuthority for Authority<'_> {
 				authorized?;
 				suspended.map_err(Into::into)
 			}),
-		)
-		.await;
-		if let Some(note) = note {
-			aidash_application::authorization::refusal_note::set(note);
-		}
-		result
+		);
+		let output = futures_util::FutureExt::catch_unwind(outcome).await;
+		let output = match output {
+			Ok(result) => {
+				result.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
+			}
+			Err(panic) => {
+				self.drain_recheck().await;
+				std::panic::resume_unwind(panic);
+			}
+		};
+		output.apply_refusal_note();
+		output.value
 	}
 	async fn resume(&self) -> Result<()> {
+		self.drain_recheck().await;
 		let _idle = self.recheck.lock().await;
 		self.guard.resume(self.federation).await.map_err(Into::into)
 	}
@@ -1458,6 +1483,9 @@ impl<'a> Environment<'a> {
 			federation,
 			authority: guard.map(|guard| Authority {
 				recheck: Default::default(),
+				recheck_drain: Arc::new(tokio::sync::Mutex::new(
+					aidash_application::task_group::DrainSupervisor::new(1),
+				)),
 				guard,
 				federation,
 				#[cfg(test)]

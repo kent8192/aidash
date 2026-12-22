@@ -159,15 +159,19 @@ impl FixtureEnv {
 			)
 			.await
 			.unwrap();
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("conducted"), true)
-				.value(Alias::new("node_readable"), true)
-				.and_where(Expr::col("id").eq(Expr::value(card.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.value(Alias::new("node_readable"), true)
+					.and_where(Expr::col("id").eq(Expr::value(card.id)));
+			},
 		)
-		.execute(&mut **tx)
 		.await
 		.unwrap();
 
@@ -187,37 +191,40 @@ impl FixtureEnv {
 	) -> RunMetadata {
 		let run_id = Uuid::new_v4();
 		let home_node = self.store.deployment.node(self.node.clone()).to_string();
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"task_id",
-						"thread_id",
-						"home_node",
-						"node",
-						"created_at",
-						"agent_id",
-						"agent_version",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					run_id.into_value(),
-					self.tenant.clone().into_value(),
-					task_id.into_value(),
-					thread_id.into_value(),
-					home_node.into_value(),
-					self.node.as_str().to_owned().into_value(),
-					chrono::Utc::now().into_value(),
-					agent.to_owned().into_value(),
-					"1.0.0".into_value(),
-				])
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_fresh_row(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"created_at",
+							"agent_id",
+							"agent_version",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						run_id.into_value(),
+						self.tenant.clone().into_value(),
+						task_id.into_value(),
+						thread_id.into_value(),
+						home_node.into_value(),
+						self.node.as_str().to_owned().into_value(),
+						chrono::Utc::now().into_value(),
+						agent.to_owned().into_value(),
+						"1.0.0".into_value(),
+					]);
+			},
 		)
-		.execute(&mut **tx)
 		.await
 		.unwrap();
 
