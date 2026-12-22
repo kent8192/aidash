@@ -68,7 +68,11 @@ impl RecallSelection {
 }
 
 /// The grant's native binding, still current on the Home.
-async fn binding(store: &Store, lease: &mut Lease<'_>, grant: Uuid) -> Result<NativeBinding> {
+pub(crate) async fn binding(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	grant: Uuid,
+) -> Result<NativeBinding> {
 	let saved: Option<serde_json::Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("semantic"))

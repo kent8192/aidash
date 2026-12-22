@@ -1048,6 +1048,15 @@ def render():
             add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
                 body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
             continue
+        if route["name"] in {"thread-queue-resume", "thread-queue-close"}:
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)
+            add(endpoint, "A direct Thread does not have a Work Queue", 404,
+                path=uri, headers=SUBJECT)
+            add(endpoint, "Queue resume or close requires a valid Thread UUID", 400,
+                path=path.replace("{id}", "not-a-uuid").replace("{queue}", "missing"),
+                headers=SUBJECT)
+            continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
             add(endpoint, "Anonymous Card read is rejected", 401, path=uri)
@@ -1745,6 +1754,32 @@ def render():
                 path=enrollment, headers=DEPLOYMENT_ADMINISTRATOR)
             add(endpoint, "Invalid Thread IDs cannot reach the enrollment reader", 400,
                 path="/api/threads/not-a-uuid/memory/learning", headers=SUBJECT)
+            continue
+        if endpoint == "POST /api/app":
+            query = json.dumps({"query": "{ me { tenant subject } }"})
+            add(endpoint, "Anonymous GraphQL request is rejected", 401, body=query)
+            add(endpoint, "Deployment Administrator cannot query collections", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=query)
+            add(endpoint, "Malformed JSON cannot reach the GraphQL schema", 400,
+                headers=SUBJECT, body="{")
+            add(endpoint, "Missing query field is rejected", 400,
+                headers=SUBJECT, body="{}")
+            add(endpoint, "Authenticated subject queries me", 200,
+                headers=SUBJECT, body=query,
+                checks='expect(res.getBody().data.me.tenant).to.equal(bru.getEnvVar("tenant"));expect(res.getBody().data.me.subject).to.be.a("string");')
+            continue
+        if endpoint == "GET /api/app/drive/content":
+            add(endpoint, "Anonymous Drive content request is rejected", 401,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt")
+            add(endpoint, "Deployment Administrator cannot stream Drive content", 403,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt",
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Invalid Node name is rejected", 400,
+                path="/api/app/drive/content?node=INVALID&path=report.txt",
+                headers=SUBJECT)
+            add(endpoint, "Missing Drive file returns not found", 404,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=missing.txt",
+                headers=SUBJECT)
             continue
         if route["json"]:
             add(

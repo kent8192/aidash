@@ -30,9 +30,8 @@ fn request(projection: RequestProjection, events: u32) -> ModelRequest {
 		window: usize::MAX,
 		instructions: "Follow the task",
 		tools: &tools(),
-		reply_room: 64,
+
 		projection: &projection,
-		estimate: Default::default(),
 	}
 	.request(&context, &pinned)
 }
@@ -49,16 +48,11 @@ fn native() -> ModelRequest {
 }
 
 #[rstest]
-fn breakpoints_never_change_an_native_estimate(mut native: ModelRequest) {
-	let unmarked = native.estimated_total_tokens();
+fn breakpoints_never_change_native_projection_bytes(mut native: ModelRequest) {
+	let unmarked = native.projection_bytes();
 	native.cache_breakpoints = true;
-	assert_eq!(native.estimated_total_tokens(), unmarked);
-	assert_eq!(
-		unmarked,
-		native.input_body().to_string().len()
-			+ crate::projection::CACHE_SALT_LINE_RESERVE
-			+ 64 + 1024
-	);
+	assert_eq!(native.projection_bytes(), unmarked);
+	assert_eq!(unmarked, native.input_body().to_string().len());
 }
 
 #[rstest]
@@ -79,11 +73,11 @@ fn standalone_requests_reject_breakpoints_and_keep_their_bytes() {
 		context: ModelContext::native_data(&json!({"task":"standalone"})),
 		..Default::default()
 	};
-	let (body, estimate) = (standalone.input_body(), standalone.estimated_total_tokens());
+	let (body, estimate) = (standalone.input_body(), standalone.projection_bytes());
 	standalone.cache_breakpoints = true;
 	assert!(standalone.validate().is_err());
 	assert_eq!(standalone.input_body(), body);
-	assert_eq!(standalone.estimated_total_tokens(), estimate);
+	assert_eq!(standalone.projection_bytes(), estimate);
 }
 
 /// Each Tenant's salt starts a prefix no other Tenant can reuse, so identical
@@ -128,9 +122,8 @@ fn the_context_head_decides_the_in_history_wire() {
 		window: usize::MAX,
 		instructions: "Follow the task",
 		tools: &tools,
-		reply_room: 64,
+
 		projection: &projection,
-		estimate: Default::default(),
 	};
 	let mut context = Context::default();
 	assert!(!budget.request(&context, &json!({})).in_history_exposure);

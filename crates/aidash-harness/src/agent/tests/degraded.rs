@@ -43,7 +43,7 @@ impl aidash_application::ports::ExecutionRecoveryStore for Backend {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		unexpected("ExecutionRecoveryStore.pause")
@@ -195,6 +195,7 @@ async fn only_the_last_outage_retry_or_an_ongoing_outage_may_degrade(
 	canonical.run.recovery.retry = retries.map(|count| RetryState {
 		count,
 		at: chrono::Utc::now(),
+		waits: 0,
 	});
 	canonical.run.recovery.degraded.outage = outage;
 	assert!(advance_sources(&mut canonical).await.is_err());

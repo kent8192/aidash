@@ -120,29 +120,22 @@ async fn prepare_media(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<(ModelRequest, media_history::Replay)> {
-	let mut batch = resolve_model_input_media(
-		&backend,
-		Some(&backend),
-		selections,
-		&[],
-		model.context_window,
-		model,
-	)
-	.await?;
+	let mut batch =
+		resolve_model_input_media(&backend, Some(&backend), selections, &[], model).await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
 		..Default::default()
 	};
-	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	let replay = media_history::replay(
+	let pending = media_history::bind_new(
 		context,
-		Some(&backend),
-		model,
-		&pending,
-		model.context_window,
+		selections,
+		&mut batch,
 		&mut request,
-	)
-	.await?;
+		usize::MAX,
+		model,
+	);
+	let replay =
+		media_history::replay(context, Some(&backend), model, &pending, &mut request).await?;
 	Ok((request, replay))
 }
 
@@ -359,6 +352,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 				selection: attachment(id),
 				name: "sample.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)
 	});
@@ -379,7 +374,14 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	media_history::bind_new(
+		&mut context,
+		&[],
+		&mut batch,
+		&mut first,
+		usize::MAX,
+		&model(),
+	);
 	let replay = inference(&mut context, &model(), &[], resolve)
 		.await
 		.unwrap();
@@ -449,6 +451,7 @@ async fn recent_image_limit_only_charges_older_selections(
 				images: Some(cap),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -488,13 +491,15 @@ fn page_input(page: u32) -> (ModelMedia, ContentPart) {
 	};
 	let selection = ModelMedia::PageImage(PageImageSelection {
 		visual: None,
-		thread_attachment: None,
+
 		page_image: sha256.clone(),
 		page,
-		source_path: "input/book.pdf".into(),
+		origin: aidash_domain::media::PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "input/book.pdf".into(),
+			entry_id: Uuid::from_u128(7),
+		},
 		source_digest: "a".repeat(64),
-		drive_entry: Some(Uuid::from_u128(7)),
-		reference_document: None,
 	});
 	(selection, part)
 }
@@ -508,7 +513,11 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 		return Err(Error::Forbidden);
 	}
 	Ok(vec![
-		ContentPart::Text(format!("Page {} of {}", page.page, page.source_path)),
+		ContentPart::Text(format!(
+			"Page {} of {}",
+			page.page,
+			page.origin.source_ref()
+		)),
 		part,
 	])
 }
@@ -605,6 +614,7 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 				batch_image_eviction: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -637,6 +647,7 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 				images: Some(ImageCap::Four),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -679,7 +690,6 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		Some(&backend),
 		&small,
 		&Default::default(),
-		small.context_window,
 		&mut request,
 	)
 	.await
@@ -698,7 +708,9 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		let omission = after_read(&compacted, id);
 		assert_eq!(omission.len(), 1);
 		let label = omission[0]["text"].as_str().unwrap();
-		assert!(label.contains(&format!("Page {page} of input/book.pdf")));
+		assert!(label.contains(&format!(
+			"Page {page} of Drive able-oak-abcd1234:input/book.pdf"
+		)));
 		assert!(label.contains("read the page again"));
 	}
 	assert!(compacted.to_string().contains("Note for page 2"));
@@ -744,7 +756,6 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 		Some(&backend),
 		&route,
 		&Default::default(),
-		route.context_window,
 		&mut request,
 	)
 	.await

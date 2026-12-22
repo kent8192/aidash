@@ -1,5 +1,66 @@
 # Aidash native migration history
 
+For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
+`app_run_reads` (referencing `task_executions(tenant, id)`) and
+`app_read_audit` (with partial unique indexes that coalesce allowed reads
+per policy revision while recording every denial) after
+`workspaces/0149_collections_state`, using only typed Reinhardt operations.
+
+`workspaces/0151_app_aidash_data_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all three tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0152_app_aidash_data_state` registers ORM
+migration state for the three tables (including the `app_run_reads_run_fkey`
+relation) without issuing DDL.
+
+For #1655, `workspaces/0147_collections` adds the five versioned collection
+tables (`collections`, `collection_rules`, `collection_records`,
+`collection_record_versions` and `collection_unique_values`) after
+`workspaces/0144_thread_card_relation`, extends `duty_triggers` with nullable
+`collection_name` and `filter_json` plus a partial `data_change` lookup
+index, and updates `duty_triggers_kind_check` and `duty_events_source_check`
+to admit `data_change`. It uses only typed Reinhardt operations.
+
+`workspaces/0148_collections_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all five collection tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0149_collections_state` registers ORM
+migration state for the five tables and the two new `duty_triggers` columns
+without issuing DDL.
+
+`registry/0130_collection_tools` backs up and replaces
+`public.aidash_descriptor_is_valid(jsonb)` after
+`registry/0129_queue_resume_tool` to allow the four
+`core.collections@1` built-in operations (`collection_create`,
+`collection_rule_set`, `record_query` and `record_write`, with matching
+`default_alias`) and reject those operation names under other providers.
+Reinhardt has no typed operation for PostgreSQL function bodies, so the
+forward and reverse DDL live in SQL assets under `registry/sql/`. The reverse
+migration switches to `aidash.scope = 'deployment'` to scan all Tenants and
+refuses reversal (SQLSTATE `55000`) while any registered tool declares
+`core.collections@1` or one of those four operations.
+
+For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
+validator after `registry/0129_internal_preinstalled_tools`.
+The registered `queue_resume` operation uses the Conductor provider and the
+existing task plan read contract. Reinhardt has no typed operation for
+PostgreSQL function bodies. The reverse migration checks every Tenant and
+refuses to remove the validator while any registered tool uses the operation.
+
+`execution/0310_merge_placement_and_journals` joins the placement and cache
+history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
+joins Drive index staging with Tenant Dreaming. Both preserve the migration
+identifiers on each branch and make no schema or data changes.
+
+For #1969, `registry/0129_internal_preinstalled_tools` extends the Registry
+descriptor validator to admit Internal Preinstalled Memory operations.
+Reinhardt has no typed operation for PostgreSQL function bodies. Reversal
+refuses to invalidate registered descriptors across Tenants.
+
 For #1673, `execution/0305_event_publication` prepares the optional event
 buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
 session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
@@ -1464,6 +1525,13 @@ replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
 
+Issue #1933 adds `execution/0303_provider_usage`. Historical estimates remain
+on Usage Records. New records leave these fields null and the obsolete
+calibration sample table is removed. `registry/0129_keyless_output` permits
+Keyless models to omit the provider output maximum. `execution/0322_merge_provider_usage`
+and `registry/0131_merge_registry_tools_and_keyless_output` join those heads
+with `develop/0.1.0` without schema or data changes.
+
 `execution/0306_upload_transfer_leases` adds nullable fields to the physical
 reservation ledger from 0118. A transfer keeps its own UUID and deadline.
 The tus ID identifies the protected upload and survives termination until
@@ -1489,9 +1557,22 @@ the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
 
+`execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
+Apply it before deploying the readers in ADR 0239. Roll back writers and
+readers before reversing the column addition. Reversal loses delivery proof.
+
+`identity/0185_cache_placement` gives the server and worker the same
+Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
+privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
+Apply before starting the new binary. Old cache entries expire under their
+old keys. Roll the binaries back before dropping the function.
+
 `execution/0310_external_agent_profile_holds` (database-only, after
 `0309_merge_placement_and_cache`) creates `external_agent_profiles`,
 `external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
 foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
 in SQL assets (ADR 0238). `execution/0311_external_agent_profile_holds_state`
 records the matching ORM state.
+
+`execution/0323_merge_external_agent_profile_holds` joins that branch with
+`0322_merge_provider_usage`. It changes no schema.

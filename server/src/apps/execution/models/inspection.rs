@@ -120,25 +120,14 @@ impl Run {
 			.column((Alias::new("te"), Alias::new("node")))
 			.column((Alias::new("te"), Alias::new("thread_id")))
 			.expr_as(
-				Expr::cust("COALESCE(nn.cell, 'default')"),
-				Alias::new("cell"),
-			)
-			.expr_as(
-				Expr::cust("COALESCE(nn.cell_generation, 0)"),
-				Alias::new("placement_generation"),
+				Expr::cust("public.aidash_cache_placement(te.tenant, te.node)"),
+				Alias::new("placement"),
 			)
 			.expr_as(
 				crate::database::native::committed_row(Some("te")),
 				Alias::new("committed"),
 			)
 			.from_as(Alias::new(Self::table_name()), Alias::new("te"))
-			.join(
-				reinhardt::query::JoinType::LeftJoin,
-				reinhardt::query::TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
-				Expr::col(("nn", "tenant"))
-					.equals(("te", "tenant"))
-					.and(Expr::col(("nn", "name")).equals(("te", "node"))),
-			)
 			.and_where(Expr::col(("te", "id")).eq(Expr::value(id)));
 		let (sql, values) = verify.build(PostgresQueryBuilder);
 		let Some(row) =
@@ -156,13 +145,11 @@ impl Run {
 		{
 			return Ok(None);
 		}
-		let cell: String = row.try_get("cell")?;
-		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let placement: String = row.try_get("placement")?;
 		let committed: bool = row.try_get("committed")?;
 		let identity = crate::cache::BindingIdentity {
 			deployment: deployment.to_owned(),
-			cell,
-			placement_generation,
+			placement,
 			tenant,
 			node,
 			thread_id,

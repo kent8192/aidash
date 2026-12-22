@@ -68,6 +68,12 @@ pub trait BlobStore: Send + Sync {
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
 	/// Remove all committed and temporary objects belonging to a Tenant.
 	async fn delete_tenant(&self, tenant: &str) -> Result<()>;
+	/// Whether `get()` guarantees immutable object version, Tenant scope,
+	/// exact byte length, and verified SHA-256 without pre-egress spooling
+	/// (ADR 0246). Defaults to `false` (fail-closed: spool and verify first).
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		false
+	}
 }
 
 #[cfg(any(test, feature = "test-support"))]

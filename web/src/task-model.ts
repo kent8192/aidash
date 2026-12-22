@@ -109,7 +109,7 @@ export function modelDefinitionConfig(
     reasoning_effort: string | null;
     context_window: number;
     compaction_threshold?: CompactionThreshold;
-    provider_max_output_tokens: number;
+    provider_max_output_tokens?: number;
     modalities: unknown;
     media_routes: unknown;
     cost: unknown;

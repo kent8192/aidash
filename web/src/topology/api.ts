@@ -133,10 +133,20 @@ export type WorkQueueSummary = {
   max_concurrency?: number | null;
   capacity_waiting?: boolean;
   circuit_broken: boolean;
+  breaker_hold?: BreakerHold | null;
   sign_in_hold?: SignInHold | null;
   outage_hold?: SharedOutageHold | null;
   profile_holds?: ProfileHoldRecord[];
   items: ManifestEntry[];
+};
+/// The first items of a Work Queue failed one after another, so the host
+/// holds the queue instead of cancelling it (#1849). The Conductor may resume
+/// it twice; after that `person_required` is set and a person decides.
+export type BreakerHold = {
+  reason: string;
+  failed_items: string[];
+  conductor_resumes_left: number;
+  person_required: boolean;
 };
 /// A person's protective concurrency ceiling for one Work Queue (ADR 0193).
 export type QueueLimit = {
@@ -320,6 +330,21 @@ export async function readReplay(
     ),
   };
 }
+const queuePath = (id: string, queue: string, action: string) =>
+  "/api/threads/" +
+  encodeURIComponent(id) +
+  "/queues/" +
+  encodeURIComponent(queue) +
+  "/" +
+  action;
+/// A person resumes a Breaker Hold or closes the queue, which makes its held
+/// failures final (#1849).
+export const queueBreaker = (
+  id: string,
+  queue: string,
+  action: "resume" | "close",
+) =>
+  apiFetch<WorkQueueSummary>(queuePath(id, queue, action), { method: "POST" });
 /// A person sets, replaces (`max_concurrency` set) or clears (absent) a Work
 /// Queue limit. `expected_revision` is the limit revision they read.
 export const setQueueLimit = (
@@ -332,7 +357,7 @@ export const setQueueLimit = (
   },
 ) =>
   apiFetch<{ revision: number; limit: QueueLimit | null }>(
-    base(id) + "/queues/" + encodeURIComponent(queue) + "/limit",
+    queuePath(id, queue, "limit"),
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },

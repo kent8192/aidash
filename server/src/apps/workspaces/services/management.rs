@@ -518,6 +518,98 @@ impl CollaborationManagement {
 		f.notify.notify_waiters();
 		Ok(applied)
 	}
+	/// A person resumes a Work Queue's Breaker Hold (#1849), including one the
+	/// Conductor may no longer resume. The failed items are retried first.
+	pub(crate) async fn queue_resume(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		self.queue_breaker(actor, id, queue, BreakerAction::Resume)
+			.await
+	}
+
+	/// A person closes a Work Queue, typically one in a Breaker Hold: its
+	/// failures become final and its waves report (#1849).
+	pub(crate) async fn queue_close(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		self.queue_breaker(actor, id, queue, BreakerAction::Close)
+			.await
+	}
+
+	async fn queue_breaker(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		queue: String,
+		action: BreakerAction,
+	) -> Result<aidash_domain::topology::work_queue::WorkQueueSummary> {
+		use crate::apps::execution::models::subnode_journal::batch;
+		use crate::apps::identity::services::person;
+		use crate::authorization::execution::conductor::{self, teams, work_queues};
+
+		let f = self.runtime.clone();
+		let operation_key = format!("person-breaker:{}", Uuid::new_v4());
+		let summary = batch::retry!(async {
+			let mut lease = crate::apps::workspaces::access::Lease::begin(
+				&f.store,
+				actor.clone(),
+				id,
+				"message.create",
+			)
+			.await?;
+			batch::begin(&mut **lease.access_mut().tx).await?;
+			let result = async {
+				let access = lease.access_mut();
+				person::require_person(access).await?;
+				teams::require_open_root(access, id).await?;
+				let Some(mut saved) = conductor::saved(access, id)
+					.await?
+					.filter(|saved| saved.runtime.queues.contains_key(&queue))
+				else {
+					return Err(Error::NotFound("queue unavailable".into()));
+				};
+				match action {
+					BreakerAction::Resume => {
+						let by = aidash_domain::topology::journal::LiftBy::Person {
+							subject: access.identity.subject.clone(),
+						};
+						work_queues::resume_breaker(
+							&mut **access.tx,
+							&mut saved,
+							&queue,
+							by,
+							operation_key.clone(),
+						)
+						.await
+					}
+					BreakerAction::Close => {
+						work_queues::close_queue(
+							&f.store,
+							access.tx.native_mut(),
+							id,
+							&mut saved,
+							&queue,
+							"Closed by a person.",
+							operation_key.clone(),
+						)
+						.await
+					}
+				}
+			}
+			.await;
+			let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+			lease.finish(result).await
+		})
+		.await?;
+		f.notify.notify_waiters();
+		Ok(summary)
+	}
 	pub(crate) async fn topology_history(
 		&self,
 		actor: Actor,
@@ -533,4 +625,10 @@ impl CollaborationManagement {
 			super::super::repositories::topology_history::history(&mut access, id, input).await;
 		access.finish(result).await
 	}
+}
+
+#[derive(Clone, Copy)]
+enum BreakerAction {
+	Resume,
+	Close,
 }

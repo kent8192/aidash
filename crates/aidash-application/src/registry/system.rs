@@ -18,6 +18,7 @@ use serde_json::json;
 pub mod agents;
 pub mod conductor;
 pub mod configurator;
+pub(crate) mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
 
@@ -78,6 +79,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(EVENT_TOOLS.iter().copied())
+		.chain(COLLECTION_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
 		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
@@ -88,7 +90,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
-		.chain(["queue_wave_read"])
+		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -101,6 +103,15 @@ pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
 /// Topic & Delayed Event tools under `core.duties@1` (#1656). Bound
 /// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
 pub const EVENT_TOOLS: &[&str] = &["event_emit", "event_cancel"];
+
+/// Versioned Collection tools under `core.collections@1` (#1655). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const COLLECTION_TOOLS: &[&str] = &[
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
+];
 
 /// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
 /// them explicitly, like the Subnode tools: they are not default tools, so
@@ -590,6 +601,51 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		use crate::tools::conductor::{prior_media_schema, restore_evidence};
+		let prior_version = match operation {
+			"queue_enqueue" => {
+				let fields =
+					&mut entry.schema["properties"]["items"]["items"]["oneOf"][1]["properties"];
+				fields["inputs"]["items"] = serde_json::json!({"type":"string"});
+				let evidence = &mut fields["evidence_requirements"]["items"];
+				restore_evidence(evidence);
+				evidence["$schema"] =
+					serde_json::json!("https://json-schema.org/draft/2020-12/schema");
+				evidence["title"] = serde_json::json!("EvidenceRequirement");
+				Some("1.1.0")
+			}
+			"work_return" => {
+				entry.schema["properties"]["independent_reading"]["properties"]["source"] =
+					serde_json::json!({"type":"string","minLength":1});
+				Some("1.1.0")
+			}
+			"topology_check" | "task_plan_apply" => {
+				let description = entry
+					.description
+					.get_mut("en")
+					.expect("English tool description");
+				let schema = if operation == "topology_check" {
+					aidash_domain::topology::task_plan::schema()
+				} else {
+					aidash_domain::topology::task_plan::change_schema()
+				};
+				*description = description.replace(
+					&serde_json::to_string(schema)?,
+					&serde_json::to_string(&prior_media_schema(schema))?,
+				);
+				Some(if operation == "topology_check" {
+					"1.3.0"
+				} else {
+					"1.2.0"
+				})
+			}
+			"topology_apply" => Some("1.3.0"),
+			_ => None,
+		};
+		if let Some(version) = prior_version {
+			entry.version = version.into();
+			legacy.push(entry.clone());
+		}
 		for (version, spec) in [
 			specs.get(operation).map(|spec| ("1.0.0", spec)),
 			playbook_specs
@@ -760,6 +816,7 @@ pub fn preinstalled_entries(validation: &DefinitionValidation, node: &str) -> Re
 		.flat_map(|group| group.operations.into_iter().chain([group.bundle]))
 		.collect();
 	entries.push(crate::web_request::definition(node)?);
+	entries.extend(internal_memory::entries(node)?);
 	Ok(entries)
 }
 
@@ -1029,6 +1086,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
+		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
+		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),
@@ -1107,6 +1166,21 @@ pub fn is_preinstalled(entry: &Entry) -> bool {
 	preinstalled_descriptor(entry).is_some()
 }
 
+pub fn is_external_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some_and(|descriptor| {
+		descriptor.preinstalled() == Some(aidash_domain::tool::preinstalled::Preinstalled::External)
+	})
+}
+
+/// Pinned tools whose availability can change independently of their metadata.
+/// Legacy Memory definitions remain Built-ins while sharing the new switches.
+pub fn switchable(entry: &Entry) -> bool {
+	entry.kind == "tool"
+		&& (is_preinstalled(entry)
+			|| entry.id.starts_with("aidash.")
+				&& aidash_domain::tool::preinstalled::MemoryGroup::for_tool(&entry.id).is_some())
+}
+
 /// Web request's read methods are available before its effect approval.
 pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
 	approval_exempt(entry)
@@ -1131,16 +1205,21 @@ pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
 				id,
 				WEB_REQUEST_ID | "aidash.outbound_get" | "aidash.bundle.outbound_get"
 			) || id.starts_with("aidash.preinstalled.")
-				|| TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
-					id == tool.id.trim_end_matches("@1")
-						|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
-				})))
+				|| id.strip_prefix("aidash.").is_some_and(|op| {
+					aidash_domain::tool::preinstalled::MemoryGroup::operation(op).is_some()
+				}) || TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
+				id == tool.id.trim_end_matches("@1")
+					|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
+			})))
 }
 
 pub fn approval_exempt(entry: &Entry) -> bool {
 	is_builtin(entry)
 		|| preinstalled_descriptor(entry).is_some_and(|descriptor| {
-			descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
+			matches!(
+				descriptor.preinstalled(),
+				Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+			) || descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
 		}) || entry.kind == "bundle"
 		&& entry.installation.is_none()
 		&& (matches!(

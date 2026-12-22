@@ -263,6 +263,38 @@ pub struct PendingItemNotice {
 }
 
 impl ItemExecution {
+	/// The phase a running item enters once no Participant can still deliver.
+	pub fn ready_phase(&self) -> Option<ItemPhase> {
+		if self.phase != ItemPhase::Running
+			|| !self.work.is_empty()
+			|| !self.open_requests.is_empty()
+			|| self.participants.values().any(|p| {
+				matches!(
+					p.status,
+					ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+				)
+			}) {
+			return None;
+		}
+		Some(if self.pending_cross_queue.is_some() {
+			ItemPhase::ReadyForCrossQueue
+		} else {
+			ItemPhase::ReadyToJudge
+		})
+	}
+
+	/// Whether the Conductor's transition pass selects this running item:
+	/// pending notices to deliver, Participants to retry or a ready phase.
+	pub fn transition_due(&self) -> bool {
+		self.phase == ItemPhase::Running
+			&& (!self.pending_notices.is_empty()
+				|| self.ready_phase().is_some()
+				|| self
+					.participants
+					.values()
+					.any(|p| p.status == ItemParticipantStatus::RetryPending))
+	}
+
 	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
 		self.document
 			.as_ref()?
@@ -388,6 +420,22 @@ impl ItemExecution {
 				},
 			);
 		}
+	}
+
+	/// Start a Breaker Hold retry of this failed item (#1849). The attempt
+	/// starts over, but the previous Participants stay recorded, so each
+	/// replacement Task continues from its predecessor's Task Layer.
+	pub fn retry(&mut self, revision: i64) {
+		let previous = std::mem::replace(
+			self,
+			Self::new(self.item_id.clone(), revision, self.entries.clone()),
+		);
+		self.participants = previous.participants;
+		self.submitter_task = previous.submitter_task;
+		self.source_link = previous.source_link;
+		self.history = previous.history;
+		self.next_seq = previous.next_seq;
+		self.push_event("retry", None, None, None, None, None, None);
 	}
 
 	pub fn replace_participant(&mut self, name: &str) {

@@ -470,7 +470,7 @@ async fn work_queue_external_agent_sign_in_and_outage_multi_hold_summary_and_rec
 	};
 	assert!(queue.open_profile_hold(sign_in_hold.clone(), Some(&items[0])));
 	assert!(queue.open_profile_hold(outage_hold.clone(), Some(&items[1])));
-	assert!(!queue.circuit_breaker.tripped);
+	assert!(!queue.circuit_breaker.hold.is_some());
 	let summary = queue.summary();
 	assert_eq!(summary.profile_holds.len(), 2);
 	let wire = serde_json::to_value(&summary).unwrap();

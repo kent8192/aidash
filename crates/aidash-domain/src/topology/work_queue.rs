@@ -1,8 +1,14 @@
 //! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
-//! circuit breaking, per-item output isolation, and ACP External Agent
-//! concurrency and Shared Outage contracts (ADR 0193).
+//! the Breaker Hold, per-item Item Output Folders, and ACP External Agent
+//! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+pub mod resolver;
+
+pub use resolver::{
+	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
+	QueueAdmissionWait,
+};
 
 use super::{QueueItemInput, QueueItemSpec};
 pub use crate::external_agent::{AcpProfileMode, ProfileHoldKind, ProfileHoldResolution};
@@ -13,8 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Default initial concurrency for slow-start dynamic scaling.
 pub const DEFAULT_INITIAL_CONCURRENCY: u32 = 4;
-/// Default consecutive initial-failure threshold before circuit-breaking a queue.
+/// Default consecutive initial-failure threshold before a queue enters a Breaker Hold.
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+/// How many Breaker Holds the Conductor may resume. The next one waits for a
+/// person (#1849).
+pub const CONDUCTOR_BREAKER_RESUMES: u32 = 2;
 
 /// Validate a Work Queue name (`^[a-z][a-z0-9_-]{0,63}$`).
 pub fn valid_queue_name(name: &str) -> bool {
@@ -27,7 +36,7 @@ pub fn valid_queue_name(name: &str) -> bool {
 			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-/// Validate an item ID safe for independent `/work/queues/<queue>/<item_id>/` paths.
+/// Validate an item ID that is safe as one Item Output Folder name.
 pub fn valid_item_id(id: &str) -> bool {
 	!id.is_empty()
 		&& id.len() <= 128
@@ -39,17 +48,6 @@ pub fn valid_item_id(id: &str) -> bool {
 		&& id
 			.bytes()
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// Host-assigned per-item output prefix inside a child Task's Task Layer.
-pub fn item_output_dir(queue: &str, item_id: &str) -> Result<String, &'static str> {
-	if !valid_queue_name(queue) {
-		return Err("Invalid Work Queue name.");
-	}
-	if !valid_item_id(item_id) {
-		return Err("Invalid Work Queue item_id.");
-	}
-	Ok(format!("/work/queues/{queue}/{item_id}/"))
 }
 
 /// Normalize shorthand string or structured item input into a full Task item spec.
@@ -77,7 +75,7 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 			QueueItemSpec {
 				item_id,
 				instruction: format!("Process input: {value}"),
-				inputs: vec![value.clone()],
+				inputs: vec![super::QueueItemInputValue::Text(value.clone())],
 				completion_criteria: None,
 				evidence_requirements: vec![],
 			}
@@ -339,15 +337,28 @@ impl AimdScaler {
 }
 
 /// Initial consecutive-failure circuit breaker.
-/// Trips only when zero items have succeeded and `threshold` consecutive logical failures occur.
+/// Trips only when zero items have succeeded and `threshold` consecutive
+/// logical failures occur. A trip holds dispatch instead of cancelling the
+/// queue: the Breaker Hold (#1849, ADR 0244).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CircuitBreaker {
 	pub threshold: u32,
 	pub consecutive_logical_failures: u32,
 	pub successes: u32,
-	pub tripped: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub reason: Option<String>,
+	pub hold: Option<BreakerHold>,
+	/// Breaker Holds the Conductor has resumed. Only the first
+	/// [`CONDUCTOR_BREAKER_RESUMES`] are its to resume.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub conductor_resumes: u32,
+	/// Breaker Holds so far, which keys each hold's notices.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub trips: u32,
+	/// Failures while nothing has succeeded and no hold is on. Each may still
+	/// join a hold and be retried, so its final effects wait until a success,
+	/// the queue running dry or a close settles it.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub unsettled: BTreeSet<String>,
 }
 
 impl Default for CircuitBreaker {
@@ -356,29 +367,68 @@ impl Default for CircuitBreaker {
 			threshold: DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
 			consecutive_logical_failures: 0,
 			successes: 0,
-			tripped: false,
-			reason: None,
+			hold: None,
+			conductor_resumes: 0,
+			trips: 0,
+			unsettled: BTreeSet::new(),
 		}
 	}
 }
 
 impl CircuitBreaker {
-	pub fn on_success(&mut self) {
-		self.successes = self.successes.saturating_add(1);
-		self.consecutive_logical_failures = 0;
+	/// Whether only a person may resume the current hold.
+	pub fn person_required(&self) -> bool {
+		self.hold.is_some() && self.conductor_resumes >= CONDUCTOR_BREAKER_RESUMES
 	}
 
-	pub fn on_logical_failure(&mut self, error: &str) -> bool {
-		self.consecutive_logical_failures = self.consecutive_logical_failures.saturating_add(1);
-		if self.successes == 0 && self.consecutive_logical_failures >= self.threshold {
-			self.tripped = true;
-			self.reason = Some(format!(
-				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
-				self.consecutive_logical_failures
-			));
-		}
-		self.tripped
+	/// The resumes left to the Conductor.
+	pub fn conductor_resumes_left(&self) -> u32 {
+		CONDUCTOR_BREAKER_RESUMES.saturating_sub(self.conductor_resumes)
 	}
+}
+
+/// Dispatch is held after the circuit breaker trips. Running items go on, and
+/// the failed items keep their Task Layers so a resume can retry them (#1849).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BreakerHold {
+	pub reason: String,
+	/// The failed items a resume retries first. A failure during the hold
+	/// joins it.
+	pub failed_items: BTreeSet<String>,
+}
+
+/// Who resumes a Breaker Hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreakerResumer {
+	Conductor,
+	Person,
+}
+
+/// Why a Breaker Hold resume was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeRefusal {
+	NotHeld,
+	PersonRequired,
+}
+
+impl ResumeRefusal {
+	pub fn message(self) -> &'static str {
+		match self {
+			Self::NotHeld => "This Work Queue is not in a Breaker Hold.",
+			Self::PersonRequired => {
+				"The Conductor has used its Breaker Hold resumes. A person must resume or close this Work Queue."
+			}
+		}
+	}
+}
+
+/// The Breaker Hold as the Card and the Conductor see it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BreakerHoldView {
+	pub reason: String,
+	pub failed_items: Vec<String>,
+	pub conductor_resumes_left: u32,
+	pub person_required: bool,
 }
 
 /// Legacy ACP External Agent profile key retained for historical Journal replay.
@@ -521,6 +571,11 @@ pub struct QueueItemRecord {
 	pub capacity_returns: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<uuid::Uuid>,
+	/// The failed Item Task a Breaker Hold resume retries. The retry gets a
+	/// fresh Item Task, and its Participants continue from that Task's
+	/// Participants' Layers (#1849).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub retry_of: Option<uuid::Uuid>,
 	/// Only this attempt may decide the route of its completed wave.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub pass: Option<QueuePass>,
@@ -635,7 +690,10 @@ pub struct WorkQueueSummary {
 	pub current_concurrency: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub max_concurrency: Option<u32>,
+	/// Whether the queue is in a Breaker Hold.
 	pub circuit_broken: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub breaker_hold: Option<BreakerHoldView>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -731,8 +789,12 @@ impl WorkQueueState {
 					spec.item_id
 				));
 			}
-			let output_dir = item_output_dir(&self.queue, &spec.item_id)
-				.map_err(|e| format!("{e} ({:?})", spec.item_id))?;
+			if !valid_queue_name(&self.queue) {
+				return Err(format!("Invalid Work Queue name {:?}.", self.queue));
+			}
+			if !valid_item_id(&spec.item_id) {
+				return Err(format!("Invalid Work Queue item_id ({:?})", spec.item_id));
+			}
 			if self.items.contains_key(&spec.item_id) || batch.contains_key(&spec.item_id) {
 				return Err(format!(
 					"Duplicate item_id {:?} in Work Queue {:?}.",
@@ -749,13 +811,15 @@ impl WorkQueueState {
 					wave: wave.clone(),
 					wave_name: wave_name.clone(),
 					spec,
-					output_dir,
+					// Assigned with the Item Task, from that Task's Thread.
+					output_dir: String::new(),
 					status: QueueItemStatus::Pending,
 					awaiting_correction: false,
 					judgment_hold: false,
 					attempts: 0,
 					capacity_returns: 0,
 					child_task_id: None,
+					retry_of: None,
 					pass: None,
 					source_task_id: None,
 					summary: None,
@@ -767,6 +831,13 @@ impl WorkQueueState {
 		}
 		if self.wave_counter == 0 {
 			self.scaler.start_within(batch.len());
+		}
+		// Failures of a queue that ran dry were final; new items must not
+		// reopen them.
+		if self.circuit_breaker.hold.is_none()
+			&& self.items.values().all(|item| item.status.is_terminal())
+		{
+			self.circuit_breaker.unsettled.clear();
 		}
 		self.wave_counter = self.wave_counter.saturating_add(1);
 		self.items.extend(batch);
@@ -783,7 +854,7 @@ impl WorkQueueState {
 	/// owns the pending notices, which are separate from the queue state.
 	pub fn runnable_count_with_corrections(&self, ready: impl Fn(&str) -> bool) -> usize {
 		if self.stopped
-			|| self.circuit_breaker.tripped
+			|| self.circuit_breaker.hold.is_some()
 			|| self.sign_in_hold.is_some()
 			|| self.outage_hold.is_some()
 			|| !self.profile_holds.is_empty()
@@ -836,23 +907,7 @@ impl WorkQueueState {
 	}
 
 	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
-		if self.stopped
-			|| self.circuit_breaker.tripped
-			|| self.sign_in_hold.is_some()
-			|| self.outage_hold.is_some()
-			|| !self.profile_holds.is_empty()
-			|| admission.budget_refused
-			|| admission.capacity_waiting
-			|| self
-				.scaler
-				.dispatch_hold_until
-				.is_some_and(|until| admission.now < until)
-		{
-			return 0;
-		}
-		let limit = self.scaler.effective_limit() as usize;
-		let running = self.running_count();
-		limit.saturating_sub(running)
+		self.dispatch_slots(admission).unwrap_or_default()
 	}
 
 	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
@@ -860,17 +915,21 @@ impl WorkQueueState {
 		if slots == 0 {
 			return Vec::new();
 		}
-		let ids: Vec<String> = self
-			.items
-			.values()
-			.filter(|item| {
-				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
-					&& !item.judgment_hold
-			})
+		let eligible = self.items.values().filter(|item| {
+			item.status == QueueItemStatus::Pending
+				&& !item.awaiting_correction
+				&& !item.judgment_hold
+		});
+		// Breaker Hold retries go first (#1849). The batch is returned in item
+		// order, which is how the Journal compares it.
+		let (retries, fresh): (Vec<_>, Vec<_>) = eligible.partition(|item| item.retry_of.is_some());
+		let mut ids: Vec<String> = retries
+			.into_iter()
+			.chain(fresh)
 			.take(slots.min(maximum))
 			.map(|item| item.item_id.clone())
 			.collect();
+		ids.sort_unstable();
 		for id in &ids {
 			if let Some(item) = self.items.get_mut(id) {
 				item.status = QueueItemStatus::Running;
@@ -889,17 +948,33 @@ impl WorkQueueState {
 		}
 	}
 
-	pub fn bind_child_task(&mut self, item_id: &str, task_id: uuid::Uuid) {
+	/// Bind the item's Task. `thread` is that Task's Thread, which assigns the
+	/// Item Output Folder (#1846). Journals written before then carry none.
+	pub fn bind_child_task(
+		&mut self,
+		item_id: &str,
+		task_id: uuid::Uuid,
+		thread: Option<uuid::Uuid>,
+	) {
 		if let Some(item) = self.items.get_mut(item_id) {
 			if item.child_task_id != Some(task_id) {
 				item.pass = None;
 			}
 			item.child_task_id = Some(task_id);
+			if let Some(thread) = thread {
+				item.output_dir = crate::scratch::fold::FoldScope::item_output_folder(
+					thread,
+					&self.queue,
+					item_id,
+				);
+			}
 		}
 	}
 
 	/// Record a confirmed success (Goal met). Only this resets the circuit breaker;
-	/// item outcomes never change concurrency (decision 14, #1403).
+	/// item outcomes never change concurrency (decision 14, #1403). A success
+	/// during a Breaker Hold resumes the queue without using a Conductor resume
+	/// (#1849).
 	pub fn record_success(
 		&mut self,
 		item_id: &str,
@@ -919,7 +994,11 @@ impl WorkQueueState {
 		item.error = None;
 		item.acp = acp;
 		item.held_by_hold_id = None;
-		self.circuit_breaker.on_success();
+		self.circuit_breaker.successes = self.circuit_breaker.successes.saturating_add(1);
+		self.circuit_breaker.consecutive_logical_failures = 0;
+		// The breaker can no longer trip, so earlier failures are final.
+		self.circuit_breaker.unsettled.clear();
+		self.reopen_held();
 	}
 
 	/// Record a transient environment/429 error: re-queue for retry. Congestion reaches
@@ -959,22 +1038,139 @@ impl WorkQueueState {
 	}
 
 	/// Record a logical item failure (e.g., corrupt file or unmet Goal). Does not halt siblings
-	/// unless the initial consecutive-failure circuit breaker trips. Returns the
-	/// IDs newly cancelled by this failure, which have no Task left to settle them.
-	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> Vec<String> {
+	/// unless the initial consecutive-failure circuit breaker trips, which holds
+	/// dispatch: the Breaker Hold. Returns whether this failure started one.
+	pub fn record_logical_failure(&mut self, item_id: &str, error: String) -> bool {
 		match self.items.get_mut(item_id) {
 			Some(item) if !item.status.is_terminal() => {
 				item.status = QueueItemStatus::Failed;
 				item.error = Some(error.clone());
 				item.held_by_hold_id = None;
 			}
-			_ => return Vec::new(),
+			_ => return false,
 		}
-		if self.circuit_breaker.on_logical_failure(&error) {
-			self.cancel_pending("Circuit breaker tripped.")
-		} else {
-			Vec::new()
+		let breaker = &mut self.circuit_breaker;
+		if let Some(hold) = &mut breaker.hold {
+			hold.failed_items.insert(item_id.to_owned());
+			return false;
 		}
+		breaker.consecutive_logical_failures =
+			breaker.consecutive_logical_failures.saturating_add(1);
+		if breaker.successes > 0 {
+			return false;
+		}
+		breaker.unsettled.insert(item_id.to_owned());
+		if breaker.consecutive_logical_failures < breaker.threshold {
+			return false;
+		}
+		breaker.trips = breaker.trips.saturating_add(1);
+		breaker.hold = Some(BreakerHold {
+			reason: format!(
+				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
+				breaker.consecutive_logical_failures
+			),
+			failed_items: std::mem::take(&mut breaker.unsettled),
+		});
+		true
+	}
+
+	/// Resume a Breaker Hold: its failed items go back to Pending, ahead of the
+	/// rest, and dispatch starts again (#1849). The Conductor has
+	/// [`CONDUCTOR_BREAKER_RESUMES`] resumes; after those only a person may.
+	pub fn resume_breaker(&mut self, by: BreakerResumer) -> Result<(), ResumeRefusal> {
+		if self.stopped || self.circuit_breaker.hold.is_none() {
+			return Err(ResumeRefusal::NotHeld);
+		}
+		if by == BreakerResumer::Conductor {
+			if self.circuit_breaker.person_required() {
+				return Err(ResumeRefusal::PersonRequired);
+			}
+			self.circuit_breaker.conductor_resumes += 1;
+		}
+		self.reopen_held();
+		Ok(())
+	}
+
+	/// End the Breaker Hold, if any, and requeue its failed items as retries.
+	fn reopen_held(&mut self) {
+		let Some(hold) = self.circuit_breaker.hold.take() else {
+			return;
+		};
+		self.circuit_breaker.consecutive_logical_failures = 0;
+		for id in hold.failed_items {
+			if let Some(item) = self.items.get_mut(&id)
+				&& item.status == QueueItemStatus::Failed
+			{
+				item.status = QueueItemStatus::Pending;
+				item.retry_of = item.child_task_id.take().or(item.retry_of);
+				item.pass = None;
+				item.attempts = 0;
+			}
+		}
+	}
+
+	/// Whether the item's failure is not final yet: it waits in a Breaker Hold,
+	/// or it failed while nothing has succeeded and other items are still
+	/// open, so a hold may still retry it. Its final effects wait and its wave
+	/// stays open.
+	pub fn held(&self, item_id: &str) -> bool {
+		if self.stopped {
+			return false;
+		}
+		let breaker = &self.circuit_breaker;
+		match &breaker.hold {
+			Some(hold) => hold.failed_items.contains(item_id),
+			// At most `threshold - 1` failures wait here, so the scan for an
+			// open item stays rare.
+			None => {
+				breaker.unsettled.contains(item_id)
+					&& self
+						.items
+						.get(item_id)
+						.is_some_and(|item| item.status == QueueItemStatus::Failed)
+					&& self.items.values().any(|item| !item.status.is_terminal())
+			}
+		}
+	}
+
+	/// Every item whose failure is not final yet (see [`Self::held`]).
+	pub fn held_items(&self) -> BTreeSet<String> {
+		if self.stopped {
+			return BTreeSet::new();
+		}
+		let breaker = &self.circuit_breaker;
+		if let Some(hold) = &breaker.hold {
+			return hold.failed_items.clone();
+		}
+		if !self.items.values().any(|item| !item.status.is_terminal()) {
+			return BTreeSet::new();
+		}
+		breaker
+			.unsettled
+			.iter()
+			.filter(|id| {
+				self.items
+					.get(*id)
+					.is_some_and(|item| item.status == QueueItemStatus::Failed)
+			})
+			.cloned()
+			.collect()
+	}
+
+	/// The active Breaker Hold. A closed queue keeps its hold for its manifest,
+	/// but nothing is held any more: its failures are final.
+	pub fn breaker_hold(&self) -> Option<BreakerHoldView> {
+		let hold = self
+			.circuit_breaker
+			.hold
+			.as_ref()
+			.filter(|_| !self.stopped)?;
+		Some(BreakerHoldView {
+			reason: hold.reason.clone(),
+			failed_items: hold.failed_items.iter().cloned().collect(),
+			conductor_resumes_left: self.circuit_breaker.conductor_resumes_left(),
+			person_required: self.circuit_breaker.person_required(),
+		})
 	}
 
 	/// Record a Fold path conflict on one item without halting siblings.
@@ -1192,12 +1388,15 @@ impl WorkQueueState {
 	/// unsettled item reads cancelled. A Flow stop, a Card stop and a cancelled
 	/// Conductor Run all close queues this way (#1408, #1396). Returns the child
 	/// Task IDs of the items that were under way, whose Runs the host cancels.
+	/// A Breaker Hold's failed items stay failed: closing makes them final.
 	pub fn close(&mut self, reason: &str) -> Vec<uuid::Uuid> {
 		self.stopped = true;
-		self.cancel_pending(reason);
 		let mut running_tasks = Vec::new();
 		for item in self.items.values_mut() {
-			if matches!(
+			if item.status == QueueItemStatus::Pending {
+				item.status = QueueItemStatus::Cancelled;
+				item.error = Some(reason.into());
+			} else if matches!(
 				item.status,
 				QueueItemStatus::Running
 					| QueueItemStatus::WaitingSignIn
@@ -1216,23 +1415,11 @@ impl WorkQueueState {
 		running_tasks
 	}
 
-	fn cancel_pending(&mut self, reason: &str) -> Vec<String> {
-		let mut cancelled = Vec::new();
-		for item in self.items.values_mut() {
-			if item.status == QueueItemStatus::Pending {
-				item.status = QueueItemStatus::Cancelled;
-				item.error = Some(reason.into());
-				cancelled.push(item.item_id.clone());
-			}
-		}
-		cancelled
-	}
-
 	pub fn wave_complete(&self, wave: &str) -> bool {
 		let mut seen = false;
 		for item in self.items.values().filter(|i| i.wave == wave) {
 			seen = true;
-			if !item.status.is_terminal() {
+			if !item.status.is_terminal() || self.held(&item.item_id) {
 				return false;
 			}
 		}
@@ -1263,8 +1450,12 @@ impl WorkQueueState {
 			failed,
 			fold_conflicts,
 			cancelled,
-			circuit_broken: self.circuit_breaker.tripped,
-			circuit_breaker_reason: self.circuit_breaker.reason.clone(),
+			circuit_broken: self.circuit_breaker.hold.is_some(),
+			circuit_breaker_reason: self
+				.circuit_breaker
+				.hold
+				.as_ref()
+				.map(|hold| hold.reason.clone()),
 			items: entries,
 		}
 	}
@@ -1307,7 +1498,8 @@ impl WorkQueueState {
 			cancelled,
 			current_concurrency: self.scaler.effective_limit(),
 			max_concurrency: self.scaler.max_concurrency,
-			circuit_broken: self.circuit_breaker.tripped,
+			circuit_broken: self.breaker_hold().is_some(),
+			breaker_hold: self.breaker_hold(),
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
 			profile_holds: self.profile_holds.clone(),
@@ -1364,7 +1556,9 @@ mod tests {
 		QueueItemSpec {
 			item_id: id.into(),
 			instruction: format!("Analyze {id}"),
-			inputs: vec![format!("docs/{id}.pdf")],
+			inputs: vec![crate::topology::QueueItemInputValue::Text(format!(
+				"docs/{id}.pdf"
+			))],
 			completion_criteria: Some("Verified markdown report".into()),
 			evidence_requirements: vec![],
 		}
@@ -1440,14 +1634,35 @@ mod tests {
 	}
 
 	#[test]
-	fn output_dir_sanitizes_and_rejects_traversal() {
+	fn the_item_task_thread_assigns_the_item_output_folder() {
+		let mut q = WorkQueueState::new("slide-sections", None);
+		q.enqueue_wave("worker", None, vec![spec("ch-01")]).unwrap();
+		assert_eq!(q.items["ch-01"].output_dir, "");
+		let thread = uuid::Uuid::from_u128(7);
+		q.bind_child_task("ch-01", uuid::Uuid::from_u128(1), Some(thread));
 		assert_eq!(
-			item_output_dir("slide-sections", "ch-01").unwrap(),
-			"/work/queues/slide-sections/ch-01/"
+			q.items["ch-01"].output_dir,
+			format!("/work/threads/{thread}/queues/slide-sections/ch-01/")
 		);
-		assert!(item_output_dir("BadQueue", "ch-01").is_err());
-		assert!(item_output_dir("slide-sections", "../escape").is_err());
-		assert!(item_output_dir("slide-sections", "a/b").is_err());
+		let path = q.items["ch-01"]
+			.output_dir
+			.trim_start_matches("/work/")
+			.to_owned()
+			+ "ocr.md";
+		assert!(
+			crate::scratch::fold::FoldScope::new(thread, None, std::iter::empty()).includes(&path)
+		);
+		for bad in ["../escape", "a/b"] {
+			assert!(
+				q.enqueue_wave("worker", None, vec![spec(bad)]).is_err(),
+				"{bad}"
+			);
+		}
+		assert!(
+			WorkQueueState::new("BadQueue", None)
+				.enqueue_wave("worker", None, vec![spec("ch-01")])
+				.is_err()
+		);
 	}
 
 	fn t(secs: i64) -> DateTime<Utc> {
@@ -1689,7 +1904,7 @@ mod tests {
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		assert_eq!(batch, vec!["a", "b"]);
 		let child = uuid::Uuid::new_v4();
-		q.bind_child_task("a", child);
+		q.bind_child_task("a", child, None);
 		q.items.get_mut("a").unwrap().pass = Some(QueuePass {
 			choice: Some(crate::topology::team::LoopChoice::Continue),
 			content: "Revise".into(),
@@ -1702,7 +1917,7 @@ mod tests {
 			assert_eq!(q.items["a"].attempts, 0);
 			assert_eq!(q.items["a"].capacity_returns, returns);
 			assert!(q.items["a"].pass.is_none());
-			assert!(!q.circuit_breaker.tripped);
+			assert!(q.circuit_breaker.hold.is_none());
 			// The next dispatch is a real attempt, and it gets a fresh Task.
 			assert_eq!(q.next_dispatch_batch(admit(t(0))), vec!["a"]);
 			assert_eq!(q.items["a"].attempts, 1);
@@ -1803,27 +2018,169 @@ mod tests {
 		assert!(!q.wave_complete(&w2));
 	}
 
-	#[test]
-	fn initial_consecutive_failures_trip_circuit_breaker() {
+	/// An eight-item wave whose last five items fail as their own Tasks, which
+	/// trips the breaker. `doc-01` to `doc-03` stay fresh and Pending.
+	fn held_queue() -> WorkQueueState {
 		let mut q = WorkQueueState::new("ingest-docs", None);
 		let items = (1..=8).map(|i| spec(&format!("doc-{i:02}"))).collect();
 		q.enqueue_wave("worker", None, items).unwrap();
-		for i in 1..=5 {
+		fail_last_five(&mut q, "bad schema");
+		q
+	}
+
+	fn fail_last_five(q: &mut WorkQueueState, error: &str) {
+		for i in 4..=8 {
 			let id = format!("doc-{i:02}");
 			q.items.get_mut(&id).unwrap().status = QueueItemStatus::Running;
-			let cancelled = q.record_logical_failure(&id, "bad schema".into());
-			if i == 5 {
-				assert_eq!(cancelled, ["doc-06", "doc-07", "doc-08"]);
-			} else {
-				assert!(cancelled.is_empty());
+			q.bind_child_task(&id, uuid::Uuid::from_u128(i), None);
+			assert_eq!(q.record_logical_failure(&id, error.into()), i == 8, "{id}");
+		}
+	}
+
+	#[test]
+	fn initial_consecutive_failures_hold_the_queue_without_cancelling_it() {
+		let mut q = held_queue();
+		let wave = q.current_wave.clone().unwrap();
+		let hold = q.breaker_hold().unwrap();
+		assert_eq!(
+			hold.failed_items,
+			["doc-04", "doc-05", "doc-06", "doc-07", "doc-08"]
+		);
+		assert_eq!(hold.conductor_resumes_left, 2);
+		assert!(!hold.person_required);
+		assert_eq!(q.runnable_count(), 0);
+		assert!(q.next_dispatch_batch(admit(t(0))).is_empty());
+		assert_eq!(q.manifest(&wave).cancelled, 0);
+		assert_eq!(q.items["doc-01"].status, QueueItemStatus::Pending);
+		// The wave is not over while its failed items wait for a resume.
+		for id in ["doc-01", "doc-02", "doc-03"] {
+			q.items.get_mut(id).unwrap().status = QueueItemStatus::Cancelled;
+		}
+		assert!(!q.wave_complete(&wave));
+		assert!(!q.record_logical_failure("doc-08", "replay".into()));
+	}
+
+	#[test]
+	fn a_resume_retries_the_held_items_first_from_their_failed_tasks() {
+		let mut q = held_queue();
+		q.resume_breaker(BreakerResumer::Conductor).unwrap();
+		assert!(q.breaker_hold().is_none());
+		assert_eq!(q.circuit_breaker.conductor_resumes_left(), 1);
+		let retried = &q.items["doc-06"];
+		assert_eq!(retried.status, QueueItemStatus::Pending);
+		assert_eq!(retried.retry_of, Some(uuid::Uuid::from_u128(6)));
+		assert_eq!(retried.child_task_id, None);
+		assert_eq!(retried.attempts, 0);
+		q.scaler.set_max_concurrency(Some(2));
+		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["doc-04", "doc-05"]);
+		assert_eq!(
+			q.resume_breaker(BreakerResumer::Conductor),
+			Err(ResumeRefusal::NotHeld)
+		);
+	}
+
+	#[test]
+	fn the_third_hold_waits_for_a_person() {
+		let mut q = held_queue();
+		for round in 1..=3 {
+			if round > 1 {
+				fail_last_five(&mut q, "again");
+			}
+			assert_eq!(q.circuit_breaker.trips, round);
+			if round < 3 {
+				q.resume_breaker(BreakerResumer::Conductor).unwrap();
 			}
 		}
-		assert!(q.circuit_breaker.tripped);
-		assert_eq!(q.runnable_count(), 0);
-		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);
-		assert!(
-			q.record_logical_failure("doc-05", "replay".into())
-				.is_empty()
+		assert!(q.breaker_hold().unwrap().person_required);
+		assert_eq!(
+			q.resume_breaker(BreakerResumer::Conductor),
+			Err(ResumeRefusal::PersonRequired)
+		);
+		q.resume_breaker(BreakerResumer::Person).unwrap();
+		assert_eq!(q.runnable_count(), 8);
+	}
+
+	#[test]
+	fn a_success_during_a_hold_resumes_it_without_a_conductor_resume() {
+		let mut q = held_queue();
+		q.items.get_mut("doc-01").unwrap().status = QueueItemStatus::Running;
+		q.items.get_mut("doc-03").unwrap().status = QueueItemStatus::Running;
+		assert!(!q.record_logical_failure("doc-03", "during the hold".into()));
+		assert!(q.held("doc-03"));
+		q.record_success("doc-01", None, None);
+		assert!(q.breaker_hold().is_none());
+		assert_eq!(q.circuit_breaker.conductor_resumes_left(), 2);
+		assert_eq!(q.items["doc-03"].status, QueueItemStatus::Pending);
+		assert_eq!(q.runnable_count(), 7);
+	}
+
+	fn fail(q: &mut WorkQueueState, id: &str) -> bool {
+		q.items.get_mut(id).unwrap().status = QueueItemStatus::Running;
+		q.record_logical_failure(id, "no output".into())
+	}
+
+	#[test]
+	fn an_initial_failure_stays_open_until_the_queue_runs_dry() {
+		let mut q = WorkQueueState::new("pages", None);
+		let (first, _) = q
+			.enqueue_wave(
+				"reader",
+				None,
+				vec![spec("p-01"), spec("p-02"), spec("p-03")],
+			)
+			.unwrap();
+		assert!(!fail(&mut q, "p-01"));
+		// A hold may still retry it, so its wave waits.
+		assert!(q.held("p-01"));
+		assert!(!q.wave_complete(&first));
+		fail(&mut q, "p-02");
+		fail(&mut q, "p-03");
+		assert!(q.held_items().is_empty());
+		assert!(q.wave_complete(&first));
+		// The failures of a queue that ran dry stay final: a later hold
+		// holds only the new ones.
+		q.enqueue_wave("reader", None, vec![spec("p-04"), spec("p-05")])
+			.unwrap();
+		assert!(!q.held("p-01"));
+		assert!(!fail(&mut q, "p-04"));
+		assert!(fail(&mut q, "p-05"));
+		assert_eq!(q.breaker_hold().unwrap().failed_items, ["p-04", "p-05"]);
+	}
+
+	#[test]
+	fn a_success_makes_earlier_initial_failures_final() {
+		let mut q = WorkQueueState::new("pages", None);
+		q.enqueue_wave(
+			"reader",
+			None,
+			vec![spec("p-01"), spec("p-02"), spec("p-03")],
+		)
+		.unwrap();
+		fail(&mut q, "p-01");
+		q.items.get_mut("p-02").unwrap().status = QueueItemStatus::Running;
+		q.record_success("p-02", None, None);
+		assert!(!q.held("p-01"));
+		assert_eq!(q.items["p-01"].status, QueueItemStatus::Failed);
+		fail(&mut q, "p-03");
+		assert!(q.held_items().is_empty());
+	}
+
+	#[test]
+	fn closing_a_held_queue_makes_its_failures_final() {
+		let mut q = held_queue();
+		let wave = q.current_wave.clone().unwrap();
+		q.close("Closed by a person");
+		assert!(q.wave_complete(&wave));
+		let manifest = q.manifest(&wave);
+		assert_eq!((manifest.failed, manifest.cancelled), (5, 3));
+		// The manifest still reports the hold; the queue no longer shows one.
+		assert!(manifest.circuit_broken);
+		let summary = q.summary();
+		assert!(!summary.circuit_broken);
+		assert!(summary.breaker_hold.is_none());
+		assert_eq!(
+			q.resume_breaker(BreakerResumer::Person),
+			Err(ResumeRefusal::NotHeld)
 		);
 	}
 
@@ -1850,7 +2207,7 @@ mod tests {
 			Some("2026-12-06T18:00:00Z".into()),
 			"subscription window exhausted".into(),
 		);
-		assert!(!q.circuit_breaker.tripped);
+		assert!(q.circuit_breaker.hold.is_none());
 		assert!(q.outage_hold.as_ref().unwrap().metered_fallback_forbidden);
 		assert_eq!(q.runnable_count(), 0);
 		q.resume_after_outage();
@@ -1863,18 +2220,18 @@ mod tests {
 		q.enqueue_wave("review", None, vec![spec("draft")]).unwrap();
 		assert_eq!(q.next_dispatch_batch(admit(t(0))), ["draft"]);
 		let first = uuid::Uuid::new_v4();
-		q.bind_child_task("draft", first);
+		q.bind_child_task("draft", first, None);
 		let pass = QueuePass {
 			choice: Some(crate::topology::team::LoopChoice::Continue),
 			content: "Revise".into(),
 		};
 		q.items.get_mut("draft").unwrap().pass = Some(pass.clone());
 		q = serde_json::from_value(serde_json::to_value(q).unwrap()).unwrap();
-		q.bind_child_task("draft", first);
+		q.bind_child_task("draft", first, None);
 		assert_eq!(q.items["draft"].pass, Some(pass));
 		q.record_transient_failure("draft", "Disconnected".into());
 		assert_eq!(q.next_dispatch_batch(admit(t(1))), ["draft"]);
-		q.bind_child_task("draft", uuid::Uuid::new_v4());
+		q.bind_child_task("draft", uuid::Uuid::new_v4(), None);
 		assert!(q.items["draft"].pass.is_none());
 	}
 
@@ -1890,8 +2247,8 @@ mod tests {
 		let batch = q.next_dispatch_batch(admit(t(0)));
 		let t1 = uuid::Uuid::new_v4();
 		let t2 = uuid::Uuid::new_v4();
-		q.bind_child_task(&batch[0], t1);
-		q.bind_child_task(&batch[1], t2);
+		q.bind_child_task(&batch[0], t1, None);
+		q.bind_child_task(&batch[1], t2, None);
 		let running = q.close("User stopped flow");
 		assert_eq!(running.len(), 2);
 		assert!(running.contains(&t1) && running.contains(&t2));
@@ -2157,7 +2514,7 @@ mod tests {
 		);
 		assert!(declined.applied);
 		assert_eq!(declined.failed_items, vec!["i1", "i2", "i3"]);
-		assert!(!q.circuit_breaker.tripped);
+		assert!(q.circuit_breaker.hold.is_none());
 		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 0);
 		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);
 	}
@@ -2211,5 +2568,27 @@ mod tests {
 		q.resume_after_outage();
 		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
 		assert_eq!(q.items["b"].status, QueueItemStatus::Pending);
+	}
+
+	/// A settlement that reaches the queue again, because its transaction was
+	/// retried or a late duplicate arrived, counts once (#1845).
+	#[test]
+	fn a_repeated_settlement_counts_once() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		q.record_success("a", Some("first".into()), None);
+		q.record_success("a", Some("again".into()), None);
+		assert!(!q.record_logical_failure("a", "late".into()));
+		q.record_logical_failure("b", "could not".into());
+		q.record_logical_failure("b", "could not".into());
+		q.record_success("b", Some("late".into()), None);
+		let manifest = q.manifest(q.current_wave.as_ref().unwrap());
+		assert_eq!((manifest.completed, manifest.failed), (1, 1));
+		assert_eq!(q.circuit_breaker.successes, 1);
+		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 1);
+		assert_eq!(q.items["a"].summary.as_deref(), Some("first"));
+		assert_eq!(q.items["b"].error.as_deref(), Some("could not"));
 	}
 }

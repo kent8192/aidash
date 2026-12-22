@@ -266,6 +266,7 @@ impl AccessTransaction {
 		self.subnode_creators.insert(thread, Some(run));
 	}
 
+	#[cfg(test)]
 	pub(super) async fn subnode_creator(
 		&mut self,
 		tenant: &str,

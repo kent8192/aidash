@@ -747,7 +747,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const semantic = {
       state: "ready",
@@ -1823,6 +1823,69 @@ test("local run details retain execution memory", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`run details keep the wait, the end, the retry error and unrecorded calls apart in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const { errors } = await setup(page, {
+      subject: true,
+      locale,
+      runCauses: {
+        current_wait: {
+          kind: "delivery",
+          detail: "could not serialize access due to concurrent update",
+        },
+        last_transient_error: "database",
+        terminal_cause: {
+          kind: "could_not",
+          detail: "the source files are encrypted",
+        },
+        unrecorded_calls: [{ tool: "fs_write", moved_on: false }],
+      },
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", {
+        name: ja ? "実行履歴" : "Execution history",
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Researcher" })
+      .click();
+    const causes = page
+      .getByRole("dialog")
+      .locator("dl")
+      .filter({
+        hasText: ja ? "終了理由" : "Ended because",
+      });
+    const value = (term: string) =>
+      causes
+        .locator("dt", { hasText: term })
+        .locator("xpath=following-sibling::dd[1]");
+    await expect(value(ja ? "待っているもの" : "Waiting for")).toHaveText(
+      `${ja ? "失敗の通知" : "Failure delivery"}: could not serialize access due to concurrent update`,
+    );
+    await expect(value(ja ? "終了理由" : "Ended because")).toHaveText(
+      `${ja ? "エージェントが達成できないと宣言" : "The Agent declared it could not"}: the source files are encrypted`,
+    );
+    await expect(
+      value(ja ? "直近の一時エラー" : "Last transient error"),
+    ).toHaveText(ja ? "データベース" : "Database");
+    await expect(
+      value(ja ? "結果を記録できなかったツール" : "Unrecorded tool calls"),
+    ).toHaveText(
+      ja
+        ? "fs_write は Run が止まる前に結果を記録できず、一部だけ実行された可能性があります。"
+        : "Tool fs_write did not record its outcome before the Run stopped and may have partly happened.",
+    );
+    expect(errors).toEqual([]);
+  });
+}
+
 test("run message attachments stay fixed while an upload is pending", async ({
   page,
 }) => {
@@ -2559,7 +2622,7 @@ for (const width of [1440, 390]) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const humanRequests = [
       {

@@ -157,7 +157,9 @@ async fn check_binding(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current = if optional_tool(&snapshot.agent, &saved.identity) {
+		let current = if optional_tool(&snapshot.agent, &saved.identity)
+			|| crate::registry::system::switchable(&saved.definition)
+		{
 			scope.optional_tool_metadata(&saved.identity.local()).await
 		} else if aidash_domain::registry::bindings::sources::is_selection_decider(
 			&saved.definition,

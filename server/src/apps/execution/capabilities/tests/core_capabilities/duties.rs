@@ -1456,7 +1456,7 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 		aidash_domain::RunPhase::Failed,
 		"{failed:?}"
 	);
-	let reason = failed.error.as_deref().unwrap();
+	let reason = failed.causes.end_detail().unwrap();
 	assert!(reason.contains("cannot run python scripts"), "{reason}");
 	assert!(d.requests().is_empty());
 	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
@@ -1794,7 +1794,7 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		}
 		Some(reason) => {
 			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");
-			let error = finished.error.as_deref().unwrap_or_default();
+			let error = finished.causes.end_detail().unwrap_or_default();
 			assert!(error.contains(reason), "{error}");
 			assert!(results.is_empty(), "a failed script leaves no result");
 			if matches!(reply, ScriptReply::TimedOut) {
@@ -1954,12 +1954,15 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 	let (router, _) = script_task(&c, id, "router").await;
 	let driver = c.f.store.pool.fixture_driver();
 	let reason = "this Duty's Agent cannot run python scripts: approve code_interpreter for the Duty's Node in the Catalog and bind it to the Agent";
-	sqlx::query("UPDATE task_executions SET error = $1 WHERE task_id = $2")
-		.bind(reason)
-		.bind(router)
-		.execute(driver)
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE task_executions SET causes = jsonb_build_object('terminal_cause', \
+		 jsonb_build_object('kind', 'harness_failure', 'detail', $1::text)) WHERE task_id = $2",
+	)
+	.bind(reason)
+	.bind(router)
+	.execute(driver)
+	.await
+	.unwrap();
 	sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE id = $1")
 		.bind(router)
 		.execute(driver)

@@ -199,7 +199,7 @@ impl super::StepAuthority {
 	}
 
 	/// Run a team operation (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
+	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`, `queue_resume`) under its lease with a call key the
 	/// caller chooses, so a test can replay the key as a retried call would
 	/// (#1439). Not a production entry point.
 	pub async fn team_call(
@@ -212,7 +212,12 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
+			"goal_propose"
+				| "topology_check"
+				| "topology_apply"
+				| "work_handoff"
+				| "queue_enqueue"
+				| "queue_resume"
 		) {
 			return Err(Error::Forbidden);
 		}

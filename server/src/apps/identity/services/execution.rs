@@ -111,7 +111,10 @@ pub(crate) async fn recheck_run(access: &mut Access) -> Result<()> {
 	memory_run_check(access, &run.metadata()).await
 }
 
-async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
+pub(crate) async fn memory_run_check(
+	access: &mut Access,
+	run: &crate::domain::RunMetadata,
+) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
 		None => Ok(()),
@@ -602,12 +605,25 @@ impl WorkerAuthority {
 			.binding_snapshot
 			.as_ref()
 			.ok_or(Error::Forbidden)?;
+		// capability_search/describe/load reconstruct specifications from the pin.
+		// Apply current Tenant switches even when the alias was already loaded.
+		let disabled = {
+			let mut access = self.access.write().await;
+			let tenant = access.identity.tenant.clone();
+			crate::apps::identity::repositories::execution_settings::get(&mut **access.tx, &tenant)
+				.await?
+				.disabled_preinstalled_tools
+		};
 		let mut contracts = std::collections::BTreeMap::new();
 		for binding in &snapshot.bindings {
 			if let Some(alias) = &binding.alias
 				&& binding.excluded_reason.is_none()
 				&& specs.contains_key(alias)
 			{
+				if aidash_domain::tool::preinstalled::disabled(&binding.identity.id, &disabled) {
+					specs.remove(alias);
+					continue;
+				}
 				let descriptor: ToolDescriptor =
 					serde_json::from_value(binding.definition.config.clone())?;
 				contracts.insert(
@@ -1858,16 +1874,33 @@ impl WorkerAuthority {
 		let continuation_scope = item_task
 			.map(|id| format!("item:{id}"))
 			.or_else(|| Some(format!("task:{}", run.task_id)));
-		let output_prefix = item_task.and_then(|_| {
-			let rest = task.title.split('/').collect::<Vec<_>>();
-			if rest.len() >= 2
-				&& aidash_domain::topology::work_queue::valid_queue_name(rest[0])
-				&& aidash_domain::topology::work_queue::valid_item_id(rest[1])
-			{
-				aidash_domain::topology::work_queue::item_output_dir(rest[0], rest[1]).ok()
-			} else {
-				None
+		// The Item Task's Thread assigns the Item Output Folder (ADR 0244).
+		let item_thread = match item_task {
+			Some(id) => {
+				crate::database::native::query_scalar::<Uuid>(
+					&reinhardt::query::Query::select()
+						.column(reinhardt::query::Alias::new("thread_id"))
+						.from(reinhardt::query::Alias::new("tasks"))
+						.and_where(
+							reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)),
+						)
+						.to_string(reinhardt::query::PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **access.tx)
+				.await?
 			}
+			None => None,
+		};
+		let output_prefix = item_thread.and_then(|thread| {
+			let rest = task.title.split('/').collect::<Vec<_>>();
+			(rest.len() >= 2
+				&& aidash_domain::topology::work_queue::valid_queue_name(rest[0])
+				&& aidash_domain::topology::work_queue::valid_item_id(rest[1]))
+			.then(|| {
+				aidash_domain::scratch::fold::FoldScope::item_output_folder(
+					thread, rest[0], rest[1],
+				)
+			})
 		});
 		Ok(
 			aidash_application::ports::execution::ExternalAgentSeatAttemptContext {
@@ -3067,6 +3100,17 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			let tenant = access.identity.tenant.clone();
+			let switches = crate::apps::identity::repositories::execution_settings::get(
+				&mut **access.tx,
+				&tenant,
+			)
+			.await?;
+			if aidash_domain::tool::preinstalled::MemoryGroup::Lookup
+				.disabled(&switches.disabled_preinstalled_tools, &[])
+			{
+				return Err(Error::Forbidden);
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
 			let result = crate::semantic::native_memory::run_source_query(
@@ -4549,7 +4593,7 @@ impl Guard {
 	pub async fn human_message_media(
 		&self,
 		store: &Store,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &crate::registry::ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		let mut access = self.access.write().await;
@@ -4666,15 +4710,33 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 		.filter(AuthorizationExecution::field_root_subject().eq(identity.subject.clone()))
 		.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
 			runs.filter(Run::field_control().eq(RunControl::Paused))
-				.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
 				.values(&["id"])
 		})?
 		.order_by(&["run_id"])
 		.all_with_executor(tx.as_mut())
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
+	// The ORM cannot filter inside `causes`; tell the paused Runs apart here (#1848).
+	let ids: Vec<Uuid> = grants.iter().map(|grant| grant.run_id).collect();
+	let suspended: std::collections::HashSet<Uuid> = if ids.is_empty() {
+		Default::default()
+	} else {
+		Run::objects()
+			.filter(Run::field_id().is_in(ids))
+			.all_with_executor(tx.as_mut())
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.into_iter()
+			.filter(|run| run.paused_for(aidash_domain::run_state::WaitKind::AccountSuspended))
+			.map(|run| run.id)
+			.collect()
+	};
 	tx.commit().await?;
-	Ok(grants.into_iter().map(|grant| grant.run_id).collect())
+	Ok(grants
+		.into_iter()
+		.map(|grant| grant.run_id)
+		.filter(|run| suspended.contains(run))
+		.collect())
 }
 
 pub async fn decline_call(
@@ -4710,6 +4772,8 @@ pub async fn details_page(
 	)
 	.await?;
 	Ok(RunDetails {
+		intervention: details.intervention,
+		intervention_detail: details.intervention_detail,
 		memory_notice_received: details.memory_notice_received.then_some(true),
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,

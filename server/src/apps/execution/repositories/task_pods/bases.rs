@@ -92,6 +92,7 @@ pub(super) async fn store_content_with(
 	if prior.is_some_and(|n| n != size) {
 		return Err(Error::Conflict("blob size changed".into()));
 	}
+	crate::database::held::check_released("blob_upload");
 	blobs.put_if_absent(tenant, digest, bytes, reader).await?;
 	if prior.is_none() {
 		Runtime::adjust_quota_with_deployment_tx(tx, tenant, size, "used_bytes", false, 0).await?;

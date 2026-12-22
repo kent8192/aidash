@@ -282,6 +282,16 @@ pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) 
 			return Ok(received_semantic_policy(run));
 		}
 	}
+	if !scope.app_reads_visible(run).await? {
+		if let Some(node) = scope.take_row_silence() {
+			silent.get_or_insert(Policy::Unconfirmed { node });
+		} else {
+			return Ok(Policy::Revoked {
+				check: "app_aidash".into(),
+				subject: run.to_string(),
+			});
+		}
+	}
 	Ok(silent.unwrap_or(Policy::Allowed))
 }
 

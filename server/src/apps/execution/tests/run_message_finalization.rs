@@ -47,6 +47,21 @@ async fn root_run(
 	run
 }
 
+/// Starts the lease clock for the Run's current `lease_owner`, ending at the
+/// SQL expression `until`. The clock lives in run_leases, apart from the Run
+/// row (#1847).
+async fn lease_clock(pool: &sqlx::PgPool, run: Uuid, until: &str) {
+	sqlx::query(&format!(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, lease_owner, {until} FROM task_executions WHERE id = $1 \
+		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
+	))
+	.bind(run)
+	.execute(pool)
+	.await
+	.unwrap();
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_lease_after_input_ledger_admission(
@@ -65,10 +80,6 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			reinhardt::query::Alias::new("lease_owner"),
 			reinhardt::query::Expr::cust("$2"),
 		)
-		.value_expr(
-			reinhardt::query::Alias::new("lease_until"),
-			reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-		)
 		.and_where(reinhardt::query::Expr::cust("id = $1"))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
 	sqlx::query(&old_lease)
@@ -77,6 +88,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let limit = f.run_message_limit(&run).await.unwrap();
 	assert!(matches!(
@@ -132,36 +149,10 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.unwrap();
 	assert_eq!(leased.id, run.id);
 	assert!(leased.ledger_worker_ready);
+	// #1847 PR 4 dropped the legacy message triggers that fenced a stale
+	// old-server response by its output key: deploys stop every process and
+	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale legacy response",
-				Some(&output_key),
-			)
-			.await
-			.is_err()
-	);
-	let peer_output_key = format!(
-		"{}:{}:{}:{}:output",
-		f.store.deployment, run.task_id, run.id, run.step
-	);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale peer-prefixed response",
-				Some(&peer_output_key),
-			)
-			.await
-			.is_err(),
-		"peer-prefixed legacy output must be fenced too"
-	);
 	Home::new(f.clone(), leased.clone())
 		.response_message(
 			upgraded_worker,
@@ -177,7 +168,8 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			.await
 			.unwrap()
 	);
-	// An old worker cannot extend an upgraded worker's lease either.
+	// An old worker cannot extend an upgraded worker's lease either: its
+	// renewal writes task_executions.lease_until, which #1847 removed.
 	assert!(
 		{
 			let query_bind_1 = run.id;
@@ -220,10 +212,6 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 					reinhardt::query::Alias::new("lease_owner"),
 					Expr::value(query_bind_2.to_owned()),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ? AND set_config('aidash.input_ledger_worker', 'true', true) = 'true')"
 						.into(),
@@ -235,6 +223,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	stale.state = aidash_server::domain::RunState::Thinking(Default::default());
 	let error = f
@@ -325,10 +319,6 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -339,6 +329,12 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -426,10 +422,6 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -440,6 +432,12 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let input_key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let mut backfill = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
@@ -543,14 +541,18 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
-	sqlx::query(
-		"UPDATE task_executions SET lease_owner = $2, lease_until = CURRENT_TIMESTAMP + INTERVAL '30 seconds' WHERE id = $1",
+	sqlx::query("UPDATE task_executions SET lease_owner = $2 WHERE id = $1")
+		.bind(run.id)
+		.bind(old_worker)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
 	)
-	.bind(run.id)
-	.bind(old_worker)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -568,7 +570,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	.unwrap();
 	tx.commit().await.unwrap();
 	sqlx::query(
-		"UPDATE task_executions SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1",
+		"UPDATE run_leases SET until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE run_id = $1",
 	)
 	.bind(run.id)
 	.execute(f.store.pool.fixture_driver())
@@ -2325,15 +2327,17 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 				reinhardt::query::Alias::new("lease_owner"),
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()]),
 			)
-			.value_expr(
-				reinhardt::query::Alias::new("lease_until"),
-				reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 second'"),
-			)
 			.and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 			.to_string(reinhardt::query::PostgresQueryBuilder))
 	.execute(f.store.pool.fixture_driver())
 	.await }
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP - INTERVAL '1 second'",
+	)
+	.await;
 	let stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert!(matches!(
 		f.store
@@ -2396,4 +2400,67 @@ fn finalization_router(
 				}
 			}
 		})).into_server_router())
+}
+
+/// Ending a Task does not wait for a worker holding the Run row (#1847,
+/// execution 0315). It waits for a sender holding the Run's inbox head, so an
+/// input cannot slip past the unobserved-input check.
+#[rstest::rstest]
+#[tokio::test]
+async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
+	let pool = f.store.pool.fixture_driver();
+	let mut worker = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(run.id)
+		.execute(&mut *worker)
+		.await
+		.unwrap();
+	let end = "UPDATE tasks SET status = 'FAILED', revision = revision + 1 WHERE id = $1";
+	// Act: end the Task while the worker holds the Run row.
+	let mut ending = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL lock_timeout = '2s'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_worker = sqlx::query(end)
+		.bind(run.task_id)
+		.execute(&mut *ending)
+		.await;
+	ending.rollback().await.unwrap();
+	worker.rollback().await.unwrap();
+	// Act: end it while a sender holds the inbox head.
+	let mut sender = pool.begin().await.unwrap();
+	sqlx::query(
+		"INSERT INTO run_inbox_heads (run_id, tenant) SELECT id, tenant FROM task_executions \
+		 WHERE id = $1 ON CONFLICT (run_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	)
+	.bind(run.id)
+	.execute(&mut *sender)
+	.await
+	.unwrap();
+	let mut ending = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL lock_timeout = '200ms'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_sender = sqlx::query(end)
+		.bind(run.task_id)
+		.execute(&mut *ending)
+		.await;
+	ending.rollback().await.unwrap();
+	sender.rollback().await.unwrap();
+	// Assert
+	assert!(past_worker.is_ok(), "{past_worker:?}");
+	let error = past_sender.expect_err("ending waits for the inbox sender");
+	assert!(error.to_string().contains("lock timeout"), "{error}");
+	cleanup(f, &url, &schema).await;
 }

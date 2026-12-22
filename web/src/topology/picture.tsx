@@ -692,10 +692,24 @@ export function TopologyPicture({
               {t("wqJudgmentHold")}: {judgmentHoldCount}
             </p>
           )}
-          {queueSummary?.circuit_broken && (
+          {queueSummary?.breaker_hold ? (
             <p className="text-xs text-destructive" role="alert">
-              {t("wqCircuitBroken")}
+              {t("wqBreakerHold")} · {queueSummary.breaker_hold.reason} ·{" "}
+              {t("wqBreakerHeldItems")}:{" "}
+              {queueSummary.breaker_hold.failed_items.join(", ")} ·{" "}
+              {queueSummary.breaker_hold.person_required
+                ? t("wqBreakerPersonRequired")
+                : t("wqBreakerConductorResumes").replace(
+                    "{count}",
+                    String(queueSummary.breaker_hold.conductor_resumes_left),
+                  )}
             </p>
+          ) : (
+            queueSummary?.circuit_broken && (
+              <p className="text-xs text-destructive" role="alert">
+                {t("wqCircuitBroken")}
+              </p>
+            )
           )}
           {queueSummary?.profile_holds &&
             queueSummary.profile_holds.length > 0 && (

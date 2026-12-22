@@ -81,8 +81,8 @@ fn provider_activity_growth_covers_every_replay(#[case] activity: Value) {
 				..Default::default()
 			};
 			let actual = request(&after)
-				.estimated_total_tokens()
-				.saturating_sub(request(&before).estimated_total_tokens());
+				.projection_bytes()
+				.saturating_sub(request(&before).projection_bytes());
 			assert!(
 				reserved >= actual,
 				"reserved {reserved}, actual {actual}, {input_format:?}"
@@ -119,12 +119,8 @@ fn responses_estimates_count_the_openrouter_activity_replay() {
 	let plan_connection = responses::encoded_input_body(&request).unwrap();
 	assert!(openrouter.to_string().len() > plan_connection.to_string().len() + 20_000);
 	// The estimate covers the larger OpenRouter body, replay included.
-	let estimate = request.byte_estimate();
-	assert!(
-		estimate.basis >= openrouter.to_string().len(),
-		"{}",
-		estimate.basis
-	);
+	let estimate = request.projection_bytes();
+	assert!(estimate >= openrouter.to_string().len(), "{}", estimate);
 }
 
 #[test]

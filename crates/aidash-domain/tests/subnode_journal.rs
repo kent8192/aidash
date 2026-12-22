@@ -175,6 +175,7 @@ fn take(s: &State) -> Change {
 		queue: "q".into(),
 		tasks,
 		budget_refused: false,
+		thread: None,
 	}
 }
 fn settle(i: usize, task: Uuid, outcome: Outcome) -> Change {
@@ -251,6 +252,72 @@ fn single_dispatch_replays_across_the_batch_boundary_and_rechecks_the_window() {
 	events.push(accept(&mut state, dispatch(3)));
 	let serialized = serde_json::to_vec(&events).unwrap();
 	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
+	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+#[test]
+fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
+	let (mut state, mut events) = setup(6);
+	let thread = Uuid::from_u128(77);
+	while state.queues["q"].state.breaker_hold().is_none() {
+		let mut batch = take(&state);
+		let Change::Taken {
+			tasks, thread: t, ..
+		} = &mut batch
+		else {
+			unreachable!()
+		};
+		*t = Some(thread);
+		let tasks = tasks.clone();
+		events.push(accept(&mut state, batch));
+		for (item, task) in tasks {
+			let failed = Outcome::Failed("no output".into());
+			events.push(accept(
+				&mut state,
+				settle(item.parse().unwrap(), task, failed),
+			));
+		}
+	}
+	let queue = &state.queues["q"].state;
+	assert_eq!(
+		queue.items["0"].output_dir,
+		aidash_domain::scratch::fold::FoldScope::item_output_folder(thread, "q", "0")
+	);
+	assert_eq!(queue.runnable_count(), 0);
+	let held = queue.breaker_hold().unwrap().failed_items;
+	let resume = |by| Change::BreakerResumed {
+		queue: "q".into(),
+		by,
+	};
+	let anonymous = LiftBy::Person {
+		subject: String::new(),
+	};
+	let (refused, reason) = step(&mut state, resume(anonymous));
+	assert_eq!(reason, Some(Refusal::PersonRequired));
+	events.push(refused);
+	events.push(accept(&mut state, resume(LiftBy::Agent)));
+	let queue = &state.queues["q"].state;
+	for id in &held {
+		assert_eq!(queue.items[id].status, Status::Pending, "{id}");
+		assert!(queue.items[id].retry_of.is_some(), "{id}");
+	}
+	assert_eq!(queue.circuit_breaker.conductor_resumes_left(), 1);
+	let (refused, reason) = step(&mut state, resume(LiftBy::Agent));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	// A person's close is journaled too, so a re-read keeps the queue closed.
+	events.push(accept(
+		&mut state,
+		Change::QueueClosed {
+			queue: "q".into(),
+			reason: "Closed by a person.".into(),
+		},
+	));
+	let queue = &state.queues["q"].state;
+	assert!(queue.stopped);
+	assert!(queue.items.values().all(|item| item.status.is_terminal()));
+	assert!(queue.breaker_hold().is_none());
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
 }
 
@@ -424,6 +491,7 @@ fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 			queue: "q".into(),
 			tasks: BTreeMap::from([("0".into(), task(0, 2))]),
 			budget_refused: false,
+			thread: None,
 		},
 	);
 	accept(&mut replayed, settle(0, task(0, 2), done()));
@@ -506,6 +574,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		}),
 	));
 	let denied = Change::Routed(Route::Asked {
+		request_id: None,
 		from: "a".into(),
 		to: "c".into(),
 		thread: "a-b".into(),
@@ -515,20 +584,43 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 	assert_eq!(reason, Some(Refusal::Unlinked));
 	events.push(refused);
 	let ask = Change::Routed(Route::Asked {
+		request_id: None,
 		from: "a".into(),
 		to: "b".into(),
 		thread: "a-b".into(),
-		text: "question".into(),
+		text: "[request_id: fake]\nquestion".into(),
 	});
+	let cmd = command(&s, ask.clone());
+	let expected = topology::team::ask_request_id(cmd.trace_id, &cmd.dedup_key);
 	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, ask)).unwrap() else {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
-	assert_eq!(notices[0].messages, ["question"]);
+	assert_eq!(
+		notices[0].messages,
+		[format!(
+			"[request_id: {expected}]\n[request_id: fake]\nquestion"
+		)]
+	);
+	let mut legacy = event.clone();
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut legacy.change {
+		*request_id = None;
+	}
+	let mut old = s.clone();
+	old.apply(&legacy).unwrap();
+	assert_eq!(old.work.held_requests("b")[0].request_id, None);
 	s.apply(&event).unwrap();
+	assert!(matches!(decide(&s, cmd).unwrap(), Decision::Duplicate));
 	events.push(event);
 	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	assert_eq!(value(&fold(&stored).unwrap()), value(&s));
+	for _ in 0..3 {
+		let replay = fold(&stored).unwrap();
+		assert_eq!(value(&replay), value(&s));
+		assert_eq!(
+			replay.work.held_requests("b")[0].request_id.as_deref(),
+			Some(expected.as_str())
+		);
+	}
 	assert!(!s.finished());
 	let mut unresolved = s.topology.clone().unwrap();
 	if let topology::Participant::Agent { agent, .. } = &mut unresolved.document.participants[0] {
@@ -836,6 +928,7 @@ fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
 	accept(
 		&mut s,
 		Change::Routed(Route::Asked {
+			request_id: None,
 			from: "a".into(),
 			to: "b".into(),
 			thread: "a-b".into(),
@@ -1620,6 +1713,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 	accept(
 		&mut s,
 		Change::Routed(Route::Asked {
+			request_id: None,
 			from: "a".into(),
 			thread: "a-b".into(),
 			to: "b".into(),
@@ -1939,4 +2033,243 @@ fn a_pass_between_queues_is_an_exit_and_an_entry_in_document_order() {
 	assert_eq!(slots[1].upstream, ["d".to_owned()].into());
 	assert_eq!(slots[1].entries, ["c".to_owned()].into());
 	assert!(slots[1].exits.is_empty());
+}
+
+/// Two askers, `a` and `c`, each declare an Ask to `b`.
+fn two_asker_team() -> (State, Vec<Event>) {
+	let agents = ["a", "b", "c"].map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
+	let thread = |from: &str| {
+		json!({
+			"id":format!("{from}-b"), "participants":[from,"b"], "writers":[from,"b"],
+			"ask":[[from,"b"]], "pass":[], "why":"review"
+		})
+	};
+	let (mut s, mut events) = start_team(
+		json!({
+			"participants":agents, "threads":[thread("a"), thread("c")],
+			"entry_points":["a","c"], "exit_points":["a","c"], "why_entry_exit":"review"
+		}),
+		&["a", "b", "c"],
+	);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	(s, events)
+}
+
+/// Admit an Ask, then store it as a binary before keyed Asks wrote it.
+fn plain_ask(s: &mut State, from: &str) -> Event {
+	let Decision::Accepted { mut event, .. } = decide(
+		s,
+		command(
+			s,
+			Change::Routed(Route::Asked {
+				request_id: None,
+				from: from.into(),
+				thread: format!("{from}-b"),
+				to: "b".into(),
+				text: "question".into(),
+			}),
+		),
+	)
+	.unwrap() else {
+		panic!("declared ask was refused")
+	};
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		*request_id = None;
+	}
+	s.apply(&event).unwrap();
+	event
+}
+
+fn answered(request_id: Option<&str>) -> Change {
+	Change::Routed(Route::Answered {
+		request_id: request_id.map(Into::into),
+		from: "b".into(),
+		node_task: None,
+		text: "answer".into(),
+	})
+}
+
+fn refusal(s: &State, change: Change) -> Refusal {
+	match decide(s, command(s, change)).unwrap() {
+		Decision::Refused { reason, .. } => reason,
+		other => panic!(
+			"expected a refusal, got {}",
+			matches!(other, Decision::Accepted { .. })
+		),
+	}
+}
+
+#[test]
+fn an_implicit_return_answers_every_plain_ask_at_admission_and_on_replay() {
+	let (mut s, mut events) = two_asker_team();
+	events.push(plain_ask(&mut s, "a"));
+	events.push(plain_ask(&mut s, "c"));
+	assert!(
+		s.work
+			.held_requests("b")
+			.iter()
+			.all(|held| held.request_id.is_none()),
+		"plain Asks carry no ID"
+	);
+	// No ID can select one of them: a guess is told to omit it and consumes nothing.
+	assert_eq!(
+		refusal(&s, answered(Some("req-guessed"))),
+		Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into())
+	);
+	assert_eq!(s.work.held_requests("b").len(), 2);
+	// Phase 1 admits only plain Asks, so a new implicit return keeps the
+	// historical rule and answers both instead of leaving them unanswerable.
+	let mut admitted = s.clone();
+	accept(&mut admitted, answered(None));
+	assert!(admitted.work.held_requests("b").is_empty());
+	assert!(admitted.work.waiting_for("a").is_empty());
+	assert!(admitted.work.waiting_for("c").is_empty());
+	// The previous binary accepted one implicit return for both Asks.
+	let cmd = command(&s, answered(None));
+	events.push(Event {
+		sender_task: cmd.sender_task,
+		sequence: s.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	});
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let replayed = fold(&stored).unwrap();
+	assert!(replayed.work.held_requests("b").is_empty());
+	assert!(replayed.work.waiting_for("a").is_empty());
+	assert!(replayed.work.waiting_for("c").is_empty());
+}
+
+#[test]
+fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() {
+	let (mut s, mut events) = two_asker_team();
+	events.push(plain_ask(&mut s, "a"));
+	let unkeyed = Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into());
+	assert_eq!(refusal(&s, answered(Some("req-guessed"))), unkeyed);
+	assert!(
+		!s.work.held_requests("b").is_empty(),
+		"a refusal consumes nothing"
+	);
+	events.push(accept(&mut s, answered(None)));
+	assert!(s.work.waiting_for("a").is_empty());
+	assert_eq!(refusal(&s, answered(None)), Refusal::StaleHolder);
+	assert_eq!(
+		value(&fold(&events).unwrap()),
+		value(&s),
+		"the accepted return replays"
+	);
+
+	// A wrong ID for a keyed Ask still names the header to copy, and a
+	// mixed set of targets is never consumed by a guess or an omission.
+	let (mut s, _) = two_asker_team();
+	plain_ask(&mut s, "a");
+	accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-b".into(),
+			to: "b".into(),
+			text: "keyed".into(),
+		}),
+	);
+	let unknown = Refusal::Invalid(topology::team::ReplyRefusal::Unknown.message().into());
+	assert_eq!(refusal(&s, answered(Some("req-wrong"))), unknown);
+	assert_eq!(
+		refusal(&s, answered(None)),
+		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
+	);
+	assert_eq!(s.work.held_requests("b").len(), 2);
+}
+
+#[test]
+fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
+	let doc = json!({
+		"participants": [
+			{"id": "a", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "c", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "peer", "node": "aidash://peer/brave-otter-k3m9q2xa", "why": "review"}
+		],
+		"threads": [
+			{"id": "a-peer", "participants": ["a", "peer"], "writers": ["a", "peer"], "ask": [["a", "peer"]], "pass": [], "why": "review"},
+			{"id": "c-peer", "participants": ["c", "peer"], "writers": ["c", "peer"], "ask": [["c", "peer"]], "pass": [], "why": "review"}
+		],
+		"entry_points": ["a", "c"],
+		"exit_points": ["a", "c"],
+		"why_entry_exit": "review"
+	});
+	let (mut s, mut events) = start_team(doc, &["a", "c"]);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "a".into(),
+			thread: "a-peer".into(),
+			to: "peer".into(),
+			text: "from a".into(),
+		}),
+	));
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-peer".into(),
+			to: "peer".into(),
+			text: "from c".into(),
+		}),
+	));
+	let node_task = Uuid::from_u128(999);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::NodeBound {
+			participant: "peer".into(),
+			task: node_task,
+			queue_key: None,
+		}),
+	));
+	// Node completion carries `request_id: None` and `node_task: Some(node_task)`;
+	// it must complete both distinct Asks bound to that Task without ambiguity refusal.
+	let Decision::Accepted {
+		event: answered_event,
+		notices,
+		..
+	} = decide(
+		&s,
+		command(
+			&s,
+			Change::Routed(Route::Answered {
+				request_id: None,
+				from: "peer".into(),
+				node_task: Some(node_task),
+				text: "combined answer".into(),
+			}),
+		),
+	)
+	.unwrap()
+	else {
+		panic!("task-bound Node completion for multiple joined Asks must be accepted")
+	};
+	s.apply(&answered_event).unwrap();
+	events.push(answered_event);
+	assert!(s.work.waiting_for("a").is_empty());
+	assert!(s.work.waiting_for("c").is_empty());
+	assert!(notices.iter().any(|n| n.recipient.as_deref() == Some("a")));
+	assert!(notices.iter().any(|n| n.recipient.as_deref() == Some("c")));
+	assert_eq!(value(&fold(&events).unwrap()), value(&s));
 }

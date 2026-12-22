@@ -1,16 +1,19 @@
 //! Business models, authorization rules, and state invariants.
 pub mod accounts;
 pub mod agent_plugin;
+pub mod app_api;
 pub mod approval_rules;
 pub mod browser;
 pub mod budgets;
 pub mod capacity;
 pub mod catalog;
+pub mod collections;
 pub mod context;
 pub mod data_protection;
 pub mod decision;
 pub mod deliverable;
 pub mod deployment;
+pub mod digest;
 pub mod drive;
 pub mod duties;
 pub mod entities;
@@ -18,6 +21,7 @@ pub mod exposure;
 pub mod external_agent;
 pub mod goal;
 pub mod identity;
+pub mod intervention;
 pub mod keyless;
 pub mod media;
 pub mod memory;

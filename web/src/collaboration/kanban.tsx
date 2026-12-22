@@ -138,6 +138,14 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                   </time>
                 </p>
               )}
+              {!!card.interventions?.length && (
+                <span
+                  className="text-sm font-medium"
+                  title={card.interventions.map((item) => item.kind).join(", ")}
+                >
+                  {t("kanbanInterventions")} · {card.interventions.length}
+                </span>
+              )}
               {card.capacity_wait && (
                 <p
                   role="status"

@@ -17,7 +17,7 @@ fn run() -> Run {
 		"node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"agent","agent_version":"1",
 		"phase":"READY","control":"ACTIVE","step":4,"revision":7,
 		"observed_input_seq":9,"ledger_worker_ready":true,"error":null,
-		"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+		"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 		"context":Context::default(),
 		"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":1}}
 	}))

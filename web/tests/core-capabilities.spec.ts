@@ -1141,3 +1141,37 @@ test("a generated image uses its Run and command download endpoint", async ({
   ]);
   expect(errors).toEqual([]);
 });
+
+test("an App API approval link opens the eligible approver's queue at the requested card", async ({
+  page,
+}) => {
+  const { errors } = await core(page);
+  await page.route("**/api/capabilities/approvals**", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          toolApproval("another"),
+          toolApproval("requested", {
+            call: {
+              id: "call-1",
+              name: "lookup_account",
+              arguments: { id: "linked approval" },
+            },
+          }),
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.goto("/trust?approval=requested");
+  const queue = page.getByRole("region", { name: "Approvals awaiting you" });
+  await expect(queue.getByRole("article").first()).toContainText(
+    "linked approval",
+  );
+  await page.keyboard.press("Escape");
+  await expect(queue).toBeHidden();
+  await page.goto("/trust?approval=not-eligible");
+  await expect(page.getByRole("button", { name: /Decisions/ })).toBeVisible();
+  await expect(queue).toBeHidden();
+  expect(errors).toEqual([]);
+});

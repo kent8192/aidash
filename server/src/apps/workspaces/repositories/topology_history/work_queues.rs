@@ -876,8 +876,8 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 		let mut details = Vec::new();
 		if q.circuit_broken == Some(true) {
 			has_failure = true;
-			details.push("circuit breaker tripped".to_owned());
-			reasons.insert("Circuit breaker tripped".to_owned());
+			details.push("Breaker Hold".to_owned());
+			reasons.insert("Breaker Hold".to_owned());
 		}
 		if let Some(capacity_waiting) = q.capacity_waiting {
 			if capacity_waiting {
@@ -2428,6 +2428,8 @@ pub(super) async fn reconstruct_at(
 			current_concurrency: recorded_q.current_concurrency,
 			max_concurrency: recorded_q.max_concurrency,
 			circuit_broken: recorded_q.circuit_broken,
+			// Replay keeps whether a hold was on, not its live detail.
+			breaker_hold: None,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
 			profile_holds: Vec::new(),

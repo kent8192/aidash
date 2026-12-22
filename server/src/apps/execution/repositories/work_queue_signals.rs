@@ -468,10 +468,16 @@ pub(crate) async fn queue_signals(
 		.and_where(Expr::cust("a.pending #> '{recovery,placement}' IS NULL"))
 		.and_where(Expr::exists(prepared_placement).not())
 		.and_where(Expr::col(("a", "control")).ne(Expr::value("PAUSED")))
-		.cond_where(
-			Condition::any()
-				.add(Expr::col(("a", "lease_until")).is_null())
-				.add(Expr::col(("a", "lease_until")).lte(Expr::value(now))),
+		.and_where(
+			Expr::exists(
+				Query::select()
+					.expr(Expr::value(1_i32))
+					.from(Alias::new("run_leases"))
+					.and_where(Expr::col(("run_leases", "run_id")).equals(("a", "id")))
+					.and_where(Expr::col(("run_leases", "until")).gt(Expr::value(now)))
+					.to_owned(),
+			)
+			.not(),
 		)
 		.and_where(Expr::col(("a", "updated_at")).lte(Expr::value(idle_since)))
 		.cond_where(
