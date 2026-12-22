@@ -145,9 +145,10 @@ pub(crate) async fn prelock_root(
 	set_local(&mut **access.tx, "lock_timeout", previous).await
 }
 
-/// Take the heads of a Card and of its open Subnodes in one order, before the
-/// Thread rows that follow them (ADR 0231). A Subnode created meanwhile is
-/// refused rather than waited for when the plan reaches it.
+/// Take the heads of a Card and of its open Subnodes in one order, and then
+/// their Thread rows (ADR 0231). The plan stops and restarts Subnodes after it
+/// locked the Conductor's Task, and Thread rows come before Tasks. A Subnode
+/// found later is refused rather than waited for when the plan reaches it.
 pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> {
 	let mut cards: Vec<Uuid> = native::query_scalar(
 		&Query::select()
@@ -161,9 +162,17 @@ pub(super) async fn prelock_plan(access: &mut Access, card: Uuid) -> Result<()> 
 	.scalar_all(&mut **access.tx)
 	.await?;
 	cards.push(card);
-	for card in crate::database::lock_order::SortedIds::new(cards).iter() {
+	let cards = crate::database::lock_order::SortedIds::new(cards);
+	for card in cards.iter() {
 		crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, *card).await?;
 	}
+	access
+		.tx
+		.lock_scope()
+		.lock::<crate::database::lock_order::Threads, crate::database::lock_order::NoKeyUpdate>(
+			cards,
+		)
+		.await?;
 	Ok(())
 }
 
@@ -211,13 +220,21 @@ async fn root_available(
 		}
 		limit_root_lock(access, deadline).await?;
 		// The Card head above already serializes this Card's writers.
-		// lock-wait: the Thread row is held only by short Task writes.
+		// lock-wait: the Thread row is held only by short Task writes. A Card
+		// this transaction reaches after its Tasks is refused, not waited for.
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(root)];
+		let behavior = crate::database::lock_order::late_in(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			&keys,
+		)
+		.await?;
 		return Ok(crate::database::lock_order::query_optional(
 			&mut **access.tx,
 			crate::database::lock_order::LockResource::Threads,
-			vec![crate::database::lock_order::LockKey::Uuid(root)],
+			keys,
 			crate::database::lock_order::LockMode::NoKeyUpdate,
-			None,
+			behavior,
 			query,
 			None,
 		)

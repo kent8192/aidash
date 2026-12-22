@@ -64,11 +64,13 @@ pub async fn erase(scope: &mut dyn ThreadScope, thread: Uuid) -> Result<()> {
 	// Duties come before the search index of the attachments (ADR 0231).
 	scope.stop_schedules(thread).await?;
 	scope.delete_attachments(thread).await?;
-	scope.mark_deleted(thread).await?;
-	// The Thread is gone for everyone, so is its work: another person's Run
+	// The Thread is going for everyone, so is its work: another person's Run
 	// left running would find its Thread refused and pause where nobody can
-	// see or stop it (#1008).
+	// see or stop it (#1008). Stopping a Conductor writes its Card's Journal,
+	// which needs a Card that is not deleted yet. The locks taken for the
+	// deletion keep new work out until the mark commits.
 	scope.stop_work(thread).await?;
+	scope.mark_deleted(thread).await?;
 	// The tombstone hides the Thread everywhere (#1008, ADR 0140).
 	scope.record_tombstone(thread).await?;
 	scope
