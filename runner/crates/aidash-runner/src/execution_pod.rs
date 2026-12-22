@@ -168,6 +168,15 @@ fn verify_guest(report: &Value, docker: bool, limit: u64) -> Reply<()> {
 fn token() -> String {
 	format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
+/// The credentials the server issues to commands and sessions in a Task Pod, all
+/// written as `KIND.space.tenant.id.random` (its `egress_credentials`).
+const POD_CREDENTIALS: [&str; 5] = [
+	"aidash-run-v1",
+	"aidash-preparation-v1",
+	"aidash-browser-v1",
+	"aidash-script-v1",
+	"aidash-inline-script-v1",
+];
 fn proxy(config: &Value, c: &str) -> Reply<String> {
 	if !(1..=512).contains(&c.len())
 		|| !c
@@ -182,9 +191,12 @@ fn proxy(config: &Value, c: &str) -> Reply<String> {
 		.filter(|m| !m.is_empty())
 	{
 		let pieces = c.split('.').collect::<Vec<_>>();
-		let ["aidash-run-v1", _, tenant, _, _] = pieces.as_slice() else {
+		let [kind, _, tenant, _, _] = pieces.as_slice() else {
 			return Err(bad());
 		};
+		if !POD_CREDENTIALS.contains(kind) {
+			return Err(bad());
+		}
 		let tenant = String::from_utf8(URL_SAFE_NO_PAD.decode(tenant).map_err(|_| bad())?)
 			.map_err(|_| bad())?;
 		endpoint = map.get(&tenant).unwrap_or(endpoint)
@@ -1800,5 +1812,24 @@ mod tests {
 		result["auth"] = json!(crate::canonical::sign_receipt(&result, key.as_bytes()));
 		assert!(!verified(&record, &result));
 		assert!(public(&record).get("result_proof_key").is_none());
+	}
+	#[test]
+	fn a_tenants_own_proxy_takes_every_task_pod_credential() {
+		let config = json!({"proxy_endpoint":"http://192.0.2.1:1",
+			"tenant_proxy_endpoints":{"acme":"http://192.0.2.2:2"}});
+		let tenant = URL_SAFE_NO_PAD.encode("acme");
+		for kind in POD_CREDENTIALS {
+			let credential = format!("{kind}.space.{tenant}.id.random");
+			let Ok(url) = proxy(&config, &credential) else {
+				panic!("{kind} was refused")
+			};
+			assert_eq!(url, format!("http://aidash:{credential}@192.0.2.2:2"));
+		}
+		for credential in [
+			format!("aidash-ea-gw-v1.space.{tenant}.id.random"),
+			format!("aidash-script-v1.{tenant}.id.random"),
+		] {
+			assert!(proxy(&config, &credential).is_err());
+		}
 	}
 }
