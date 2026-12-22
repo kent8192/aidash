@@ -1908,9 +1908,8 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_server::database::scope::begin_fixture_deployment;
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 
 	let (mut s, plan) = open_queue(&fixture, 8, None).await;
@@ -2246,7 +2245,7 @@ async fn open_reader_queue(
 async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
 	use aidash_server::database::native::query;
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();

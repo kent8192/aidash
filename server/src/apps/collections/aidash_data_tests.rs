@@ -12,6 +12,7 @@ use aidash_domain::app_api::{
 };
 use aidash_domain::nodes::NodeName;
 use chrono::{Duration, Utc};
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

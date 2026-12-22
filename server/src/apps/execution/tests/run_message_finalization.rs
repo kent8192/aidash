@@ -2,6 +2,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]

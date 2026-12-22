@@ -8,6 +8,7 @@ use aidash_server::{
 };
 use reinhardt::db::backends::{DatabaseConnection, dialect::PostgresBackend};
 use reinhardt::db::migrations::{FilesystemSource, MigrationSource};
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use reinhardt::test::fixtures::http_client;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};

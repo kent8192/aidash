@@ -5,6 +5,7 @@ use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
+use reinhardt::query::ExprTrait as _;
 use reinhardt::{
 	Injectable,
 	test::{fixtures::server::TestServerGuard, stub::StubRouter},

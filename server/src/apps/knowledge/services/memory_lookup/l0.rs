@@ -20,9 +20,7 @@ use aidash_domain::{
 	semantic::remote::Binding as RemoteSemanticBinding,
 	tool::conductor,
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;

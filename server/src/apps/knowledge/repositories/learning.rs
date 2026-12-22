@@ -1,6 +1,7 @@
 //! Candidate extraction reads complete canonical records, never caller prose or UI previews.
 use super::{access::Lease, units};
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
+use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{

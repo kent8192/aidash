@@ -4,7 +4,6 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
 };
 use rstest::rstest;
 

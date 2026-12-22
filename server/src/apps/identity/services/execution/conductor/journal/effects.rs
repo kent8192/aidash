@@ -894,7 +894,6 @@ mod tests {
 	) {
 		use super::super::super::{journal, stops};
 		use aidash_domain::topology::journal::{AppliedTopology, Change, ParticipantBinding, Stop};
-		use reinhardt::query::{LockBehavior, LockType};
 		use std::collections::{BTreeMap, BTreeSet};
 
 		let database = database.await;
@@ -1197,7 +1196,6 @@ mod tests {
 	async fn contended_settle_request_does_not_starve_ready_stop_effect(
 		#[future] database: DatabaseFixture,
 	) {
-		use reinhardt::query::{LockBehavior, LockType};
 		use std::time::Duration;
 
 		let database = database.await;

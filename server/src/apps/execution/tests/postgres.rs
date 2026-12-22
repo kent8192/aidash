@@ -2791,7 +2791,6 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use aidash_server::database::native;
 	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 	use tokio::time::{Duration, timeout};
 

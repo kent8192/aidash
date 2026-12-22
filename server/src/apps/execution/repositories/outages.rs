@@ -1013,6 +1013,31 @@ async fn save_state(
 	Ok(())
 }
 
+/// Lock the outage of one scope inside the caller's transaction, which may hold
+/// later locks already (ADR 0231 §1.8).
+async fn locked_scope(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: &str,
+) -> Result<Option<DependencyOutage>> {
+	use reinhardt::query::{ColumnRef, Expr, ExprTrait as _};
+	Ok(lock_order::late::query_all_models(
+		tx,
+		LockResource::DependencyOutages,
+		vec![LockKey::Text(id.to_owned())],
+		LockMode::Update,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(DependencyOutage::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id.to_owned())))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.pop())
+}
+
 /// Open or join a shared `external_agent_allowance` outage inside the caller's
 /// transaction (never opening an isolated untracked checkout; ADR 0252).
 pub(crate) async fn refused_allowance_in(
@@ -1025,17 +1050,7 @@ pub(crate) async fn refused_allowance_in(
 ) -> Result<(String, DependencyWait)> {
 	const KIND: &str = "external_agent_allowance";
 	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
-	let load = || {
-		DependencyOutage::objects()
-			.filter(DependencyOutage::field_id().eq(id.clone()))
-			.filter(DependencyOutage::field_tenant().eq(tenant.to_owned()))
-			.select_for_update()
-	};
-	let mut row = load()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop();
+	let mut row = locked_scope(&mut *tx, tenant, &id).await?;
 	if row.is_none() {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(DependencyOutage::table_name()))
@@ -1049,11 +1064,7 @@ pub(crate) async fn refused_allowance_in(
 			.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		row = load()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop();
+		row = locked_scope(&mut *tx, tenant, &id).await?;
 	}
 	let row = row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
 	let mut state: State = serde_json::from_value(row.state.0.clone())?;
@@ -1109,15 +1120,7 @@ pub(crate) async fn resolve_allowance_in(
 ) -> Result<()> {
 	const KIND: &str = "external_agent_allowance";
 	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
-	let row = DependencyOutage::objects()
-		.filter(DependencyOutage::field_id().eq(id.clone()))
-		.filter(DependencyOutage::field_tenant().eq(tenant.to_owned()))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop();
-	let Some(row) = row else {
+	let Some(row) = locked_scope(&mut *tx, tenant, &id).await? else {
 		return Ok(());
 	};
 	let mut state: State = serde_json::from_value(row.state.0.clone())?;

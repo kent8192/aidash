@@ -1,5 +1,5 @@
 use super::*;
-use reinhardt::query::{Alias, Expr, LockType, OnConflict, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, OnConflict, PostgresQueryBuilder, Query};
 
 #[rstest::rstest]
 #[tokio::test]

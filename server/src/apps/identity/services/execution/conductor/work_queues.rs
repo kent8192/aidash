@@ -9069,6 +9069,7 @@ async fn drain_card_profile_wakes(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
@@ -9098,8 +9099,8 @@ async fn drain_card_profile_wakes(
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
-		let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
-		external_agent_profiles::mark_waits_delivered(tx.as_mut(), tenant, &ids, now).await?;
+		let seen: Vec<SeenWait> = waits.iter().map(SeenWait::from).collect();
+		external_agent_profiles::mark_waits_delivered(tx.as_mut(), tenant, &seen, now).await?;
 		tx.commit().await?;
 		return Ok(());
 	};
@@ -9109,7 +9110,9 @@ async fn drain_card_profile_wakes(
 		Err(e) => return Err(e),
 	};
 	let should_dispatch = batch::retry!(async {
-		let Some(mut access) = pass_access(&f.store, &creator_run, true).await? else {
+		let Some(mut access) =
+			pass_access(&f.store, &creator_run, root_thread_id, true, None).await?
+		else {
 			return Ok(false);
 		};
 		let mut dispatch = false;
@@ -9122,11 +9125,11 @@ async fn drain_card_profile_wakes(
 					root_thread_id,
 				)
 				.await?;
-				let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
+				let seen: Vec<SeenWait> = waits.iter().map(SeenWait::from).collect();
 				external_agent_profiles::mark_waits_delivered(
 					&mut **access.tx,
 					tenant,
-					&ids,
+					&seen,
 					now,
 				)
 				.await?;
@@ -9145,11 +9148,12 @@ async fn drain_card_profile_wakes(
 			if waits.is_empty() {
 				return Ok(());
 			}
-			let mut delivered_ids = Vec::with_capacity(waits.len());
+			let mut delivered: Vec<SeenWait> = Vec::with_capacity(waits.len());
 			let mut changed = false;
 			for wait in waits {
+				let seen = SeenWait::from(&wait);
 				let Some(queue_name) = wait.queue_name.clone() else {
-					delivered_ids.push(wait.id);
+					delivered.push(seen);
 					continue;
 				};
 				let Some(resolution_json) = wait.resolution.as_ref().map(|r| &r.0) else {
@@ -9165,7 +9169,7 @@ async fn drain_card_profile_wakes(
 				)
 				.await?
 				else {
-					delivered_ids.push(wait.id);
+					delivered.push(seen);
 					continue;
 				};
 				let hold_generation = u64::try_from(wait.hold_generation.max(1)).unwrap_or(1);
@@ -9230,13 +9234,13 @@ async fn drain_card_profile_wakes(
 						| JournalRefusal::UnknownQueue
 						| JournalRefusal::UnknownItem,
 					) => {
-						delivered_ids.push(wait.id);
+						delivered.push(seen);
 					}
 					JournalChange::Refused(other) => {
 						tracing::debug!(card = %root_thread_id, wait = %wait.id, ?other, "ProfileHoldResolved deferred");
 					}
 					_ => {
-						delivered_ids.push(wait.id);
+						delivered.push(seen);
 						changed = true;
 						if released {
 							dispatch = true;
@@ -9296,7 +9300,7 @@ async fn drain_card_profile_wakes(
 			external_agent_profiles::mark_waits_delivered(
 				&mut **access.tx,
 				tenant,
-				&delivered_ids,
+				&delivered,
 				now,
 			)
 			.await?;

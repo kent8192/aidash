@@ -4,7 +4,7 @@ use aidash_domain::projection::ProjectionVersion;
 use aidash_domain::provider::usage::{
 	ProviderCost, ProviderIdentity, ReportedUsage, UsageDispatch, UsageOutcome, UsagePurpose,
 };
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 /// outcome, input, output, cache read, cache write, reasoning, cost, upstream cost,
 /// estimated tokens, estimator, rejection class, completed.

@@ -14,7 +14,10 @@ use crate::{
 		MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
 		MemorySource,
 	},
-	database::native::{self, Transaction as Tx},
+	database::{
+		lock_order,
+		native::{self, Transaction as Tx},
+	},
 };
 use aidash_domain::{
 	Run,

@@ -21,10 +21,7 @@ use aidash_application::{
 };
 use aidash_domain::semantic::{EmbeddingConfig, EmbeddingInput, EmbeddingInputKind};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, Query};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub(super) use staging::retain;

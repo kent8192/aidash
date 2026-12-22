@@ -5,8 +5,7 @@ use super::super::interventions;
 use super::{CardHead, Store, TenancyScope, native};
 use crate::{Error, Result};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::BTreeMap;
 use uuid::Uuid;

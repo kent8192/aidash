@@ -20,6 +20,7 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
@@ -781,8 +782,7 @@ async fn batched_reads_share_the_working_area_row(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a search plus read response. The search page
 	// is JSON-bounded and the read is bounded, so both share one batch.
@@ -3271,8 +3271,7 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 
 	// Act: the first job asks for the Observation of the two facts it read.
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SimpleExpr,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	};
 	let bank_id: Uuid = sqlx::query_scalar(
 		&Query::select()

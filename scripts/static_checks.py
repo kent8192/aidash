@@ -2346,6 +2346,16 @@ LOCK_ORDER_ALLOWLIST = {
     # A stand-in table of a migration test, which has only the migrated column.
     "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored INSERTINTOpublic.task_executions": 1,
     "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored DELETEFROMpublic.task_executions": 1,
+    # Fixture statements that change one row and commit alone, or wait for nothing else in their transaction.
+    "server/src/apps/execution/tests/settle_writer.rs a_deleted_cards_broken_stop_effect_is_given_up UPDATEthreads": 1,
+    "server/src/apps/execution/tests/settle_writer.rs a_delegated_allowance_wait_shares_the_outage_of_its_account UPDATEtask_executions": 1,
+    "server/src/apps/execution/tests/settle_writer.rs settle_wait_preserves_resume_state_stint_and_all_four_gates UPDATEtask_executions": 4,
+    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs defer_inputs UPDATEtask_executions": 2,
+    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs show_assigned_pages UPDATEtask_executions": 1,
+    # Rows of an earlier schema, which the current helpers and models cannot write.
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOthreads": 1,
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtasks": 1,
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtask_executions": 1,
     # Locks on the file of the recovery ledger, not on a row.
     "server/src/apps/knowledge/repositories/memory_documents/phase2/tests.rs readers_of_the_withdrawal_ledger_do_not_exclude_each_other .lock_shared(": 1,
     "server/src/apps/knowledge/repositories/recovery.rs read_lock .lock_shared(": 1,

@@ -4,6 +4,7 @@
 //! read ends that transaction with its error, so nothing resumes on a guess.
 
 use super::{Change, locked_execution, restart_settlement, task};
+use crate::database::lock_order::LockMode;
 use crate::{
 	Error, Result,
 	apps::{
@@ -25,7 +26,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

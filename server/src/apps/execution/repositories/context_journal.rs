@@ -1,6 +1,7 @@
 //! Context Journal persistence: the append-only original events behind the
 //! lossy `runs.context` projection, and lease-fenced Compaction Attempts.
 use crate::apps::execution::models::context_journal::RunContextJournal;
+use crate::database::lock_order::LockMode;
 use crate::{
 	Error, Result, apps::execution::models::Run as RunRecord, database::native, store::Store,
 };

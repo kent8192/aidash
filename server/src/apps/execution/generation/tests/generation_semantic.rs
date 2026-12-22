@@ -428,9 +428,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	#[with(Some(2), Some(2), false, false)]
 	semantic_fixture_1: Fixture,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query, SimpleExpr,
-	};
+	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
 	let fixture = semantic_fixture_1;
 	let entry = fixture.remember().await;
 	assert_eq!(fixture.usage().await["embedding_calls"], 1);

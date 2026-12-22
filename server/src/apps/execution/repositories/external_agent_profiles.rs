@@ -4,10 +4,12 @@
 //! allowance-outage holds, durable per-Run / per-Work-Queue wait subscriptions,
 //! and uncertain-Operation reconciliation requests.
 //!
-//! Lock order: Card, Run, profile, then human request and wait rows. Coordinator
-//! changes never take a Card lock. The Card-locked wake drainer reads
-//! `external_agent_profile_waits` (never locking `external_agent_profiles`) and
-//! applies `JournalChange::ProfileHoldResolved` under the Card lock.
+//! Lock order: Card, Run, profile, then human request, outage and wait rows
+//! (`LockResource` keeps the ranks, ADR 0231). A caller that holds a later lock
+//! already is refused instead of waiting. Coordinator changes never take a Card
+//! lock. The Card-locked wake drainer only reads `external_agent_profile_waits`,
+//! applies `JournalChange::ProfileHoldResolved` under the Card lock, and then
+//! marks each row delivered as it saw it ([`SeenWait`]).
 //!
 //! Every open hold names in `due_at` when [`tick`] must look at it again. The
 //! tick is what opens a person's request, hands a sign-in over and tries an
@@ -22,6 +24,7 @@ use super::outages;
 use crate::{
 	Error, Result,
 	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
 	domain::{HumanRequest, Run},
 	store::Store,
 };
@@ -48,8 +51,8 @@ use reinhardt::{
 		orm::{Json, Model, execution::convert_values},
 	},
 	query::{
-		Alias, Expr, ExprTrait as _, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
-		QueryStatementBuilder,
+		Alias, ColumnRef, Expr, ExprTrait as _, IntoValue, OnConflict, Order, PostgresQueryBuilder,
+		Query, QueryStatementBuilder, SelectStatement,
 	},
 };
 use serde::{Deserialize, Serialize};
@@ -469,6 +472,49 @@ fn stored_generation(generation: u64) -> i64 {
 	i64::try_from(generation).unwrap_or(i64::MAX)
 }
 
+/// Lock the profile rows that `query` selects. One row has the key [`profile_row_id`].
+async fn lock_profiles(
+	tx: &mut dyn TransactionExecutor,
+	keys: Vec<LockKey>,
+	query: SelectStatement,
+) -> Result<Vec<ExternalAgentProfile>> {
+	lock_order::late::query_all_models(
+		tx,
+		LockResource::ExternalAgentProfiles,
+		keys,
+		LockMode::Update,
+		query,
+		Some("id"),
+	)
+	.await
+}
+
+/// Lock the subscriptions that `query` selects.
+async fn lock_waits(
+	tx: &mut dyn TransactionExecutor,
+	keys: Vec<LockKey>,
+	query: SelectStatement,
+) -> Result<Vec<ExternalAgentProfileWait>> {
+	lock_order::late::query_all_models(
+		tx,
+		LockResource::ExternalAgentProfileWaits,
+		keys,
+		LockMode::Update,
+		query,
+		Some("id"),
+	)
+	.await
+}
+
+/// All columns of the rows of `table` that belong to `tenant`.
+fn rows_of(table: &str, tenant: &str) -> SelectStatement {
+	Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new(table))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.to_owned()
+}
+
 fn credential_generation(row: &ExternalAgentProfile) -> u64 {
 	u64::try_from(row.credential_generation.max(1)).unwrap_or(1)
 }
@@ -495,13 +541,13 @@ impl Locked {
 		profile: &AcpProfileKey,
 	) -> Result<Option<Self>> {
 		profile.validate()?;
-		let row = ExternalAgentProfile::objects()
-			.filter(ExternalAgentProfile::field_tenant().eq(profile.tenant.clone()))
-			.filter(ExternalAgentProfile::field_scope_key().eq(profile.scope_key()))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(db_err)?
+		let scope_key = profile.scope_key();
+		let id = profile_row_id(&profile.tenant, &scope_key);
+		let query = rows_of(ExternalAgentProfile::table_name(), &profile.tenant)
+			.and_where(Expr::col("scope_key").eq(Expr::value(scope_key)))
+			.to_owned();
+		let row = lock_profiles(tx, vec![LockKey::Uuid(id)], query)
+			.await?
 			.pop();
 		row.map(|row| {
 			Ok(Self {
@@ -668,7 +714,21 @@ async fn waiting(
 	hold: &ProfileHoldEntry,
 	lock: bool,
 ) -> Result<Vec<ExternalAgentProfileWait>> {
-	let mut query = ExternalAgentProfileWait::objects()
+	if lock {
+		let query = rows_of(ExternalAgentProfileWait::table_name(), &profile.tenant)
+			.and_where(Expr::col("scope_key").eq(Expr::value(profile.scope_key())))
+			.and_where(Expr::col("hold_id").eq(Expr::value(hold.hold_id)))
+			.and_where(
+				Expr::col("hold_generation")
+					.eq(Expr::value(stored_generation(hold.hold_generation))),
+			)
+			.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned();
+		return lock_waits(tx, vec![LockKey::All], query).await;
+	}
+	ExternalAgentProfileWait::objects()
 		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
 		.filter(ExternalAgentProfileWait::field_scope_key().eq(profile.scope_key()))
 		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold.hold_id))
@@ -677,11 +737,10 @@ async fn waiting(
 				.eq(stored_generation(hold.hold_generation)),
 		)
 		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_WAITING))
-		.order_by(&["created_at", "id"]);
-	if lock {
-		query = query.select_for_update();
-	}
-	query.all_with_executor(tx).await.map_err(db_err)
+		.order_by(&["created_at", "id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(db_err)
 }
 
 /// Record the outcome on each subscription and, for a Run of its own, ask for the
@@ -762,13 +821,11 @@ async fn subscribe(
 	// PostgreSQL keeps microseconds, and `subscription` must match the row.
 	let created_at = DateTime::from_timestamp_micros(subscription).unwrap_or(now);
 	let id = target.wait_id(profile, hold);
-	let existing = ExternalAgentProfileWait::objects()
-		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
-		.filter(ExternalAgentProfileWait::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?
+	let query = rows_of(ExternalAgentProfileWait::table_name(), &profile.tenant)
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_owned();
+	let existing = lock_waits(&mut *tx, vec![LockKey::Uuid(id)], query)
+		.await?
 		.pop();
 	if let Some(mut wait) = existing {
 		if wait.status == WAIT_READY {
@@ -980,18 +1037,16 @@ pub(crate) async fn take_seat_sign_in(
 	run: Uuid,
 ) -> Result<Option<ProfileHoldResolution>> {
 	lock_profile(&mut *tx, profile).await?;
-	let waits = ExternalAgentProfileWait::objects()
-		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
-		.filter(ExternalAgentProfileWait::field_scope_key().eq(profile.scope_key()))
-		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
-		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
-		.filter(ExternalAgentProfileWait::field_hold_kind().eq(HOLD_KIND_SIGN_IN))
-		.filter(ExternalAgentProfileWait::field_status().ne(WAIT_DELIVERED))
-		.order_by(&["created_at", "id"])
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?;
+	let query = rows_of(ExternalAgentProfileWait::table_name(), &profile.tenant)
+		.and_where(Expr::col("scope_key").eq(Expr::value(profile.scope_key())))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.and_where(Expr::col("hold_kind").eq(Expr::value(HOLD_KIND_SIGN_IN)))
+		.and_where(Expr::col("status").ne(Expr::value(WAIT_DELIVERED)))
+		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let waits = lock_waits(&mut *tx, vec![LockKey::All], query).await?;
 	let Some(newest) = waits.last() else {
 		return Ok(None);
 	};
@@ -1041,7 +1096,8 @@ pub(crate) async fn await_sign_in(
 	}
 	let start = begin_sign_in(store, &mut *tx, profile, job, observed_generation).await?;
 	if let Some(wait) = &wait {
-		mark_waits_delivered(&mut *tx, &profile.tenant, &[wait.id], Utc::now()).await?;
+		let seen = [SeenWait::from(wait)];
+		mark_waits_delivered(&mut *tx, &profile.tenant, &seen, Utc::now()).await?;
 	}
 	match start {
 		SignInStart::Own => Ok(SignInWait::Own),
@@ -1429,14 +1485,11 @@ pub(crate) async fn effective_api_key(
 /// effective secret in the transaction that releases them, so this is only a hint.
 pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	let profiles = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfile::field_due_at().is_not_null())
-		.order_by(&["id"])
-		.select_for_update()
-		.all_with_executor(tx.as_mut())
-		.await
-		.map_err(db_err)?;
+	let due = rows_of(ExternalAgentProfile::table_name(), tenant)
+		.and_where(Expr::col("due_at").is_not_null())
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	let profiles = lock_profiles(tx.as_mut(), vec![LockKey::All], due).await?;
 	let now = Utc::now();
 	let mut wakes = CardWakes::default();
 	for row in profiles {
@@ -1466,21 +1519,13 @@ pub(crate) async fn run_hold(
 	hold_generation: u64,
 	now: DateTime<Utc>,
 ) -> Result<ExternalAgentSeatHoldState> {
-	let Some(mut wait) = ExternalAgentProfileWait::objects()
-		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
-		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
-		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold_id))
-		.filter(
-			ExternalAgentProfileWait::field_hold_generation()
-				.eq(stored_generation(hold_generation)),
-		)
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?
-		.pop()
-	else {
+	let query = rows_of(ExternalAgentProfileWait::table_name(), tenant)
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.and_where(Expr::col("hold_id").eq(Expr::value(hold_id)))
+		.and_where(Expr::col("hold_generation").eq(Expr::value(stored_generation(hold_generation))))
+		.to_owned();
+	let Some(mut wait) = lock_waits(&mut *tx, vec![LockKey::All], query).await?.pop() else {
 		// Without a subscription nothing would ever wake the Run.
 		return Ok(ExternalAgentSeatHoldState::Released);
 	};
@@ -2056,7 +2101,25 @@ pub(crate) async fn list_ready_cards(
 		.collect()
 }
 
-/// The undelivered rows of one Card. The caller holds the Card lock.
+/// A subscription as the Card Writer read it. The Coordinator can resolve a
+/// waiting one meanwhile, and that answer is not delivered with the notice.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeenWait {
+	id: Uuid,
+	resolved: bool,
+}
+
+impl From<&ExternalAgentProfileWait> for SeenWait {
+	fn from(wait: &ExternalAgentProfileWait) -> Self {
+		Self {
+			id: wait.id,
+			resolved: wait.status == WAIT_READY,
+		}
+	}
+}
+
+/// The undelivered rows of one Card. The caller holds the Card lock, which keeps
+/// another drainer out. The rows are not locked: Card effects take earlier locks.
 pub(crate) async fn ready_waits_for_card(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -2073,7 +2136,6 @@ pub(crate) async fn ready_waits_for_card(
 			),
 		)
 		.order_by(&["created_at", "id"])
-		.select_for_update()
 		.all_with_executor(tx)
 		.await
 		.map_err(db_err)
@@ -2084,31 +2146,38 @@ pub(crate) async fn ready_waits_for_card(
 pub(crate) async fn mark_waits_delivered(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	ids: &[Uuid],
+	seen: &[SeenWait],
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	if ids.is_empty() {
-		return Ok(());
+	let rows = |resolved: bool| {
+		let ids: Vec<Uuid> = seen
+			.iter()
+			.filter(|wait| wait.resolved == resolved)
+			.map(|wait| wait.id)
+			.collect();
+		(!ids.is_empty()).then(|| {
+			Query::update()
+				.table(Alias::new(ExternalAgentProfileWait::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+				.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
+				.to_owned()
+		})
+	};
+	if let Some(mut noticed) = rows(false) {
+		let (sql, values) = noticed
+			.value_expr(Alias::new("resolution"), Expr::null())
+			.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
-	let rows = Query::update()
-		.table(Alias::new(ExternalAgentProfileWait::table_name()))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
-		.to_owned();
-	// Notices first: afterwards every matching row is delivered.
-	let (sql, values) = rows
-		.clone()
-		.value_expr(Alias::new("resolution"), Expr::null())
-		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	let (sql, values) = rows
-		.clone()
-		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
-		.value_expr(Alias::new("delivered_at"), Expr::value(now))
-		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if let Some(mut resolved) = rows(true) {
+		let (sql, values) = resolved
+			.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
+			.value_expr(Alias::new("delivered_at"), Expr::value(now))
+			.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
 	Ok(())
 }
 

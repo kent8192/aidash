@@ -90,14 +90,12 @@ impl HumanRequest {
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("id").eq(Expr::value(id)));
-			let row = lock_order::query_optional(
+			let row = lock_order::late::query_optional(
 				tx,
 				LockResource::HumanRequests,
 				vec![LockKey::Uuid(id)],
 				LockMode::Update,
-				None,
 				query,
-				None,
 			)
 			.await?;
 			let record: Option<Self> = row

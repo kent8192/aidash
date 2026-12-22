@@ -35,6 +35,19 @@ pub(crate) async fn query_all(
 	.await
 }
 
+/// [`query_all`] for rows read as the ORM model `T`.
+pub(crate) async fn query_all_models<T: DeserializeOwned>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	query: SelectStatement,
+	record_column: Option<&'static str>,
+) -> Result<Vec<T>> {
+	let behavior = late_in(&mut *tx, resource, &keys).await?;
+	queries::query_all_models(tx, resource, keys, mode, behavior, query, record_column).await
+}
+
 pub(crate) async fn query_optional(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,

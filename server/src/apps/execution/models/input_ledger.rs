@@ -235,17 +235,23 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
-			.build(PostgresQueryBuilder);
+			.and_where(Expr::col("id").eq(Expr::value(run)));
 		crate::database::contention::row(
 			"task_executions",
 			run,
-			tx.fetch_optional(&sql, convert_values(values)),
+			lock_order::query_optional(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run)],
+				LockMode::Share,
+				Some(NonBlocking::Nowait),
+				query,
+				None,
+			),
 		)
 		.await?
 		.ok_or_else(|| Error::NotFound("run".into()))?;

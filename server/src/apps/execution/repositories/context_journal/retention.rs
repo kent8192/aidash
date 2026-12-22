@@ -6,9 +6,7 @@ use aidash_domain::{
 	context::lifecycle::{ExtractionOutcome, JournalState},
 	topology::work_queue::QueueItemStatus,
 };
-use reinhardt::query::{
-	Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use uuid::Uuid;
 
 impl Store {

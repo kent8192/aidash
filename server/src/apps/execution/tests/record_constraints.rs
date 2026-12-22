@@ -2490,29 +2490,21 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 		}
 		if let Some(previous) = levels.last() {
 			for task_id in &level {
-				sqlx::query(&dependencies_update())
-					.bind(task_id)
-					.bind(previous.clone())
-					.execute(f.store.pool.fixture_driver())
+				let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+				set_task_dependencies_in(&mut tx, *task_id, previous.clone())
 					.await
 					.unwrap();
+				tx.commit().await.unwrap();
 			}
 		}
 		levels.push(level);
 	}
-	let error = sqlx::query(&dependencies_update())
-		.bind(levels[0][0])
-		.bind(vec![levels.last().unwrap()[0]])
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	let error = set_task_dependencies_in(&mut tx, levels[0][0], vec![levels.last().unwrap()[0]])
 		.await
 		.unwrap_err();
-	let database = error.as_database_error().unwrap();
-	assert_eq!(database.code().as_deref(), Some("23514"), "{error}");
-	assert_eq!(
-		database.constraint(),
-		Some("tasks_dependency_cycle"),
-		"{error}"
-	);
+	tx.rollback().await.unwrap();
+	assert_app_constraint(error, "23514", "tasks_dependency_cycle");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2765,16 +2757,13 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 	);
 
 	// The fresh baseline retains the same ownership and reverse-edge guards.
-	sqlx::query(&dependencies_update())
-		.bind(task.id)
-		.bind(Vec::<uuid::Uuid>::new())
-		.execute(f.store.pool.fixture_driver())
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	set_task_dependencies_in(&mut tx, task.id, Vec::new())
 		.await
 		.unwrap();
-	sqlx::query(&delete_task())
-		.bind(target.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = f.store.pool.begin(&ACME).await.unwrap();
+	delete_task_in(&mut tx, target.id).await.unwrap();
+	tx.commit().await.unwrap();
 	cleanup(f, &url, &schema).await;
 }
