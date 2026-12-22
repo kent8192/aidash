@@ -169,31 +169,28 @@ impl Step {
 			(stint, self.tenant.as_deref(), self.guard.as_ref())
 			&& self.run.recovery.task_layer_stint != Some(stint)
 		{
-			mount_with_capacity_release(
-				guard,
-				&self.federation.store,
-				self.run.task_id,
-				tenant,
-				true,
-			)
-			.await?;
-			for instruction in
-				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
-					.await?
-			{
+			// The Stint's mounts and start place the Task Pod, call the Runner
+			// and read saved trees: none of it holds the Run's lease (ADR 0239
+			// §4), which comes back checked once they are done.
+			let store = &self.federation.store;
+			let held = guard.release().await?;
+			let started = async {
+				mount_with_capacity_release(guard, store, self.run.task_id, tenant, true).await?;
+				let instructions =
+					super::task_pods::stint::start(store, &self.run, tenant, stint).await?;
+				mount_with_capacity_release(guard, store, self.run.task_id, tenant, false).await?;
+				Ok::<_, Error>(instructions)
+			}
+			.await;
+			if held {
+				guard.rejoin(store).await?;
+			}
+			for instruction in started? {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
-			mount_with_capacity_release(
-				guard,
-				&self.federation.store,
-				self.run.task_id,
-				tenant,
-				false,
-			)
-			.await?;
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())
@@ -715,7 +712,9 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::SemanticUnavailable
 		| NativeError::OrchestrationUnavailable
 		| NativeError::ConnectionStoreUnavailable
-		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
+		| NativeError::ToolNotDelivered { .. }
+		// Work handed back for a transaction's owner that no owner took.
+		| NativeError::OutsideTransaction(_) => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).
 		NativeError::PlacementContention(_)

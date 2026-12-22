@@ -101,17 +101,25 @@ impl Rig {
 			.id
 	}
 
+	/// A running Task under `parent`.
+	pub(in super::super) async fn child(&self, parent: Uuid) -> Uuid {
+		running(&self.store, &self.scope, self.thread, Some(parent))
+			.await
+			.id
+	}
+
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
 	pub(in super::super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = place(
+		let placed = try_place(
 			&self.store,
 			&mut tx,
 			"acme",
 			self.space,
 			task,
 			&self.settings,
+			None,
 		)
 		.await
 		.unwrap()
@@ -187,6 +195,28 @@ impl Rig {
 		rows.into_iter()
 			.map(|row| serde_json::from_value(row.command.0).unwrap())
 			.collect()
+	}
+
+	/// Run the outbox until every command queued for `layer` was tried.
+	/// One pass runs a Layer's commands side by side, and the one that finds
+	/// the slot locked goes back uncharged for a later pass.
+	pub(in super::super) async fn settle_outbox(&self, layer: Uuid) {
+		for _ in 0..16 {
+			outbox::run(&self.store).await.unwrap();
+			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+			let untried = TaskLayerCommand::objects()
+				.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+				.filter(TaskLayerCommand::field_command_kind().eq(lifecycle::LIFECYCLE_COMMANDS))
+				.filter(TaskLayerCommand::field_attempts().eq(0))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			if untried.is_empty() {
+				return;
+			}
+		}
+		panic!("the outbox kept yielding a command of Layer {layer}");
 	}
 
 	pub(in super::super) async fn pods(&self) -> Vec<TaskPod> {
@@ -534,7 +564,7 @@ async fn a_command_committed_before_a_crash_runs_after_the_restart(
 	);
 	// The process that committed it stops here. A new one runs the outbox:
 	// the copy is not in the blob store, so the Layer starts over.
-	outbox::run(&rig.store).await.unwrap();
+	rig.settle_outbox(layer).await;
 	assert!(
 		!rig.commands(layer)
 			.await

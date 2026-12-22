@@ -375,6 +375,9 @@ pub(crate) async fn hand_over(
 }
 
 /// A wipe can retry any deferred placement without reclaiming other Pods.
+/// The caller owns `tx`, so a placement that must first prepare an inherited
+/// Checkpoint Tree outside any transaction is refused; [`try_place`] lets
+/// its owner prepare and place again.
 pub(crate) async fn place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -383,9 +386,14 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
-	Ok(try_place(store, tx, tenant, space, task, settings)
-		.await?
-		.ok())
+	match try_place(store, tx, tenant, space, task, settings, None).await? {
+		Ok(placement) => Ok(Some(placement)),
+		Err(PlacementWait::Inherit(preparation)) => Err(Error::Conflict(format!(
+			"Task {task} inherits Checkpoint Tree {} that must be prepared outside this transaction",
+			preparation.checkpoint()
+		))),
+		Err(_) => Ok(None),
+	}
 }
 
 /// An expected placement delay. Only resource shortages can benefit from
@@ -397,6 +405,29 @@ pub(crate) enum PlacementWait {
 	/// The Task waits for a checkpoint: the copy it asked another Layer for,
 	/// when it knows which one (ADR 0239 §3c), or its own Layer's save.
 	Checkpoint(Option<Uuid>),
+	/// The Task inherits a ready Checkpoint Tree that needs blob work first.
+	/// The transaction's owner rolls back, runs [`inherit::prepare`] outside
+	/// any transaction and places again with the result.
+	Inherit(Box<inherit::Preparation>),
+}
+
+impl PlacementWait {
+	/// The checkpoint this wait is on, if it names one.
+	pub(crate) fn checkpoint(&self) -> Option<Option<Uuid>> {
+		match self {
+			Self::Checkpoint(pinned) => Some(*pinned),
+			Self::Inherit(preparation) => Some(Some(preparation.checkpoint())),
+			Self::Budget | Self::Cluster(_) => None,
+		}
+	}
+}
+
+/// Wake the loops a checkpoint wait depends on, after the transaction that
+/// recorded it committed: the Layer outbox captures the copy and the
+/// Materializer builds its tree.
+pub(crate) fn wake_checkpoint_work() {
+	outbox::wake();
+	materialize::wake();
 }
 
 #[derive(Clone, Copy)]
@@ -414,6 +445,7 @@ pub(super) async fn place_for_tool(
 	space: Uuid,
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	// A foreign key, unique index or nested write can still acquire a lock
@@ -427,11 +459,12 @@ pub(super) async fn place_for_tool(
 		space,
 		task,
 		settings,
-		// The Tool may still hold Access. Read the detached poll once so
-		// adaptive sizing and the shortage decision use the same sample.
+		// Read the detached poll once so adaptive sizing and the shortage
+		// decision use the same sample.
 		PlacementMode::Tool {
 			capacity: cluster::cached(store),
 		},
+		prepared,
 	))
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
@@ -459,6 +492,7 @@ pub(crate) async fn try_place(
 	space: Uuid,
 	task: Uuid,
 	settings: &ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	allocate(
 		store,
@@ -468,6 +502,7 @@ pub(crate) async fn try_place(
 		task,
 		&mut settings.clone(),
 		PlacementMode::Maintenance,
+		prepared,
 	)
 	.await
 }
@@ -480,11 +515,13 @@ async fn allocate(
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
 		.with_blobs(blobs)
+		.with_prepared(prepared.cloned())
 		.with_deployment(store.deployment.clone())
 		.with_storage(
 			match mode {
@@ -1188,6 +1225,7 @@ mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;

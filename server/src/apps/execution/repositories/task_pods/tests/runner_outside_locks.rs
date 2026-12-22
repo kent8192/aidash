@@ -288,9 +288,17 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 	// and records TakeSnapshot on the parent Layer without calling the Runner.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let waited = try_place(&rig.store, &mut tx, "acme", rig.space, child, &rig.settings)
-			.await
-			.unwrap();
+		let waited = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			child,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap();
 		assert!(
 			matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))),
 			"child placement when parent has no saved copy must return PlacementWait::Checkpoint"

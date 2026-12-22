@@ -1204,6 +1204,56 @@ mod stint_rebase;
 mod wait_release;
 mod wipe;
 
+/// Run the Materializer until no command is due, as its workers would.
+pub(super) async fn settle_trees(store: &Store) {
+	let (_stop, stopping) = tokio::sync::watch::channel(false);
+	let timing = materialize::Timing {
+		busy_retry: std::time::Duration::ZERO,
+		quota_retry: std::time::Duration::ZERO,
+		..materialize::Timing::PRODUCTION
+	};
+	for _ in 0..16 {
+		if !materialize::once(store, timing, &stopping).await.unwrap() {
+			return;
+		}
+	}
+	panic!("the Materializer kept finding work");
+}
+
+/// Place `task` as production placement does (ADR 0239 §4): each attempt
+/// in a transaction of its own, rolled back when it asks for a tree to be
+/// prepared, which runs between attempts with no transaction open.
+pub(super) async fn place_inheriting(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let mut attempts = inherit::Attempts::default();
+	loop {
+		let prepared = attempts.prepared();
+		let may_prepare = attempts.may_prepare();
+		let attempt = async {
+			let mut tx = store.control_pool.begin(scope).await?;
+			match try_place(store, &mut tx, "acme", space, task, settings, prepared).await? {
+				Err(PlacementWait::Inherit(preparation)) if may_prepare => {
+					tx.rollback().await?;
+					Ok(inherit::Attempt::Prepare(preparation))
+				}
+				result => {
+					tx.commit().await?;
+					Ok(inherit::Attempt::Done(result))
+				}
+			}
+		}
+		.await;
+		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+			return outcome;
+		}
+	}
+}
+
 /// A Pod row with a reservation the budget and the backoff read (#1503).
 fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) -> TaskPod {
 	TaskPod::build()

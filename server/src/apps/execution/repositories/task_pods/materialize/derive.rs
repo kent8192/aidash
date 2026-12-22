@@ -3,7 +3,7 @@
 //! layout and the restore footprint. Only the physical capture inputs are
 //! used; no consumer's patch is applied here.
 use super::super::{
-	fold::{self, Files, Unrepresentable},
+	fold::{self, Files},
 	snapshot::{Entry, VerifiedSpool},
 };
 use super::Failure;
@@ -113,7 +113,7 @@ pub(super) async fn derive(
 		})
 		.collect();
 	let restore_bytes = spool.restore_bytes().await.map_err(archive)?;
-	let acquired = fold::derive_release(spool, members, work, layout, Unrepresentable::Record)
+	let acquired = fold::derive_release(spool, members, work, layout)
 		.await
 		.map_err(archive)?;
 	let mut memory = HashMap::new();
@@ -146,8 +146,8 @@ pub(super) async fn derive(
 		.collect();
 	upper_files.insert(UPPER_JSON.into(), upper_digest);
 
-	// The same bytes and manifest a live hand-off publishes
-	// (`fold::persist_acquired_release_with`).
+	// The bytes and manifest of an inherited snapshot version: the
+	// `files/<digest>` members and `layout.json`.
 	let layout_json =
 		serde_json::to_vec(&acquired.layout).map_err(|error| archive(error.into()))?;
 	let layout_digest = Digest::from_bytes(Sha256::digest(&layout_json).into());

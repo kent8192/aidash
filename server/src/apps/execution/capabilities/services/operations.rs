@@ -291,7 +291,7 @@ pub(crate) async fn prepare_pod(
 		)
 		.await?;
 	aidash_application::capabilities::pod::accept(
-		&mut crate::bootstrap::operation_admission_scope(store, access, run, area),
+		&mut crate::bootstrap::operation_admission_scope(store, access, run, area, None),
 		&run.metadata(),
 		request,
 		expected_session_id,

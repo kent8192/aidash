@@ -491,6 +491,7 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 			rig.space,
 			child.id,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();
@@ -499,19 +500,19 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	}
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let placed = try_place(
-		&rig.store,
-		&mut tx,
-		"acme",
-		rig.space,
-		child.id,
-		&rig.settings,
-	)
-	.await
-	.unwrap()
-	.unwrap();
-	tx.commit().await.unwrap();
+	// The saved copy's tree is built off the placement path (ADR 0239 §3c);
+	// the child waits on it once more, then adopts it.
+	let waited =
+		super::place_inheriting(&rig.store, &rig.scope, rig.space, child.id, &rig.settings)
+			.await
+			.unwrap();
+	assert!(matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))));
+	super::settle_trees(&rig.store).await;
+	let placed =
+		super::place_inheriting(&rig.store, &rig.scope, rig.space, child.id, &rig.settings)
+			.await
+			.unwrap()
+			.unwrap();
 	let files = fold::load_base(
 		&rig.store,
 		"acme",

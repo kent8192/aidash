@@ -1,13 +1,25 @@
 //! Scratch Space reads from the Space Base, a live Task Layer, or its saved
 //! tree after release (#1384 decisions 2 to 4 and 6).
+//!
+//! A saved tree is read in two passes (ADR 0239 §4). Under the Run's
+//! authority the first decides what to read, from the database alone, and
+//! hands it to the transaction's owner as [`Read`]; the owner runs it with
+//! its transaction released, where blobs are read, and calls again with the
+//! [`Drawn`] result. The second pass answers from that result once the
+//! authority still sees the same tree.
 use super::*;
+use crate::apps::execution::repositories::operations::pods::{OutsideDone, OutsideWork};
 use aidash_application::{
+	CapacityPending,
 	capabilities::pod::version::{StoredFile, StoredTree},
 	ports::capabilities::{
 		execution_pod::ExecutionPodSettings, files::ScratchSource, pod_operations::PodContext,
 	},
+	scratch::space_base::LayerPatch,
+	tenancy::TenancyScope,
 };
 use aidash_domain::{RunMetadata, capabilities::Digest};
+use materialize::read::ReadyTree;
 use reinhardt::query::{
 	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -19,12 +31,14 @@ const UNFOLDED: usize = 10;
 
 /// Where `run`'s Scratch Space read goes. `named` is the Card number or Task id
 /// the call gave. A Task the Run may not read is answered as one that does not
-/// exist (#1271 decision 8).
+/// exist (#1271 decision 8). `drawn` is what the owner of `access`'s
+/// transaction drew for the read this call asked for before.
 pub(crate) async fn scratch_source(
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	run: &RunMetadata,
 	named: Option<&str>,
+	drawn: Option<&OutsideDone>,
 ) -> aidash_application::Result<ScratchSource> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(ScratchSource::Own);
@@ -42,27 +56,35 @@ pub(crate) async fn scratch_source(
 	let Some((target, named)) = other else {
 		if let Some(layer) = task_layer(&mut **access.tx, space, run.task_id).await? {
 			if !layer.has_volume || layer.discarded {
-				return saved_layer(store, access, &layer).await;
+				return saved_layer(store, access, &layer, drawn).await;
 			}
 			return Ok(ScratchSource::Own);
 		}
 		let tenant = access.identity.tenant.clone();
 		let version = current_base(&mut **access.tx, space).await?;
 		let unfolded = unfolded(access, space, run).await?;
-		let read = json!({
-			"source": "space_base",
-			"version": version.as_ref().map(|v| v.id),
-			"note": "You have no Task Layer yet, so this is the Space Base: the work completed Tasks Folded. Work other Tasks have not Folded is not here; read it with task.",
-		});
-		let files = match &version {
-			Some(version) => stored_files(store, &mut **access.tx, &tenant, version).await?,
-			None => BTreeMap::new(),
+		let read = |version: Option<Uuid>| {
+			json!({
+				"source": "space_base",
+				"version": version,
+				"note": "You have no Task Layer yet, so this is the Space Base: the work completed Tasks Folded. Work other Tasks have not Folded is not here; read it with task.",
+			})
 		};
-		return Ok(ScratchSource::Elsewhere {
-			context: Box::new(stored(store, &tenant, space, files).await?),
-			read,
-			unfolded,
-		});
+		let Some(version) = version else {
+			return Ok(ScratchSource::Elsewhere {
+				context: Box::new(stored(store, &tenant, space, BTreeMap::new()).await?),
+				read: read(None),
+				unfolded,
+			});
+		};
+		let key = json!({"space_base": version.id}).to_string();
+		let plan = Read {
+			tenant,
+			space,
+			key,
+			source: Source::Version(version),
+		};
+		return answer(store, access, plan, drawn, read, unfolded).await;
 	};
 	let thread = task_thread(&mut **access.tx, target)
 		.await?
@@ -96,15 +118,17 @@ pub(crate) async fn scratch_source(
 		))
 		.into());
 	};
-	saved_layer(store, access, &layer).await
+	saved_layer(store, access, &layer, drawn).await
 }
 
-async fn saved_layer(
+/// The read of `layer`'s saved tree, for a Task that is not running it.
+pub(super) async fn saved_layer(
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	layer: &TaskLayer,
+	drawn: Option<&OutsideDone>,
 ) -> aidash_application::Result<ScratchSource> {
-	let tenant = &access.identity.tenant;
+	let tenant = access.identity.tenant.clone();
 	let target = layer.task_id;
 	let space = layer.scratch_space_id;
 	// A person discarded a Layer that could not be saved: no copy exists. A
@@ -117,41 +141,281 @@ async fn saved_layer(
 		return Err(Error::NotFound(unsaved::discarded_notice(target, by, at)).into());
 	}
 	// A stopped or released Layer is read from its last saved tree; one that
-	// never saved anything shows what it started from.
-	let tx = access.tx.native_mut();
+	// never saved anything shows what it started from. A Stowed Layer reads
+	// the tree of the checkpoint its restore selected, as resume restores it.
 	let notice = inspection::reason(layer);
-	let version = if let Some(reason) = notice {
-		inspection::readable(store, &mut **tx, layer)
-			.await?
-			.ok_or_else(|| {
-				Error::NotFound(format!(
-					"{reason} No saved tree is readable for Task {target}."
-				))
-			})?
-	} else {
-		match fold::recovered_version(store, tx, tenant, space, layer).await? {
-			Some(version) => version,
-			None => stint::version(tx, layer.base_version_id).await?,
+	let source = if let Some(reason) = notice {
+		Source::Inspected {
+			layer: Box::new(layer.clone()),
+			reason,
 		}
+	} else if layer.state == LayerState::Stowed.as_str() && layer.restore.is_some() {
+		match inherit::stowed(access.tx.native_mut(), layer).await? {
+			inherit::Stowed::Ready(tree) => Source::Stowed {
+				tree: Box::new(tree),
+				patch: fold::uninstalled_patch(layer)?,
+			},
+			inherit::Stowed::Waiting { checkpoint, since } => Source::Request {
+				layer: layer.id,
+				checkpoint,
+				since,
+			},
+			inherit::Stowed::Failed(error) => return Err(error.into()),
+			inherit::Stowed::Unsaved => Source::Recovered(Box::new(layer.clone())),
+		}
+	} else if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+		Source::Version(stint::version(access.tx.native_mut(), id).await?)
+	} else {
+		Source::Recovered(Box::new(layer.clone()))
 	};
-	let files = stored_files(store, &mut **access.tx, tenant, &version).await?;
-	Ok(ScratchSource::Elsewhere {
-		context: Box::new(stored(store, tenant, space, files).await?),
-		read: json!({
+	let key = json!({
+		"layer": layer.id,
+		"state": layer.state,
+		"has_volume": layer.has_volume,
+		"lost": layer.lost,
+		"discarded": layer.discarded,
+		"restore": layer.restore,
+		"base": layer.base_version_id,
+		"patch": layer.patch_version_id,
+		"inherited": layer.inherited_version_id,
+		"result": layer.result_version_id,
+		"retained": layer.retained_version_id,
+		"stint": layer.last_stint_id,
+		"boot_patch": layer.boot_patch,
+		"source": source.key(),
+	})
+	.to_string();
+	let read = |version: Option<Uuid>| {
+		json!({
 			"source": "task_layer",
 			"task": target,
 			"live": false,
 			"released": !layer.has_volume,
 			"as_of": layer.last_active_at,
-			"version": version.id,
+			"version": version,
 			"volume_status": inspection::volume_status(layer),
 			"volume_reason": notice,
 			"readable_version": true,
 			"note": notice.map_or_else(|| "This Task's Pod is not running, so this is its last saved tree.".to_owned(),
 				|reason| format!("{reason} This earlier saved tree may lack final changes.")),
-		}),
-		unfolded: Vec::new(),
+		})
+	};
+	let plan = Read {
+		tenant,
+		space,
+		key,
+		source,
+	};
+	answer(store, access, plan, drawn, read, Vec::new()).await
+}
+
+/// A saved tree a Scratch Space read needs, for the owner of the read's
+/// authority transaction to draw with that transaction released.
+pub(crate) struct Read {
+	tenant: String,
+	space: Uuid,
+	/// What the authority saw; the read made again must see the same.
+	key: String,
+	source: Source,
+}
+
+enum Source {
+	/// A recorded version: the Space Base, or a Layer's kept result.
+	Version(SpaceBaseVersion),
+	/// A stopped Layer's newest saved tree that is still readable.
+	Inspected {
+		layer: Box<TaskLayer>,
+		reason: &'static str,
+	},
+	/// A released Layer's work over its base, recorded as a version when it
+	/// has any; its base otherwise.
+	Recovered(Box<TaskLayer>),
+	/// A Stowed Layer's ready Checkpoint Tree and its uninstalled patch.
+	Stowed {
+		tree: Box<ReadyTree>,
+		patch: Option<LayerPatch>,
+	},
+	/// A Stowed Layer whose tree is not built yet: ask for it.
+	Request {
+		layer: Uuid,
+		checkpoint: Uuid,
+		since: Option<DateTime<Utc>>,
+	},
+}
+
+impl Source {
+	fn key(&self) -> Value {
+		match self {
+			Self::Version(version) => json!({"version": version.id}),
+			Self::Inspected { .. } => json!("inspected"),
+			Self::Recovered(_) => json!("recovered"),
+			Self::Stowed { tree, patch } => json!({
+				"checkpoint": tree.checkpoint,
+				"work": tree.effective_work.id,
+				"upper": tree.upper_manifest.id,
+				"patch": patch,
+			}),
+			Self::Request { checkpoint, .. } => json!({"requested": checkpoint}),
+		}
+	}
+}
+
+impl std::fmt::Debug for Read {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Read")
+			.field("space", &self.space)
+			.field("key", &self.key)
+			.finish_non_exhaustive()
+	}
+}
+
+/// What drawing a [`Read`] gave the read made again.
+#[derive(Clone)]
+pub(crate) struct Drawn {
+	key: String,
+	outcome: Outcome,
+}
+
+#[derive(Clone)]
+enum Outcome {
+	Files {
+		version: Uuid,
+		files: BTreeMap<String, Digest>,
+	},
+	/// The Stowed Layer's tree was asked for.
+	Requested {
+		checkpoint: Uuid,
+		since: Option<DateTime<Utc>>,
+	},
+}
+
+impl Read {
+	/// Draw the tree, with no transaction of the calling task open: blobs
+	/// are read here, and any database work runs in short transactions of
+	/// its own.
+	pub(crate) async fn run(self, store: &Store) -> Result<Drawn> {
+		crate::database::provider_io::require_no_transaction("Scratch Space saved tree read");
+		let tenant = self.tenant.as_str();
+		let outcome = match self.source {
+			Source::Version(version) => files_of(store, tenant, &version).await?,
+			Source::Inspected { layer, reason } => {
+				let mut tx = store
+					.control_pool
+					.begin(&TenancyScope::tenant(tenant)?)
+					.await?;
+				let version = inspection::readable(store, &mut *tx, &layer).await?;
+				tx.commit().await?;
+				let version = version.ok_or_else(|| {
+					Error::NotFound(format!(
+						"{reason} No saved tree is readable for Task {}.",
+						layer.task_id
+					))
+				})?;
+				files_of(store, tenant, &version).await?
+			}
+			Source::Recovered(layer) => {
+				let blobs = store.capabilities.blob_store().await?;
+				let mut tx = store
+					.control_pool
+					.begin(&TenancyScope::tenant(tenant)?)
+					.await?;
+				let version = match fold::recovered_version_with(
+					blobs.as_ref(),
+					&mut tx,
+					tenant,
+					self.space,
+					&layer,
+				)
+				.await?
+				{
+					Some(version) => version,
+					None => stint::version(&mut tx, layer.base_version_id).await?,
+				};
+				tx.commit().await?;
+				files_of(store, tenant, &version).await?
+			}
+			Source::Stowed { tree, patch } => Outcome::Files {
+				version: tree.effective_work.id,
+				files: inherit::stowed_work(store, tenant, &tree, patch.as_ref()).await?,
+			},
+			Source::Request {
+				layer,
+				checkpoint,
+				since,
+			} => {
+				inherit::request_stowed(store, tenant, layer, checkpoint).await?;
+				Outcome::Requested { checkpoint, since }
+			}
+		};
+		Ok(Drawn {
+			key: self.key,
+			outcome,
+		})
+	}
+}
+
+async fn files_of(store: &Store, tenant: &str, version: &SpaceBaseVersion) -> Result<Outcome> {
+	Ok(Outcome::Files {
+		version: version.id,
+		files: fold::load_base(
+			store,
+			tenant,
+			&version.digest,
+			version.manifest_bytes as u64,
+		)
+		.await?,
 	})
+}
+
+/// The first pass hands `plan` to the owner of `access`'s transaction. The
+/// second, with what that drew, answers once the authority still sees the
+/// same tree: a tree still being built is a wait the Run retries, distinct
+/// from a terminal failure.
+async fn answer(
+	store: &Store,
+	access: &mut crate::authorization::access::Access,
+	plan: Read,
+	drawn: Option<&OutsideDone>,
+	read: impl FnOnce(Option<Uuid>) -> Value,
+	unfolded: Vec<Value>,
+) -> aidash_application::Result<ScratchSource> {
+	let Some(OutsideDone::Read(drawn)) = drawn else {
+		return Err(
+			crate::Error::OutsideTransaction(crate::error::HandedBack::new(OutsideWork::Read(
+				Box::new(plan),
+			)))
+			.into(),
+		);
+	};
+	if drawn.key != plan.key {
+		return Err(Error::Conflict(
+			"SCRATCH_CONTEXT_CHANGED: the saved tree changed while it was read. Read it again."
+				.into(),
+		)
+		.into());
+	}
+	match &drawn.outcome {
+		Outcome::Requested { checkpoint, since } => {
+			let waited = since
+				.and_then(|since| (Utc::now() - since).to_std().ok())
+				.unwrap_or_default();
+			Err(Error::TaskPodCapacityPending(CapacityPending {
+				reason: format!(
+					"CHECKPOINT_TREE_PENDING: saved checkpoint {checkpoint} is still being prepared for reading."
+				),
+				waited_seconds: waited.as_secs(),
+			})
+			.into())
+		}
+		Outcome::Files { version, files } => {
+			let files = sized(&mut **access.tx, &plan.tenant, files).await?;
+			Ok(ScratchSource::Elsewhere {
+				context: Box::new(stored(store, &plan.tenant, plan.space, files).await?),
+				read: read(Some(*version)),
+				unfolded,
+			})
+		}
+	}
 }
 
 fn missing(named: &str) -> Error {
@@ -333,19 +597,13 @@ async fn unfolded(
 	Ok(listed)
 }
 
-async fn stored_files(
-	store: &Store,
+/// The stored files of `files`, sized from the blob catalogue. A file whose
+/// blob is gone is left out.
+async fn sized(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	version: &SpaceBaseVersion,
+	files: &BTreeMap<String, Digest>,
 ) -> Result<BTreeMap<String, StoredFile>> {
-	let files = fold::load_base(
-		store,
-		tenant,
-		&version.digest,
-		version.manifest_bytes as u64,
-	)
-	.await?;
 	let keys: Vec<String> = files
 		.values()
 		.map(ToString::to_string)
@@ -354,13 +612,13 @@ async fn stored_files(
 		.collect();
 	let sizes = blob_sizes(tx, tenant, &keys).await?;
 	Ok(files
-		.into_iter()
-		.filter_map(|(path, digest): (String, Digest)| {
+		.iter()
+		.filter_map(|(path, digest)| {
 			let size = *sizes.get(&digest.to_string())?;
 			Some((
-				path,
+				path.clone(),
 				StoredFile {
-					digest,
+					digest: *digest,
 					size: size as u64,
 				},
 			))

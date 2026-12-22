@@ -396,6 +396,8 @@ pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) run: &'a Run,
 	pub(crate) access: Arc<RwLock<Access>>,
+	/// The same lease, which places the Task Pod with its transaction released.
+	authority: crate::apps::identity::services::execution::WorkerAuthority,
 	lease: Option<OwnedRwLockWriteGuard<Access>>,
 	files: Vec<FileEntry>,
 	home: Option<crate::federation::Home>,
@@ -404,13 +406,14 @@ impl<'a> SelectedMedia<'a> {
 	pub(crate) fn new(
 		store: &'a Store,
 		run: &'a Run,
-		access: Arc<RwLock<Access>>,
+		authority: crate::apps::identity::services::execution::WorkerAuthority,
 		home: Option<crate::federation::Home>,
 	) -> Self {
 		Self {
 			store,
 			run,
-			access,
+			access: authority.lease(),
+			authority,
 			lease: None,
 			files: vec![],
 			home,
@@ -477,14 +480,24 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
-			self.store,
-			access,
-			&self.run.metadata(),
-		)
-		.await?
-		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes).await
+		let pod = self
+			.authority
+			.task_pod(self.store, access, self.run)
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
+		// The Runner is read with the Run's lease released, as a Pod file
+		// call reads it (ADR 0239 §4).
+		let (snapshot, _visibility) = self
+			.authority
+			.without_pod_file_authority(
+				access,
+				self.store,
+				self.run,
+				|| crate::Error::Forbidden,
+				aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes),
+			)
+			.await?;
+		Ok(snapshot)
 	}
 	async fn reference_document_readable(
 		&mut self,

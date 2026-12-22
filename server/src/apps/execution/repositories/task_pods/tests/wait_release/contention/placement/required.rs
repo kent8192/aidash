@@ -1,5 +1,6 @@
 //! A Tool must yield the entire attempt if even one mandatory row is busy.
 //! Hold the row independently of the Space and Queue to isolate that edge.
+use super::super::super::super::settle_trees;
 use super::super::super::pending_checkpoint;
 use super::*;
 use reinhardt::query::LockType;
@@ -178,7 +179,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	let prior = queue.fence(task).await;
 	let sibling = queue.fence(queue.sibling).await;
 	let wait = queue.capacity_wait().await;
-	let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
+	let mut blocker = queue.other_session().await;
 	let lock = Query::select()
 		.column(key)
 		.from(table)
@@ -266,6 +267,8 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				task_pods::outbox::run_layer_now(&rig.store, layer.id)
 					.await
 					.unwrap();
+				// The Item starts from the copy's Checkpoint Tree.
+				settle_trees(&rig.store).await;
 				let mut next = queue.tool().await;
 				let result = pods::tool_context(&rig.store, &mut next, &queue.reader)
 					.await
@@ -320,33 +323,41 @@ async fn busy_placement_row_releases_the_whole_attempt(
 }
 
 impl Queue {
-	/// File operations use a child Access under a lease. Return the failure
-	/// only after both owners have finished and released their connections.
+	/// File operations use a child Access under a lease, which hands the
+	/// placement back to its owner (ADR 0239 §4). Return the failure only
+	/// after both owners have finished and released their connections.
 	async fn file_placement_failure(&self) -> Error {
 		use aidash_application::ports::capabilities::files::FileScopePort as _;
 
-		let run = self
-			.rig
-			.store
-			.run(&self.rig.scope, self.reader.id)
-			.await
-			.unwrap();
-		let mut owner = self.access().await;
-		let mut child = Access::under_lease(&owner).await.unwrap();
-		let pids = [pid(&mut owner).await, pid(&mut child).await];
-		require_writable(child.tx.native_mut(), self.reader.thread_id)
-			.await
-			.unwrap();
-		let result = crate::bootstrap::file_scope(Some(&self.rig.store), &mut child, Some(&run))
-			.pod(&self.reader)
-			.await
-			.map_err(Error::from);
-		let result = child.finish(result).await;
-		let Err(error) = owner.finish(result).await else {
-			panic!("a blocked or revoked file call obtained a Pod");
-		};
-		assert_released(&self.observer, &pids).await;
-		error
+		let store = &self.rig.store;
+		let run = store.run(&self.rig.scope, self.reader.id).await.unwrap();
+		let mut placed = None;
+		loop {
+			let mut owner = self.access().await;
+			let mut child = Access::under_lease(&owner).await.unwrap();
+			let pids = [pid(&mut owner).await, pid(&mut child).await];
+			require_writable(child.tx.native_mut(), self.reader.thread_id)
+				.await
+				.unwrap();
+			let result = {
+				let mut scope = crate::bootstrap::file_scope(Some(store), &mut child, Some(&run));
+				scope.outside = placed.take();
+				scope.pod(&self.reader).await.map_err(Error::from)
+			};
+			let result = child.finish(result).await;
+			let Err(error) = owner.finish(result).await else {
+				panic!("a blocked or revoked file call obtained a Pod");
+			};
+			assert_released(&self.observer, &pids).await;
+			// The owner places with nothing open and makes the call again.
+			let Error::OutsideTransaction(work) = error else {
+				return error;
+			};
+			match work.into_work().run(store).await {
+				Ok(done) => placed = Some(done),
+				Err(error) => return error,
+			}
+		}
 	}
 }
 
@@ -358,7 +369,7 @@ async fn file_scope_rechecks_revocation_after_a_busy_space(#[future] database: D
 	let rig = &queue.rig;
 	timeout(WATCHDOG, async {
 		// This holder does not depend on Queue dispatch locking the Subnode.
-		let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
+		let mut blocker = queue.other_session().await;
 		task_pods::Locked::slot_in(&mut *blocker, "acme", rig.space)
 			.await
 			.unwrap();

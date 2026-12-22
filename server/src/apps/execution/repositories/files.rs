@@ -1,5 +1,5 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
-use super::operations::pods::context_for_tool;
+use super::operations::pods::{OutsideDone, context_under_lease, settle_file_context};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
 	services::{approvals, extraction, operations, sessions, skills},
@@ -35,6 +35,9 @@ pub(crate) struct Scope<'a> {
 	pub(crate) run: Option<&'a Run>,
 	pub(crate) drawn: Option<Box<extraction::DrawnPage>>,
 	pub(crate) draw: Option<Box<extraction::DrawPage>>,
+	/// What the owner of `access`'s transaction ran outside it for this call
+	/// before (ADR 0239 §4): the Task Pod it placed or the saved tree it read.
+	pub(crate) outside: Option<OutsideDone>,
 }
 impl Scope<'_> {
 	async fn page(
@@ -235,7 +238,14 @@ impl FileScopePort for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		context_for_tool(store, self.access, run, true, scratch_access_denied).await
+		context_under_lease(
+			store,
+			self.access,
+			run,
+			self.outside.as_ref(),
+			scratch_access_denied,
+		)
+		.await
 	}
 	async fn scratch_source(
 		&mut self,
@@ -243,14 +253,15 @@ impl FileScopePort for Scope<'_> {
 		task: Option<&str>,
 	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
 		let store = self.store.ok_or_else(missing)?;
-		super::task_pods::view::scratch_source(store, self.access, run, task).await
+		super::task_pods::view::scratch_source(store, self.access, run, task, self.outside.as_ref())
+			.await
 	}
 	async fn recheck_pod(
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		context_for_tool(store, self.access, run, false, scratch_access_denied).await
+		settle_file_context(store, self.access, run, scratch_access_denied).await
 	}
 	async fn storage_write_hold(
 		&mut self,

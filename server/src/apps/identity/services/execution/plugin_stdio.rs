@@ -31,6 +31,7 @@ impl Guard {
 		Arc::new(StdioHost {
 			store: store.clone(),
 			access: self.access.clone(),
+			authority: self.authority(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
@@ -44,6 +45,8 @@ fn hex(bytes: &[u8]) -> String {
 struct StdioHost {
 	store: Store,
 	access: Arc<RwLock<Access>>,
+	/// The same lease, for Pod work it runs released.
+	authority: super::WorkerAuthority,
 	run: Run,
 	tenancy: TenancyScope,
 }
@@ -116,19 +119,44 @@ impl StdioPluginHost for StdioHost {
 		let tenant = self.access.read().await.identity.tenant.clone();
 		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
 			.await?;
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
-		let result = async {
-			let context =
-				pods::tool_context(&self.store, &mut access, &self.run.metadata()).await?;
-			if let Some(context) = &context {
-				pod_sessions::register_stdio(&mut access, self.run.id, context.scratch_space_id())
+		let mut rounds = super::OutsideRounds::default();
+		let attempted = loop {
+			let outside = rounds.take();
+			let attempt = async {
+				let outer = self.access.read().await;
+				let mut access = Access::under_lease(&outer).await?;
+				let result = async {
+					let context = pods::context_under_lease(
+						&self.store,
+						&mut access,
+						&self.run.metadata(),
+						outside.as_ref(),
+						|_, _| aidash_application::Error::Forbidden,
+					)
 					.await?;
+					if let Some(context) = &context {
+						pod_sessions::register_stdio(
+							&mut access,
+							self.run.id,
+							context.scratch_space_id(),
+						)
+						.await?;
+					}
+					Ok(context)
+				}
+				.await;
+				access.finish(result).await
 			}
-			Ok(context)
-		}
-		.await;
-		access.finish(result).await.map_err(Into::into)
+			.await;
+			if let std::ops::ControlFlow::Break(attempted) = self
+				.authority
+				.settle_outside(&mut rounds, &self.store, &self.run, None, attempt)
+				.await
+			{
+				break attempted;
+			}
+		};
+		attempted.map_err(Into::into)
 	}
 
 	async fn approved(&self) -> Result<bool> {

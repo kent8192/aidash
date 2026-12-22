@@ -23,6 +23,7 @@ pub(crate) struct Locked<'s> {
 	deployment: Option<DeploymentId>,
 	storage_profile: Option<super::storage::Profile>,
 	capacity_policy: Option<PodCapacityPolicy>,
+	prepared: Option<super::inherit::Prepared>,
 }
 
 impl<'s> Locked<'s> {
@@ -39,6 +40,7 @@ impl<'s> Locked<'s> {
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
+			prepared: None,
 		})
 	}
 
@@ -51,6 +53,7 @@ impl<'s> Locked<'s> {
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
+			prepared: None,
 		})
 	}
 
@@ -67,6 +70,7 @@ impl<'s> Locked<'s> {
 				deployment: None,
 				storage_profile: None,
 				capacity_policy: None,
+				prepared: None,
 			},
 			tenant,
 			space,
@@ -96,6 +100,16 @@ impl<'s> Locked<'s> {
 		self.storage_profile = profile;
 		self.capacity_policy = policy;
 		self
+	}
+
+	/// The inherited tree the transaction's owner prepared outside it.
+	pub(super) fn with_prepared(mut self, prepared: Option<super::inherit::Prepared>) -> Self {
+		self.prepared = prepared;
+		self
+	}
+
+	pub(super) fn prepared(&self) -> Option<&super::inherit::Prepared> {
+		self.prepared.as_ref()
 	}
 
 	pub(crate) fn tx(&mut self) -> &mut Transaction {

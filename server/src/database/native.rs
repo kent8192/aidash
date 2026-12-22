@@ -453,6 +453,10 @@ impl Transaction {
 		)
 		.into())
 	}
+	/// Whether this transaction was lent by an owner, which alone ends it.
+	pub(crate) fn is_lent(&self) -> bool {
+		self.borrowed.is_some()
+	}
 	pub(crate) fn lend(&mut self) -> Self {
 		let token = Arc::new(());
 		let executor = self.executor.take().expect("active transaction");

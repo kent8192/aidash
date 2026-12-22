@@ -273,6 +273,14 @@ async fn save_copy(rig: &Rig, layer: Uuid, bytes: &[u8], provenance: bool) -> Uu
 	let id = Uuid::new_v4();
 	let now = lifecycle::clock(Utc::now());
 	rig.step(layer, Event::CopyNeeded { id }, now).await;
+	upload_copy(rig, layer, id, bytes, provenance).await;
+	id
+}
+
+/// Answer the copy `id` of `layer` already asked for with an archive of
+/// `bytes`, as the outbox's snapshot answer does.
+async fn upload_copy(rig: &Rig, layer: Uuid, id: Uuid, bytes: &[u8], provenance: bool) {
+	let now = lifecycle::clock(Utc::now());
 	let digest = store_archive(rig, bytes).await;
 	let generation = rig.slot(layer).await.layer.task_generation;
 	let saved = rig
@@ -309,7 +317,6 @@ async fn save_copy(rig: &Rig, layer: Uuid, bytes: &[u8], provenance: bool) -> Uu
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	id
 }
 
 async fn request(rig: &Rig, layer: Uuid, checkpoint: Uuid) -> lifecycle::Applied {
@@ -488,7 +495,7 @@ async fn a_saved_checkpoint_derives_the_tree_a_live_hand_off_builds(
 		.unwrap();
 	let members = spool.members().await.unwrap();
 	let restore = spool.restore_bytes().await.unwrap();
-	let live = fold::derive_release(spool, members, work, layout, fold::Unrepresentable::Refuse)
+	let live = fold::derive_release(spool, members, work, layout)
 		.await
 		.unwrap();
 	assert_eq!(
@@ -503,9 +510,10 @@ async fn a_saved_checkpoint_derives_the_tree_a_live_hand_off_builds(
 			.unwrap(),
 		live.layout
 	);
-	assert_eq!(published.restore_bytes, restore);
+	let recorded = |bytes: u64| Some(i64::try_from(bytes).unwrap());
+	assert_eq!(row.restore_uncompressed_bytes, recorded(restore));
 	let retained: u64 = live.files.values().map(|blob| blob.size).sum();
-	assert_eq!(published.retained_bytes, retained);
+	assert_eq!(row.retained_bytes, recorded(retained));
 	let upper = read::upper_manifest(blobs.as_ref(), "acme", &published)
 		.await
 		.unwrap();
@@ -1206,15 +1214,15 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	drain(&rig).await;
 
 	match tree(&rig, id).await {
-		read::TreeStatus::QuotaBlocked(Some(error)) => {
-			assert_eq!(error.kind, MaterializationErrorKind::Quota);
-		}
+		read::TreeStatus::QuotaBlocked => {}
 		other => panic!("expected a quota pause, got {other:?}"),
 	}
+	let paused = checkpoint(&rig, layer, id).await;
 	assert_eq!(
-		checkpoint(&rig, layer, id).await.materialization_attempts,
-		0
+		paused.materialization_error_kind.as_deref(),
+		Some(MaterializationErrorKind::Quota.as_str())
 	);
+	assert_eq!(paused.materialization_attempts, 0);
 	assert!(materialize_commands(&rig).await.is_empty());
 	// A paused tree's half-built versions are not pending; collect them.
 	maintain(
@@ -1227,7 +1235,7 @@ async fn a_full_tenant_pauses_the_tree_until_maintenance_asks_again(
 	.await
 	.unwrap();
 	assert!(
-		matches!(tree(&rig, id).await, read::TreeStatus::QuotaBlocked(_)),
+		matches!(tree(&rig, id).await, read::TreeStatus::QuotaBlocked),
 		"maintenance waits for quota_retry"
 	);
 	assert!(
@@ -1432,3 +1440,5 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 		.expect_err("a moved Layer is not pinned from a stale read");
 	assert!(matches!(refused, crate::Error::Conflict(_)), "{refused:?}");
 }
+
+mod inheritance;

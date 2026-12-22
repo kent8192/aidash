@@ -8,8 +8,8 @@ use crate::{
 		execution::repositories::{operations::pods, subnodes::require_writable, task_pods},
 		identity::repositories::subnodes::{Creation, Management},
 	},
-	authorization::access::Access,
-	database::native::{self, Pool},
+	authorization::{Authorization, access::Access, identity::SubjectIdentity},
+	database::native::{self, Pool, Transaction},
 	federation::Federation,
 };
 use aidash_application::{
@@ -98,6 +98,9 @@ struct Queue {
 	rig: Rig,
 	federation: Federation,
 	observer: Pool,
+	/// Who the reader's Run acts for: a real credential, which placement
+	/// checks again when the Tool's transaction comes back (ADR 0239 §4).
+	identity: SubjectIdentity,
 	subnode: SubnodeId,
 	creator: Uuid,
 	reader: RunMetadata,
@@ -171,7 +174,21 @@ impl Queue {
 			.await;
 		let reader = rig.store.run(&rig.scope, run).await.unwrap().metadata();
 		let sibling = running(&rig.store, &rig.scope, thread, None).await.id;
+		let credential = Authorization {
+			pool: rig.store.pool.clone(),
+		}
+		.issue_credential("acme", "alice", 3600, "fixture")
+		.await
+		.unwrap()
+		.credential;
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: credential.id,
+			tenant: "acme".into(),
+			subject: "alice".into(),
+		};
 		Self {
+			identity,
 			rig,
 			federation,
 			observer: db.pool().await,
@@ -189,8 +206,19 @@ impl Queue {
 			.unwrap()
 	}
 
+	/// A transaction of another session. Placement refuses to run while its
+	/// own task holds one open, so a competitor begins on a task of its own.
+	async fn other_session(&self) -> Transaction {
+		let (pool, scope) = (self.observer.clone(), self.rig.scope.clone());
+		tokio::spawn(async move { pool.begin(&scope).await.unwrap() })
+			.await
+			.unwrap()
+	}
+
 	async fn tool(&self) -> Access {
-		let mut access = self.access().await;
+		let mut access = Access::begin(&self.rig.store, &self.identity)
+			.await
+			.unwrap();
 		require_writable(access.tx.native_mut(), self.reader.thread_id)
 			.await
 			.unwrap();
@@ -198,8 +226,16 @@ impl Queue {
 	}
 
 	// Fold obtains task-pods:<tenant>:<space> even when this Item has no Pod.
+	// Dispatch is another session, as in `other_session`.
 	async fn complete(&self) -> Access {
-		let mut access = self.access().await;
+		let store = self.rig.store.clone();
+		let mut access = tokio::spawn(async move {
+			Access::begin_subject(&store, "acme", "alice", false)
+				.await
+				.unwrap()
+		})
+		.await
+		.unwrap();
 		let key = "finish-sibling";
 		self.rig
 			.store
@@ -281,7 +317,10 @@ async fn file_settlement_reads_the_same_fence_while_dispatch_waits_for_the_tool(
 			assert_eq!(queue.sibling_status().await, TaskStatus::Running);
 			// Settlement (allocate=false) must not request placement or
 			// depend on the Space writer that is waiting for our shared row.
-			let pod = pods::settle_file_context(&queue.rig.store, &mut tool, &queue.reader)
+			let pod =
+				pods::settle_file_context(&queue.rig.store, &mut tool, &queue.reader, |_, _| {
+					aidash_application::Error::Forbidden
+				})
 				.await
 				.unwrap()
 				.unwrap();
@@ -403,6 +442,119 @@ async fn assert_released(observer: &Pool, pids: &[i32]) {
 	{
 		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
+}
+
+/// Place the reader's Task Pod through the tool path, running `meanwhile`
+/// after placement and before the tool's transaction comes back.
+async fn place_meanwhile(
+	queue: &Queue,
+	meanwhile: impl AsyncFnOnce(&Queue),
+) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
+	let mut tool = queue.tool().await;
+	let store = &queue.rig.store;
+	let result = pods::tool_context_rejoining(
+		store,
+		&mut tool,
+		&queue.reader,
+		async |access: &mut Access| {
+			// Placement ran with the tool's transaction committed (ADR 0239 §4).
+			assert!(
+				!access.tx.is_active(),
+				"placement ran under the tool's transaction"
+			);
+			assert_eq!(crate::database::provider_io::open(), 0);
+			meanwhile(queue).await;
+			access.rejoin(store).await.map_err(Into::into)
+		},
+	)
+	.await
+	.map_err(Error::from);
+	tool.finish(result).await
+}
+
+/// Placement releases the tool's transaction; the Run revoked while the Pod
+/// was placed is caught when the transaction comes back.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_run_revoked_while_its_pod_is_placed_is_refused_on_return(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let queue = Queue::new(&db, StubState::default()).await;
+	timeout(WATCHDOG, async {
+		let result = place_meanwhile(&queue, async |queue: &Queue| {
+			sqlx::query(
+				"INSERT INTO egress_run_revocations (run_id, tenant, revoked_at, reason) VALUES ($1, 'acme', now(), 'fixture')",
+			)
+			.bind(queue.reader.id)
+			.execute(queue.rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		})
+		.await;
+		assert!(
+			matches!(result, Err(Error::Forbidden)),
+			"a revoked Run is refused: {:?}",
+			result.err()
+		);
+		// The placement committed on its own; the refusal leaves it for the
+		// Task's next call rather than undoing it.
+		let mut check = queue.observer.begin(&queue.rig.scope).await.unwrap();
+		task_pods::existing(&mut *check, queue.rig.space, queue.reader.task_id)
+			.await
+			.expect("the placement stands");
+		check.rollback().await.unwrap();
+	})
+	.await
+	.expect("placement did not finish");
+}
+
+/// A Scratch Space wiped while the Pod was placed is caught when the tool's
+/// transaction comes back; without a change the same call returns the Pod.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_space_wiped_while_its_pod_is_placed_is_refused_on_return(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let queue = Queue::new(&db, StubState::default()).await;
+	timeout(WATCHDOG, async {
+		let changed = place_meanwhile(&queue, async |queue: &Queue| {
+			sqlx::query(
+				"UPDATE scratch_spaces SET wipe_generation = wipe_generation + 1 WHERE id = $1",
+			)
+			.bind(queue.rig.space)
+			.execute(queue.rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		})
+		.await;
+		match changed {
+			Err(Error::Conflict(message)) => assert!(
+				message.contains("SCRATCH_CONTEXT_CHANGED") && message.contains("wipe generation"),
+				"{message}"
+			),
+			other => panic!("a wiped Space is refused, got {:?}", other.err()),
+		}
+		// A Space whose wipe is still pending places nothing; finish it.
+		sqlx::query(
+			"UPDATE scratch_spaces SET wipe_completed_generation = wipe_generation WHERE id = $1",
+		)
+		.bind(queue.rig.space)
+		.execute(queue.rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let unchanged = place_meanwhile(&queue, async |_: &Queue| {}).await;
+		let pod = unchanged.unwrap().expect("this Deployment runs Pods");
+		let mut check = queue.observer.begin(&queue.rig.scope).await.unwrap();
+		let binding = task_pods::existing(&mut *check, queue.rig.space, queue.reader.task_id)
+			.await
+			.unwrap();
+		check.rollback().await.unwrap();
+		assert_eq!(pod.runtime.execution_fence(), Some(binding.fence));
+	})
+	.await
+	.expect("placement did not finish");
 }
 
 mod events;

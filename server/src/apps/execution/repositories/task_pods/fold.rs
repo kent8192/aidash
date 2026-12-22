@@ -859,7 +859,7 @@ pub(super) async fn child_base(
 		if let Some(source) = super::layer_source(tx, task).await?
 			&& !remote_with(&deployment, tx, task).await?
 		{
-			return snapshot_of(locked, tenant, space, source, base, true).await;
+			return snapshot_of(locked, tenant, space, task, source, base, true).await;
 		}
 		return Ok(Ok((base.id, base, None, None)));
 	};
@@ -900,29 +900,19 @@ pub(super) async fn child_base(
 			let (_, layer) = *found;
 			inspection::require_complete(&layer)?;
 			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
-			if let Some(snapshot) = Snapshot::saved_of(blobs.clone(), &mut **tx, &layer).await? {
-				let (work, inherited) =
-					capture_parent_with(blobs.as_ref(), tx, tenant, &snapshot).await?;
-				let version = bases::version_with(
-					blobs.as_ref(),
-					tx,
-					tenant,
-					space,
-					&SpaceBaseManifest::new(work)?,
-					false,
-				)
-				.await?;
-				return Ok(Ok((
-					space_ancestor,
-					version,
-					Some(inherited),
-					Some("This Task continues from the previous attempt's Task Layer.".into()),
-				)));
+			match inherit::from_layer(locked, tenant, space, task, &layer).await? {
+				inherit::Inherited::Adopted { work, inherited } => {
+					return Ok(Ok((
+						space_ancestor,
+						work,
+						Some(inherited),
+						Some("This Task continues from the previous attempt's Task Layer.".into()),
+					)));
+				}
+				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
+				inherit::Inherited::Unsaved => {}
 			}
-			if layer.has_volume && layer.claim_uid.is_some() && !layer.discarded && !layer.lost {
-				let pinned = request_copy_if_needed(tx, &layer).await?;
-				return Ok(Err(PlacementWait::Checkpoint(pinned)));
-			}
+			let tx = locked.tx();
 			if let Some(version) =
 				recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?
 			{
@@ -944,12 +934,13 @@ pub(super) async fn child_base(
 	// A retried/reopened child Participant whose predecessor's Pod was released
 	// records `layer_source(task)` via `hand_over`. Continue from that tree
 	// instead of resetting to the parent Item Task's initial base.
-	if let Some(source) = super::layer_source(tx, task).await? {
-		return snapshot_of(locked, tenant, space, source, base, true).await;
+	if let Some(source) = super::layer_source(locked.tx(), task).await? {
+		return snapshot_of(locked, tenant, space, task, source, base, true).await;
 	}
 	// A host-owned Item Task never acquires a Pod. Under the Space lock,
 	// materialize its base once, so later reviewers see the same input even
 	// if the submitter has changed files since the first Reader started.
+	let tx = locked.tx();
 	if let Some(source) = super::layer_source(tx, parent).await? {
 		if let Some(layer) = locked_source(tx, space, parent, None).await? {
 			let version = stint::version(tx, layer.base_version_id).await?;
@@ -965,7 +956,7 @@ pub(super) async fn child_base(
 			)));
 		}
 		let (ancestor, version, inherited, notice) =
-			match snapshot_of(locked, tenant, space, source, base, true).await? {
+			match snapshot_of(locked, tenant, space, task, source, base, true).await? {
 				Ok(values) => values,
 				Err(wait) => return Ok(Err(wait)),
 			};
@@ -982,7 +973,7 @@ pub(super) async fn child_base(
 		lifecycle::insert_without_volume(locked.tx(), logical).await?;
 		return Ok(Ok((ancestor, version, inherited, notice)));
 	}
-	snapshot_of(locked, tenant, space, parent, base, false).await
+	snapshot_of(locked, tenant, space, task, parent, base, false).await
 }
 
 /// Placement already owns the Space and the Pod ledger. A live source,
@@ -1009,14 +1000,16 @@ async fn locked_source(
 		.pop())
 }
 
-/// A detached version holding `source`'s Layer at this moment, over the Space
-/// ancestor that Layer started from. Without a Layer for `source` the new Layer
-/// starts from `base`. A Work Queue item (`announce`) says where its tree came
-/// from, so an item that starts empty because its enqueuer had no Layer knows it.
+/// The tree `task` inherits from `source`'s Layer: the Checkpoint Tree of
+/// its pinned or newest saved checkpoint, over the Space ancestor that Layer
+/// started from. Without a Layer for `source` the new Layer starts from
+/// `base`. A Work Queue item (`announce`) says where its tree came from, so
+/// an item that starts empty because its enqueuer had no Layer knows it.
 async fn snapshot_of(
 	locked: &mut Locked<'_>,
 	tenant: &str,
 	space: Uuid,
+	task: Uuid,
 	source: Uuid,
 	base: SpaceBaseVersion,
 	announce: bool,
@@ -1042,37 +1035,28 @@ async fn snapshot_of(
 			&& source_layer.result_version_id.is_none()
 			&& source_layer.retained_version_id.is_none();
 		if source_layer.has_volume || unfolded_copy {
-			if let Some(snapshot) =
-				Snapshot::saved_of(blobs.clone(), &mut **tx, source_layer).await?
-			{
-				let space_ancestor = source_layer
-					.space_ancestor_id
-					.unwrap_or(source_layer.base_version_id);
-				let (work, inherited) =
-					capture_parent_with(blobs.as_ref(), tx, tenant, &snapshot).await?;
-				return Ok(Ok((
-					space_ancestor,
-					bases::version_with(
-						blobs.as_ref(),
-						tx,
-						tenant,
-						space,
-						&SpaceBaseManifest::new(work)?,
-						false,
-					)
-					.await?,
-					Some(inherited),
-					announce.then(|| {
-						format!("This item starts from a snapshot of Task {source}'s Task Layer.")
-					}),
-				)));
-			}
-			if source_layer.has_volume && source_layer.claim_uid.is_some() && !source_layer.lost {
-				let pinned = request_copy_if_needed(tx, source_layer).await?;
-				return Ok(Err(PlacementWait::Checkpoint(pinned)));
+			match inherit::from_layer(locked, tenant, space, task, source_layer).await? {
+				inherit::Inherited::Adopted { work, inherited } => {
+					let space_ancestor = source_layer
+						.space_ancestor_id
+						.unwrap_or(source_layer.base_version_id);
+					return Ok(Ok((
+						space_ancestor,
+						work,
+						Some(inherited),
+						announce.then(|| {
+							format!(
+								"This item starts from a snapshot of Task {source}'s Task Layer."
+							)
+						}),
+					)));
+				}
+				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
+				inherit::Inherited::Unsaved => {}
 			}
 		}
 	}
+	let tx = locked.tx();
 	// A released Layer (#1384 decision 6) or a volume that has not claimed a
 	// mount yet is read from its stored tree.
 	if let Some(layer) = layer {
@@ -1286,43 +1270,6 @@ pub(super) async fn recovered_work_with(
 /// The predecessor's last verified tree: its folded result, a retained result,
 /// or its base with the latest observed patch applied. `None` when it never
 /// wrote anything verifiable.
-pub(super) async fn recovered_version(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	layer: &TaskLayer,
-) -> Result<Option<SpaceBaseVersion>> {
-	let blobs = store.capabilities.blob_store().await?;
-	// Stow keeps the upper in the selected checkpoint, without folding it
-	// into the base or installing a patch. Read exactly what resume restores.
-	if layer.state == LayerState::Stowed.as_str()
-		&& layer.restore.is_some()
-		&& let Some(snapshot) = Snapshot::saved_of(blobs.clone(), &mut **tx, layer).await?
-	{
-		let (work, _) = effective_work_with(
-			blobs.as_ref(),
-			tx,
-			tenant,
-			&snapshot,
-			snapshot.binding.patch.as_ref(),
-		)
-		.await?;
-		return Ok(Some(
-			bases::version_with(
-				blobs.as_ref(),
-				tx,
-				tenant,
-				space,
-				&SpaceBaseManifest::new(work)?,
-				false,
-			)
-			.await?,
-		));
-	}
-	recovered_version_with(blobs.as_ref(), tx, tenant, space, layer).await
-}
-
 pub(super) async fn recovered_version_with(
 	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
@@ -1371,23 +1318,6 @@ pub(super) struct AcquiredRelease {
 	pub files: std::collections::HashMap<Digest, AcquiredBlob>,
 }
 
-async fn load_initial_release_state_with(
-	blobs: &dyn BlobStore,
-	tenant: &str,
-	binding: &TaskPlacement,
-) -> Result<(Files, BTreeMap<String, serde_json::Value>)> {
-	load_release_inputs_with(
-		blobs,
-		tenant,
-		(&binding.base_manifest, binding.manifest_bytes),
-		binding
-			.inherited
-			.as_ref()
-			.map(|inherited| (inherited.digest.as_str(), inherited.manifest_bytes)),
-	)
-	.await
-}
-
 /// The work files of a base manifest and the layout of an inherited
 /// snapshot version, each given as `(manifest digest, manifest bytes)`: the
 /// physical inputs a capture derives from (ADR 0239 §2b).
@@ -1409,7 +1339,7 @@ pub(super) async fn load_release_inputs_with(
 	Ok((work, layout))
 }
 
-async fn apply_uninstalled_patch_with(
+pub(super) async fn apply_uninstalled_patch_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
 	patch: &aidash_application::scratch::space_base::LayerPatch,
@@ -1445,16 +1375,6 @@ async fn apply_uninstalled_patch_with(
 	Ok(())
 }
 
-/// What a release does with a member no restore can recreate.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unrepresentable {
-	/// Refuse the whole release, as a live hand-off must.
-	Refuse,
-	/// Record it as `unsupported`: a Checkpoint Tree keeps every physical
-	/// member, and the readers that restore it refuse the path (ADR 0239 §2b).
-	Record,
-}
-
 /// The layout kind of a member a Checkpoint Tree records but cannot restore.
 pub(super) const UNSUPPORTED_KIND: &str = "unsupported";
 
@@ -1465,7 +1385,6 @@ fn finish_layout_member(
 	file_digest: Option<Digest>,
 	work: &mut Files,
 	layout: &mut BTreeMap<String, serde_json::Value>,
-	unrepresentable: Unrepresentable,
 ) -> Result<()> {
 	let kind = match member_entry {
 		Entry::File { .. } => {
@@ -1489,8 +1408,9 @@ fn finish_layout_member(
 		Entry::Deleted => "deleted",
 		Entry::Unsupported if meta["symlink"].is_string() => "symlink",
 		Entry::Unsupported if meta["fifo"] == true => "fifo",
-		Entry::Unsupported if unrepresentable == Unrepresentable::Record => UNSUPPORTED_KIND,
-		Entry::Unsupported => return Err(cannot_represent(p)),
+		// A Checkpoint Tree keeps every physical member; the readers that
+		// restore it refuse the path (ADR 0239 §2b).
+		Entry::Unsupported => UNSUPPORTED_KIND,
 	};
 	meta["kind"] = serde_json::json!(kind);
 	layout.insert(p.to_owned(), meta);
@@ -1516,35 +1436,14 @@ pub(super) fn uninstalled_patch(
 		.map_err(Into::into)
 }
 
-/// Acquire a Task Layer release archive from the Runner without holding any
-/// database transactions or advisory locks.
-pub(super) async fn acquire_release_from_snapshot_with(
-	blobs: &dyn BlobStore,
-	tenant: &str,
-	snapshot: &SavedSnapshot,
-	uninstalled_patch: Option<&aidash_application::scratch::space_base::LayerPatch>,
-) -> Result<AcquiredRelease> {
-	let (mut work, mut layout) =
-		load_initial_release_state_with(blobs, tenant, &snapshot.binding).await?;
-	let members = snapshot.members_for_release().await?;
-	if !members.keys().any(|p| p.starts_with("work/"))
-		&& let Some(patch) = uninstalled_patch
-	{
-		apply_uninstalled_patch_with(blobs, tenant, patch, &mut work, &mut layout).await?;
-	}
-	let spool = snapshot.spool().await?;
-	derive_release(spool, members, work, layout, Unrepresentable::Refuse).await
-}
-
 /// Lay one archive's members over the work files and layout it was captured
-/// on: the single derivation behind a live release and a Checkpoint Tree
-/// (ADR 0239 §2b). Each distinct file range is hashed once.
+/// on: the derivation behind a Checkpoint Tree (ADR 0239 §2b). Each distinct
+/// file range is hashed once.
 pub(super) async fn derive_release(
 	spool: VerifiedSpool,
 	members: BTreeMap<String, super::snapshot::Member>,
 	mut work: Files,
 	mut layout: BTreeMap<String, serde_json::Value>,
-	unrepresentable: Unrepresentable,
 ) -> Result<AcquiredRelease> {
 	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
 	layout.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
@@ -1580,7 +1479,6 @@ pub(super) async fn derive_release(
 			file_digest,
 			&mut work,
 			&mut layout,
-			unrepresentable,
 		)?;
 	}
 	Ok(AcquiredRelease {
@@ -1589,61 +1487,6 @@ pub(super) async fn derive_release(
 		spool,
 		files,
 	})
-}
-
-/// Persist an already-acquired release snapshot into durable storage in a short
-/// transaction without holding Space locks or making Runner calls.
-pub(super) async fn persist_acquired_release_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	acquired: AcquiredRelease,
-) -> Result<(Files, SpaceBaseVersion)> {
-	for blob_item in acquired.files.values() {
-		let reader = acquired.spool.reader(blob_item.offset, blob_item.size)?;
-		bases::store_content_with(
-			blobs,
-			tx,
-			tenant,
-			blob_item.digest,
-			blob_item.size,
-			Box::pin(reader),
-		)
-		.await?;
-	}
-	let mut objects = Files::new();
-	for member in acquired.layout.values() {
-		if let Some(d) = member["digest"].as_str() {
-			objects.insert(
-				format!("files/{d}"),
-				d.parse()
-					.map_err(|_| Error::Invalid("invalid inherited blob digest".into()))?,
-			);
-		}
-	}
-	let bytes = serde_json::to_vec(&acquired.layout)?;
-	let d = Digest::from_bytes(Sha256::digest(&bytes).into());
-	bases::store_content_with(
-		blobs,
-		tx,
-		tenant,
-		d,
-		bytes.len() as u64,
-		Box::pin(Cursor::new(bytes)),
-	)
-	.await?;
-	objects.insert("layout.json".into(), d);
-	let inherited = bases::version_with(
-		blobs,
-		tx,
-		tenant,
-		space,
-		&SpaceBaseManifest::new(objects)?,
-		false,
-	)
-	.await?;
-	Ok((acquired.work, inherited))
 }
 
 fn uncompressed_restore_bytes(
@@ -2010,23 +1853,6 @@ async fn optional_blob_sizes(
 		}
 	}
 	Ok(sizes)
-}
-
-async fn capture_parent_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	snapshot: &SavedSnapshot,
-) -> Result<(Files, SpaceBaseVersion)> {
-	let acquired = acquire_release_from_snapshot_with(blobs, tenant, snapshot, None).await?;
-	persist_acquired_release_with(
-		blobs,
-		tx,
-		tenant,
-		snapshot.binding.scratch_space_id,
-		acquired,
-	)
-	.await
 }
 
 pub(super) async fn effective_work_with(

@@ -170,6 +170,14 @@ impl AccessTransaction {
 		self.transaction.is_some()
 	}
 
+	/// Whether this holds a transaction it may end itself: one lent by a
+	/// caller goes back to it.
+	fn owns(&self) -> bool {
+		self.transaction
+			.as_ref()
+			.is_some_and(|transaction| !transaction.is_lent())
+	}
+
 	/// Independent evidence is a prerequisite of any effect on a live owner.
 	/// A suspended authority has no business transaction left to invalidate.
 	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
@@ -1214,6 +1222,13 @@ impl Access {
 			home_tool_request: None,
 			environment: lease.environment.clone(),
 		}
+	}
+
+	/// Whether suspending this authority releases every transaction behind
+	/// it: it holds its own, not one lent by a caller or forked under a lease
+	/// that stays open.
+	pub(crate) fn owns_transaction(&self) -> bool {
+		!self.inherited_lease && self.tx.owns()
 	}
 
 	pub(crate) async fn resume_inherited(&mut self) -> Result<()> {

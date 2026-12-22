@@ -457,6 +457,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			rig.space,
 			new_task,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();

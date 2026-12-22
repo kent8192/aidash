@@ -2,10 +2,6 @@
 //! consumers: child and retry inheritance, Stowed reads, Fold, Stint Rebase,
 //! inspection and restore sizing. Each consumer applies its own patch
 //! semantics on top.
-#![allow(
-	dead_code,
-	reason = "the archive consumers move onto these readers only once every server materializes trees (ADR 0239 §2c, rollout)"
-)]
 use super::super::fold::{self, Files, UNSUPPORTED_KIND, cannot_represent};
 use super::derive::{LAYOUT_JSON, UPPER_JSON};
 use crate::{
@@ -31,8 +27,6 @@ pub(in super::super) struct ReadyTree {
 	pub upper_manifest: SpaceBaseVersion,
 	pub effective_work: SpaceBaseVersion,
 	pub inherited_layout: SpaceBaseVersion,
-	pub retained_bytes: u64,
-	pub restore_bytes: u64,
 }
 
 /// Where a checkpoint's tree is, for a consumer deciding what to do.
@@ -43,7 +37,7 @@ pub(in super::super) enum TreeStatus {
 	/// Being built; the consumer waits.
 	Pending,
 	/// The Tenant's storage cannot hold it now; the consumer waits.
-	QuotaBlocked(Option<MaterializationError>),
+	QuotaBlocked,
 	/// It will never be built: a terminal failure distinct from pending.
 	Failed(MaterializationError),
 	Ready(ReadyTree),
@@ -80,14 +74,16 @@ pub(in super::super) async fn tree_of(
 	Ok(Some(match state {
 		MaterializationState::NotRequested => TreeStatus::NotRequested,
 		MaterializationState::Pending => TreeStatus::Pending,
-		MaterializationState::QuotaBlocked => TreeStatus::QuotaBlocked(error),
+		MaterializationState::QuotaBlocked => TreeStatus::QuotaBlocked,
 		MaterializationState::Failed => {
 			TreeStatus::Failed(error.ok_or_else(|| {
 				Error::Invalid("a failed materialization records no error".into())
 			})?)
 		}
 		MaterializationState::Ready => {
-			let (Some(upper), Some(work), Some(layout), Some(retained), Some(restore)) = (
+			// A ready tree records its verified restore footprint too; restore
+			// sizing reads it from the row.
+			let (Some(upper), Some(work), Some(layout), Some(_), Some(_)) = (
 				row.output_upper_manifest_version_id,
 				row.output_effective_work_version_id,
 				row.output_inherited_layout_version_id,
@@ -103,8 +99,6 @@ pub(in super::super) async fn tree_of(
 				upper_manifest: version(&mut *tx, upper).await?,
 				effective_work: version(&mut *tx, work).await?,
 				inherited_layout: version(&mut *tx, layout).await?,
-				retained_bytes: u64::try_from(retained).unwrap_or_default(),
-				restore_bytes: u64::try_from(restore).unwrap_or_default(),
 			})
 		}
 	}))

@@ -95,12 +95,59 @@ impl RetryFixture {
 		self.store.task(&self.scope, task.id).await.unwrap()
 	}
 
+	/// The Run that works on `task`, which its completion is published by.
+	async fn run(&self, task: &Task) -> Uuid {
+		let id = Uuid::new_v4();
+		let pending = aidash_domain::run_state::encode(
+			&aidash_domain::run_state::RunState::ToolCall(Box::default()),
+			&Default::default(),
+		)
+		.unwrap();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table("task_executions")
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.values_panic([
+					Expr::value(id),
+					Expr::value("acme"),
+					Expr::value(task.id),
+					Expr::value(self.thread.id),
+					Expr::value(self.thread.node.as_str()),
+					Expr::value(format!("{}/{}", self.store.deployment, self.thread.node)),
+					Expr::value("agent"),
+					Expr::value("1"),
+					Expr::value("TOOL_CALL"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		id
+	}
+
 	async fn complete(&self, task: &Task) -> String {
 		let key = format!("complete-{}", task.id);
 		let mut verdict = None;
 		let mut publication = crate::apps::execution::repositories::store::Publication::default();
 		if let Some(goal) = &task.goal {
-			let run_id = Uuid::new_v4();
+			let run_id = self.run(task).await;
 			let judgment = aidash_domain::goal::Judgment {
 				verdict: aidash_domain::goal::Verdict::Met,
 				reason: "Goal met".into(),

@@ -2123,10 +2123,10 @@ pub(crate) fn scoped_media<'a>(
 pub(crate) fn selected_media<'a>(
 	store: &'a Store,
 	run: &'a aidash_domain::Run,
-	access: Arc<tokio::sync::RwLock<crate::authorization::access::Access>>,
+	authority: crate::apps::identity::services::execution::WorkerAuthority,
 	home: Option<crate::federation::Home>,
 ) -> crate::apps::workspaces::repositories::media::SelectedMedia<'a> {
-	crate::apps::workspaces::repositories::media::SelectedMedia::new(store, run, access, home)
+	crate::apps::workspaces::repositories::media::SelectedMedia::new(store, run, authority, home)
 }
 
 /// Current builtin and plugin authority borrows the same worker Access object.
@@ -2256,12 +2256,14 @@ pub(crate) fn operation_admission_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 	run: &'a crate::domain::Run,
 	area: &'a mut crate::capabilities::contracts::Area,
+	outside: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
 ) -> crate::apps::execution::repositories::capabilities::Admission<'a> {
 	crate::apps::execution::repositories::capabilities::Admission {
 		store,
 		access,
 		run,
 		area,
+		outside,
 	}
 }
 
@@ -2594,6 +2596,7 @@ pub(crate) fn file_scope<'a>(
 		run,
 		draw: None,
 		drawn: None,
+		outside: None,
 	}
 }
 

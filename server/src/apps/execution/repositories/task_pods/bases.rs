@@ -232,6 +232,74 @@ async fn record_version(
 	Ok(version)
 }
 
+/// Record a finished, non-current version of `space` whose manifest and
+/// member blobs the caller promoted or pinned in this transaction. A row with
+/// the same digest is reused; one a Checkpoint Tree is still constructing is
+/// completed here, as [`version_with`] completes it, and its Materializer
+/// then adopts the finished row.
+pub(super) async fn record_prepared(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	digest: Digest,
+	bytes: u64,
+	members: BTreeSet<String>,
+) -> Result<SpaceBaseVersion> {
+	let hash = digest.to_string();
+	let size = i64::try_from(bytes)
+		.map_err(|_| Error::Invalid("Space Base manifest size overflow".into()))?;
+	crate::database::native::query(
+		&Query::insert()
+			.into_table("execution_space_base_versions")
+			.columns([
+				"id",
+				"tenant",
+				"scratch_space_id",
+				"digest",
+				"manifest_bytes",
+				"is_current",
+				"created_at",
+			])
+			.values(vec![
+				Uuid::new_v4().into(),
+				tenant.to_owned().into(),
+				space.into(),
+				hash.clone().into(),
+				size.into(),
+				false.into(),
+				chrono::Utc::now().into(),
+			])
+			.map_err(Error::Invalid)?
+			.on_conflict(
+				reinhardt::query::OnConflict::columns(["tenant", "scratch_space_id", "digest"])
+					.do_nothing()
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	let mut row = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_digest().eq(hash))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		// Collected between the insert and the read: try again.
+		.ok_or(Error::TransactionPending)?;
+	insert_members(tx, tenant, space, &row, members).await?;
+	if row.constructing_for.is_some() {
+		row.constructing_for = None;
+		SpaceBaseVersion::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(row)
+}
+
 /// Records each member once. A version under construction may already hold
 /// some of them, and `(version_id, digest)` is unique.
 pub(super) async fn insert_members(

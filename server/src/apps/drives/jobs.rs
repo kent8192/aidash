@@ -106,13 +106,16 @@ pub(super) async fn publish(
 		let value = status_value(&mut access, &existing).await;
 		return access.finish(value).await;
 	}
+	// Placement releases the transaction (ADR 0239 §4), so what is read for
+	// the job below is read under the one it rejoined. Phase 3 checks the
+	// Drive and the grant again.
+	let context = pod(store, &mut access, &run.metadata()).await?;
 	let requester = requester(access.tx.as_mut(), &tenant, run.task_id, &grant.person).await?;
 	let default_destination = if input.destination.trim_matches('/').is_empty() {
 		byproducts_destination(&mut access, run, &grant.person).await?
 	} else {
 		None
 	};
-	let context = pod(store, &mut access, &run.metadata()).await?;
 	access.finish(Ok(())).await?;
 
 	let selected = manifest(&context, &input.sources).await?;
@@ -940,8 +943,11 @@ async fn execute(store: &Store, owner: &mut Claim<'_>) -> Result<Value> {
 		return access.finish(result).await;
 	}
 	let admission = async {
-		let staging = Staging::admit(store, &run, &mut access).await?;
 		let context = pod(store, &mut access, &run.metadata()).await?;
+		// Placement released the transaction (ADR 0239 §4): admit the job
+		// again under the one it rejoined before staging it.
+		authorize(&mut access, &run, job).await?;
+		let staging = Staging::admit(store, &run, &mut access).await?;
 		Ok((staging, context))
 	}
 	.await;

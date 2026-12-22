@@ -362,6 +362,24 @@ pub(crate) async fn record_checkpoint(
 	Ok(CapacityWait { since, reason })
 }
 
+/// The checkpoint `task`'s current checkpoint wait pinned on its first wait,
+/// if any. Inheritance stays on it while it is still saved or being captured,
+/// so a parent that keeps saving newer checkpoints cannot starve the waiter
+/// (ADR 0239 §2c).
+pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
+	Ok(crate::database::native::query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column("checkpoint_id")
+			.from("execution_task_capacity_waits")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.and_where(Expr::col("category").eq(CHECKPOINT_CATEGORY))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten())
+}
+
 /// Whether the checkpoint `task` pinned is still on its way: its capture is
 /// outstanding, or it is saved and its Checkpoint Tree is being built. Such a
 /// wait ends on progress, not on the capacity deadline (ADR 0239 §3c); an

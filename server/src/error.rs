@@ -37,6 +37,28 @@ impl CredentialReason {
 	}
 }
 
+/// Scratch Space work handed back in [`Error::OutsideTransaction`] for the
+/// owner of the transaction it could not run under (ADR 0239 §4). Opaque
+/// outside the crate, which alone runs the work.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct HandedBack(Box<crate::apps::execution::repositories::operations::pods::OutsideWork>);
+
+impl HandedBack {
+	pub(crate) fn new(
+		work: crate::apps::execution::repositories::operations::pods::OutsideWork,
+	) -> Self {
+		Self(Box::new(work))
+	}
+
+	/// The work, for the transaction's owner to run.
+	pub(crate) fn into_work(
+		self,
+	) -> Box<crate::apps::execution::repositories::operations::pods::OutsideWork> {
+		self.0
+	}
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
 	#[error(transparent)]
@@ -129,6 +151,12 @@ pub enum Error {
 	ProviderThrottle(aidash_application::recovery::ProviderThrottle),
 	#[error(transparent)]
 	PodOutage(aidash_application::ports::capabilities::execution_pod::PodOutage),
+	/// Scratch Space work the caller must run with its transaction released,
+	/// then call again with the result (ADR 0239 §4). Every owner of an
+	/// authority transaction that reaches a Task Pod or a saved tree handles
+	/// it; one that reaches a response is a bug.
+	#[error(transparent)]
+	OutsideTransaction(HandedBack),
 	#[error(transparent)]
 	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
 	#[error(transparent)]
@@ -330,6 +358,16 @@ impl Error {
 				StatusCode::from_u16(throttle.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
 				self.to_string(),
 			),
+			Self::OutsideTransaction(work) => {
+				tracing::error!(
+					?work,
+					"Scratch Space work that must run outside its transaction reached a response"
+				);
+				(
+					StatusCode::INTERNAL_SERVER_ERROR,
+					"operation failed; see server logs".into(),
+				)
+			}
 			Self::DependencyWait(_)
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
@@ -925,6 +963,9 @@ impl From<aidash_application::Error> for Error {
 			{
 				Self::PodOutage(*error.downcast().expect("checked PodOutage type"))
 			}
+			ApplicationError::Port(error) if error.is::<HandedBack>() => {
+				Self::OutsideTransaction(*error.downcast().expect("checked HandedBack type"))
+			}
 			ApplicationError::Port(error)
 				if error
 					.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>(
@@ -1078,6 +1119,7 @@ impl From<Error> for aidash_application::Error {
 			Error::ProviderThrottle(error) => Self::Port(Box::new(error)),
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
+			Error::OutsideTransaction(work) => Self::Port(Box::new(work)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
 			Error::ReadTimeout(message) => Self::Unavailable(message),
 			Error::McpListing(error) => error.into(),

@@ -344,7 +344,7 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 	.await;
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Recovering);
 
-	outbox::run(&rig.store).await.unwrap();
+	rig.settle_outbox(layer).await;
 	rig.end_task(task).await;
 	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
 		.await;

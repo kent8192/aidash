@@ -8,6 +8,7 @@
 //! held, and a second short transaction checks the Run and the disclosure
 //! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
+use crate::apps::execution::repositories::operations::pods::OutsideDone;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
@@ -56,12 +57,19 @@ enum Admission {
 	Answer(Value),
 }
 
-pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) -> Result<Value> {
+pub(super) async fn copy(
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Copy,
+	placed: Option<OutsideDone>,
+) -> Result<Value> {
 	let mut phases = Phases {
 		store,
 		access: Some(access),
 		run,
 		input,
+		placed,
 		tenant: String::new(),
 	};
 	three_phases(&mut phases).await
@@ -131,6 +139,8 @@ struct Phases<'a> {
 	access: Option<Access>,
 	run: &'a Run,
 	input: Copy,
+	/// The Task Pod the lease's owner placed for this copy, if it has.
+	placed: Option<OutsideDone>,
 	tenant: String,
 }
 
@@ -140,7 +150,16 @@ impl CopyPhases for Phases<'_> {
 	type Reader = aidash_application::ports::blob_store::BlobReader;
 	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
 		let mut access = self.access.take().ok_or(Error::Forbidden)?;
-		let admitted = match admit(self.store, &mut access, self.run, &self.input, true).await {
+		let admitted = match admit(
+			self.store,
+			&mut access,
+			self.run,
+			&self.input,
+			self.placed.as_ref(),
+			true,
+		)
+		.await
+		{
 			Ok(Admission::Copy(admitted)) => admitted,
 			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
 			Err(error) => return access.finish(Err(error)).await,
@@ -182,6 +201,7 @@ impl CopyPhases for Phases<'_> {
 			&self.tenant,
 			self.run,
 			&self.input,
+			self.placed.as_ref(),
 			admitted,
 			written,
 		)
@@ -199,6 +219,7 @@ async fn finish(
 	tenant: &str,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
 ) -> Result<Value> {
@@ -210,7 +231,7 @@ async fn finish(
 	)
 	.await?
 	.ok_or(Error::Forbidden)?;
-	let result = complete(store, &mut access, &current, input, copied, written).await;
+	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
 	access.finish(result).await
 }
 
@@ -236,6 +257,7 @@ async fn admit(
 	access: &mut Access,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	check_storage_hold: bool,
 ) -> Result<Admission> {
 	use crate::apps::{
@@ -267,10 +289,14 @@ async fn admit(
 		}
 		return Err(Error::NotFound("Drive file not found".into()));
 	};
-	// A copy can be the Task's first Pod use, so it places the Task Pod.
-	let pod = pods::tool_context(store, access, &metadata)
-		.await?
-		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+	// A copy can be the Task's first Pod use, so it places the Task Pod, with
+	// no transaction open: the first pass hands the placement to the lease's
+	// owner and the next checks what it placed.
+	let pod = pods::context_under_lease(store, access, &metadata, placed, |_, _| {
+		aidash_application::Error::Forbidden
+	})
+	.await?
+	.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
@@ -348,11 +374,12 @@ async fn complete(
 	access: &mut Access,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input, false).await? {
+	let now = match admit(store, access, run, input, placed, false).await? {
 		Admission::Copy(now) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

@@ -185,12 +185,6 @@ impl Snapshot {
 		self.archive().await?.members().await
 	}
 
-	/// The members a volume reclamation reads. The Runner streams the
-	/// archive from the volume itself, so it is always local.
-	pub async fn members_for_release(&self) -> Result<BTreeMap<String, Member>> {
-		self.members().await
-	}
-
 	/// The Layer's upper as the Runner streams it in the checkpoint answer
 	/// (#1731), or its saved copy: the Runner stages no copy, so the server
 	/// spools the archive once and reads members from the spool.
@@ -216,11 +210,6 @@ impl Snapshot {
 				}
 			})
 			.await
-	}
-
-	/// The spooled archive, shared with whoever keeps it past this Snapshot.
-	pub async fn spool(&self) -> Result<VerifiedSpool> {
-		Ok(self.archive().await?.clone())
 	}
 
 	/// The digest of one file member's range.
