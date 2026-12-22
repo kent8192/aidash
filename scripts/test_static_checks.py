@@ -1822,7 +1822,7 @@ pub enum Offering {
 """,
         static_checks.AGENT_BINDINGS_RUST: f"pub const DEFAULT_TOOLS: &[&str] = &[\n  {TOOLS}];\n",
         static_checks.AGENT_BINDINGS_UI: f"export const defaults = [\n  {TOOLS}];\n",
-        "web/src/openrouter-model-picker.tsx": '<NativeSelect name="wire_api" defaultValue="chat">\n',
+        "web/src/openrouter-model-picker.tsx": '<NativeSelect name="wire_api" defaultValue="">\n',
         "web/src/fields.tsx": """\
 <NativeSelect name="source_query" defaultValue="">
   <option value="accepted-inputs-first@1">accepted-inputs-first@1</option>
@@ -1856,7 +1856,7 @@ const first = query === "accepted-inputs-first@1";
             (fields, "const first", 'const refresh = "revision-bound@1";\nconst first', 'hardcoded "revision-bound@1"'),
             (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
             (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
-            (picker, '"chat"', '""', "delete its POLICY_EXCEPTIONS entry (#2138)"),
+            (picker, 'defaultValue=""', 'defaultValue="chat"', 'wire_api defaults to "chat"'),
             (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
         ):
             with self.subTest(message):
