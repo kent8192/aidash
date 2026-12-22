@@ -496,9 +496,8 @@ impl ModelConfig {
 			return None;
 		}
 		let audio = self.modalities.iter().any(|kind| kind == "audio");
-		let at_parity = RESPONSES_FAMILIES
-			.iter()
-			.find(|family| self.model_id.starts_with(family.prefix))
+		let at_parity = self
+			.responses_family()
 			.is_some_and(|family| family.audio || !audio);
 		let approved_for_chat = self
 			.media_routes
@@ -595,16 +594,25 @@ impl ModelConfig {
 	}
 
 	/// Whether a new definition of this model declares `explicit` when it names
-	/// no Cache Mode: an OpenRouter route on an allowlisted slug, over either
-	/// wire API (ADR 0251). A keyless endpoint may be anything, so it keeps the
-	/// omitted default (ADR 0115).
+	/// no Cache Mode: an OpenRouter route on an allowlisted slug, over Chat, or
+	/// over Responses for a family probed there. Any other Responses definition
+	/// may declare `explicit` but never gets it by default (ADR 0251). A keyless
+	/// endpoint may be anything, so it keeps the omitted default (ADR 0115).
 	pub fn explicit_cache_by_default(&self) -> bool {
 		self.provider == "openrouter"
 			&& self.endpoint.starts_with("https://openrouter.ai/")
 			&& !self.uses_plan_connection()
+			&& (self.wire_api != Some(WireApi::Responses) || self.responses_family().is_some())
 			&& EXPLICIT_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))
+	}
+
+	/// The probed Responses family of this model, if any.
+	fn responses_family(&self) -> Option<&'static ResponsesFamily> {
+		RESPONSES_FAMILIES
+			.iter()
+			.find(|family| self.model_id.starts_with(family.prefix))
 	}
 
 	/// A bounded `family` label for the token counters. A model ID is Tenant

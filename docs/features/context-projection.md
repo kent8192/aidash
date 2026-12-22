@@ -150,7 +150,7 @@ A model version declares its route's behaviour with `cache_mode`:
 | `automatic`       | The route caches matching prefixes without request markers.                                      |
 | `explicit`        | The route caches up to breakpoints in the request. Accepted only for the IDs in the table below. |
 
-Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over either wire API. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
+Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over the Chat API, or over the Responses API for a model family that was probed there. Any other model that names `wire_api: responses` gets breakpoints only when it declares `cache_mode: explicit` itself. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
 
 | Model IDs                                  | What a request sends                                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
