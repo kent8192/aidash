@@ -194,6 +194,15 @@ fn within(limit: Option<Duration>) -> Option<Duration> {
 	}
 }
 
+/// Refuse a COMMIT that a settlement attempt has no time left to wait for. The
+/// caller rolls back, so the attempt is known not to have been committed.
+pub(super) fn time_to_commit() -> DriverResult<()> {
+	match super::leased_settlement::active() {
+		Some(deadline) if deadline.remaining().as_millis() == 0 => Err(unanswered()),
+		_ => Ok(()),
+	}
+}
+
 fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowStream<'a> {
 	Box::pin(futures_util::stream::unfold(
 		Some(stream),
@@ -908,14 +917,19 @@ impl TransactionExecutor for BoundedTransaction {
 		if self.unanswered {
 			return Err(unanswered());
 		}
-		bounded(self.deadline, self.inner.commit()).await
+		// Once sent, a COMMIT without an answer may have taken effect.
+		// `Publication::committed` reports it as unknown, never as retryable.
+		bounded(within(self.deadline), self.inner.commit()).await
 	}
 	async fn rollback(self: Box<Self>) -> DriverResult<()> {
-		// The server rolls back on its own once the connection is gone.
-		if self.unanswered {
+		let limit = within(self.deadline);
+		// The server rolls back on its own once the connection is gone. Without
+		// time to wait, dropping the transaction sends the ROLLBACK, and the
+		// pool takes the connection back only after its answer ([`RELEASE_LIMIT`]).
+		if self.unanswered || limit.is_some_and(|limit| limit.is_zero()) {
 			return Ok(());
 		}
-		bounded(self.deadline, self.inner.rollback()).await
+		bounded(limit, self.inner.rollback()).await
 	}
 	async fn savepoint(&mut self, name: &str) -> DriverResult<()> {
 		Self::call(

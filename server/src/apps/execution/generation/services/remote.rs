@@ -6,7 +6,10 @@ pub(crate) mod protocol;
 use crate::{
 	Result,
 	authorization::access::Access,
-	database::retry::{Bounded, transient_bounded},
+	database::{
+		leased_settlement::{SettlementError, SettlementPolicy, retry_settlement},
+		retry::Bounded,
+	},
 	store::Store,
 };
 pub use aidash_domain::generation::remote::Ancestor;
@@ -21,12 +24,17 @@ pub(crate) async fn lineage(access: &mut Access, node: &str) -> Result<Vec<Ances
 	.await
 	.map_err(Into::into)
 }
-/// How long a reservation waits out other attempts on the same budget.
-const RESERVATION_RETRY: Bounded = Bounded {
-	max_attempts: 8,
-	first: Duration::from_millis(25),
-	cap: Duration::from_millis(250),
-	budget: Duration::from_secs(5),
+/// How long a reservation waits out other attempts on the same budget. The
+/// budget covers every step: connection, INSERT, locks and COMMIT.
+const RESERVATION_POLICY: SettlementPolicy = SettlementPolicy {
+	retry: Bounded {
+		max_attempts: 8,
+		first: Duration::from_millis(25),
+		cap: Duration::from_millis(250),
+		budget: Duration::from_secs(5),
+	},
+	lock_reserve: Duration::from_millis(250),
+	max_lock_timeout: Duration::from_secs(2),
 };
 
 /// Reserve in a transaction of its own. That transaction holds the attempt before
@@ -43,9 +51,9 @@ pub(crate) async fn reserve(
 	let repository = &crate::bootstrap::generation_reservation_repository(store, tenancy);
 	// Attempts run one after another; the mutex only lends `access` to each.
 	let access = &tokio::sync::Mutex::new(access);
-	transient_bounded(
+	retry_settlement(
 		"generation_reservation",
-		RESERVATION_RETRY,
+		RESERVATION_POLICY,
 		|_| async move {
 			let mut access = access.lock().await;
 			aidash_application::generation::reservation::reserve(
@@ -58,6 +66,7 @@ pub(crate) async fn reserve(
 		},
 	)
 	.await
+	.map_err(SettlementError::into_error)
 }
 /// Called only by the bound dispatcher's authenticated finalization path.
 pub(crate) async fn finalize(store: &Store, usage: &Usage, result: &Finalization) -> Result<()> {

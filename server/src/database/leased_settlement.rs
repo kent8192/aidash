@@ -728,9 +728,10 @@ tokio::task_local! {
 
 /// The deadline of the settlement attempt this task is running, if any. The
 /// database layer applies it to every connection wait and statement of the
-/// attempt and to the lock waits of each transaction it opens, so an attempt
-/// cannot outlive its budget in a step that was not given the deadline (#2016).
-/// A COMMIT that has started is not cut short: its outcome would be unknown.
+/// attempt, to the lock waits of each transaction it opens and to its COMMIT and
+/// ROLLBACK, so an attempt cannot outlive its budget in a step that was not given
+/// the deadline (#2016). A COMMIT is not sent once the time is over; one that was
+/// sent and not answered in time has an unknown outcome (`08007`).
 pub(crate) fn active() -> Option<SettlementDeadline> {
 	ACTIVE.try_with(|deadline| *deadline).ok()
 }

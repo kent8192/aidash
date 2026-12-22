@@ -84,3 +84,104 @@ fn only_pool_acquire_timeout_returns_the_named_busy_refusal(
 		assert!(message.contains("16 connections"));
 	}
 }
+
+/// A transaction whose COMMIT takes effect at once and is answered late.
+struct SlowCommit {
+	reply: Duration,
+	sent: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl TransactionExecutor for SlowCommit {
+	async fn execute(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<QueryResult> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_one(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Row> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_all(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Vec<Row>> {
+		unreachable!("no statement is sent")
+	}
+	async fn fetch_optional(&mut self, _: &str, _: Vec<QueryValue>) -> DriverResult<Option<Row>> {
+		unreachable!("no statement is sent")
+	}
+	async fn commit(self: Box<Self>) -> DriverResult<()> {
+		self.sent.fetch_add(1, Ordering::Relaxed);
+		tokio::time::sleep(self.reply).await;
+		Ok(())
+	}
+	async fn rollback(self: Box<Self>) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn release_savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+	async fn rollback_to_savepoint(&mut self, _: &str) -> DriverResult<()> {
+		Ok(())
+	}
+}
+
+fn slow_commit(reply: Duration, sent: &Arc<AtomicUsize>) -> Box<BoundedTransaction> {
+	Box::new(BoundedTransaction {
+		inner: Box::new(SlowCommit {
+			reply,
+			sent: sent.clone(),
+		}),
+		deadline: Some(Duration::from_secs(330)),
+		unanswered: false,
+		_permit: Admission {
+			active: Arc::new(AtomicUsize::new(1)),
+			_permit: None,
+		},
+	})
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_late_commit_reply_ends_the_settlement_with_an_unknown_outcome() {
+	use crate::apps::execution::models::event_records::publication::Publication;
+	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
+	// Arrange
+	let sent = Arc::new(AtomicUsize::new(0));
+	let started = tokio::time::Instant::now();
+	// Act
+	let result = retry_settlement("late_commit", DEFAULT_POLICY, |_| {
+		let tx = slow_commit(Duration::from_secs(1), &sent);
+		async move { crate::Result::Ok(Publication::default().committed(tx.commit().await)?) }
+	})
+	.await;
+	// Assert: the budget ended the wait, and the COMMIT was not repeated.
+	assert_eq!(started.elapsed(), DEFAULT_POLICY.retry.budget);
+	assert!(
+		matches!(result, Err(SettlementError::AmbiguousCommit { .. })),
+		"{result:?}"
+	);
+	assert_eq!(sent.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_settlement_without_time_left_does_not_send_its_commit() {
+	use crate::database::leased_settlement::{DEFAULT_POLICY, SettlementError, retry_settlement};
+	// Arrange
+	let sent = Arc::new(AtomicUsize::new(0));
+	// Act
+	let result = retry_settlement("no_time_to_commit", DEFAULT_POLICY, |deadline| {
+		let tx: Box<dyn TransactionExecutor> =
+			Box::new(Remembering::new(slow_commit(Duration::ZERO, &sent)));
+		async move {
+			tokio::time::sleep(deadline.remaining()).await;
+			crate::Result::Ok(tx.commit().await?)
+		}
+	})
+	.await;
+	// Assert: nothing was committed, so the work may be tried again later.
+	assert!(
+		matches!(result, Err(SettlementError::RetryExhausted { .. })),
+		"{result:?}"
+	);
+	assert_eq!(sent.load(Ordering::Relaxed), 0);
+}

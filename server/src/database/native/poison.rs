@@ -238,12 +238,13 @@ impl Remembering {
 	/// The only remaining owner action after successful preparation. Keep the
 	/// same borrowed connection through publication and the terminal reply.
 	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
-		// Connectionless savepoint probes have no PostgreSQL session.
-		let Some(started) = self.publication_started else {
-			return self.inner.commit().await;
-		};
 		let mut publication = Publication::default();
-		if let Err(cause) = publication.flush(self.as_mut(), started).await {
+		let staged = match self.publication_started {
+			Some(started) => publication.flush(self.as_mut(), started).await,
+			// Connectionless savepoint probes have no PostgreSQL session.
+			None => Ok(()),
+		};
+		if let Err(cause) = staged.and_then(|()| crate::database::limits::time_to_commit()) {
 			let rollback = self.inner.rollback().await;
 			publication.aborted(&cause, rollback.is_ok());
 			if let Err(error) = rollback {
