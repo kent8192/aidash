@@ -988,6 +988,154 @@ fn aliases_require_distinct_nonempty_bounded_source_names() {
 	assert!(content.validate(&bounds()).is_err());
 }
 
+fn raw_entity(name: &str, category: &str, aliases: &[&str]) -> RawEntity {
+	RawEntity {
+		name: name.into(),
+		category: category.into(),
+		aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+	}
+}
+
+fn entity(name: &str, category: &str, aliases: &[&str]) -> Entity {
+	Entity {
+		name: name.into(),
+		category: category.into(),
+		aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+	}
+}
+
+/// #2143: a redundant name is repaired instead of costing the fact. The first
+/// spelling is kept, and distinct entities stay apart even with equal keys.
+#[rstest::rstest]
+#[case::alias_equal_to_name(
+	vec![raw_entity("Kestrel", "device", &["Kestrel"])],
+	vec![entity("Kestrel", "device", &[])],
+	EntityCanonicalizationCounts { deduped_aliases: 1, ..Default::default() }
+)]
+#[case::case_and_whitespace_variants(
+	vec![raw_entity(" Acme  Corp ", " data\tcenter ", &["ACME corp", "Acme\n Inc", "acme inc", "アクメ"])],
+	vec![entity("Acme Corp", "data center", &["Acme Inc", "アクメ"])],
+	EntityCanonicalizationCounts { deduped_aliases: 2, ..Default::default() }
+)]
+#[case::blank_aliases(
+	vec![raw_entity("Kestrel", "device", &["", " \t\u{3000}", "K-1"])],
+	vec![entity("Kestrel", "device", &["K-1"])],
+	EntityCanonicalizationCounts { dropped_empty_aliases: 2, ..Default::default() }
+)]
+#[case::blank_name_or_category(
+	vec![raw_entity(" ", "device", &["K-1"]), raw_entity("Kestrel", "", &[]), raw_entity("Rook", "device", &[])],
+	vec![entity("Rook", "device", &[])],
+	EntityCanonicalizationCounts { dropped_empty_entities: 2, ..Default::default() }
+)]
+#[case::aliases_are_deduplicated_before_the_bound(
+	vec![raw_entity("n", "c", &["N", "a", "A", "b", "", "d"])],
+	vec![entity("n", "c", &["a", "b"])],
+	EntityCanonicalizationCounts { deduped_aliases: 2, dropped_empty_aliases: 1, truncated_aliases: 1, ..Default::default() }
+)]
+#[case::blank_entities_do_not_use_up_the_bound(
+	vec![raw_entity("", "c", &[]), raw_entity("1", "c", &[]), raw_entity("2", "c", &[]), raw_entity("3", "c", &[])],
+	vec![entity("1", "c", &[]), entity("2", "c", &[])],
+	EntityCanonicalizationCounts { dropped_empty_entities: 1, truncated_entities: 1, ..Default::default() }
+)]
+#[case::equal_entities_are_not_merged(
+	vec![raw_entity("Kestrel", "device", &["K-1"]), raw_entity("kestrel", "device", &["K-2"])],
+	vec![entity("Kestrel", "device", &["K-1"]), entity("kestrel", "device", &["K-2"])],
+	EntityCanonicalizationCounts::default()
+)]
+fn extracted_entities_are_canonicalized_within_each_entity(
+	#[case] raw: Vec<RawEntity>,
+	#[case] expected: Vec<Entity>,
+	#[case] expected_counts: EntityCanonicalizationCounts,
+) {
+	let mut limits = bounds();
+	limits.max_entities = 2;
+
+	let (entities, counts) = Entity::canonicalize_batch(raw, limits.max_entities);
+
+	assert_eq!(entities, expected);
+	assert_eq!(counts, expected_counts);
+	assert_eq!(
+		counts.is_empty(),
+		expected_counts == EntityCanonicalizationCounts::default()
+	);
+	assert_eq!(
+		counts.has_truncation(),
+		counts.truncated_entities + counts.truncated_aliases > 0
+	);
+	// Canonical entities always satisfy the stored-content rules.
+	let mut content = unit(1).content;
+	content.entities = entities;
+	content.validate(&limits).unwrap();
+}
+
+#[test]
+fn an_extracted_fact_survives_repairable_entities() {
+	let mut fact = extracted("Kestrel is a device", vec![0]);
+	fact.entities = vec![
+		raw_entity("Kestrel", "device", &[" kestrel ", ""]),
+		raw_entity("", "device", &[]),
+	];
+	let mut second = extracted("Rook is a device", vec![0]);
+	second.entities = vec![raw_entity("Rook", "device", &["ROOK"])];
+	let admitted = extraction::Extraction {
+		facts: vec![fact, second],
+		causal: vec![],
+	}
+	.admit(&[journal_proof()], &bounds())
+	.unwrap();
+
+	assert!(admitted.dropped.is_empty());
+	assert_eq!(
+		admitted
+			.facts
+			.iter()
+			.map(|fact| fact.entities.clone())
+			.collect::<Vec<_>>(),
+		[
+			vec![entity("Kestrel", "device", &[])],
+			vec![entity("Rook", "device", &[])]
+		]
+	);
+	assert_eq!(
+		admitted.canonicalization,
+		EntityCanonicalizationCounts {
+			dropped_empty_entities: 1,
+			dropped_empty_aliases: 1,
+			deduped_aliases: 2,
+			..Default::default()
+		}
+	);
+}
+
+/// Saved model attempts hold entities in this format, so it must not change.
+#[test]
+fn raw_entities_keep_the_stored_entity_wire_format() {
+	let omitted = serde_json::json!({"name":"Kestrel","category":"device"});
+	let raw: RawEntity = serde_json::from_value(omitted.clone()).unwrap();
+	assert_eq!(raw, raw_entity("Kestrel", "device", &[]));
+	let written = serde_json::to_value(&raw).unwrap();
+	assert_eq!(
+		written,
+		serde_json::json!({"name":"Kestrel","category":"device","aliases":[]})
+	);
+	assert_eq!(
+		written,
+		serde_json::to_value(serde_json::from_value::<Entity>(omitted).unwrap()).unwrap()
+	);
+	let unnormalized = serde_json::json!({"name":" K ","category":"","aliases":["k",""," K "]});
+	assert_eq!(
+		serde_json::to_value(serde_json::from_value::<RawEntity>(unnormalized.clone()).unwrap())
+			.unwrap(),
+		unnormalized
+	);
+	assert!(
+		serde_json::from_value::<RawEntity>(
+			serde_json::json!({"name":"K","category":"device","kind":"x"})
+		)
+		.is_err()
+	);
+}
+
 #[test]
 fn semantic_graph_admission_bounds_vector_work_before_scoring() {
 	let mut limits = bounds();

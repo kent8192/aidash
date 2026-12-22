@@ -411,33 +411,117 @@ pub struct Entity {
 	#[serde(default)]
 	pub aliases: Vec<String>,
 }
+
+/// An [`Entity`] as an extraction model writes it. Its names may repeat or be
+/// blank, which stored content forbids; [`Entity::canonicalize_batch`] turns
+/// it into stored entities. The wire format is that of [`Entity`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawEntity {
+	pub name: String,
+	pub category: String,
+	#[serde(default)]
+	pub aliases: Vec<String>,
+}
+
+/// What canonicalization changed, as counts only: names are Tenant memory and
+/// must not reach a log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntityCanonicalizationCounts {
+	/// Entities without a name or category.
+	pub dropped_empty_entities: usize,
+	pub dropped_empty_aliases: usize,
+	/// Aliases equal to the entity's name or to an earlier alias.
+	pub deduped_aliases: usize,
+	/// Entities and aliases beyond the declared bound.
+	pub truncated_entities: usize,
+	pub truncated_aliases: usize,
+}
+impl EntityCanonicalizationCounts {
+	pub fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+	/// Whether a usable name was lost to a bound, not only a redundant one.
+	pub fn has_truncation(&self) -> bool {
+		self.truncated_entities > 0 || self.truncated_aliases > 0
+	}
+	pub fn merge(&mut self, other: Self) {
+		self.dropped_empty_entities += other.dropped_empty_entities;
+		self.dropped_empty_aliases += other.dropped_empty_aliases;
+		self.deduped_aliases += other.deduped_aliases;
+		self.truncated_entities += other.truncated_entities;
+		self.truncated_aliases += other.truncated_aliases;
+	}
+}
+
+fn collapse_whitespace(text: &str) -> String {
+	text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl Entity {
 	/// Unicode letters are retained; equality does not depend on an English tokenizer.
-	pub fn key(&self) -> String {
+	fn normalized_name(name: &str) -> String {
+		collapse_whitespace(name).to_lowercase()
+	}
+	fn key_of(&self, name: &str) -> String {
 		format!(
 			"{}:{}",
 			self.category.trim().to_lowercase(),
-			self.name
-				.split_whitespace()
-				.collect::<Vec<_>>()
-				.join(" ")
-				.to_lowercase()
+			Self::normalized_name(name)
 		)
+	}
+	pub fn key(&self) -> String {
+		self.key_of(&self.name)
 	}
 	pub fn keys(&self) -> std::collections::BTreeSet<String> {
 		std::iter::once(&self.name)
 			.chain(&self.aliases)
-			.map(|name| {
-				format!(
-					"{}:{}",
-					self.category.trim().to_lowercase(),
-					name.split_whitespace()
-						.collect::<Vec<_>>()
-						.join(" ")
-						.to_lowercase()
-				)
-			})
+			.map(|name| self.key_of(name))
 			.collect()
+	}
+
+	/// Repair the entities of one extracted fact so that redundant names do
+	/// not cost the fact (#2143). Whitespace is collapsed, blank entities and
+	/// aliases are skipped, and an alias that [`Self::keys`] cannot tell from
+	/// the name or an earlier alias is removed. Both bounds apply to what is
+	/// left. The first spelling is kept, and distinct entities are never merged.
+	pub fn canonicalize_batch(
+		raw: Vec<RawEntity>,
+		max_entities: usize,
+	) -> (Vec<Self>, EntityCanonicalizationCounts) {
+		let mut counts = EntityCanonicalizationCounts::default();
+		let mut entities = Vec::with_capacity(raw.len());
+		for entity in raw {
+			let name = collapse_whitespace(&entity.name);
+			let category = collapse_whitespace(&entity.category);
+			if name.is_empty() || category.is_empty() {
+				counts.dropped_empty_entities += 1;
+				continue;
+			}
+			// One entity has one category, so its keys differ only by name.
+			let mut seen = std::collections::BTreeSet::from([Self::normalized_name(&name)]);
+			let mut aliases = Vec::with_capacity(entity.aliases.len());
+			for alias in entity.aliases {
+				let alias = collapse_whitespace(&alias);
+				if alias.is_empty() {
+					counts.dropped_empty_aliases += 1;
+				} else if !seen.insert(Self::normalized_name(&alias)) {
+					counts.deduped_aliases += 1;
+				} else {
+					aliases.push(alias);
+				}
+			}
+			counts.truncated_aliases += aliases.len().saturating_sub(max_entities);
+			aliases.truncate(max_entities);
+			entities.push(Self {
+				name,
+				category,
+				aliases,
+			});
+		}
+		counts.truncated_entities += entities.len().saturating_sub(max_entities);
+		entities.truncate(max_entities);
+		(entities, counts)
 	}
 }
 

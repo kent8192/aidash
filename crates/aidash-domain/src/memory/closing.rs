@@ -3,7 +3,8 @@ use crate::context::{ContextEvent, HistoryEntry};
 use std::ops::RangeInclusive;
 
 use super::{
-	Bounds, Content, Entity, Evidence, Learning, TimeRange, Verification,
+	Bounds, Content, Entity, EntityCanonicalizationCounts, Evidence, Learning, RawEntity,
+	TimeRange, Verification,
 	extraction::{Dropped, ExtractedKind},
 	journal_coverage::Coverage,
 };
@@ -213,7 +214,7 @@ pub struct Fact {
 	pub kind: ExtractedKind,
 	pub learning: Learning,
 	pub occurred: Option<TimeRange>,
-	pub entities: Vec<Entity>,
+	pub entities: Vec<RawEntity>,
 	pub evidence: Vec<Citation>,
 }
 
@@ -227,7 +228,26 @@ pub struct Answer {
 pub struct Admitted {
 	pub facts: Vec<Content>,
 	pub dropped: Vec<Dropped>,
+	/// Entity repairs across the admitted facts.
+	pub canonicalization: EntityCanonicalizationCounts,
 	pub more: bool,
+}
+
+/// Cite each exact range once. Overlapping and adjacent ranges stay as the
+/// model cited them.
+fn journal_evidence(run: Uuid, citations: Vec<Citation>) -> Vec<Evidence> {
+	let mut evidence = Vec::with_capacity(citations.len());
+	for citation in citations {
+		let proof = Evidence::JournalRange {
+			run_id: run,
+			from_seq: citation.from_seq,
+			through_seq: citation.through_seq,
+		};
+		if !evidence.contains(&proof) {
+			evidence.push(proof);
+		}
+	}
+	evidence
 }
 
 impl Answer {
@@ -263,6 +283,7 @@ impl Answer {
 	pub fn admit(self, run: Uuid, ranges: &[RangeInclusive<u64>], bounds: &Bounds) -> Admitted {
 		let mut facts = Vec::new();
 		let mut dropped = Vec::new();
+		let mut canonicalization = EntityCanonicalizationCounts::default();
 		for (index, fact) in self.facts.into_iter().enumerate() {
 			let reason = if index >= Self::MAX_FACTS.min(bounds.max_units) {
 				"closing extraction fact bound"
@@ -274,6 +295,8 @@ impl Answer {
 			{
 				"closing extraction citation is outside retained eligible evidence"
 			} else {
+				let (entities, counts) =
+					Entity::canonicalize_batch(fact.entities, bounds.max_entities);
 				let content = Content {
 					mental_model: None,
 					text: fact.text,
@@ -281,19 +304,12 @@ impl Answer {
 					learning: fact.learning,
 					verification: Verification::Recorded,
 					occurred: fact.occurred,
-					entities: fact.entities,
-					evidence: fact
-						.evidence
-						.into_iter()
-						.map(|citation| Evidence::JournalRange {
-							run_id: run,
-							from_seq: citation.from_seq,
-							through_seq: citation.through_seq,
-						})
-						.collect(),
+					entities,
+					evidence: journal_evidence(run, fact.evidence),
 					links: vec![],
 				};
 				if content.validate(bounds).is_ok() {
+					canonicalization.merge(counts);
 					facts.push(content);
 					continue;
 				}
@@ -307,6 +323,7 @@ impl Answer {
 		Admitted {
 			facts,
 			dropped,
+			canonicalization,
 			more: self.more,
 		}
 	}
@@ -370,6 +387,83 @@ mod tests {
 		assert!(contains(&ranges, 7, 7));
 		assert!(!contains(&ranges, 1, 6));
 		assert!(!contains(&ranges, 3, 3));
+	}
+
+	fn bounds() -> Bounds {
+		serde_json::from_value(json!({
+			"max_unit_bytes":1024, "max_input_bytes":4096, "max_units":32, "max_candidates":8,
+			"max_entities":4, "max_evidence":2, "max_links":4, "max_graph_hops":2,
+			"max_graph_visits":8, "max_results":4, "max_context_tokens":4096,
+			"max_model_calls":4, "max_retries":2, "max_call_seconds":30
+		}))
+		.unwrap()
+	}
+
+	fn fact(text: &str, entities: serde_json::Value, ranges: &[(u64, u64)]) -> Fact {
+		let evidence: Vec<_> = ranges
+			.iter()
+			.map(|(from, through)| json!({"from_seq":from,"through_seq":through}))
+			.collect();
+		serde_json::from_value(json!({
+			"text":text,"kind":"world","learning":"fact","occurred":null,
+			"entities":entities,"evidence":evidence
+		}))
+		.unwrap()
+	}
+
+	fn admit(facts: Vec<Fact>) -> Admitted {
+		Answer { facts, more: false }.admit(Uuid::from_u128(7), &[1..=9], &bounds())
+	}
+
+	#[test]
+	fn a_closing_fact_survives_repairable_entities() {
+		let admitted = admit(vec![fact(
+			"Kestrel is a device",
+			json!([
+				{"name":"Kestrel","category":"device","aliases":["KESTREL"," ","K-1"]},
+				{"name":"","category":"device"}
+			]),
+			&[(1, 2)],
+		)]);
+
+		assert!(admitted.dropped.is_empty());
+		assert_eq!(
+			json!(admitted.facts[0].entities),
+			json!([{"name":"Kestrel","category":"device","aliases":["K-1"]}])
+		);
+		assert_eq!(
+			admitted.canonicalization,
+			EntityCanonicalizationCounts {
+				dropped_empty_entities: 1,
+				dropped_empty_aliases: 1,
+				deduped_aliases: 1,
+				..Default::default()
+			}
+		);
+	}
+
+	/// `max_evidence` is 2, so repeated citations must not count against it.
+	#[test]
+	fn only_exactly_repeated_citations_are_removed() {
+		let ranges = |ranges: &[(u64, u64)]| {
+			admit(vec![fact("a fact", json!([]), ranges)])
+				.facts
+				.remove(0)
+				.evidence
+				.into_iter()
+				.map(|evidence| match evidence {
+					Evidence::JournalRange {
+						from_seq,
+						through_seq,
+						..
+					} => (from_seq, through_seq),
+					other => panic!("unexpected evidence {other:?}"),
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(ranges(&[(3, 4), (1, 2), (3, 4), (1, 2)]), [(3, 4), (1, 2)]);
+		assert_eq!(ranges(&[(1, 3), (2, 4)]), [(1, 3), (2, 4)]);
+		assert_eq!(ranges(&[(1, 2), (3, 4)]), [(1, 2), (3, 4)]);
 	}
 
 	#[test]

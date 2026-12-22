@@ -7,7 +7,8 @@
 //! without losing the rest of the batch (#1163). Batch-local causal references
 //! are resolved only to host-issued admitted identities.
 use super::{
-	Bounds, Content, Entity, Evidence, Kind, Learning, Link, LinkKind, TimeRange, Verification,
+	Bounds, Content, Entity, EntityCanonicalizationCounts, Evidence, Kind, Learning, Link,
+	LinkKind, RawEntity, TimeRange, Verification,
 };
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -58,7 +59,7 @@ pub struct ExtractedFact {
 	pub kind: ExtractedKind,
 	pub learning: Learning,
 	pub occurred: Option<TimeRange>,
-	pub entities: Vec<Entity>,
+	pub entities: Vec<RawEntity>,
 	/// Zero-based positions in the evidence list supplied with the request.
 	pub evidence: Vec<usize>,
 }
@@ -86,6 +87,8 @@ pub struct Admitted {
 	pub facts: Vec<Content>,
 	pub causal: Vec<CausalRelation>,
 	pub dropped: Vec<Dropped>,
+	/// Entity repairs across the admitted facts.
+	pub canonicalization: EntityCanonicalizationCounts,
 }
 
 impl Extraction {
@@ -151,11 +154,13 @@ impl Extraction {
 		}
 		let mut facts = Vec::with_capacity(self.facts.len());
 		let mut dropped = Vec::new();
+		let mut canonicalization = EntityCanonicalizationCounts::default();
 		// The new position of each kept fact, by the model's position.
 		let mut positions = vec![None; self.facts.len()];
 		for (index, fact) in self.facts.into_iter().enumerate() {
 			match fact.content(evidence, bounds) {
-				Ok(content) => {
+				Ok((content, counts)) => {
+					canonicalization.merge(counts);
 					positions[index] = Some(facts.len());
 					facts.push(content);
 				}
@@ -177,6 +182,7 @@ impl Extraction {
 			facts,
 			causal,
 			dropped,
+			canonicalization,
 		})
 	}
 }
@@ -186,7 +192,7 @@ impl ExtractedFact {
 		self,
 		supplied: &[Evidence],
 		bounds: &Bounds,
-	) -> std::result::Result<Content, String> {
+	) -> std::result::Result<(Content, EntityCanonicalizationCounts), String> {
 		if self.evidence.is_empty() {
 			return Err("fact cites no evidence".into());
 		}
@@ -199,6 +205,7 @@ impl ExtractedFact {
 				evidence.push(proof.clone());
 			}
 		}
+		let (entities, counts) = Entity::canonicalize_batch(self.entities, bounds.max_entities);
 		let content = Content {
 			mental_model: None,
 			text: self.text,
@@ -206,14 +213,14 @@ impl ExtractedFact {
 			learning: self.learning,
 			verification: Verification::Unverified,
 			occurred: self.occurred,
-			entities: self.entities,
+			entities,
 			evidence,
 			links: vec![],
 		};
 		content
 			.validate(bounds)
 			.map_err(|error| error.to_string())?;
-		Ok(content)
+		Ok((content, counts))
 	}
 }
 
