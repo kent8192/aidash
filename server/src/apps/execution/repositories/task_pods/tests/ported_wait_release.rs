@@ -6,11 +6,17 @@
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::repositories::{
 	operations::pods::capacity_wait_with_live,
 	work_queue_signals::{mark_work_queue_item, queue_signals},
 };
+use crate::authorization::access::Access;
 use crate::config::ScratchOperatorPolicy;
+use aidash_application::{
+	capabilities::files::ScratchQuery,
+	ports::capabilities::files::{Limits, ScratchSource},
+};
 use aidash_domain::deliverable::Completion;
 use aidash_domain::scratch::lifecycle::{CheckpointKey, CheckpointState, Command};
 use reinhardt::query::Alias;
@@ -29,6 +35,21 @@ async fn stow_runner(
 	release_behavior: Arc<Mutex<ReleaseBehavior>>,
 	release_calls: Arc<Mutex<u32>>,
 	payload: Vec<u8>,
+) -> String {
+	changing_runner(
+		release_behavior,
+		release_calls,
+		Arc::new(Mutex::new(payload)),
+	)
+	.await
+}
+
+/// [`stow_runner`] over a volume whose archive is `payload` at the time it is
+/// asked for.
+async fn changing_runner(
+	release_behavior: Arc<Mutex<ReleaseBehavior>>,
+	release_calls: Arc<Mutex<u32>>,
+	payload: Arc<Mutex<Vec<u8>>>,
 ) -> String {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
@@ -67,6 +88,7 @@ async fn stow_runner(
 					);
 					let _ = stream.write_all(response.as_bytes()).await;
 				} else if path.contains("/layer/checkpoint") {
+					let payload = payload.lock().unwrap().clone();
 					let header = format!(
 						"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
 						payload.len()
@@ -116,7 +138,7 @@ async fn stow_runner(
 	url
 }
 
-async fn insert_waiting_run(rig: &Rig, task_id: Uuid) -> Uuid {
+pub(super) async fn insert_waiting_run(rig: &Rig, task_id: Uuid) -> Uuid {
 	use aidash_domain::run_state::{ReadyState, ResumeState, RunState, WaitingState, encode};
 	let run_id = Uuid::new_v4();
 	let node: String = sqlx::query_scalar("SELECT node FROM threads WHERE id = $1")
@@ -198,9 +220,17 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
-		let waited = try_place(&rig.store, &mut tx, "acme", rig.space, task, &rig.settings)
-			.await
-			.unwrap();
+		let waited = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			task,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap();
 		assert!(matches!(waited, Err(PlacementWait::Checkpoint(None))));
 
 		let err = capacity_wait_with_live(
@@ -246,10 +276,17 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		stow(&rig.store, &mut tx, layer, &[("work/resumed.txt", b"ok")]).await;
-		let Ok(resumed) = try_place(&rig.store, &mut tx, "acme", rig.space, task, &rig.settings)
-			.await
-			.unwrap()
-		else {
+		let Ok(resumed) = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			task,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap() else {
 			panic!("stowed Layer resumes placement");
 		};
 		assert!(resumed.fence.pod_generation > placed.fence.pod_generation);
@@ -296,6 +333,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 			rig.space,
 			waiter,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();
@@ -336,6 +374,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 			rig.space,
 			waiter,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();
@@ -374,6 +413,7 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 			rig.space,
 			waiter,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();
@@ -418,8 +458,8 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 		)
 		.await
 		.unwrap();
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let base_row = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
+	settle_trees(&rig.store).await;
+	let base_row = bases::ensure(&rig.store, "acme", rig.space).await.unwrap();
 	let files = fold::load_base(
 		&rig.store,
 		"acme",
@@ -432,6 +472,51 @@ async fn asynchronous_stow_retries_volume_delete_before_waiter_places_and_folds_
 	assert_eq!(files.get("shared/saved.txt"), Some(&expected));
 	assert!(!files.contains_key("tool.cache"));
 	assert!(!files.contains_key("tmp/tool.cache"));
+}
+
+/// Read `task`'s system changes as the API does: plan in a transaction, then
+/// read with none open.
+async fn system_changes(rig: &Rig, task: Uuid) -> crate::Result<Vec<inspection::SystemChange>> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let plan = inspection::prepare_system_changes(&mut tx, rig.space, task).await?;
+	tx.commit().await.unwrap();
+	inspection::finish_system_changes(&rig.store, plan).await
+}
+
+/// Read `layer`'s saved tree as a Tool call does: decide under the Run's
+/// authority, draw with no transaction open, then answer under it again.
+async fn read_saved(rig: &Rig, layer: &TaskLayer, path: &str) -> crate::Result<serde_json::Value> {
+	let limits = Limits {
+		read_bytes: 1024,
+		search_bytes: 1024,
+		search_seconds: 5,
+	};
+	let query = ScratchQuery::of("file_read", &json!({"path": path}), limits).unwrap();
+	let mut drawn = None;
+	loop {
+		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let asked = view::Asked {
+			query: &query,
+			wipe_generation: 0,
+			drawn: drawn.as_ref(),
+		};
+		let result = view::saved_layer(&mut access, layer, asked)
+			.await
+			.map_err(crate::Error::from);
+		match access.finish(result).await {
+			Err(crate::Error::OutsideTransaction(work)) if drawn.is_none() => {
+				drawn = Some(work.into_work().run(&rig.store).await?);
+			}
+			answered => {
+				return answered.map(|source| match source {
+					ScratchSource::Elsewhere { value, .. } => value,
+					ScratchSource::Own => panic!("a Stowed Layer is read elsewhere"),
+				});
+			}
+		}
+	}
 }
 
 #[rstest::rstest]
@@ -466,41 +551,27 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	let before_rows = rig.rows(layer).await.layer;
 
 	// Reading the Stowed Task before resume must include the archive's upper.
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let tree = fold::recovered_version(&rig.store, &mut tx, "acme", rig.space, &before_rows)
-			.await
-			.unwrap()
-			.expect("the saved file is readable before resume");
-		let files = fold::load_base(&rig.store, "acme", &tree.digest, tree.manifest_bytes as u64)
-			.await
-			.unwrap();
-		assert_eq!(
-			fold::blob(&rig.store, "acme", files["holder.txt"], 1024)
-				.await
-				.unwrap(),
-			b"holder data"
-		);
-		tx.rollback().await.unwrap();
+	// The first read asks for the saved copy's Checkpoint Tree and is retried.
+	match read_saved(&rig, &before_rows, "holder.txt").await {
+		Err(crate::Error::TaskPodCapacityPending(pending)) => {
+			assert!(
+				pending.reason.contains("CHECKPOINT_TREE_PENDING"),
+				"{}",
+				pending.reason
+			);
+		}
+		Err(other) => panic!("expected a pending read, got {other:?}"),
+		Ok(_) => panic!("expected a pending read, got an answer"),
 	}
+	settle_trees(&rig.store).await;
+	let held = read_saved(&rig, &before_rows, "holder.txt")
+		.await
+		.expect("the saved file is readable before resume");
+	assert_eq!(held["content"], "holder data");
 
 	// Another Task advances the Space Base on a non-conflicting path.
-	let other = b"other change";
-	let other_digest = Digest::from_bytes(sha2::Sha256::digest(other).into());
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		bases::store_content(
-			&rig.store,
-			&mut tx,
-			"acme",
-			other_digest,
-			other.len() as u64,
-			Box::pin(std::io::Cursor::new(other.as_slice())),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
-	}
+	let other_digest =
+		fixtures::store_blobs(&rig.store, "acme", [b"other change".to_vec()]).await[0];
 	let next_base =
 		SpaceBaseManifest::new([("other/file.txt".to_string(), other_digest)].into()).unwrap();
 	rig.store
@@ -523,6 +594,16 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	assert_ne!(rebased.space_ancestor_id, before_rows.space_ancestor_id);
 	assert_eq!(rebased.state, LayerState::Stowed.as_str());
 	assert_eq!(rebased.restore.as_deref(), Some(saved_digest.as_str()));
+
+	// Before it resumes, the Layer reads as its next mount shows it: its own
+	// saved upper over the base the Rebase gave it.
+	for (path, content) in [
+		("holder.txt", "holder data"),
+		("other/file.txt", "other change"),
+	] {
+		let read = read_saved(&rig, &rebased, path).await.unwrap();
+		assert_eq!(read["content"], content, "{path}");
+	}
 
 	// Resuming issues EnsurePod restoring from the saved copy (not fresh).
 	let (_, resumed) = rig.place(task).await;
@@ -603,7 +684,8 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Recovering);
 
 	// VerifyCopy proves the Stint copy exists -> running Task recovers to Stowed.
-	outbox::run(&rig.store).await.unwrap();
+	// StopPod retires the Pod that lost its volume, so the Task can resume.
+	rig.settle_outbox(layer).await;
 	let recovered = rig.slot(layer).await;
 	assert_eq!(recovered.layer.state, LayerState::Stowed);
 	assert!(!recovered.layer.has_volume);
@@ -614,25 +696,27 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	);
 	assert_eq!(rig.rows(layer).await.layer.restore_bytes, Some(payload_len));
 
-	// system_changes reads the saved copy when no live volume exists.
-	{
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let plan = inspection::prepare_system_changes(&rig.store, &mut tx, rig.space, task)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-		let changes = inspection::finish_system_changes(&rig.store, plan)
-			.await
-			.unwrap();
-		assert!(
-			changes
-				.iter()
-				.any(|c| c.path == "/etc/apt/sources.list" && !c.removed),
-			"{:?}",
-			changes.iter().map(|c| &c.path).collect::<Vec<_>>()
-		);
-		assert!(!changes.iter().any(|c| c.path.contains("work/")));
+	// system_changes reads the saved copy when no live volume exists. The
+	// first read asks for its Checkpoint Tree and is retried.
+	match system_changes(&rig, task).await {
+		Err(crate::Error::TaskPodCapacityPending(pending)) => {
+			assert!(
+				pending.reason.contains("CHECKPOINT_TREE_PENDING"),
+				"{}",
+				pending.reason
+			);
+		}
+		other => panic!("expected a pending read, got {other:?}"),
 	}
+	settle_trees(&rig.store).await;
+	let changes = system_changes(&rig, task).await.unwrap();
+	assert!(
+		changes
+			.iter()
+			.any(|c| c.path == "/etc/apt/sources.list" && !c.removed),
+		"{changes:?}"
+	);
+	assert!(!changes.iter().any(|c| c.path.contains("work/")));
 
 	// Resuming restores from the verified Stint copy.
 	let (_, resumed) = rig.place(task).await;
@@ -645,6 +729,53 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 			..
 		} if d == &saved_digest
 	)));
+}
+
+/// A volume is inspected as it is now: what the Task wrote after its last
+/// saved copy is seen, although that copy's tree is ready.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_live_volume_is_inspected_past_its_last_saved_tree(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let volume = Arc::new(Mutex::new(tar(&[("etc/saved.conf", b"saved")])));
+	let endpoint = changing_runner(
+		Arc::new(Mutex::new(ReleaseBehavior::AlwaysOk)),
+		Arc::new(Mutex::new(0)),
+		volume.clone(),
+	)
+	.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-live"), now),
+		now,
+	)
+	.await;
+	let stint_id = rig.stint(task).await;
+	rig.step(layer, Event::StintEnded { stint_id }, now).await;
+	outbox::run(&rig.store).await.unwrap();
+	let saved = rig.rows(layer).await.checkpoints.pop().unwrap();
+	assert_eq!(saved.state, CheckpointState::Saved.as_str());
+	rig.step(
+		layer,
+		Event::MaterializationRequested {
+			checkpoint: saved.id,
+		},
+		now,
+	)
+	.await;
+	settle_trees(&rig.store).await;
+	let saved = rig.rows(layer).await.checkpoints.pop().unwrap();
+	assert_eq!(saved.materialization_state, "ready");
+
+	*volume.lock().unwrap() = tar(&[("etc/saved.conf", b"saved"), ("etc/recent.conf", b"recent")]);
+
+	let changes = system_changes(&rig, task).await.unwrap();
+	let paths: Vec<_> = changes.iter().map(|c| c.path.as_str()).collect();
+	assert_eq!(paths, ["/etc/recent.conf", "/etc/saved.conf"]);
 }
 
 #[rstest::rstest]

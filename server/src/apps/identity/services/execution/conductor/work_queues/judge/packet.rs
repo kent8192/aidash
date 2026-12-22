@@ -642,7 +642,7 @@ mod tests {
 			EvidenceRequirement::Handoff {
 				from: "reader".into(),
 				to: "reviewer".into(),
-				operation: "pass".into(),
+				operation: aidash_domain::topology::HandoffOperation::Pass,
 			},
 			cmd_req("cargo test", Some("reader")),
 		];

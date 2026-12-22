@@ -40,7 +40,9 @@ pub mod drain;
 pub mod visibility;
 
 pub use drain::{
-	CancelPolicy, CancelSignal, CleanupOwner, DrainError, DrainSupervisor, DrainedGeneration,
+	CancelPolicy, CancelSignal, CleanupOwner, DisposalHold, DrainError, DrainSupervisor,
+	DrainedGeneration, current_disposal_hold, current_drain_supervisor, has_disposal_hold,
+	under_drain_supervisor,
 };
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -259,11 +261,60 @@ fn register_child(
 
 /// Owns the boxed child future and its supervisor lease in declaration order.
 /// Even if Tokio aborts the task before its first poll, `future` (including
-/// any guards captured by `work`) drops completely before `_lease` releases
-/// the drain barrier.
+/// any guards captured by `work`) drops completely before `_lease` and any
+/// cross-supervisor `_parent_hold` release their drain barriers.
 struct LeaseGuardFuture<F> {
 	future: Pin<Box<F>>,
 	_lease: Option<drain::ChildLease>,
+	_parent_hold: Option<drain::DisposalHold>,
+}
+
+/// The hold a supervised child runs under, and the enclosing owner's hold it
+/// keeps until its future dropped.
+///
+/// A child under another supervisor than its caller's keeps the caller's owner
+/// waiting too. Work under [`under_drain_supervisor`] has an owner but no lease
+/// of its own: its own transactions may live in state that outlives it, so a
+/// drain must not wait for them. Such a child takes a lease from that owner.
+fn child_holds(
+	lease: Option<&drain::ChildLease>,
+	child_sup: Option<&DrainSupervisor>,
+) -> Result<(Option<drain::DisposalHold>, Option<drain::DisposalHold>), DrainError> {
+	let Some(lease) = lease else {
+		return Ok((None, None));
+	};
+	let Some(child_sup) = child_sup else {
+		return Ok((Some(lease.hold()), None));
+	};
+	Ok(
+		match (
+			drain::current_drain_supervisor(),
+			drain::current_disposal_hold(),
+		) {
+			(Some(parent_sup), Some(parent_hold)) if !parent_sup.same_instance(child_sup) => (
+				Some(lease.hold_with_parent(parent_hold.clone())),
+				Some(parent_hold),
+			),
+			(Some(owner), None) if !owner.same_instance(child_sup) => {
+				// Nothing to abort through this lease: the child's own handle or
+				// supervisor cancels it, and the owner only waits.
+				let (_, owned, _, _) = owner.register(CancelPolicy::AwaitCleanup)?;
+				let owner_hold = owned.hold();
+				(
+					Some(lease.hold_with_parent(owner_hold.clone())),
+					Some(owner_hold),
+				)
+			}
+			(_, Some(parent_hold)) => match parent_hold.inherited_parent() {
+				Some(grandparent) => (
+					Some(lease.hold_with_parent(grandparent.clone())),
+					Some(grandparent),
+				),
+				None => (Some(lease.hold()), None),
+			},
+			_ => (Some(lease.hold()), None),
+		},
+	)
 }
 
 impl<F: Future> Future for LeaseGuardFuture<F> {
@@ -322,12 +373,19 @@ where
 	let registered = register_child(supervisor, policy)?;
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
+	let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
+	let (hold, parent_hold) = child_holds(registered.lease.as_ref(), active_supervisor.as_ref())?;
 	let future = LeaseGuardFuture {
 		future: Box::pin(
-			run_child_body(check, expected, move |outside| work(outside, cancel_signal))
-				.instrument(span),
+			drain::with_active_context(
+				active_supervisor,
+				hold,
+				run_child_body(check, expected, move |outside| work(outside, cancel_signal)),
+			)
+			.instrument(span),
 		),
 		_lease: registered.lease,
+		_parent_hold: parent_hold,
 	};
 	let handle = tokio::spawn(future);
 	let abort = handle.abort_handle();
@@ -535,18 +593,22 @@ impl<T: 'static> TaskGroup<T> {
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
 		let supervisor = registered.supervisor.clone();
+		let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
+		let (hold, parent_hold) =
+			child_holds(registered.lease.as_ref(), active_supervisor.as_ref())?;
 		let future = LeaseGuardFuture {
 			future: Box::pin(
-				async move {
+				drain::with_active_context(active_supervisor, hold, async move {
 					let output = run_child_body(check, expected, move |outside| {
 						work(outside, cancel_signal)
 					})
 					.await;
 					(index, output)
-				}
+				})
 				.instrument(span),
 			),
 			_lease: registered.lease,
+			_parent_hold: parent_hold,
 		};
 		let abort = self.tasks.spawn(future);
 		if let Some((sup, id)) = &supervisor {

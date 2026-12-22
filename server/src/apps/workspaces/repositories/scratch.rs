@@ -92,10 +92,10 @@ async fn load_with_lock(
 				"wipe_generation",
 				"wipe_completed_generation",
 				"created_at",
-				"last_used_at",
 			]
 			.map(Alias::new),
 		)
+		.expr_as(last_used_at(), Alias::new("last_used_at"))
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
@@ -325,10 +325,10 @@ async fn list_visible(
 				"wipe_generation",
 				"wipe_completed_generation",
 				"created_at",
-				"last_used_at",
 			]
 			.map(Alias::new),
 		)
+		.expr_as(last_used_at(), Alias::new("last_used_at"))
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("node").eq(node.to_owned()))
@@ -401,33 +401,110 @@ async fn list_visible(
 	Ok(spaces)
 }
 
-/// A tool can hold the Space for use across a slow operation. Skip a busy
-/// timestamp rather than queuing every Run behind that tool. The next use
-/// retries the touch. The caller has already checked access and state.
+/// Record a use in the Space's heartbeat row, never the Space row, so a
+/// Tool transaction that records a use does not hold the Space against Pod
+/// cleanup (#1847, ADR 0222). At most one write a minute. A heartbeat
+/// another use is still writing is skipped rather than waited for; the next
+/// use retries. The caller has already checked access and state.
 async fn touch(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-	let eligible = Query::select()
-		.column("id")
-		.from("scratch_spaces")
+	let active = Query::select()
+		.expr(Expr::val(1))
+		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("state").eq("active"))
+		.to_owned();
+	let stale = Query::select()
+		.column("space_id")
+		.from(HEARTBEATS)
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("space_id").eq(Expr::value(id)))
 		.and_where(Expr::col("last_used_at").lt(Expr::value(now - chrono::Duration::minutes(1))))
+		.and_where(Expr::exists(active.clone()))
 		.lock(LockType::NoKeyUpdate)
 		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 		.to_owned();
 	let (sql, values) = Query::update()
-		.table(Alias::new("scratch_spaces"))
+		.table(Alias::new(HEARTBEATS))
 		.value(Alias::new("last_used_at"), now)
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("id").in_subquery(eligible))
+		.and_where(Expr::col("space_id").in_subquery(stale))
 		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		> 0
+	{
+		return Ok(());
+	}
+	// The first use inserts the row. Any heartbeat, fresh or held by
+	// another use, means there is nothing to insert, so only two first uses
+	// at once meet here; the later one would wait for the earlier Tool to
+	// finish. It may wait 1 ms, then skips, as a busy heartbeat above does.
+	// The savepoint keeps the refusal from aborting the Tool's transaction,
+	// and rolling back to it also restores `lock_timeout`.
+	let existing = Query::select()
+		.expr(Expr::val(1))
+		.from(HEARTBEATS)
+		.and_where(Expr::col("space_id").eq(Expr::value(id)))
+		.to_owned();
+	let source = Query::select()
+		.column("id")
+		.column("tenant")
+		.expr(Expr::value(now))
+		.from(Alias::new("scratch_spaces"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("state").eq("active"))
+		.and_where(Expr::exists(existing).not())
+		.to_owned();
+	let sql = Query::insert()
+		.into_table(Alias::new(HEARTBEATS))
+		.columns(["space_id", "tenant", "last_used_at"].map(Alias::new))
+		.from_subquery(source)
+		.on_conflict(
+			reinhardt::query::OnConflict::column(Alias::new("space_id"))
+				.do_nothing()
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	tx.savepoint(HEARTBEAT_SAVEPOINT).await?;
+	let previous =
+		crate::database::authority_change::current_setting(&mut *tx, "lock_timeout").await?;
+	crate::database::authority_change::set_local(&mut *tx, "lock_timeout", "1ms".into()).await?;
+	let inserted: Result<_> = tx.execute(&sql, Vec::new()).await.map_err(Into::into);
+	match inserted {
+		Ok(_) => {
+			crate::database::authority_change::set_local(&mut *tx, "lock_timeout", previous)
+				.await?;
+			tx.release_savepoint(HEARTBEAT_SAVEPOINT).await?;
+		}
+		Err(error) if error.has_database_code("55P03") => {
+			tx.rollback_to_savepoint(HEARTBEAT_SAVEPOINT).await?;
+			tx.release_savepoint(HEARTBEAT_SAVEPOINT).await?;
+		}
+		Err(error) => return Err(error),
+	}
 	Ok(())
+}
+
+const HEARTBEAT_SAVEPOINT: &str = "scratch_heartbeat";
+
+/// The table a Tool records a Space's use in (#1847).
+const HEARTBEATS: &str = "scratch_space_heartbeats";
+
+/// A Space's last use: the later of its own column and its heartbeat row.
+/// Postgres `GREATEST` ignores the NULL of a Space with no heartbeat yet.
+fn last_used_at() -> Expr {
+	Expr::cust(
+		"GREATEST(\"scratch_spaces\".\"last_used_at\", (SELECT \"h\".\"last_used_at\" FROM \"scratch_space_heartbeats\" AS \"h\" WHERE \"h\".\"space_id\" = \"scratch_spaces\".\"id\"))",
+	)
 }
 
 pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
@@ -805,7 +882,7 @@ async fn claim_pending_space_wipe(store: &Store) -> Result<Option<PendingSpaceWi
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")))
 		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
-		.order_by(Alias::new("last_used_at"), reinhardt::query::Order::Asc)
+		.order_by_expr(last_used_at(), reinhardt::query::Order::Asc)
 		.limit(1)
 		.lock(LockType::NoKeyUpdate)
 		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
@@ -835,7 +912,7 @@ async fn legacy_purge_space(store: &Store, space: Uuid) -> Result<()> {
 		.request(
 			"POST",
 			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id": space})),
+			Some(&aidash_application::ports::capabilities::runner::legacy_purge(space)),
 		)
 		.await?;
 	if reply["deleted"] != true {
@@ -1563,47 +1640,56 @@ impl NativeScratchServices<'_> {
 		access: &mut Access,
 		run: &aidash_domain::RunMetadata,
 	) -> aidash_application::Result<(Uuid, String)> {
-		if !run.is_local(&access.node_id) {
-			let person = remote_person(access, run).await?;
-			let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
-				.await
-				.map_err(aidash_application::Error::from)?;
-			return Ok((id, person));
-		}
-
-		let (sql, values) = Query::select()
-			.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
-			.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
-			.build(PostgresQueryBuilder);
-		let row = access
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let err = reinhardt::core::exception::Error::from;
-		let id = row
-			.get("scratch_space_id")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		let starter: String = row
-			.get("created_by")
-			.map_err(err)
-			.map_err(crate::Error::from)?;
-		if !access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&starter)
-			.is_some_and(|subject| subject.enabled)
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		Ok((id, starter))
+		run_binding(access, run).await
 	}
+}
+
+/// The Scratch Space bound to `run` and the person whose authority over it the
+/// Run uses, while that person is still a subject of the Tenant.
+pub(crate) async fn run_binding(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> aidash_application::Result<(Uuid, String)> {
+	if !run.is_local(&access.node_id) {
+		let person = remote_person(access, run).await?;
+		let id = default_space_id(&mut **access.tx, &access.identity.tenant, run.node.as_str())
+			.await
+			.map_err(aidash_application::Error::from)?;
+		return Ok((id, person));
+	}
+
+	let (sql, values) = Query::select()
+		.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+		.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
+		.build(PostgresQueryBuilder);
+	let row = access
+		.tx
+		.fetch_optional(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?
+		.ok_or(aidash_application::Error::Forbidden)?;
+	let err = reinhardt::core::exception::Error::from;
+	let id = row
+		.get("scratch_space_id")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	let starter: String = row
+		.get("created_by")
+		.map_err(err)
+		.map_err(crate::Error::from)?;
+	if !access
+		.snapshot
+		.bundle
+		.subjects
+		.get(&starter)
+		.is_some_and(|subject| subject.enabled)
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
+	Ok((id, starter))
 }
 
 #[cfg(test)]

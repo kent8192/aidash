@@ -69,6 +69,40 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 }
+/// Whether an Operation drives the account's sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInStart {
+	Own,
+	/// Another job is signing in to the same account.
+	Busy,
+	/// The credentials are newer than the ones that were refused.
+	Renewed,
+}
+
+/// What an Operation that waits for another job's sign-in finds out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInWait {
+	Waiting,
+	/// The other job stopped, and this Operation drives the sign-in now.
+	Own,
+	/// The account signed in.
+	Renewed,
+	/// A person declined the sign-in for everyone who waits.
+	Declined,
+}
+
+/// How a sign-in job ended. Only `Declined` is a person's refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInEnd {
+	SignedIn,
+	Declined,
+	/// Nobody completed it in time, or the job failed.
+	Expired,
+	/// The Operation that drove it was cancelled. Someone else must take over.
+	Abandoned,
+}
+
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
@@ -76,6 +110,17 @@ pub trait OperationReconciliationScope: Send {
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
+	/// Authorization basis of the Run currently loaded in this reconciliation scope (ADR 0252).
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		Ok(aidash_domain::external_agent::ExternalAgentAuthorizationBasis::ToolDelegation)
+	}
+	/// Verify active `agent.execute` Catalog Approval and pinned installation for
+	/// a direct External Agent seat without requiring `permits(TOOL)` (ADR 0252).
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
 	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
@@ -98,19 +143,64 @@ pub trait OperationReconciliationScope: Send {
 	) -> Result<Uuid> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
-		Err(crate::Error::Forbidden)
-	}
+	/// Claim the account's one sign-in for `job`. A sign-in that another job
+	/// already drives serves this Operation too, so only its owner asks a person.
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInStart>;
+	/// Subscribe the Run of a direct seat to the sign-in that another job drives,
+	/// under the refused `operation`.
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<()>;
+	/// Wait for the sign-in that another job drives. The first call subscribes
+	/// `operation`; later ones tell how that subscription was settled.
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInWait>;
+	/// `operation` was cancelled while it waited.
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()>;
+	/// Record how the sign-in `job` ended, and settle everyone who waits for it.
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		job: Uuid,
+		request: Option<Uuid>,
+		harness: aidash_domain::external_agent::Harness,
+		end: SignInEnd,
+	) -> Result<()>;
+	/// The Run's person's current credential generation for `harness`.
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64>;
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)
 	}
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth
 	}
+	/// The Gateway access for a Claude Code job, and whose API key it uses. An
+	/// Operation that was already sent keeps the owner in `pinned`.
 	async fn external_agent_claude_gateway(
 		&mut self,
 		_operation: Uuid,
-	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
+		_pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<
+		Option<(
+			crate::external_agent::ExternalAgentGateway,
+			aidash_domain::external_agent::SecretOwnerScope,
+		)>,
+	> {
 		Ok(None)
 	}
 	/// Decide an External Agent harness's permission request as Aidash's own

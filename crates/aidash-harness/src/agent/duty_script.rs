@@ -163,7 +163,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.started")
+			.save_run(run, token, aidash_domain::run_state::RunEventKind::Started)
 			.await
 	}
 
@@ -239,17 +239,27 @@ impl Executor<'_> {
 			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
-			FrameworkResult::Ordinary
+			ToolContinuation::Continue
 		} else {
-			FrameworkResult::decode(&contract, &output, &call.arguments)?
+			decode_continuation(
+				&contract,
+				&output,
+				&call.arguments,
+				wait_receipt(run, &contract),
+			)?
 		};
 		match framework {
-			FrameworkResult::Operation { id, seconds } => {
-				return self.wait_for_operation(run, token, id, seconds).await;
+			ToolContinuation::AwaitOperation {
+				operation_id,
+				poll_after,
+			} => {
+				return self
+					.wait_for_operation(run, token, operation_id, poll_after)
+					.await;
 			}
 			// An approval raised inside the call waits for its person; the call
 			// then runs again under the approval's own key.
-			FrameworkResult::Approval(approval_id) => {
+			ToolContinuation::AwaitApproval { approval_id } => {
 				let mut resume = run.state.tool()?.clone();
 				resume.approval = Some(approval_id);
 				run.state = RunState::Waiting(Box::new(WaitingState::Approval {
@@ -257,21 +267,31 @@ impl Executor<'_> {
 					resume: Box::new(resume),
 				}));
 				return store
-					.save_run(run, token, "execution.waiting_for_approval")
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::WaitingForApproval,
+					)
 					.await;
 			}
-			FrameworkResult::Human(_) | FrameworkResult::Wait(_) => {
+			ToolContinuation::AwaitHuman { .. }
+			| ToolContinuation::AwaitTaskWait { .. }
+			| ToolContinuation::AwaitSingleHandoff { .. }
+			| ToolContinuation::AwaitTeam(_)
+			| ToolContinuation::AwaitConductorRequest { .. } => {
 				return Err(Error::Invalid(
 					"a Duty script call cannot wait for a person or for Tasks".into(),
 				));
 			}
-			FrameworkResult::Ordinary => {}
+			ToolContinuation::Continue => {}
 		}
 		// Woken at its ceiling while the command still runs: wait again.
 		if resumed && active(&output) {
 			let id = serde_json::from_value(output["operation_id"].clone())
 				.map_err(|_| Error::Invalid("operation result is missing a valid ID".into()))?;
-			return self.wait_for_operation(run, token, id, 300).await;
+			return self
+				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
+				.await;
 		}
 		let output = if journaled.status == "COMPLETED" {
 			output
@@ -283,7 +303,13 @@ impl Executor<'_> {
 		}
 		if !last {
 			run.state.tool_mut()?.advance(cursor + 1);
-			return store.save_run(run, token, "execution.tool_recorded").await;
+			return store
+				.save_run(
+					run,
+					token,
+					aidash_domain::run_state::RunEventKind::ToolRecorded,
+				)
+				.await;
 		}
 		let text = self
 			.full_output(run, guard, &tools, invocation.language, &output)
@@ -298,9 +324,19 @@ impl Executor<'_> {
 		if let Some(guard) = guard {
 			guard.action("task.complete", "task", run.task_id).await?;
 		}
-		home.complete(&key, &completion, &[]).await?;
+		match home.complete(&key, &completion, &[]).await {
+			// The Card Writer ends this Run; the worker no longer holds it.
+			Err(Error::Settling) => return Ok(()),
+			result => result?,
+		};
 		run.state = RunState::Completed(TerminalState {});
-		store.save_run(run, token, "execution.completed").await
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::Completed,
+			)
+			.await
 	}
 
 	async fn wait_for_operation(
@@ -308,17 +344,21 @@ impl Executor<'_> {
 		run: &mut Run,
 		token: Uuid,
 		operation_id: Uuid,
-		seconds: i64,
+		poll_after: BoundedWaitSeconds,
 	) -> Result<()> {
 		// The operation's end wakes the Run; the wake time is only a ceiling.
 		run.state = RunState::Waiting(Box::new(WaitingState::Operation {
 			operation_id,
-			wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+			wake_at: chrono::Utc::now() + poll_after.duration(),
 			resume: Box::new(run.state.tool()?.clone()),
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.waiting_for_operation")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::WaitingForOperation,
+			)
 			.await
 	}
 

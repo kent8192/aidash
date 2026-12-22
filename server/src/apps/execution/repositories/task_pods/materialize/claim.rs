@@ -1,4 +1,4 @@
-//! Heartbeat-renewed claims on materialize commands (ADR 0239 §3b). A claim
+//! Heartbeat-renewed claims on materialize commands (ADR 0255 §3b). A claim
 //! is a token and an expiry on the command row; the worker that holds it is
 //! the only one that may publish, and a process-local registry tells the
 //! heartbeat loop which claims to renew.
@@ -52,29 +52,38 @@ fn claimable(query: &mut reinhardt::query::SelectStatement) {
 		);
 }
 
-/// The recorded archive size of the next claimable command, without
-/// claiming it, so the worker can reserve its spool first. `Some(0)` for a
-/// checkpoint without a recorded size: it predates provenance and fails
+/// The next claimable command and its recorded archive size, without
+/// claiming it, so the worker can reserve its spool first. The size is 0 for
+/// a checkpoint without a recorded one: it predates provenance and fails
 /// without reading its archive.
-pub(super) async fn peek(store: &Store) -> Result<Option<u64>> {
+pub(super) async fn peek(store: &Store) -> Result<Option<(Uuid, u64)>> {
 	let mut next = Query::select();
-	next.expr(SimpleExpr::Custom(
-		"COALESCE(execution_layer_checkpoints.archive_bytes, 0)".into(),
-	))
-	.from(COMMANDS)
-	.inner_join(
-		"execution_layer_checkpoints",
-		Expr::col(("execution_layer_checkpoints", "id")).equals((COMMANDS, "checkpoint_id")),
-	);
+	next.expr_as(Expr::col((COMMANDS, "id")), "command")
+		.expr_as(
+			SimpleExpr::Custom("COALESCE(execution_layer_checkpoints.archive_bytes, 0)".into()),
+			"archive_bytes",
+		)
+		.from(COMMANDS)
+		.inner_join(
+			"execution_layer_checkpoints",
+			Expr::col(("execution_layer_checkpoints", "id")).equals((COMMANDS, "checkpoint_id")),
+		);
 	claimable(&mut next);
 	next.order_by((COMMANDS, "next_attempt_at"), Order::Asc)
 		.limit(1);
 	let mut tx = store.control_pool.begin(&scope()).await?;
-	let size = query_scalar::<i64>(&next.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut *tx)
+	let row = query(&next.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut *tx)
 		.await?;
 	tx.commit().await?;
-	Ok(size.map(|bytes| u64::try_from(bytes).unwrap_or_default()))
+	row.map(|row| {
+		let bytes: i64 = row.try_get("archive_bytes")?;
+		Ok((
+			row.try_get("command")?,
+			u64::try_from(bytes).unwrap_or_default(),
+		))
+	})
+	.transpose()
 }
 
 /// A claimed materialize command.
@@ -88,32 +97,16 @@ pub(super) struct Claimed {
 	pub token: Uuid,
 }
 
-/// Claim the next due command whose archive fits in `reserved` spool bytes.
-pub(super) async fn claim(store: &Store, reserved: u64, timing: Timing) -> Result<Option<Claimed>> {
-	let reserved = i64::try_from(reserved).unwrap_or(i64::MAX);
+/// Claim `command`, whose spool the worker prepared for. `None` when another
+/// worker took it, or holds its row, since [`peek`]. The worker's reservation
+/// was sized for this command alone, so it never claims another instead.
+pub(super) async fn claim(store: &Store, command: Uuid, timing: Timing) -> Result<Option<Claimed>> {
 	let mut next = Query::select();
 	next.column((COMMANDS, "id"))
 		.from(COMMANDS)
-		.and_where(Expr::exists(
-			Query::select()
-				.expr(Expr::value(1))
-				.from("execution_layer_checkpoints")
-				.and_where(
-					Expr::col(("execution_layer_checkpoints", "id"))
-						.equals((COMMANDS, "checkpoint_id")),
-				)
-				.and_where(
-					SimpleExpr::Custom(
-						"COALESCE(execution_layer_checkpoints.archive_bytes, 0)".into(),
-					)
-					.lte(Expr::value(reserved)),
-				)
-				.to_owned(),
-		));
+		.and_where(Expr::col((COMMANDS, "id")).eq(Expr::value(command)));
 	claimable(&mut next);
-	next.order_by((COMMANDS, "next_attempt_at"), Order::Asc)
-		.limit(1)
-		.lock(LockType::Update)
+	next.lock(LockType::Update)
 		.lock_behavior(LockBehavior::SkipLocked);
 	let token = Uuid::new_v4();
 	let mut tx = store.control_pool.begin(&scope()).await?;
@@ -223,13 +216,16 @@ pub(super) async fn release(
 	Ok(())
 }
 
-/// The claims this process holds, for the heartbeat.
-static HELD: LazyLock<Mutex<HashMap<Uuid, (Uuid, Arc<AtomicBool>)>>> =
+/// The claims this process holds, for the heartbeat, by command and token. Two
+/// workers of one process may hold a lapsed claim and its successor on one
+/// command, in either order of registration, and neither may touch the other's.
+static HELD: LazyLock<Mutex<HashMap<(Uuid, Uuid), Arc<AtomicBool>>>> =
 	LazyLock::new(Default::default);
 
 /// Registers a claim with the heartbeat until dropped.
 pub(super) struct Heartbeat {
 	command: Uuid,
+	token: Uuid,
 	lost: Arc<AtomicBool>,
 }
 
@@ -238,9 +234,10 @@ impl Heartbeat {
 		let lost = Arc::new(AtomicBool::new(false));
 		HELD.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.insert(claimed.command, (claimed.token, lost.clone()));
+			.insert((claimed.command, claimed.token), lost.clone());
 		Self {
 			command: claimed.command,
+			token: claimed.token,
 			lost,
 		}
 	}
@@ -255,7 +252,7 @@ impl Drop for Heartbeat {
 	fn drop(&mut self) {
 		HELD.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.remove(&self.command);
+			.remove(&(self.command, self.token));
 	}
 }
 
@@ -266,7 +263,7 @@ pub(super) async fn renew(store: &Store, timing: Timing) -> Result<()> {
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)
 		.iter()
-		.map(|(command, (token, lost))| (*command, *token, lost.clone()))
+		.map(|((command, token), lost)| (*command, *token, lost.clone()))
 		.collect();
 	for (command, token, lost) in held {
 		if lost.load(Ordering::Acquire) {

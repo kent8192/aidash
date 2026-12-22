@@ -49,6 +49,11 @@ test("the requester can resume an impossible Goal from the Task detail", async (
         edits: [
           { goal: initialGoal, edited_at: task.created_at, edited_by: "alice" },
         ],
+        stopped: {
+          settlement_id: "settlement-0",
+          retry_class: "requires_goal_or_plan_change",
+          unrecorded_calls: [],
+        },
       },
     });
   });
@@ -59,6 +64,9 @@ test("the requester can resume an impossible Goal from the Task detail", async (
     .getByRole("button")
     .filter({ hasText: "Collect evidence" })
     .click();
+  await expect(
+    page.getByRole("button", { name: "Resume with the same Goal" }),
+  ).toHaveCount(0);
   const history = page.getByRole("list", { name: "Verdict history" });
   await expect(history.getByText("The archive was deleted.")).toBeVisible();
   await expect(history.getByText("goal-judge@1.0.0")).toBeVisible();
@@ -73,6 +81,82 @@ test("the requester can resume an impossible Goal from the Task detail", async (
   await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
   expect(saved).toEqual([
     { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("the requester checks an unrecorded call before resuming the same Goal", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const { tasks, threads } = fixture();
+  const [task] = tasks;
+  task.status = "FAILED";
+  task.created_by = "alice";
+  const goal = "Send the report to the customer.";
+  let acknowledgement: Record<string, unknown> | null = null;
+  const sent: Record<string, unknown>[] = [];
+  const detail = () => ({
+    goal,
+    verdicts: [],
+    edits: [],
+    stopped: {
+      settlement_id: "settlement-0",
+      retry_class: acknowledgement ? "same_goal_eligible" : "requires_human",
+      unrecorded_calls: [
+        { invocation_id: "call-0", tool: "send_email", acknowledgement },
+      ],
+    },
+  });
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: { thread: threads[0], tasks: [task], messages: [], events: [] },
+    }),
+  );
+  await page.route(
+    "**/api/tasks/task-0/unrecorded-calls/call-0/acknowledge",
+    (route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      acknowledgement = {
+        acknowledged_by: "alice",
+        acknowledged_at: "2026-09-22T10:12:00Z",
+        note: body.note,
+      };
+      return route.fulfill({ json: detail() });
+    },
+  );
+  await page.route("**/api/tasks/task-0/goal", (route) => {
+    if (route.request().method() === "PATCH") {
+      sent.push(route.request().postDataJSON());
+      task.status = "RUNNING";
+      return route.fulfill({ json: { ...detail(), stopped: null } });
+    }
+    return route.fulfill({ json: detail() });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: "Tasks and results" }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Collect evidence" })
+    .click();
+  const resume = page.getByRole("button", {
+    name: "Resume with the same Goal",
+  });
+  const check = page.getByRole("button", { name: "Mark as checked" });
+  await expect(check).toBeDisabled();
+  await expect(resume).toHaveCount(0);
+  await page
+    .getByRole("textbox", { name: "What you found for send_email" })
+    .fill("The customer did not get it.");
+  await check.click();
+  await expect(page.getByText("The customer did not get it.")).toBeVisible();
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  expect(sent).toEqual([
+    { settlement_id: "settlement-0", note: "The customer did not get it." },
+    { goal, expected_revision: task.revision, resume: true },
   ]);
   expect(errors).toEqual([]);
 });
@@ -747,7 +831,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const semantic = {
       state: "ready",
@@ -1823,6 +1907,69 @@ test("local run details retain execution memory", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+for (const locale of ["en-US", "ja-JP"] as const) {
+  test(`run details keep the wait, the end, the retry error and unrecorded calls apart in ${locale}`, async ({
+    page,
+  }) => {
+    const ja = locale === "ja-JP";
+    const { errors } = await setup(page, {
+      subject: true,
+      locale,
+      runCauses: {
+        current_wait: {
+          kind: "delivery",
+          detail: "could not serialize access due to concurrent update",
+        },
+        last_transient_error: "database",
+        terminal_cause: {
+          kind: "could_not",
+          detail: "the source files are encrypted",
+        },
+        unrecorded_calls: [{ tool: "fs_write", moved_on: false }],
+      },
+    });
+    await page.goto("/collaboration?channel=thread-one");
+    await page
+      .getByRole("button", {
+        name: ja ? "実行履歴" : "Execution history",
+        exact: true,
+      })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button")
+      .filter({ hasText: "Researcher" })
+      .click();
+    const causes = page
+      .getByRole("dialog")
+      .locator("dl")
+      .filter({
+        hasText: ja ? "終了理由" : "Ended because",
+      });
+    const value = (term: string) =>
+      causes
+        .locator("dt", { hasText: term })
+        .locator("xpath=following-sibling::dd[1]");
+    await expect(value(ja ? "待っているもの" : "Waiting for")).toHaveText(
+      `${ja ? "失敗の通知" : "Failure delivery"}: could not serialize access due to concurrent update`,
+    );
+    await expect(value(ja ? "終了理由" : "Ended because")).toHaveText(
+      `${ja ? "エージェントが達成できないと宣言" : "The Agent declared it could not"}: the source files are encrypted`,
+    );
+    await expect(
+      value(ja ? "直近の一時エラー" : "Last transient error"),
+    ).toHaveText(ja ? "データベース" : "Database");
+    await expect(
+      value(ja ? "結果を記録できなかったツール" : "Unrecorded tool calls"),
+    ).toHaveText(
+      ja
+        ? "fs_write は Run が止まる前に結果を記録できず、一部だけ実行された可能性があります。"
+        : "Tool fs_write did not record its outcome before the Run stopped and may have partly happened.",
+    );
+    expect(errors).toEqual([]);
+  });
+}
+
 test("run message attachments stay fixed while an upload is pending", async ({
   page,
 }) => {
@@ -2559,7 +2706,7 @@ for (const width of [1440, 390]) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const humanRequests = [
       {

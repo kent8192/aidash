@@ -16,7 +16,7 @@
 //!    allowed is what the Layer keeps;
 //! 5. every state that is not final has a way out (the drain terminates);
 //! 6. a Checkpoint Tree never unsaves its checkpoint, every stored slot
-//!    satisfies the database CHECKs, and no tree is left pending (ADR 0239).
+//!    satisfies the database CHECKs, and no tree is left pending (ADR 0255).
 use aidash_domain::scratch::lifecycle::{
 	self, CheckpointTree, Command, Event, Layer, LayerState, MaterializationErrorKind,
 	MaterializationState, Observation, ObservationKind, PodEndReason, Slot,

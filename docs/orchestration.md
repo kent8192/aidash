@@ -167,6 +167,8 @@ its fixture passwords and unprotected network are local-test settings.
 Set `server.replicas` and `worker.replicas` through Helm/GitOps, or opt into
 dynamic worker scaling with `worker.autoscaling.enabled=true` (ADR 0193). Each
 worker Pod runs concurrent Work Queue execution loops up to `worker.slots`.
+Allow for each replica's [disk-backed spool](../deploy/helm/aidash/README.md#worker-spool)
+when sizing Cluster Nodes. The default worker requests `3Gi` of ephemeral storage.
 Without a Home ledger or shared capability storage claim, rolling updates allow
 one surge Pod and keep existing ready replicas until replacements become
 available. With `memoryRecovery.existingClaim` or

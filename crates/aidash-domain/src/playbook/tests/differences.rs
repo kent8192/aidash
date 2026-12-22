@@ -197,6 +197,7 @@ fn a_changed_deliverable_completion_criteria_parent_or_dependency_is_one_change(
 					result: "themes".into(),
 					confirmed_by: Confirmation::Conductor,
 					version: Some(Uuid::from_u128(1)),
+					consumed_deliverables: vec![],
 				}),
 		}
 		let report = compare(
@@ -531,6 +532,7 @@ fn retiring_a_playbook_task_supplies_the_removal_reason_without_a_declaration() 
 			id: "themes".into(),
 			reason: reason.into(),
 			successor: None,
+			invalidate_deliverables: vec![],
 		}],
 	};
 	plan = plan.transition(change).unwrap().plan;

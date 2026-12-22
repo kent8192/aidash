@@ -1,4 +1,4 @@
-//! Checkpoint Tree materialization (ADR 0239 §2, §3a).
+//! Checkpoint Tree materialization (ADR 0255 §2, §3a).
 //!
 //! A saved checkpoint's archive is derived once into an immutable Checkpoint
 //! Tree: the Upper manifest, the effective work version, the inherited
@@ -58,7 +58,7 @@ pub enum MaterializationErrorKind {
 	/// A capture input version no longer exists.
 	Input,
 	/// The checkpoint predates fixed capture provenance; its inputs cannot be
-	/// reconstructed without guessing from the live Layer (ADR 0239 §2b).
+	/// reconstructed without guessing from the live Layer (ADR 0255 §2b).
 	LegacyUnreconstructable,
 	/// The checkpoint was captured for a derivation format this server does
 	/// not write.

@@ -11,11 +11,11 @@
 //! being verified therefore never holds the Space (#1716b).
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
-use crate::apps::execution::repositories::blob_fencing::staging;
+use crate::apps::execution::repositories::blob_fencing::{self, staging};
 use crate::database::sweep;
 use aidash_application::OutsideTx;
 use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob,
+	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob, StorageGeneration,
 };
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode,
@@ -67,6 +67,38 @@ enum Outcome {
 	Repeat(chrono::Duration),
 	/// The slot moved on: nobody waits for an answer any more.
 	Obsolete,
+	/// The copy was not where the catalogue said. It answers the command only
+	/// if the catalogue still says so when the answer is recorded.
+	CopyLost(CopyLost),
+}
+
+/// A checkpoint's copy the store did not hold.
+struct CopyLost {
+	layer: Uuid,
+	tenant: String,
+	checkpoint: CheckpointKey,
+	digest: Digest,
+	/// The generation the store was asked for; `None` when the digest was not
+	/// catalogued.
+	inspected: Option<StorageGeneration>,
+}
+
+impl CopyLost {
+	/// Whether the catalogue still names what was inspected. True holds until
+	/// `tx` ends, because it keeps the digest lock; a writer that has stored the
+	/// bytes again, or holds the lock to, makes it false.
+	async fn confirmed(&self, tx: &mut crate::database::native::Transaction) -> Result<bool> {
+		// The slot before the digest, as a promotion takes them.
+		lifecycle::load(tx, self.layer).await?;
+		let digest = self.digest.to_string();
+		Ok(
+			blob_fencing::try_lock_digest(tx, &self.tenant, &digest).await?
+				&& blob_fencing::catalogued(tx, &self.tenant, &digest)
+					.await?
+					.map(|(_, generation)| generation)
+					== self.inspected,
+		)
+	}
 }
 
 /// An answer for the seam.
@@ -82,10 +114,10 @@ enum Answer {
 		digest: Digest,
 		bytes: u64,
 		/// The staging reservation that protects the published object until
-		/// the answer's transaction promotes it (ADR 0239 §1b).
+		/// the answer's transaction promotes it (ADR 0255 §1b).
 		reservations: staging::Reservations,
 		/// The inputs the snapshot was asked against: a Stint Rebase can
-		/// move the live Layer before the answer arrives (ADR 0239 §2b).
+		/// move the live Layer before the answer arrives (ADR 0255 §2b).
 		capture: lifecycle::Capture,
 	},
 }
@@ -113,7 +145,7 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 	use futures_util::{StreamExt as _, stream};
 	let _pass = sweep::Pass::start("layer_outbox");
 	let mut due = Query::select();
-	// Materialize commands run only on the dedicated Materializer (ADR 0239
+	// Materialize commands run only on the dedicated Materializer (ADR 0255
 	// §3b): neither this pass nor `run_layer_now` may wait on one.
 	due.from_as("execution_task_layer_commands", "c")
 		.and_where(Expr::col("command_kind").eq(Expr::value(lifecycle::LIFECYCLE_COMMANDS)))
@@ -360,13 +392,20 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 struct Settled {
 	released: bool,
 	poll: bool,
-	fold_layer: Option<Uuid>,
+	/// A copy was saved, which a completed Task's Fold may wait for.
+	saved: bool,
 	promoted: bool,
 	/// The step queued a Checkpoint Tree materialization.
 	materialize: bool,
 }
 
 impl Settled {
+	fn take(&mut self, answered: &Answered) {
+		self.released = answered.released;
+		self.promoted = answered.promoted;
+		self.materialize = answered.materialize;
+	}
+
 	async fn after(self, store: &Store) -> Result<()> {
 		if self.released {
 			cluster::invalidate(store);
@@ -378,8 +417,8 @@ impl Settled {
 		if self.materialize {
 			super::materialize::wake();
 		}
-		if let Some(layer) = self.fold_layer {
-			super::fold::complete_pending(store, layer).await?;
+		if self.saved {
+			super::fold::wake();
 		}
 		Ok(())
 	}
@@ -389,7 +428,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	let mut settled = Settled {
 		released: false,
 		poll: false,
-		fold_layer: None,
+		saved: false,
 		promoted: false,
 		materialize: false,
 	};
@@ -401,28 +440,44 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	match outcome {
 		Outcome::Answered(answer) => {
 			if let Some(answer) = answer {
-				if let Answer::Snapshot { layer, .. } = &answer {
-					settled.fold_layer = Some(*layer);
-				}
+				settled.saved = matches!(&answer, Answer::Snapshot { .. });
 				settled.poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
-				let answered = answer_with(&mut tx, answer).await?;
-				settled.released = answered.released;
-				settled.promoted = answered.promoted;
-				settled.materialize = answered.materialize;
+				settled.take(&answer_with(&mut tx, answer).await?);
 			}
 			forget(&mut tx, row.id).await?;
 		}
-		Outcome::Obsolete => forget(&mut tx, row.id).await?,
-		Outcome::Repeat(after) => {
-			current.next_attempt_at = Utc::now() + after;
-			TaskLayerCommand::objects()
-				.save_with_executor(&mut *tx, &current)
-				.await
-				.map_err(DbError::from)?;
+		Outcome::CopyLost(lost) => {
+			if lost.confirmed(&mut tx).await? {
+				let event = Event::CopyChecked {
+					checkpoint: lost.checkpoint,
+					present: false,
+				};
+				settled.take(&answer_with(&mut tx, Answer::Layer(lost.layer, event)).await?);
+				forget(&mut tx, row.id).await?;
+			} else {
+				// Look again, at the generation the catalogue names now.
+				defer(&mut tx, &mut current, chrono::Duration::zero()).await?;
+			}
 		}
+		Outcome::Obsolete => forget(&mut tx, row.id).await?,
+		Outcome::Repeat(after) => defer(&mut tx, &mut current, after).await?,
 	}
 	tx.commit().await?;
 	Ok(settled)
+}
+
+/// Run the command again `after` a wait.
+async fn defer(
+	tx: &mut crate::database::native::Transaction,
+	command: &mut TaskLayerCommand,
+	after: chrono::Duration,
+) -> Result<()> {
+	command.next_attempt_at = Utc::now() + after;
+	TaskLayerCommand::objects()
+		.save_with_executor(&mut **tx, command)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
 }
 
 async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Result<()> {
@@ -436,7 +491,7 @@ async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Resu
 /// Apply an answer through the seam. A committed snapshot's staging
 /// reservation is promoted to a Tenant blob at its storage generation, with
 /// its capture provenance, in the transaction that records
-/// `snapshot_uploaded` (ADR 0239 §1b step 4).
+/// `snapshot_uploaded` (ADR 0255 §1b step 4).
 async fn answer_with(
 	tx: &mut crate::database::native::Transaction,
 	answer: Answer,
@@ -495,7 +550,7 @@ async fn answer_with(
 				let rows = &mut applied.rows;
 				staging::promote(tx, &reservations).await?;
 				lifecycle::record_capture(tx, rows, checkpoint, &capture, bytes).await?;
-				preservation::captured(tx, rows, checkpoint, &hash).await?;
+				preservation::captured(tx, rows, checkpoint, &hash, &capture).await?;
 				rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
 				if matches!(checkpoint, CheckpointKey::Stint(_)) {
 					rows.layer.stint_delta = Some(hash);
@@ -663,16 +718,14 @@ async fn run_layer(
 			let Some(placement) = placement(&current, None)? else {
 				return Ok(Outcome::Obsolete);
 			};
-			let mut body =
-				serde_json::to_value(ensure_settings(store, &current, &placement).await?)?;
-			let fields = body
-				.as_object_mut()
-				.ok_or_else(|| Error::Invalid("invalid Task Pod settings".into()))?;
-			fields.insert("pod_generation".into(), json!(pod_generation));
-			fields.insert("task_generation".into(), json!(task_generation));
-			fields.insert("claim_uid".into(), json!(claim_uid));
-			fields.insert("restore".into(), json!(restore));
-			fields.insert("fresh".into(), json!(fresh));
+			let body = aidash_application::ports::capabilities::runner::ensure_pod(
+				serde_json::to_value(ensure_settings(store, &current, &placement).await?)?,
+				*pod_generation,
+				*task_generation,
+				claim_uid.as_deref(),
+				restore.as_deref(),
+				*fresh,
+			)?;
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
 			match runner.ensure_at_placement(&body).await {
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
@@ -719,10 +772,10 @@ async fn run_layer(
 			} else {
 				"/v2/pods/delete"
 			};
-			let body = json!({
-				"scratch_space_id": current.layer.scratch_space_id,
-				"pod_generation": pod_generation,
-			});
+			let body = aidash_application::ports::capabilities::runner::pod_lifecycle(
+				current.layer.scratch_space_id,
+				*pod_generation,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner.lifecycle_call(path, &body, &placement).await {
 				// No Pod of that generation exists: it is gone (contract).
@@ -813,21 +866,14 @@ async fn run_layer(
 				return Ok(Outcome::Obsolete);
 			};
 			preservation::pin_inputs(store, &current.layer, placement.fence).await?;
-			// The Runner names a non-final reader by UUID. Only the server
-			// distinguishes on-demand copies from real Stints.
-			let wire_checkpoint = match checkpoint {
-				CheckpointKey::Copy(id) => json!({ "of": "stint", "id": id }),
-				_ => json!(checkpoint),
-			};
 			let capture = lifecycle::Capture::of(&current.layer, *task_generation);
-			let body = json!({
-				"checkpoint": wire_checkpoint,
-				"task_generation": task_generation,
-				"versions": {
-					"base": capture.base,
-					"inherited": capture.inherited,
-				},
-			});
+			let body = aidash_application::ports::capabilities::runner::layer_snapshot(
+				checkpoint,
+				slot.layer.claim_uid.as_deref(),
+				*task_generation,
+				capture.base,
+				capture.inherited,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			let failed = |counted| {
 				Outcome::Answered(Some(Answer::Layer(
@@ -859,7 +905,7 @@ async fn run_layer(
 					return Ok(failed(!unreachable(&error)));
 				}
 			};
-			// Two-phase publication (ADR 0239 §1b): stage the stream, reserve
+			// Two-phase publication (ADR 0255 §1b): stage the stream, reserve
 			// its digest and publish it to the reserved generation on one
 			// isolated task root that lends the token; the answer's
 			// transaction promotes it.
@@ -896,11 +942,11 @@ async fn run_layer(
 			let Some(placement) = placement(&current, None)? else {
 				return Ok(Outcome::Obsolete);
 			};
-			let body = json!({
-				"scratch_space_id": current.layer.scratch_space_id,
-				"claim_uid": claim_uid,
-				"task_generation": slot.layer.task_generation,
-			});
+			let body = aidash_application::ports::capabilities::runner::layer_release(
+				current.layer.scratch_space_id,
+				claim_uid.as_deref(),
+				slot.layer.task_generation,
+			);
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner
 				.lifecycle_call("/v2/layer/release", &body, &placement)
@@ -939,14 +985,14 @@ async fn run_layer(
 				return Ok(Outcome::Repeat(chrono::Duration::seconds(30)));
 			};
 			let previous = current.layer.storage_bytes - current.layer.pending_bytes.unwrap_or(0);
-			let body = json!({
-				"pod_id": pod.id,
-				"generation": pod.generation,
-				"layer_id": layer_id,
-				"claim_uid": claim,
-				"pool_id": pool,
-				"target_bytes": target,
-			});
+			let body = aidash_application::ports::capabilities::runner::expand_volume(
+				pod.id,
+				pod.generation,
+				layer_id,
+				claim,
+				pool,
+				*target,
+			);
 			use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 			let answer = crate::bootstrap::operation_runner(store)?
 				.request("POST", "/v3/task-pods/expand", Some(&body))
@@ -979,12 +1025,18 @@ async fn run_layer(
 			}
 			let present = match digest.parse::<Digest>() {
 				Ok(digest) => {
-					store
-						.capabilities
-						.blob_store()
-						.await?
-						.exists(&current.layer.tenant, digest)
-						.await?
+					let tenant = current.layer.tenant.clone();
+					let (inspected, present) = inspect_copy(store, tenant.clone(), digest).await?;
+					if !present {
+						return Ok(Outcome::CopyLost(CopyLost {
+							layer: layer_id,
+							tenant,
+							checkpoint: *checkpoint,
+							digest,
+							inspected,
+						}));
+					}
+					true
 				}
 				Err(_) => false,
 			};
@@ -1002,6 +1054,36 @@ async fn run_layer(
 		// Server-only commands run inside `lifecycle::apply`.
 		_ => Ok(Outcome::Obsolete),
 	}
+}
+
+/// The generation the digest's catalogue row names, and whether the store
+/// still holds it. Another generation is no proof: nothing protects it.
+async fn inspect_copy(
+	store: &Store,
+	tenant: String,
+	digest: Digest,
+) -> Result<(Option<StorageGeneration>, bool)> {
+	let blobs = store.capabilities.blob_store().await?;
+	let pool = store.control_pool.clone();
+	crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move {
+			let scope = TenancyScope::tenant(&tenant)?;
+			let hash = digest.to_string();
+			let row = pool
+				.scoped_with(outside, &scope, async |tx| {
+					blob_fencing::catalogued(tx, &tenant, &hash).await
+				})
+				.await?;
+			let Some((_, generation)) = row else {
+				return Ok((None, false));
+			};
+			let present = blobs
+				.exists_generation(outside, &tenant, digest, generation)
+				.await?;
+			Ok((Some(generation), present))
+		})
+	})
+	.await
 }
 
 /// What staging a snapshot stream left for the command.
@@ -1074,30 +1156,68 @@ async fn stage_snapshot(
 				.get(digest)
 				.cloned()
 				.ok_or_else(|| Error::Internal("the snapshot's reservation is missing".into()))?;
-			let (true, Some(generation)) = (reserved.upload, reserved.generation) else {
-				// Already catalogued: the reservation only pins it.
-				discard_staged(blobs.as_ref(), outside, staged).await;
-				return Ok(SnapshotStaging::Ready {
-					digest,
-					bytes,
-					reservations,
-				});
-			};
+			let mut generation = reserved.generation;
+			let renewal = staging::Renewal::start(&pool, outside, &reservations);
+			if !reserved.upload {
+				// Already catalogued: the reservation pins it. The last volume
+				// may be deleted once this snapshot is saved, so a catalogue
+				// row alone does not prove the copy (ADR 0180), and neither
+				// does another generation, which nothing protects. While the
+				// pin holds, nothing collects the catalogued one.
+				let present = blobs
+					.exists_generation(outside, &tenant, digest, generation)
+					.await;
+				let gone = match present {
+					Ok(true) => {
+						renewal.finish().await;
+						discard_staged(blobs.as_ref(), outside, staged).await;
+						return Ok(SnapshotStaging::Ready {
+							digest,
+							bytes,
+							reservations,
+						});
+					}
+					// Its bytes are gone: store them again from this stream.
+					Ok(false) => {
+						tracing::warn!(layer_id = %layer_id, %digest, "a catalogued snapshot lost its bytes; storing it again");
+						staging::repair(&pool, outside, &mut reservations, digest)
+							.await
+							.map(|repair| generation = repair)
+					}
+					Err(error) => Err(error.into()),
+				};
+				if let Err(error) = gone {
+					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot check failed");
+					renewal.finish().await;
+					discard_staged(blobs.as_ref(), outside, staged).await;
+					staging::abandon(&pool, outside, &reservations).await?;
+					return Ok(if error.retryable() {
+						SnapshotStaging::Deferred
+					} else {
+						SnapshotStaging::Failed
+					});
+				}
+			}
 			// An object already at the reserved generation is not catalogued
-			// yet, so read it back before promote may vouch for it (ADR 0239
+			// yet, so read it back before promote may vouch for it (ADR 0255
 			// §1c, the `store_verified` guarantee).
 			let proven = match blobs.publish_staged(outside, staged, generation).await {
 				Ok(PutResult::Inserted) => Ok(true),
 				Ok(PutResult::AlreadyPresent) => {
 					blobs
-						.verify_generation(outside, &tenant, digest, Some(generation), bytes)
+						.verify_generation(outside, &tenant, digest, generation, bytes)
 						.await
 				}
 				Err(error) => Err(error),
 			};
+			renewal.finish().await;
 			match proven {
 				Ok(true) => {
-					reservations.record(digest, generation)?;
+					if reserved.upload {
+						reservations.record(digest, generation)?;
+					} else {
+						reservations.record_repair(digest)?;
+					}
 					Ok(SnapshotStaging::Ready {
 						digest,
 						bytes,
@@ -1245,13 +1365,12 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 			if let Some(reservation) = recorded_reservation(&found) {
 				settings.task_reservation = reservation;
 			}
-			let body = json!({
-				"action": "warm",
-				"pod_id": pod_id,
-				"generation": found.generation,
-				"scratch_space_id": found.scratch_space_id,
-				"settings": settings,
-			});
+			let body = aidash_application::ports::capabilities::runner::warm_pod(
+				pod_id,
+				found.generation,
+				found.scratch_space_id,
+				&settings,
+			);
 			match runner
 				.request("POST", "/v3/task-pool/reconcile", Some(&body))
 				.await
@@ -1272,12 +1391,11 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 			if !(current || retiring) {
 				return Ok(Outcome::Obsolete);
 			}
-			let body = json!({
-				"action": "retire",
-				"pod_id": pod_id,
-				"generation": pod_generation,
-				"scratch_space_id": found.scratch_space_id,
-			});
+			let body = aidash_application::ports::capabilities::runner::retire_warm_pod(
+				pod_id,
+				pod_generation,
+				found.scratch_space_id,
+			);
 			match runner
 				.request("POST", "/v3/task-pool/reconcile", Some(&body))
 				.await

@@ -1,20 +1,13 @@
 {
   "schema_version": 1,
-  "description": "ADR 0239 site-scoped audited synchronous file I/O inside async code outside task_pods and the harness execution driver. New sites fail; stale or moved entries fail.",
+  "description": "ADR 0255 site-scoped audited synchronous file I/O inside async code outside task_pods and the harness execution driver. New sites fail; stale or moved entries fail.",
   "entries": [
     {
       "path": "server/src/apps/execution/repositories/operations/external_agent_artifacts.rs",
-      "site": "download",
+      "site": "retain",
       "count": 1,
       "category": "legacy-followup",
-      "reason": "Pre-existing tempfile::tempfile() spool creation for External Agent artifact downloads; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0239 PR 1B scope)."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/operations/stopped_logs.rs",
-      "site": "begin",
-      "count": 1,
-      "category": "legacy-followup",
-      "reason": "Pre-existing tempfile::tempfile() spool creation for stopped-log receipts; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0239 PR 1B scope)."
+      "reason": "Pre-existing tempfile::tempfile() spool creation for External Agent artifact downloads; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0255 PR 1B scope)."
     },
     {
       "path": "server/src/apps/federation/peer/services/key_commands.rs",
@@ -28,49 +21,49 @@
       "site": "impl StagedFile::stream",
       "count": 1,
       "category": "legacy-followup",
-      "reason": "Pre-existing NamedTempFile::new_in staging for message files; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0239 PR 1B scope)."
+      "reason": "Pre-existing NamedTempFile::new_in staging for message files; move into spawn_blocking in a follow-up outside the task_pods archive engine (ADR 0255 PR 1B scope)."
     },
     {
       "path": "server/src/apps/knowledge/repositories/recovery/history.rs",
       "site": "impl FileRecovery::reconstruct",
       "count": 2,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/apps/knowledge/repositories/recovery.rs",
       "site": "impl FileRecovery::initialize",
       "count": 3,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/apps/knowledge/services/memory_recovery/protection.rs",
       "site": "backup_all",
       "count": 6,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/apps/knowledge/services/memory_recovery/protection.rs",
       "site": "transfer",
       "count": 3,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/apps/knowledge/services/memory_recovery.rs",
       "site": "backup_to",
       "count": 1,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/apps/knowledge/services/memory_recovery.rs",
       "site": "prune",
       "count": 3,
       "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0239 PR 1B."
+      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
     },
     {
       "path": "server/src/bootstrap.rs",
@@ -85,6 +78,20 @@
       "count": 2,
       "category": "startup",
       "reason": "In-process Runner mTLS test fixture writes its throwaway certificate folder once at construction; never used by a serving Deployment."
+    },
+    {
+      "path": "enterprise/auth/src/apps/authentication/server/grpc.rs",
+      "site": "serve_on",
+      "count": 3,
+      "category": "startup",
+      "reason": "Reads the gRPC server's certificate, key and client CA once before it accepts connections."
+    },
+    {
+      "path": "enterprise/auth/src/bin/manage.rs",
+      "site": "mod native::run",
+      "count": 1,
+      "category": "startup",
+      "reason": "The import-legacy management command reads its input file once; the process serves nothing."
     }
   ]
 }

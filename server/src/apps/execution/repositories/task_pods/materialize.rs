@@ -1,4 +1,4 @@
-//! The dedicated Checkpoint Tree Materializer (ADR 0239 §3b).
+//! The dedicated Checkpoint Tree Materializer (ADR 0255 §3b).
 //!
 //! Materialize commands live in the Layer command table with
 //! `command_kind = 'materialize_checkpoint'`; neither `outbox::run` nor
@@ -12,7 +12,7 @@
 //! `command.attempts` counts claims (including lost ones and contention);
 //! the checkpoint's `materialization_attempts`, which the reducer owns,
 //! counts only archive failures.
-use super::{bases, lifecycle, locks, snapshot};
+use super::{bases, fold, lifecycle, locks, snapshot, waits};
 use crate::{
 	Error, Result,
 	apps::execution::models::task_pods::{LayerCheckpoint, SpaceBaseVersion},
@@ -41,7 +41,7 @@ use uuid::Uuid;
 mod claim;
 mod construct;
 mod derive;
-/// Readers of published trees for the Checkpoint Tree consumers (ADR 0239
+/// Readers of published trees for the Checkpoint Tree consumers (ADR 0255
 /// §2c).
 pub(super) mod read;
 #[cfg(test)]
@@ -90,12 +90,13 @@ pub(crate) fn wake() {
 #[derive(Debug)]
 pub(super) enum Failure {
 	/// The checkpoint is no longer publishable, or the claim was lost: the
-	/// work is dropped without an event.
+	/// work is dropped without an event, and nobody who waits is told.
 	Stale,
-	/// Contention, a deleting blob, a lost reservation or the spool budget:
-	/// the command runs again without counting a failure.
+	/// Contention, a temporary database failure, a deleting blob, a lost
+	/// reservation or the spool budget: the command runs again without
+	/// counting a failure.
 	Busy(String),
-	/// The Tenant's storage is full.
+	/// The Tenant's storage or this server's spool disk is full.
 	Blocked(String),
 	/// The archive cannot be derived now (`Transient`) or ever.
 	Failed(MaterializationErrorKind, String),
@@ -104,10 +105,21 @@ pub(super) enum Failure {
 impl Failure {
 	/// Classify an error of a step whose own failures are `kind`.
 	pub(super) fn classify(error: Error, kind: MaterializationErrorKind) -> Self {
-		if crate::database::sweep::busy(&error) {
+		// A refused connection or a lost serialization race says nothing about
+		// the archive, so it never spends the archive's attempts.
+		if error.is_transient_database() {
 			return Self::Busy(error.to_string());
 		}
 		match error {
+			// Space comes back when other work ends; the archive is sound.
+			Error::Io(error)
+				if matches!(
+					error.kind(),
+					std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+				) =>
+			{
+				Self::Blocked(format!("the server's archive spool is full: {error}"))
+			}
 			Error::TransactionPending | Error::Unavailable(_) => Self::Busy(error.to_string()),
 			Error::Conflict(message) if message.starts_with("STORAGE_QUOTA") => {
 				Self::Blocked(message)
@@ -245,27 +257,34 @@ pub(super) async fn once(
 	timing: Timing,
 	stopping: &watch::Receiver<bool>,
 ) -> Result<bool> {
-	let Some(size) = claim::peek(store).await? else {
-		return Ok(false);
-	};
-	// Reserve the spool before claiming. An archive larger than the whole
-	// budget is claimed without one and fails without being read.
 	let capacity = snapshot::spool_capacity();
-	let permit = if size <= capacity {
-		match snapshot::spool_permit(size).await {
-			Ok(permit) => Some(permit),
-			// Other archives hold the budget; nothing is claimed.
-			Err(Error::Unavailable(_)) => return Ok(false),
-			Err(error) => return Err(error),
+	let mut missed = None;
+	let (claimed, permit) = loop {
+		let Some((command, size)) = claim::peek(store).await? else {
+			return Ok(false);
+		};
+		if missed == Some(command) {
+			// Still due and still not ours: its row is being written. Wait
+			// instead of asking again at once.
+			return Ok(false);
 		}
-	} else {
-		None
-	};
-	let reserved = permit
-		.as_ref()
-		.map_or(u64::MAX, snapshot::SpoolPermit::bytes);
-	let Some(claimed) = claim::claim(store, reserved, timing).await? else {
-		return Ok(false);
+		// Reserve the spool before claiming. An archive larger than the whole
+		// budget is claimed without one and fails without being read.
+		let permit = if size <= capacity {
+			match snapshot::spool_permit(size).await {
+				Ok(permit) => Some(permit),
+				// Other archives hold the budget; nothing is claimed.
+				Err(Error::Unavailable(_)) => return Ok(false),
+				Err(error) => return Err(error),
+			}
+		} else {
+			None
+		};
+		match claim::claim(store, command, timing).await? {
+			Some(claimed) => break (claimed, permit),
+			// Another worker took it: look at what is due now.
+			None => missed = Some(command),
+		}
 	};
 	let heartbeat = claim::Heartbeat::start(&claimed);
 	let outcome = construct::run(
@@ -277,39 +296,69 @@ pub(super) async fn once(
 		stopping,
 	)
 	.await;
-	let outcome = match outcome {
-		Ok(built) => construct::finalize(store, &claimed, built).await,
-		Err(failure) => Err(failure),
-	};
-	if let Err(failure) = outcome {
-		settle(store, &claimed, failure, timing).await?;
-	}
+	let concluded = conclude(store, &claimed, outcome, timing).await;
 	drop(heartbeat);
+	concluded?;
 	Ok(true)
 }
 
+/// Publish what an attempt built, or record why it did not, and let the waiters
+/// go on once this attempt committed the tree's end. An attempt that lost its
+/// claim changes nothing: its successor's tree may still be pending.
+async fn conclude(
+	store: &Store,
+	claimed: &Claimed,
+	outcome: std::result::Result<construct::Built, Failure>,
+	timing: Timing,
+) -> Result<()> {
+	let outcome = match outcome {
+		Ok(built) => construct::finalize(store, claimed, built).await,
+		Err(failure) => Err(failure),
+	};
+	let terminal = match outcome {
+		Ok(()) => true,
+		Err(failure) => settle(store, claimed, failure, timing).await?,
+	};
+	if terminal {
+		// A Fold uploads for as long as the storage takes; it must not hold
+		// this worker from the next tree.
+		fold::wake();
+		if let Err(error) = waits::retry_checkpoint_waiters(store, claimed.checkpoint).await {
+			// The outcome is committed; the waiters retry after their backoff.
+			tracing::debug!(%error, checkpoint = %claimed.checkpoint, "Checkpoint Tree waiters keep their backoff");
+		}
+	}
+	Ok(())
+}
+
 /// Record a materialization that did not publish, in one transaction
-/// fenced by the claim.
-async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timing) -> Result<()> {
+/// fenced by the claim. `true` when the tree will never be built.
+async fn settle(
+	store: &Store,
+	claimed: &Claimed,
+	failure: Failure,
+	timing: Timing,
+) -> Result<bool> {
 	let mut tx = store.control_pool.begin(&claim::scope()).await?;
 	let Some(rows) = lifecycle::load(&mut *tx, claimed.layer).await? else {
 		// The Layer is gone with its checkpoints and commands.
 		tx.commit().await?;
-		return Ok(());
+		return Ok(false);
 	};
 	if !claim::hold(&mut *tx, claimed).await? {
 		// Another worker owns the command now; its outcome counts.
 		tx.commit().await?;
-		return Ok(());
+		return Ok(false);
 	}
 	let now = Utc::now();
+	let fails = matches!(failure, Failure::Failed(..));
 	let event = match failure {
 		Failure::Stale => None,
 		Failure::Busy(detail) => {
 			tracing::debug!(checkpoint = %claimed.checkpoint, %detail, "Checkpoint Tree materialization deferred");
 			claim::release(&mut *tx, claimed, timing.busy_retry).await?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		Failure::Blocked(detail) => Some(Event::MaterializationBlocked {
 			checkpoint: claimed.checkpoint,
@@ -334,7 +383,7 @@ async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timi
 			.any(aidash_domain::scratch::lifecycle::Command::materializes)
 		{
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 	}
 	claim::finish(&mut *tx, claimed).await?;
@@ -342,7 +391,7 @@ async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timi
 	if settled {
 		super::wait_release::notify();
 	}
-	Ok(())
+	Ok(settled && fails)
 }
 
 use claim::Claimed;

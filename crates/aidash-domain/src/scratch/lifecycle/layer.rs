@@ -195,9 +195,13 @@ pub struct Checkpoint {
 	pub requested: bool,
 	/// While `requested`, the answer deadline; otherwise the next attempt.
 	pub retry_at: Option<DateTime<Utc>>,
-	/// Its Checkpoint Tree (ADR 0239), orthogonal to `state`.
+	/// Its Checkpoint Tree (ADR 0255), orthogonal to `state`.
 	#[serde(default)]
 	pub materialization: Materialization,
+	/// The Task generation the outstanding request was sent under. A reply
+	/// from another generation is stale.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_generation: Option<NonZeroU64>,
 }
 
 impl Checkpoint {
@@ -214,11 +218,12 @@ impl Checkpoint {
 			requested: false,
 			retry_at: None,
 			materialization: Materialization::default(),
+			request_generation: None,
 		}
 	}
 
 	/// The invariants the database CHECKs on `execution_layer_checkpoints`
-	/// (ADR 0239 §3a): only a saved checkpoint with a digest has a pending,
+	/// (ADR 0255 §3a): only a saved checkpoint with a digest has a pending,
 	/// paused or published tree, and a published tree names its outputs.
 	pub fn consistent(&self) -> bool {
 		use super::materialization::MaterializationState as M;
@@ -235,11 +240,12 @@ impl Checkpoint {
 			&& (self.materialization.state == M::Ready) == self.materialization.tree.is_some()
 	}
 
-	/// Mark a snapshot request as sent at `now`.
-	pub fn request(&mut self, now: DateTime<Utc>) {
+	/// Mark a snapshot request as sent at `now` under `task_generation`.
+	pub fn request(&mut self, now: DateTime<Utc>, task_generation: NonZeroU64) {
 		self.state = CheckpointState::Pending;
 		self.requested = true;
 		self.retry_at = Some(now + ANSWER_DEADLINE);
+		self.request_generation = Some(task_generation);
 	}
 
 	/// A request whose answer never came may be sent again.
