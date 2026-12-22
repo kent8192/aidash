@@ -33,7 +33,7 @@ async fn assert_question_closed(c: &CoreFixture, id: Uuid) {
 }
 
 /// The file that holds `digest`'s bytes now: the generation its writer stored
-/// it at, or else the generation fixtures write (ADR 0239 §1a).
+/// it at, or else the generation fixtures write (ADR 0255 §1a).
 pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 	let tenant = aidash_server::capabilities::objects::digest(b"acme");
 	let key = c

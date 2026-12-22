@@ -1,4 +1,4 @@
-//! Collection's three steps (ADR 0239 §1a).
+//! Collection's three steps (ADR 0255 §1a).
 //!
 //! 1. A short transaction holds the digest lock, proves that no owner names
 //!    the digest (including live `core_blob_uploads` reservations) and commits

@@ -1,4 +1,4 @@
-//! Build a claimed checkpoint's tree and publish it (ADR 0239 §3b).
+//! Build a claimed checkpoint's tree and publish it (ADR 0255 §3b).
 //!
 //! 1. Derive the four artifacts from the archive spool, outside any
 //!    transaction.

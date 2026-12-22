@@ -3,7 +3,7 @@
 use crate::apps::execution::{
 	capabilities::models::CoreOperations,
 	models::{
-		context_journal::RunContextEvent,
+		context_journal::{RunContextEvent, RunContextJournal},
 		task_pods::{TaskLayer, TaskPod},
 	},
 	repositories::task_pods::{
@@ -388,7 +388,13 @@ pub(super) async fn plan_files(
 	}
 	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 		Ok(binding) => binding,
-		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
+		Err(
+			Error::NotFound(_)
+			| Error::Conflict(_)
+			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unavailable(_),
+		) => {
 			return Ok(Vec::new());
 		}
 		Err(error) => return Err(error),
@@ -482,7 +488,11 @@ async fn inspect_work_file(
 		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 			Ok(binding) => binding,
 			Err(
-				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
+				Error::NotFound(_)
+				| Error::Conflict(_)
+				| Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unavailable(_),
 			) => return Ok(StorageProbe::Unavailable),
 			Err(error) => return Err(error),
 		};
@@ -532,6 +542,7 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 			Error::NotFound(_)
 			| Error::Conflict(_)
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_)
 			| Error::Invalid(_),
 		) => return Ok(StorageProbe::Unavailable),
@@ -583,6 +594,19 @@ async fn load_journal_entries(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Option<Vec<JournalRecord>>> {
+	// A retained projection cannot replace expired execution evidence.
+	match RunContextJournal::require_events(
+		&mut **access.tx,
+		run.id,
+		reinhardt::query::LockType::Share,
+	)
+	.await
+	{
+		Err(Error::JournalExpired) => return Ok(None),
+		other => {
+			other?;
+		}
+	}
 	let tenant = access.identity.tenant.clone();
 	let err = reinhardt::core::exception::Error::from;
 	let rows = RunContextEvent::objects()

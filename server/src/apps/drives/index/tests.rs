@@ -224,7 +224,7 @@ impl Fixture {
 		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&base,
@@ -235,6 +235,7 @@ impl Fixture {
 				run_id: None,
 				operation_id: None,
 				task_id: None,
+				sources: None,
 			},
 		)
 		.await;

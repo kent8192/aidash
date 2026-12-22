@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("static_checks", ROOT / "scripts" / "static_checks.py")
@@ -212,11 +213,11 @@ class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+        tree.write("crates/aidash-runner-protocol/src/error.rs",
                    '"busy" => Self::Busy,')
-        tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("busy");')
         self.assertEqual(static_checks.check_runner_codes(tree.root), [])
-        tree.write("runner/api.py", 'raise ExecutionPodError("changed", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("changed");')
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
@@ -620,21 +621,151 @@ class RunnerOutsideLocksTests(unittest.TestCase):
 
 
 class RunnerIdentityTests(unittest.TestCase):
+    CONTRACT = "crates/aidash-runner-protocol/src/canonical.rs"
+    PROOF = "crates/aidash-runner-proof/src/lib.rs"
+    EXECUTION = "runner/crates/aidash-runner/src/execution_pod.rs"
+    GUEST = "runner/crates/aidash-runner/src/guest.rs"
+    SUPERVISE = "runner/crates/aidash-pod-helper/src/supervise.rs"
+
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        self.sources = {
+            name: (static_checks.ROOT / name).read_text()
+            for name in (self.CONTRACT, self.PROOF, self.EXECUTION, self.GUEST, self.SUPERVISE)
+        }
+        for name, text in self.sources.items():
+            self.tree.write(name, text)
+
+    def errors_after(self, name, old, new):
+        text = self.sources[name]
+        self.assertIn(old, text)
+        self.tree.write(name, text.replace(old, new))
+        errors = static_checks.check_runner_identity(self.tree.root)
+        self.tree.write(name, text)
+        return errors
+
+    def test_the_shared_proof_passes(self):
+        self.assertEqual(static_checks.check_runner_identity(self.tree.root), [])
+
     def test_a_request_with_a_run_credential_is_digested_without_it(self):
+        [error] = self.errors_after(self.CONTRACT, '"proxy_credential"', '"other"')
+        self.assertIn("proxy_credential", error)
+
+    def test_each_proof_covers_its_canonical_wire(self):
+        for old, new, function in (
+            ("Sha256::digest(request_wire(request))", "Sha256::digest(request.to_string())", "request_identity"),
+            ("Sha256::digest(allocation_wire(receipt))", "Sha256::digest(receipt.to_string())", "allocation_digest"),
+            ("receipt_wire(result).as_bytes()", "result.to_string().as_bytes()", "receipt_proof"),
+            ("receipt_proof(result, key).finalize()", "other(result, key).finalize()", "sign_receipt"),
+            ("receipt_proof(result, key).verify_slice", "other(result, key).verify_slice", "verify_receipt"),
+        ):
+            with self.subTest(function=function):
+                [error] = self.errors_after(self.PROOF, old, new)
+                self.assertIn(f"compute {function} over", error)
+
+    def test_the_runner_and_the_helper_use_the_shared_proof(self):
+        for name, old, new, function in (
+            (self.EXECUTION, "= request_identity(&b)", "= hash(&b)", "submit_internal"),
+            (self.EXECUTION, "&& verify_receipt(", "&& accept(", "verified"),
+            (self.GUEST, "= request_identity(&req)", "= hash(&req)", "python"),
+            (self.SUPERVISE, "json!(sign_receipt(", "json!(hash(", "sign"),
+            (self.SUPERVISE, "use aidash_runner_proof::", "use crate::receipt::", "sign"),
+        ):
+            with self.subTest(name=name, old=old):
+                [error] = self.errors_after(name, old, new)
+                self.assertIn(name, error)
+                self.assertIn(f"in {function} ", error)
+
+
+class RunnerProofBoundaryTests(unittest.TestCase):
+    def test_only_the_proof_crate_defines_proofs(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        submit = ("def submit(request):\n"
-                  "    credential = request.get('proxy_credential')\n"
-                  "    digest = {}\n")
-        tree.write("runner/api.py", submit.format("request_identity(request)"))
-        # A request without a Run Credential may bind every field.
-        tree.write("runner/sandbox.py", "def accept(request):\n"
-                   "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
-        tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
-        self.assertEqual(static_checks.check_runner_identity(tree.root), [])
-        tree.write("runner/api.py", submit.format("hashlib.sha256(json.dumps(request, sort_keys=True).encode())"))
-        self.assertEqual(len(errors := static_checks.check_runner_identity(tree.root)), 1)
-        self.assertIn("runner/api.py:3: digest a command with request_identity", errors[0])
+        tree.write("crates/aidash-runner-proof/src/lib.rs", "pub fn sign_receipt(result: &Value) -> String {}\n")
+        tree.write(
+            "runner/src/lib.rs",
+            "pub use aidash_runner_proof::{sign_receipt, verify_receipt};\n"
+            "// fn sign_receipt(result) moved to aidash-runner-proof\n"
+            "pub fn verify_receipts(all: &[Value]) {}\nfn keeps_the_request_identity() {}\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_runner_proof_boundary(tree.root), [])
+        names = ("sign_receipt", "verify_receipt", "hmac_sha256", "allocation_digest", "request_identity")
+        tree.write("runner/src/canonical.rs", "".join(f"pub(crate) fn {name}(value: &Value) {{}}\n" for name in names))
+        tree.commit()
+        errors =static_checks.check_runner_proof_boundary(tree.root)
+        self.assertEqual(len(errors), len(names))
+        for line, error in enumerate(errors, 1):
+            self.assertIn(f"runner/src/canonical.rs:{line}:", error)
+
+
+class SharedManifestTests(unittest.TestCase):
+    def test_shared_crates_inherit_nothing(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        protocol, proof = (f"crates/aidash-runner-{name}/Cargo.toml" for name in ("protocol", "proof"))
+        for name in (protocol, proof):
+            tree.write(name, (static_checks.ROOT / name).read_text())
+        self.assertEqual(static_checks.check_shared_manifests(tree.root), [])
+        for text, where in (
+            ("[package]\nversion.workspace = true\n", "package.version"),
+            ("[lints]\nworkspace = true\n", "lints"),
+            ("[dependencies]\nserde.workspace = true\n", "dependencies.serde"),
+            ("[dev-dependencies]\nserde = { workspace = true }\n", "dev-dependencies.serde"),
+            ("[build-dependencies]\ncc.workspace = true\n", "build-dependencies.cc"),
+            ("[target.'cfg(unix)'.dependencies]\nlibc.workspace = true\n", "target.cfg(unix).dependencies.libc"),
+            ("[workspace]\n", "the top level"),
+        ):
+            with self.subTest(where=where):
+                tree.write(proof, text)
+                [error] = static_checks.check_shared_manifests(tree.root)
+                self.assertIn(proof, error)
+                self.assertIn(f"at {where} ", error)
+
+
+class RunnerDockerManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        for name in static_checks.RUNNER_DOCKERFILES:
+            self.tree.write(name, (static_checks.ROOT / name).read_text())
+
+    def errors_after(self, name, old, new, count=-1):
+        text = (static_checks.ROOT / name).read_text()
+        self.assertIn(old, text)
+        self.tree.write(name, text.replace(old, new, count))
+        errors = static_checks.check_runner_docker_manifests(self.tree.root)
+        self.tree.write(name, text)
+        return errors
+
+    def test_the_current_images_pass(self):
+        self.assertEqual(static_checks.check_runner_docker_manifests(self.tree.root), [])
+
+    def test_an_image_may_not_take_the_root_manifest(self):
+        anchor = "COPY crates/aidash-runner-protocol/"
+        for name in static_checks.RUNNER_DOCKERFILES:
+            for copy in ("COPY Cargo.toml ./", "COPY Cargo.toml Cargo.lock /build/", "ADD ./Cargo.* ./",
+                         'COPY ["Cargo.toml", "./"]', "COPY . ."):
+                with self.subTest(name=name, copy=copy):
+                    [error] = self.errors_after(name, anchor, f"{copy}\n{anchor}", 1)
+                    self.assertIn(f"{name}: stage 1 must not copy the root Cargo.toml", error)
+
+    def test_an_image_may_not_generate_a_manifest(self):
+        for run in ("RUN sed -e 's/a/b/' \\\n    runner/Cargo.toml > Cargo.toml", "RUN echo '[workspace]' > Cargo.toml"):
+            with self.subTest(run=run):
+                [error] = self.errors_after("runner/Dockerfile", "ARG CARGO_BUILD_JOBS=2", run)
+                self.assertIn("must not generate a Cargo.toml", error)
+
+    def test_every_runner_builder_copies_both_shared_crates(self):
+        for name, stages in (("runner/Dockerfile", (1,)), ("runner/control.Dockerfile", (1, 3))):
+            for crate in ("aidash-runner-protocol", "aidash-runner-proof"):
+                with self.subTest(name=name, crate=crate):
+                    errors = self.errors_after(name, f"COPY crates/{crate}/ crates/{crate}/\n", "")
+                    self.assertEqual(
+                        errors,
+                        [f"{name}: stage {stage} builds runner/Cargo.toml and must copy crates/{crate}/" for stage in stages],
+                    )
 
 
 class MigrationTests(unittest.TestCase):
@@ -802,8 +933,54 @@ class BoundaryTests(unittest.TestCase):
         tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
         return tree
 
+    def test_runner_members_resolve_their_own_workspace_and_privilege_boundaries(self):
+        tree = self.tree()
+        tree.write("runner/Cargo.toml", '[workspace.dependencies]\nclient = { package = "kube", version = "1" }')
+        tree.write("runner/crates/control/Cargo.toml", manifest("aidash-runner", "axum", "kube"))
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "aidash-runner-protocol"))
+        tree.write("runner/crates/helper/Cargo.toml", manifest("aidash-pod-helper", "common"))
+        tree.write("runner/crates/guard/Cargo.toml", manifest("aidash-node-guard", "common"))
+        self.assertEqual(static_checks.check_boundaries(tree.root), [])
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "hyper", "k8s-openapi",
+                   dev=["reqwest"], renamed=("web", "axum"))
+                   + "[target.'cfg(unix)'.build-dependencies]\nclient.workspace = true\n")
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 7)
+        for crate, deps in [("aidash-pod-helper", ["axum", "kube", "hyper", "k8s-openapi", "reqwest"]),
+                            ("aidash-node-guard", ["axum", "kube"])]:
+            for dep in deps:
+                self.assertIn(f"{crate} -> common -> {dep}", "\n".join(errors))
+
+    def test_every_runner_member_rejects_server_layers_and_persistence(self):
+        tree = self.tree()
+        deps = ["reinhardt-web", "sqlx", "sea-orm", "aidash-server", "aidash-domain",
+                "aidash-application", "aidash-harness", "aidash-runtime", "aidash-integrations"]
+        tree.write("runner/crates/tools/Cargo.toml", manifest("aidash-sandbox-tools", *deps))
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), len(deps))
+        for dep in deps:
+            self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
+
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
+        name = "aidash-runner-protocol"
+        tree = self.tree(**{name: manifest(name, "serde_json", "sha2", "aidash-domain", dev=["tokio"])
+                            + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
+        tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
+        errors = static_checks.check_boundaries(tree.root)
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in aidash-runner-proof.
+        self.assertEqual(len(errors), 4)
+        for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
+            self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
+
+    def test_the_proof_crate_adds_only_hashing_to_the_protocol(self):
+        name = "aidash-runner-proof"
+        allowed = ("aidash-runner-protocol", "sha2", "hmac", "serde_json")
+        self.assertEqual(static_checks.check_boundaries(self.tree(**{name: manifest(name, *allowed)}).root), [])
+        errors = static_checks.check_boundaries(self.tree(**{name: manifest(name, *allowed, "hex", dev=["tokio"])}).root)
+        self.assertEqual(errors, [f"{name} must not depend on {dep} (ADR 0236)" for dep in ("hex", "tokio")])
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)
@@ -974,6 +1151,28 @@ class FlattenedErrorTests(unittest.TestCase):
             "src/lib.rs", "enum Kind { External(Service), ExternalService(String) }\nlet e = External(String::new());\n"
         ).commit()
         self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
+
+
+class TransientRetryTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_a_new_in_place_wait_must_use_the_retry_helper(self):
+        tree = self.tree().write(
+            "server/src/apps/new.rs", "if error.is_transient_database() { sleep(one_second).await; }\n"
+        ).commit()
+        [error] = static_checks.check_transient_retries(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/new.rs:"), error)
+        self.assertIn("crate::database::retry", error)
+
+    def test_tests_and_reviewed_callers_pass(self):
+        tree = self.tree()
+        tree.write("server/src/apps/new/tests.rs", "assert!(error.is_transient_database());\n")
+        tree.write("server/src/error.rs", "is_transient_database is_transient_database is_transient_database\n")
+        tree.commit()
+        self.assertEqual(static_checks.check_transient_retries(tree.root), [])
 
 
 class RouteGuardTests(unittest.TestCase):
@@ -2281,6 +2480,427 @@ class BlockingIoTests(unittest.TestCase):
         )
         errors = self.check(tree, allowlist={})
         self.assertIn("approved offload helper offload must run its work in spawn_blocking", errors)
+
+
+class InterventionTests(unittest.TestCase):
+    def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        base = "server/src/apps/execution/repositories/"
+        sql = "server/migrations/execution/sql/forward/0317_run_interventions.sql"
+        for path in (sql, "server/src/database/classification.rs", "server/src/database/classification/node.rs",
+                     "server/src/apps/execution/models/run_interventions.rs", base + "interventions.rs",
+                     base + "settle/interventions.rs"):
+            tree.write(path, (ROOT / path).read_text())
+        tree.commit()
+        self.assertEqual(static_checks.check_interventions(tree.root), [])
+        for name, statement, fragment in [
+            ("worker.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("worker.rs", 'CardInterventionRequest::objects().delete_with_conn(tx);', "unauthorized write"),
+            ("worker.rs", 'Query::insert().into_table("card_intervention_requests").on_conflict(card_id);', "never upsert"),
+            ("settle/interventions.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("settle/interventions.rs", 'Query::select().from("task_executions").lock(LockType::Update);', "source Runs"),
+            ("kanban.rs", 'Query::select().from("run_interventions").lock(LockType::Update);', "MVCC"),
+            ("conductor/plan.rs", 'async fn member_details(){ RunInput::locked_run(tx, id); }', "MVCC"),
+        ]:
+            with self.subTest(statement=statement):
+                path = base + name
+                original = (tree.root / path).read_text() if (tree.root / path).exists() else ""
+                tree.write(path, statement).commit()
+                self.assertIn(fragment, str(static_checks.check_interventions(tree.root)))
+                tree.write(path, original)
+        for original, violation in [("FORCE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"),
+                                    ("REFERENCES public.task_executions", "REFERENCES public.card_heads"),
+                                    ("UNIQUE (tenant, intervention_id, generation, change_kind)", "UNIQUE (card_id)")]:
+            with self.subTest(violation=violation):
+                tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
+                self.assertTrue(static_checks.check_interventions(tree.root))
+
+
+class WaitResolverTests(unittest.TestCase):
+    def test_direct_pause_revision_is_checked_per_statement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        pause = 'Query::update().table("task_executions").value("control", "PAUSED")'
+        tree.write(
+            "server/src/apps/identity/models/dashboard_execution_origins.rs",
+            pause + '.value("control_revision", 1);\n'
+            + pause + '.value_expr("control_revision", Expr::cust("control_revision + 1"));\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            """Query::update().table("task_executions").value_expr("control",
+                Expr::cust("CASE WHEN active THEN 'PAUSED' ELSE control END"));""",
+        )
+        tree.write("server/src/apps/identity/repositories/tenant_deletions.rs", pause + ";")
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        for path in ("store.rs", "dashboard_execution_origins.rs"):
+            self.assertTrue(any(path in e and "control_revision" in e for e in errors), errors)
+
+
+    def test_forbids_diagnostic_detail_gates_and_unauthorized_paused_writes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/accounting.rs",
+            'let q = "causes->\'current_wait\'->>\'detail\' = ?";\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/rogue.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/reader.rs",
+            'Query::select().from("task_executions").and_where(Expr::col("control").eq(Expr::value("PAUSED")));\n',
+        )
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
+        self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
+
+
+class ForbiddenReasonTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        if baseline is None:
+            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
+            baseline = sum(constructed for _, constructed, _ in uses)
+        with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
+            return static_checks.check_forbidden_reasons(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_pattern_that_misses_a_reason_fails(self):
+        long = " ".join(f"let value_{number} = {number};" for number in range(60))
+        for name, source in {
+            "arm": "match e { Error::Forbidden => a(), _ => b() }",
+            "arm after a block arm": "match e { Ok(()) => { a() } Err(Error::Forbidden) => b(), _ => c() }",
+            "arm after an if arm": "match e { Ok(_) => if a { b } else { c }, Err(Error::Forbidden) => d, _ => c }",
+            "guarded arm": "match e { Err(Error::Forbidden) if early => a(), other => b(other) }",
+            "or-pattern": "match e { Err(Error::NotFound(_) | Error::Forbidden) => a(), _ => b() }",
+            "binding": "match e { Err(error @ (Error::Forbidden | Error::Unauthorized)) => a(), _ => b() }",
+            "tuple": "match (e, n) { (Error::Forbidden, Some(node)) => a(node), _ => b() }",
+            "struct field": "match e { Failure { error: Error::Forbidden, .. } => a(), _ => b() }",
+            "nested match": "match a { X => match e { Error::Forbidden => b(), _ => c() }, _ => d() }",
+            "select": "tokio::select! { Err(Error::Forbidden) = call() => a(), else => b() }",
+            "if let": "if let Err(Error::Forbidden) = e { a() }",
+            "let chain": "if ready && let Err(Error::Forbidden) = call(1) { a() }",
+            "let else": "let Err(Error::Forbidden) = e else { return };",
+            "while let": "while let Err(Error::Forbidden) = next() { a() }",
+            "matches()": "let _ = matches!(e, Err(Error::Forbidden));",
+            "matches{}": "let _ = matches!{e, Err(Error::Forbidden)};",
+            "matches[]": "let _ = matches![e, Err(Error::Forbidden)];",
+            "matches with a turbofish": "let _ = matches!(e.map::<A, B>(f), Err(Error::Forbidden));",
+            "matches in a guard": "match e { x if matches!(x, Error::Forbidden) => a(), _ => b() }",
+            "long scrutinee": f"let _ = matches!({{ {long} e }}, Err(Error::Forbidden));",
+            "long arm": f"match e {{ Ok(()) => {{ {long} }} Err(Error::Forbidden) => a(), _ => b() }}",
+            "qualified": "if let Err(aidash_application::Error::Forbidden) = e { a() }",
+            "one reason only": (
+                "match e { Error::Forbidden | Error::ForbiddenBecause(ForbiddenReason::PolicyDenied) => a(), _ => b() }"
+            ),
+            "reason in another place": "match e { (Err(Error::Forbidden), Err(Error::ForbiddenBecause(_))) => a(), _ => b() }",
+            "guarded arm with a covered sibling": (
+                "match e { Error::Forbidden if early => a(), Error::Forbidden | Error::ForbiddenBecause(_) => b(), _ => c() }"
+            ),
+            "reason only in a guarded arm": (
+                "match e { Error::Forbidden => a(), Error::ForbiddenBecause(_) if early => a(), _ => b() }"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}}\n"), [2])
+
+    def test_multi_line_patterns_report_the_line_of_the_variant(self):
+        source = """\
+            fn f() -> bool {
+                matches!(
+                    e,
+                    Err(
+                        Error::Unauthorized
+                            // A comment naming Error::ForbiddenBecause(_) covers nothing.
+                            | Error::Forbidden
+                            | Error::NotFound(_),
+                    )
+                )
+            }
+            """
+        self.assertEqual(self.lines(source), [7])
+
+    def test_aliases_and_self_are_the_same_error(self):
+        self.assertEqual(
+            self.lines("use crate::{Error as NativeError, Result};\nfn f() { if let Err(NativeError::Forbidden) = e {} }\n"),
+            [2],
+        )
+        self.assertEqual(
+            self.lines("impl Error {\nfn f(&self) -> bool { matches!(self, Self::Forbidden) }\n}\n"), [2]
+        )
+        self.assertEqual(self.lines("impl Destination {\nfn f(&self) { matches!(self, Self::Forbidden) }\n}\n"), [])
+
+    def test_patterns_that_take_every_reason_pass(self):
+        for source in (
+            "match e { Err(Error::Forbidden | Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Err(Error::Forbidden) | Err(Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Error::Forbidden => Self::Forbidden, Error::ForbiddenBecause(why) => Self::ForbiddenBecause(why) }",
+            "match e { Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) if early => a(), _ => b() }",
+            "if let Err(Error::ForbiddenBecause(..) | Error::Forbidden) = e { a() }",
+            "matches!(e, Error::Forbidden | Error::ForbiddenBecause(_))",
+            "match why { Destination::Forbidden => a(), Reason::Forbidden => b() }",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{ {source} }}\n"), [])
+
+    def test_only_production_patterns_are_checked(self):
+        pattern = "assert!(matches!(e, Err(Error::Forbidden)));"
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/new/tests/a.rs"), [])
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/read_tests/a.rs"), [])
+        source = f"""\
+            #[cfg(test)]
+            mod tests {{ const OPEN: &str = "{{"; fn f() {{ {pattern} }} }}
+            fn production() {{ {pattern} }}
+            """
+        self.assertEqual(self.lines(source), [3])
+
+    def test_crates_with_an_error_of_their_own_only_answer_for_the_shared_one(self):
+        source = """\
+            match e {
+                Error::Forbidden => a(),
+                Error::Application(aidash_application::Error::Forbidden) => b(),
+            }
+            """
+        self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
+
+    def test_constructions_match_the_baseline_exactly(self):
+        # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
+        source = """\
+            /// Error::Forbidden /* nested /* Error::Forbidden */ */
+            fn f() -> Result<()> {
+                let _ = (r#"Error::Forbidden"#, '"', "\\"Error::Forbidden");
+                let _ = matches!(named(Error::Forbidden), Error::Forbidden | Error::ForbiddenBecause(_));
+                match e {
+                    Error::Forbidden | Error::ForbiddenBecause(_) => Err(Error::Forbidden),
+                    Error::NotFound(_) => row.ok_or(Error::Forbidden)?,
+                    x if x == Error::Forbidden => |a, b| Error::Forbidden,
+                }
+            }
+            """
+        self.assertEqual(self.errors(source, baseline=5), [])
+        [error] = self.errors(source, baseline=4)
+        self.assertIn("constructed 5 times, up from 4", error)
+        [error] = self.errors(source, baseline=6)
+        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
+        test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
+        self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
+
+
+class TerminalWriteTests(unittest.TestCase):
+    PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+
+    def errors(self, source, path="server/src/apps/new.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        return static_checks.check_terminal_writes(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_way_to_end_a_row_outside_the_port_fails(self):
+        for name, source in {
+            "chain": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");',
+            "expression": 'Query::update().table("tasks").value_expr("status", Expr::value(TaskStatus::Cancelled.as_str()));',
+            "computed": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), status.as_str());',
+            "run": 'Query::update().table(Alias::new("task_executions")).value(Alias::new("phase"), RunPhase::Completed.as_str());',
+            "custom": """Query::update().table(Alias::new("tasks")).value_expr(Alias::new("status"), Expr::cust("'ABANDONED'"));""",
+            "either": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), if a { "RUNNING" } else { "FAILED" });',
+            "column before table": 'Query::update().value(Alias::new("status"), "FAILED").table(Alias::new("tasks"));',
+            "calls between": 'Query::update().table(Alias::new("tasks")).and_where(Expr::col("id").eq(id)).value(Alias::new("status"), "FAILED");',
+            "builder": 'let mut u = Query::update(); u.table(Alias::new("tasks")).and_where(id); if a { u.value(Alias::new("status"), "FAILED"); }',
+            "bound chain": 'let mut u = Query::update().table(Alias::new("tasks")).to_owned(); u.value(Alias::new("status"), "FAILED");',
+            "builder from outside": 'fn g(u: &mut UpdateStatement) { u.value(Alias::new("status"), "FAILED"); }',
+            "qualified": 'reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value(reinhardt::query::Alias::new("status"), "FAILED");',
+            "sql": """sqlx::query("UPDATE tasks SET revision = revision + 1, status = 'FAILED' WHERE id = $1");""",
+            "bound sql": 'sqlx::query(r#"update "task_executions" set phase=$1 where id=$2"#);',
+            "whole row": "TaskRecord::objects().update_with_conn(tx, &task);",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}} // tasks\n"), [2])
+
+    def test_live_states_other_tables_and_reads_pass(self):
+        for source in (
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "RUNNING");',
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), TaskStatus::Blocked.as_str());',
+            """Query::update().table(Alias::new("task_executions")).value_expr(Alias::new("phase"), Expr::cust("'TOOL_CALL'"));""",
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("goal"), goal).and_where(Expr::col("status").eq("FAILED"));',
+            'Query::update().table(Alias::new("invocations")).value(Alias::new("status"), "COMPLETED"); read("tasks");',
+            'Query::insert().into_table(Alias::new("tasks")).value(Alias::new("status"), "COMPLETED");',
+            """sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE status = 'FAILED'");""",
+            """// UPDATE tasks SET status = 'FAILED'""",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{\n{source}\n}}\n"), [])
+
+    def test_the_port_and_tests_may_end_a_row(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");'
+        for path in (self.PORT, "server/src/apps/new/tests/a.rs"):
+            self.assertEqual(self.errors(f"fn f() {{ {write} }}\n", path=path), [])
+        self.assertEqual(
+            self.lines(f"#[cfg(test)]\nmod tests {{ fn f() {{ {write} }} }}\nfn f() {{ {write} }}\n"), [3]
+        )
+
+    def test_a_reviewed_computed_write_covers_its_function_only(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), next.as_str());'
+        source = f"fn go() {{ {write} }}\nfn stop() {{ {write} }}\n"
+        path = "server/src/apps/new.rs"
+        with mock.patch.object(static_checks, "COMPUTED_LIFECYCLE_WRITES", {(path, "go")}):
+            self.assertEqual(self.lines(source), [2])
+            [unused] = self.errors("fn go() {}\n")
+        self.assertIn("go no longer writes a computed state", unused)
+
+
+class SettlementSourceTests(unittest.TestCase):
+    def test_resume_never_reads_the_completion_message(self):
+        for path in ("goals.rs", "goals/resume.rs"):
+            tree = Tree()
+            self.addCleanup(tree.cleanup)
+            tree.write(
+                f"server/src/apps/workspaces/repositories/{path}",
+                "// last_completion_message is gone\nfn f() { run.last_completion_message(); }\n",
+            )
+            [error] = static_checks.check_no_completion_message_retry(tree.root)
+            self.assertIn(":2: resume must use", error)
+
+    def test_a_boundary_mapper_has_no_arm_for_the_rest(self):
+        for arm, expected in {
+            "_ => c()": 1,
+            "_ if early => c()": 1,
+            "other => c(other)": 1,
+            "Code::Other(_) => c()": 0,
+            "Code::A | Code::B => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Code::X => {{ a() }} {arm}, }} }} // _ => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_wildcards(tree.root)), expected)
+
+    def test_a_boundary_mapper_keeps_the_typed_cause(self):
+        for arm, expected in {
+            "Error::Runner(_) => c()": 1,
+            "Error::Forbidden | Error::ForbiddenBecause(_) => c()": 1,
+            "Error::TerminalResponse(_, text) => c(text)": 1,
+            "Error::Upstream(..) => c()": 1,
+            "Failure::Boundary { .. } => c()": 1,
+            "Failure::Boundary { failure: _, message } => c(message)": 1,
+            "Error::Runner(refusal) => c(&refusal.code)": 0,
+            "Error::TerminalResponse(failure, _) => c(failure)": 0,
+            "Failure::Boundary { failure, .. } => failure.clone()": 0,
+            "Failure::Inference { transport: false, .. } => c()": 0,
+            # Text and counts say nothing the variant does not.
+            "Error::Internal(_) => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Error::Json(e) => {{ g(Runner(_)) }} {arm}, }} }} // Runner(_) => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_causes(tree.root)), expected)
+
+
+class RegistryPolicyTests(unittest.TestCase):
+    TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
+    FILES = {
+        "crates/aidash-domain/src/projection.rs": """\
+#[derive(Debug, Clone)]
+pub enum QueryPolicy {
+\t#[serde(rename = "accepted-inputs-first@1")]
+\tAcceptedInputsFirstV1,
+}
+#[derive(Debug)]
+pub enum ProjectionFamily {
+\tNative,
+}
+#[derive(Debug)]
+pub enum ExposurePolicy {
+\tLegacy,
+}
+#[derive(Default)]
+pub enum PromptCache {
+\t#[default]
+\tOff,
+}
+/// Not a versioned policy.
+#[derive(Default)]
+pub enum Offering {
+\t#[default]
+\tSelfHosted,
+}
+""",
+        static_checks.AGENT_BINDINGS_RUST: f"pub const DEFAULT_TOOLS: &[&str] = &[\n  {TOOLS}];\n",
+        static_checks.AGENT_BINDINGS_UI: f"export const defaults = [\n  {TOOLS}];\n",
+        "web/src/openrouter-model-picker.tsx": """\
+<NativeSelect name="wire_api" defaultValue="">
+  <option value="">{t("modelWireApiDefault")}</option>
+  <option value="chat">{t("modelWireApiChat")}</option>
+</NativeSelect>
+""",
+        "web/src/fields.tsx": """\
+<NativeSelect name="source_query" defaultValue="">
+  <option value="">
+    {t("contextQueryPolicyLatest")}
+  </option>
+  <option value="accepted-inputs-first@1">accepted-inputs-first@1</option>
+</NativeSelect>;
+const first = query === "accepted-inputs-first@1";
+""",
+    }
+
+    def check(self, path=None, old="", new=""):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for name, text in self.FILES.items():
+            if name == path:
+                self.assertIn(old, text)
+                text = text.replace(old, new)
+            tree.write(name, text)
+        return static_checks.check_registry_policies(tree.commit().root)
+
+    def test_passes_when_every_choice_is_left_to_registration(self):
+        self.assertEqual(self.check(), [])
+
+    def test_refuses_each_hardcoded_policy(self):
+        rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"
+        ui, picker = static_checks.AGENT_BINDINGS_UI, "web/src/openrouter-model-picker.tsx"
+        for path, old, new, message in (
+            (rust, "\tNative,", "\t#[default]\n\tNative,", "ProjectionFamily implements Default"),
+            (rust, "#[derive(Debug, Clone)]", "#[derive(Debug, Default)]", "QueryPolicy implements Default"),
+            (rust, "/// Not", "impl Default for ExposurePolicy {}\n/// Not", "ExposurePolicy implements Default"),
+            (rust, "pub enum ExposurePolicy", "pub enum Exposure", "names ExposurePolicy, which no longer exists"),
+            (fields, 'defaultValue=""', 'defaultValue="task-inputs@1"', 'source_query defaults to "task-inputs@1"'),
+            (fields, "const first", 'const refresh = "revision-bound@1";\nconst first', 'hardcoded "revision-bound@1"'),
+            (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
+            (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
+            (picker, 'defaultValue=""', 'defaultValue="chat"', 'wire_api defaults to "chat"'),
+            (picker, '  <option value="">{t("modelWireApiDefault")}</option>\n', "", "wire_api has no empty option"),
+            (fields, '<option value="">', '<option value="" disabled>', "source_query has no empty option"),
+            (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
+        ):
+            with self.subTest(message):
+                errors = self.check(path, old, new)
+                self.assertTrue(any(message in error for error in errors), errors)
 
 
 class CommandTests(unittest.TestCase):

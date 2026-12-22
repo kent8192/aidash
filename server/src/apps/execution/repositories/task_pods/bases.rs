@@ -95,7 +95,7 @@ pub(super) fn empty_digest() -> Digest {
 /// Record a finished, non-current version of `space` whose manifest and
 /// member blobs the caller promoted or pinned in this transaction. A row with
 /// the same digest is reused. One a Checkpoint Tree is still constructing may
-/// lack members (ADR 0239 §2b); it is completed here, and its Materializer
+/// lack members (ADR 0255 §2b); it is completed here, and its Materializer
 /// then adopts the finished row.
 pub(super) async fn record_prepared(
 	tx: &mut dyn TransactionExecutor,
@@ -326,7 +326,7 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 								.equals(("execution_space_base_versions", "id")),
 						)
 						// What a snapshot's capture provenance will name
-						// while it streams (ADR 0239 §2b).
+						// while it streams (ADR 0255 §2b).
 						.or(Expr::col(("execution_layer_captures", "space_ancestor_id"))
 							.equals(("execution_space_base_versions", "id")))
 						.or(Expr::col(("execution_layer_captures", "patch_version_id"))
@@ -335,7 +335,7 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 				.to_owned(),
 		))
 		// Checkpoint Trees pin their capture inputs and published outputs
-		// (ADR 0239 §2b). The patch provenance is JSON, so it has no foreign
+		// (ADR 0255 §2b). The patch provenance is JSON, so it has no foreign
 		// key and must be named here.
 		.and_where(Expr::not_exists(
 			Query::select()

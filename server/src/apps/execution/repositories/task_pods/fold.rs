@@ -5,20 +5,29 @@
 //! the copy and the Checkpoint Tree the Fold reads. [`complete_pending`]
 //! folds a marked Layer: one transaction plans, the blobs are read, merged
 //! and staged with no transaction open, and another records the result while
-//! the inputs still hold (ADR 0239 §1b, §2c).
+//! the inputs still hold (ADR 0255 §1b, §2c).
 use super::{
 	materialize::read::{self, ReadyTree, TreeStatus},
 	publication::{Draft, NewVersion, Staged, contended, sha},
 	snapshot::{self, VerifiedSpool},
 	*,
 };
-use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
+use crate::apps::execution::repositories::{
+	blob_fencing::staging::Purpose,
+	settlement::terminal::{self, Ending},
+};
 use crate::apps::{
 	execution::{
 		models::{subnode_journal::batch, task_pods::LayerCheckpoint},
 		repositories::work_queue_signals,
 	},
-	workspaces::models::Message,
+	workspaces::{
+		models::Message,
+		repositories::{
+			goals,
+			lineage::outputs::{self, Output, Place},
+		},
+	},
 };
 use crate::authorization::execution::conductor::work_queues;
 use crate::database::{native::Transaction, provider_io};
@@ -37,6 +46,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	merge::{self, ContentLoader, Resolution},
 	scratch::lifecycle::{CheckpointState, MaterializationState},
+	settlement::{AttemptEvidence, AttemptId},
 };
 use reinhardt::query::{
 	ColumnRef, Expr, ExprTrait as _, JoinType, LockBehavior, LockType, Order, PostgresQueryBuilder,
@@ -288,7 +298,8 @@ fn changes(
 			}
 		}
 	}
-	changes.retain(|p, _| !rules.ignored(p));
+	// An Item Output Folder Folds whole (#1846): no ignore rule drops its files.
+	changes.retain(|p, _| scope.item_output(p) || !rules.ignored(p));
 	changes
 }
 
@@ -380,6 +391,8 @@ struct Published {
 	version: NewVersion,
 	/// The physical bytes each accepted path was read from.
 	receipt: serde_json::Value,
+	/// Each accepted path that still has a file, as an output of the Task.
+	outputs: Vec<Output>,
 }
 
 /// What merging the eligible changes came to.
@@ -436,7 +449,7 @@ async fn publish(
 	let mut changes = changes(&scope, ancestor, entries, &rules);
 	let sizes = final_children::sizes(draft, children.edits.values().flatten().copied()).await?;
 	for (p, edit) in &children.edits {
-		if scope.includes(p) && !rules.ignored(p) {
+		if scope.includes(p) && (scope.item_output(p) || !rules.ignored(p)) {
 			let change = match edit {
 				Some(digest) => Entry::File {
 					digest: *digest,
@@ -574,6 +587,23 @@ async fn publish(
 			_ => {}
 		}
 	}
+	let outputs = accepted
+		.iter()
+		.filter_map(|path| {
+			let digest = current.get(path)?.to_string();
+			Some(Output {
+				place: match task.parent_id {
+					Some(_) => Place::TaskLayer { path: path.clone() },
+					None => Place::SpaceBase {
+						space_id: inputs.prior.scratch_space_id,
+						path: path.clone(),
+					},
+				},
+				digest: Some(digest),
+				bytes: None,
+			})
+		})
+		.collect();
 	let version = draft.version(current)?;
 	for conflict in &conflicts {
 		report.push_str(&format!("\nFold conflict: {conflict}"));
@@ -585,6 +615,7 @@ async fn publish(
 		published: Published {
 			version,
 			receipt: serde_json::to_value(receipt)?,
+			outputs,
 		},
 		accepted,
 		conflicts,
@@ -944,7 +975,46 @@ async fn settle_item(store: &Store, tx: &mut Transaction, task: &Task) -> Result
 	let Some(completion) = recorded_completion(tx, task.id).await? else {
 		return Ok(());
 	};
-	work_queues::settle_in_tx(store, tx, task, Some(&completion)).await
+	settle_item_as(store, tx, task, &completion).await
+}
+
+/// Settle the Work Queue item of `task` as `completion` reads now that its
+/// Fold ended: first the attempt, which the completing transaction left open
+/// for this (ADR 0253 Section 1), then the item in its queue.
+pub(crate) async fn settle_item_as(
+	store: &Store,
+	tx: &mut Transaction,
+	task: &Task,
+	completion: &Completion,
+) -> Result<()> {
+	let adopted = match &completion.verdict {
+		Some(verdict) => {
+			let detail = goals::detail(&mut **tx, task).await?;
+			let record = detail
+				.verdicts
+				.last()
+				.filter(|record| {
+					Some(&record.goal) == task.goal.as_ref() && &record.judgment == verdict
+				})
+				.ok_or_else(|| {
+					Error::Conflict("the completed item's Goal verdict is not adopted".into())
+				})?;
+			Some(record.adopt(AttemptId::for_queue_item(task.id), detail.revision())?)
+		}
+		None => None,
+	};
+	let ending = Ending {
+		evidence: AttemptEvidence {
+			completion: Some(completion),
+			adopted,
+			fold_conflict: work_queues::fold_conflict(completion).is_some(),
+			..AttemptEvidence::default()
+		},
+		message: Some(completion.message_id),
+		..Ending::default()
+	};
+	terminal::settle_folded_item_in(&mut **tx, task, &ending).await?;
+	work_queues::settle_in_tx(store, tx, task, Some(completion)).await
 }
 
 /// The Completion Message `task` ended with. A reopened Task that completed
@@ -1129,7 +1199,7 @@ impl Drop for Folding {
 /// One Fold worker loop. Folds run here and right after their Task's own
 /// completion, never on the Materializer, the Layer outbox or maintenance:
 /// their blob transfers must not hold up another Space's trees, Pods or
-/// releases (ADR 0239 §3b).
+/// releases (ADR 0255 §3b).
 pub(crate) async fn worker(
 	store: &Store,
 	stopping: watch::Receiver<bool>,
@@ -1421,7 +1491,7 @@ async fn settle_empty(
 	Ok(())
 }
 
-/// End a Fold that will never have a copy to read (ADR 0239 §3c). A saved
+/// End a Fold that will never have a copy to read (ADR 0255 §3c). A saved
 /// checkpoint stays saved, the Layer and its children's results stay where
 /// they are, and the Completion Message gives `reason`: nothing was folded.
 async fn refuse(
@@ -1468,7 +1538,10 @@ async fn record(
 		staged.promote(tx).await?;
 	}
 	layer.fold_pending = false;
-	if let Some(Published { version, receipt }) = &folded.published {
+	if let Some(Published {
+		version, receipt, ..
+	}) = &folded.published
+	{
 		if let Some(parent) = task.parent_id {
 			layer.result_version_id = Some(version.record(tx, tenant, space).await?.id);
 			// A parent that ended takes the result only while its own Fold
@@ -1494,6 +1567,11 @@ async fn record(
 		layer.retained_bytes = Some(*bytes);
 	}
 	stint::consume_children(tx, waiting, &folded.children, true).await?;
+	// After the children's files, which these may be made from.
+	if let Some(published) = &folded.published {
+		let message = completion_message(tx, task.id).await?;
+		outputs::record_published_in(&mut **tx, tenant, task, message, &published.outputs).await?;
+	}
 	// A Layer row a Pod row still names stays; the machines release it. One
 	// whose work is gone stays too, so that a read of it can say so.
 	if pod.is_none()
@@ -1530,7 +1608,7 @@ pub(super) async fn folding(tx: &mut Transaction, space: Uuid, task: Uuid) -> Re
 
 /// Ask `layer` for an on-demand copy and name the checkpoint that answers
 /// it: the new copy, or the capture already in flight that the request
-/// coalesced into. `None` when the Layer cannot be asked (ADR 0239 §3c).
+/// coalesced into. `None` when the Layer cannot be asked (ADR 0255 §3c).
 pub(super) async fn request_copy_if_needed(
 	tx: &mut Transaction,
 	layer: &TaskLayer,
@@ -2093,7 +2171,7 @@ pub(super) struct AcquiredBlob {
 	pub size: u64,
 }
 
-/// A release read from one verified archive spool (ADR 0239 section 4). Its
+/// A release read from one verified archive spool (ADR 0255 section 4). Its
 /// files are ranges of that spool, one per distinct digest; nothing holds a
 /// file descriptor per file.
 pub(super) struct AcquiredRelease {
@@ -2105,7 +2183,7 @@ pub(super) struct AcquiredRelease {
 
 /// The work files of a base manifest and the layout of an inherited
 /// snapshot version, each given as `(manifest digest, manifest bytes)`: the
-/// physical inputs a capture derives from (ADR 0239 §2b).
+/// physical inputs a capture derives from (ADR 0255 §2b).
 pub(super) async fn load_release_inputs_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
@@ -2194,7 +2272,7 @@ fn finish_layout_member(
 		snapshot::Entry::Unsupported if meta["symlink"].is_string() => "symlink",
 		snapshot::Entry::Unsupported if meta["fifo"] == true => "fifo",
 		// A Checkpoint Tree keeps every physical member; the readers that
-		// restore it refuse the path (ADR 0239 §2b).
+		// restore it refuse the path (ADR 0255 §2b).
 		snapshot::Entry::Unsupported => UNSUPPORTED_KIND,
 	};
 	meta["kind"] = serde_json::json!(kind);
@@ -2231,7 +2309,7 @@ pub(super) fn uninstalled_patch_bytes(layer: &TaskLayer) -> Result<i64> {
 }
 
 /// Lay one archive's members over the work files and layout it was captured
-/// on: the derivation behind a Checkpoint Tree (ADR 0239 §2b). Each distinct
+/// on: the derivation behind a Checkpoint Tree (ADR 0255 §2b). Each distinct
 /// file range is hashed once.
 pub(super) async fn derive_release(
 	spool: VerifiedSpool,
@@ -2612,6 +2690,9 @@ mod tests {
 			(format!("{dir}/ignored.log"), file),
 			(format!("{dir}/sub/accepted.log"), file),
 			(format!("{dir}/sub/ignored.log"), file),
+			// An Item Output Folder Folds whole, ignored names included (#1846).
+			(format!("{dir}/queues/pages/p-01/page.log"), file),
+			(format!("{dir}/queues/pages/p-01/node_modules/cache"), file),
 			("shared/prior".into(), Entry::Deleted),
 			("shared/target/item".into(), file),
 			("etc/service".into(), file),
@@ -2626,6 +2707,10 @@ mod tests {
 		));
 		assert!(matches!(selected.get("shared/prior"), Some(Entry::Deleted)));
 		assert!(selected.contains_key(&format!("{dir}/sub/accepted.log")));
+		for item_output in ["page.log", "node_modules/cache"] {
+			let path = format!("{dir}/queues/pages/p-01/{item_output}");
+			assert!(selected.contains_key(&path), "{path}");
+		}
 		for excluded in [
 			format!("{dir}/link/prior"),
 			format!("{dir}/ignored.log"),

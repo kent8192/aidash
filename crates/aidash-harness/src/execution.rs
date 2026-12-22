@@ -10,6 +10,7 @@ use aidash_application::{
 			worker::{WorkerLeases, WorkerStep},
 		},
 	},
+	recovery::{ExecutionFailure, StepFailure},
 	task_group::{
 		CleanupOwner, DrainSupervisor, try_spawn_independent_root, under_drain_supervisor,
 	},
@@ -111,7 +112,7 @@ async fn keepalive<T>(
 }
 
 /// The heartbeat runs on its own isolated task registered under `supervisor`
-/// (ADR 0239 section 4), so a step that blocks or stalls its own task cannot
+/// (ADR 0255 section 4), so a step that blocks or stalls its own task cannot
 /// stop renewals, and a renewal waiting on a row lock the step holds cannot
 /// stop the step from committing and releasing it. The step stays on the
 /// caller's task because it borrows the caller's scope.
@@ -295,9 +296,12 @@ async fn advance_step(
 			}
 		}
 		let failure = if lease_lost {
-			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
-			scope.classify_failure(error)
+			StepFailure {
+				boundary: aidash_application::settlement_mappers::map_application_error(&error),
+				failure: scope.classify_failure(error),
+			}
 		};
 		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
 			.await?

@@ -66,7 +66,7 @@ impl WaitKind {
 
 	/// The capacity deadline governs only shortages. A Task waiting for its
 	/// own checkpoint, or its Checkpoint Tree, waits on progress instead
-	/// (ADR 0239 §3c).
+	/// (ADR 0255 §3c).
 	const fn shortage(self) -> bool {
 		!matches!(self, Self::Checkpoint)
 	}
@@ -151,7 +151,7 @@ async fn current(tx: &mut Transaction, task: Uuid) -> Result<Option<StoredWait>>
 
 /// Write the wait; every caller computes `since` with `kept_since` or carries
 /// one it read. The checkpoint an earlier wait pinned stays: a shortage that
-/// comes between does not send the Task to a newer one (ADR 0239 §2c).
+/// comes between does not send the Task to a newer one (ADR 0255 §2c).
 async fn upsert(
 	tx: &mut Transaction,
 	tenant: &str,
@@ -364,7 +364,7 @@ pub(crate) async fn record_checkpoint(
 /// The checkpoint `task` pinned on its first checkpoint wait, if any, whatever
 /// it waits for now. Inheritance stays on it while it is still saved or being
 /// captured, so a parent that keeps saving newer checkpoints cannot starve the
-/// waiter (ADR 0239 §2c). The pin goes with the wait, once the Task is placed.
+/// waiter (ADR 0255 §2c). The pin goes with the wait, once the Task is placed.
 pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
 	Ok(crate::database::native::query_scalar::<Option<Uuid>>(
 		&Query::select()
@@ -380,7 +380,7 @@ pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Resul
 
 /// Whether the checkpoint `task` pinned is still on its way: its capture is
 /// outstanding, or it is saved and its Checkpoint Tree is being built. Such a
-/// wait ends on progress, not on the capacity deadline (ADR 0239 §3c); an
+/// wait ends on progress, not on the capacity deadline (ADR 0255 §3c); an
 /// unpinned one, or one whose checkpoint stopped, keeps the deadline.
 pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 	let progressing = crate::database::native::query_scalar::<i32>(
@@ -423,7 +423,7 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 }
 
 /// Let every Task that waits for `checkpoint` try its placement again now
-/// instead of after its backoff (ADR 0239 §3c). Called once the checkpoint's
+/// instead of after its backoff (ADR 0255 §3c). Called once the checkpoint's
 /// tree is ready or failed for good. A Run that is recording its retry at this
 /// moment, or a crash before this commits, costs only the rest of that backoff:
 /// the retry stored with the Run still comes.
@@ -947,6 +947,7 @@ mod tests {
 			.reservation_cpu_millis(Some(250))
 			.reservation_memory_bytes(Some(512 << 20))
 			.ready_since(None)
+			.base_update(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
 			.lease_expires_at(None)

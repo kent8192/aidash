@@ -171,6 +171,7 @@ pub(crate) fn yielded(error: &crate::Error) -> bool {
 }
 
 fn busy() -> FrameworkError {
+	crate::database::contention::refused_by_aidash("event_publication");
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
 		"event publication lock busy",

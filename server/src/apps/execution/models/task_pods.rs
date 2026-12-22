@@ -29,7 +29,7 @@ pub struct SpaceBaseVersion {
 	#[field]
 	pub created_at: DateTime<Utc>,
 	/// The checkpoint whose Checkpoint Tree is still building this version
-	/// (ADR 0239 §3b). Nothing but its Materializer may use it until the
+	/// (ADR 0255 §3b). Nothing but its Materializer may use it until the
 	/// tree is published; `None` once published.
 	#[field(null = true)]
 	pub constructing_for: Option<Uuid>,
@@ -277,6 +277,9 @@ pub struct TaskPod {
 	/// Ready for ten minutes resets the placement backoff (#1503 decision 12).
 	#[field(null = true)]
 	pub ready_since: Option<DateTime<Utc>>,
+	/// UID-bound base update decision, committed before lease confirmation.
+	#[field(null = true)]
+	pub base_update: Option<Json<Value>>,
 	/// The delay between this Task's consecutive placements; it doubles per
 	/// early end up to five minutes (#1503 decision 12).
 	#[field]
@@ -360,7 +363,7 @@ pub struct LayerCheckpoint {
 	/// Counted failures.
 	#[field]
 	pub attempts: i32,
-	/// Capture provenance, fixed when the copy is saved (ADR 0239 §2b): the
+	/// Capture provenance, fixed when the copy is saved (ADR 0255 §2b): the
 	/// inputs its Checkpoint Tree derives from. `None` on rows saved before
 	/// provenance was recorded.
 	#[field(null = true)]
@@ -434,7 +437,7 @@ pub struct TaskLayerCommand {
 	#[field]
 	pub created_at: DateTime<Utc>,
 	/// `lifecycle` for the Layer outbox, `materialize_checkpoint` for the
-	/// dedicated Materializer (ADR 0239 §3b).
+	/// dedicated Materializer (ADR 0255 §3b).
 	#[field(field_type = "text")]
 	pub command_kind: String,
 	/// The checkpoint a materialize command derives.
@@ -500,7 +503,7 @@ pub struct LayerCapture {
 	#[field(null = true)]
 	pub inherited_version_id: Option<Uuid>,
 	/// The Space ancestor the capture was taken under; pinned with the
-	/// lowers so a checkpoint can name it (ADR 0239 §2b).
+	/// lowers so a checkpoint can name it (ADR 0255 §2b).
 	#[field(null = true)]
 	pub space_ancestor_id: Option<Uuid>,
 	/// The patch version the capture provenance names, pinned likewise.

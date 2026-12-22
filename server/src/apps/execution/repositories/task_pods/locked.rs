@@ -1,4 +1,4 @@
-//! Space-locked database context without external I/O (#1735, ADR 0239).
+//! Space-locked database context without external I/O (#1735, ADR 0255).
 //!
 //! Only [`Locked`] acquires the Scratch Space advisory lock. It holds no
 //! `Store`, no Runner client and no `BlobStore`, so functions that take

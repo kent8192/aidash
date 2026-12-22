@@ -175,3 +175,81 @@ pub(crate) async fn update_learning(
 		.await,
 	)
 }
+
+#[post(
+	"/api/threads/{thread}/memory/promotions/preview",
+	name = "memory-promotion-preview",
+	auth = "protected"
+)]
+pub(crate) async fn promotion_preview(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(thread): Path<Uuid>,
+	Json(input): Json<crate::apps::knowledge::services::memory_promotion::PromotionPreviewRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::preview(
+			&runtime.store,
+			actor,
+			thread,
+			input,
+		)
+		.await,
+	)
+}
+
+#[post(
+	"/api/threads/{thread}/memory/promotions",
+	name = "memory-promotion-create",
+	auth = "protected"
+)]
+pub(crate) async fn promotion_create(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(thread): Path<Uuid>,
+	Json(input): Json<crate::apps::knowledge::services::memory_promotion::PromoteRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::promote(
+			&runtime.store,
+			actor,
+			thread,
+			input,
+		)
+		.await,
+	)
+}
+
+#[reinhardt::get("/api/memory/grants", name = "memory-grants-list", auth = "protected")]
+pub(crate) async fn grants_list(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	reinhardt::Query(query): reinhardt::Query<
+		crate::apps::knowledge::services::memory_promotion::ListGrantsQuery,
+	>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::list_grants(
+			&runtime.store,
+			actor,
+			query,
+		)
+		.await,
+	)
+}
+
+#[post(
+	"/api/memory/grants/{grant}/unshare",
+	name = "memory-grant-unshare",
+	auth = "protected"
+)]
+pub(crate) async fn grant_unshare(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(grant): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_promotion::unshare(&runtime.store, actor, grant)
+			.await,
+	)
+}

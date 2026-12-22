@@ -1,7 +1,7 @@
 //! Synchronous, positioned I/O on one archive spool file.
 //!
 //! Private to `snapshot` and blocking: these functions run only on the
-//! blocking pool through `offload` (ADR 0239 section 4, enforced by
+//! blocking pool through `offload` (ADR 0255 section 4, enforced by
 //! `scripts/static_checks.py blocking-io`). Every read and write names its
 //! offset, so concurrent operations on one spool never race on a shared
 //! file cursor.

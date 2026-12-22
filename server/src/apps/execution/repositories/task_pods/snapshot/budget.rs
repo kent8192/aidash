@@ -1,4 +1,4 @@
-//! The process budget for archive spools and blocking archive work (ADR 0239
+//! The process budget for archive spools and blocking archive work (ADR 0255
 //! section 4).
 //!
 //! A standalone interface: when the #1957 / ADR 0228 resource budget lands,

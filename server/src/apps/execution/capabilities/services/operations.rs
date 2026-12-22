@@ -101,7 +101,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 	.await
 }
 
-/// The dedicated Checkpoint Tree Materializer (ADR 0239 §3b): its workers,
+/// The dedicated Checkpoint Tree Materializer (ADR 0255 §3b): its workers,
 /// the heartbeat that renews their claims, its maintenance pass and the Fold
 /// workers it wakes, each on its own task so a long transfer never stalls the
 /// Layer outbox.

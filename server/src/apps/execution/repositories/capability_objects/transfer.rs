@@ -84,7 +84,7 @@ async fn try_blob(
 		return Err(busy());
 	}
 	// A digest being collected cannot be republished until its marker
-	// clears (ADR 0239 §1a). The client resumes once it has.
+	// clears (ADR 0255 §1a). The client resumes once it has.
 	if blob_fencing::deleting(tx, tenant, hash).await? {
 		return Err(busy());
 	}

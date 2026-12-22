@@ -1,7 +1,7 @@
 //! Scratch Space reads from the Space Base, a live Task Layer, or its saved
 //! tree after release (#1384 decisions 2 to 4 and 6).
 //!
-//! A saved tree is read in two passes (ADR 0239 §4). Under the Run's
+//! A saved tree is read in two passes (ADR 0255 §4). Under the Run's
 //! authority the first decides what to read, from the database alone, and
 //! hands it to the transaction's owner as [`Read`]; the owner runs it with
 //! its transaction released, where manifests and file contents are read or

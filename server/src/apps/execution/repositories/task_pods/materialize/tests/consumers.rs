@@ -1,5 +1,5 @@
 //! What a Fold, a Stint Rebase, a saved-copy inspection, a Stowed read, an
-//! inheritance and restore sizing each make of one saved checkpoint (ADR 0239
+//! inheritance and restore sizing each make of one saved checkpoint (ADR 0255
 //! §3c, §4). An upper with a whiteout, an opaque directory, a hardlink, a
 //! symlink and a FIFO, and an uninstalled patch, mean the same to all of
 //! them; none reads the archive or reaches the blob store under a
@@ -845,7 +845,7 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 			match (&started, meanwhile) {
 				(Err(crate::Error::Conflict(reason)), Meanwhile::TakenOver) =>
 					reason == "worker lease lost",
-				(Err(crate::Error::Forbidden), Meanwhile::Lost(_)) => true,
+				(Err(error), Meanwhile::Lost(_)) => error.is_forbidden(),
 				_ => false,
 			},
 			"{started:?}"

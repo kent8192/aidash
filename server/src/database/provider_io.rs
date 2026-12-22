@@ -154,7 +154,7 @@ where
 	Ok(handle.join().await)
 }
 
-/// Run fenced blob-store I/O (ADR 0239: generation-scoped deletes, staged
+/// Run fenced blob-store I/O (ADR 0255: generation-scoped deletes, staged
 /// stream publication) on its own task root, lending the child its
 /// `&mut OutsideTx` for `FencedBlobs`. For edges that cannot reach a token:
 /// maintenance loops and cleanup tasks already run under an isolated root

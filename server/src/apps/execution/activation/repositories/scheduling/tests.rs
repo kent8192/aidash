@@ -55,3 +55,41 @@ fn approval_projection_requires_a_state_even_without_expiry() {
 		DatabaseErrorKind::ColumnNotFound
 	);
 }
+
+#[rstest]
+#[case::front(None)]
+#[case::resumed(Some((DateTime::from_timestamp(1_800_000_000, 0).unwrap(), Uuid::nil())))]
+fn fair_page_takes_no_row_locks(#[case] cursor: RecoveryCursor) {
+	let sql = fair_page(PersistedCapability::supported(), cursor).to_string(PostgresQueryBuilder);
+	assert!(
+		!sql.contains("FOR UPDATE") && !sql.contains("FOR NO KEY UPDATE"),
+		"fair_page must stay unlocked so un-due WAITING Runs never block writers: {sql}"
+	);
+}
+
+#[rstest]
+fn team_wait_event_condition_includes_terminal_statuses_and_deliverable_duty_events() {
+	let member = Uuid::from_u128(42);
+	let sql = Query::select()
+		.column(Alias::new("generation"))
+		.from(Alias::new("run_activations"))
+		.cond_where(team_wait_event_condition(&[member]))
+		.to_string(PostgresQueryBuilder);
+	for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
+		assert!(
+			sql.contains(&format!("thread_task:{member}:{status}")),
+			"missing {status} in {sql}"
+		);
+	}
+	assert!(sql.contains("duty_events"), "{sql}");
+	assert!(sql.contains("duty_plan_waits"), "{sql}");
+	assert!(sql.contains("CASE WHEN"), "{sql}");
+
+	let empty_sql = Query::select()
+		.column(Alias::new("generation"))
+		.from(Alias::new("run_activations"))
+		.cond_where(team_wait_event_condition(&[]))
+		.to_string(PostgresQueryBuilder);
+	assert!(!empty_sql.contains("thread_task:"), "{empty_sql}");
+	assert!(empty_sql.contains("duty_events"), "{empty_sql}");
+}

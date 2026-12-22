@@ -161,9 +161,8 @@ impl Scope {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -196,7 +195,7 @@ impl ExecutionRecoveryStore for Scope {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(
@@ -209,7 +208,7 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event, "execution.authorization_blocked");
+		assert_eq!(event.event(), "execution.authorization_blocked");
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}
@@ -594,9 +593,8 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Arc<Leas
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();
@@ -859,7 +857,7 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: A
 	);
 }
 
-// ADR 0239 section 4: the lease heartbeat runs on its own isolated task.
+// ADR 0255 section 4: the lease heartbeat runs on its own isolated task.
 
 /// A permanent renewal failure cancels the step and reaches the caller.
 #[rstest]
@@ -875,7 +873,9 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 		.renewals
 		.lock()
 		.unwrap()
-		.push_back(Err(Error::Forbidden));
+		.push_back(Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		)));
 	let supervisor = DrainSupervisor::new(1);
 	let outcome = keepalive_under(
 		&supervisor,
@@ -886,7 +886,7 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 		3,
 	)
 	.await;
-	assert!(matches!(outcome, Err(Error::Forbidden)));
+	assert!(matches!(outcome, Err(Error::ForbiddenBecause(_))));
 	assert!(dropped.load(Ordering::Acquire), "the step was cancelled");
 	assert_eq!(supervisor.active_count(), 0);
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
@@ -897,7 +897,7 @@ async fn fatal_renewal_error_cancels_the_step_and_propagates(leases: Arc<Leases>
 /// left registered with the cleanup owner.
 #[rstest]
 #[case::committed(Ok(7))]
-#[case::failed(Err(Error::Forbidden))]
+#[case::failed(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
 #[tokio::test(start_paused = true)]
 async fn finished_step_cancels_and_joins_its_heartbeat_before_returning(
 	#[case] outcome: Result<i32>,
@@ -946,7 +946,9 @@ async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
 	});
 	let work = async move {
 		entered.notified().await;
-		Err::<(), _>(Error::Forbidden)
+		Err::<(), _>(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))
 	};
 	let run = leases.run;
 	let mut parent = Box::pin(keepalive(work, leases, run, Uuid::nil(), 3));
@@ -960,7 +962,7 @@ async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
 	let completion = parent.await.unwrap();
 	assert!(matches!(
 		completion,
-		Completion::Completed(Err(Error::Forbidden))
+		Completion::Completed(Err(Error::ForbiddenBecause(_)))
 	));
 }
 
@@ -968,7 +970,7 @@ async fn finished_step_waits_for_the_rollback_of_a_cancelled_renewal() {
 /// same poll that it was cancelled in.
 #[rstest]
 #[case::lost(Ok(false))]
-#[case::fatal(Err(Error::Forbidden))]
+#[case::fatal(Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(#[case] renewal: Result<bool>) {
 	let lost = renewal.is_ok();
@@ -990,7 +992,7 @@ async fn a_step_finishing_beside_a_failed_renewal_is_not_completed(#[case] renew
 	if lost {
 		assert!(matches!(outcome, Ok(Completion::Lost)));
 	} else {
-		assert!(matches!(outcome, Err(Error::Forbidden)));
+		assert!(matches!(outcome, Err(Error::ForbiddenBecause(_))));
 	}
 }
 
@@ -1104,9 +1106,8 @@ fn claimed_run(id: Uuid) -> RunMetadata {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	}
 }

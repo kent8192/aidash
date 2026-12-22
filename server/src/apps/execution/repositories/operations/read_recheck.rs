@@ -445,6 +445,7 @@ impl ReadRecheckRepository for Repository<'_> {
 			Ok(false) => Ok(Outcome::Unconfirmed),
 			Err(
 				Error::Forbidden
+				| Error::ForbiddenBecause(_)
 				| Error::Unauthorized
 				| Error::CredentialForbidden(_)
 				| Error::AccountSuspended { .. }

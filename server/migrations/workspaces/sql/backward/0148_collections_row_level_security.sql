@@ -1,0 +1,15 @@
+DROP POLICY tenant_isolation ON public.collection_unique_values;
+ALTER TABLE public.collection_unique_values NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.collection_unique_values DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.collection_record_versions;
+ALTER TABLE public.collection_record_versions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.collection_record_versions DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.collection_records;
+ALTER TABLE public.collection_records NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.collection_records DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.collection_rules;
+ALTER TABLE public.collection_rules NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.collection_rules DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.collections;
+ALTER TABLE public.collections NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.collections DISABLE ROW LEVEL SECURITY;

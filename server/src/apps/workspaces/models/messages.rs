@@ -391,9 +391,16 @@ impl Message {
 			.returning_all()
 			.build(PostgresQueryBuilder);
 		if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-			let message: MessageContract =
-				serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+			let data = QueryRow::from_backend_row(row).data;
+			let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
+			let message: MessageContract = serde_json::from_value(data)?;
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
+			if let Some(run) = run {
+				crate::apps::workspaces::repositories::lineage::outputs::hand_over_named_in(
+					tx, &tenant, &message, run,
+				)
+				.await?;
+			}
 			Ok((message, true))
 		} else {
 			let key = key.ok_or_else(|| Error::Conflict("unkeyed message conflict".into()))?;

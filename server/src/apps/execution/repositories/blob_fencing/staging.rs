@@ -1,4 +1,4 @@
-//! Leased staging reservations (ADR 0239 §1b, §1c), shared by snapshot
+//! Leased staging reservations (ADR 0255 §1b, §1c), shared by snapshot
 //! publication and the Checkpoint Tree, Fold, Stint Rebase and Space Base
 //! writers.
 //!
@@ -171,7 +171,7 @@ pub(crate) struct Planned {
 /// A table whose rows durably name a digest by `(tenant, id, digest)`.
 #[allow(
 	dead_code,
-	reason = "every table that can stand in for a pin (ADR 0239 §1b); the current writers pin instead"
+	reason = "every table that can stand in for a pin (ADR 0255 §1b); the current writers pin instead"
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnerTable {
@@ -565,7 +565,7 @@ pub(crate) async fn reserve(
 /// The object of a pinned digest is gone: commit the pin to a generation
 /// nothing used and return it. The caller stores the bytes there and calls
 /// [`Reservations::record_repair`]. The lost generation is never written again,
-/// because a delete of it may still be under way (ADR 0239 §1a).
+/// because a delete of it may still be under way (ADR 0255 §1a).
 pub(crate) async fn repair(
 	pool: &Pool,
 	outside: &mut OutsideTx,

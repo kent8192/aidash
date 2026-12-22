@@ -337,14 +337,13 @@ impl Rig {
 			revision: 0,
 			observed_input_seq: 0,
 			ledger_worker_ready: false,
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(token),
-			lease_until: None,
 			updated_at: Utc::now(),
 		};
 		sqlx::query(
-			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner, lease_until)
-			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'READY', 'ACTIVE', $6, $7, now() + interval '1 hour')",
+			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner)
+			 VALUES ($1, 'acme', $2, $3, $4, $5, 'agent', '1', 'READY', 'ACTIVE', $6, $7)",
 		)
 		.bind(run.id)
 		.bind(task)
@@ -352,6 +351,15 @@ impl Rig {
 		.bind(&node)
 		.bind(&run.home_node)
 		.bind(json!({"data": {}, "state_version": 1}))
+		.bind(token)
+		.execute(pool)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO run_leases (run_id, tenant, owner, until)
+			 VALUES ($1, 'acme', $2, now() + interval '1 hour')",
+		)
+		.bind(run.id)
 		.bind(token)
 		.execute(pool)
 		.await
@@ -1441,13 +1449,16 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 
 	let mounted = stint::mounted(&rig.store, "acme", &staged, Some(&mount.claim)).await;
 	assert!(
-		matches!(mounted, Err(crate::Error::Forbidden)),
+		matches!(&mounted, Err(error) if error.is_forbidden()),
 		"{mounted:?}"
 	);
 	assert_eq!(rig.rows(layer).await.layer, before);
 
 	let placed = place_leased(&rig, &placer, &space, placing).await;
-	assert!(matches!(placed, Err(crate::Error::Forbidden)), "{placed:?}");
+	assert!(
+		matches!(&placed, Err(error) if error.is_forbidden()),
+		"{placed:?}"
+	);
 	assert_eq!(rig.pods().await.len(), 1, "only the first Task has a Pod");
 }
 
@@ -1456,9 +1467,7 @@ async fn a_run_without_authority_is_neither_placed_nor_mounted(
 /// Layer staged records neither.
 #[rstest::rstest]
 #[case::taken_over("UPDATE task_executions SET lease_owner = gen_random_uuid() WHERE id = $1")]
-#[case::expired(
-	"UPDATE task_executions SET lease_until = now() - interval '1 second' WHERE id = $1"
-)]
+#[case::expired("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")]
 #[case::stopped("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")]
 #[case::stint_ended("UPDATE stints SET ended_at = now(), end_reason = 'stopped' WHERE run_id = $1")]
 #[tokio::test]
@@ -1523,7 +1532,7 @@ async fn a_revocation_waits_for_work_the_run_is_committing(#[future] database: D
 	let mut late = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let refused = authority.hold(&mut late).await.map(drop);
 	assert!(
-		matches!(refused, Err(crate::Error::Forbidden)),
+		matches!(&refused, Err(error) if error.is_forbidden()),
 		"{refused:?}"
 	);
 }

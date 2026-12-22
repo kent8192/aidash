@@ -3,6 +3,9 @@ use crate::apps::execution::models::{
 	Event as EventRecord, HumanRequest as HumanRequestRecord, InferenceUsage,
 	Invocation as InvocationRecord, Run as RunRecord, RunInput as InputRecord, event_records,
 };
+use crate::apps::execution::repositories::settlement::terminal::{
+	self as terminal_port, Attempt, Ending,
+};
 use crate::apps::execution::services::human_interaction;
 use crate::apps::federation::remote::models::RemoteRunMessageFence;
 use crate::apps::workspaces::models::Publisher;
@@ -19,7 +22,12 @@ use crate::{
 	registry::{Entry, Search},
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::ControlSource;
+use aidash_domain::{
+	ControlSource,
+	context::recovery::Failure as ContextFailure,
+	run_state::{ContextRetryIntervention, ContextRetryResolver},
+	settlement::SettlementRecord,
+};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::OnConflict;
@@ -236,6 +244,22 @@ pub(crate) fn plugin_sessions(
 }
 
 pub use crate::apps::execution::serializers::run_inputs::RunInput;
+
+/// Why [`Store::complete_from_worker`] returned without an ended Task.
+#[derive(Debug)]
+pub(crate) enum Settling {
+	/// Left to the Card Writer of this Card.
+	Card(Uuid),
+	Failed(Error),
+}
+
+/// Who may save a Run: the worker holding its lease, or the Card Writer
+/// ending a Run in Settle Wait (#1847).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RunFence {
+	Worker(Uuid),
+	Settle,
+}
 
 /// How a Run's message is attributed. `run` is the Run that published it on
 /// this Node, recorded on the message itself; `tracked` also records it for
@@ -615,10 +639,15 @@ impl Store {
 			pool.usage().max as usize,
 		)?;
 		let tool_slots = aidash_application::ports::execution::ToolSlots::new(ceiling);
-		let step_admission = std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-			pool.usage().max as usize,
-			ceiling,
-		));
+		let working_memory = aidash_application::worker_budget::WorkingMemoryBudget::from_env()?;
+		let worker_spool = aidash_application::worker_budget::WorkerSpool::from_env()?;
+		let step_admission =
+			std::sync::Arc::new(crate::database::admission::StepAdmission::with_budgets(
+				pool.usage().max as usize,
+				ceiling,
+				working_memory,
+				worker_spool,
+			));
 		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
 			.map(|directory| {
 				crate::semantic::repositories::recovery::FileRecovery::from_env(
@@ -903,10 +932,14 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
-			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-				worker_pool_connections(self.tool_slots.ceiling()),
-				self.tool_slots.ceiling(),
-			)),
+			step_admission: std::sync::Arc::new(
+				crate::database::admission::StepAdmission::with_budgets(
+					worker_pool_connections(self.tool_slots.ceiling()),
+					self.tool_slots.ceiling(),
+					self.step_admission.memory().clone(),
+					self.step_admission.spool().clone(),
+				),
+			),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
@@ -1365,8 +1398,7 @@ impl Store {
 		key: Option<&str>,
 		duty: Option<DutyTaskStart>,
 	) -> Result<Task> {
-		if aidash_domain::deliverable::CorrectionRequest::from_requirements(&input.requirements)?
-			.is_some()
+		if aidash_domain::deliverable::Correction::from_requirements(&input.requirements)?.is_some()
 			|| aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(
 				&input.requirements,
 			)?
@@ -1407,7 +1439,7 @@ impl Store {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
 		aidash_domain::deliverable::search_requirements(&input.requirements)?;
-		finalization::hierarchy(tx, thread).await?;
+		finalization::insert_target(tx, thread).await?;
 		// Conducted admission seals the Thread after inserting its sole Root Task.
 		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
 			&& input.parent_id.is_none()
@@ -1415,24 +1447,6 @@ impl Store {
 			return Err(Error::Conflict(
 				"a conducted Thread already has its Root Task".into(),
 			));
-		}
-		if input.goal.is_some() {
-			let tenant: String = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("tenant"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?;
-			crate::apps::identity::repositories::goal_judge::validate_window(
-				&mut **tx,
-				&tenant,
-				input.goal.as_deref(),
-				input.task_model.as_ref().map(|selection| &selection.model),
-			)
-			.await?;
 		}
 		for dep in input.dependencies.iter().chain(input.parent_id.iter()) {
 			let valid: bool = {
@@ -1730,7 +1744,7 @@ impl Store {
 			));
 		}
 		super::node_cancellations::require_task_open(&mut **tx, id).await?;
-		finalization::runs(tx, id).await?;
+		finalization::run_inboxes(tx, id).await?;
 		let task = &locked;
 		let mut requirements: Search =
 			aidash_domain::deliverable::search_requirements(&task.requirements)?;
@@ -1770,13 +1784,6 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **tx)
-			.await?;
-			crate::apps::identity::repositories::goal_judge::validate_window(
-				&mut **tx,
-				&tenant,
-				claimed.goal.as_deref(),
-				config.model.as_ref(),
-			)
 			.await?;
 			aidash_application::usage::require(
 				self.admission.as_ref(),
@@ -1875,6 +1882,8 @@ impl Store {
 			let mut context = crate::context::Context::admitted(snapshot, standing);
 			self.pin_native_cache(&mut context);
 			context.role_prompt = role_prompt;
+			context.share_intended =
+				aidash_domain::memory::l0::task_requests_share_intended(&claimed.requirements);
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
 			{
@@ -2079,7 +2088,7 @@ impl Store {
 	) -> Result<Task> {
 		let mut tx = self.pool.begin(scope).await?;
 		let result = self
-			.transition_in(&mut tx, id, revision, owner, next)
+			.transition_in(&mut tx, id, revision, owner, next, &Ending::default())
 			.await?;
 		tx.commit().await?;
 		Ok(result)
@@ -2091,9 +2100,10 @@ impl Store {
 		revision: i64,
 		owner: &str,
 		next: TaskStatus,
+		ending: &Ending<'_>,
 	) -> Result<Task> {
 		let task = self
-			.transition_item_task_in(&mut **tx, id, revision, owner, next)
+			.transition_item_task_in(&mut **tx, id, revision, owner, next, ending)
 			.await?;
 		crate::authorization::execution::conductor::work_queues::settle_in_tx(
 			self, tx, &task, None,
@@ -2146,6 +2156,7 @@ impl Store {
 
 	/// The queue controller already owns the Card state when it transitions
 	/// siblings. Calling back into that controller would reload stale state.
+	/// `ending` says why, for a `next` that ends the Task.
 	pub(crate) async fn transition_item_task_in(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -2153,6 +2164,7 @@ impl Store {
 		revision: i64,
 		owner: &str,
 		next: TaskStatus,
+		ending: &Ending<'_>,
 	) -> Result<Task> {
 		let task = finalization::task(tx, id).await?;
 		let terminate_unclaimed = matches!(next, TaskStatus::Cancelled | TaskStatus::Failed)
@@ -2182,10 +2194,37 @@ impl Store {
 		} else if after == TaskStatus::Blocked {
 			finalization::wakes(tx, id).await?;
 		}
-		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut *tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
-		if matches!(after, TaskStatus::Cancelled | TaskStatus::Failed)
-			|| before == TaskStatus::Failed
-		{
+		let mut update = Query::update();
+		update
+			.table(Alias::new("tasks"))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("revision").eq(Expr::value(revision)));
+		// The row is locked, so it still is what `task` says. A Task nobody
+		// claimed ends in the name of whoever ends it.
+		if after == TaskStatus::Open {
+			update.value_expr(Alias::new("owner"), Expr::value(None::<String>));
+		} else {
+			update.value_expr(Alias::new("owner"), Expr::value(owner));
+		}
+		let t = if after.is_terminal() {
+			let attempt = terminal_port::attempt_in(&mut *tx, &task, None).await?;
+			terminal_port::end_task_in(&mut *tx, &task, attempt, after, ending, &mut update).await?
+		} else {
+			aidash_server::database::query_as(
+				&update
+					.value_expr(Alias::new("status"), Expr::value(after.as_str()))
+					.returning_all()
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut *tx)
+			.await?
+		}
+		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		if after.is_terminal() || before == TaskStatus::Failed {
 			super::task_pods::stint::park_pending(tx, &t).await?;
 		}
 		self.event_in_executor(tx, Some(t.thread_id), "task.updated", json!(t))
@@ -2229,7 +2268,16 @@ impl Store {
 	) -> Result<Task> {
 		let mut tx = self.pool.begin(scope).await?;
 		let result = self
-			.transition_remote_terminal_in(&mut tx, id, revision, owner, next, run_id, inputs)
+			.transition_remote_terminal_in(
+				&mut tx,
+				id,
+				revision,
+				owner,
+				next,
+				run_id,
+				inputs,
+				&Ending::default(),
+			)
 			.await?;
 		tx.commit().await?;
 		Ok(result)
@@ -2275,7 +2323,7 @@ impl Store {
 					.into(),
 			));
 		}
-		self.abandon_locked_in(tx, &task, reason, actor).await
+		self.abandon_locked_in(tx, &task, reason, actor, None).await
 	}
 	/// Abandon a Task whose row this transaction has locked and whose state
 	/// the caller has already judged abandonable.
@@ -2285,6 +2333,7 @@ impl Store {
 		task: &Task,
 		reason: &str,
 		actor: &str,
+		parent: Option<&Attempt>,
 	) -> Result<Task> {
 		let id = task.id;
 		let active_children: bool = {
@@ -2297,35 +2346,13 @@ impl Store {
 			));
 		}
 		finalization::terminal(tx, task).await?;
-		let updated: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("tasks"))
-					.value_expr(
-						reinhardt::query::Alias::new("status"),
-						reinhardt::query::Expr::cust("'ABANDONED'"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.returning_all()
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let updated = terminal_port::abandon_in(tx.as_mut(), task, reason, parent).await?;
 		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(
 			tx,
 			Some(task.thread_id),
 			"task.abandoned",
-			json!({"task":updated,"previous_status":task.status,"reason":reason,"actor":actor}),
+			json!({"task":updated,"previous_status":task.status,"reason":reason,"actor":actor,"abandoned_by_run_id":parent.and_then(Attempt::run)}),
 		)
 		.await?;
 		Ok(updated)
@@ -2360,6 +2387,7 @@ impl Store {
 		parent: Uuid,
 		ids: &[Uuid],
 		actor: &str,
+		parent_attempt: &Attempt,
 	) -> Result<Vec<Uuid>> {
 		// A fixed order keeps two transactions from locking in opposite ones.
 		let mut ids = ids.to_vec();
@@ -2393,8 +2421,14 @@ impl Store {
 			if !eligible {
 				continue;
 			}
-			self.abandon_locked_in(tx, &child, aidash_domain::unassigned::ABANDON_REASON, actor)
-				.await?;
+			self.abandon_locked_in(
+				tx,
+				&child,
+				aidash_domain::unassigned::ABANDON_REASON,
+				actor,
+				Some(parent_attempt),
+			)
+			.await?;
 			abandoned.push(id);
 		}
 		Ok(abandoned)
@@ -2409,7 +2443,23 @@ impl Store {
 	) -> Result<Vec<Uuid>> {
 		let mut tx = self.pool.begin(scope).await?;
 		let abandoned = self
-			.abandon_unassigned_for_in(&mut tx, parent, owner, ids)
+			.abandon_unassigned_for_in(&mut tx, parent, owner, None, ids)
+			.await?;
+		tx.commit().await?;
+		Ok(abandoned)
+	}
+	/// Abandon Unassigned children on behalf of an explicit parent Run (#1952).
+	pub async fn abandon_unassigned_for_run(
+		&self,
+		scope: &TenancyScope,
+		parent: Uuid,
+		owner: &str,
+		run_id: Uuid,
+		ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
+		let mut tx = self.pool.begin(scope).await?;
+		let abandoned = self
+			.abandon_unassigned_for_in(&mut tx, parent, owner, Some(run_id), ids)
 			.await?;
 		tx.commit().await?;
 		Ok(abandoned)
@@ -2419,6 +2469,7 @@ impl Store {
 		tx: &mut crate::database::native::Transaction,
 		parent: Uuid,
 		owner: &str,
+		abandoned_by_run: Option<Uuid>,
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>> {
 		let task = finalization::task(tx, parent).await?;
@@ -2430,7 +2481,9 @@ impl Store {
 				"only a running task can abandon its unassigned children".into(),
 			));
 		}
-		self.abandon_unassigned_in(tx, parent, ids, owner).await
+		let attempt = terminal_port::attempt_in(tx.as_mut(), &task, abandoned_by_run).await?;
+		self.abandon_unassigned_in(tx, parent, ids, owner, &attempt)
+			.await
 	}
 	/// Complete a Task and abandon the listed Unassigned children in the same
 	/// transaction (#772).
@@ -2511,18 +2564,75 @@ impl Store {
 		if remote_run_fence.is_none() && !completion.failed() {
 			// The Task is complete; what its Fold adds to the Completion
 			// Message is returned when it can run at once.
-			let settled = super::task_pods::fold::settle_completed(
-				self,
-				scope,
-				task.id,
-				completion.message_id,
-			)
-			.await;
-			if let Some(settled) = settled {
-				completion = settled;
-			}
+			self.settle_fold(scope, &task, &mut completion).await;
 		}
 		Ok((task, completion))
+	}
+	/// Fold what `task` left right after its completion committed, and take
+	/// what the Fold recorded on `completion`.
+	async fn settle_fold(
+		&self,
+		scope: &TenancyScope,
+		task: &Task,
+		completion: &mut aidash_domain::deliverable::Completion,
+	) {
+		let settled =
+			super::task_pods::fold::settle_completed(self, scope, task.id, completion.message_id)
+				.await;
+		if let Some(settled) = settled {
+			*completion = settled;
+		}
+	}
+	/// A worker's own completion of the Task its local Run works on. When
+	/// the end must settle work its Card holds, the completion is left to
+	/// the Card Writer and this returns [`Error::Settling`] with the Card;
+	/// the worker no longer holds the Run (#1847, ADR 0222). Completions the
+	/// server makes for others stay synchronous through `complete_from_run`.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn complete_from_worker(
+		&self,
+		scope: &TenancyScope,
+		id: Uuid,
+		run: Uuid,
+		owner: &str,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		tracked: bool,
+		abandon: &[Uuid],
+	) -> std::result::Result<(Task, aidash_domain::deliverable::Completion), Settling> {
+		enum Ending {
+			Ended(Box<(Task, aidash_domain::deliverable::Completion)>),
+			Settling(Uuid),
+		}
+		let publication = Publication::by(run, tracked);
+		let ending = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				nonempty(key, "idempotency key")?;
+				if let Some(card) =
+					super::settle::defer(tx, id, run, owner, key, completion, publication, abandon)
+						.await?
+				{
+					return Ok(Ending::Settling(card));
+				}
+				self.complete_in(tx, id, owner, key, completion, publication, None, abandon)
+					.await
+					.map(|ended| Ending::Ended(Box::new(ended)))
+			},
+		)
+		.await
+		.map_err(Settling::Failed)?;
+		match ending {
+			Ending::Ended(ended) => {
+				let (task, mut completion) = *ended;
+				if !completion.failed() {
+					self.settle_fold(scope, &task, &mut completion).await;
+				}
+				Ok((task, completion))
+			}
+			Ending::Settling(card) => Err(Settling::Card(card)),
+		}
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -2536,6 +2646,66 @@ impl Store {
 		publication: Publication,
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
+	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
+		crate::database::contention::operation(
+			"complete",
+			self.complete_unlabelled(
+				tx,
+				id,
+				owner,
+				key,
+				completion,
+				publication,
+				remote_run_fence,
+				abandon,
+				None,
+			),
+		)
+		.await
+	}
+	/// Complete a Task that another Node executed, up to the input `fence`
+	/// names. `received` is what that Node froze about the attempt before it
+	/// sent this; a peer before Federation v3 sends none.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn complete_remote_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		owner: &str,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		fence: (Uuid, i64),
+		abandon: &[Uuid],
+		received: Option<&SettlementRecord>,
+	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
+		crate::database::contention::operation(
+			"complete",
+			self.complete_unlabelled(
+				tx,
+				id,
+				owner,
+				key,
+				completion,
+				Publication::default(),
+				Some(fence),
+				abandon,
+				received,
+			),
+		)
+		.await
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn complete_unlabelled(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		owner: &str,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		publication: Publication,
+		remote_run_fence: Option<(Uuid, i64)>,
+		abandon: &[Uuid],
+		received: Option<&SettlementRecord>,
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
 		let card = settlement::lock_card(&mut **tx, id).await?;
@@ -2579,6 +2749,16 @@ impl Store {
 		}
 		finalization::terminal(tx, &t).await?;
 		let mut completion = completion.clone();
+		// The completion's own failure is why the attempt ended. Work it left
+		// without a holder is a consequence of that.
+		let already_failed = completion.failed();
+		let attempt = terminal_port::attempt_in(
+			tx.as_mut(),
+			&t,
+			publication.run.or(remote_run_fence.map(|(run, _)| run)),
+		)
+		.await?;
+		let mut adopted = None;
 		let end = Box::pin(settlement::ended(
 			self,
 			tx,
@@ -2606,6 +2786,7 @@ impl Store {
 			crate::authorization::execution::conductor::plan::require_finished(
 				&mut **tx,
 				t.thread_id,
+				&completion,
 			)
 			.await?;
 		}
@@ -2628,17 +2809,19 @@ impl Store {
 			let detail =
 				crate::apps::workspaces::repositories::goals::detail(&mut **tx, &t).await?;
 			let run_id = publication.run.or(remote_run_fence.map(|fence| fence.0));
-			let valid = detail.verdicts.last().is_some_and(|record| {
-				Some(record.run_id) == run_id
-					&& &record.goal == goal
-					&& Some(&record.judgment) == completion.verdict.as_ref()
-					&& record.judgment.verdict != aidash_domain::goal::Verdict::NotYet
-			});
-			if !valid {
-				return Err(Error::Conflict(
-					"Completion requires a current terminal Goal verdict".into(),
-				));
-			}
+			let refused =
+				|| Error::Conflict("Completion requires a current terminal Goal verdict".into());
+			let record = detail
+				.verdicts
+				.last()
+				.filter(|record| {
+					Some(record.run_id) == run_id
+						&& &record.goal == goal
+						&& Some(&record.judgment) == completion.verdict.as_ref()
+				})
+				.ok_or_else(refused)?;
+			// Adoption is what settles the attempt (ADR 0253 Section 1).
+			adopted = Some(record.adopt(attempt.id().ok_or_else(refused)?, detail.revision())?);
 		} else if completion.verdict.is_some() {
 			return Err(Error::Conflict("Goal changed before completion".into()));
 		}
@@ -2652,7 +2835,23 @@ impl Store {
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
 		// completion below, which rolls these abandonments back with it.
-		self.abandon_unassigned_in(tx, id, abandon, owner).await?;
+		self.abandon_unassigned_in(tx, id, abandon, owner, &attempt)
+			.await?;
+		if let Some(attempt) = attempt.id() {
+			let given_up: Vec<_> =
+				super::settlement::abandoned_children_in(tx.as_mut(), id, attempt)
+					.await?
+					.into_iter()
+					.map(|(id, title)| aidash_domain::unassigned::UnassignedTask {
+						id,
+						title,
+						abandonable: true,
+						handed_over: false,
+					})
+					.collect();
+			completion.text =
+				aidash_domain::unassigned::answer_with_abandoned(&completion.text, &given_up);
+		}
 		let unresolved: bool = {
 			let query_bind_1 = id;
 			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
@@ -2703,10 +2902,13 @@ impl Store {
 				.await?
 			};
 		}
-		let mut fold_pending = false;
+		let mut awaits_fold = false;
 		if !impossible && remote_run_fence.is_none() {
 			let fold = super::task_pods::fold::complete(self, tx, &t).await?;
-			fold_pending = fold.pending;
+			// A Work Queue item settles and is released only after its own Task's
+			// Fold, which may still conflict. The transaction that ends the Fold
+			// does both.
+			awaits_fold = fold.pending && super::task_pods::fold::settles_item(tx, t.id).await?;
 			for child in &fold.failed_children {
 				completion.text.push_str("\n\n");
 				completion.text.push_str(child);
@@ -2741,45 +2943,59 @@ impl Store {
 			audience,
 		)
 		.await?;
-		let t: Task = {
-			let query_bind_1 = id;
-			let query_bind_2 = key;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("tasks"))
-					.value_expr(
-						reinhardt::query::Alias::new("status"),
-						Expr::value(if impossible { "FAILED" } else { "COMPLETED" }),
-					)
-					.value_expr(
-						Alias::new("outcome"),
-						Expr::value(completion.outcome.map(|outcome| outcome.as_str())),
-					)
-					.value_expr(
-						Alias::new("outcome_reason"),
-						Expr::value(completion.outcome_reason.clone()),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("completion_key"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.returning_all()
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
+		let orphaned = match &end {
+			settlement::End::Orphaned(reason) if !already_failed => Some(reason.as_str()),
+			_ => None,
 		};
+		let ending = Ending {
+			evidence: aidash_domain::settlement::AttemptEvidence {
+				completion: Some(&completion),
+				adopted,
+				orphaned,
+				fold_conflict: !impossible
+					&& crate::authorization::execution::conductor::work_queues::fold_conflict(
+						&completion,
+					)
+					.is_some(),
+				..Default::default()
+			},
+			received,
+			abandoned_now: abandon,
+			message: Some(completion.message_id),
+			awaits_fold,
+			..Default::default()
+		};
+		let mut update = Query::update();
+		update
+			.table(Alias::new("tasks"))
+			.value_expr(
+				Alias::new("outcome"),
+				Expr::value(completion.outcome.map(|outcome| outcome.as_str())),
+			)
+			.value_expr(
+				Alias::new("outcome_reason"),
+				Expr::value(completion.outcome_reason.clone()),
+			)
+			.value_expr(Alias::new("completion_key"), Expr::value(key))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let t = terminal_port::end_task_in(
+			tx.as_mut(),
+			&t,
+			attempt,
+			if impossible {
+				TaskStatus::Failed
+			} else {
+				TaskStatus::Completed
+			},
+			&ending,
+			&mut update,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("Task changed before completion".into()))?;
 		event_records::record(
 			&mut **tx,
 			Some(t.thread_id),
@@ -2793,9 +3009,7 @@ impl Store {
 			(!impossible && t.parent_id.is_some()).then_some(t.id),
 		)
 		.await?;
-		// A Work Queue item is released only after its own Task's Fold, which
-		// may still conflict. The transaction that ends the Fold settles it.
-		if !(fold_pending && super::task_pods::fold::settles_item(tx, t.id).await?) {
+		if !awaits_fold {
 			crate::authorization::execution::conductor::work_queues::settle_in_tx(
 				self,
 				tx,
@@ -3346,9 +3560,9 @@ impl Store {
 						reinhardt::query::ColumnRef::Asterisk,
 					))
 					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.lock(reinhardt::query::LockType::NoKeyUpdate)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -3364,6 +3578,9 @@ impl Store {
 		{
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		// Finalizing closes the Run to input. Wait for a sender that is
+		// admitting on the inbox head first, so the check sees its input (#1847).
+		crate::apps::execution::models::RunInbox::lock(&mut *tx, run.id).await?;
 		let stale: bool = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = run.observed_input_seq;
@@ -3402,6 +3619,7 @@ impl Store {
 		current.state.tool_mut()?.finalizing = true;
 		current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
 		current.context.final_completion = run.context.final_completion.clone();
+		current.context.final_settlement = None;
 		let changed = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -3420,13 +3638,12 @@ impl Store {
 				Alias::new("context"),
 				Expr::value(serde_json::to_value(&current.context)?),
 			);
-			update.and_where(SimpleExpr::CustomWithExpr(
-				"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
-				vec![
-					Expr::value(query_bind_1.to_owned()).into(),
-					Expr::value(query_bind_2.to_owned()).into(),
-				],
-			));
+			update
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live(
+					"task_executions",
+				));
 			crate::database::native::query(
 				&update.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
@@ -3809,6 +4026,19 @@ impl Store {
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
+		crate::database::contention::operation(
+			"renew_lease",
+			self.renew_lease_unlabelled(scope, id, worker, seconds),
+		)
+		.await
+	}
+	async fn renew_lease_unlabelled(
+		&self,
+		scope: &TenancyScope,
+		id: Uuid,
+		worker: Uuid,
+		seconds: i32,
+	) -> Result<bool> {
 		// Housekeeping beside the step, which decides nothing from what it
 		// sees: a commit must not refuse it, or swallow the step's one Stale
 		// report (ADR 0153).
@@ -3852,7 +4082,7 @@ impl Store {
 		kind: &str,
 	) -> Result<Run> {
 		let mut tx = self.pool.begin(scope).await?;
-		let (saved, closed) = match self.save_run_in(&mut tx, run, worker, kind).await {
+		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
 			// The stale response's attempt closes as discarded once the save
 			// that would have accepted it is rolled back.
 			Err(Error::StaleInference) => {
@@ -3863,6 +4093,7 @@ impl Store {
 			result => result?,
 		};
 		tx.commit().await?;
+		wakes.deliver(self);
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
 		{
@@ -3876,18 +4107,44 @@ impl Store {
 	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are
 	/// appended in the caller's transaction, so the journal never trails it.
-	/// Returns the Inference Attempt outcomes it closed; the caller records them
-	/// as interruptions only after committing.
+	/// Returns the Inference Attempt outcomes it closed and any post-commit
+	/// Card Writer wakes; the caller delivers them only after committing.
 	pub(crate) async fn save_run_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		run: &Run,
 		worker: Uuid,
 		kind: &str,
-	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
-		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, error } =
-			run.worker_snapshot(kind)?;
+	) -> Result<(
+		Run,
+		Vec<aidash_domain::provider::progress::ProgressOutcome>,
+		super::interventions::PostCommitWakes,
+	)> {
+		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
+			.await
+	}
+	/// [`Self::save_run_in`] under either fence. The Card Writer ends a Run
+	/// in Settle Wait, which no worker holds, through the same save so the
+	/// end has the same effects as a worker's (#1847, ADR 0222).
+	pub(crate) async fn save_run_fenced(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &Run,
+		fence: RunFence,
+		kind: &str,
+	) -> Result<(
+		Run,
+		Vec<aidash_domain::provider::progress::ProgressOutcome>,
+		super::interventions::PostCommitWakes,
+	)> {
+		let worker = match fence {
+			RunFence::Worker(worker) => Some(worker),
+			RunFence::Settle => None,
+		};
+		let mut wakes = super::interventions::PostCommitWakes::empty();
 		if kind == "execution.repeat_paused" {
+			let worker = worker
+				.ok_or_else(|| Error::Invalid("only a worker pauses a repeated Run".into()))?;
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
 				.value(Alias::new("control"), "PAUSED")
@@ -3910,13 +4167,25 @@ impl Store {
 					"worker lease or Run control changed".into(),
 				));
 			}
+			wakes.extend(
+				super::interventions::transition(
+					&mut **tx,
+					run.id,
+					aidash_domain::intervention::Recovery::NeedsDecision(
+						aidash_domain::intervention::Kind::RepeatPause,
+					),
+					"",
+				)
+				.await?,
+			);
 		}
 		if kind == "model.completed" {
-			// Message admission takes this same row lock. A response is durable only
-			// when every accepted input was present in its provider request.
-			// `FOR NO KEY UPDATE`: this save changes no key column, and a
-			// `FOR KEY SHARE` reader such as a memory evidence check must not
-			// block it (#1157).
+			// A response is durable only when every accepted input was present in
+			// its provider request. `FOR NO KEY UPDATE`: this save changes no key
+			// column, and a `FOR KEY SHARE` reader such as a memory evidence check
+			// must not block it (#1157). Admission locks the inbox head instead of
+			// this row (#1847), so the head is taken before the check below: a
+			// sender that is admitting commits first and the check sees its input.
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -3933,6 +4202,7 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
+			crate::apps::execution::models::RunInbox::lock(&mut **tx, run.id).await?;
 			let stale: bool = {
 				let query_bind_1 = run.id;
 				let query_bind_2 = run.included_input_seq();
@@ -3955,21 +4225,170 @@ impl Store {
 				return Err(Error::StaleInference);
 			}
 		}
-		// Source observation, Degraded context and a pinned Estimate Snapshot
+		// Source observation and Degraded context
 		// continue the same step. A revoked summary's restoration keeps the
 		// lease so the step's authority pause applies to the saved Run. An
 		// adopted compaction ends its step and releases the lease so the next
 		// poll can continue the Run immediately.
 		let retain_lease = aidash_domain::run_state::persistence::retains_lease(kind);
-		let safe_context = run.context.clone();
-		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = error; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" })).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust(if retain_lease { "lease_until" } else { "NULL" }))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP AND (? OR control <> 'CANCELLED'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_8.to_owned()).into()]))
-				.returning_all()
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.fetch_optional(&mut **tx)
-		.await? }
-		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		// A Task that ended first has settled this attempt, and its Run ends the
+		// same way whatever the worker expected.
+		let end = if run.phase().is_terminal() {
+			Some(terminal_port::run_end_in(tx.as_mut(), run.id, run.phase()).await?)
+		} else {
+			None
+		};
+		let mut reconciled = None;
+		if let Some(end) = &end
+			&& end.phase() != run.phase()
+		{
+			let mut run = run.clone();
+			run.state = terminal_port::ended_state(end.phase())?;
+			reconciled = Some(run);
+		}
+		let run = reconciled.as_ref().unwrap_or(run);
+		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, causes } =
+			run.worker_snapshot(kind)?;
+		// Only the row knows what this Node froze for the Home. A Run that is
+		// still ending keeps it; one that goes on will end another way.
+		let safe_context = aidash_domain::context::Context {
+			final_settlement: None,
+			..run.context.clone()
+		};
+		let ending_under_way = run.phase().is_terminal()
+			|| run.state.failure_delivery()
+			|| run.state.tool().is_ok_and(|tool| tool.finalizing);
+		let context = serde_json::to_value(&safe_context)?;
+		let context: SimpleExpr = if ending_under_way {
+			SimpleExpr::CustomWithExpr(
+				"(CASE WHEN context->'final_settlement' IS NULL THEN ?::jsonb ELSE jsonb_set(?::jsonb, '{final_settlement}', context->'final_settlement', true) END)".to_owned(),
+				vec![
+					Expr::value(context.clone()).into(),
+					Expr::value(context).into(),
+				],
+			)
+		} else {
+			Expr::value(context).into()
+		};
+		// A gateway Pause or a Resume can commit after the worker read pending.
+		// Keep the control-owned Egress flag from the locked row in either case.
+		let mut update = Query::update();
+		update
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("context"), context)
+			.value_expr(
+				Alias::new("pending"),
+				SimpleExpr::CustomWithExpr(
+					"(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END)".to_owned(),
+					vec![
+						Expr::value(pending.clone()).into(),
+						Expr::value(pending).into(),
+					],
+				),
+			)
+			.value_expr(Alias::new("step"), Expr::value(run.step))
+			.value_expr(
+				Alias::new("causes"),
+				SimpleExpr::CustomWithExpr(
+					"((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(),
+					vec![Expr::value(serde_json::to_value(&causes)?).into()],
+				),
+			)
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.value_expr(
+				Alias::new("observed_input_seq"),
+				Expr::value(run.observed_input_seq),
+			)
+			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+			.value_expr(
+				Alias::new("lease_owner"),
+				Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(match worker {
+				Some(worker) => Expr::col("lease_owner")
+					.eq(Expr::value(worker))
+					.and(crate::apps::execution::models::RunLease::live(
+						"task_executions",
+					))
+					.and(Expr::cust("pending->'tenant_deletion' IS NULL"))
+					.and(
+						Expr::value(kind != "model.completed")
+							.or(Expr::col("control").ne(Expr::value("CANCELLED"))),
+					),
+				// Settle Wait: only the Card Writer can end an unleased Run.
+				None => {
+					use reinhardt::query::IntoIden;
+					let wait = SimpleExpr::FunctionCall(
+						"jsonb_extract_path_text".into_iden(),
+						vec![
+							Expr::col("causes").into(),
+							Expr::value("current_wait").into(),
+							Expr::value("kind").into(),
+						],
+					);
+					Expr::col("lease_owner")
+						.is_null()
+						.and(wait.eq(Expr::value("settle")))
+				}
+			});
+		let saved: Option<Run> = match end {
+			Some(end) => {
+				let ending = Ending {
+					evidence: aidash_domain::settlement::AttemptEvidence {
+						causes: Some(&causes),
+						completion: run.context.final_completion.as_deref(),
+						declared: run.context.task_outcome.as_ref(),
+						..Default::default()
+					},
+					message: run
+						.context
+						.final_completion
+						.as_ref()
+						.map(|completion| completion.message_id),
+					..Default::default()
+				};
+				end.commit_in(tx.as_mut(), &ending, &mut update)
+					.await?
+					.map(|raw| raw.decode())
+					.transpose()?
+			}
+			None => {
+				aidash_server::database::query_as(
+					&update
+						.value_expr(Alias::new("phase"), Expr::value(run.phase().as_str()))
+						.returning_all()
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **tx)
+				.await?
+			}
+		};
+		let saved = saved.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		if !retain_lease && let Some(worker) = worker {
+			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
+		}
+		if saved.phase().is_terminal() || saved.control == RunControl::Active {
+			wakes.extend(
+				super::interventions::transition(
+					&mut **tx,
+					saved.id,
+					aidash_domain::intervention::Recovery::waiting(&saved.state),
+					"",
+				)
+				.await?,
+			);
+		}
+		super::interventions::verify_wait_resolver(
+			&mut **tx,
+			&saved,
+			self.deployment.as_str(),
+			self.pool.dashboard_policy().is_some(),
+		)
+		.await?;
 		let mut saved = saved;
 		// A new input can discard a response while its tool waits for capacity.
 		// Thinking uses a fresh response epoch, so those calls cannot resume
@@ -3977,15 +4396,16 @@ impl Store {
 		let moved_on = kind == "execution.failure_deferred_for_connection"
 			|| (kind == "execution.message_received"
 				&& matches!(&saved.state, RunState::Thinking(_)));
-		if (saved.phase().is_terminal() || moved_on)
-			&& let Some(error) =
-				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
-		{
-			saved.error = Some(error);
+		if moved_on && !saved.phase().is_terminal() {
+			saved
+				.causes
+				.unrecorded_calls
+				.extend(InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, true).await?);
 		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
+			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -4003,7 +4423,9 @@ impl Store {
 			.await?;
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
-		if kind == "model.completed" {
+		if kind == "model.completed"
+			&& let Some(worker) = worker
+		{
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
 		super::context_journal::append(tx, run.id, &safe_context).await?;
@@ -4029,7 +4451,12 @@ impl Store {
 		} else {
 			Vec::new()
 		};
-		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"error":saved.error,"context_usage":saved.context.usage});
+		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
+		if worker.is_none() {
+			// Readers can tell a Run its Card Writer ended (#1847).
+			data["settled_by"] = json!("card_writer");
+		}
+
 		if kind == "execution.semantic_degraded"
 			&& let Some(degraded) = run.recovery.degraded.recent.last()
 		{
@@ -4069,7 +4496,7 @@ impl Store {
 			data,
 		)
 		.await?;
-		Ok((saved, closed))
+		Ok((saved, closed, wakes))
 	}
 	pub async fn release_lease(&self, scope: &TenancyScope, id: Uuid, worker: Uuid) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
@@ -4082,20 +4509,25 @@ impl Store {
 		run: impl Into<RunMetadata>,
 		worker: Uuid,
 		reason: &str,
-		event_kind: &str,
+		pause: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
-		let suspension = reason
-			.strip_prefix("account_suspended:")
-			.and_then(|value| value.parse::<u64>().ok());
-		let recovery = suspension.map(|epoch| json!({"account_suspension_epoch": epoch}));
-		let reason = if suspension.is_some() {
-			"account_suspended"
-		} else {
-			reason
+		let (reason, recovery) = match pause {
+			aidash_application::recovery::Pause::AccountSuspended(epoch) => (
+				"account_suspended",
+				Some(json!({"account_suspension_epoch":epoch})),
+			),
+			_ => (reason, None),
 		};
-		self.pause_for_execution_reason(run, worker, reason, event_kind, recovery, refusal)
-			.await
+		self.pause_for_execution_reason(
+			run,
+			worker,
+			reason,
+			(pause.kind(), pause.event()),
+			recovery,
+			refusal.map(PauseAction::Refusal),
+		)
+		.await
 	}
 	pub(crate) async fn cancel_execution(
 		&self,
@@ -4114,6 +4546,18 @@ impl Store {
 		run: &RunMetadata,
 		worker: Uuid,
 	) -> Result<()> {
+		crate::database::contention::operation(
+			"cancel",
+			self.cancel_owned_unlabelled(scope, run, worker),
+		)
+		.await
+	}
+	async fn cancel_owned_unlabelled(
+		&self,
+		scope: &TenancyScope,
+		run: &RunMetadata,
+		worker: Uuid,
+	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
@@ -4125,7 +4569,7 @@ impl Store {
 			if task.thread_id != run.thread_id {
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
-			finalization::runs(&mut tx, task.id).await?;
+			finalization::run_inboxes(&mut tx, task.id).await?;
 			Some((card, task))
 		} else {
 			None
@@ -4133,19 +4577,28 @@ impl Store {
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select()
+			let sql = reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
 				))
 				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live_now(
+					"task_executions",
+				))
+				.and_where(Expr::col("control").eq(Expr::value("CANCELLED")))
 				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-                .and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-                .lock(reinhardt::query::LockType::Update)
-                .lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.scalar_optional(&mut *tx)
-		.await?
+				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+				.lock(reinhardt::query::LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+				.to_string(reinhardt::query::PostgresQueryBuilder);
+			crate::database::contention::row(
+				"task_executions",
+				run.id,
+				crate::database::native::query_scalar(&sql).scalar_optional(&mut *tx),
+			)
+			.await?
 		};
 		if valid.is_none() {
 			return Err(Error::Conflict("worker lease lost".into()));
@@ -4197,8 +4650,15 @@ impl Store {
 				));
 			}
 		}
+		// A could_not the Agent declared before the cancel decides how the Task
+		// ends; the cancel is only recorded (#1848, hole 2).
+		let declared = saved
+			.decode()
+			.ok()
+			.and_then(|saved| saved.context.task_outcome)
+			.filter(|declared| declared.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
 		let phase = if let Some((card, task)) = local {
-			let phase = match task.status {
+			let mut phase = match task.status {
 				crate::domain::TaskStatus::Completed => "COMPLETED",
 				crate::domain::TaskStatus::Failed => "FAILED",
 				_ => "CANCELLED",
@@ -4210,29 +4670,48 @@ impl Store {
 					| crate::domain::TaskStatus::Cancelled
 					| crate::domain::TaskStatus::Abandoned
 			) {
-				let mut task: Task = {
-					let query_bind_1 = run.task_id;
-					aidash_server::database::query_as(
-						&reinhardt::query::Query::update()
-							.table(reinhardt::query::Alias::new("tasks"))
-							.value_expr(
-								reinhardt::query::Alias::new("status"),
-								reinhardt::query::Expr::cust("'CANCELLED'"),
-							)
-							.value_expr(
-								reinhardt::query::Alias::new("revision"),
-								reinhardt::query::Expr::cust("revision + 1"),
-							)
-							.and_where(SimpleExpr::CustomWithExpr(
-								"(id = ?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.returning_all()
-							.to_string(reinhardt::query::PostgresQueryBuilder),
-					)
-					.fetch_one(&mut *tx)
-					.await?
+				if declared.is_some() {
+					phase = "FAILED";
+				}
+				let status = if declared.is_some() {
+					TaskStatus::Failed
+				} else {
+					TaskStatus::Cancelled
 				};
+				let mut update = Query::update();
+				update
+					.table(Alias::new("tasks"))
+					.value_expr(
+						Alias::new("outcome"),
+						Expr::value(declared.as_ref().map(|d| d.outcome.as_str())),
+					)
+					.value_expr(
+						Alias::new("outcome_reason"),
+						Expr::value(declared.as_ref().and_then(|d| d.reason.clone())),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+				let attempt = terminal_port::attempt_in(tx.as_mut(), &task, Some(run.id)).await?;
+				let ending = Ending {
+					evidence: aidash_domain::settlement::AttemptEvidence {
+						declared: declared.as_ref(),
+						..Default::default()
+					},
+					..Default::default()
+				};
+				let mut task = terminal_port::end_task_in(
+					tx.as_mut(),
+					&task,
+					attempt,
+					status,
+					&ending,
+					&mut update,
+				)
+				.await?
+				.ok_or_else(|| Error::Conflict("task unavailable".into()))?;
 				super::task_pods::stint::park_pending(&mut tx, &task).await?;
 				settlement::failed(
 					self,
@@ -4240,7 +4719,12 @@ impl Store {
 					card,
 					&mut task,
 					Some(run.id),
-					Some("cancelled"),
+					Some(
+						declared
+							.as_ref()
+							.and_then(|d| d.reason.as_deref())
+							.unwrap_or("cancelled"),
+					),
 				)
 				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
@@ -4252,75 +4736,91 @@ impl Store {
 			"CANCELLED"
 		};
 
+		let end = terminal_port::run_end_in(
+			tx.as_mut(),
+			run.id,
+			match phase {
+				"COMPLETED" => RunPhase::Completed,
+				"FAILED" => RunPhase::Failed,
+				_ => RunPhase::Cancelled,
+			},
+		)
+		.await?;
+		let run_phase = end.phase();
+
+		use aidash_domain::run_state::{TerminalCause, TerminalKind};
+		let mut causes = saved.causes.clone();
+		causes.current_wait = None;
+		if run_phase == RunPhase::Completed {
+			causes.terminal_cause = None;
+		} else {
+			let fallback = if run_phase == RunPhase::Failed {
+				TerminalKind::HarnessFailure
+			} else {
+				TerminalKind::Cancelled
+			};
+			causes.end(
+				TerminalCause::declared(declared.as_ref())
+					.unwrap_or_else(|| TerminalCause::new(fallback)),
+			);
+		}
+
 		{
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			let query_bind_3 = phase;
-			let query_bind_4 = crate::domain::run_state::encode(
-				&if phase == "COMPLETED" {
-					RunState::Completed(TerminalState {})
-				} else {
-					RunState::Cancelled(TerminalState {})
+			let mut update = Query::update();
+			update
+				.table(Alias::new("task_executions"))
+				.value_expr(
+					Alias::new("pending"),
+					Expr::value(crate::domain::run_state::encode(
+						&terminal_port::ended_state(run_phase)?,
+						&RecoveryState::default(),
+					)?),
+				)
+				// The recovered calls were just added to the row.
+				.value_expr(
+					Alias::new("causes"),
+					SimpleExpr::CustomWithExpr(
+						"((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(),
+						vec![Expr::value(serde_json::to_value(&causes)?).into()],
+					),
+				)
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+				.and_where(crate::apps::execution::models::RunLease::live_now(
+					"task_executions",
+				))
+				.and_where(Expr::col("control").eq(Expr::value("CANCELLED")));
+			let ending = Ending {
+				evidence: aidash_domain::settlement::AttemptEvidence {
+					causes: Some(&causes),
+					declared: declared.as_ref(),
+					..Default::default()
 				},
-				&RecoveryState::default(),
-			)?;
-			let changed = crate::database::native::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("task_executions"))
-					.value_expr(
-						reinhardt::query::Alias::new("phase"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("error"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("updated_at"),
-						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("lease_owner"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("lease_until"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			if changed.rows_affected() != 1 {
+				..Default::default()
+			};
+			if end
+				.commit_in(tx.as_mut(), &ending, &mut update)
+				.await?
+				.is_none()
+			{
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
+			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		};
-		let run_phase = match phase {
-			"COMPLETED" => RunPhase::Completed,
-			"FAILED" => RunPhase::Failed,
-			_ => RunPhase::Cancelled,
-		};
+		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
+		let wakes = super::interventions::transition(
+			&mut *tx,
+			run.id,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?;
 		crate::authorization::execution::conductor::journal::record_run_ended_in(
 			&mut *tx,
 			run.id,
@@ -4328,13 +4828,12 @@ impl Store {
 			run_phase,
 		)
 		.await?;
-		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
 			&mut tx,
 			run.id,
 			run.is_local(self.deployment.as_str())
 				.then_some(run.thread_id),
-			if phase == "CANCELLED" {
+			if run_phase == RunPhase::Cancelled {
 				"execution.cancelled"
 			} else {
 				"execution.reconciled"
@@ -4343,7 +4842,7 @@ impl Store {
 		)
 		.await?;
 		// A completed creator leaves its Subnodes in place (#1012).
-		if phase != "COMPLETED" {
+		if run_phase != RunPhase::Completed {
 			self.subnode_control_in(
 				&mut tx,
 				run.id,
@@ -4361,6 +4860,7 @@ impl Store {
 		)
 		.await?;
 		tx.commit().await?;
+		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		self.close_plugin_sessions_soon(run.id);
 		Ok(())
@@ -4394,12 +4894,22 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		let (run, wakes) = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&self.pool,
 			scope,
-			async |tx| self.control_in(tx, id, action).await,
+			async |tx| {
+				self.control_in_as_with_recompaction_wakes(
+					tx,
+					id,
+					action,
+					ControlSource::Tenant,
+					None,
+				)
+				.await
+			},
 		)
 		.await?;
+		wakes.deliver(self);
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
@@ -4471,6 +4981,23 @@ impl Store {
 		source: ControlSource,
 		manual_recompaction: Option<Uuid>,
 	) -> Result<RunInspection> {
+		let (run, wakes) = self
+			.control_in_as_with_recompaction_wakes(tx, id, action, source, manual_recompaction)
+			.await?;
+		// Callers owning an outer transaction executor rely on Card Writer's
+		// 5-second sweep when they do not collect PostCommitWakes directly.
+		wakes.defer_to_sweep();
+		Ok(run)
+	}
+
+	async fn control_in_as_with_recompaction_wakes(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+		manual_recompaction: Option<Uuid>,
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		// A cancelled Conductor Run closes the Work Queues of the teams it
 		// conducts first, taking their Thread locks in the Conductor's order
 		// (Thread before Run) (#1396), applying Stop::Parent effects inside tx.
@@ -4502,14 +5029,14 @@ impl Store {
 			RunControlAction::Resume => (super::subnodes::lock_for_resume(tx, id).await?, None),
 			RunControlAction::Pause => (false, None),
 		};
-		let run = self
+		let (run, wakes) = self
 			.control_one_in_as_with_recompaction(tx, id, action, source, manual_recompaction)
 			.await?;
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
 		}
-		Ok(run)
+		Ok((run, wakes))
 	}
 
 	pub(crate) async fn control_one_in_as(
@@ -4519,6 +5046,20 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<RunInspection> {
+		let (run, wakes) = self
+			.control_one_in_as_with_wakes(tx, id, action, source)
+			.await?;
+		wakes.defer_to_sweep();
+		Ok(run)
+	}
+
+	pub(crate) async fn control_one_in_as_with_wakes(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		self.control_one_in_as_with_recompaction(tx, id, action, source, None)
 			.await
 	}
@@ -4530,7 +5071,7 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 		manual_recompaction: Option<Uuid>,
-	) -> Result<RunInspection> {
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		if manual_recompaction.is_some()
 			&& (action != RunControlAction::Resume || source != ControlSource::Tenant)
 		{
@@ -4578,7 +5119,7 @@ impl Store {
 		.scalar_one(&mut *tx)
 		.await?;
 		let r: RawRun = { let query_bind_1 = id; let query_bind_2 = control; let query_bind_3 = resumed_pending; let query_bind_4 = source.as_str(); aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND error = 'identity status unavailable') THEN NULL ELSE error END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1")).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"))
+				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1")).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND NOT phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND control <> 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 				.returning_all()
 				.to_string(reinhardt::query::PostgresQueryBuilder))
@@ -4587,6 +5128,28 @@ impl Store {
 		.ok_or_else(|| {
 			Error::Conflict("run is terminal or cancellation is already requested".into())
 		})?;
+		use aidash_domain::intervention::{Kind, Recovery};
+		let decision = match action {
+			RunControlAction::Pause => Recovery::NeedsDecision(match source {
+				ControlSource::DeploymentAdministrator => Kind::SafetyStop,
+				ControlSource::Tenant => Kind::ManualPause,
+				ControlSource::System => Kind::BudgetStop,
+			}),
+			RunControlAction::Resume => {
+				let (state, _) =
+					aidash_domain::run_state::decode(r.metadata.phase, r.pending.clone())?;
+				super::interventions::verify_wait_backing(
+					tx,
+					id,
+					&state,
+					r.is_local(self.deployment.as_str()),
+				)
+				.await?;
+				Recovery::waiting(&state)
+			}
+			RunControlAction::Cancel => Recovery::Automatic,
+		};
+		let wakes = super::interventions::transition(tx, id, decision, "").await?;
 		if action != RunControlAction::Resume {
 			super::outages::detach(tx, id).await?;
 		}
@@ -4657,7 +5220,7 @@ impl Store {
 			},
 		)
 		.await?;
-		Ok(r.inspect())
+		Ok((r.inspect(), wakes))
 	}
 
 	/// Run the cascade in the creator's transaction after locking the creator.
@@ -4804,13 +5367,10 @@ impl Store {
 						reinhardt::query::Alias::new("phase"),
 						reinhardt::query::Expr::cust("'WAITING'"),
 					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
@@ -5123,13 +5683,10 @@ impl Store {
 						reinhardt::query::Alias::new("updated_at"),
 						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
 					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("phase"))
@@ -5550,24 +6107,6 @@ impl Store {
 		.await
 	}
 
-	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
-	pub async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		projection_version: u8,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		// Calibration samples hold per-model counts and no Tenant content.
-		self.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
-				crate::apps::execution::models::EstimateCalibrationSample::newest(
-					tx,
-					upstream_model,
-					i32::from(projection_version),
-				)
-				.await
-			})
-			.await
-	}
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn transition_remote_terminal_in(
 		&self,
@@ -5578,6 +6117,7 @@ impl Store {
 		next: TaskStatus,
 		run_id: Uuid,
 		inputs: TerminalRunMessageInputs<'_>,
+		ending: &Ending<'_>,
 	) -> Result<Task> {
 		if !matches!(next, TaskStatus::Cancelled | TaskStatus::Failed) {
 			return Err(Error::Invalid(
@@ -5666,16 +6206,23 @@ impl Store {
 			return Ok(task);
 		}
 		// Any concurrently reserved key that was not admitted by this executor is
-		// intentionally left active; gate_remote_task_terminal then rejects this
-		// update instead of losing the correction.
-		let updated: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()]))
-				.returning_all()
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.fetch_optional(&mut **tx)
-		.await? }
-		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
+		// intentionally left active; gate_remote_task_terminal (execution 0315)
+		// then rejects this update instead of losing the correction.
+		let mut update = Query::update();
+		update
+			.table(Alias::new("tasks"))
+			.value_expr(Alias::new("owner"), Expr::value(owner))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col("revision").add(Expr::value(1_i64)),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("revision").eq(Expr::value(revision)));
+		let attempt = terminal_port::attempt_in(tx.as_mut(), &task, Some(run_id)).await?;
+		let updated =
+			terminal_port::end_task_in(tx.as_mut(), &task, attempt, next, ending, &mut update)
+				.await?
+				.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
 		super::task_pods::stint::park_pending(&mut **tx, &updated).await?;
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
@@ -5779,17 +6326,6 @@ impl Store {
 			) {
 			return Err(Error::Conflict("home task is terminal".into()));
 		}
-		// The database gate rejects the old home-write path during rolling
-		// upgrades. Only the ledger-backed delivery endpoint sets this marker.
-		crate::database::native::query_scalar::<String>(
-			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::Expr::cust(
-					"set_config('aidash.run_message_delivery', 'true', true)",
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **tx)
-		.await?;
 		let message = self
 			.message_in(tx, thread, sender, content, Some(message_key))
 			.await?;
@@ -6273,6 +6809,64 @@ pub(crate) use crate::apps::federation::remote::models::input_fences::TerminalIn
 
 use reinhardt::query::{ArrayType, Value as SqlValue};
 
+#[derive(Clone)]
+enum PauseAction<'a> {
+	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
+	ContextRetry(ContextRetryIntervention),
+}
+
+/// The same two relationships that route terminal Task activations also
+/// identify the Conductor of a member on a separate Thread. Target each
+/// recipient once, even when it both created and delegated the Task.
+async fn wake_for_context_retry(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: &RunMetadata,
+) -> Result<()> {
+	let creators = Query::select()
+		.column("source_run_id")
+		.from("authorization_task_origins")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.to_owned();
+	let delegators = Query::select()
+		.column("run_id")
+		.from("authorization_run_outputs")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("resource_kind").eq("delegated_task"))
+		.and_where(Expr::col("resource_id").eq(Expr::value(run.task_id)))
+		.to_owned();
+	let recipients: Vec<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").ne(Expr::value(run.id)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.and_where(
+				Expr::col("id")
+					.in_subquery(creators)
+					.or(Expr::col("id").in_subquery(delegators)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	// Append only. The recipient consumes this generation with its persisted
+	// Thread event cursor. Never change Task status or lock a recipient inbox.
+	let reason = format!(
+		"{}:{}",
+		ContextFailure::ContextRetryExhausted.label(),
+		run.task_id
+	);
+	for recipient in recipients {
+		InputRecord::request_wake(&mut *tx, recipient, &reason).await?;
+	}
+	Ok(())
+}
+
 impl Store {
 	pub(crate) async fn pause_for_semantic_execution(
 		&self,
@@ -6284,7 +6878,10 @@ impl Store {
 			run,
 			worker,
 			&reason.to_string(),
-			"execution.semantic_blocked",
+			(
+				aidash_domain::intervention::Kind::SemanticRecovery,
+				"execution.semantic_blocked",
+			),
 			Some(json!({"semantic_reason":reason})),
 			None,
 		)
@@ -6296,20 +6893,35 @@ impl Store {
 		&self,
 		run: &Run,
 		worker: Uuid,
-		reason: aidash_domain::context::recovery::Failure,
+		reason: ContextFailure,
 	) -> Result<()> {
+		let intervention = if reason == ContextFailure::ContextRetryExhausted {
+			let episode = &run.context.recovery;
+			let last = episode.rejected.last().ok_or_else(|| {
+				Error::Invalid("context retry pause requires a rejected request".into())
+			})?;
+			Some(ContextRetryIntervention {
+				id: Uuid::new_v4(),
+				resolver: ContextRetryResolver::AuthorizedResume,
+				rejection_class: last.rejection_class().to_owned(),
+				attempts_used: episode.rejected.len(),
+				retry_limit: episode.retry_limit,
+			})
+		} else {
+			None
+		};
 		self.pause_for_execution_reason(
 			run,
 			worker,
 			&reason.to_string(),
-			"execution.context_blocked",
+			(reason.into(), "execution.context_blocked"),
 			Some(json!({
 				"context_reason":reason,
 				"summary_exhaustion":run.recovery.summary_exhaustion,
 				"summary_retry_through":run.recovery.summary_retry_through,
 				"manual_summary":null,
 			})),
-			None,
+			intervention.map(PauseAction::ContextRetry),
 		)
 		.await
 	}
@@ -6379,11 +6991,48 @@ impl Store {
 		run: impl Into<RunMetadata>,
 		worker: Uuid,
 		reason: &str,
-		event_kind: &str,
+		pause: (aidash_domain::intervention::Kind, &str),
 		recovery_reason: Option<Value>,
-		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
+		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
 		let run = run.into();
+		// Simultaneous pauses (e.g. a team burst) share the ADR 0220 event
+		// publication lock; retry only PublicationBusy so row-lock refusals
+		// still surface immediately.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		let mut attempt = 0_u64;
+		loop {
+			let result = self
+				.pause_for_execution_reason_once(
+					run.clone(),
+					worker,
+					reason,
+					pause,
+					recovery_reason.clone(),
+					action.clone(),
+				)
+				.await;
+			if !result.as_ref().is_err_and(event_records::yielded)
+				|| std::time::Instant::now() >= deadline
+			{
+				return result;
+			}
+			let base_ms = (attempt.min(4) + 1) * 10;
+			let jitter_ms = u64::from(Uuid::new_v4().as_bytes()[0]) % (base_ms * 2);
+			attempt = attempt.saturating_add(1);
+			tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
+		}
+	}
+
+	async fn pause_for_execution_reason_once(
+		&self,
+		run: RunMetadata,
+		worker: Uuid,
+		reason: &str,
+		pause: (aidash_domain::intervention::Kind, &str),
+		mut recovery_reason: Option<Value>,
+		action: Option<PauseAction<'_>>,
+	) -> Result<()> {
 		// Pausing a claimed Run is the worker's lease bookkeeping.
 		let mut tx = self
 			.pool
@@ -6391,6 +7040,36 @@ impl Store {
 				DeploymentScopeReason::ActivationClaim,
 			))
 			.await?;
+		let mut intervention = None;
+		let refusal = match action {
+			Some(PauseAction::Refusal(refusal)) => Some(refusal),
+			Some(PauseAction::ContextRetry(details)) => {
+				// Lock the owned lease even if a human stop has won, so a
+				// simultaneous Resume cannot race the ACTIVE check below.
+				// Only the worker's ACTIVE -> PAUSED transition opens an Intervention.
+				let leased: Option<(String, String)> = crate::database::native::query_as(
+					&Query::select()
+						.columns(["tenant", "control"].map(Alias::new))
+						.from("task_executions")
+						.and_where(Expr::col("id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+						.lock(LockType::NoKeyUpdate)
+						.to_string(PostgresQueryBuilder),
+				)
+				.columns(&["tenant", "control"])
+				.fetch_optional(&mut *tx)
+				.await?;
+				if let Some((tenant, control)) = leased
+					&& control == "ACTIVE"
+				{
+					recovery_reason.get_or_insert_with(|| json!({}))["context_retry_intervention"] =
+						json!(details);
+					intervention = Some((tenant, details));
+				}
+				None
+			}
+			None => None,
+		};
 		// A person may decline a refused call only if it certainly did not run: it has no
 		// invocation row (the gate refused it first) or a `REFUSED` one. This is the one place
 		// that decides it; `STARTED` and `COMPLETED` rows record nothing.
@@ -6421,6 +7100,19 @@ impl Store {
 			},
 			(reason, _) => reason,
 		};
+		// Serialize with human control before deciding whether this worker won.
+		let active = crate::database::native::query_scalar::<String>(
+			&Query::select()
+				.column("control")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.lock(reinhardt::query::LockType::NoKeyUpdate)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await? == "ACTIVE";
+		let (kind, event_kind) = pause;
 		// Patch only the worker's diagnostics. Control and input processing
 		// may have changed unrelated pending fields since the worker read them.
 		let pending = match recovery_reason {
@@ -6430,11 +7122,13 @@ impl Store {
 			),
 			None => Expr::col("pending").into(),
 		};
-		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = reason; crate::database::native::query(&reinhardt::query::Query::update()
+		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(reason))?; crate::database::native::query(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
-					)).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND error IS DISTINCT FROM 'identity status unavailable' THEN error ELSE ? END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL")).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust("NULL"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+					)).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN control_revision + 1 ELSE control_revision END")).value_expr(reinhardt::query::Alias::new("control_source"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN 'system' ELSE control_source END")).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL"))
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.execute(&mut *tx)
 		.await? }
@@ -6442,7 +7136,28 @@ impl Store {
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		let wake = if active {
+			use aidash_domain::intervention::{Kind, Recovery};
+			// The status refresher only enumerates live dashboard origins. A
+			// suspension instead needs explicit administrator opt-in (ADR 0132).
+			let recovery = match kind {
+				Kind::IdentityStatusUnavailable => {
+					let scheduled = self.pool.dashboard_policy().is_some()
+						&& super::interventions::refreshable_origin(&mut *tx, run.id).await?;
+					Recovery::identity(kind, scheduled)
+				}
+				Kind::AccountSuspended => Recovery::identity(kind, false),
+				_ => Recovery::NeedsDecision(kind),
+			};
+			super::interventions::transition(&mut *tx, run.id, recovery, reason).await?
+		} else {
+			super::interventions::PostCommitWakes::empty()
+		};
+		crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		super::outages::detach(tx.as_mut(), run.id).await?;
+		if let Some((tenant, _)) = &intervention {
+			wake_for_context_retry(tx.as_mut(), tenant, &run).await?;
+		}
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -6460,7 +7175,19 @@ impl Store {
 					payload["task_id"] = json!(run.task_id);
 					payload
 				}
-				None => json!({"run_id":run.id,"task_id":run.task_id}),
+				None => {
+					let mut payload = json!({"run_id":run.id,"task_id":run.task_id});
+					if let Some((_, details)) = intervention {
+						// Rejection class and retry counts stay behind Run read access.
+						payload["intervention"] = json!({
+							"id":details.id,
+							"kind":ContextFailure::ContextRetryExhausted.label(),
+							"origin":"system",
+							"eligible_resolvers":[details.resolver],
+						});
+					}
+					payload
+				}
 			},
 		)
 		.await?;
@@ -6473,6 +7200,7 @@ impl Store {
 		)
 		.await?;
 		tx.commit().await?;
+		wake.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}
@@ -6641,6 +7369,18 @@ impl Store {
 mod targeted_leases;
 
 #[cfg(test)]
+#[path = "../tests/team_wait_events.rs"]
+mod team_wait_events;
+
+#[cfg(test)]
+#[path = "../tests/lease_races.rs"]
+mod lease_races;
+
+#[cfg(test)]
+#[path = "../tests/inbox_races.rs"]
+mod inbox_races;
+
+#[cfg(test)]
 #[path = "../tests/store_tool_parallelism.rs"]
 mod store_tool_parallelism;
 
@@ -6651,6 +7391,10 @@ mod declined_calls;
 #[cfg(test)]
 #[path = "../tests/unrecorded_calls.rs"]
 mod unrecorded_calls;
+
+#[cfg(test)]
+#[path = "../tests/settlements.rs"]
+mod settlements;
 
 #[cfg(test)]
 mod gateway_pool_tests;

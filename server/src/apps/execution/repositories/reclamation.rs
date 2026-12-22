@@ -252,7 +252,7 @@ pub(crate) async fn unreferenced_blobs(
 
 /// Reap only blobs whose object and reference removals already committed.
 /// Each blob's bytes are deleted outside any transaction behind a deleting
-/// marker (ADR 0239 §1a); markers a stopped collector left are finished here.
+/// marker (ADR 0255 §1a); markers a stopped collector left are finished here.
 async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
 	use super::blob_fencing::deletion;
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(

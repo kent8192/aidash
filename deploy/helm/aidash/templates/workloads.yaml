@@ -62,8 +62,9 @@
 {{- $kind := include "aidash.workloadKind" . -}}
 {{- /* The root filesystem is read-only. A build with several migration roots
 stages them under the temp directory, and the migration Job copies this template. */ -}}
+{{- $tmpMiB := 64 -}}
 {{- $mounts := list (dict "name" "tmp" "mountPath" "/tmp") -}}
-{{- $volumes := list (dict "name" "tmp" "emptyDir" (dict "sizeLimit" "64Mi")) -}}
+{{- $volumes := list (dict "name" "tmp" "emptyDir" (dict "sizeLimit" (printf "%dMi" $tmpMiB))) -}}
 {{- $mounts = append $mounts (include "aidash.enrolmentMount" . | fromYaml) -}}
 {{- $volumes = append $volumes (include "aidash.enrolmentVolume" . | fromYaml) -}}
 {{- if $commonAuth -}}
@@ -109,11 +110,27 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $volumes = append $volumes (dict "name" "workload" "emptyDir" (dict "medium" "Memory")) }}
 {{- $mounts = append $mounts (dict "name" "workload-trust" "mountPath" "/run/aidash/trust" "readOnly" true) }}
 {{- $volumes = append $volumes (dict "name" "workload-trust" "configMap" (dict "name" (printf "%s-workload-trust" $.Release.Name))) }}
-{{- /* Task Layer archives are spooled whole (ADR 0239 section 4) and are far
+{{- /* Task Layer archives are spooled whole (ADR 0255 section 4) and are far
 larger than /tmp. The volume and the process budget come from one size. */}}
 {{- $archiveSpool := "/var/lib/aidash/archive-spool" }}
 {{- $mounts = append $mounts (dict "name" "archive-spool" "mountPath" $archiveSpool) }}
 {{- $volumes = append $volumes (dict "name" "archive-spool" "emptyDir" (dict "sizeLimit" $settings.archiveSpool.sizeLimit)) }}
+{{- /* Each role spools privately (ADR 0246): the worker for in-flight media and
+Closing Extraction, the server for WAV renditions made while admitting a Run message. */}}
+{{- $spool := $settings.spool }}
+{{- $spoolBytes := include "aidash.spoolBytes" (dict "settings" $settings "role" $role "tmpMiB" $tmpMiB) }}
+{{- $workerSpool := $spool.enabled }}
+{{- if $workerSpool }}
+{{- $path := printf "%s/" $spool.path }}
+{{- range $mounts }}
+{{- $other := printf "%s/" (clean .mountPath) }}
+{{- if or (hasPrefix $other $path) (hasPrefix $path $other) }}
+{{- fail (printf "%s.spool.path overlaps the %s mount at %s" $role .name .mountPath) }}
+{{- end }}
+{{- end }}
+{{- $mounts = append $mounts (dict "name" "worker-spool" "mountPath" $spool.path) }}
+{{- $volumes = append $volumes (dict "name" "worker-spool" "emptyDir" (dict "sizeLimit" $spool.sizeLimit)) }}
+{{- end }}
 {{- if eq $role "server" }}
 {{- $mounts = append $mounts (dict "name" "issuer" "mountPath" "/run/aidash/issuer" "readOnly" true) }}
 {{- $volumes = append $volumes (dict "name" "issuer" "configMap" (dict "name" (printf "%s-workload-issuer" $.Release.Name))) }}
@@ -225,6 +242,10 @@ spec:
             - { name: AIDASH_ACTIVATION_NAMESPACE, value: {{ $.Values.activation.namespace | quote }} }
             - { name: AIDASH_ACTIVATION_REPLICAS, value: {{ $.Values.activation.replicas | int64 | toString | quote }} }
             - { name: AIDASH_WORKER_SLOTS, value: {{ $.Values.worker.slots | int64 | toString | quote }} }
+            {{- if $workerSpool }}
+            - { name: AIDASH_WORKER_SPOOL_DIR, value: {{ $spool.path | quote }} }
+            - { name: AIDASH_WORKER_SPOOL_MAX_BYTES, value: {{ $spoolBytes | quote }} }
+            {{- end }}
             {{- with $.Values.keylessEndpoints.permittedPrivateOrigins }}
             - { name: AIDASH_KEYLESS_PRIVATE_ORIGINS, value: {{ join "," . | quote }} }
             {{- end }}
@@ -263,7 +284,7 @@ spec:
             - name: AIDASH_ENDPOINT
               value: {{ $.Values.deployment.endpoint | default (printf "http://%s.%s.svc:8080" $backend $.Release.Namespace) | quote }}
             - { name: AIDASH_ARCHIVE_SPOOL_DIR, value: {{ $archiveSpool | quote }} }
-            - { name: AIDASH_ARCHIVE_SPOOL_BYTES, value: {{ include "aidash.archiveSpoolBytes" $settings.archiveSpool.sizeLimit | quote }} }
+            - { name: AIDASH_ARCHIVE_SPOOL_BYTES, value: {{ include "aidash.quantityBytes" (dict "name" (printf "%s.archiveSpool.sizeLimit" $role) "value" $settings.archiveSpool.sizeLimit) | float64 | int64 | quote }} }
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}

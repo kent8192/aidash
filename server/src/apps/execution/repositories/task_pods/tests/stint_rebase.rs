@@ -493,7 +493,7 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	}
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
-	// The saved copy's tree is built off the placement path (ADR 0239 §3c);
+	// The saved copy's tree is built off the placement path (ADR 0255 §3c);
 	// the child waits on it once more, then adopts it.
 	let waited =
 		super::place_inheriting(&rig.store, &rig.scope, rig.space, child.id, &rig.settings)

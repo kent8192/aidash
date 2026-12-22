@@ -1,5 +1,5 @@
 //! Child and retry inheritance from a saved checkpoint's Checkpoint Tree
-//! (ADR 0239 §2c, §3c).
+//! (ADR 0255 §2c, §3c).
 //!
 //! Placement runs under the Space lock and reads only the database: it picks
 //! the checkpoint to inherit, asks for its tree, and adopts a ready tree by
@@ -557,7 +557,7 @@ async fn release(prepared: Prepared) {
 	}
 }
 
-/// What a read of a Stowed Layer's selected checkpoint finds (ADR 0239 §2c,
+/// What a read of a Stowed Layer's selected checkpoint finds (ADR 0255 §2c,
 /// consumer 6).
 pub(super) enum Stowed {
 	Ready(ReadyTree),

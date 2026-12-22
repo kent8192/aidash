@@ -1,5 +1,5 @@
 //! One pass over a saved archive into the four Checkpoint Tree artifacts
-//! (ADR 0239 §2b): the Upper manifest, the effective work tree, the inherited
+//! (ADR 0255 §2b): the Upper manifest, the effective work tree, the inherited
 //! layout and the restore footprint. Only the physical capture inputs are
 //! used; no consumer's patch is applied here.
 use super::super::{

@@ -50,7 +50,7 @@ async fn object_blob(app: &EndpointFixture, object_id: Uuid) -> std::path::PathB
 			.fetch_one(app.runtime.store.pool.fixture_driver())
 			.await
 			.unwrap();
-	// The upload stored the bytes at one generation (ADR 0239 §1a).
+	// The upload stored the bytes at one generation (ADR 0255 §1a).
 	let generations = app
 		.runtime
 		.store

@@ -121,7 +121,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		let request = ModelRequest {
 			instructions: "Reply".into(),
 			context: json!({"task":"Reply"}).into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			..Default::default()
 		};
 		let response = model
@@ -227,11 +227,13 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	drop(model);
 	drop(environment);
 
-	// The worker opens a Stint with the Run's lease released (ADR 0239 §4):
+	// The worker opens a Stint with the Run's lease released (ADR 0255 §4):
 	// while the insert waits for the Run's row, nothing holds the policy row.
 	let token = uuid::Uuid::new_v4();
 	sqlx::query(
-		"UPDATE task_executions SET lease_owner = $1, lease_until = now() + interval '1 hour' WHERE id = $2",
+		"WITH leased AS (INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, $1, now() + interval '1 hour' FROM task_executions WHERE id = $2) \
+		 UPDATE task_executions SET lease_owner = $1 WHERE id = $2",
 	)
 	.bind(token)
 	.bind(run.id)

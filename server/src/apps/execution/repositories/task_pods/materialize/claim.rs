@@ -1,4 +1,4 @@
-//! Heartbeat-renewed claims on materialize commands (ADR 0239 §3b). A claim
+//! Heartbeat-renewed claims on materialize commands (ADR 0255 §3b). A claim
 //! is a token and an expiry on the command row; the worker that holds it is
 //! the only one that may publish, and a process-local registry tells the
 //! heartbeat loop which claims to renew.

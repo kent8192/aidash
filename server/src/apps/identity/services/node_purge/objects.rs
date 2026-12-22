@@ -264,7 +264,7 @@ async fn release_references(
 }
 /// One batch of the file step. `true` when nothing is left. A blob goes in two
 /// batches, so that a delete whose answer is lost can never reach a later copy
-/// of the same bytes (ADR 0239 §1a): the first commits a deleting marker and
+/// of the same bytes (ADR 0255 §1a): the first commits a deleting marker and
 /// leaves it in `marked`, the second deletes the object it names. If the purge
 /// stops in between, the ordinary sweep finishes the marker.
 pub(super) async fn erase(

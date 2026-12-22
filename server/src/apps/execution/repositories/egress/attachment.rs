@@ -127,7 +127,7 @@ pub(crate) async fn authorize<'a>(
 			.connection_material(&mut tx, &scope.id, run, resource, &definition)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::NotFound(_) => {
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 					Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
 				}
 				other => other,

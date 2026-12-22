@@ -113,7 +113,7 @@ and `service_instance_id`; the alert guards join on
 ## Archive spool
 
 Server and worker Pods read a Task Layer archive by spooling it whole
-([ADR 0239](../../../docs/adr/0239-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md)
+([ADR 0255](../../../docs/adr/0255-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md)
 section 4): the worker while it builds a Checkpoint Tree, the server while it
 inspects a live volume. Each Pod gets a private `emptyDir` at
 `/var/lib/aidash/archive-spool`, separate from the `64Mi` `/tmp`.
@@ -123,9 +123,36 @@ inspects a live volume. Each Pod gets a private `emptyDir` at
 `AIDASH_ARCHIVE_SPOOL_BYTES`, the bytes one process may spool at once. An
 archive larger than the limit is refused, so set it above the largest
 checkpoint a Task may save. A larger value also lets archives spool side by
-side. Raise `resources.*.ephemeral-storage` with it: the limit has to cover the
-spool, `/tmp`, the logs and the writable layer. A process that cannot create a
-file there fails to start.
+side. Raise `resources.*.ephemeral-storage` with it: rendering fails unless the
+limit covers this spool, the worker spool below, `/tmp`, and some room for the
+logs and the writable layer. A process that cannot create a file there fails to
+start.
+
+## Worker spool
+
+Each worker Pod gets a private, disk-backed `emptyDir` at
+`worker.spool.path` (default `/var/lib/aidash/spool`). The root filesystem
+stays read-only and `/tmp` keeps its separate `64Mi` volume. Use the spool for
+in-flight media and Closing Extraction under [ADR 0246](../../../docs/adr/0246-worker-inference-streams-media-under-a-process-wide-memory-budget.md).
+Files can survive a container restart within the same Pod. The worker must
+clean up abandoned files. Pod replacement discards the volume.
+
+The chart sets `AIDASH_WORKER_SPOOL_DIR` to the mount path and
+`AIDASH_WORKER_SPOOL_MAX_BYTES` to the process budget in decimal bytes.
+`worker.spool.sizeLimit` accepts a positive whole number of `Ki`, `Mi`, `Gi` or
+`Ti`. It defaults to `2Gi` (2147483648 bytes). Set `worker.spool.maxBytes` to
+reserve part of the volume for filesystem overhead. Leaving it unset gives
+the worker the full volume budget. Choose an absolute path that does not
+overlap another mount. Use `worker.spool.enabled: false` only with images that
+can run without the spool. This omits the volume, mount and both variables.
+
+Both `worker.resources.requests.ephemeral-storage` and
+`worker.resources.limits.ephemeral-storage` default to `5Gi` per Pod. That
+leaves `960Mi` for logs and the container writable layer after both spools and
+`/tmp` fill. When resizing, keep the limit above the sum of the three volumes and
+request enough storage for the expected peak. Before rollout, check Node
+capacity for all replicas and any rolling update surge. Treat these defaults
+as starting values and tune them from observed spool, log, RSS and cgroup usage.
 
 ## Worker autoscaling
 
@@ -170,7 +197,7 @@ overrides) so the HPA sees backlog changes within a scrape or two.
 When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
 (ReadWriteOnce shared claim) is set, required Pod affinity co-locates all
 worker Pods on the same Cluster Node as the server, so `worker.autoscaling`
-remains bounded by that single Cluster Node's CPU and memory capacity.
+remains bounded by that single Cluster Node's CPU, memory and ephemeral storage.
 Deployments without shared RWO claims scale worker Pods horizontally across
 Cluster Nodes.
 
@@ -437,11 +464,24 @@ Enable `execution.createNamespaces`, `execution.runtimeClass.create`,
 `execution.installer.enabled`, `execution.guard.enabled` and
 `execution.runner.enabled` for the complete profile. Every component is disabled
 by default. `execution.sandboxImage` must contain an immutable digest. Build it
-with `runner/Dockerfile`. Build the trusted image with:
+with `docker buildx build -f runner/Dockerfile .`. Build both trusted targets from the repository root:
 
 ```sh
-docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 runner\ndocker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 runner
+docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 .
+docker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 .
 ```
+
+Pin `execution.pods.helperImage` to the platform manifest digest of the
+static Rust base and set `execution.pods.helperBaseAbi: rust` together.
+Leaving `execution.pods.helperBaseAbi` empty preserves an unchanged A1
+Python image pin on upgrade. Deploy the dual-compatible Python Runner first.
+Keep the Stack A1 Runner and Python image digests for rollback. To roll back,
+set `execution.pods.helperBaseAbi: python` (or clear it) together with the old
+helper digest and clear `execution.pods.helperManifest`. For another Rust
+release, supply its `manifest` JSON as `execution.pods.helperManifest`.
+Existing Pods keep their original helper. Only timed Background processes can
+defer an update, for at most 24 hours per Pod UID. Use
+`execution.pods.baseApplyImmediately` for urgent replacement.
 
 Set **separate** `execution.runner.image`, `execution.guard.image` and
 `execution.installer.image` values. All three must be built from the trusted
@@ -457,8 +497,8 @@ The only verified GCP profile is GKE Standard on Ubuntu/containerd N2 pools with
 upstream gVisor; GKE Sandbox and Autopilot are excluded. The installer installs
 only the release archive bundled in its image at build time, pinned by version and
 SHA-256 in `runner/gvisor.json`; it never downloads at install time, so a new
-Cluster Node needs only its image registry. Keep `execution.gvisor` equal to that
-pin: a version the image does not bundle fails before any host change. The
+Cluster Node needs only its image registry. The installer selects the SHA-256 for x86_64 or aarch64 on each node.
+Keep `execution.gvisor.version` equal to the bundled version because a version the image does not bundle fails before any host change. The
 installer checks the archive SHA-256, validates all archive paths and regular files, writes
 every binary (including `gvisor-bin`), verifies a receipt against installed file
 hashes, registers containerd's version-2 `runsc` runtime, and restarts containerd

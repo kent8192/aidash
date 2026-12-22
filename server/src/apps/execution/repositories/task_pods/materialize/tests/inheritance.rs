@@ -1,4 +1,4 @@
-//! The Checkpoint Tree consumers through their database seam (ADR 0239 §2c,
+//! The Checkpoint Tree consumers through their database seam (ADR 0255 §2c,
 //! §3c, §4): a child or a retry adopts a ready tree by version id, with every
 //! blob read outside a transaction and no archive read; a waiter keeps the
 //! capture it pinned; a tree that will never be built fails the inheritance

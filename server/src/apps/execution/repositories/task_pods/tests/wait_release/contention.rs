@@ -100,7 +100,7 @@ struct Queue {
 	observer: Pool,
 	/// Who the reader's Run acts for: a real credential and grant, which
 	/// placement checks again in its own transaction and when the Tool's comes
-	/// back (ADR 0239 §4).
+	/// back (ADR 0255 §4).
 	identity: SubjectIdentity,
 	subjects: Vec<String>,
 	subnode: SubnodeId,
@@ -309,13 +309,15 @@ async fn file_settlement_reads_the_same_fence_while_dispatch_waits_for_the_tool(
 			assert_eq!(queue.sibling_status().await, TaskStatus::Running);
 			// Settlement (allocate=false) must not request placement or
 			// depend on the Space writer that is waiting for our shared row.
-			let pod =
-				pods::settle_file_context(&queue.rig.store, &mut tool, &queue.reader, |_, _| {
-					aidash_application::Error::Forbidden
-				})
-				.await
-				.unwrap()
-				.unwrap();
+			let pod = pods::settle_file_context(
+				&queue.rig.store,
+				&mut tool,
+				&queue.reader,
+				pods::space_refused,
+			)
+			.await
+			.unwrap()
+			.unwrap();
 			assert_eq!(pod.runtime.execution_fence(), Some(placed.fence));
 			tool.finish(Ok(())).await.unwrap();
 			lock.await.unwrap();
@@ -450,7 +452,7 @@ async fn place_meanwhile(
 		&queue.reader,
 		pods::Placer::Worker,
 		async |access: &mut Access| {
-			// Placement ran with the tool's transaction committed (ADR 0239 §4).
+			// Placement ran with the tool's transaction committed (ADR 0255 §4).
 			assert!(
 				!access.tx.is_active(),
 				"placement ran under the tool's transaction"
@@ -524,7 +526,7 @@ async fn a_run_revoked_while_its_pod_is_placed_is_refused_on_return(
 		})
 		.await;
 		assert!(
-			matches!(result, Err(Error::Forbidden)),
+			matches!(&result, Err(error) if error.is_forbidden()),
 			"a revoked Run is refused: {:?}",
 			result.err()
 		);

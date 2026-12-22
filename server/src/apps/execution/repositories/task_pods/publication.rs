@@ -1,5 +1,5 @@
 //! Space Base versions computed and stored outside any transaction, then
-//! recorded in one (ADR 0239 §1b).
+//! recorded in one (ADR 0255 §1b).
 //!
 //! A [`Draft`] is the only place a Task Layer publication reads or writes
 //! blobs. It holds what the publication adds in memory, so a later step of

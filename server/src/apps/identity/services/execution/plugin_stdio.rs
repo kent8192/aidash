@@ -90,7 +90,7 @@ impl StdioHost {
 			&self.store,
 			access,
 			&self.run.metadata(),
-			|_, _| aidash_application::Error::Forbidden,
+			crate::apps::execution::repositories::operations::pods::space_refused,
 		)
 		.await?
 		.map(|(space, _)| space)
@@ -134,7 +134,7 @@ impl StdioPluginHost for StdioHost {
 						&mut access,
 						&self.run.metadata(),
 						outside.as_ref(),
-						|_, _| aidash_application::Error::Forbidden,
+						pods::space_refused,
 					)
 					.await?;
 					if let Some(context) = &context {

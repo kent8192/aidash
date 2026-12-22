@@ -1,4 +1,4 @@
-//! The dedicated Checkpoint Tree Materializer (ADR 0239 §3b).
+//! The dedicated Checkpoint Tree Materializer (ADR 0255 §3b).
 //!
 //! Materialize commands live in the Layer command table with
 //! `command_kind = 'materialize_checkpoint'`; neither `outbox::run` nor
@@ -41,7 +41,7 @@ use uuid::Uuid;
 mod claim;
 mod construct;
 mod derive;
-/// Readers of published trees for the Checkpoint Tree consumers (ADR 0239
+/// Readers of published trees for the Checkpoint Tree consumers (ADR 0255
 /// §2c).
 pub(super) mod read;
 #[cfg(test)]

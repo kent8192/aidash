@@ -124,6 +124,7 @@ fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {
 }
 
 fn pending() -> FrameworkError {
+	super::contention::refused_by_aidash("atomic_visibility");
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
 		"atomic transaction visibility pending; retry after recovery",
@@ -355,21 +356,12 @@ impl VisibilityEpoch {
 	/// is waited out.
 	pub async fn resume(&mut self, store: &crate::store::Store) -> Result<()> {
 		self.same_task();
-		let mut delay = Duration::from_millis(250);
-		let epoch = loop {
-			match exempt(read(&store.control_pool)).await {
-				Ok(epoch) => break epoch,
-				Err(Error::TransactionPending) => {
-					tokio::time::sleep(Duration::from_millis(250)).await;
-				}
-				Err(error) if error.is_transient_database() => {
-					tracing::warn!(%error, "retrying the visibility check after a transient database error");
-					tokio::time::sleep(delay).await;
-					delay = delay.saturating_mul(2).min(Duration::from_secs(2));
-				}
-				Err(error) => return Err(error),
-			}
-		};
+		let epoch = super::retry::until(
+			"visibility_check",
+			|error| matches!(error, Error::TransactionPending) || error.is_transient_database(),
+			|| exempt(read(&store.control_pool)),
+		)
+		.await?;
 		let remembered = self.commit_epoch;
 		let was_stale = self
 			.update(|holder| {

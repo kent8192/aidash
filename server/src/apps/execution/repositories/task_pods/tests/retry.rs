@@ -159,6 +159,8 @@ impl RetryFixture {
 				model: None,
 				cost_nanocredits: None,
 				judged_at: Utc::now(),
+				input_digest: None,
+				identity: None,
 			};
 			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 			crate::apps::workspaces::repositories::goals::record(&mut *tx, task.id, &record)
@@ -238,6 +240,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.lease_expires_at(None)

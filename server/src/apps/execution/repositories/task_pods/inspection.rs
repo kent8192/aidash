@@ -35,12 +35,18 @@ pub(crate) struct LayerUsage {
 	pub readable_version: Option<bool>,
 }
 
+/// Whether the volume `layer` last had vanished before it was saved. `lost`
+/// alone also covers a Layer that started afresh since and has a new volume.
+fn volume_missing(layer: &TaskLayer) -> bool {
+	layer.lost && !layer.has_volume
+}
+
 /// A saved archive covers one Stint. It cannot establish the last write.
 /// Only a file tree already available to the read path counts as readable.
 /// A fault only when a volume vanished before it was saved: a Layer that no
 /// sandbox used released with outcome `empty`, and nothing was lost.
 pub(super) fn reason(layer: &TaskLayer) -> Option<&'static str> {
-	if !layer.lost {
+	if !volume_missing(layer) {
 		return None;
 	}
 	if layer.discarded {
@@ -58,7 +64,7 @@ pub(super) fn reason(layer: &TaskLayer) -> Option<&'static str> {
 
 /// The volume status of the earlier read shape, derived from the state.
 pub(super) fn volume_status(layer: &TaskLayer) -> Option<String> {
-	if !layer.lost {
+	if !volume_missing(layer) {
 		return None;
 	}
 	Some(if layer.state == LayerState::Recovering.as_str() {
@@ -70,7 +76,7 @@ pub(super) fn volume_status(layer: &TaskLayer) -> Option<String> {
 
 /// The newest of `layer`'s folded and retained trees whose manifest and files
 /// are all stored. Answered from the catalogue alone: a blob is stored while
-/// it is catalogued and no deletion fences it (ADR 0239 §1a).
+/// it is catalogued and no deletion fences it (ADR 0255 §1a).
 pub(super) async fn readable(
 	tx: &mut dyn TransactionExecutor,
 	layer: &TaskLayer,
@@ -200,9 +206,7 @@ pub(crate) async fn prepare_list(
 	let mut layers = Vec::new();
 	for layer in stored {
 		let binding = match pods.remove(&layer.id) {
-			Some(pod) if layer.has_volume && !layer.lost => {
-				Some(pinned_placement(&mut **access.tx, &pod).await?)
-			}
+			Some(pod) if layer.has_volume => Some(pinned_placement(&mut **access.tx, &pod).await?),
 			_ => None,
 		};
 		let task_id = layer.task_id;
@@ -225,7 +229,7 @@ pub(crate) async fn prepare_list(
 		} else {
 			(false, false, false)
 		};
-		let readable_version = if layer.lost {
+		let readable_version = if volume_missing(&layer) {
 			readable(&mut **access.tx, &layer)
 				.await
 				.ok()
@@ -273,7 +277,11 @@ pub(crate) async fn finish_list(
 						.await
 						.ok()
 						.map(|bytes| bytes.saturating_add(retained)),
-					None if layer.lost && layer.state != LayerState::Released.as_str() => None,
+					None if volume_missing(&layer)
+						&& layer.state != LayerState::Released.as_str() =>
+					{
+						None
+					}
 					None => Some(retained),
 				};
 				Ok::<_, Error>(LayerUsage {
@@ -527,7 +535,10 @@ enum SystemSource {
 		tenant: String,
 		version: Box<SpaceBaseVersion>,
 	},
-	Volume(Box<TaskPlacement>),
+	Volume {
+		binding: Box<TaskPlacement>,
+		claim_uid: Option<String>,
+	},
 }
 
 /// Decide where `task`'s system changes are read from, using the database
@@ -570,7 +581,13 @@ pub(crate) async fn prepare_system_changes(
 	}
 	match super::volume_placement(&mut **tx, space, task).await {
 		Err(Error::NotFound(_)) => {}
-		found => return Ok(SystemChangesPlan(SystemSource::Volume(Box::new(found?)))),
+		found => {
+			let (binding, claim_uid) = found?;
+			return Ok(SystemChangesPlan(SystemSource::Volume {
+				binding: Box::new(binding),
+				claim_uid,
+			}));
+		}
 	}
 	let layer = layer.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
 	Ok(SystemChangesPlan(
@@ -627,10 +644,11 @@ pub(crate) async fn finish_system_changes(
 				.await?,
 			)?))
 		}
-		SystemSource::Volume(binding) => {
+		SystemSource::Volume { binding, claim_uid } => {
 			let snapshot = super::snapshot::Snapshot::from_volume(
 				crate::bootstrap::operation_runner(store)?,
 				*binding,
+				claim_uid,
 			);
 			system_changes_of(&snapshot).await
 		}

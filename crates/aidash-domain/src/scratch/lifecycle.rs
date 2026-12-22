@@ -14,7 +14,7 @@
 //! - the reservation follows the volume and is returned when it is gone.
 //!
 //! A saved checkpoint also carries the materialization of its Checkpoint
-//! Tree (ADR 0239). It is orthogonal to every machine above: no Pod stop,
+//! Tree (ADR 0255). It is orthogonal to every machine above: no Pod stop,
 //! Stow, Release, hand-over or newer checkpoint aborts it, and its failure
 //! never makes the checkpoint unsaved. Only losing the checkpoint (Missing),
 //! discarding the Layer or forgetting its rows ends it.
@@ -22,6 +22,7 @@ pub mod layer;
 pub mod materialization;
 pub mod observation;
 pub mod pod;
+pub mod resolver;
 
 pub use layer::{
 	Checkpoint, CheckpointState, Layer, LayerState, Outcome, Purpose, SAVE_ATTEMPTS, Storage,
@@ -33,6 +34,9 @@ pub use materialization::{
 };
 pub use observation::{CheckpointKey, Observation, ObservationKind, PodEndReason};
 pub use pod::{Incarnation, Pod, PodState};
+pub use resolver::{
+	LayerWaitResolver, PodActivity, PodWaitResolver, SlotActivity, SlotWaitResolver,
+};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -139,6 +143,10 @@ pub enum Event {
 	},
 	/// Server clock.
 	Tick,
+	/// A base-image update window or immediate replacement decision (ADR 0235).
+	BaseUpdate {
+		stop_at: DateTime<Utc>,
+	},
 	Observed(Observation),
 	/// A consumer needs the Checkpoint Tree of the checkpoint stored as
 	/// `checkpoint`. A request for a checkpoint still being captured starts
@@ -187,6 +195,7 @@ impl Event {
 			Self::GrowthRefused => "growth_refused",
 			Self::Sample { .. } => "sample",
 			Self::Tick => "tick",
+			Self::BaseUpdate { .. } => "base_update",
 			Self::Observed(_) => "observed",
 			Self::MaterializationRequested { .. } => "materialization_requested",
 			Self::MaterializationRequeued { .. } => "materialization_requeued",
@@ -388,7 +397,7 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 	{
 		for copy in &mut run.slot.checkpoints {
 			if copy.requested && !matches!(copy.key, CheckpointKey::Final(_)) {
-				copy.request(now);
+				copy.request(now, run.slot.layer.task_generation);
 				run.commands.push(Command::TakeSnapshot {
 					checkpoint: copy.key,
 					task_generation: run.slot.layer.task_generation,
@@ -546,6 +555,10 @@ impl Run {
 				}
 			}
 			Event::Tick => self.tick(),
+			Event::BaseUpdate { stop_at } => {
+				let now = self.now;
+				self.with_pod(|pod, effects| pod.schedule_stop(*stop_at, now, effects));
+			}
 			Event::Observed(observation) => self.observe(observation),
 			Event::MaterializationRequested { checkpoint } => {
 				self.request_materialization(*checkpoint);
@@ -829,7 +842,7 @@ impl Run {
 			return;
 		}
 		let mut checkpoint = Checkpoint::pending(key);
-		checkpoint.request(self.now);
+		checkpoint.request(self.now, self.slot.layer.task_generation);
 		self.slot.checkpoints.push(checkpoint);
 		self.commands.push(Command::TakeSnapshot {
 			checkpoint: key,
@@ -936,7 +949,7 @@ impl Run {
 				continue;
 			}
 			if has_volume {
-				checkpoint.request(now);
+				checkpoint.request(now, task_generation);
 				requests.push(Command::TakeSnapshot {
 					checkpoint: checkpoint.key,
 					task_generation,
@@ -1067,6 +1080,9 @@ impl Run {
 			LayerState::Releasing => {
 				let saved = self.slot.newest_saved().and_then(|c| c.digest.clone());
 				let layer = &mut self.slot.layer;
+				// A saved copy covers this volume, so one that vanished
+				// before it is no longer what the Layer is missing.
+				layer.lost &= saved.is_none();
 				if layer.purpose == Some(Purpose::Stow) && !layer.task_ended {
 					layer.state = LayerState::Stowed;
 					if saved.is_none() && layer.lost {
@@ -1132,7 +1148,7 @@ impl Run {
 				CheckpointState::Pending | CheckpointState::Lost
 					if !checkpoint.requested && due =>
 				{
-					checkpoint.request(now);
+					checkpoint.request(now, task_generation);
 					self.commands.push(Command::TakeSnapshot {
 						checkpoint: key,
 						task_generation,
@@ -1179,7 +1195,7 @@ impl Run {
 
 	/// The materialization guard, applied after every event: a checkpoint
 	/// that is not saved has no pending, paused or published tree, and a
-	/// discarded Layer's in-flight requests end (ADR 0239 §3c). A command
+	/// discarded Layer's in-flight requests end (ADR 0255 §3c). A command
 	/// already queued for an invalidated request finds it no longer pending
 	/// and is dropped; a late worker's publication is refused the same way.
 	fn settle_materializations(&mut self) {

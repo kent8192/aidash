@@ -109,13 +109,45 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false).await
+	root_available(access, root, false, false, None).await
 }
 
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, true).await
+	root_available(access, root, false, true, None).await
+}
+
+pub(super) async fn lock_open_root_until(
+	access: &mut Access,
+	root: Uuid,
+	deadline: tokio::time::Instant,
+) -> Result<bool> {
+	root_available(access, root, false, true, Some(deadline)).await
+}
+
+async fn limit_root_lock(
+	access: &mut Access,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	if let Some(deadline) = deadline {
+		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if left.as_millis() == 0 {
+			return Err(Error::SweepBusy("judge settlement deadline"));
+		}
+		crate::database::authority_change::limit_locks(
+			&mut **access.tx,
+			// Keep time for rollback and durable revocation. Use the sweep
+			// minimum when setup already consumed the waiting allowance.
+			left.saturating_sub(std::time::Duration::from_millis(40))
+				.clamp(
+					std::time::Duration::from_millis(1),
+					std::time::Duration::from_millis(150),
+				),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn root_available(
@@ -123,6 +155,7 @@ async fn root_available(
 	root: Uuid,
 	include_closed: bool,
 	lock: bool,
+	deadline: Option<tokio::time::Instant>,
 ) -> Result<bool> {
 	let mut query = Query::select();
 	query
@@ -135,9 +168,16 @@ async fn root_available(
 		query.and_where(Expr::col("closed_at").is_null());
 	}
 	if lock {
-		query
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		// Card writers wait their turn on the Card's head (ADR 0222), then on
+		// the Thread row that Task triggers still lock until #1847's PR 4.
+		limit_root_lock(access, deadline).await?;
+		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+			return Ok(false);
+		}
+		limit_root_lock(access, deadline).await?;
+		// The Card head above already serializes this Card's writers.
+		// lock-wait: the Thread row is held only by short Task writes.
+		query.lock(reinhardt::query::LockType::NoKeyUpdate);
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -148,7 +188,7 @@ async fn root_available(
 /// The last return can close the Card while the submitter is still
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_available(access, root, true, false).await? {
+	if !root_available(access, root, true, false, None).await? {
 		return Err(Error::Forbidden);
 	}
 	let context = access.context.clone();
@@ -278,6 +318,19 @@ pub(super) async fn link(
 	Ok(id)
 }
 
+pub(super) async fn require_replaceable(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<()> {
+	let current = crate::apps::execution::models::RunInput::queue_receiver(tx, run).await?;
+	if crate::apps::execution::repositories::interventions::protected(tx, &current, false).await? {
+		return Err(Error::Conflict(
+			"A protected Participant needs a human decision before replacement.".into(),
+		));
+	}
+	Ok(())
+}
+
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
@@ -292,6 +345,13 @@ pub(super) async fn end_replaced_task_in(
 	store: &crate::store::Store,
 	id: Uuid,
 ) -> Result<()> {
+	if crate::apps::execution::repositories::interventions::task_protected(&mut **tx, id, false)
+		.await?
+	{
+		return Err(Error::Conflict(
+			"A protected Participant cannot be removed.".into(),
+		));
+	}
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -315,6 +375,13 @@ pub(super) async fn end_replaced_task_in(
 			task.revision,
 			&owner,
 			aidash_domain::TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+				aidash_domain::settlement::CancelReason::ConductorStopped {
+					reason: aidash_domain::settlement::NonEmptyReason::parse(
+						"A Topology change replaced or removed this Participant.",
+					)?,
+				},
+			),
 		)
 		.await?;
 	Ok(())
@@ -698,6 +765,9 @@ async fn conduct_inner(
 					{
 						continue;
 					}
+					if let Some(run) = member.run {
+						require_replaceable(&mut **management.access.tx, run).await?;
+					}
 					if runtime.work.unfinished(id)
 						|| (member.run.is_none()
 							&& generation_pending(management.access, member.task).await?)
@@ -859,6 +929,7 @@ async fn conduct_inner(
 			if let Some(old_member) = runtime.members.remove(&id)
 				&& let Some(old_run) = old_member.run
 			{
+				require_replaceable(&mut **management.access.tx, old_run).await?;
 				f.store
 					.control_in(
 						&mut management.access.tx,
@@ -971,6 +1042,7 @@ async fn conduct_inner(
 	runtime.members = members;
 	Box::pin(handoff.authorize(management.access, run, &runtime, &replaced, fresh)).await?;
 	for member_run in outgoing {
+		require_replaceable(&mut **management.access.tx, member_run).await?;
 		f.store
 			.control_in(
 				&mut management.access.tx,
@@ -1043,6 +1115,7 @@ async fn conduct_inner(
 		subnode: subnode.map(|s| s.id),
 		stream: Some(super::journal::stream(&mut **management.access.tx, task.thread_id).await?),
 		state: prior_state,
+		pending_stop_effects: false,
 		runtime,
 	};
 	let departed: Vec<_> = state
@@ -1418,6 +1491,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
+	let files: Vec<Uuid> = exchange
+		.into_iter()
+		.flat_map(|exchange| exchange.files.iter().map(|file| file.id))
+		.collect();
 	let touched_queues = work_queues::enqueue_pass_notices(
 		&f.store,
 		access.tx.native_mut(),
@@ -1426,6 +1503,7 @@ async fn deliver(
 		sender.task_id,
 		None,
 		None,
+		&files,
 	)
 	.await?;
 	if !touched_queues.is_empty() {
@@ -1579,7 +1657,10 @@ async fn complete_member_tasks(
 			&owner,
 			&key,
 			&completion,
-			crate::store::Publication::by(run.unwrap_or(id), false),
+			crate::store::Publication {
+				run,
+				tracked: false,
+			},
 			None,
 			&[],
 		))
@@ -1846,6 +1927,7 @@ pub(super) async fn deliver_queue_notice(
 			state.cause(),
 		)
 		.await?;
+		work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task).await?;
 		None
 	} else {
 		let message = Message::publish_message(
@@ -2063,7 +2145,7 @@ fn find_external_item_request(
 	who: &str,
 	request_id: Option<&str>,
 ) -> Result<Option<ExternalItemTarget>> {
-	let outer_held = !state.runtime.work.held_requests(who).is_empty();
+	use topology::team::{PieceOrigin, resolve_reply};
 	let mut matches = Vec::new();
 	for (queue, rt) in &state.runtime.queues {
 		for (item, exec) in &rt.executions {
@@ -2083,11 +2165,19 @@ fn find_external_item_request(
 	let Some((queue, item, exec, req)) = matches.first().copied() else {
 		return Ok(None);
 	};
-	if request_id.is_none() && (matches.len() > 1 || outer_held) {
-		return Err(Error::Refused(
-			"Multiple requests are waiting for a reply. Specify request_id.".into(),
-		));
-	}
+	resolve_reply(
+		request_id,
+		state
+			.runtime
+			.work
+			.ready_origins(who, None)
+			.chain(matches.iter().map(|(_, _, _, r)| PieceOrigin::Ask {
+				asker: &r.asker,
+				thread: Some(&r.thread),
+				request_id: Some(&r.request_id),
+			})),
+	)
+	.map_err(|e| Error::Refused(e.message().into()))?;
 	let link_thread = exec
 		.links
 		.get(&req.thread)
@@ -2789,6 +2879,8 @@ pub(super) fn participate<'a>(
 	Box::pin(participate_inner(access, f, run, op, input, key))
 }
 
+use topology::team::ask_request_id;
+
 async fn participate_inner(
 	access: &mut Access,
 	f: &Federation,
@@ -2874,6 +2966,19 @@ async fn participate_inner(
 	)
 	.await?
 	{
+		return Ok(result);
+	}
+	if op == "report_invalid_input" {
+		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
 		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
@@ -3149,6 +3254,8 @@ async fn participate_inner(
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
+	let ask_id = (op == "ask").then(|| ask_request_id(run.id, &key));
+	let mut post_body = text.to_owned();
 	let route = match op {
 		"ask" => {
 			let to = content(&input, "to")?;
@@ -3194,6 +3301,7 @@ async fn participate_inner(
 				return Ok(result);
 			}
 			Route::Asked {
+				request_id: ask_id.clone(),
 				from: who.clone(),
 				thread: written.into(),
 				to: to.into(),
@@ -3277,14 +3385,16 @@ async fn participate_inner(
 			result: content(&input, "result")?.into(),
 			text: text.into(),
 		},
-		"work_return" if !state.runtime.work.unfinished(&who) => Route::NoteRead {
-			participant: who.clone(),
-			result: state
-				.document
-				.exit_points
-				.contains(&who)
-				.then(|| text.into()),
-		},
+		"work_return" if request_id.is_none() && !state.runtime.work.unfinished(&who) => {
+			Route::NoteRead {
+				participant: who.clone(),
+				result: state
+					.document
+					.exit_points
+					.contains(&who)
+					.then(|| text.into()),
+			}
+		}
 		"work_return" => {
 			if let Some(req_id) = request_id
 				&& !state.state.send_holds.contains_key(&who)
@@ -3371,6 +3481,7 @@ async fn participate_inner(
 	// Recover the exact Thread destinations from the same pre-event work
 	// and round ceiling. Only an accepted Journal decision may post them.
 	if let Some((mut prior, choice, max_rounds)) = pass_work {
+		post_body = prior.render_pass(&who, text);
 		let pass = prior
 			.pass(&state.document, &who, text, choice, max_rounds)
 			.map_err(|reason| Error::Refused(reason.into()))?;
@@ -3450,6 +3561,16 @@ async fn participate_inner(
 	}
 	if let Some(link) = link {
 		let recipients = if op == "ask" {
+			let committed_ask_id = match &event.change {
+				JournalChange::Routed(Route::Asked { request_id, .. }) => request_id.as_deref(),
+				_ => ask_id.as_deref(),
+			};
+			post_body = topology::team::PieceOrigin::Ask {
+				asker: &who,
+				thread: Some(written),
+				request_id: committed_ask_id,
+			}
+			.render(text);
 			vec![content(&input, "to")?.into()]
 		} else {
 			notices.iter().filter_map(|n| n.recipient.clone()).collect()
@@ -3606,7 +3727,7 @@ async fn participate_inner(
 					{
 						notices.push(Notice {
 							recipient: Some(reader),
-							messages: vec![format!("Board note from {who}: {text}")],
+							messages: vec![format!("Board note from {who}: {post_body}")],
 						});
 					}
 				}
@@ -3638,7 +3759,7 @@ async fn participate_inner(
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			thread,
-			text,
+			&post_body,
 			&post_key,
 			state.cause(),
 			aidash_domain::provenance::Audience::Thread(thread),
@@ -3728,6 +3849,9 @@ async fn participate_inner(
 	} else {
 		json!({"sent":true,"dispatch":dispatch})
 	};
+	if let Some(id) = ask_id {
+		result["request_id"] = json!(id);
+	}
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);
 	}
@@ -3971,7 +4095,7 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4068,6 +4192,7 @@ pub(crate) async fn generated(
 		};
 	}
 	if state.runtime.stopped.is_some() {
+		require_replaceable(&mut **access.tx, id).await?;
 		// The team was stopped while this seat awaited generation: the new
 		// Run ends at once instead of starting work for a stopped Card (#1408).
 		f.store
@@ -4096,6 +4221,7 @@ pub(crate) async fn generated(
 		.fetch_one(&mut **access.tx)
 		.await?;
 		admit_notice(access, f, id, &message, &key).await?;
+		work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task).await?;
 	}
 	state
 		.change(
@@ -4416,6 +4542,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: topology::journal::State::default(),
+			pending_stop_effects: false,
 			runtime: Runtime::default(),
 		}
 	}
@@ -4454,6 +4581,14 @@ mod tests {
 		assert_eq!(link_memberships(&saved), before);
 	}
 
+	#[test]
+	fn admission_retry_preserves_the_request_id_only_for_the_same_run_and_operation() {
+		let run = Uuid::new_v4();
+		let first = ask_request_id(run, "operation");
+		assert_eq!(first, ask_request_id(run, "operation"));
+		assert_ne!(first, ask_request_id(run, "next"));
+		assert_ne!(first, ask_request_id(Uuid::new_v4(), "operation"));
+	}
 	#[test]
 	fn find_external_item_request_prefers_item_link_and_disambiguates_multiple_requests() {
 		let doc = queue_with_external_expert_doc();
@@ -4683,6 +4818,7 @@ mod tests {
 			message_key: None,
 			planned_completion: None,
 			description: None,
+			deliverable_id: None,
 		};
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);

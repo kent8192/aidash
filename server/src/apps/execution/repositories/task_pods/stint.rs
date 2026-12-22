@@ -344,6 +344,8 @@ pub(super) async fn child_inputs(
 #[derive(Clone, Debug)]
 pub(super) struct ChildFold {
 	layer: Uuid,
+	/// The files the parent took, with the content the child gave them.
+	folded: BTreeMap<String, String>,
 	/// Paths the merge refused.
 	conflicts: Vec<String>,
 	/// The conflicts in words, for the parent and the child.
@@ -364,6 +366,14 @@ pub(super) async fn merge_children(
 		let before = draft.files(&child.before).await?;
 		let incoming = draft.files(&child.after).await?;
 		let conflicts = reconcile(draft, &before, &incoming, current, true, special).await?;
+		let refused: BTreeSet<&str> = conflicts.iter().map(|(path, _)| path.as_str()).collect();
+		let folded = incoming
+			.iter()
+			.filter(|(path, digest)| {
+				before.get(*path) != Some(*digest) && !refused.contains(path.as_str())
+			})
+			.map(|(path, digest)| (path.clone(), digest.to_string()))
+			.collect();
 		let notice = (!conflicts.is_empty()).then(|| {
 			format!(
 				"Child Task {} Fold conflicts:\n{}",
@@ -377,6 +387,7 @@ pub(super) async fn merge_children(
 		});
 		folds.push(ChildFold {
 			layer: child.layer,
+			folded,
 			conflicts: conflicts.iter().map(|(path, _)| path.clone()).collect(),
 			notice,
 		});
@@ -404,6 +415,13 @@ pub(super) async fn consume_children(
 			.iter()
 			.find(|fold| fold.layer == child.id)
 			.ok_or(Error::TransactionPending)?;
+		crate::apps::workspaces::repositories::lineage::outputs::record_folded_in(
+			&mut **tx,
+			&child.tenant,
+			child.task_id,
+			&fold.folded,
+		)
+		.await?;
 		if let Some(notice) = &fold.notice {
 			if !finishing
 				&& let Some(receipt) = &mut child.cleanup_receipt
@@ -545,7 +563,7 @@ pub(crate) const TREE_PIN_NOTICE: &str = "The Task is pinned to its previous Spa
 
 /// The Stint a worker opened, and the Run's authority under the worker's lease
 /// and that Stint. Starting a Stint reads blobs, uploads and calls the Runner
-/// with the lease released (ADR 0239 §4), so whatever such work records checks
+/// with the lease released (ADR 0255 §4), so whatever such work records checks
 /// all of it again ([`RunAuthority::hold`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Claim {
@@ -769,7 +787,24 @@ async fn attempt(
 	}
 	let space = layer.scratch_space_id;
 	let wipe = held.map(|held| same_space(&held, space)).transpose()?;
-	locks::space(&mut *tx, tenant, space).await?;
+	locks::space(&mut *tx, tenant, space)
+		.await
+		.map_err(|error| match error {
+			Error::TransactionPending => {
+				// The advisory try-lock returned false. Like NOWAIT on the Layer,
+				// retry the Stint, without parking an unsent Tool placement.
+				use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+				Error::Framework(
+					DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						"Space capacity ledger is locked",
+					)
+					.with_code("55P03")
+					.into(),
+				)
+			}
+			other => other,
+		})?;
 	locks::layers(&mut *tx, space, task_id, true).await?;
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let step = start_locked(&mut locked, space, &layer, stint, wipe, rebased).await?;
@@ -886,7 +921,7 @@ enum Observed {
 
 /// Where a rebase reads the Layer's upper. An upper that must first be saved
 /// or prepared is asked for once, and the Layer stays pinned until a later
-/// Stint finds it (ADR 0219 D5, ADR 0239 §3c).
+/// Stint finds it (ADR 0219 D5, ADR 0255 §3c).
 async fn observe(
 	tx: &mut Transaction,
 	layer: &TaskLayer,
@@ -1155,7 +1190,7 @@ pub(crate) async fn needs_mount(
 /// Record that the Runner staged `placement` for a Stint: its patch is
 /// installed. Staging ran with the Run's lease released, so this holds only
 /// for the placement and the patch that were staged, while `claim` still
-/// holds the Run and its authority over the Scratch Space (ADR 0239 §4).
+/// holds the Run and its authority over the Scratch Space (ADR 0255 §4).
 pub(crate) async fn mounted(
 	store: &Store,
 	tenant: &str,

@@ -1,5 +1,5 @@
 //! The blocking archive engine: one spool per archive, positioned range reads,
-//! hardlink dedup and budget ownership across cancellation (ADR 0239 section 4).
+//! hardlink dedup and budget ownership across cancellation (ADR 0255 section 4).
 use super::budget::{ArchiveBudget, BudgetLease, GrowthTurn, SemaphoreBudget};
 use super::offload::{offload, probe};
 use super::{Entry, SpoolPermit, VerifiedSpool, restore_bytes};

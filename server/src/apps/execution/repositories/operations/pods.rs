@@ -173,7 +173,7 @@ async fn abort_placement<T>(
 
 /// Who a Run's Scratch Space work acts for. Phase 1 checks it under the
 /// caller's authority transaction. Work done with no transaction open is
-/// recorded only by a transaction that holds it again (ADR 0239 §4): between
+/// recorded only by a transaction that holds it again (ADR 0255 §4): between
 /// the two, the starter can lose the Scratch Space, the credential or the Run
 /// can be revoked, and the Space can be wiped.
 #[derive(Clone)]
@@ -258,7 +258,7 @@ impl RunAuthority {
 		if let Some(lease) = self.lease {
 			self.hold_lease(&mut access, lease).await?;
 		}
-		let space = usable_space(&mut access, &self.run, |_, _| Error::Forbidden).await?;
+		let space = usable_space(&mut access, &self.run, space_refused).await?;
 		access.finish_borrow().await?;
 		Ok(space)
 	}
@@ -299,7 +299,9 @@ impl RunAuthority {
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(lease.token)))
 			// The transaction can have waited since it began.
-			.and_where(Expr::col("lease_until").gt(Expr::cust("clock_timestamp()")))
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
+			))
 			.and_where(Expr::col("control").eq("ACTIVE"));
 		if let Some(stint) = lease.stint {
 			held.and_where(Expr::exists(
@@ -356,6 +358,12 @@ pub(crate) async fn open_stint(
 	.await
 }
 
+/// The refusal of a Scratch Space for callers that do not say why: only a
+/// file call explains it to the Agent.
+pub(crate) fn space_refused(_: Uuid, _: &'static str) -> Error {
+	Error::Forbidden
+}
+
 /// The Scratch Space `run` may work in now, held for use until the transaction
 /// of `access` ends: the Run is not revoked, and its starter may use the Space
 /// bound to it, on the Run's Node.
@@ -389,7 +397,7 @@ async fn usable_space(
 
 /// Allocate `task`'s Pod in `space`, each attempt in a transaction of its
 /// own. An attempt that inherits a ready Checkpoint Tree rolls back and the
-/// tree is prepared before the next one, with no transaction open (ADR 0239
+/// tree is prepared before the next one, with no transaction open (ADR 0255
 /// §2c). A wait is recorded and returned as the error the caller reports.
 /// `settings` are those of `space` as it was admitted; each attempt holds
 /// `authority` and reads the Space again, since the Run can lose it and its
@@ -497,7 +505,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 /// Place `task`'s Pod in `space` for `allocate`, or find its placement without
 /// one, and issue the Run's credential. Allocation can prepare an inherited
 /// tree between attempts, so a caller that allocates holds no transaction
-/// (ADR 0239 §4).
+/// (ADR 0255 §4).
 #[allow(clippy::too_many_arguments)] // Each argument is one placement input.
 async fn context(
 	store: &Store,
@@ -591,7 +599,7 @@ async fn context(
 	))
 }
 
-/// Phase 1 of reaching a Run's Task Pod (ADR 0239 §4), checked under the
+/// Phase 1 of reaching a Run's Task Pod (ADR 0255 §4), checked under the
 /// caller's authority transaction: the Run is not revoked, and its starter
 /// may use the Scratch Space bound to it, on this Node.
 #[derive(Clone)]
@@ -713,7 +721,7 @@ impl Placed {
 	}
 }
 
-/// Work a Scratch Space call runs with no transaction open (ADR 0239 §4).
+/// Work a Scratch Space call runs with no transaction open (ADR 0255 §4).
 /// The owner of the authority transaction releases it, runs the work, and
 /// calls again with what the work returned.
 pub(crate) enum OutsideWork {
@@ -816,7 +824,7 @@ pub(crate) enum Placer {
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
 /// is now, placed if it has none. None when this Deployment has no Runner.
 ///
-/// Placement runs with no transaction open (ADR 0239 §4): phase 1 is checked
+/// Placement runs with no transaction open (ADR 0255 §4): phase 1 is checked
 /// under `access`, which is suspended while the Pod is placed and rejoined
 /// to check it again. An `access` that cannot release its transaction (one
 /// inherited under a lease that stays open, or one lent a caller's) returns
@@ -846,7 +854,7 @@ pub(crate) async fn tool_context_rejoining(
 	placer: Placer,
 	rejoin: impl AsyncFnOnce(&mut Access) -> Result<()>,
 ) -> Result<Option<PodContext>> {
-	let Some(mut admitted) = admit(store, access, run, |_, _| Error::Forbidden).await? else {
+	let Some(mut admitted) = admit(store, access, run, space_refused).await? else {
 		return Ok(None);
 	};
 	if placer == Placer::Worker {
@@ -867,7 +875,7 @@ pub(crate) async fn admit_tool(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<Admitted>> {
-	admit(store, access, run, |_, _| Error::Forbidden).await
+	admit(store, access, run, space_refused).await
 }
 
 /// Phase 3 of [`tool_context`], for a caller that runs the phases itself:
@@ -878,7 +886,7 @@ pub(crate) async fn recheck_placed(
 	run: &RunMetadata,
 	placed: &Placed,
 ) -> Result<PodContext> {
-	let again = admit(store, access, run, |_, _| Error::Forbidden)
+	let again = admit(store, access, run, space_refused)
 		.await?
 		.ok_or_else(no_runner)?;
 	placed.recheck(access, &again).await
@@ -917,14 +925,20 @@ pub(crate) async fn settle_file_context(
 	let Some(admitted) = admit(store, access, run, denied).await? else {
 		return Ok(None);
 	};
-	let (context, _) = context(
-		store,
-		&admitted.policy,
-		&admitted.space,
-		&admitted.tenant,
-		admitted.run,
-		admitted.task,
-		None,
+	// The lookup and the Pod's credentials use their own connections while this
+	// authority holds the Space. They must not wait on what it holds (ADR 0220,
+	// #1847).
+	let (context, _) = crate::database::native::beside(
+		"tool_pod_context",
+		context(
+			store,
+			&admitted.policy,
+			&admitted.space,
+			&admitted.tenant,
+			admitted.run,
+			admitted.task,
+			None,
+		),
 	)
 	.await?;
 	Ok(Some(context))
@@ -946,7 +960,7 @@ pub(crate) async fn recheck_attachment_space(
 ) -> Result<()> {
 	use crate::apps::execution::repositories::egress_credentials;
 
-	let current = settle_file_context(store, access, run, |_, _| Error::Forbidden)
+	let current = settle_file_context(store, access, run, space_refused)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
 	if pod.scratch_space_id() != current.scratch_space_id() {
@@ -1002,7 +1016,12 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	let (context, _) = context(store, &policy, &space, &tenant, run.id, target, None).await?;
+	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
+	let (context, _) = crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, None),
+	)
+	.await?;
 	Ok(context)
 }
 
@@ -1908,7 +1927,7 @@ pub(crate) async fn capacity_wait_with_live(
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
 	// A pinned checkpoint that is still being captured or built is progress,
-	// not a shortage: its waiter is not bounced (ADR 0239 §3c). The wait's
+	// not a shortage: its waiter is not bounced (ADR 0255 §3c). The wait's
 	// clock restarted when it became a checkpoint wait, so the deadline
 	// applies afresh once that checkpoint stops.
 	let progressing = pinned.is_some() && waits::checkpoint_progressing(tx, task).await?;

@@ -38,12 +38,12 @@ pub(crate) async fn lock_blob(
 	.execute(&mut **tx)
 	.await?;
 	// A digest being collected cannot be republished until its marker
-	// clears (ADR 0239 §1a); the caller retries the whole publication.
+	// clears (ADR 0255 §1a); the caller retries the whole publication.
 	super::blob_fencing::refuse_deleting(tx, tenant, digest).await?;
 	super::blob_fencing::catalogued(tx, tenant, digest).await
 }
 
-/// Where a reservation's bytes go (ADR 0239 §1a).
+/// Where a reservation's bytes go (ADR 0255 §1a).
 #[derive(Clone, Copy, Debug)]
 struct Target {
 	/// The key the reservation names.
@@ -151,7 +151,7 @@ impl Runtime {
 	/// an unregistered copy, so verify it without deleting or overwriting
 	/// another publisher's bytes. A catalogued object that is gone is stored
 	/// again at a generation of its own, never at the lost one, because a
-	/// delete of that may still be under way (ADR 0239 §1a).
+	/// delete of that may still be under way (ADR 0255 §1a).
 	///
 	/// The transfer runs on its own task root, which lends the `OutsideTx`:
 	/// object writers keep their caller's transaction open across the upload
@@ -223,7 +223,7 @@ impl Runtime {
 /// The caller holds core-blob through deletion. A different reservation of
 /// the same storage generation may already have finished its put without
 /// having published a row. A reservation of another generation writes
-/// another key, so it never needs this one (ADR 0239 §1a).
+/// another key, so it never needs this one (ADR 0255 §1a).
 async fn other_writer(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
@@ -1291,30 +1291,6 @@ impl Runtime {
 				kind,
 				size,
 				grandfather_existing,
-				conversion_credit: 0,
-			},
-		)
-		.await
-	}
-	/// Exact retained-operation receipt owner only; this does not admit execution.
-	pub(crate) async fn begin_object_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		tenant: &str,
-		id: Uuid,
-		area: Option<Uuid>,
-		kind: &str,
-		size: u64,
-	) -> Result<PendingObject> {
-		self.begin_object_with_quota(
-			tx,
-			tenant,
-			ObjectReservation {
-				id,
-				area,
-				kind,
-				size,
-				grandfather_existing: false,
 				conversion_credit: 0,
 			},
 		)

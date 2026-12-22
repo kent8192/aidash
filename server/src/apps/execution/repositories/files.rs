@@ -36,7 +36,7 @@ pub(crate) struct Scope<'a> {
 	pub(crate) drawn: Option<Box<extraction::DrawnPage>>,
 	pub(crate) draw: Option<Box<extraction::DrawPage>>,
 	/// What the owner of `access`'s transaction ran outside it for this call
-	/// before (ADR 0239 §4): the Task Pod it placed or the saved tree it read.
+	/// before (ADR 0255 §4): the Task Pod it placed or the saved tree it read.
 	pub(crate) outside: Option<OutsideDone>,
 }
 impl Scope<'_> {
@@ -537,17 +537,18 @@ impl FileScopePort for Scope<'_> {
 				PageImageSelection {
 					page_image,
 					page: target.page,
-					source_path: row.filename.clone(),
+
 					visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 					source_digest: row.sha256.clone(),
-					drive_entry: None,
-					reference_document: None,
-					thread_attachment: Some(ThreadAttachmentSelection {
-						attachment_id: id,
-						message_id,
-						expected_digest: row.sha256,
-						wav: false,
-					}),
+					origin: aidash_domain::media::PageImageOrigin::ThreadAttachment {
+						filename: row.filename.clone(),
+						attachment: ThreadAttachmentSelection {
+							attachment_id: id,
+							message_id,
+							expected_digest: row.sha256,
+							wav: false,
+						},
+					},
 				}
 			});
 		result["metadata"] = record["attachment"].clone();

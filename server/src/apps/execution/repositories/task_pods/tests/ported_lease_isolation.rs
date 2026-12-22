@@ -875,7 +875,7 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 	}
 }
 
-/// ADR 0239 §1c: a copy the store did not hold is recorded as Missing only
+/// ADR 0255 §1c: a copy the store did not hold is recorded as Missing only
 /// while the catalogue still names the generation that was asked for. A writer
 /// that stored the bytes again meanwhile keeps the copy.
 #[rstest::rstest]

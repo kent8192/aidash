@@ -94,6 +94,7 @@ fn plan(
 		access: access.clone(),
 		context: Default::default(),
 		cache_salt: None,
+		media_opener: None,
 	};
 	(provider, access)
 }
@@ -107,7 +108,7 @@ fn request() -> ModelRequest {
 			description: "Read notes".into(),
 			parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
 		}],
-		max_output_tokens: 512,
+		max_output_tokens: None,
 		..Default::default()
 	}
 }

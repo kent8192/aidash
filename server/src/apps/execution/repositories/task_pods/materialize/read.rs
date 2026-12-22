@@ -1,4 +1,4 @@
-//! Readers of a published Checkpoint Tree (ADR 0239 §2c) for its
+//! Readers of a published Checkpoint Tree (ADR 0255 §2c) for its
 //! consumers: child and retry inheritance, Stowed reads, Fold, Stint Rebase,
 //! inspection and restore sizing. Each consumer applies its own patch
 //! semantics on top.

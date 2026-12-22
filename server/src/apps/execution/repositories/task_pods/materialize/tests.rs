@@ -1,4 +1,4 @@
-//! The Materializer through its database seam (ADR 0239 §3b, §5): a saved
+//! The Materializer through its database seam (ADR 0255 §3b, §5): a saved
 //! checkpoint's archive derives into one tree, requests coalesce, a crash or
 //! a lost command converges on the same tree, a long derivation keeps its
 //! claim through the heartbeat without holding the Layer, a full Tenant
@@ -1501,7 +1501,8 @@ async fn a_checkpoint_wait_progresses_only_while_its_tree_is_pending(
 	// The waiter's Run backs off before it tries its placement again.
 	let run = rig.leased(waiter).await.run;
 	sqlx::query(
-		"UPDATE task_executions SET lease_owner = NULL, lease_until = NULL,
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1)
+		 UPDATE task_executions SET lease_owner = NULL,
 		 pending = pending || jsonb_build_object('recovery', jsonb_build_object('retry',
 		 jsonb_build_object('count', 0, 'at', clock_timestamp() + interval '30 seconds')))
 		 WHERE id = $1",

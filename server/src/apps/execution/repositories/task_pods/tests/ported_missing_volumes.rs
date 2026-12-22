@@ -391,6 +391,74 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 	));
 }
 
+/// A Layer whose volume vanished gets a new one with its next Pod, and from
+/// then on no longer reports a missing volume.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_that_started_afresh_reports_no_missing_volume(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	let notice = async || {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let notice = inspection::restart_notice(&mut *tx, task).await.unwrap();
+		tx.commit().await.unwrap();
+		notice
+	};
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-gone"), now),
+		now,
+	)
+	.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::VolumeGone {
+				claim_uid: Some("claim-gone".into()),
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::PodGone {
+				uid: "uid-1".into(),
+				reason: PodEndReason::Stopped,
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Stowed);
+	assert!(
+		notice()
+			.await
+			.unwrap()
+			.contains("The Task Layer volume is missing.")
+	);
+	let row = rig.rows(layer).await.layer;
+	assert_eq!(inspection::volume_status(&row).as_deref(), Some("missing"));
+
+	let pod_id = rig.pods().await[0].id;
+	rig.step(layer, Event::Place { pod_id }, now).await;
+	let row = rig.rows(layer).await.layer;
+	assert!(row.lost && row.has_volume);
+	assert_eq!(notice().await, None);
+	assert_eq!(inspection::volume_status(&row), None);
+	inspection::require_complete(&row).unwrap();
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn delete_volume_returning_layer_gone_completes_release(#[future] database: DatabaseFixture) {

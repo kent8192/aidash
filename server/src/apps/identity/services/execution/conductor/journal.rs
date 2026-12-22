@@ -12,9 +12,11 @@ use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
 };
+use aidash_domain::settlement::{PilotGate, PilotGateConfig, QueueId};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event, State},
 	team::Notice,
+	work_queue::PilotOccasion,
 };
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{JoinType, Order, TableRef};
@@ -111,12 +113,8 @@ pub(crate) async fn fetch_targets(
 			Alias::new("remote_trace_id"),
 		)
 		.expr_as(
-			Expr::cust("COALESCE(nn.cell, 'default')"),
-			Alias::new("cell"),
-		)
-		.expr_as(
-			Expr::cust("COALESCE(nn.cell_generation, 0)"),
-			Alias::new("placement_generation"),
+			Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
+			Alias::new("placement"),
 		)
 		.expr_as(
 			Expr::cust("COALESCE(head.sequence, 0)"),
@@ -138,13 +136,6 @@ pub(crate) async fn fetch_targets(
 			),
 			Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
 		)
-		.join(
-			JoinType::LeftJoin,
-			TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
-			Expr::col(("nn", "tenant"))
-				.equals(("t", "tenant"))
-				.and(Expr::col(("nn", "name")).equals(("t", "node"))),
-		)
 		.left_join(
 			Alias::new("head"),
 			Expr::col(("head", "subnode")).equals(("t", "id")),
@@ -165,8 +156,7 @@ pub(crate) async fn fetch_targets(
 			.as_deref()
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.unwrap_or(local_card);
-		let cell: String = row.try_get("cell")?;
-		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let placement: String = row.try_get("placement")?;
 		let committed_seq_raw: i64 = row.try_get("committed_sequence")?;
 		let committed_sequence = u64::try_from(committed_seq_raw)
 			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
@@ -177,8 +167,7 @@ pub(crate) async fn fetch_targets(
 			SubnodeTarget {
 				identity: JournalIdentity {
 					deployment: deployment.to_owned(),
-					cell,
-					placement_generation,
+					placement,
 					tenant,
 					node,
 					card_trace,
@@ -417,7 +406,43 @@ pub(super) async fn load_batch(
 			result.insert(id, saved_from_state(stream, state, physical)?);
 		}
 	}
+	let stopped: Vec<Uuid> = result
+		.iter()
+		.filter_map(|(&id, team)| {
+			team.as_ref()
+				.is_some_and(|saved| saved.state.stopped.is_some())
+				.then_some(id)
+		})
+		.collect();
+	if !stopped.is_empty() {
+		let pending = cards_with_pending_stop_effects(tx, &stopped).await?;
+		for id in pending {
+			if let Some(Some(saved)) = result.get_mut(&id) {
+				saved.pending_stop_effects = true;
+			}
+		}
+	}
 	Ok(result)
+}
+
+async fn cards_with_pending_stop_effects(
+	tx: &mut dyn TransactionExecutor,
+	cards: &[Uuid],
+) -> Result<BTreeSet<Uuid>> {
+	if cards.is_empty() {
+		return Ok(BTreeSet::new());
+	}
+	let rows: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.distinct()
+			.column(Alias::new("card_id"))
+			.from(Alias::new("card_effects"))
+			.and_where(Expr::col("card_id").is_in(cards.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	Ok(rows.into_iter().collect())
 }
 
 /// Read one Subnode Journal using the cross-request cache.
@@ -436,7 +461,15 @@ pub(crate) async fn read_cached(
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
 	let stream = stream(tx, thread).await?;
 	let rows = stream.rows(tx).await?;
-	reconstruct(stream, rows)
+	let mut saved = reconstruct(stream, rows)?;
+	if let Some(team) = saved.as_mut()
+		&& team.state.stopped.is_some()
+	{
+		team.pending_stop_effects = !cards_with_pending_stop_effects(tx, &[thread])
+			.await?
+			.is_empty();
+	}
+	Ok(saved)
 }
 
 /// Resolve the Card trace once for sibling Subnodes. Restore each distinct
@@ -497,6 +530,18 @@ pub(super) async fn read_many(
 			let team = reconstruct(stream, rows.remove(&id).unwrap_or_default())?
 				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 			teams.insert(id, team);
+		}
+	}
+	let stopped: Vec<Uuid> = teams
+		.iter()
+		.filter_map(|(&id, team)| team.state.stopped.is_some().then_some(id))
+		.collect();
+	if !stopped.is_empty() {
+		let pending = cards_with_pending_stop_effects(tx, &stopped).await?;
+		for id in pending {
+			if let Some(team) = teams.get_mut(&id) {
+				team.pending_stop_effects = true;
+			}
 		}
 	}
 	Ok(teams)
@@ -612,6 +657,7 @@ fn saved_from_state(
 		runtime,
 		stream: Some(stream),
 		state,
+		pending_stop_effects: false,
 	}))
 }
 
@@ -769,7 +815,141 @@ impl Saved {
 		Some((i64::try_from(seq).ok()?, key, self.state.trace_id?))
 	}
 
+	/// Append one change and journal what it means to the Pilot Gate of each
+	/// Work Queue (ADR 0253 Section 4). Every change of a team passes here, so
+	/// a queue cannot move without its gate.
 	async fn append_raw(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		policy: EffectPolicy,
+	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
+		let held = self.held_queues();
+		let before = self.state.sequence;
+		let appended = self
+			.append_once(&mut *tx, change, key, sender_task, at, policy)
+			.await?;
+		// A replayed command was observed when it was written.
+		if self.state.sequence > before {
+			self.observe_gates(tx, &appended.0.change, &held, at)
+				.await?;
+		}
+		Ok(appended)
+	}
+
+	fn held_queues(&self) -> BTreeSet<String> {
+		self.state
+			.queues
+			.iter()
+			.filter(|(_, queue)| queue.state.circuit_breaker.hold.is_some())
+			.map(|(name, _)| name.clone())
+			.collect()
+	}
+
+	async fn observe_gates(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: &Change,
+		held: &BTreeSet<String>,
+		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<()> {
+		if matches!(
+			change,
+			Change::Refused(_) | Change::PilotGateRecorded { .. } | Change::Evaluated { .. }
+		) {
+			return Ok(());
+		}
+		let enqueued = match change {
+			Change::Enqueued { queue, .. }
+			| Change::QueuePassEnqueued { queue, .. }
+			| Change::QueuePassAdmitted { queue, .. } => Some(queue.as_str()),
+			_ => None,
+		};
+		let names: Vec<String> = self
+			.state
+			.queues
+			.iter()
+			.filter(|(name, queue)| {
+				queue.state.pilot_gate.is_some() || enqueued == Some(name.as_str())
+			})
+			.map(|(name, _)| name.clone())
+			.collect();
+		for name in names {
+			let occasion = PilotOccasion {
+				enqueued: enqueued == Some(name.as_str()),
+				reopened: held.contains(&name)
+					&& self.state.queues[&name]
+						.state
+						.circuit_breaker
+						.hold
+						.is_none(),
+			};
+			self.observe_gate(&mut *tx, &name, occasion, at).await?;
+		}
+		Ok(())
+	}
+
+	/// Bring the Pilot Gate of one queue in line with its rows and the time.
+	pub(super) async fn observe_gate(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		name: &str,
+		occasion: PilotOccasion,
+		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<()> {
+		// An ended team records no more changes and starts nothing either.
+		if self.state.stopped.is_some() || self.state.orphaned_by.is_some() {
+			return Ok(());
+		}
+		let (Some(stream), Some(queue)) = (&self.stream, self.state.queues.get(name)) else {
+			return Ok(());
+		};
+		let gate = QueueId::new(stream.tenant.clone(), stream.subnode, name)?;
+		let known = queue
+			.state
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::endpoints);
+		// A queue that left the document drains with the endpoints it had.
+		let Some(endpoints) =
+			work_queues::pilot::endpoints(&self.state, name)?.or_else(|| known.cloned())
+		else {
+			return Ok(());
+		};
+		let events = queue
+			.observe_pilot(&gate, PilotGateConfig::default(), &endpoints, occasion, at)
+			.map_err(|refusal| {
+				Error::Internal(format!("Pilot Gate of Work Queue {name:?}: {refusal}"))
+			})?;
+		if events.is_empty() {
+			return Ok(());
+		}
+		let key = format!("pilot-gate:{name}:{}", self.state.sequence);
+		let recorded = Change::PilotGateRecorded {
+			queue: name.to_owned(),
+			gate,
+			events,
+		};
+		let (event, ..) = self
+			.append_once(tx, recorded, key, None, at, EffectPolicy::RequireNone)
+			.await?;
+		if let Change::Refused(reason) = event.change {
+			return Err(Error::Conflict(format!(
+				"Pilot Gate transition refused: {reason:?}"
+			)));
+		}
+		// The dispatcher reads the runtime copy.
+		if let Some(runtime) = self.runtime.queues.get_mut(name) {
+			let gate = &self.state.queues[name].state.pilot_gate;
+			runtime.state.pilot_gate.clone_from(gate);
+		}
+		Ok(())
+	}
+
+	async fn append_once(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
 		change: Change,
@@ -798,9 +978,34 @@ impl Saved {
 		{
 			Append::Written(event, notices, effects) => {
 				let previous_work = self.state.work.clone();
-				self.state
-					.apply(&event)
-					.map_err(|why| Error::Internal(format!("Invalid committed change: {why:?}")))?;
+				let next =
+					self.state.clone().appended(&event).map_err(|why| {
+						Error::Internal(format!("Invalid committed change: {why:?}"))
+					})?;
+				// An item with a Task is settled where that Task ends.
+				let ended = self.state.ended_unstarted(&next);
+				if !ended.is_empty() {
+					let parent = matches!(
+						&event.change,
+						Change::Stopped {
+							scope: journal::Stop::Parent,
+							..
+						} | Change::GuardedStop {
+							scope: journal::Stop::Parent,
+							..
+						}
+					);
+					crate::apps::execution::repositories::settlement::terminal::end_unstarted_items_in(
+						&mut *tx,
+						&stream.tenant,
+						stream.subnode,
+						&ended,
+						parent,
+						event.at,
+					)
+					.await?;
+				}
+				self.state = next;
 				// A wake, cost or Run binding can be interleaved with item routing.
 				// Only transitions that actually changed shared work may refresh it.
 				if changed(&self.state.work, &previous_work)? {
@@ -814,6 +1019,7 @@ impl Saved {
 							..
 						}) | Change::QueuesClosed { .. }
 						| Change::Stopped { .. }
+						| Change::GuardedStop { .. }
 						| Change::NodeStopRequested { .. }
 						| Change::NodeStopConfirmed { .. }
 				) {
@@ -821,7 +1027,10 @@ impl Saved {
 						.pending_nodes
 						.clone_from(&self.state.pending_nodes);
 				}
-				if matches!(event.change, Change::Stopped { .. }) {
+				if matches!(
+					event.change,
+					Change::Stopped { .. } | Change::GuardedStop { .. }
+				) {
 					self.runtime.stopped.clone_from(&self.state.stopped);
 				}
 				if matches!(
@@ -865,11 +1074,59 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		let change = match change {
+			Change::Stopped {
+				scope:
+					scope
+					@ (journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_)),
+				reason,
+			} => {
+				let deferred = effects::deferred(tx, &self.state, &scope).await?;
+				if deferred.is_empty() && !matches!(scope, journal::Stop::Parent) {
+					Change::Stopped { scope, reason }
+				} else {
+					Change::GuardedStop {
+						scope,
+						reason,
+						deferred,
+					}
+				}
+			}
+			other => other,
+		};
 		let (event, notices, effects) = self
 			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
 			.await?;
-		if !effects.is_empty() {
-			effects::apply_effects(tx, store, &effects).await?;
+		if effects.is_empty() {
+			return Ok((event, notices));
+		}
+		// A stop of the whole team reaches every member; a busy one leaves
+		// its effect to the Card Writer instead of failing the stop (#1847).
+		let team_stop = matches!(
+			event.change,
+			Change::GuardedStop { .. }
+				| Change::Stopped {
+					scope: journal::Stop::Subnode
+						| journal::Stop::Parent
+						| journal::Stop::Orphaned(_),
+					..
+				}
+		);
+		match self.stream.as_ref().filter(|_| team_stop) {
+			Some(stream) => {
+				if effects::queue_stop(
+					tx,
+					store,
+					stream.subnode,
+					&effects,
+					self.state.parent_cancelled,
+				)
+				.await?
+				{
+					self.pending_stop_effects = true;
+				}
+			}
+			None => effects::apply_effects(tx, store, &effects).await?,
 		}
 		Ok((event, notices))
 	}
@@ -990,7 +1247,7 @@ pub(crate) async fn record_spend(
 	for (index, notice) in notices.into_iter().enumerate() {
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		let conductor = RunInput::queue_receiver(tx, id).await?;
+		let conductor = RunInput::inbox_receiver(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");
@@ -1296,6 +1553,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		work_queues::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
@@ -1478,6 +1736,7 @@ mod tests {
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
 			stream: Some(stream.clone()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		let binding = ParticipantBinding {

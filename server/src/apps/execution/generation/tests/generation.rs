@@ -551,7 +551,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 		after["embedding_calls"], before["embedding_calls"],
 		"{results:?}"
 	);
-	assert_eq!(results.len(), 2, "{results:?} {:?}", run.error);
+	assert_eq!(results.len(), 2, "{results:?} {:?}", run.causes);
 	for result in results {
 		assert_eq!(
 			result["semantic"],
@@ -846,7 +846,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 		let pool = f.store.pool.fixture_driver().clone();
 		async move {
 			sqlx::query(
-				"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+				"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 			)
 			.bind(run)
 			.execute(&pool)
@@ -1308,7 +1308,7 @@ async fn partial_usage_stays_unknown_and_only_the_next_complete_call_is_charged(
 		}
 	}
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	assert_eq!(calls.load(Ordering::SeqCst), 2);
 	let reported: Vec<Option<i64>> = sqlx::query_scalar(
 		&Query::select()

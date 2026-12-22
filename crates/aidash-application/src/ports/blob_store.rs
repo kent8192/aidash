@@ -1,6 +1,6 @@
 //! Tenant-isolated, immutable content-addressed blob storage.
 //!
-//! Two families of operations share one trait (ADR 0239 §1a, §1d):
+//! Two families of operations share one trait (ADR 0255 §1a, §1d):
 //!
 //! - The digest-only methods (`put_if_absent`, `get`, `exists`, `delete`,
 //!   `put_stream`, `delete_tenant`) keep their callers compiling until the
@@ -37,7 +37,7 @@ pub struct StreamedBlob {
 	pub put: PutResult,
 }
 
-/// The physical generation of a blob object (ADR 0239 §1a).
+/// The physical generation of a blob object (ADR 0255 §1a).
 ///
 /// Each publication of a digest that has no catalogue row draws a new random
 /// generation, so a generation is never reused once its deleting marker
@@ -98,7 +98,7 @@ impl<'a> OutsideIo<'a> {
 	}
 }
 
-/// A stream written to a temporary object while it was hashed (ADR 0239 §1b).
+/// A stream written to a temporary object while it was hashed (ADR 0255 §1b).
 ///
 /// The final key is not exposed until [`FencedBlobs::publish_staged`] copies
 /// it to a generation-scoped key; [`FencedBlobs::abort_staged`] removes it
@@ -168,7 +168,7 @@ impl StagedBlob {
 pub trait BlobStore: Send + Sync {
 	/// Store at [`StorageGeneration::UNFENCED`]. Key-exact: reports
 	/// `AlreadyPresent` only when that generation exists, because another
-	/// generation may be collected without regard to it (ADR 0239 §1a).
+	/// generation may be collected without regard to it (ADR 0255 §1a).
 	async fn put_if_absent(
 		&self,
 		tenant: &str,
@@ -218,6 +218,12 @@ pub trait BlobStore: Send + Sync {
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
 	/// Remove all committed and temporary objects belonging to a Tenant.
 	async fn delete_tenant(&self, tenant: &str) -> Result<()>;
+	/// Whether `get()` guarantees immutable object version, Tenant scope,
+	/// exact byte length, and verified SHA-256 without pre-egress spooling
+	/// (ADR 0246). Defaults to `false` (fail-closed: spool and verify first).
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		false
+	}
 
 	/// Store under exactly `generation`'s key. Reached through [`FencedBlobs`].
 	async fn put_if_absent_at(

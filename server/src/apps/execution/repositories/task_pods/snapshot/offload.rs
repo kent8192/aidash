@@ -1,4 +1,4 @@
-//! The only door into the blocking archive engine (ADR 0239 section 4).
+//! The only door into the blocking archive engine (ADR 0255 section 4).
 //!
 //! `archive` and `spool` are synchronous. This module calls them solely from
 //! closures it hands to [`offload`], which runs them on Tokio's blocking pool
@@ -116,7 +116,7 @@ pub(in super::super) async fn probe(budget: Arc<dyn ArchiveBudget>) -> Result<()
 }
 
 /// One spool file and all its bytes, reserved before the work that spools
-/// them was claimed (ADR 0239 §3b): a worker never holds a claim while
+/// them was claimed (ADR 0255 §3b): a worker never holds a claim while
 /// waiting for budget.
 pub(in super::super) struct SpoolPermit {
 	bytes: u64,
@@ -157,7 +157,7 @@ enum Length {
 impl Length {
 	/// The error of a stream that delivered no chunk for `stall`. A recorded
 	/// length is a stored archive's, so its storage failed and a retry counts
-	/// (ADR 0239 §3b). The other streams come from a Runner, which may just be
+	/// (ADR 0255 §3b). The other streams come from a Runner, which may just be
 	/// giving its resources back: that proves nothing about the archive.
 	fn stalled(&self, stall: std::time::Duration) -> Error {
 		let message = format!(

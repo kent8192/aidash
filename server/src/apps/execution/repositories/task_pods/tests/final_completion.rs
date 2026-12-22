@@ -195,6 +195,18 @@ impl Family {
 		tx.commit().await.unwrap();
 	}
 
+	/// How the attempt of the Work Queue item whose own Task is `task` settled.
+	async fn item_settlement(
+		&self,
+		task: Uuid,
+	) -> Option<aidash_domain::settlement::SettlementOutcome> {
+		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
+		crate::apps::execution::repositories::settlement::latest_for_task_in(&mut *tx, task)
+			.await
+			.unwrap()
+			.map(|record| record.outcome().clone())
+	}
+
 	async fn layer(&self, id: Uuid) -> Option<TaskLayer> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		TaskLayer::objects()
@@ -419,6 +431,25 @@ enum Ending {
 	Cleared,
 }
 
+/// A Queue Item's attempt that ended because its Fold left something out.
+fn assert_fold_failure(settled: Option<aidash_domain::settlement::SettlementOutcome>) {
+	use aidash_domain::settlement::{
+		BoundaryFailure, FoldFailureCode, QueueItemDisposition, SettlementOutcome,
+	};
+	assert!(
+		matches!(
+			settled,
+			Some(SettlementOutcome::QueueItemAttempt {
+				disposition: QueueItemDisposition::Failed {
+					failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+				},
+				..
+			})
+		),
+		"{settled:?}"
+	);
+}
+
 /// Longer than a `.gitignore` that a Fold evaluates.
 static LONG_IGNORE: [u8; (1 << 20) + 1] = [b'#'; (1 << 20) + 1];
 
@@ -434,7 +465,7 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 	#[case] reason: &'static str,
 	database: DatabaseFuture,
 ) {
-	use crate::authorization::execution::conductor::work_queues::{self, pass_tests};
+	use crate::authorization::execution::conductor::work_queues::pass_tests;
 	use aidash_domain::topology::work_queue::QueueItemStatus;
 	pass_tests::run_settlement_test(database, move |db| async move {
 		let (mut store, scope, card) = pass_tests::queue_card(&db, &["reader"]).await;
@@ -467,6 +498,7 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		f.complete_in(&mut tx, task).await;
 		tx.commit().await.unwrap();
 		assert_eq!(status().await, QueueItemStatus::Running);
+		assert_eq!(f.item_settlement(task).await, None);
 
 		let task = f.store.task(&f.scope, task).await.unwrap();
 		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
@@ -481,7 +513,7 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 			// What the evaluation pass does for an item whose Fold is gone.
 			let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
 			let completion = fold::lost(&mut tx, &task).await.unwrap().unwrap();
-			work_queues::settle_in_tx(&f.store, &mut tx, &task, Some(&completion))
+			fold::settle_item_as(&f.store, &mut tx, &task, &completion)
 				.await
 				.unwrap();
 			tx.commit().await.unwrap();
@@ -490,6 +522,7 @@ fn an_item_waits_for_the_fold_of_its_own_task(
 		}
 
 		assert_eq!(status().await, QueueItemStatus::FoldConflict);
+		assert_fold_failure(f.item_settlement(task.id).await);
 		let text = f.complete(task.id).await;
 		assert!(text.contains(reason), "{text}");
 	});
@@ -539,6 +572,7 @@ fn an_item_is_not_done_when_a_participants_fold_was_refused(
 				pass_tests::item_status(&f.store, &f.scope, card, &item).await,
 				QueueItemStatus::Running
 			);
+			assert_eq!(f.item_settlement(task).await, None);
 			f.refuse_fold(child).await;
 			f.hold_fold(child, false).await;
 			events::folds(&f.store).await.unwrap();
@@ -551,6 +585,7 @@ fn an_item_is_not_done_when_a_participants_fold_was_refused(
 			pass_tests::item_status(&f.store, &f.scope, card, &item).await,
 			QueueItemStatus::FoldConflict
 		);
+		assert_fold_failure(f.item_settlement(task).await);
 		let text = f.complete(task).await;
 		assert!(
 			text.contains(&format!("Child Task {child} did not hand over")),

@@ -1,5 +1,5 @@
 //! Generation-scoped blob I/O that requires a lent `&mut OutsideTx`
-//! (ADR 0239 §1a–§1d).
+//! (ADR 0255 §1a–§1d).
 //!
 //! Every method lends the caller's token, checks the task root through
 //! `OutsideTx::assert_current_task` (which also runs the backend's
@@ -32,7 +32,7 @@ fn read_error(error: std::io::Error) -> Error {
 }
 
 /// One digest the reservation layer decided this caller must upload, under
-/// the generation its reservation bound (ADR 0239 §1c).
+/// the generation its reservation bound (ADR 0255 §1c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedUpload {
 	pub digest: Digest,

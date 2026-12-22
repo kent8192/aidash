@@ -1,11 +1,11 @@
 //! A read-only view of a Task's upper on the volume its Layer holds: the
 //! archive the Runner streams in its checkpoint answer (#1731, ADR 0180).
 //! Only the Materializer opens a saved copy of that archive; every other
-//! consumer reads the Checkpoint Tree it publishes (ADR 0239).
+//! consumer reads the Checkpoint Tree it publishes (ADR 0255).
 //!
 //! The archive is spooled once into one verified file. Parsing, hashing and
 //! range reads run on the blocking pool through `offload`, the only door into
-//! the synchronous `archive` and `spool` modules (ADR 0239 section 4).
+//! the synchronous `archive` and `spool` modules (ADR 0255 section 4).
 use super::*;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::capabilities::Digest;
@@ -42,6 +42,8 @@ pub(super) struct Snapshot {
 	/// Boxed: the client is several times the size of the rest.
 	runner: Box<RunnerHttp>,
 	binding: TaskPlacement,
+	/// The volume the server observed for this Layer.
+	claim_uid: Option<String>,
 	id: Uuid,
 	budget: Arc<dyn ArchiveBudget>,
 	/// The archive, spooled once.
@@ -81,10 +83,16 @@ pub(super) fn restore_bytes(members: &BTreeMap<String, Member>) -> Result<u64> {
 
 impl Snapshot {
 	/// The upper on a volume the caller has placed, through the Runner.
-	pub fn from_volume(runner: RunnerHttp, binding: TaskPlacement) -> Self {
+	/// `claim_uid` pins the volume the Layer mounted (ADR 0217).
+	pub fn from_volume(
+		runner: RunnerHttp,
+		binding: TaskPlacement,
+		claim_uid: Option<String>,
+	) -> Self {
 		Self {
 			runner: Box::new(runner),
 			binding,
+			claim_uid,
 			id: Uuid::new_v4(),
 			budget: budget::shared(),
 			archive: tokio::sync::OnceCell::new(),
@@ -109,7 +117,13 @@ impl Snapshot {
 			.get_or_try_init(|| async {
 				let reader = self
 					.runner
-					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
+					.snapshot_stream(
+						&aidash_application::ports::capabilities::runner::stint_snapshot(
+							self.id,
+							self.claim_uid.as_deref(),
+						),
+						&self.binding,
+					)
 					.await
 					.map_err(external)?;
 				VerifiedSpool::fill(self.budget.clone(), reader, None).await
@@ -165,7 +179,7 @@ pub(super) async fn spool_verified_blob(
 }
 
 /// Reserve spool bytes from the process archive budget before claiming the
-/// work that needs them (ADR 0239 §3b).
+/// work that needs them (ADR 0255 §3b).
 pub(super) async fn spool_permit(bytes: u64) -> Result<SpoolPermit> {
 	SpoolPermit::reserve(budget::shared(), bytes).await
 }

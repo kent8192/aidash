@@ -181,12 +181,20 @@ impl Fixture {
 
 /// A Run that read `reads` Messages and one of each other kind of record.
 async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
+	// Memory with sources is readable only next to the withdrawal ledger.
+	let ledger = crate::apps::knowledge::repositories::recovery::FileRecovery::new(
+		database.recovery_directory.path().join("read-recheck"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	ledger.initialize(&[]).await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();
@@ -2066,7 +2074,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 	use aidash_application::ports::authorization::dashboard::Accounts;
 	let mut fixture = fixture(database.await, 1).await;
 	let source = bind_common_account(&mut fixture, false).await;
-	sqlx::query("UPDATE task_executions SET control='PAUSED', error='account_suspended', pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
+	sqlx::query("UPDATE task_executions SET control='PAUSED', causes=jsonb_set(causes,'{current_wait}',jsonb_build_object('kind','account_suspended','detail','account_suspended'),true), pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
 		.bind(fixture.run).execute(fixture.driver()).await.unwrap();
 	fixture.set_policy(1, Some(("reader", "run.control"))).await;
 	let config = crate::config::runtime::Config {
@@ -4113,6 +4121,9 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_lookup.rs"]
+mod memory_lookup;
+
 /// Publish a manifest on the Node's actual Drive and record the Run's file reads.
 async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};
@@ -5220,3 +5231,9 @@ async fn plan_sources_discard_on_tenant_subject_node_and_context_switches(
 
 	access.finish(Ok(())).await.unwrap();
 }
+
+#[path = "read_recheck_tests/memory_l0.rs"]
+mod memory_l0;
+
+#[path = "read_recheck_tests/memory_edit.rs"]
+mod memory_edit;

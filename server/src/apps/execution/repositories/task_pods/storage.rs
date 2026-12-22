@@ -297,7 +297,7 @@ pub(super) struct Size {
 }
 
 /// What restoring the copy `layer` selected writes to a new volume, as its
-/// Checkpoint Tree verified it (ADR 0239 §2c). `None` until that tree is ready.
+/// Checkpoint Tree verified it (ADR 0255 §2c). `None` until that tree is ready.
 async fn verified_restore_bytes(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<i64>> {
 	if !restores_copy(layer) {
 		return Ok(None);

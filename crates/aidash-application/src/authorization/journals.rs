@@ -129,7 +129,11 @@ pub async fn track_registry(scope: &mut dyn ReadJournalScope, entries: &[Entry])
 pub async fn grant_reads_visible(scope: &mut dyn GrantJournalScope, grant: Uuid) -> Result<bool> {
 	match scope.remote_semantic_sources(grant).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::RemoteSemantic(Failure::Invalidated)) => return Ok(false),
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::RemoteSemantic(Failure::Invalidated),
+		) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	let mut pending = vec![];

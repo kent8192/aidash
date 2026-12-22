@@ -169,6 +169,11 @@ fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
 		requested: row.requested,
 		retry_at: row.retry_at,
 		materialization: materialization_of(row)?,
+		// The row's provenance moves only when a step sends a new request.
+		request_generation: row
+			.requested
+			.then(|| generation(row.task_generation))
+			.transpose()?,
 	})
 }
 
@@ -402,6 +407,7 @@ pub(crate) fn pod_template(
 		.reservation_cpu_millis(Some(start.start_cpu_millis as i32))
 		.reservation_memory_bytes(Some(start.start_memory_bytes as i64))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.lease_expires_at(None)
@@ -946,7 +952,7 @@ async fn queue(
 }
 
 /// The inputs a snapshot was asked against, fixed on its checkpoint when
-/// the snapshot is saved (ADR 0239 §2b). The Materializer derives the
+/// the snapshot is saved (ADR 0255 §2b). The Materializer derives the
 /// Checkpoint Tree from these, never from the live Layer, which a Stint
 /// Rebase or a patch install may change before it runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -1016,7 +1022,7 @@ pub(crate) const LIFECYCLE_COMMANDS: &str = "lifecycle";
 /// The kind of the commands only the dedicated Materializer runs.
 pub(crate) const MATERIALIZE_COMMANDS: &str = "materialize_checkpoint";
 
-/// Record a checkpoint's materialize command for the Materializer (ADR 0239
+/// Record a checkpoint's materialize command for the Materializer (ADR 0255
 /// §3b). It belongs to the Layer but to no Pod, so a Pod stop or replacement
 /// never drops it. One command per checkpoint: with `restart`, a repeated
 /// request or a counted failure reschedules the existing row after its backoff
@@ -1304,6 +1310,19 @@ pub(crate) async fn retire_warm(
 		return Ok(None);
 	};
 	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm(tx, row, &pod, &commands, now).await
+}
+
+/// Persist a Warm Pod's base-update decision and schedule or start its drain.
+pub(crate) async fn apply_warm_base_update(
+	tx: &mut Transaction,
+	row: TaskPod,
+	stop_at: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let before = pod_of(&row)?;
+	let (pod, commands) = before.schedule_warm_stop(stop_at, now);
 	store_warm(tx, row, &pod, &commands, now).await
 }
 

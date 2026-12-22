@@ -2,7 +2,7 @@
 //!
 //! Private to `snapshot` and blocking: every function here reads the spool
 //! with positioned I/O, so it runs only on the blocking pool through
-//! `offload` (ADR 0239 section 4, enforced by `scripts/static_checks.py
+//! `offload` (ADR 0255 section 4, enforced by `scripts/static_checks.py
 //! blocking-io`).
 use super::{Entry, Member, spool};
 use crate::{Error, Result};

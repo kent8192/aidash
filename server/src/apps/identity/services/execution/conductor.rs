@@ -15,6 +15,8 @@ pub(crate) mod plan;
 pub(crate) mod settlement;
 #[path = "conductor/stops.rs"]
 pub(crate) mod stops;
+#[path = "conductor/taint.rs"]
+pub(crate) mod taint;
 #[path = "conductor/teams.rs"]
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
@@ -59,11 +61,24 @@ pub(crate) struct Saved {
 	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
 	pub(super) state: topology::journal::State,
+	/// True while `card_effects` still holds deferred stop effects for this Subnode.
+	#[serde(skip)]
+	pub(super) pending_stop_effects: bool,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
 impl Saved {
+	pub(crate) fn is_stop_settled(&self) -> bool {
+		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
+	/// The number of the last event in this team's journal.
+	#[cfg(test)]
+	pub(crate) fn sequence(&self) -> u64 {
+		self.state.sequence
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations
@@ -168,10 +183,12 @@ pub(crate) async fn playbook_document(
 	)
 	.await
 	.map_err(|error| match error {
-		Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
-			"The Playbook {}@{} is not approved on this Node.",
-			reference.id, reference.version
-		)),
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::Invalid(format!(
+				"The Playbook {}@{} is not approved on this Node.",
+				reference.id, reference.version
+			))
+		}
 		error => error,
 	})?;
 	if entry.kind != aidash_domain::playbook::KIND {
@@ -268,6 +285,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 		})
 }
 
+impl Saved {
+	/// Every Item Task of this team, with the queue and item it works for.
+	pub(crate) fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		self.state.item_tasks()
+	}
+}
+
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
 	journal::read_cached(
 		&mut **access.tx,
@@ -359,7 +383,7 @@ async fn check_handoff_visibility(
 	let sender_thread_visible = view.decide(&source_thread, "thread.read").await?;
 	let visible = if sender_thread_visible {
 		match view.run_reads_visible(source.id).await {
-			Err(Error::Forbidden) => false,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 			other => other?,
 		}
 	} else {
@@ -368,7 +392,10 @@ async fn check_handoff_visibility(
 	if visible {
 		return Ok(());
 	}
-	if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(mark, Error::Forbidden) {
+	if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(
+		mark,
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+	) {
 		return Err(unavailable);
 	}
 	let block = view.read_block.take();
@@ -412,7 +439,7 @@ async fn memory_source(
 		MemoryCause::Thread(thread) => {
 			let visible = match access.thread(thread).await {
 				Ok(resource) => access.decide(&resource, "thread.read").await?,
-				Err(Error::Forbidden | Error::NotFound(_)) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 				Err(error) => return Err(error),
 			};
 			if visible {
@@ -468,6 +495,7 @@ async fn check(
 						| Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,
@@ -526,6 +554,7 @@ async fn check(
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => {
@@ -554,6 +583,7 @@ async fn check(
 						match e {
 							Error::TaskModel(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::Refused(_)
 							| Error::NotFound(_)
 							| Error::AuthorityRefused(_) => issue(
@@ -625,6 +655,7 @@ async fn check(
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
+							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,
@@ -841,6 +872,27 @@ pub(crate) async fn pin(
 }
 
 impl WorkerAuthority {
+	/// The Task Plan on `thread` and the work handed out without one, with what
+	/// has settled in them, under the same nested authority a `task_plan_read` of
+	/// this Run gets. The wake must reach the Conductor, so a read that takes too
+	/// long leaves the counts out; the Conductor then gets them from
+	/// `task_plan_read`.
+	pub(crate) async fn plan_wake(
+		&self,
+		thread: Uuid,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		let lease = self.access.write().await;
+		let mut access = Access::under_lease(&lease).await?;
+		let result = plan::wake_for_conductor(&mut access, thread).await;
+		match access.finish(result).await {
+			Err(Error::ReadTimeout(message)) => {
+				tracing::warn!(%thread, %message, "the wake goes without its settled counts");
+				Ok(None)
+			}
+			result => result,
+		}
+	}
+
 	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
 		let mut access = self.access.write().await;
 		Ok(plan::playbooks(&mut access, thread, true)
@@ -1336,6 +1388,12 @@ pub(super) async fn invoke(
 		));
 	}
 	if op == "goal_propose" {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &input).map_err(
+			|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			},
+		)?;
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
@@ -1414,6 +1472,7 @@ pub(super) async fn invoke(
 				goal: Some(goal.into()),
 				expected_revision: task.revision,
 				resume: false,
+				operation_id: None,
 			},
 		)
 		.await?;
@@ -1489,6 +1548,12 @@ pub(super) async fn invoke(
 			let unended = Box::pin(stops::stop_team(access, f, run, run.thread_id, reason)).await?;
 			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
 		}
+		aidash_domain::tool::conductor::BREAKER_RESUME => {
+			return resume_queue(access, run, &input, key).await;
+		}
+		op if aidash_domain::tool::conductor::DECISION_TOOLS.contains(&op) => {
+			return decide(access, f, run, op, input, key).await;
+		}
 		_ => {}
 	}
 	// An answer to a Node's question is not new work for the Thread's team.
@@ -1518,6 +1583,134 @@ pub(super) async fn invoke(
 		_ => TeamCall::Tool(op),
 	};
 	team_operation(access, f, run, &task, call, input, key).await
+}
+
+/// What only the live Conductor of the Root decides (ADR 0253). A repeated call
+/// answers with what the first one recorded.
+async fn decide(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	use aidash_domain::tool::conductor::{PILOT_DECIDE, TAINT_CONFIRM, TAINT_WAIVE};
+	if let Some(result) = crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&crate::registry::digest(&json!([run.id, op, input])),
+	)
+	.await?
+	{
+		return Ok(result);
+	}
+	let result = match op {
+		TAINT_CONFIRM => taint::confirm(access, &f.store, run, &input).await?,
+		TAINT_WAIVE => taint::waive(access, &f.store, run, &input).await?,
+		PILOT_DECIDE => work_queues::pilot::decide_as_conductor(access, f, run, &input).await?,
+		_ => return Err(Error::Invalid("unknown tool".into())),
+	};
+	record_receipt(access, run, op, &input, key, result).await
+}
+
+/// The team of `run`'s Card whose queue of this name the call with `key` means.
+/// Its own team and those its Task Plan started count. The name alone does not
+/// choose between two of them that still work: a repeated call goes to the team
+/// that answered it first, and any other call is refused with the teams that
+/// share the name.
+async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> Result<Saved> {
+	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+	if !roots.contains(&run.thread_id) {
+		roots.push(run.thread_id);
+	}
+	let mut found: Vec<(Uuid, Saved)> = Vec::new();
+	for root in roots {
+		let Some(state) = saved(access, root).await? else {
+			continue;
+		};
+		if !state.state.queues.contains_key(queue) {
+			continue;
+		}
+		if state.state.seen.contains_key(key) {
+			return Ok(state);
+		}
+		found.push((root, state));
+	}
+	let works = |state: &Saved| {
+		state.runtime.stopped.is_none()
+			&& state.state.stopped.is_none()
+			&& !state.state.queues[queue].state.stopped
+	};
+	if found.iter().any(|(_, state)| works(state)) {
+		found.retain(|(_, state)| works(state));
+	}
+	if found.len() > 1 {
+		let teams: Vec<String> = found
+			.iter()
+			.map(
+				|(team, state)| match state.state.queues[queue].state.breaker_hold() {
+					Some(_) => format!("{team} (held)"),
+					None => team.to_string(),
+				},
+			)
+			.collect();
+		return Err(Error::Conflict(format!(
+			"Several teams have a Work Queue {queue:?}: {}. The name does not say which one you mean, so nothing was resumed. A person can resume the right one on its Card.",
+			teams.join(", ")
+		)));
+	}
+	found
+		.pop()
+		.map(|(_, state)| state)
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
+}
+
+/// The state of `team`, which has to be a team of `run`'s Card with this queue.
+async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> Result<Saved> {
+	let own = team == run.thread_id
+		|| plan::subnode_threads(&mut **access.tx, run.thread_id)
+			.await?
+			.contains(&team);
+	let state = match own {
+		true => saved(access, team).await?,
+		false => None,
+	};
+	state
+		.filter(|state| state.state.queues.contains_key(queue))
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
+}
+
+/// The Conductor resumes a Breaker Hold on one of its Work Queues (#1849). It
+/// looks in its own team and in the teams its Task Plan started. A refusal, such
+/// as a third hold that waits for a person or a name that two teams share, returns
+/// as a result the Conductor reads rather than an error.
+async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+	let queue = input["queue"]
+		.as_str()
+		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
+	let key = format!("breaker-resume:{key}");
+	let refused = |reason: String| Ok(json!({"status":"refused","reason":reason}));
+	let mut state = match queue_team(access, run, queue, &key).await {
+		Ok(state) => state,
+		Err(Error::Conflict(reason)) => return refused(reason),
+		Err(err) => return Err(err),
+	};
+	match work_queues::resume_breaker(
+		&mut **access.tx,
+		&mut state,
+		queue,
+		aidash_domain::topology::journal::LiftBy::Agent,
+		key,
+	)
+	.await
+	{
+		Ok(summary) => Ok(json!({"status":"resumed","queue":summary})),
+		Err(Error::Conflict(reason)) => refused(reason),
+		Err(err) => Err(err),
+	}
 }
 
 async fn check_task_plan(

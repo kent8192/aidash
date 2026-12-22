@@ -282,6 +282,10 @@ impl BlobStore for MemoryBlobStore {
 			.remove(staged.handle());
 		Ok(())
 	}
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		// In-memory entries are verified on insert and never externally mutated.
+		true
+	}
 }
 
 #[cfg(test)]

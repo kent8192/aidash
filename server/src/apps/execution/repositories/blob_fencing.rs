@@ -1,4 +1,4 @@
-//! Blob I/O outside transactions (ADR 0239 §1).
+//! Blob I/O outside transactions (ADR 0255 §1).
 //!
 //! Collection deletes a blob's bytes in three steps so that no transaction is
 //! open during the object-store call: a short transaction commits a durable
@@ -212,7 +212,7 @@ pub(crate) fn same_generation(table: &'static str, generation: StorageGeneration
 /// which is gone from the store, to `repair`, a generation nothing used. The
 /// writer stores the bytes there after this commits and then calls
 /// [`replace_lost`]: whatever removed the object may still have a delete of
-/// `lost` under way (ADR 0239 §1a).
+/// `lost` under way (ADR 0255 §1a).
 pub(crate) async fn rebind_lost(
 	tx: &mut Transaction,
 	tenant: &str,
