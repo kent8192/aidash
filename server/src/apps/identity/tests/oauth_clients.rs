@@ -7,8 +7,10 @@ mod native_database;
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
 use aidash_application::{
+	Result as StoreResult,
 	oauth_clients::{Put, Service},
 	ports::oauth::ConnectionPolicy,
+	provider_credentials::Store,
 	tenant_secrets::Ownership,
 };
 use aidash_server::apps::identity::repositories::{
@@ -20,6 +22,55 @@ use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+/// The configured Store, whose client secret writes wait while a test holds `gate`.
+struct Gated {
+	store: Arc<dyn Store>,
+	gate: Arc<tokio::sync::Mutex<()>>,
+	writing: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl Store for Gated {
+	fn resource(&self, id: Uuid) -> String {
+		self.store.resource(id)
+	}
+	fn supports_oauth_client_secrets(&self) -> bool {
+		self.store.supports_oauth_client_secrets()
+	}
+	fn oauth_client_resource(&self, id: Uuid) -> String {
+		self.store.oauth_client_resource(id)
+	}
+	async fn create(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+		self.store.create(tenant, id).await
+	}
+	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+		self.store.create_oauth_client(tenant, id).await
+	}
+	async fn add_version(
+		&self,
+		tenant: &str,
+		resource: &str,
+		key: &secrecy::SecretString,
+	) -> StoreResult<String> {
+		let version = self.store.add_version(tenant, resource, key).await?;
+		self.writing.notify_one();
+		drop(self.gate.lock().await);
+		Ok(version)
+	}
+	async fn versions(&self, tenant: &str, resource: &str) -> StoreResult<Vec<String>> {
+		self.store.versions(tenant, resource).await
+	}
+	async fn disable(&self, tenant: &str, version: &str) -> StoreResult<()> {
+		self.store.disable(tenant, version).await
+	}
+	async fn destroy(&self, tenant: &str, version: &str) -> StoreResult<()> {
+		self.store.destroy(tenant, version).await
+	}
+	async fn delete(&self, tenant: &str, resource: &str) -> StoreResult<()> {
+		self.store.delete(tenant, resource).await
+	}
+}
 
 fn input(owner: Ownership, secret: Option<&str>) -> Put {
 	Put {
@@ -738,4 +789,117 @@ async fn scoped_client_manager_uses_the_stored_issuer_for_all_record_actions(
 		.await
 		.unwrap();
 	assert_eq!(payload.expose_secret(), "blocked-client-canary");
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[tokio::test]
+async fn a_client_secret_write_excludes_other_changes_and_needs_the_current_authority(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut f = endpoint.await;
+	endpoint_fixtures::tenant_scope(&f.runtime.store, "alpha").await;
+	let policy = |actions: &[&str]| {
+		json!({
+			"tenant":"alpha", "subjects":{"alice":{"kind":"user","roles":["member"]}},
+			"roles":{"member":{}}, "policies":[{"id":"use", "effect":"allow", "subjects":{"roles":["member"]}, "actions":actions, "resources":{"kinds":["secret"]}}]
+		})
+	};
+	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&["secret.use"])).await;
+	let store = personal_credentials::configure(&mut f.runtime).await;
+	let gate = Arc::new(tokio::sync::Mutex::new(()));
+	let writing = Arc::new(tokio::sync::Notify::new());
+	let credentials = f.runtime.store.provider_credentials.as_ref().unwrap();
+	f.runtime.store.provider_credentials = Some(Arc::new(
+		aidash_application::provider_credentials::Service {
+			repository: credentials.repository.clone(),
+			store: Arc::new(Gated {
+				store: store.clone(),
+				gate: gate.clone(),
+				writing: writing.clone(),
+			}),
+			validator: credentials.validator.clone(),
+			exchange: credentials.exchange.clone(),
+			fingerprint_key: credentials.fingerprint_key.clone(),
+			max_per_tenant: credentials.max_per_tenant,
+			supplied_keys: credentials.supplied_keys,
+		},
+	));
+	f.context.set_singleton(f.runtime.clone());
+	let token = aidash_server::authorization::Authorization {
+		pool: f.runtime.store.pool.clone(),
+	}
+	.issue_credential("alpha", "alice", 3600, "admin")
+	.await
+	.unwrap()
+	.token;
+	let client = reqwest::Client::new();
+	let url = format!("{}/api/tenants/alpha/oauth-clients", f.server.url);
+	let write = |id: Option<&str>, secret: &str, revision: i64| {
+		let target = id.map_or_else(|| url.clone(), |id| format!("{url}/{id}"));
+		client
+			.put(target)
+			.bearer_auth(&token)
+			.json(&json!({"owner":"me", "issuer":"https://auth.example.test", "client_id":"personal", "client_secret":secret, "expected_revision":revision}))
+			.send()
+	};
+	let created = write(None, "first-canary", 0).await.unwrap();
+	assert_eq!(created.status(), 200);
+	writing.notified().await;
+	let created: serde_json::Value = created.json().await.unwrap();
+	let id = created["id"].as_str().unwrap().to_owned();
+	let revision = created["revision"].as_i64().unwrap();
+	let resource = store.oauth_client_resource(id.parse().unwrap());
+
+	// While one change writes its secret, no other change reaches the client.
+	let held = gate.clone().lock_owned().await;
+	let rotation = tokio::spawn(write(Some(&id), "second-canary", revision));
+	writing.notified().await;
+	let refused = write(Some(&id), "third-canary", revision).await.unwrap();
+	assert_eq!(refused.status(), 409);
+	let deletion = client
+		.delete(format!("{url}/{id}"))
+		.bearer_auth(&token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(deletion.status(), 409);
+	drop(held);
+	let rotated = rotation.await.unwrap().unwrap();
+	assert_eq!(rotated.status(), 200);
+	let revision = rotated.json::<serde_json::Value>().await.unwrap()["revision"]
+		.as_i64()
+		.unwrap();
+	let service = personal_credentials::clients(&f.runtime);
+	let read = async || {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			service
+				.get(outside, "alpha", "alice", id.parse().unwrap())
+				.await
+		}))
+		.await
+		.unwrap()
+	};
+	let saved = read().await;
+	assert_eq!(
+		store.versions("alpha", &resource).await.unwrap(),
+		vec![saved.pinned_version.clone().unwrap()],
+		"the pinned version is the only one left"
+	);
+
+	// An authority that ends during the write no longer saves its secret.
+	let held = gate.clone().lock_owned().await;
+	let rotation = tokio::spawn(write(Some(&id), "fourth-canary", revision));
+	writing.notified().await;
+	endpoint_fixtures::replace_policy(&f.runtime.store, "alpha", policy(&["secret.manage"])).await;
+	drop(held);
+	assert_eq!(rotation.await.unwrap().unwrap().status(), 403);
+	let unchanged = read().await;
+	assert_eq!(unchanged.pinned_version, saved.pinned_version);
+	assert_eq!(unchanged.revision, revision);
+	assert_eq!(
+		store.versions("alpha", &resource).await.unwrap(),
+		vec![saved.pinned_version.unwrap()],
+		"the refused version is destroyed"
+	);
 }

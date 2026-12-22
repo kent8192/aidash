@@ -376,6 +376,13 @@ impl OutsideTx {
 		.await
 	}
 
+	/// Whether this owner may start another operation. It may not once an
+	/// operation ended without confirming its cleanup: then the outcome is
+	/// unknown and only a new owner may look at it.
+	pub fn is_usable(&self) -> bool {
+		self.poisoned.is_none()
+	}
+
 	/// Limit work on this token to `limit`, and keep the token usable after.
 	///
 	/// ```ignore

@@ -1,6 +1,6 @@
 //! HTTP authorization and composition for registered clients and scope ceilings.
 use super::super::{
-	repositories::oauth_clients::NativeRepository,
+	repositories::oauth_clients::{NativeRepository, ScopeWork, run_scope},
 	serializers::oauth_clients::{CeilingWrite, Write},
 };
 use crate::{
@@ -9,13 +9,14 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	oauth_clients::{Metadata, Put, ScopeCeiling, Service},
+	oauth_clients::{Metadata, Put, Repository, ScopeCeiling, Service},
 	tenant_secrets::Ownership,
 };
 use aidash_domain::identity::tenant_administration::{
 	COLLECTION, CONNECTION_SCOPES_UPDATE, SECRET_MANAGE, SECRET_USE,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
 use reinhardt::injectable;
 use serde_json::json;
 use std::sync::Arc;
@@ -39,6 +40,71 @@ pub(crate) fn service(store: &crate::store::Store) -> Service {
 			.as_ref()
 			.map(|credentials| credentials.store.clone()),
 	}
+}
+/// What the caller must still be allowed to do, checked in the transaction
+/// that acts on it.
+pub(crate) type Check =
+	Arc<dyn for<'a> Fn(&'a mut Access) -> BoxFuture<'a, Result<()>> + Send + Sync>;
+
+/// Runs every scope of the service under the caller's current authority. The
+/// Secret Store calls between them hold no transaction, so an Authority Change
+/// can commit there; then the next scope refuses.
+struct AuthorizedRepository {
+	store: crate::store::Store,
+	identity: crate::authorization::identity::SubjectIdentity,
+	check: Check,
+}
+impl Repository for AuthorizedRepository {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, aidash_application::Result<()>> {
+		Box::pin(async move {
+			if self.identity.tenant != tenant {
+				return Err(aidash_application::Error::Forbidden);
+			}
+			Access::scoped_boxed_exclusive(
+				outside,
+				&self.store,
+				&self.identity,
+				false,
+				move |access, _within| {
+					Box::pin(async move {
+						(self.check)(access).await?;
+						run_scope(access.tx.as_mut(), tenant, work)
+							.await
+							.map_err(Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
+	}
+}
+/// [`service`], bound to what `identity` may do.
+pub(crate) fn authorized_service(
+	store: &crate::store::Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	check: Check,
+) -> Service {
+	Service {
+		repository: Arc::new(AuthorizedRepository {
+			store: store.clone(),
+			identity: identity.clone(),
+			check,
+		}),
+		..service(store)
+	}
+}
+fn still_allowed(kind: &'static str, key: &str, action: &'static str) -> Check {
+	let key = key.to_owned();
+	Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
+		let resource = access.resource(kind, &key, json!({"name":key}));
+		Box::pin(async move { access.recheck(&resource, action).await })
+	})
 }
 fn subject<'a>(
 	actor: &'a Actor,
@@ -156,10 +222,11 @@ impl Management {
 		} else {
 			SECRET_MANAGE
 		};
-		let service = service(&self.runtime.store);
 		let identity = subject(&actor, &tenant)?;
 		let stored_issuer = if let Some(id) = id {
-			let row = service.get(outside, &tenant, &identity.subject, id).await?;
+			let row = service(&self.runtime.store)
+				.get(outside, &tenant, &identity.subject, id)
+				.await?;
 			if row.owner.as_deref() != input.owner.subject(&identity.subject) {
 				return Err(Error::NotFound("OAuth Client".into()));
 			}
@@ -219,7 +286,8 @@ impl Management {
 			}
 		})
 		.await?;
-		service
+		let check = still_allowed("secret", &stored_issuer, action);
+		authorized_service(&self.runtime.store, identity, check)
 			.put(
 				outside,
 				&tenant,
@@ -254,7 +322,8 @@ impl Management {
 		};
 		self.authorize(outside, &actor, &tenant, "secret", &row.issuer, &[action])
 			.await?;
-		service
+		let check = still_allowed("secret", &row.issuer, action);
+		authorized_service(&self.runtime.store, identity, check)
 			.delete(outside, &tenant, row.owner.as_deref(), id)
 			.await
 			.map_err(Into::into)
@@ -299,7 +368,8 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		service(&self.runtime.store)
+		let check = still_allowed("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.put_ceiling(
 				outside,
 				&tenant,
@@ -327,7 +397,8 @@ impl Management {
 			&[CONNECTION_SCOPES_UPDATE],
 		)
 		.await?;
-		service(&self.runtime.store)
+		let check = still_allowed("connection_scopes", &resource, CONNECTION_SCOPES_UPDATE);
+		authorized_service(&self.runtime.store, subject(&actor, &tenant)?, check)
 			.delete_ceiling(outside, &tenant, &resource)
 			.await
 			.map_err(Into::into)

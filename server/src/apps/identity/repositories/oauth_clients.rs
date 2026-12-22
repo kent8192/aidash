@@ -4,7 +4,7 @@ use super::super::models::oauth_clients::{
 };
 use aidash_application::{
 	Error, OutsideTx, Result,
-	oauth_clients::{Repository, Scope, ScopeCeiling},
+	oauth_clients::{CHANGE_LEASE_SECONDS, ChangeStart, Repository, Scope, ScopeCeiling},
 	outside_tx::Within,
 };
 use aidash_domain::oauth_connections::OAuthClient;
@@ -15,7 +15,10 @@ use reinhardt::{
 		backends::TransactionExecutor,
 		orm::{Model, execution::convert_values},
 	},
-	query::{Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr},
+	query::{
+		Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SimpleExpr, UpdateStatement,
+	},
 };
 use std::marker::PhantomData;
 
@@ -30,51 +33,124 @@ struct NativeScope<'a> {
 fn failed(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(error.into()).into()
 }
+/// What one scope of the application service does.
+pub(crate) type ScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
+
+/// Runs `work` in the caller's transaction, one scope per Tenant at a time.
+pub(crate) async fn run_scope(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	work: ScopeWork<'_>,
+) -> Result<()> {
+	let (sql, values) = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_advisory_xact_lock".into_iden(),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
+			)],
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?;
+	let mut scope = NativeScope {
+		tx,
+		tenant: tenant.to_owned(),
+	};
+	work(&mut scope, PhantomData).await
+}
+
+impl NativeRepository {
+	/// Reads one Tenant's clients as they are, without waiting for a writer.
+	pub(crate) async fn read_clients(&self, tenant: &str) -> Result<Vec<OAuthClient>> {
+		self.pool
+			.scoped(
+				&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
+				async |tx| {
+					let mut scope = NativeScope {
+						tx: tx.as_mut(),
+						tenant: tenant.to_owned(),
+					};
+					scope.clients().await.map_err(crate::Error::from)
+				},
+			)
+			.await
+			.map_err(Into::into)
+	}
+
+	pub(crate) async fn read_ceiling(
+		&self,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Option<ScopeCeiling>> {
+		self.pool
+			.scoped(
+				&aidash_application::tenancy::TenancyScope::tenant(tenant)?,
+				async |tx| {
+					let mut scope = NativeScope {
+						tx: tx.as_mut(),
+						tenant: tenant.to_owned(),
+					};
+					scope.ceiling(resource).await.map_err(crate::Error::from)
+				},
+			)
+			.await
+			.map_err(Into::into)
+	}
+}
+
 impl Repository for NativeRepository {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
 		tenant: &'o str,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: ScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>> {
-		let pool = &self.pool;
 		Box::pin(async move {
 			let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-			let tenant_owned = tenant.to_owned();
-			pool.scoped_boxed(outside, &scope, move |tx, _within| {
-				Box::pin(async move {
-					let (sql, values) = Query::select()
-						.expr(SimpleExpr::FunctionCall(
-							"pg_advisory_xact_lock".into_iden(),
-							vec![SimpleExpr::FunctionCall(
-								"hashtextextended".into_iden(),
-								vec![
-									Expr::value(tenant_owned.as_str()).into(),
-									Expr::value(554_002_i64).into(),
-								],
-							)],
-						))
-						.build(PostgresQueryBuilder);
-					tx.as_mut()
-						.execute(&sql, convert_values(values))
-						.await
-						.map_err(crate::Error::from)?;
-					let mut scope = NativeScope {
-						tx: tx.as_mut(),
-						tenant: tenant_owned,
-					};
-					work(&mut scope, PhantomData)
-						.await
-						.map_err(crate::Error::from)
+			self.pool
+				.scoped_boxed(outside, &scope, move |tx, _within| {
+					Box::pin(async move {
+						run_scope(tx.as_mut(), tenant, work)
+							.await
+							.map_err(crate::Error::from)
+					})
 				})
-			})
-			.await
-			.map_err(Into::into)
+				.await
+				.map_err(Into::into)
 		})
+	}
+}
+fn lease_end() -> SimpleExpr {
+	SimpleExpr::CustomWithExpr(
+		"clock_timestamp() + make_interval(secs => ?)".into(),
+		vec![Expr::value(CHANGE_LEASE_SECONDS as f64).into()],
+	)
+}
+impl NativeScope<'_> {
+	async fn stored(&mut self, id: uuid::Uuid) -> Result<ClientRecord> {
+		ClientRecord::objects()
+			.filter(ClientRecord::field_tenant().eq(&self.tenant))
+			.filter(ClientRecord::field_id().eq(id))
+			.all_with_executor(&mut *self.tx)
+			.await
+			.map_err(failed)?
+			.pop()
+			.ok_or_else(|| Error::NotFound("OAuth Client".into()))
+	}
+	/// Whether `update` found the row it asked for.
+	async fn changed(&mut self, update: &UpdateStatement) -> Result<bool> {
+		let (sql, values) = update.build(PostgresQueryBuilder);
+		Ok(self
+			.tx
+			.execute(&sql, convert_values(values))
+			.await
+			.map_err(crate::Error::from)?
+			.rows_affected
+			== 1)
 	}
 }
 #[async_trait]
@@ -94,7 +170,18 @@ impl Scope for NativeScope<'_> {
 		if row.tenant != self.tenant {
 			return Err(Error::Forbidden);
 		}
-		let record: ClientRecord = serde_json::from_value(serde_json::to_value(row)?)?;
+		let mut value = serde_json::to_value(row)?;
+		// The application does not see who holds the client. Keep it.
+		let stored = if new {
+			None
+		} else {
+			Some(self.stored(row.id).await?)
+		};
+		value["change_id"] = serde_json::to_value(stored.as_ref().and_then(|row| row.change_id))?;
+		value["change_until"] =
+			serde_json::to_value(stored.as_ref().and_then(|row| row.change_until))?;
+		value["retiring"] = stored.is_some_and(|row| row.retiring).into();
+		let record: ClientRecord = serde_json::from_value(value)?;
 		if new {
 			ClientRecord::objects()
 				.insert_with_executor(&mut *self.tx, &record)
@@ -114,6 +201,63 @@ impl Scope for NativeScope<'_> {
 			.await
 			.map_err(failed)?;
 		Ok(())
+	}
+	async fn begin_change(
+		&mut self,
+		id: uuid::Uuid,
+		change: uuid::Uuid,
+		retire: bool,
+	) -> Result<ChangeStart> {
+		let mut update = Query::update();
+		update
+			.table(Alias::new(ClientRecord::table_name()))
+			.value(Alias::new("change_id"), change)
+			.value_expr(Alias::new("change_until"), lease_end())
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.as_str())))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::cust(
+				"(change_until IS NULL OR change_until <= clock_timestamp())",
+			));
+		if retire {
+			update
+				.value(Alias::new("retiring"), true)
+				.value(Alias::new("pinned_version"), None::<String>);
+		} else {
+			update.and_where(Expr::col("retiring").eq(Expr::value(false)));
+		}
+		if self.changed(&update).await? {
+			return Ok(ChangeStart::Started);
+		}
+		Ok(if self.stored(id).await?.retiring && !retire {
+			ChangeStart::Retiring
+		} else {
+			ChangeStart::Busy
+		})
+	}
+	async fn extend_change(&mut self, id: uuid::Uuid, change: uuid::Uuid) -> Result<bool> {
+		let mut update = Query::update();
+		update
+			.table(Alias::new(ClientRecord::table_name()))
+			.value_expr(Alias::new("change_until"), lease_end())
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.as_str())))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("change_id").eq(Expr::value(change)))
+			.and_where(Expr::cust("change_until > clock_timestamp()"));
+		self.changed(&update).await
+	}
+	async fn end_change(&mut self, id: uuid::Uuid, change: uuid::Uuid) -> Result<()> {
+		let mut update = Query::update();
+		update
+			.table(Alias::new(ClientRecord::table_name()))
+			.value(Alias::new("change_id"), None::<uuid::Uuid>)
+			.value(
+				Alias::new("change_until"),
+				None::<chrono::DateTime<chrono::Utc>>,
+			)
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.as_str())))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("change_id").eq(Expr::value(change)));
+		self.changed(&update).await.map(drop)
 	}
 	async fn ceiling(&mut self, resource: &str) -> Result<Option<ScopeCeiling>> {
 		let row = CeilingRecord::objects()

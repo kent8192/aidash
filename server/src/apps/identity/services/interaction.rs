@@ -6,6 +6,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::OutsideTx;
+use futures_util::future::BoxFuture;
 use reinhardt::query::{Alias, Condition, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
@@ -683,68 +684,55 @@ async fn answer_request(
 				(SECRET_MANAGE, Ownership::Tenant)
 			};
 			let secret = Access::scoped(outside, &f.store, identity, async |access| {
-				if access
-					.snapshot
-					.bundle
-					.subjects
-					.get(&identity.subject)
-					.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-				{
-					return Err(Error::Forbidden);
-				}
-				let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if HumanRequestRecord::recipient(access.tx.as_mut(), id)
-					.await?
-					.is_some() || request.kind != aidash_domain::setting_requests::KIND
-				{
-					return Err(Error::Forbidden);
-				}
+				let request = client_secret_request(
+					access,
+					f.store.deployment.as_str(),
+					id,
+					&row.issuer,
+					action,
+					false,
+				)
+				.await?;
 				if request.response.is_some() {
 					return Err(Error::Conflict("Setting Request already answered.".into()));
 				}
-				let run = access.run_for_interaction(request.run_id).await?;
-				if request.thread_id != run.thread_id
-					|| !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
-					|| !run.is_local(f.store.deployment.as_str())
-				{
-					return Err(Error::Forbidden);
-				}
-				let human = access.human_resource(&request).await?;
-				access.require(&human, "human.read").await?;
-				access.require(&human, "human.answer").await?;
-				let resource = access.resource("secret", &row.issuer, json!({"name":row.issuer}));
-				access.require(&resource, action).await?;
 				let Some(Value::String(secret)) = value else {
 					return Err(Error::Invalid("Enter the client secret.".into()));
 				};
 				Ok(secret)
 			})
 			.await?;
-			service
-				.put_with_setting(
-					outside,
-					&identity.tenant,
-					&identity.subject,
-					Some(row.id),
-					aidash_application::oauth_clients::Put {
-						provider: row.provider,
-						owner,
-						issuer: row.issuer,
-						client_id: row.client_id,
-						client_secret: Some(secret.into()),
-						expected_revision: row.revision,
-					},
-					Some(id),
-				)
-				.await?;
-			Access::scoped(outside, &f.store, identity, async |access| {
-				HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
-					.await?
-					.ok_or(Error::Forbidden)
-			})
-			.await?
+			let deployment = f.store.deployment.to_string();
+			let issuer = row.issuer.clone();
+			let check: crate::apps::identity::services::oauth_clients::Check =
+				std::sync::Arc::new(move |access: &mut Access| -> BoxFuture<'_, Result<()>> {
+					let (deployment, issuer) = (deployment.clone(), issuer.clone());
+					Box::pin(async move {
+						client_secret_request(access, &deployment, id, &issuer, action, true)
+							.await
+							.map(drop)
+					})
+				});
+			crate::apps::identity::services::oauth_clients::authorized_service(
+				&f.store, identity, check,
+			)
+			.put_with_setting(
+				outside,
+				&identity.tenant,
+				&identity.subject,
+				Some(row.id),
+				aidash_application::oauth_clients::Put {
+					provider: row.provider,
+					owner,
+					issuer: row.issuer,
+					client_id: row.client_id,
+					client_secret: Some(secret.into()),
+					expected_revision: row.revision,
+				},
+				Some(id),
+			)
+			.await?;
+			answered_setting(outside, f, identity, id).await?
 		}
 		AnswerPlan::PutTenantSecret { name, hosts, value } => {
 			let service = f.store.tenant_secrets.as_ref().ok_or_else(|| {
@@ -761,16 +749,83 @@ async fn answer_request(
 				)
 				.await?;
 			// The Secret metadata, answer and wake event committed together.
-			Access::scoped(outside, &f.store, identity, async |access| {
-				HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
-					.await?
-					.ok_or(Error::Forbidden)
-			})
-			.await?
+			answered_setting(outside, f, identity, id).await?
 		}
 	};
 	f.notify.notify_waiters();
 	Ok(response)
+}
+
+/// The Setting Request `id`, if the caller may still answer it with the secret
+/// of the OAuth Client registered for `issuer`. `again` repeats a check that an
+/// earlier transaction already recorded.
+async fn client_secret_request(
+	access: &mut Access,
+	deployment: &str,
+	id: Uuid,
+	issuer: &str,
+	action: &str,
+	again: bool,
+) -> Result<HumanRequest> {
+	if access
+		.snapshot
+		.bundle
+		.subjects
+		.get(&access.identity.subject)
+		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
+	{
+		return Err(Error::Forbidden);
+	}
+	let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if HumanRequestRecord::recipient(access.tx.as_mut(), id)
+		.await?
+		.is_some()
+		|| request.kind != aidash_domain::setting_requests::KIND
+	{
+		return Err(Error::Forbidden);
+	}
+	let run = access.run_for_interaction(request.run_id).await?;
+	if request.thread_id != run.thread_id
+		|| !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
+		|| !run.is_local(deployment)
+	{
+		return Err(Error::Forbidden);
+	}
+	let human = access.human_resource(&request).await?;
+	let secret = access.resource("secret", issuer, json!({"name":issuer}));
+	for (resource, action) in [
+		(&human, "human.read"),
+		(&human, "human.answer"),
+		(&secret, action),
+	] {
+		if again {
+			access.recheck(resource, action).await?;
+		} else {
+			access.require(resource, action).await?;
+		}
+	}
+	Ok(request)
+}
+
+/// The Setting Request that the caller just answered, as far as the caller may
+/// still read it.
+async fn answered_setting(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	id: Uuid,
+) -> Result<HumanRequest> {
+	Access::scoped(outside, &f.store, identity, async |access| {
+		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let resource = access.human_resource(&request).await?;
+		access.recheck(&resource, "human.read").await?;
+		Ok(request)
+	})
+	.await
 }
 
 async fn answer_setting_plan(

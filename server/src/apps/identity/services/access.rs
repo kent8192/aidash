@@ -2006,6 +2006,15 @@ impl Access {
 		result
 	}
 
+	/// Requires again, in the transaction that acts on it, what an earlier one
+	/// allowed and recorded. Only a refusal is recorded anew.
+	pub(crate) async fn recheck(&mut self, resource: &Resource, action: &str) -> Result<()> {
+		if self.decide_hint(resource, action).await? {
+			return Ok(());
+		}
+		self.require(resource, action).await
+	}
+
 	async fn require_live_subjects(&mut self) -> Result<()> {
 		for subject in &self.subjects {
 			// Unknown subjects reach evaluation so their denial is audited.
