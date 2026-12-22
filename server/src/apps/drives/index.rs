@@ -865,7 +865,9 @@ impl Embedding<'_> {
 					// Commit the paid dispatch row before opening the policy
 					// lease so this task never holds two transactions.
 					dispatch.begin().await?;
-					let Some(vector) =
+					let mut sending = false;
+					let mut vector = None;
+					let ended =
 						consent::with_requester(outside, store, request, async |access, node| {
 							if Some(node.as_str()) != expected_node {
 								return Err(Error::Conflict("Drive moved before dispatch".into()));
@@ -873,20 +875,29 @@ impl Embedding<'_> {
 							// The policy lease stays open for this single send via the
 							// narrow ADR 0224 exception token (#1908), which cannot
 							// issue `OutsideTx` or cover a second send.
-							crate::database::provider_io::with_drive_personal_index_send(
-								access,
-								async |token| prepared.send_once_for_drive_index(token, None).await,
-							)
-							.await
-							.map(|reply| reply.vector)
-							.map_err(Error::from)
+							sending = true;
+							let reply =
+								crate::database::provider_io::with_drive_personal_index_send(
+									access,
+									async |token| {
+										prepared.send_once_for_drive_index(token, None).await
+									},
+								)
+								.await?;
+							vector = Some(reply.vector);
+							Ok(())
 						})
-						.await?
-					else {
-						return Err(aidash_application::Error::Forbidden);
-					};
-					dispatch.received(&vector).await?;
-					Ok(vector)
+						.await;
+					if !sending && let Err(error) = dispatch.withdraw().await {
+						// The attempt stays uncertain, and a person decides.
+						tracing::warn!(%error, "an unsent Drive embedding stays charged");
+					}
+					// Keep a paid vector even if the lease could not end.
+					if let Some(vector) = &vector {
+						dispatch.received(vector).await?;
+					}
+					ended?;
+					vector.ok_or(aidash_application::Error::Forbidden)
 				} else {
 					transport.embedding.dispatch = Some(dispatch);
 					transport

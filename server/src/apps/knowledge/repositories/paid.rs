@@ -29,14 +29,11 @@ use reinhardt::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, PoisonError};
 use uuid::Uuid;
 
 mod admission;
-use admission::admit;
+use admission::{Admitted, admit};
 
 const TABLE: &str = "embedding_attempts";
 pub(crate) type Dispatch = Arc<dyn EmbeddingDispatch>;
@@ -302,10 +299,14 @@ struct DispatchAttempt {
 	build: Build,
 	portion: Portion,
 	id: Uuid,
-	dispatched: AtomicBool,
+	/// Set while this attempt may have reached the provider.
+	admitted: Mutex<Option<Admitted>>,
 }
 
 impl DispatchAttempt {
+	fn admitted(&self) -> std::sync::MutexGuard<'_, Option<Admitted>> {
+		self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
+	}
 	async fn finish(&self, vector: Option<&[f32]>) -> Result<()> {
 		self.pool
 			.atomic(&TenancyScope::tenant(&self.tenant)?, async |tx| {
@@ -368,16 +369,28 @@ impl EmbeddingDispatch for DispatchAttempt {
 				let admitted = admit(tx, self).await?;
 				// A slow budget write must roll back the charge, approval and
 				// sending row together. A refusal can persist a consent prompt.
-				if admitted && start.elapsed() >= std::time::Duration::from_secs(30) {
+				if admitted.is_some() && start.elapsed() >= std::time::Duration::from_secs(30) {
 					return Err(changed());
 				}
 				Ok(admitted)
 			})
 			.await?;
-		if !admitted {
+		if admitted.is_none() {
 			return Err(changed().into());
 		}
-		self.dispatched.store(true, Ordering::Release);
+		*self.admitted() = admitted;
+		Ok(())
+	}
+	async fn withdraw(&self) -> aidash_application::Result<()> {
+		let Some(admitted) = self.admitted().clone() else {
+			return Ok(());
+		};
+		self.pool
+			.atomic(&TenancyScope::tenant(&self.tenant)?, async |tx| {
+				admission::withdraw(tx, self, &admitted).await
+			})
+			.await?;
+		*self.admitted() = None;
 		Ok(())
 	}
 	async fn received(&self, vector: &[f32]) -> aidash_application::Result<()> {
@@ -492,10 +505,11 @@ where
 		build,
 		portion,
 		id: Uuid::new_v4(),
-		dispatched: AtomicBool::new(false),
+		admitted: Mutex::new(None),
 	});
 	let result = invoke(send.clone()).await;
-	if result.is_err() && send.dispatched.load(Ordering::Acquire) {
+	let dispatched = send.admitted().is_some();
+	if result.is_err() && dispatched {
 		send.finish(None).await?;
 	}
 	result

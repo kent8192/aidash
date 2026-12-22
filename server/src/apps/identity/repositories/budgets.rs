@@ -381,6 +381,22 @@ pub(crate) async fn record_spend(
 	record_charge(tx, &charge, cost, now).await
 }
 
+/// The ledger row that a call charged as `charge` at `now` belongs to.
+fn spend_key(charge: &Charge, now: DateTime<Utc>) -> [(&'static str, Expr); 5] {
+	let day = now
+		.date_naive()
+		.and_hms_opt(0, 0, 0)
+		.expect("midnight")
+		.and_utc();
+	[
+		("tenant", Expr::value(charge.tenant.clone())),
+		("day", Expr::value(day)),
+		("node", Expr::value(charge.node.clone())),
+		("root_subject", Expr::value(charge.root_subject.clone())),
+		("duty_id", Expr::value(charge.duty)),
+	]
+}
+
 /// Adds one model call charged as `charge` to the ledger.
 pub(crate) async fn record_charge(
 	tx: &mut dyn TransactionExecutor,
@@ -388,18 +404,7 @@ pub(crate) async fn record_charge(
 	cost: Option<i64>,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let day = now
-		.date_naive()
-		.and_hms_opt(0, 0, 0)
-		.expect("midnight")
-		.and_utc();
-	let key = [
-		("tenant", Expr::value(charge.tenant.clone())),
-		("day", Expr::value(day)),
-		("node", Expr::value(charge.node.clone())),
-		("root_subject", Expr::value(charge.root_subject.clone())),
-		("duty_id", Expr::value(charge.duty)),
-	];
+	let key = spend_key(charge, now);
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("budget_spend"))
@@ -456,6 +461,27 @@ pub(crate) async fn record_charge(
 	}
 	native::query(&update.to_string(PostgresQueryBuilder))
 		.execute(&mut *tx)
+		.await?;
+	Ok(())
+}
+
+/// Takes back an unpriced call that [`record_charge`] added at `now` and that
+/// was then not made.
+pub(crate) async fn withdraw_charge(
+	tx: &mut dyn TransactionExecutor,
+	charge: &Charge,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let mut update = Query::update();
+	update.table(Alias::new("budget_spend")).value_expr(
+		Alias::new("unpriced_calls"),
+		Expr::col("unpriced_calls").sub(Expr::value(1_i64)),
+	);
+	for (column, value) in spend_key(charge, now) {
+		update.and_where(Expr::col(column).eq(value));
+	}
+	native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(tx)
 		.await?;
 	Ok(())
 }

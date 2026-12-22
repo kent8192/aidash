@@ -51,6 +51,9 @@ pub trait SemanticEmbeddingScope: Send {
 pub trait EmbeddingDispatch: Send + Sync {
 	/// Commit a single dispatch before the first byte can leave the process.
 	async fn begin(&self) -> Result<()>;
+	/// Undo [`Self::begin`] for a dispatch that was refused before it was sent.
+	/// Its charge, and the approval it spent, count as never used.
+	async fn withdraw(&self) -> Result<()>;
 	/// Persist the validated receipt even if subsequent settlement fails.
 	async fn received(&self, vector: &[f32]) -> Result<()>;
 }

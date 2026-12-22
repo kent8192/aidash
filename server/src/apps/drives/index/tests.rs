@@ -701,6 +701,31 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	));
 	assert_eq!(f.records("embedding_attempts").await.len(), 2);
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+
+	// A dispatch refused before it was sent spends neither budget nor consent.
+	f.answer("alice", request.id, second, paid::Decision::Approve)
+		.await
+		.unwrap();
+	let before = f.records("embedding_attempts").await;
+	let refused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|dispatch| async move {
+			dispatch.begin().await?;
+			dispatch.withdraw().await?;
+			Err(aidash_application::Error::Forbidden)
+		},
+	)
+	.await;
+	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	let after = f.records("embedding_attempts").await;
+	assert_eq!(after.len(), before.len());
+	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+	race().await;
+	assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
 #[rstest::rstest]

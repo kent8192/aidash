@@ -289,18 +289,79 @@ async fn insert(
 	Ok(())
 }
 
-/// A false return commits a new prompt without dispatch. An approval is spent
+/// What an admission changed, so that [`withdraw`] can undo it.
+#[derive(Clone)]
+pub(super) struct Admitted {
+	charge: budgets::Charge,
+	at: chrono::DateTime<Utc>,
+	/// The attempt this one replaced as the portion's latest.
+	replaced: Option<Uuid>,
+	approval: Option<Uuid>,
+}
+
+/// Nothing was sent: remove the attempt and give back its charge, its approval
+/// and the place of the attempt before it. Fails if the attempt was reported
+/// or decided in the meantime, and it then stays an uncertain one.
+pub(super) async fn withdraw(
+	tx: &mut dyn TransactionExecutor,
+	send: &DispatchAttempt,
+	admitted: &Admitted,
+) -> Result<()> {
+	let tenant = send.tenant.as_str();
+	let key = send.portion.key.as_str();
+	lock_portion(tx, tenant, key, true).await?;
+	let removed = Query::delete()
+		.from_table(Alias::new(TABLE))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(send.id)))
+		.and_where(Expr::col("state").eq("sending"))
+		.to_string(PostgresQueryBuilder);
+	if native::query(&removed)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(changed());
+	}
+	// Another build may already ask whether to repeat this attempt.
+	let prompts = Query::update()
+		.table(Alias::new(TABLE))
+		.value_expr(Alias::new("state"), Expr::value("reconciled"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("portion").eq(key))
+		.and_where(Expr::col("origin").eq(Expr::value(send.id)))
+		.and_where(Expr::col("state").is_in(["uncertain", "approved"]))
+		.to_string(PostgresQueryBuilder);
+	native::query(&prompts).execute(&mut *tx).await?;
+	for (id, column, value) in [
+		(admitted.replaced, "head", Expr::value(true)),
+		(admitted.approval, "state", Expr::value("approved")),
+	] {
+		let Some(id) = id else { continue };
+		let restored = Query::update()
+			.table(Alias::new(TABLE))
+			.value_expr(Alias::new(column), value)
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		native::query(&restored).execute(&mut *tx).await?;
+	}
+	budgets::withdraw_charge(tx, &admitted.charge, admitted.at).await
+}
+
+/// No admission commits a new prompt without dispatch. An approval is spent
 /// in the same transaction that creates its one successor, before HTTP I/O.
 pub(super) async fn admit(
 	tx: &mut dyn TransactionExecutor,
 	send: &DispatchAttempt,
-) -> Result<bool> {
+) -> Result<Option<Admitted>> {
 	let tenant = send.tenant.as_str();
 	let portion = &send.portion;
 	let charge = fence(tx, send).await?;
 	lock_portion(tx, tenant, &portion.key, false).await?;
 	if saved(tx, tenant, &portion.key).await?.is_some() {
-		return Ok(false);
+		return Ok(None);
 	}
 	let sql = attempts(tenant)
 		.columns(["id", "state"].map(Alias::new))
@@ -309,11 +370,12 @@ pub(super) async fn admit(
 		.and_where(Expr::col("head").eq(true))
 		.to_string(PostgresQueryBuilder);
 	let mut approval = None;
+	let mut replaced = None;
 	if let Some(row) = native::query(&sql).fetch_optional(&mut *tx).await? {
 		let head: Uuid = row.try_get("id")?;
 		let state: String = row.try_get("state")?;
 		if state == "sending" && !row.try_get::<bool>("decidable")? {
-			return Ok(false);
+			return Ok(None);
 		}
 		if !matches!(state.as_str(), "saved" | "reconciled") {
 			let sql = attempts(tenant)
@@ -331,7 +393,7 @@ pub(super) async fn admit(
 				// This build has no consent for the current physical attempt.
 				// Never disclose the prior build, requester, source or decision.
 				insert(tx, send, head, None).await?;
-				return Ok(false);
+				return Ok(None);
 			};
 			let sql = Query::update()
 				.table(Alias::new(TABLE))
@@ -352,6 +414,7 @@ pub(super) async fn admit(
 			.and_where(Expr::col("id").eq(Expr::value(head)))
 			.to_string(PostgresQueryBuilder);
 		native::query(&sql).execute(&mut *tx).await?;
+		replaced = Some(head);
 	}
 	let now = Utc::now();
 	let (gate, _) = budgets::gate_for(tx, &charge, now).await?;
@@ -366,5 +429,10 @@ pub(super) async fn admit(
 		let (claim, _) = input.owner.as_ref().ok_or_else(changed)?;
 		claim.require(tx, false).await?;
 	}
-	Ok(true)
+	Ok(Some(Admitted {
+		charge,
+		at: now,
+		replaced,
+		approval,
+	}))
 }
