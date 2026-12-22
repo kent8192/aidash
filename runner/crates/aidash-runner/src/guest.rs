@@ -1,5 +1,4 @@
 //! Session ownership stays in the command journal. Only the guest runs Python.
-use crate::canonical::request_identity;
 use crate::{
 	Controller, Reply, bad,
 	execution_pod::{allocation, pod_name},
@@ -7,6 +6,7 @@ use crate::{
 	kube_transport::{Exec, Outcome},
 	refusal, unavailable,
 };
+use aidash_runner_proof::request_identity;
 use aidash_runner_protocol::ExecutionPodErrorCode as Code;
 use axum::{body::Bytes, http::StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};

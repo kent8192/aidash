@@ -124,7 +124,7 @@ export function ChannelRequests({
         return item.request.kind === "APPROVAL_REQUIRED" ? (
           <article className={frame} key={`${item.node}:${item.request.id}`}>
             {kicker}
-            <h3 className="mt-1.5 text-sm font-semibold leading-snug text-foreground">
+            <h3 className="mt-1.5 whitespace-pre-wrap text-sm font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">
               {elicitationMessage(item.request)}
             </h3>
             {meta}

@@ -223,6 +223,7 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		item: item.clone(),
 		task,
 		budget_refused: false,
+		thread: None,
 	};
 	state
 		.change_in(&store, &mut *tx, dispatch(task.id), "first".into())
@@ -276,8 +277,8 @@ async fn retry_failed_item(database: DatabaseFixture) {
 	let attempt = state.state.current_attempt("pages", &item).unwrap();
 	assert_eq!((attempt.item_task, attempt.attempt), (replacement, 2));
 	assert_ne!(
-		item_task_key("k", "pages", &item, 1, 0),
-		item_task_key("k", "pages", &item, 2, 0)
+		item_task_key("k", "pages", &item, 1, 0, None),
+		item_task_key("k", "pages", &item, 2, 0, None)
 	);
 }
 
@@ -483,6 +484,7 @@ async fn exercise_queue(database: DatabaseFixture) {
 			}),
 			playbooks: interaction::StartPlaybooks::Design,
 			scratch_space_id: None,
+			share_intended: false,
 		},
 	))
 	.await

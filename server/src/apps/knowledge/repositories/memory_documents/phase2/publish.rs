@@ -20,7 +20,9 @@ pub(super) async fn lock(tx: &mut Tx, job: &Job, path: &str) -> Result<()> {
 }
 
 async fn matches_revision(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
-	matches_revision_lock(tx, d, expected_revision, LockType::Update).await
+	// No key column changes. Readers hold a key share lock on the row, and must
+	// not turn two writers that both read it into a deadlock.
+	matches_revision_lock(tx, d, expected_revision, LockType::NoKeyUpdate).await
 }
 async fn matches_revision_share(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
 	matches_revision_lock(tx, d, expected_revision, LockType::Share).await
@@ -175,6 +177,10 @@ pub(super) async fn commit(
 			if d.revoked {
 				if d.metadata.0["rebuild"] == true {
 					d.metadata.0["rebuild"] = json!(false);
+					// The rebuilt topic holds them from now on.
+					if let Some(meta) = d.metadata.0.as_object_mut() {
+						meta.remove("edits");
+					}
 					save_locked(tx, &d).await?;
 				}
 			} else if d.doc_kind == "episode" {
@@ -207,8 +213,23 @@ pub(super) async fn commit(
 		let paths = synthesis::attach_part_links(&job.path, &mut pages)?;
 		let split = pages.len() > 1;
 		let nodes_vec: Vec<String> = input.contributing_nodes.iter().cloned().collect();
-		for (i, page) in pages.into_iter().enumerate() {
+		for (i, mut page) in pages.into_iter().enumerate() {
 			let path = &paths[i];
+			// This part repeats the topic's title and summary, so it also
+			// inherits their sources. Withdrawing one of them must reach it.
+			page.sources.extend(&input.title_sources);
+			let confirmed = input
+				.verified_summary
+				.as_ref()
+				.map(|(_, text, from)| (text, from));
+			let plain = input.summary.as_ref().or(input.topic_summary.as_ref());
+			let summary = match confirmed.or(plain.map(|(text, from)| (text, from))) {
+				Some((summary, sources)) => {
+					page.sources.extend(sources);
+					Some(summary.clone())
+				}
+				None => excerpt_from_body(&page.body),
+			};
 			let mut doc = next(
 				job,
 				&mut current,
@@ -223,13 +244,8 @@ pub(super) async fn commit(
 				obj.remove("redirects");
 			}
 			doc.metadata.0["edits"] = json!(page.edits);
+			doc.metadata.0["confirmed"] = json!(page.confirmed);
 			doc.metadata.0["independent_evidence"] = json!(page.evidence);
-			let summary = input
-				.verified_summary
-				.as_deref()
-				.or(input.summary.as_deref())
-				.and_then(sanitize_summary)
-				.or_else(|| excerpt_from_body(&page.body));
 			if let Some(summary) = summary {
 				doc.metadata.0["summary"] = json!(summary);
 			}
@@ -252,7 +268,7 @@ pub(super) async fn commit(
 				doc.maturity = json!(initial_maturity).as_str().unwrap().into();
 				// Host-only Verified comes strictly from this Tenant document's
 				// own confirmed memory_amendments, never from Dreaming or Nodes.
-				let verification = if page.confirmed {
+				let verification = if !page.confirmed.is_empty() {
 					aidash_domain::memory::Verification::Verified
 				} else {
 					assessment.verification
@@ -314,11 +330,21 @@ pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
 		.await?;
 	let mut links = vec![];
 	let mut current = BTreeMap::new();
-	for doc in documents(tx, &job.tenant, ids).await? {
+	let docs = documents(tx, &job.tenant, ids).await?;
+	let topics: BTreeSet<String> = docs
+		.iter()
+		.filter(|doc| doc.doc_kind == "topic")
+		.map(|doc| doc.virtual_path.clone())
+		.collect();
+	for doc in docs {
 		if doc.doc_kind == "topic" {
 			// Only list canonical Part 1 entries in INDEX.md; sibling overflow
 			// parts (`*-part2.md`) are navigated from Part 1's `[Next part]` link.
-			if doc.virtual_path != root(&doc) {
+			// A topic split by an earlier release keeps its `parts/<hash>-1.md`
+			// row until the sweep has rebuilt it at its own path.
+			let legacy_first =
+				!topics.contains(&root(&doc)) && legacy_part(&doc.virtual_path) == Some("1");
+			if !is_canonical(&doc) && !legacy_first {
 				continue;
 			}
 			let refs = sources(tx, &doc).await?;

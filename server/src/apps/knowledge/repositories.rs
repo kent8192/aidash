@@ -73,5 +73,7 @@ pub(crate) mod learning;
 pub(crate) mod recovery;
 pub(crate) mod unit_origins;
 
+pub(crate) mod memory_edit;
+
 #[cfg(test)]
 mod contention;

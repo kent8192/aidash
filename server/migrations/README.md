@@ -1566,3 +1566,18 @@ Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
 privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
 Apply before starting the new binary. Old cache entries expire under their
 old keys. Roll the binaries back before dropping the function.
+
+`registry/0132_accepted_inputs_query_policy` replaces
+`public.aidash_source_declaration_is_valid(jsonb,text)` so a Context Source
+declaration must name the `accepted-inputs-first@1` Query Policy (ADR 0249,
+#2135). The upgrade refuses (SQLSTATE `55000`) while a stored definition or a Run
+Binding snapshot uses the retired `task-inputs@1`, either by name or because its
+declaration omits `query`, which meant the same. A published package never
+blocks it: its row is immutable history, and installation refuses one that names
+the retired policy and pins the current one where a package names none.
+Snapshots of the built-in Memory are
+exempt, because Rust still recognizes the bytes of the release that admitted
+those Runs. No stored bytes are rewritten. A definition without a
+`context_source` declares no policy and does not block the upgrade; its adapter
+uses the query order of the running release.
+Reverse migration restores the 0045 body.

@@ -241,7 +241,7 @@ pub(crate) async fn start_auxiliary(
 		model_id: model.id.clone(),
 		model_version: model.version.clone(),
 		projection_version: request.context.projection_version().number(),
-		harness_contract: aidash_domain::harness_contract::HarnessContract::default().number(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted().number(),
 		upstream_model: config.model_id.clone(),
 		requested_route: config
 			.provider_route

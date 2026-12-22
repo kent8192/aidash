@@ -162,7 +162,7 @@ fn golden_bytes_and_proofs() {
 		assert_eq!(request_wire(&case["request"]), case["wire"]);
 	}
 	// Digests and HMAC proofs over these bytes are checked where they are
-	// computed, in aidash-application (ADR 0236 limits this crate's dependencies).
+	// computed, in aidash-runner-proof (ADR 0236 limits this crate's dependencies).
 	for case in vectors["proofs"].as_array().unwrap() {
 		assert_eq!(receipt_wire(&case["result"]), case["wire"]);
 	}

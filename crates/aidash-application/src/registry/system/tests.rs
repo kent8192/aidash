@@ -13,6 +13,8 @@ use aidash_domain::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+mod latest_policies;
+
 const NODE: &str = "aidash://local";
 
 /// SHA-256 of the serialized Entries built by ea1b2a69ef, using the same

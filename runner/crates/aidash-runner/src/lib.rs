@@ -1,5 +1,4 @@
 //! Runner control HTTP boundary. Controllers own admission, journals and operation lifetimes.
-pub mod canonical;
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
@@ -31,6 +30,7 @@ pub struct Handshake {
 	pub acp: AcpManifest,
 }
 
+#[derive(Debug)]
 pub struct Failure(pub StatusCode, pub Box<Refusal>);
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {
@@ -130,13 +130,9 @@ fn routes(p: Plane) -> Router {
 	] {
 		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(16 << 20)));
 	}
-	app.route(
-		"/v2/document-jobs",
-		post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
-	)
-	.fallback(|| async { StatusCode::NOT_FOUND })
-	.layer(axum::middleware::from_fn(boundary))
-	.with_state(p)
+	app.fallback(|| async { StatusCode::NOT_FOUND })
+		.layer(axum::middleware::from_fn(boundary))
+		.with_state(p)
 }
 
 async fn boundary(req: Request, next: axum::middleware::Next) -> Response {

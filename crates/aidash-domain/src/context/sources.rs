@@ -116,12 +116,9 @@ pub struct RetrievalScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalKey {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub query_policy: Option<super::source::QueryPolicy>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub input_digest: Option<String>,
-
 	pub run_id: Uuid,
+	pub query_policy: super::source::QueryPolicy,
+	pub input_digest: String,
 	pub query_digest: String,
 	pub inputs: Vec<InputRead>,
 	pub budget: usize,
@@ -131,17 +128,17 @@ pub struct RetrievalKey {
 impl RetrievalKey {
 	pub fn new(
 		run_id: Uuid,
-		task: &crate::Task,
+		query: &super::source::QueryMaterial,
 		inputs: Vec<InputRead>,
 		budget: usize,
 		binding_digest: String,
 		scope: RetrievalScope,
 	) -> Self {
 		Self {
-			query_policy: None,
-			input_digest: None,
 			run_id,
-			query_digest: digest(&json!({"title":task.title,"description":task.description})),
+			query_policy: query.policy,
+			input_digest: query.input_digest.clone(),
+			query_digest: query.query_digest.clone(),
 			inputs,
 			budget,
 			binding_digest,
@@ -149,14 +146,6 @@ impl RetrievalKey {
 		}
 	}
 
-	pub fn with_query_material(mut self, query: &super::source::QueryMaterial) -> Self {
-		if query.policy != super::source::QueryPolicy::TaskInputsV1 {
-			self.query_policy = Some(query.policy);
-			self.input_digest = Some(query.input_digest.clone());
-			self.query_digest = query.query_digest.clone();
-		}
-		self
-	}
 	pub fn digest(&self) -> String {
 		digest(&json!(self))
 	}
@@ -171,6 +160,7 @@ pub fn semantic_retrieval_budget(window: usize) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::context::source::{MAX_SOURCE_BYTES, QueryMaterial};
 	use serde_json::json;
 	#[test]
 	fn durable_roundtrip_recovers_only_the_same_inference_and_binding_graph() {
@@ -271,7 +261,15 @@ mod tests {
 	#[test]
 	fn retrieval_key_changes_with_every_component_but_not_with_task_progress() {
 		let key = |task: &crate::Task, budget, scope| {
-			RetrievalKey::new(Uuid::nil(), task, vec![], budget, "bindings".into(), scope).digest()
+			RetrievalKey::new(
+				Uuid::nil(),
+				&QueryMaterial::for_task(task, &[], MAX_SOURCE_BYTES),
+				vec![],
+				budget,
+				"bindings".into(),
+				scope,
+			)
+			.digest()
 		};
 		let base = key(&task(), 100, scope());
 		let mut progressed = task();
@@ -295,7 +293,7 @@ mod tests {
 		}
 		let other_run = RetrievalKey::new(
 			Uuid::from_u128(1),
-			&task(),
+			&QueryMaterial::for_task(&task(), &[], MAX_SOURCE_BYTES),
 			vec![],
 			100,
 			"bindings".into(),

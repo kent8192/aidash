@@ -113,7 +113,7 @@ impl ControlPlane for Controller {
 			return Err(Failure(
 				axum::http::StatusCode::CONFLICT,
 				Box::new(Refusal {
-					code: aidash_runner_protocol::error::ExecutionPodErrorCode::StaleGeneration,
+					code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
 					message: "placement retired".into(),
 					detail: None,
 				}),
@@ -173,6 +173,11 @@ async fn limits_and_trace() {
 	let (addr, _) = start(Auth::Loopback).await;
 	for (route, size) in [
 		("POST /v3/external-agent-jobs", (2 << 20) + 1024),
+		("POST /v2/document-jobs", 6 << 20),
+		(
+			"POST /v2/journal-eval/sessions/00000000-0000-0000-0000-000000000000/query",
+			6 << 20,
+		),
 		("POST /v2/mcp/call", 6 << 20),
 		("POST /v3/tasks/t/browser/call", 6 << 20),
 		("PATCH /v2/base/chunk", 16 << 20),

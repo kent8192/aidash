@@ -2587,6 +2587,26 @@ impl WorkerAuthority {
 		access.finish(result).await
 	}
 
+	pub(crate) async fn memory_amend(
+		&self,
+		store: &Store,
+		run: &Run,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let mut access = access_for_run(store, &run.metadata(), true)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let result = async {
+			memory_run_check(&mut access, &run.metadata()).await?;
+			access
+				.ensure_thread_writable(run.thread_id, "memory.write")
+				.await?;
+			crate::apps::knowledge::services::memory_edit::local(store, &mut access, run, edit)
+				.await
+		}
+		.await;
+		access.finish(result).await
+	}
 	pub async fn memory_mutate(
 		&self,
 		store: &Store,
@@ -2632,6 +2652,15 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
 			let result = crate::semantic::native_memory::run_recall(
@@ -2669,13 +2698,12 @@ impl WorkerAuthority {
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let tenant = access.identity.tenant.clone();
-			let switches = crate::apps::identity::repositories::execution_settings::get(
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
 				&mut **access.tx,
 				&tenant,
+				run.context.binding_snapshot.as_deref(),
 			)
-			.await?;
-			if aidash_domain::tool::preinstalled::MemoryGroup::Lookup
-				.disabled(&switches.disabled_preinstalled_tools, &[])
+			.await?
 			{
 				return Err(Error::Forbidden);
 			}
@@ -2710,12 +2738,52 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Ok(serde_json::json!({"status": "disabled"}));
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			let result =
 				crate::semantic::native_memory::run_hydrate(store, &mut lease, run, sources).await;
 			lease.finish(result).await
 		}
 		.await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
+	pub async fn memory_start_l0(
+		&self,
+		store: &Store,
+		run: &Run,
+		task: &aidash_domain::Task,
+	) -> Result<Option<aidash_application::ports::execution::StartMemory>> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(store, run, task).await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
+	pub async fn memory_hydrate_l0(
+		&self,
+		store: &Store,
+		run: &Run,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<serde_json::Value> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(store, run, documents)
+				.await;
 		restore_outer(&mut outer, store, run, result).await
 	}
 
@@ -2742,6 +2810,7 @@ impl WorkerAuthority {
 		restore_outer(&mut outer, store, run, result).await
 	}
 
+	#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 	pub async fn memory_start_recall(
 		&self,
 		store: &Store,
@@ -3612,6 +3681,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		access.tx.try_native_mut()?;
 		let current =
 			catalog::entry(&mut access, &binding.identity.local(), "registry.read").await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= binding.digest
 		{
@@ -3636,7 +3709,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			return Err(aidash_application::Error::Forbidden);
 		}
 		access.tx.try_native_mut()?;
-		let current = catalog::metadata(&mut access, &binding.identity.local()).await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			catalog::metadata(&mut access, &binding.identity.local()).await?,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != binding.digest
 		{
 			return Err(aidash_application::Error::Conflict(
@@ -3900,13 +3976,7 @@ impl Guard {
 			} else {
 				crate::semantic::services::memory_context::thread_budget(budget)?
 			};
-			let query = aidash_application::execution::semantic_context::query_material(
-				&self.run,
-				task,
-				inputs,
-				aidash_domain::context::source::MAX_SOURCE_BYTES,
-			)?;
-			let semantic = aidash_application::execution::semantic_context::retrieve_with_query(
+			let semantic = aidash_application::execution::semantic_context::retrieve(
 				&crate::bootstrap::run_semantic_repository(
 					store,
 					self.remote.as_ref(),
@@ -3916,7 +3986,6 @@ impl Guard {
 				),
 				task,
 				inputs,
-				&query.text,
 				thread_budget,
 				// Required-Home semantic context never degrades (ADR 0059).
 				degrade_on_outage && self.remote.is_none() && agent.thread_degrades,
