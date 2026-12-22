@@ -85,11 +85,12 @@ impl ScratchAuthority {
 		owner: Uuid,
 	) -> crate::Result<String> {
 		let scope = TenancyScope::tenant(tenant)?;
-		// A tool asks for its credential while its `Access` lease is open, so the
-		// commit is its own transaction and never a second root (ADR 0234). It is
-		// confirmed before the credential can be cached.
+		// A tool asks for its credential while its `Access` holds a connection of
+		// the work pool. The credential commits by itself, before it can be
+		// cached, on the control pool, whose capacity work cannot take (ADR 0152,
+		// ADR 0234).
 		self.store
-			.pool
+			.control_pool
 			.scoped(&scope, async |tx| {
 				credentials::Owner {
 					kind,

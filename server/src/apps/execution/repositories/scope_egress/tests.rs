@@ -1358,6 +1358,53 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	));
 }
 
+/// A tool asks for its credential while its `Access` holds the last connection
+/// of the work pool (ADR 0234).
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn a_credential_needs_no_second_connection_of_the_work_pool(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let federation = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_root(&federation, "acme").await;
+	let space = insert_space(&federation, "acme", Default::default()).await;
+	let run = tenant_roots::egress_run(&federation.store, "acme").await;
+	let mut store = federation.store.clone();
+	store.pool = crate::database::runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap()
+		.into();
+	let authority = ScratchAuthority::new(store.clone(), federation.config.scratch_policy.clone());
+	let held = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+
+	let issued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		(
+			authority.credential("acme", space, run).await.unwrap(),
+			authority
+				.browser_credential("acme", space, run)
+				.await
+				.unwrap(),
+		)
+	})
+	.await
+	.expect("a credential waited for the connection its caller holds");
+
+	assert_ne!(issued.0, issued.1);
+	held.rollback().await.unwrap();
+}
+
 /// The Agent Browser's credential reaches any host the Tenant may choose, while
 /// the Run credential keeps the Scratch Space's own list, and the Deployment's
 /// all-hosts switch and the Tenant's host list still win (ADR 0154, ADR 0163).

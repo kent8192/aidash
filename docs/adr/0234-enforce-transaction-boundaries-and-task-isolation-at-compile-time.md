@@ -116,7 +116,9 @@ parent can release.
   business change rolls back.
 - **Under-lease** permits bounded database work under a protected parent.
   Finish or roll back the inner work and release its connection before
-  returning to the parent.
+  returning to the parent. Work that must commit by itself, such as a Pod's
+  Egress credential, uses the control pool, so parents that fill the work pool
+  never wait for each other.
 - **Tool Batch** keeps [one authority lease](0010-tool-batches-share-one-authority-lease.md).
   Check and admit every call before dispatch. Budget the inner transactions
   at step admission and retain the shared locks until the slowest call and
