@@ -3124,6 +3124,54 @@ class WaitResolverTests(unittest.TestCase):
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
 
+class AgentResultTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs", baseline=0):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        with mock.patch.object(static_checks, "UNTYPED_ADAPTER_BASELINE", baseline):
+            return static_checks.check_agent_results(tree.root)
+
+    def test_an_explanation_names_every_case(self):
+        for arm in ("_", "other"):
+            with self.subTest(arm):
+                source = (
+                    "impl<'a> Explain for Lost<'a> {\n\tfn explain(&self) -> Explanation {\n"
+                    f"\t\tmatch self {{\n\t\t\tSelf::Gone => gone(),\n\t\t\t{arm} => other(),\n"
+                    "\t\t}\n\t}\n}\n"
+                )
+                self.assertEqual([error.split(":")[1] for error in self.errors(source)], ["5"])
+
+    def test_other_impls_and_named_cases_may_match_freely(self):
+        self.assertEqual(
+            self.errors(
+                """\
+                impl fmt::Display for Lost {
+                    fn fmt(&self) { match self { Self::Gone => a(), _ => b() } }
+                }
+                impl Explain for Lost {
+                    fn explain(&self) { match (self, flag) { (Self::Gone, true) => a(), (_, false) => b() } }
+                }
+                """
+            ),
+            [],
+        )
+
+    def test_the_adapter_is_counted_outside_tests(self):
+        source = """\
+            pub fn from_untyped(value: Value) -> Self { todo(value) }
+            fn a(value: Value) { AgentResult::from_untyped(value, true); }
+            #[cfg(test)]
+            mod tests {
+                fn b(value: Value) { AgentResult::from_untyped(value, true); }
+            }
+            """
+        self.assertEqual(self.errors(source, baseline=1), [])
+        self.assertIn("up from 0", self.errors(source, baseline=0)[0])
+        self.assertIn("set UNTYPED_ADAPTER_BASELINE to 1", self.errors(source, baseline=2)[0])
+        self.assertEqual(self.errors(source, path="server/src/apps/tests/new.rs"), [])
+
+
 class ForbiddenReasonTests(unittest.TestCase):
     def errors(self, source, path="server/src/apps/new.rs", baseline=None):
         tree = Tree()
