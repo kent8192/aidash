@@ -15,7 +15,7 @@ During live OCR rig verification (#1819), `activation::lease` / `fair_page()` lo
 Separate candidate discovery from lease acquisition across **two independent database transactions**:
 
 1. **Phase 1 — `READ ONLY` candidate discovery**:
-   - Opens a PostgreSQL `READ ONLY` transaction (`BEGIN READ ONLY` / `SET TRANSACTION READ ONLY`) behind a dedicated read-only discovery interface that exposes neither row-locking queries nor advisory locks.
+   - Opens a PostgreSQL `READ ONLY` transaction (one repeatable snapshot, checked against the unit's Visibility Epoch without the gate's lock, ADR 0153) behind a dedicated read-only discovery interface that exposes neither row-locking queries nor advisory locks.
    - Removes all `FOR NO KEY UPDATE SKIP LOCKED` probes from `placement/candidates.rs::turn()` during Phase 1; Phase 1 uses unlocked snapshot reads only.
    - Returns either a prioritized batch of candidate `(run_id, revision)` pairs (with bounded lookahead when a full page is nonproductive) or the earliest future wake instant when no candidate is immediately due.
 2. **Phase 2 — Short single-candidate claim transaction and atomic placement admission**:

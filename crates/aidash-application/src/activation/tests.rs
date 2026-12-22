@@ -763,8 +763,11 @@ impl ActivationRepository for Repository {
 		self.0.record("recover");
 		Ok(None)
 	}
-	async fn reconcile(&self) -> Result<u64> {
-		Ok(0)
+	async fn reconcile(&self, _: RecoveryCursor) -> Result<ReconcilePage> {
+		Ok(ReconcilePage {
+			inserted: 0,
+			next: None,
+		})
 	}
 	async fn publish_batch(
 		&self,
@@ -1931,9 +1934,17 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 		now: DateTime<Utc>,
 		rows: Vec<RawRun>,
 		answered_req: Uuid,
+		offered: Vec<Uuid>,
 	}
 	#[async_trait]
 	impl DiscoveryScope for AuditDiscovery {
+		async fn offered(&mut self, runs: &[Uuid]) -> Result<Vec<Uuid>> {
+			Ok(runs
+				.iter()
+				.copied()
+				.filter(|id| self.offered.contains(id))
+				.collect())
+		}
 		fn capabilities(&self) -> &[PersistedCapability] {
 			&[]
 		}
@@ -2046,6 +2057,7 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 		now,
 		rows,
 		answered_req,
+		offered: Vec::new(),
 	};
 
 	let first = audit_waiting(&mut scope, repository.node_id(), None)
@@ -2063,4 +2075,12 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 	assert_eq!(second.candidates.len(), 1);
 	assert_eq!(second.candidates[0].id, missed_id);
 	assert_eq!(second.next_cursor, None);
+
+	// A due Run that recovery offers anyway is claimed, but no producer missed it.
+	scope.offered.push(missed_id);
+	let ordinary = audit_waiting(&mut scope, repository.node_id(), first.next_cursor)
+		.await
+		.unwrap();
+	assert_eq!(ordinary.candidates.len(), 1);
+	assert_eq!(ordinary.missed_due, 0);
 }

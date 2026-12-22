@@ -76,6 +76,17 @@ fn fair_page_takes_no_row_locks(#[case] cursor: RecoveryCursor) {
 }
 
 #[test]
+fn capability_count_and_offered_check_use_the_candidate_prefilter() {
+	let count = uncovered(&[]).to_string(PostgresQueryBuilder);
+	let offered = offered_query(&[Uuid::from_u128(7)]).to_string(PostgresQueryBuilder);
+	for sql in [count, offered] {
+		assert!(sql.contains("UNION"), "{sql}");
+		assert!(sql.contains("wake_kind"), "{sql}");
+		assert!(!sql.contains(concat!("FOR ", "UPDATE")), "{sql}");
+	}
+}
+
+#[test]
 fn wake_deadlines_query_covers_all_three_deadline_sources_without_locking() {
 	let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
 	let sql = wake_deadlines_query(now).to_string(PostgresQueryBuilder);

@@ -170,6 +170,11 @@ pub(crate) async fn share_in(tx: &mut dyn TransactionExecutor) -> DriverResult<O
 	}
 	// A second statement: a READ COMMITTED snapshot taken before the lock
 	// could miss a commit that finished while the lock was being taken.
+	read_gate(tx).await
+}
+
+/// The gate's epoch as `tx` sees it; `None` while a commit is pending.
+async fn read_gate(tx: &mut dyn TransactionExecutor) -> DriverResult<Option<i64>> {
 	let (sql, values) = gate_row();
 	let row = tx.fetch_optional(&sql, convert_values(values)).await?;
 	let Some(row) = row else {
@@ -233,7 +238,30 @@ pub(crate) async fn check_in(
 	if mark_stale(task, None) {
 		return Err(changed());
 	}
-	match share_in(tx).await? {
+	let epoch = share_in(tx).await?;
+	compare(task, label, epoch)
+}
+
+/// [`check_in`] for a repeatable READ ONLY snapshot, which may take no lock
+/// (ADR 0232). Reading the gate first fixes the snapshot, so no commit can
+/// become visible in it later.
+pub(crate) async fn check_snapshot(
+	tx: &mut dyn TransactionExecutor,
+	task: tokio::task::Id,
+	label: &'static str,
+) -> DriverResult<()> {
+	metrics::counter!("aidash_visibility_checks_total", "unit" => label).increment(1);
+	if mark_stale(task, None) {
+		return Err(changed());
+	}
+	let epoch = read_gate(tx).await?;
+	compare(task, label, epoch)
+}
+
+/// Compare the epoch a transaction sees with the one its unit began at. `None`
+/// means a commit is pending.
+fn compare(task: tokio::task::Id, label: &'static str, epoch: Option<i64>) -> DriverResult<()> {
+	match epoch {
 		None => Err(pending()),
 		Some(current) if mark_stale(task, Some(current)) => {
 			metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);

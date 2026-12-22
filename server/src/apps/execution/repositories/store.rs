@@ -3959,64 +3959,16 @@ impl Store {
 			.filter_map(|raw| raw.decode().ok())
 			.collect())
 	}
+	/// Claims the next due Run through the recovery pass, without the activation
+	/// obligation that worker recovery records beside it.
 	pub async fn lease_run(&self, worker: Uuid, seconds: i32) -> Result<Option<Run>> {
-		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let holds_recoveries = self.recovery_cursors.outage.holds_recoveries(seconds);
-		// Phase 1: READ ONLY discovery (no row locks, no advisory locks).
-		let batch = {
-			let mut cursor = self.recovery_cursors.execution.lock().await;
-			let mut ro = crate::database::sweep::bounded(self.pool.begin_read_only(scope)).await?;
-			let result = {
-				let mut discovery =
-					crate::apps::execution::activation::repositories::scheduling::Discovery {
-						tx: &mut ro,
-						capabilities: aidash_domain::run_state::PersistedCapability::supported(),
-						holds_recoveries,
-					};
-				aidash_application::activation::discover(
-					&mut discovery,
-					self.deployment.as_str(),
-					*cursor,
-				)
-				.await
-			};
-			let _ = ro.rollback().await;
-			let batch = result?;
-			if batch.false_positives > 0 {
-				metrics::counter!("aidash_activation_discovery_false_positives_total")
-					.increment(batch.false_positives);
-			}
-			*cursor = batch.next_cursor;
-			batch
+		use crate::apps::execution::activation::repositories::durable::{
+			RecoveryPass, recovery_pass,
 		};
-		// Phase 2: short single-candidate claim transaction with shared placement admission.
-		for candidate in batch.candidates {
-			let mut tx = crate::database::sweep::bounded(self.pool.begin(scope))
-				.await?
-				.into_executor()
-				.await?;
-			let attempt = aidash_application::activation::claim_discovered(
-				&mut crate::bootstrap::activation_scheduling_scope(tx.as_mut(), holds_recoveries),
-				candidate,
-				worker,
-				seconds,
-				self.deployment.as_str(),
-			)
-			.await?;
-			match attempt {
-				aidash_application::activation::ClaimAttempt::Claimed(run) => {
-					tx.commit().await?;
-					return Ok(Some(*run));
-				}
-				aidash_application::activation::ClaimAttempt::Repaired => {
-					tx.commit().await?;
-				}
-				aidash_application::activation::ClaimAttempt::Skipped => {
-					tx.rollback().await?;
-				}
-			}
-		}
-		Ok(None)
+		Ok(match recovery_pass(self, worker, seconds, false).await? {
+			RecoveryPass::Claimed(run, _) => Some(*run),
+			RecoveryPass::Idle { .. } => None,
+		})
 	}
 	pub async fn renew_lease(
 		&self,

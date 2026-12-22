@@ -20,6 +20,9 @@ pub const DISCOVERY_LOOKAHEAD_PAGES: usize = 1;
 pub const EVENT_DRIVEN_RECOVERY_CAP: Duration = Duration::from_secs(60);
 /// Interval between independent-cursor safety-net full `WAITING` audit scans (ADR 0232 §2.4).
 pub const SAFETY_NET_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+/// Pause between two pages of one audit walk, so that a long walk leaves room for
+/// deliveries and recovery on the same slot.
+pub const AUDIT_PAGE_PAUSE: Duration = Duration::from_millis(50);
 /// Anti-spin floor applied when a due row is past due or currently unclaimable (ADR 0232 §3).
 pub const MIN_RETRY_FLOOR: Duration = Duration::from_millis(250);
 /// A worker that cannot load a Run's state leaves it for a capable one and looks again later.
@@ -311,7 +314,7 @@ pub async fn discover(
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
 	let mut false_positives = 0_u64;
-	discover_pass(
+	let mut more = discover_pass(
 		scope,
 		node,
 		now,
@@ -323,7 +326,7 @@ pub async fn discover(
 	)
 	.await?;
 	if candidates.is_empty() && resumed && cursor.is_none() {
-		discover_pass(
+		more = discover_pass(
 			scope,
 			node,
 			now,
@@ -350,6 +353,7 @@ pub async fn discover(
 		next_wake_at: earliest_wake,
 		deadlines,
 		next_cursor: cursor,
+		more,
 		false_positives,
 	})
 }
@@ -406,14 +410,22 @@ pub async fn audit_waiting(
 		});
 	}
 	let next_cursor = more.then_some(after).flatten();
+	let missed_due = if candidates.is_empty() {
+		0
+	} else {
+		let ids: Vec<Uuid> = candidates.iter().map(|candidate| candidate.id).collect();
+		let offered = scope.offered(&ids).await?;
+		ids.iter().filter(|id| !offered.contains(id)).count() as u64
+	};
 	Ok(WaitingAuditBatch {
-		missed_due: candidates.len() as u64,
+		missed_due,
 		candidates,
 		next_cursor,
 		scanned,
 	})
 }
 
+/// Returns whether the last page it read was full, so candidates may follow it.
 #[allow(clippy::too_many_arguments)]
 async fn discover_pass(
 	scope: &mut dyn DiscoveryScope,
@@ -424,13 +436,13 @@ async fn discover_pass(
 	candidates: &mut Vec<CandidateRef>,
 	next_wake_at: &mut Option<DateTime<Utc>>,
 	false_positives: &mut u64,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut lookahead_pages = 0usize;
 	loop {
 		let rows = scope.candidates(*cursor).await?;
 		if rows.is_empty() {
 			*cursor = None;
-			return Ok(());
+			return Ok(false);
 		}
 		let more = rows.len() == RECONCILE_BATCH_SIZE as usize;
 		let mut fresh = false;
@@ -471,14 +483,14 @@ async fn discover_pass(
 			});
 		}
 		if !candidates.is_empty() {
-			return Ok(());
+			return Ok(more);
 		}
 		if !fresh || !more {
 			*cursor = None;
-			return Ok(());
+			return Ok(false);
 		}
 		if lookahead_pages >= DISCOVERY_LOOKAHEAD_PAGES {
-			return Ok(());
+			return Ok(true);
 		}
 		lookahead_pages += 1;
 	}

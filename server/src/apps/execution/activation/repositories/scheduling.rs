@@ -155,6 +155,29 @@ fn leasable() -> SelectStatement {
 		.to_owned()
 }
 
+/// Counts the runnable Runs whose requirement exceeds `capabilities`. The candidate
+/// pre-filter bounds it, so a Run that waits for a later time costs nothing here.
+fn uncovered(capabilities: &[PersistedCapability]) -> SelectStatement {
+	leasable()
+		.expr_as(
+			Func::count(Expr::col(ColumnRef::Asterisk).into()),
+			Alias::new("waiting"),
+		)
+		.cond_where(selectable_by(capabilities).not())
+		.and_where(Expr::col("id").in_subquery(candidate_union()))
+		.to_owned()
+}
+
+/// Which of `runs` the Phase 1 pre-filter admits.
+fn offered_query(runs: &[Uuid]) -> SelectStatement {
+	Query::select()
+		.with_cte("candidate_ids", candidate_union())
+		.column(Alias::new("id"))
+		.from(Alias::new("candidate_ids"))
+		.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)))
+		.to_owned()
+}
+
 /// How many Runs one candidate scan offers `activation::lease` / `discover`.
 const CANDIDATE_LIMIT: u64 = 128;
 
@@ -507,13 +530,7 @@ impl<E: Executor> Scope<E> {
 	/// requirement exceeds its capabilities. `lease` never sees them, so a recovery scan
 	/// counts them here.
 	pub(crate) async fn capability_waits(&mut self) -> Result<u64> {
-		let (sql, values) = leasable()
-			.expr_as(
-				Func::count(Expr::col(ColumnRef::Asterisk).into()),
-				Alias::new("waiting"),
-			)
-			.cond_where(selectable_by(self.capabilities).not())
-			.build(PostgresQueryBuilder);
+		let (sql, values) = uncovered(self.capabilities).build(PostgresQueryBuilder);
 		let waiting: i64 = self
 			.tx
 			.executor()
@@ -1204,13 +1221,7 @@ impl DiscoveryScope for Discovery<'_> {
 		cursor: RecoveryCursor,
 	) -> aidash_application::Result<Vec<RawRun>> {
 		if cursor.is_none() {
-			let (sql, values) = leasable()
-				.expr_as(
-					Func::count(Expr::col(ColumnRef::Asterisk).into()),
-					Alias::new("waiting"),
-				)
-				.cond_where(selectable_by(self.capabilities).not())
-				.build(PostgresQueryBuilder);
+			let (sql, values) = uncovered(self.capabilities).build(PostgresQueryBuilder);
 			let waiting: i64 = self
 				.tx
 				.fetch_one(&sql, convert_values(values))
@@ -1256,6 +1267,17 @@ impl DiscoveryScope for Discovery<'_> {
 		rows.into_iter()
 			.map(raw)
 			.collect::<Result<Vec<_>>>()
+			.map_err(Into::into)
+	}
+	async fn offered(&mut self, runs: &[Uuid]) -> aidash_application::Result<Vec<Uuid>> {
+		let (sql, values) = offered_query(runs).build(PostgresQueryBuilder);
+		self.tx
+			.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| row.get("id").map_err(FrameworkError::from))
+			.collect::<std::result::Result<Vec<Uuid>, _>>()
+			.map_err(Error::from)
 			.map_err(Into::into)
 	}
 	async fn placement_eligible(

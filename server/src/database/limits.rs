@@ -320,6 +320,10 @@ impl Bounded {
 	}
 
 	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0232).
+	/// It reads one repeatable snapshot. Under a unit of work that snapshot is
+	/// checked against the unit's Visibility Epoch (ADR 0153), as every other
+	/// transaction of the unit is, but without the gate's lock: nothing that
+	/// commits later can show up in a snapshot that was already checked.
 	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
 		let permit = self.admit().await?;
 		let inner = bounded(self.deadline, self.inner.begin())
@@ -331,8 +335,20 @@ impl Bounded {
 			unanswered: false,
 			_permit: permit,
 		};
-		// PostgreSQL requires SET TRANSACTION READ ONLY before any other statement.
-		if let Err(error) = tx.execute("SET TRANSACTION READ ONLY", vec![]).await {
+		// PostgreSQL requires SET TRANSACTION before any other statement.
+		let ready = async {
+			tx.execute(
+				"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+				vec![],
+			)
+			.await?;
+			if let Some((task, label)) = super::visibility::current() {
+				super::visibility::check_snapshot(&mut tx, task, label).await?;
+			}
+			DriverResult::Ok(())
+		}
+		.await;
+		if let Err(error) = ready {
 			let _ = Box::new(tx).rollback().await;
 			return Err(error);
 		}

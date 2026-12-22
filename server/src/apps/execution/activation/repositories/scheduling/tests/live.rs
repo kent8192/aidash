@@ -1611,7 +1611,8 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
 			.await
 			.unwrap();
-	assert!(first.is_none());
+	assert!(first.claimed.is_none());
+	assert!(!first.complete, "a page is left, so the walk goes on");
 	assert!(store.recovery_cursors.waiting_audit.lock().await.is_some());
 
 	// Second audit pass reaches page 2, discovers the omitted row, claims it, and wraps cursor.
@@ -1619,7 +1620,10 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
 			.await
 			.unwrap();
-	let (claimed, _) = second.expect("page 2 safety-net audit must recover missed due Run");
+	assert!(second.complete);
+	let (claimed, _) = second
+		.claimed
+		.expect("page 2 safety-net audit must recover missed due Run");
 	assert_eq!(claimed.id, missed_id);
 	assert!(store.recovery_cursors.waiting_audit.lock().await.is_none());
 }

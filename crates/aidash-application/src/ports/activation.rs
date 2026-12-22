@@ -75,6 +75,8 @@ pub struct DiscoveryBatch {
 	/// Individual future deadline sources for bounded idle sleeping.
 	pub deadlines: WakeDeadlines,
 	pub next_cursor: RecoveryCursor,
+	/// The last page read was full, so candidates may follow it.
+	pub more: bool,
 	/// Rows admitted by Phase 1 SQL pre-filter but skipped as not due by domain `due()`.
 	pub false_positives: u64,
 }
@@ -85,7 +87,26 @@ pub struct WaitingAuditBatch {
 	pub candidates: Vec<CandidateRef>,
 	pub next_cursor: AuditCursor,
 	pub scanned: u64,
+	/// Due Runs of this page that the Phase 1 pre-filter would not have offered:
+	/// a wake producer omitted them.
 	pub missed_due: u64,
+}
+
+/// What one page of the safety-net audit did.
+pub struct AuditPass {
+	pub claimed: Option<(Run, Uuid)>,
+	/// The walk passed the last `WAITING` Run. Until then the next page follows
+	/// without waiting for the next audit interval.
+	pub complete: bool,
+}
+
+/// What one page of the missing-obligation repair did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcilePage {
+	pub inserted: u64,
+	/// Where the next page starts; `None` after the last one. Busy Runs are
+	/// skipped, so `inserted` does not say whether more Runs follow.
+	pub next: RecoveryCursor,
 }
 
 pub struct Approval {
@@ -122,6 +143,13 @@ pub trait DiscoveryScope: Send {
 	/// candidate union pre-filter for the 60-second safety-net audit (ADR 0232 §2.4).
 	async fn waiting_audit_page(&mut self, _after: AuditCursor) -> Result<Vec<RawRun>> {
 		Ok(Vec::new())
+	}
+	/// Which of `runs` the Phase 1 pre-filter admits in this snapshot. The audit
+	/// uses it to tell a due Run that recovery will reach from an omitted one.
+	async fn offered(&mut self, _runs: &[Uuid]) -> Result<Vec<Uuid>> {
+		Err(crate::Error::Invalid(
+			"candidate pre-filter unavailable".into(),
+		))
 	}
 	/// Unlocked placement eligibility check (never acquires advisory or row locks).
 	async fn placement_eligible(
@@ -320,11 +348,14 @@ pub trait ActivationRepository: Send + Sync {
 	}
 	/// Runs one bounded page of the independent-cursor 60-second safety-net
 	/// full `WAITING` audit scan (ADR 0232 §2.4).
-	async fn audit_waiting(&self) -> Result<Option<(Run, Uuid)>> {
-		Ok(None)
+	async fn audit_waiting(&self) -> Result<AuditPass> {
+		Ok(AuditPass {
+			claimed: None,
+			complete: true,
+		})
 	}
-	/// Reconcile one batch under a Visibility Epoch.
-	async fn reconcile(&self) -> Result<u64>;
+	/// Reconcile one page under a Visibility Epoch.
+	async fn reconcile(&self, after: RecoveryCursor) -> Result<ReconcilePage>;
 	/// Settles due rows that a claim would settle without work, then reserves due
 	/// rows that have no live message: never published in their current epoch, or,
 	/// when `position` is known, whose message the stream no longer holds (#1203).

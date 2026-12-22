@@ -119,8 +119,11 @@ impl ActivationRepository for Repository {
 			.take()
 			.map(|run| (run, Uuid::new_v4())))
 	}
-	async fn reconcile(&self) -> Result<u64> {
-		Ok(0)
+	async fn reconcile(&self, _: RecoveryCursor) -> Result<ReconcilePage> {
+		Ok(ReconcilePage {
+			inserted: 0,
+			next: None,
+		})
 	}
 	async fn publish_batch(&self, _: Uuid, _: Option<StreamPosition>) -> Result<Vec<Obligation>> {
 		Err(unexpected())
@@ -521,6 +524,10 @@ struct WakeState {
 	recoveries: AtomicUsize,
 	audits: AtomicUsize,
 	audit_claim: Mutex<Option<Run>>,
+	/// Pages the running audit walk still has after the next one.
+	audit_pages: AtomicUsize,
+	/// Recovery finds a due Run on every scan.
+	backlog: AtomicBool,
 	advances: AtomicUsize,
 	admit_held: AtomicUsize,
 	peak_admit_while_idle: AtomicUsize,
@@ -570,6 +577,8 @@ impl WakeState {
 			recoveries: AtomicUsize::new(0),
 			audits: AtomicUsize::new(0),
 			audit_claim: Mutex::new(None),
+			audit_pages: AtomicUsize::new(0),
+			backlog: AtomicBool::new(false),
 			advances: AtomicUsize::new(0),
 			admit_held: AtomicUsize::new(0),
 			peak_admit_while_idle: AtomicUsize::new(0),
@@ -780,24 +789,44 @@ impl ActivationRepository for WakeRepo {
 		if let Some(outcome) = self.0.next_outcome.lock().unwrap().take() {
 			return Ok(outcome);
 		}
+		if self.0.backlog.load(Ordering::Acquire) {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+			return Ok(RecoveryOutcome::Claimed(
+				Box::new(self.0.run.clone()),
+				Uuid::new_v4(),
+			));
+		}
 		Ok(RecoveryOutcome::Idle {
 			now: chrono::Utc::now(),
 			deadlines: WakeDeadlines::default(),
 			unclaimable_due: false,
 		})
 	}
-	async fn audit_waiting(&self) -> Result<Option<(Run, Uuid)>> {
+	async fn audit_waiting(&self) -> Result<AuditPass> {
 		self.0.audits.fetch_add(1, Ordering::AcqRel);
-		Ok(self
+		let more = self
 			.0
-			.audit_claim
-			.lock()
-			.unwrap()
-			.take()
-			.map(|run| (run, Uuid::new_v4())))
+			.audit_pages
+			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+				left.checked_sub(1)
+			})
+			.is_ok();
+		Ok(AuditPass {
+			claimed: self
+				.0
+				.audit_claim
+				.lock()
+				.unwrap()
+				.take()
+				.map(|run| (run, Uuid::new_v4())),
+			complete: !more,
+		})
 	}
-	async fn reconcile(&self) -> Result<u64> {
-		Ok(0)
+	async fn reconcile(&self, _: RecoveryCursor) -> Result<ReconcilePage> {
+		Ok(ReconcilePage {
+			inserted: 0,
+			next: None,
+		})
 	}
 	async fn publish_batch(&self, _: Uuid, _: Option<StreamPosition>) -> Result<Vec<Obligation>> {
 		Err(unexpected())
@@ -1116,4 +1145,102 @@ async fn safety_net_audit_runs_every_60s_and_advances_recovered_run() {
 	while let Some(result) = tasks.join_next().await {
 		result.unwrap().unwrap();
 	}
+}
+
+fn idle_runtime(state: &Arc<WakeState>) -> Arc<Runtime> {
+	Runtime::new(
+		Arc::new(WakeRepo(state.clone())),
+		Arc::new(WakeConnector),
+		Settings {
+			recovery: Duration::from_secs(60),
+			fallback: Duration::from_secs(60),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overdue_audit_runs_beside_an_endless_backlog_and_finishes_its_walk() {
+	let state = WakeState::new();
+	state.backlog.store(true, Ordering::Release);
+	state.audit_pages.store(3, Ordering::Release);
+	let runtime = idle_runtime(&state);
+	let (stop, stopping) = watch::channel(false);
+	let worker = tokio::spawn(runtime.worker(Arc::new(WakeRepo(state.clone())), stopping));
+
+	tokio::time::sleep(Duration::from_secs(62)).await;
+
+	// One slot walked all four pages without waiting for another interval, and
+	// recovery kept claiming between them.
+	assert_eq!(state.audits.load(Ordering::Acquire), 4);
+	let before = state.recoveries.load(Ordering::Acquire);
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert!(state.recoveries.load(Ordering::Acquire) > before);
+	assert_eq!(state.audits.load(Ordering::Acquire), 4);
+
+	stop.send_replace(true);
+	worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_commits_wake_idle_recovery_once_per_burst() {
+	let state = WakeState::new();
+	let runtime = idle_runtime(&state);
+	let commits = Arc::new(Notify::new());
+	let follower = tokio::spawn({
+		let (runtime, commits) = (runtime.clone(), commits.clone());
+		async move { runtime.follow(&commits).await }
+	});
+	let (stop, stopping) = watch::channel(false);
+	let worker = tokio::spawn(runtime.worker(Arc::new(WakeRepo(state.clone())), stopping));
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 1);
+
+	commits.notify_waiters();
+	tokio::time::sleep(Duration::from_millis(10)).await;
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 2);
+
+	// Signals during the pause collapse into one more scan and are not lost.
+	commits.notify_waiters();
+	commits.notify_waiters();
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 3);
+
+	follower.abort();
+	stop.send_replace(true);
+	worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_time_a_scan_took_is_not_added_to_a_known_deadline() {
+	let state = WakeState::new();
+	let barrier = Arc::new(tokio::sync::Barrier::new(2));
+	*state.scan_barrier.lock().unwrap() = Some(barrier.clone());
+	let now = chrono::Utc::now();
+	*state.next_outcome.lock().unwrap() = Some(RecoveryOutcome::Idle {
+		now,
+		deadlines: WakeDeadlines {
+			next_wake_at: Some(now + chrono::Duration::seconds(5)),
+			activation_due_at: None,
+			lease_until: None,
+		},
+		unclaimable_due: false,
+	});
+	let runtime = idle_runtime(&state);
+	let (stop, stopping) = watch::channel(false);
+	let worker = tokio::spawn(runtime.worker(Arc::new(WakeRepo(state.clone())), stopping));
+
+	barrier.wait().await;
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	barrier.wait().await;
+	tokio::time::sleep(Duration::from_millis(1_900)).await;
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 1);
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 2);
+
+	stop.send_replace(true);
+	worker.await.unwrap().unwrap();
 }
