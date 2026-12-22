@@ -609,24 +609,151 @@ class RunnerOutsideLocksTests(unittest.TestCase):
 
 
 class RunnerIdentityTests(unittest.TestCase):
+    CONTRACT = "crates/aidash-runner-protocol/src/canonical.rs"
+    PROOF = "crates/aidash-runner-proof/src/lib.rs"
+    EXECUTION = "runner/crates/aidash-runner/src/execution_pod.rs"
+    GUEST = "runner/crates/aidash-runner/src/guest.rs"
+    SUPERVISE = "runner/crates/aidash-pod-helper/src/supervise.rs"
+
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        self.sources = {
+            name: (static_checks.ROOT / name).read_text()
+            for name in (self.CONTRACT, self.PROOF, self.EXECUTION, self.GUEST, self.SUPERVISE)
+        }
+        for name, text in self.sources.items():
+            self.tree.write(name, text)
+
+    def errors_after(self, name, old, new):
+        text = self.sources[name]
+        self.assertIn(old, text)
+        self.tree.write(name, text.replace(old, new))
+        errors = static_checks.check_runner_identity(self.tree.root)
+        self.tree.write(name, text)
+        return errors
+
+    def test_the_shared_proof_passes(self):
+        self.assertEqual(static_checks.check_runner_identity(self.tree.root), [])
+
     def test_a_request_with_a_run_credential_is_digested_without_it(self):
+        [error] = self.errors_after(self.CONTRACT, '"proxy_credential"', '"other"')
+        self.assertIn("proxy_credential", error)
+
+    def test_each_proof_covers_its_canonical_wire(self):
+        for old, new, function in (
+            ("Sha256::digest(request_wire(request))", "Sha256::digest(request.to_string())", "request_identity"),
+            ("Sha256::digest(allocation_wire(receipt))", "Sha256::digest(receipt.to_string())", "allocation_digest"),
+            ("receipt_wire(result).as_bytes()", "result.to_string().as_bytes()", "receipt_proof"),
+            ("receipt_proof(result, key).finalize()", "other(result, key).finalize()", "sign_receipt"),
+            ("receipt_proof(result, key).verify_slice", "other(result, key).verify_slice", "verify_receipt"),
+        ):
+            with self.subTest(function=function):
+                [error] = self.errors_after(self.PROOF, old, new)
+                self.assertIn(f"compute {function} over", error)
+
+    def test_the_runner_and_the_helper_use_the_shared_proof(self):
+        for name, old, new, function in (
+            (self.EXECUTION, "= request_identity(&b)", "= hash(&b)", "submit_internal"),
+            (self.EXECUTION, "&& verify_receipt(", "&& accept(", "verified"),
+            (self.GUEST, "= request_identity(&req)", "= hash(&req)", "python"),
+            (self.SUPERVISE, "json!(sign_receipt(", "json!(hash(", "sign"),
+            (self.SUPERVISE, "use aidash_runner_proof::", "use crate::receipt::", "sign"),
+        ):
+            with self.subTest(name=name, old=old):
+                [error] = self.errors_after(name, old, new)
+                self.assertIn(name, error)
+                self.assertIn(f"in {function} ", error)
+
+
+class RunnerProofBoundaryTests(unittest.TestCase):
+    def test_only_the_proof_crate_defines_proofs(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        contract = "crates/aidash-runner-protocol/src/canonical.rs"
-        canonical = (static_checks.ROOT / contract).read_text()
-        tree.write(contract, canonical)
-        runner_canonical = "runner/crates/aidash-runner/src/canonical.rs"
-        runner_canonical_text = (static_checks.ROOT / runner_canonical).read_text()
-        tree.write(runner_canonical, runner_canonical_text)
-        source = "runner/crates/aidash-runner/src/"
-        for name, function in (("guest.rs", "python"), ("execution_pod.rs", "submit_internal")):
-            tree.write(source + name, f"fn {function}() {{\n let digest = request_identity(&request);\n}}")
-        self.assertEqual(static_checks.check_runner_identity(tree.root), [])
-        tree.write(contract, canonical.replace("proxy_credential", "other"))
-        self.assertIn("proxy_credential", static_checks.check_runner_identity(tree.root)[0])
-        tree.write(contract, canonical)
-        tree.write(source + "guest.rs", "fn python() {\n let digest = Sha256::digest(request);\n}")
-        self.assertIn("guest.rs", static_checks.check_runner_identity(tree.root)[0])
+        tree.write("crates/aidash-runner-proof/src/lib.rs", "pub fn sign_receipt(result: &Value) -> String {}\n")
+        tree.write(
+            "runner/src/lib.rs",
+            "pub use aidash_runner_proof::{sign_receipt, verify_receipt};\n"
+            "// fn sign_receipt(result) moved to aidash-runner-proof\n"
+            "pub fn verify_receipts(all: &[Value]) {}\nfn keeps_the_request_identity() {}\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_runner_proof_boundary(tree.root), [])
+        names = ("sign_receipt", "verify_receipt", "hmac_sha256", "allocation_digest", "request_identity")
+        tree.write("runner/src/canonical.rs", "".join(f"pub(crate) fn {name}(value: &Value) {{}}\n" for name in names))
+        tree.commit()
+        errors =static_checks.check_runner_proof_boundary(tree.root)
+        self.assertEqual(len(errors), len(names))
+        for line, error in enumerate(errors, 1):
+            self.assertIn(f"runner/src/canonical.rs:{line}:", error)
+
+
+class SharedManifestTests(unittest.TestCase):
+    def test_shared_crates_inherit_nothing(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        protocol, proof = (f"crates/aidash-runner-{name}/Cargo.toml" for name in ("protocol", "proof"))
+        for name in (protocol, proof):
+            tree.write(name, (static_checks.ROOT / name).read_text())
+        self.assertEqual(static_checks.check_shared_manifests(tree.root), [])
+        for text, where in (
+            ("[package]\nversion.workspace = true\n", "package.version"),
+            ("[lints]\nworkspace = true\n", "lints"),
+            ("[dependencies]\nserde.workspace = true\n", "dependencies.serde"),
+            ("[dev-dependencies]\nserde = { workspace = true }\n", "dev-dependencies.serde"),
+            ("[build-dependencies]\ncc.workspace = true\n", "build-dependencies.cc"),
+            ("[target.'cfg(unix)'.dependencies]\nlibc.workspace = true\n", "target.cfg(unix).dependencies.libc"),
+            ("[workspace]\n", "the top level"),
+        ):
+            with self.subTest(where=where):
+                tree.write(proof, text)
+                [error] = static_checks.check_shared_manifests(tree.root)
+                self.assertIn(proof, error)
+                self.assertIn(f"at {where} ", error)
+
+
+class RunnerDockerManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = Tree()
+        self.addCleanup(self.tree.cleanup)
+        for name in static_checks.RUNNER_DOCKERFILES:
+            self.tree.write(name, (static_checks.ROOT / name).read_text())
+
+    def errors_after(self, name, old, new, count=-1):
+        text = (static_checks.ROOT / name).read_text()
+        self.assertIn(old, text)
+        self.tree.write(name, text.replace(old, new, count))
+        errors = static_checks.check_runner_docker_manifests(self.tree.root)
+        self.tree.write(name, text)
+        return errors
+
+    def test_the_current_images_pass(self):
+        self.assertEqual(static_checks.check_runner_docker_manifests(self.tree.root), [])
+
+    def test_an_image_may_not_take_the_root_manifest(self):
+        anchor = "COPY crates/aidash-runner-protocol/"
+        for name in static_checks.RUNNER_DOCKERFILES:
+            for copy in ("COPY Cargo.toml ./", "COPY Cargo.toml Cargo.lock /build/", "ADD ./Cargo.* ./",
+                         'COPY ["Cargo.toml", "./"]', "COPY . ."):
+                with self.subTest(name=name, copy=copy):
+                    [error] = self.errors_after(name, anchor, f"{copy}\n{anchor}", 1)
+                    self.assertIn(f"{name}: stage 1 must not copy the root Cargo.toml", error)
+
+    def test_an_image_may_not_generate_a_manifest(self):
+        for run in ("RUN sed -e 's/a/b/' \\\n    runner/Cargo.toml > Cargo.toml", "RUN echo '[workspace]' > Cargo.toml"):
+            with self.subTest(run=run):
+                [error] = self.errors_after("runner/Dockerfile", "ARG CARGO_BUILD_JOBS=2", run)
+                self.assertIn("must not generate a Cargo.toml", error)
+
+    def test_every_runner_builder_copies_both_shared_crates(self):
+        for name, stages in (("runner/Dockerfile", (1,)), ("runner/control.Dockerfile", (1, 3))):
+            for crate in ("aidash-runner-protocol", "aidash-runner-proof"):
+                with self.subTest(name=name, crate=crate):
+                    errors = self.errors_after(name, f"COPY crates/{crate}/ crates/{crate}/\n", "")
+                    self.assertEqual(
+                        errors,
+                        [f"{name}: stage {stage} builds runner/Cargo.toml and must copy crates/{crate}/" for stage in stages],
+                    )
 
 
 class MigrationTests(unittest.TestCase):
@@ -831,10 +958,17 @@ class BoundaryTests(unittest.TestCase):
                             + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
         tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
         errors = static_checks.check_boundaries(tree.root)
-        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in the application.
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in aidash-runner-proof.
         self.assertEqual(len(errors), 4)
         for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
             self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
+
+    def test_the_proof_crate_adds_only_hashing_to_the_protocol(self):
+        name = "aidash-runner-proof"
+        allowed = ("aidash-runner-protocol", "sha2", "hmac", "serde_json")
+        self.assertEqual(static_checks.check_boundaries(self.tree(**{name: manifest(name, *allowed)}).root), [])
+        errors = static_checks.check_boundaries(self.tree(**{name: manifest(name, *allowed, "hex", dev=["tokio"])}).root)
+        self.assertEqual(errors, [f"{name} must not depend on {dep} (ADR 0236)" for dep in ("hex", "tokio")])
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)

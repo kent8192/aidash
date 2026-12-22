@@ -10,6 +10,7 @@ publish = false
 license = "Apache-2.0"
 
 [workspace.dependencies]
+aidash-runner-proof = { path = "../crates/aidash-runner-proof" }
 aidash-runner-protocol = { path = "../crates/aidash-runner-protocol" }
 serde_json = "1"
 

@@ -79,7 +79,7 @@ pub(crate) fn pv_pool_id(pv: &V, claim: &V, pod: &V) -> String {
 				}
 			}
 			if !exprs.is_empty() {
-				exprs.sort_by(|a, b| canonical_json(a, true).cmp(&canonical_json(b, true)));
+				exprs.sort_by_cached_key(|e| canonical_json(e, true));
 				canonical_terms.push(exprs);
 			}
 		}

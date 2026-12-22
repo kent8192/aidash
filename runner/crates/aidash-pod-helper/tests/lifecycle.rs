@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 use std::{
+	collections::{BTreeMap, HashMap},
 	fs::{self, File},
 	io::Write,
 	os::unix::fs::{MetadataExt, symlink},
@@ -7,6 +8,7 @@ use std::{
 	process::{Command, Stdio},
 	time::{Duration, Instant},
 };
+use tar::EntryType;
 const BIN: &str = env!("CARGO_BIN_EXE_aidash-pod-helper");
 fn run(args: &[&str]) -> Vec<u8> {
 	let o = Command::new(BIN).args(args).output().unwrap();
@@ -19,6 +21,28 @@ fn run(args: &[&str]) -> Vec<u8> {
 }
 fn path(p: &Path) -> &str {
 	p.to_str().unwrap()
+}
+/// Archive the volume to `file` and return each member's type and PAX records by name.
+fn archive(volume: &Path, file: &Path) -> BTreeMap<String, (EntryType, HashMap<String, String>)> {
+	fs::write(file, run(&["checkpoint", "archive", path(volume)])).unwrap();
+	tar::Archive::new(File::open(file).unwrap())
+		.entries()
+		.unwrap()
+		.map(|entry| {
+			let mut entry = entry.unwrap();
+			let records = entry
+				.pax_extensions()
+				.unwrap()
+				.unwrap()
+				.map(|record| {
+					let record = record.unwrap();
+					(record.key().unwrap().into(), record.value().unwrap().into())
+				})
+				.collect();
+			let name = path(&entry.path().unwrap()).to_owned();
+			(name, (entry.header().entry_type(), records))
+		})
+		.collect()
 }
 #[test]
 fn prepare_handshake_and_symlink_refusal() {
@@ -84,28 +108,19 @@ fn snapshot_and_exclusive_prune() {
 	symlink("a", work.join("link")).unwrap();
 	xattr::set(work.join("a"), "user.test", b"value").unwrap();
 	xattr::set(&work, "user.overlay.opaque", b"y").unwrap();
-	let data = run(&["checkpoint", "archive", path(&root)]);
 	let file = root.join("snapshot.tar");
-	let observation: aidash_runner_protocol::task::CheckpointObservation =
-		serde_json::from_slice(&run(&["checkpoint", "create", path(&root), path(&file)])).unwrap();
-	assert!(observation.local);
-	assert_eq!(observation.bytes, Some(data.len() as u64));
-	assert_eq!(fs::read(&file).unwrap(), data);
-	let page: Value =
-		serde_json::from_slice(&run(&["checkpoint", "manifest", path(&file), "0"])).unwrap();
-	let entries = page["entries"].as_array().unwrap();
-	assert_eq!(entries[0]["kind"], "opaque");
-	assert_eq!(entries[2]["metadata"]["hardlink"], "work/a");
-	assert_eq!(entries[1]["offset"], entries[2]["offset"]);
-	let chunk: aidash_runner_protocol::task::LayerChunk = serde_json::from_slice(&run(&[
-		"checkpoint",
-		"read",
-		path(&file),
-		&entries[2]["offset"].to_string(),
-		"3",
-	]))
-	.unwrap();
-	assert_eq!(chunk.data, "YWJj");
+	let members = archive(&root, &file);
+	assert_eq!(
+		members["./work"].1["AIDASH.xattr.user.overlay.opaque"],
+		"eQ=="
+	);
+	assert_eq!(members["./work/a"].0, EntryType::Regular);
+	let (kind, link) = &members["./work/b"];
+	assert_eq!(*kind, EntryType::Link);
+	assert_eq!(link["linkpath"], "./work/a");
+	assert_eq!(link["AIDASH.file_size"], "3");
+	let offset = link["AIDASH.file_offset"].parse::<usize>().unwrap();
+	assert_eq!(&fs::read(&file).unwrap()[offset..offset + 3], b"abc");
 	fs::write(work.join("a"), "changed").unwrap();
 	run(&["checkpoint", "restore", path(&root), path(&file)]);
 	assert_eq!(fs::read(work.join("link")).unwrap(), b"abc");
@@ -164,27 +179,19 @@ fn restore_preserves_nested_tree_metadata_and_pre_epoch_fractional_mtimes() {
 	filetime::set_file_times(&neg, neg_ts, neg_ts).unwrap();
 	filetime::set_file_times(&pos, pos_ts, pos_ts).unwrap();
 
-	let archive = root.join("nested.tar");
-	run(&["checkpoint", "create", path(&root), path(&archive)]);
-	let manifest: Value =
-		serde_json::from_slice(&run(&["checkpoint", "manifest", path(&archive), "0"])).unwrap();
-	let entries = manifest["entries"].as_array().unwrap();
-	let neg_entry = entries
-		.iter()
-		.find(|e| e["path"] == "work/a/b/c/pre_epoch")
-		.unwrap();
-	let pos_entry = entries
-		.iter()
-		.find(|e| e["path"] == "work/a/b/c/post_epoch")
-		.unwrap();
-	assert!((neg_entry["metadata"]["mtime"].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
-	assert!((pos_entry["metadata"]["mtime"].as_f64().unwrap() - 1_700_000_000.25).abs() < 1e-6);
+	let file = root.join("nested.tar");
+	let members = archive(&root, &file);
+	assert_eq!(members["./work/a/b/c/pre_epoch"].1["mtime"], "-0.500000000");
+	assert_eq!(
+		members["./work/a/b/c/post_epoch"].1["mtime"],
+		"1700000000.250000000"
+	);
 
 	// Replace upper with a distinct prior tree, then atomically restore.
 	fs::remove_dir_all(root.join("upper")).unwrap();
 	fs::create_dir_all(root.join("upper/work")).unwrap();
 	fs::write(root.join("upper/work/old"), b"prior").unwrap();
-	run(&["checkpoint", "restore", path(&root), path(&archive)]);
+	run(&["checkpoint", "restore", path(&root), path(&file)]);
 	assert!(!root.join("upper/work/old").exists());
 	assert_eq!(fs::read(&neg).unwrap(), b"neg-data");
 	assert_eq!(

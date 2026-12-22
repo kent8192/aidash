@@ -348,17 +348,13 @@ impl KubeTransport for Cluster {
 				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 					let mut result =
 						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
-					result["auth"] = json!(aidash_runner::canonical::sign_receipt(
-						&result,
-						key.as_bytes()
-					));
+					result["auth"] =
+						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
 				} else {
 					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
-					result["auth"] = json!(aidash_runner::canonical::sign_receipt(
-						&result,
-						key.as_bytes()
-					));
+					result["auth"] =
+						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
 				}
 			} else {

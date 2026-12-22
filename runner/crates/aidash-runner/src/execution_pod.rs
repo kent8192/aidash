@@ -1,11 +1,11 @@
 //! UID-fenced execution and durable command receipts.
 use crate::{
 	Controller, Failure, Reply, bad,
-	canonical::{request_identity, verify_receipt},
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
 	unavailable,
 };
+use aidash_runner_proof::{request_identity, verify_receipt};
 use aidash_runner_protocol::{CommandRequest, version::HelperManifest};
 use axum::{
 	Json,
@@ -330,155 +330,161 @@ impl Controller {
 			.as_deref()
 			!= Some(&uid)
 		{
-			r["status"] = json!("interrupted");
-			r["pod_stop_confirmed"] = json!(true);
-			r["stop_reason"] = json!("pod_lost");
-		} else {
-			if let Some(reason) = reason {
-				r["stop_pending"] = json!(true);
-				r["requested_stop_reason"] = json!(reason);
-				self.persist(r)?;
-				self.helper(&pod, &["stop", &id, &uid])
-					.await
-					.map_err(|_| fail("stop_failed"))?;
-			}
-			let Ok(result) = self.helper(&pod, &["result", &id]).await else {
-				return Ok(());
-			};
-			if !verified(r, &result) {
-				return Ok(());
-			}
-			for k in [
-				"status",
-				"outcome",
-				"exit_code",
-				"error_code",
-				"message",
-				"output_tail",
-				"left_running",
-			] {
-				if let Some(v) = result.get(k) {
-					r[k] = v.clone()
-				}
-			}
-			if r["status"] == "stopped" {
-				r["stop_reason"] = r["requested_stop_reason"].clone()
-			}
-			let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
-			let mut truncated = result["output_truncated"] == true
-				|| result["truncated"] == true
-				|| result["output_incomplete"] == true;
-			for stream in ["stdout", "stderr"] {
-				let mut bytes = vec![];
-				let saved = &result["saved_output"][stream];
-				if let Some(expected) = saved["bytes"]
-					.as_u64()
-					.and_then(|n| usize::try_from(n).ok())
-				{
-					if expected <= remaining {
-						while bytes.len() < expected {
-							let n = (expected - bytes.len()).min(262144);
-							let Ok(chunk) = self
-								.helper(
-									&pod,
-									&[
-										"output",
-										&id,
-										stream,
-										&bytes.len().to_string(),
-										&n.to_string(),
-									],
-								)
-								.await
-							else {
-								break;
-							};
-							let Some(data) =
-								chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok())
-							else {
-								break;
-							};
-							if data.is_empty()
-								|| data.len() > n || chunk["next_offset"] != bytes.len() + data.len()
-							{
-								break;
-							}
-							bytes.extend_from_slice(&data);
-						}
-					}
-					if bytes.len() != expected
-						|| saved["sha256"] != hex::encode(Sha256::digest(&bytes))
-					{
-						bytes.clear();
-						truncated = true
-					}
-				} else if let Some(data) = result[stream]
-					.as_str()
-					.and_then(|s| STANDARD.decode(s).ok())
-					.filter(|v| v.len() <= remaining)
-				{
-					bytes = data
-				} else {
-					truncated = true
-				}
-				remaining -= bytes.len();
-				r[stream] = json!(STANDARD.encode(bytes));
-			}
-			r["truncated"] = json!(truncated);
-			if let Some(left) = result["left_running"].as_str() {
-				if left != format!("{id}.left") {
-					return Err(fail("runner_protocol_mismatch"));
-				}
-				let path = self.command_file(left)?;
-				if !path.try_exists().map_err(|_| unavailable())? {
-					let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
-					for key in [
-						"scratch_space_id",
-						"run_id",
-						"pod",
-						"pod_uid",
-						"docker_enabled",
-						"cwd",
-						"result_proof_key",
-						"command_slots",
-						"helper_protocol",
-						"persistent_stop",
-					] {
-						adopted[key] = r[key].clone()
-					}
-					self.persist(&adopted)?;
-					self.track_command(left.to_owned());
-				}
-			}
-			if r["kind"] == "python_cell"
-				&& (matches!(r["status"].as_str(), Some("timed_out" | "stopped"))
-					|| (r["status"] == "completed" && r["exit_code"].as_i64() != Some(0)))
-				&& let Some(session_op) = r["session_operation_id"].as_str().map(str::to_owned)
-			{
-				if self
-					.stop_python_interpreter(&session_op, &pod, &uid)
-					.await
-					.is_err()
-				{
-					let _ = self
-						.remove_pod(
-							&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
-							false,
-						)
-						.await;
-				}
-			}
-			if r["background"] == false
-				&& r["kind"] == "shell"
-				&& r["status"] == "completed"
-				&& r["exit_code"] == 0
-			{
-				self.fold_notice(r).await;
+			return self.settle_lost(r);
+		}
+		if let Some(reason) = reason {
+			r["stop_pending"] = json!(true);
+			r["requested_stop_reason"] = json!(reason);
+			self.persist(r)?;
+			self.helper(&pod, &["stop", &id, &uid])
+				.await
+				.map_err(|_| fail("stop_failed"))?;
+		}
+		let Ok(result) = self.helper(&pod, &["result", &id]).await else {
+			return Ok(());
+		};
+		if !verified(r, &result) {
+			return Ok(());
+		}
+		for k in [
+			"status",
+			"outcome",
+			"exit_code",
+			"error_code",
+			"message",
+			"output_tail",
+			"left_running",
+		] {
+			if let Some(v) = result.get(k) {
+				r[k] = v.clone()
 			}
 		}
+		if r["status"] == "stopped" {
+			r["stop_reason"] = r["requested_stop_reason"].clone()
+		}
+		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
+		let mut truncated = result["output_truncated"] == true
+			|| result["truncated"] == true
+			|| result["output_incomplete"] == true;
+		for stream in ["stdout", "stderr"] {
+			let mut bytes = vec![];
+			let saved = &result["saved_output"][stream];
+			if let Some(expected) = saved["bytes"]
+				.as_u64()
+				.and_then(|n| usize::try_from(n).ok())
+			{
+				if expected <= remaining {
+					while bytes.len() < expected {
+						let n = (expected - bytes.len()).min(262144);
+						let Ok(chunk) = self
+							.helper(
+								&pod,
+								&[
+									"output",
+									&id,
+									stream,
+									&bytes.len().to_string(),
+									&n.to_string(),
+								],
+							)
+							.await
+						else {
+							break;
+						};
+						let Some(data) =
+							chunk["data"].as_str().and_then(|s| STANDARD.decode(s).ok())
+						else {
+							break;
+						};
+						if data.is_empty()
+							|| data.len() > n || chunk["next_offset"] != bytes.len() + data.len()
+						{
+							break;
+						}
+						bytes.extend_from_slice(&data);
+					}
+				}
+				if bytes.len() != expected || saved["sha256"] != hex::encode(Sha256::digest(&bytes))
+				{
+					bytes.clear();
+					truncated = true
+				}
+			} else if let Some(data) = result[stream]
+				.as_str()
+				.and_then(|s| STANDARD.decode(s).ok())
+				.filter(|v| v.len() <= remaining)
+			{
+				bytes = data
+			} else {
+				truncated = true
+			}
+			remaining -= bytes.len();
+			r[stream] = json!(STANDARD.encode(bytes));
+		}
+		r["truncated"] = json!(truncated);
+		if let Some(left) = result["left_running"].as_str() {
+			if left != format!("{id}.left") {
+				return Err(fail("runner_protocol_mismatch"));
+			}
+			let path = self.command_file(left)?;
+			if !path.try_exists().map_err(|_| unavailable())? {
+				let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
+				for key in [
+					"scratch_space_id",
+					"run_id",
+					"pod",
+					"pod_uid",
+					"docker_enabled",
+					"cwd",
+					"result_proof_key",
+					"command_slots",
+					"helper_protocol",
+					"persistent_stop",
+				] {
+					adopted[key] = r[key].clone()
+				}
+				self.persist(&adopted)?;
+				self.track_command(left.to_owned());
+			}
+		}
+		if r["kind"] == "python_cell"
+			&& (matches!(r["status"].as_str(), Some("timed_out" | "stopped"))
+				|| (r["status"] == "completed" && r["exit_code"].as_i64() != Some(0)))
+			&& let Some(session_op) = r["session_operation_id"].as_str().map(str::to_owned)
+			&& self
+				.stop_python_interpreter(&session_op, &pod, &uid)
+				.await
+				.is_err()
+		{
+			let _ = self
+				.remove_pod(
+					&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
+					false,
+				)
+				.await;
+		}
+		if r["background"] == false
+			&& r["kind"] == "shell"
+			&& r["status"] == "completed"
+			&& r["exit_code"] == 0
+		{
+			self.fold_notice(r).await;
+		}
+		self.finish(r)
+	}
+	/// Close a command whose Pod is confirmed gone. `remove_pod` ends its
+	/// commands here, so stopping a Pod never runs the settlement that may
+	/// itself stop the Pod.
+	fn settle_lost(&self, r: &mut Value) -> Reply<()> {
+		r["status"] = json!("interrupted");
+		r["pod_stop_confirmed"] = json!(true);
+		r["stop_reason"] = json!("pod_lost");
+		self.finish(r)
+	}
+	fn finish(&self, r: &mut Value) -> Reply<()> {
 		r["stop_pending"] = json!(false);
 		r["terminal_at"] = json!(now());
-		self.touch(&pod, &uid)?;
+		self.touch(field(r, "pod")?, field(r, "pod_uid")?)?;
 		self.persist(r)
 	}
 	async fn stop_python_interpreter(&self, session_op: &str, pod: &str, uid: &str) -> Reply<()> {
@@ -1273,7 +1279,7 @@ impl Controller {
 		}
 		for mut r in self.records()? {
 			if r["pod"] == name && active(&r) {
-				self.settle(&mut r, None).await?
+				self.settle_lost(&mut r)?
 			}
 		}
 		state["unconfirmed_stop"] = json!(false);
@@ -1792,12 +1798,12 @@ mod tests {
 		let record = json!({"operation_id":"a","run_id":"b","result_proof_key":key});
 		let mut result =
 			json!({"operation_id":"a","run_id":"b","status":"completed","exit_code":0});
-		result["auth"] = json!(crate::canonical::sign_receipt(&result, key.as_bytes()));
+		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 		assert!(verified(&record, &result));
 		result["exit_code"] = json!(1);
 		assert!(!verified(&record, &result));
 		result["run_id"] = json!("another");
-		result["auth"] = json!(crate::canonical::sign_receipt(&result, key.as_bytes()));
+		result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 		assert!(!verified(&record, &result));
 		assert!(public(&record).get("result_proof_key").is_none());
 	}

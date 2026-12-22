@@ -404,6 +404,15 @@ fn activity(root: &Path) -> std::io::Result<(usize, f64)> {
 	Ok((count, last))
 }
 
+/// What a validated document job asks for.
+struct DocumentManifest {
+	args: Vec<String>,
+	outputs: Vec<String>,
+	output_bytes: u64,
+	disk_bytes: u64,
+	release_on_ack: bool,
+}
+
 impl Controller {
 	fn isolated_root(&self) -> PathBuf {
 		self.root.join("isolated")
@@ -462,7 +471,7 @@ impl Controller {
 		&self,
 		job: &V,
 		allow_empty_tenant: bool,
-	) -> Reply<(Vec<String>, Vec<String>, u64, u64, u64, String, bool)> {
+	) -> Reply<DocumentManifest> {
 		check_keys_with_optional(
 			job,
 			&[
@@ -491,12 +500,9 @@ impl Controller {
 		if source["path"] != "original" {
 			return Err(bad());
 		}
-		let input_size = source["size"].as_u64().ok_or_else(bad)?;
-		let input_digest = source["digest"]
-			.as_str()
-			.filter(|d| valid_digest(d))
-			.ok_or_else(bad)?
-			.to_owned();
+		if !source["size"].is_u64() || !source["digest"].as_str().is_some_and(valid_digest) {
+			return Err(bad());
+		}
 		let output_bytes = positive_u32(&job["output_bytes"])?;
 		let disk_bytes = positive_u32(&job["disk_bytes"])?;
 		let max_output = self.config["output_bytes"].as_u64().unwrap_or(8 << 20);
@@ -509,15 +515,13 @@ impl Controller {
 			Some(v) => v.as_bool().ok_or_else(bad)?,
 		};
 		let (args, outputs) = document_command(&job["operation"])?;
-		Ok((
+		Ok(DocumentManifest {
 			args,
 			outputs,
 			output_bytes,
 			disk_bytes,
-			input_size,
-			input_digest,
 			release_on_ack,
-		))
+		})
 	}
 	// Called before admission, under exclusive ownership of the journal. A
 	// crashed process cannot adopt stdout from the old exec websocket.
@@ -715,8 +719,13 @@ impl Controller {
 				false,
 			)
 		} else {
-			let (args, outputs, output_bytes, disk_bytes, _, _, release_on_ack) =
-				self.validate_document_manifest(&b, false)?;
+			let DocumentManifest {
+				args,
+				outputs,
+				output_bytes,
+				disk_bytes,
+				release_on_ack,
+			} = self.validate_document_manifest(&b, false)?;
 			(
 				DOCUMENT,
 				Some((args, outputs, output_bytes, disk_bytes)),
@@ -1225,9 +1234,8 @@ impl Controller {
 							if !job.is_object() || field(job, "operation_id")? != op {
 								return Err(bad());
 							}
-							let (_, _, _, _, _, _, release_on_ack) =
-								self.validate_document_manifest(job, true)?;
-							Some((req_instance, intent_digest(job), release_on_ack))
+							let manifest = self.validate_document_manifest(job, true)?;
+							Some((req_instance, intent_digest(job), manifest.release_on_ack))
 						};
 						{
 							let _guard = self.isolated_lock.lock().await;
