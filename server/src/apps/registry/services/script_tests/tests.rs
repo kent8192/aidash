@@ -104,3 +104,12 @@ async fn a_test_without_an_observed_image_is_not_a_receipt() {
 	);
 	assert!(refuse_failed(&ExampleTestReport { receipts: vec![] }).is_err());
 }
+
+#[test]
+fn the_examples_of_a_version_share_the_time_of_one_command() {
+	let left = |seconds| remaining(Duration::from_secs(seconds)).map(NonZeroU32::get);
+	assert_eq!(left(0), Some(600));
+	assert_eq!(left(590), Some(10));
+	assert_eq!(left(600), None);
+	assert_eq!(left(u64::MAX), None);
+}

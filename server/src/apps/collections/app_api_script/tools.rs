@@ -112,7 +112,7 @@ pub async fn call_script_tool(
 		version: version.to_owned(),
 	};
 	let node = node_of(scope, node)?;
-	let _place = crate::http::waiting::place(&identity.tenant)?;
+	crate::http::waiting::admit(&identity.tenant)?;
 	let mut access = open_app_access(&f.store, identity).await?;
 	let started =
 		script_calls::start(f, &mut access, scope, &node, &tool, &input, idempotency_key).await;

@@ -80,7 +80,6 @@ pub async fn generate_with_model(
 ) -> Result<GenerateWithModelResultObject> {
 	require_declared(scope, &input.model)?;
 	let node = node_of(scope, &input.node)?;
-	let _place = crate::http::waiting::place(&identity.tenant)?;
 	let named = EntityRef::parse_short(&input.model)
 		.ok_or_else(|| Error::Invalid("model must be '<id>' or '<id>@<version>'".into()))?;
 	let schema = input.schema.map(|Json(schema)| schema);
@@ -104,6 +103,7 @@ pub async fn generate_with_model(
 		..Default::default()
 	};
 	let tenant = &identity.tenant;
+	crate::http::waiting::admit(tenant)?;
 	let mut access = open_app_access(&f.store, identity).await?;
 	let admitted = async {
 		let resource = access.node_resource(&node).await?;

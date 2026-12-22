@@ -8,10 +8,7 @@ use crate::{Error, Result};
 use std::{
 	collections::HashMap,
 	future::Future,
-	sync::{
-		Arc, Mutex,
-		atomic::{AtomicBool, Ordering},
-	},
+	sync::{Arc, Mutex},
 	time::Duration,
 };
 
@@ -26,7 +23,9 @@ tokio::task_local! {
 
 struct Current {
 	places: Places,
-	waited: Arc<AtomicBool>,
+	/// The place of this request. It is kept until the request ends, so every
+	/// request with the longer deadline counts against the limits.
+	held: Arc<Mutex<Option<Place>>>,
 }
 
 /// The places for waiting requests: half of the pool, an eighth for one Tenant.
@@ -53,16 +52,16 @@ impl Places {
 		deadline: Duration,
 		handler: impl Future<Output = T>,
 	) -> Option<T> {
-		let waited = Arc::new(AtomicBool::new(false));
+		let held = Arc::new(Mutex::new(None));
 		let current = Current {
 			places: self.clone(),
-			waited: waited.clone(),
+			held: held.clone(),
 		};
 		let mut handler = std::pin::pin!(CURRENT.scope(current, handler));
 		if let Ok(answer) = tokio::time::timeout(deadline, &mut handler).await {
 			return Some(answer);
 		}
-		if !waited.load(Ordering::Relaxed) {
+		if held.lock().expect("place of the request").is_none() {
 			return None;
 		}
 		tokio::time::timeout(LIMIT.saturating_sub(deadline), handler)
@@ -88,7 +87,7 @@ impl Places {
 }
 
 /// One place, given back when it is dropped.
-pub(crate) struct Place {
+struct Place {
 	places: Places,
 	tenant: String,
 }
@@ -105,17 +104,19 @@ impl Drop for Place {
 	}
 }
 
-/// Takes a place for work of this request that may take minutes. Call it before
-/// the work starts, and keep the place until the work ends. Work outside an HTTP
-/// request holds no permit and needs no place.
-pub(crate) fn place(tenant: &str) -> Result<Option<Place>> {
+/// Takes a place for this request, whose work may take minutes. Call it before
+/// that work starts. A request takes one place, however often it asks. Work
+/// outside an HTTP request holds no permit and needs no place.
+pub(crate) fn admit(tenant: &str) -> Result<()> {
 	CURRENT
 		.try_with(|current| {
-			let place = current.places.take(tenant)?;
-			current.waited.store(true, Ordering::Relaxed);
-			Ok(Some(place))
+			let mut held = current.held.lock().expect("place of the request");
+			if held.is_none() {
+				*held = Some(current.places.take(tenant)?);
+			}
+			Ok(())
 		})
-		.unwrap_or(Ok(None))
+		.unwrap_or(Ok(()))
 }
 
 #[cfg(test)]

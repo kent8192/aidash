@@ -361,7 +361,7 @@ pub async fn run_agent(
 			"runAgent returns the answer itself; event_key belongs to startAgent".into(),
 		));
 	}
-	let _place = crate::http::waiting::place(&identity.tenant)?;
+	crate::http::waiting::admit(&identity.tenant)?;
 	let deadline = tokio::time::Instant::now() + timeout;
 	let call = dispatch(f, identity, scope, &input, None).await?;
 	loop {

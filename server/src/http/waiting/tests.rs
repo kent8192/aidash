@@ -6,7 +6,10 @@ const DEADLINE: Duration = Duration::from_secs(30);
 async fn only_a_request_that_took_a_place_outlasts_the_deadline() {
 	let places = Places::new(128);
 	let work = |waits: bool, seconds: u64| async move {
-		let _place = waits.then(|| place("a").unwrap());
+		if waits {
+			admit("a").unwrap();
+			admit("a").unwrap();
+		}
 		tokio::time::sleep(Duration::from_secs(seconds)).await;
 	};
 	assert!(places.answer(DEADLINE, work(false, 31)).await.is_none());
@@ -38,7 +41,19 @@ fn waiting_requests_leave_half_of_the_pool() {
 	assert!(places.take("late").is_ok());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_keeps_its_place_until_it_ends() {
+	let places = Places::new(8);
+	let answer = places.answer(DEADLINE, async {
+		admit("a").unwrap();
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		places.take("a").is_err()
+	});
+	assert_eq!(answer.await, Some(true));
+	assert!(places.take("a").is_ok());
+}
+
 #[test]
 fn work_outside_a_request_needs_no_place() {
-	assert!(place("a").unwrap().is_none());
+	assert!(admit("a").is_ok());
 }

@@ -17,6 +17,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// The Deployment's limit for one Script tool command (ADR 0249).
@@ -65,8 +66,10 @@ pub(crate) struct Subject<'a> {
 	pub tool_version: &'a str,
 }
 
-/// Runs every example of a version on the Runner. An example the Runner could
-/// not run has no receipt, so the whole registration fails with that error.
+/// Runs every example of a version on the Runner. The examples share the time of
+/// one command, because the registration's request waits for all of them. An
+/// example the Runner could not run has no receipt, so the whole registration
+/// fails with that error.
 pub(crate) async fn run_example_tests(
 	runner: &dyn RunnerTransport,
 	config: &ScriptToolConfig,
@@ -91,7 +94,14 @@ pub(crate) async fn run_example_tests(
 	}
 	let program = script_tools::program(config, artifacts.to_vec());
 	let mut receipts = Vec::with_capacity(config.examples.len());
+	let started = Instant::now();
 	for example in &config.examples {
+		let seconds = remaining(started.elapsed()).ok_or_else(|| {
+			Error::Unprocessable(format!(
+				"the script example tests did not end within {COMMAND_SECONDS} s; '{}' did not run",
+				example.name
+			))
+		})?;
 		let ran_at = Utc::now();
 		let receipt = script_tools::run_test(
 			runner,
@@ -102,7 +112,7 @@ pub(crate) async fn run_example_tests(
 				program: program.clone(),
 				input: example.input.clone(),
 				mock_models: example.mock_models.clone(),
-				seconds: COMMAND_SECONDS,
+				seconds,
 			},
 		)
 		.await?;
@@ -123,6 +133,12 @@ pub(crate) async fn run_example_tests(
 		});
 	}
 	Ok(ExampleTestReport { receipts })
+}
+
+/// The seconds left for the next example after `elapsed`.
+fn remaining(elapsed: Duration) -> Option<NonZeroU32> {
+	let elapsed = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
+	NonZeroU32::new(COMMAND_SECONDS.get().saturating_sub(elapsed))
 }
 
 /// The output's digest, and why the example failed if it did.
