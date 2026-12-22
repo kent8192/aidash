@@ -1905,7 +1905,7 @@ pub(super) async fn deliver_queue_notice(
 /// The notice's parts for an External Agent seat, one for each Ask and each Run that
 /// wrote for it, with the key of each part. Every key is its own, so no part replaces
 /// another one.
-pub(super) fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
+fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
 	let Notice {
 		recipient,
 		messages,
