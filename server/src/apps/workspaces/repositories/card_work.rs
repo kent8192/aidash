@@ -75,6 +75,9 @@ pub(crate) struct Sources {
 	pub(crate) threads: BTreeSet<Uuid>,
 	/// Human requests with the Thread each is in.
 	pub(crate) requests: BTreeSet<(Uuid, Uuid)>,
+	/// It holds a fact the caller was shown only because the Card is theirs.
+	/// Nobody else may be shown what is made of it.
+	pub(crate) owned: bool,
 }
 
 impl Sources {
@@ -90,6 +93,7 @@ impl Sources {
 		self.records.extend(&other.records);
 		self.threads.extend(&other.threads);
 		self.requests.extend(&other.requests);
+		self.owned |= other.owned;
 	}
 }
 

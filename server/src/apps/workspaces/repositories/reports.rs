@@ -255,6 +255,7 @@ async fn readable<'a>(
 	access: &mut Access,
 	card: &'a CardScope<'a>,
 	direct: &BTreeMap<Uuid, Uuid>,
+	detail: Detail,
 	out: &mut CardProjection,
 ) -> Result<Readable<'a>> {
 	out.silence.merge(&card.work.silence);
@@ -298,7 +299,18 @@ async fn readable<'a>(
 		if !shown {
 			continue;
 		}
-		if !card.owner {
+		if card.owner {
+			// The owner is shown every queue. Only a report keeps what it read,
+			// so only a report asks who else would be shown this one.
+			if detail == Detail::Facts {
+				let sight = Box::pin(TeamSight::of(access, thread, team)).await?;
+				if sight.visible {
+					out.sources.merge(&sight.sources);
+				} else {
+					out.sources.owned = true;
+				}
+			}
+		} else {
 			let sight = Box::pin(TeamSight::of(access, thread, team)).await?;
 			for node in sight.silent {
 				// The member rows it hides may be counted above already.
@@ -483,7 +495,7 @@ pub(crate) async fn collect(
 	let direct = direct_threads(access, cards).await?;
 	for card in cards {
 		let mut out = CardProjection::default();
-		shown.push(readable(access, card, &direct, &mut out).await?);
+		shown.push(readable(access, card, &direct, detail, &mut out).await?);
 		projections.push(out);
 	}
 
@@ -696,13 +708,18 @@ pub(crate) async fn collect(
 
 		// The Root answers for the Card. A plan entry that has not started shows
 		// its taint only to the owner, who can read the whole plan.
-		out.root_tainted = any_tainted
-			|| (card.owner
-				&& card
-					.plan
-					.entries
-					.keys()
-					.any(|entry| marks.work.contains(entry)));
+		out.root_tainted = any_tainted;
+		if !any_tainted
+			&& card.owner
+			&& card
+				.plan
+				.entries
+				.keys()
+				.any(|entry| marks.work.contains(entry))
+		{
+			out.root_tainted = true;
+			out.sources.owned = true;
+		}
 		if let Some(root) = root_at {
 			out.items[root].tainted = out.root_tainted;
 		}

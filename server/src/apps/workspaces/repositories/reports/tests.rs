@@ -522,6 +522,18 @@ async fn report_for(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapsho
 	access.finish(report).await.unwrap()
 }
 
+/// The report of `viewer` with what an App Run would keep of its read.
+async fn report_with_sources(
+	env: &FixtureEnv,
+	viewer: &SubjectIdentity,
+) -> (ReportSnapshot, Sources) {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	access.use_node(env.node.clone()).await.unwrap();
+	let read = report(&mut access, env.node.clone()).await;
+	access.finish(read).await.unwrap()
+}
+
 /// Read the board and the report as `viewer` and check that they agree.
 async fn report_matching_board(env: &FixtureEnv, viewer: &SubjectIdentity) -> ReportSnapshot {
 	let mut access = Access::begin(&env.store, viewer).await.unwrap();
@@ -1073,8 +1085,17 @@ async fn a_queue_stays_hidden_from_a_viewer_who_cannot_read_a_members_run(
 	assert_eq!(hidden.queue_counts, Some(QueueOutcomeCounts::default()));
 	assert!(hidden.failed.iter().all(|row| row.queue.is_none()));
 	// The person who asked for the Card keeps the whole of it.
-	let owner = report_for(&env, &env.alice).await;
+	let (owner, sources) = report_with_sources(&env, &env.alice).await;
 	assert_eq!(owner.queue_counts, open.queue_counts);
+	assert!(sources.records.contains(&(queue.team, "run", run)));
+	assert!(!sources.owned, "others are judged by the member's rows");
+
+	// With no member left to judge others by, the counts stay the owner's.
+	env.hide_run_from(2, "alice", run).await;
+	let (owner, sources) = report_with_sources(&env, &env.alice).await;
+	assert_eq!(owner.queue_counts, open.queue_counts);
+	assert!(!sources.records.contains(&(queue.team, "run", run)));
+	assert!(sources.owned);
 }
 
 /// A readable Task keeps its own status, but what its hidden Run says about the

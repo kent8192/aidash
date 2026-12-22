@@ -1165,6 +1165,18 @@ pub async fn work_report(
 					return Ok(report);
 				};
 				let tenant = access.identity.tenant.clone();
+				if sources.owned {
+					let viewer = access.identity.subject.clone();
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run_id,
+						Some(node.name.as_str()),
+						"tasks",
+						AppSource::Viewer(viewer),
+					)
+					.await?;
+				}
 				let mut threads = BTreeMap::<Uuid, Vec<(String, Uuid)>>::new();
 				let mut kinds = BTreeSet::new();
 				for (thread, kind, id) in sources.records {
