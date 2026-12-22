@@ -82,7 +82,7 @@ pub const MODEL_REGISTRATION: &[(&str, OnRegister)] = classify!(ModelConfig {
 	cache_mode: OnRegister::Derived,
 });
 
-/// Fields of the `context_source` declaration a Source may carry. A Source
+/// Fields of the `context_source` declaration a Source or a Memory may carry. One
 /// without one keeps its adapter's own bounded behavior and gains none here.
 pub const SOURCE_REGISTRATION: &[(&str, OnRegister)] = classify!(SourceDeclaration {
 	provider: OnRegister::Authored,

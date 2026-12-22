@@ -115,10 +115,7 @@ fn source_lag(config: &Value) -> Vec<&'static str> {
 	let declaration: Option<SourceDeclaration> =
 		serde_json::from_value(config["context_source"].clone()).unwrap();
 	let (query, refresh) = declaration.map_or(
-		(
-			QueryPolicy::from_omitted().into(),
-			RefreshPolicy::from_omitted(),
-		),
+		(QueryPolicy::latest().into(), RefreshPolicy::from_omitted()),
 		|SourceDeclaration {
 		     provider: _,
 		     operation: _,

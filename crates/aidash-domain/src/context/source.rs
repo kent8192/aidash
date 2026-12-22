@@ -47,10 +47,6 @@ pub enum QueryPolicy {
 	AcceptedInputsFirstV1,
 }
 impl QueryPolicy {
-	/// What a definition that names no Query Policy means.
-	pub const fn from_omitted() -> Self {
-		Self::AcceptedInputsFirstV1
-	}
 	pub const fn latest() -> Self {
 		Self::AcceptedInputsFirstV1
 	}
@@ -58,15 +54,22 @@ impl QueryPolicy {
 
 /// The Query Policy as written in a stored definition. An immutable definition
 /// can still name a retired one; [`SourceDeclaration::validate`] refuses it.
+/// Registration writes the policy a new definition omits, so an omission in a
+/// stored one predates that and still means `task-inputs@1`. It is never read as
+/// a newer policy: [`SourceDeclaration::validate_admitted`] refuses it (ADR 0249).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum QueryPolicyPin {
 	Active(QueryPolicy),
 	Retired(RetiredQueryPolicy),
+	Omitted,
 }
 impl QueryPolicyPin {
 	const fn from_omitted() -> Self {
-		Self::Active(QueryPolicy::from_omitted())
+		Self::Omitted
+	}
+	fn is_omitted(&self) -> bool {
+		matches!(self, Self::Omitted)
 	}
 }
 impl From<QueryPolicy> for QueryPolicyPin {
@@ -120,7 +123,10 @@ pub struct SourceDeclaration {
 	pub pin: PinPolicy,
 	#[serde(default)]
 	pub volatility: Volatility,
-	#[serde(default = "QueryPolicyPin::from_omitted")]
+	#[serde(
+		default = "QueryPolicyPin::from_omitted",
+		skip_serializing_if = "QueryPolicyPin::is_omitted"
+	)]
 	#[schemars(with = "QueryPolicy")]
 	pub query: QueryPolicyPin,
 	#[serde(default = "RefreshPolicy::from_omitted")]
@@ -172,6 +178,17 @@ impl SourceDeclaration {
 			));
 		}
 		Ok(())
+	}
+	/// [`Self::validate`] for a declaration that a Run executes. A submitted
+	/// definition may still omit its Query Policy; a stored one may not.
+	pub fn validate_admitted(&self) -> Result<()> {
+		if self.query.is_omitted() {
+			return Err(Error::Invalid(format!(
+				"This Context Source names no Query Policy, which means {}, now retired. Register a new version to use accepted-inputs-first@1.",
+				RetiredQueryPolicy::TaskInputsV1
+			)));
+		}
+		self.validate()
 	}
 	pub fn references(&self) -> Vec<(QualifiedRef, String)> {
 		let mut refs = self

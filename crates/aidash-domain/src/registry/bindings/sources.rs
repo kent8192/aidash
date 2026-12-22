@@ -221,7 +221,7 @@ impl NativeContext {
 			} else {
 				Volatility::Step
 			},
-			query: QueryPolicy::from_omitted().into(),
+			query: QueryPolicy::latest().into(),
 			refresh: RefreshPolicy::from_omitted(),
 			disclosure: SourceDisclosure::default(),
 			required_home: false,
@@ -374,7 +374,7 @@ pub(super) fn validate_dependencies(snapshot: &super::BindingSnapshot) -> Result
 		// provider from inheriting these exceptions.
 		let builtin_memory = super::memory_defaults::is_builtin_memory(&source.definition);
 		if !builtin_memory {
-			declaration.validate()?;
+			declaration.validate_admitted()?;
 		}
 		if snapshot.remote
 			&& !builtin_memory

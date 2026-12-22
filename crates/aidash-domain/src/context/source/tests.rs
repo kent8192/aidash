@@ -74,7 +74,7 @@ fn query_order_follows_the_accepted_sequence_and_not_the_slice() {
 	assert!(!alone.truncated);
 }
 #[test]
-fn a_retired_query_policy_is_readable_but_not_valid() {
+fn a_retired_or_omitted_query_policy_is_readable_but_never_runs() {
 	let declaration = |query: Option<&str>| {
 		let mut value = json!({"provider":"test","operation":"read","tools":{"read":[],"write":[],"detail":null}});
 		if let Some(query) = query {
@@ -82,12 +82,20 @@ fn a_retired_query_policy_is_readable_but_not_valid() {
 		}
 		serde_json::from_value::<SourceDeclaration>(value)
 	};
+	let current = declaration(Some("accepted-inputs-first@1")).unwrap();
+	assert_eq!(current.query, QueryPolicy::latest().into());
+	current.validate_admitted().unwrap();
+
+	// A submission may omit the policy, which registration then writes. A stored
+	// omission keeps its bytes and its old meaning, so a Run refuses it.
 	let omitted = declaration(None).unwrap();
-	assert_eq!(omitted.query, QueryPolicy::AcceptedInputsFirstV1.into());
+	assert_eq!(omitted.query, QueryPolicyPin::Omitted);
+	assert_eq!(json!(omitted).get("query"), None);
 	omitted.validate().unwrap();
-	assert_eq!(
-		declaration(Some("accepted-inputs-first@1")).unwrap(),
-		omitted
+	let refusal = omitted.validate_admitted().unwrap_err().to_string();
+	assert!(
+		refusal.contains("task-inputs@1") && refusal.contains("accepted-inputs-first@1"),
+		"{refusal}"
 	);
 
 	let retired = declaration(Some("task-inputs@1")).unwrap();
@@ -96,6 +104,7 @@ fn a_retired_query_policy_is_readable_but_not_valid() {
 		retired.validate().unwrap_err().to_string(),
 		"Query Policy task-inputs@1 has been retired. Use accepted-inputs-first@1."
 	);
+	assert!(retired.validate_admitted().is_err());
 	assert!(declaration(Some("task-inputs@2")).is_err());
 }
 #[test]
@@ -111,7 +120,7 @@ fn explicit_policy_rejects_duplicate_tools_and_required_home_enforcement() {
 		},
 		pin: PinPolicy::Always,
 		volatility: Volatility::Step,
-		query: QueryPolicy::from_omitted().into(),
+		query: QueryPolicy::latest().into(),
 		refresh: RefreshPolicy::from_omitted(),
 		disclosure: SourceDisclosure {
 			previews: true,

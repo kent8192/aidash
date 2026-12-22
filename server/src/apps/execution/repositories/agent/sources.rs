@@ -338,7 +338,7 @@ impl Environment<'_> {
 						tools: SourceTools::default(),
 						pin: PinPolicy::Always,
 						volatility: Volatility::Step,
-						query: QueryPolicy::from_omitted().into(),
+						query: QueryPolicy::latest().into(),
 						refresh: RefreshPolicy::from_omitted(),
 						disclosure: SourceDisclosure::default(),
 						required_home: false,

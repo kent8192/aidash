@@ -2607,15 +2607,17 @@ async fn remote_home_receipt_obligation_rejects_on_demand_despite_false_declarat
 }
 
 #[rstest::rstest]
-#[case::both_omitted(None, None, true)]
-#[case::one_explicit(Some("accepted-inputs-first@1"), None, true)]
-#[case::both_explicit(Some("accepted-inputs-first@1"), Some("accepted-inputs-first@1"), true)]
-#[case::retired(Some("task-inputs@1"), None, false)]
-#[case::both_retired(Some("task-inputs@1"), Some("task-inputs@1"), false)]
+#[case::undeclared(None, None, true)]
+#[case::one_explicit(Some(json!("accepted-inputs-first@1")), None, true)]
+#[case::both_explicit(Some(json!("accepted-inputs-first@1")), Some(json!("accepted-inputs-first@1")), true)]
+#[case::retired(Some(json!("task-inputs@1")), None, false)]
+#[case::stored_omission(Some(Value::Null), None, false)]
+#[case::stored_omission_beside_the_current_policy(Some(json!("accepted-inputs-first@1")), Some(Value::Null), false)]
 #[tokio::test]
 async fn a_run_binds_semantic_sources_only_under_the_current_query_policy(
-	#[case] first_query: Option<&str>,
-	#[case] second_query: Option<&str>,
+	// `None` declares no Context Source; `null` declares one without a policy.
+	#[case] first_query: Option<Value>,
+	#[case] second_query: Option<Value>,
 	#[case] accepted: bool,
 ) {
 	let mut catalog = Catalog::new();
@@ -2629,7 +2631,10 @@ async fn a_run_binds_semantic_sources_only_under_the_current_query_policy(
 	] {
 		let mut source = json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}});
 		if let Some(query) = query {
-			source["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":query});
+			source["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+			if !query.is_null() {
+				source["context_source"]["query"] = query;
+			}
 		}
 		catalog.insert(entry(id, "source", source));
 		config
