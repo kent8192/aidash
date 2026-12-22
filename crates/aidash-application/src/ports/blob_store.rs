@@ -210,8 +210,9 @@ pub trait BlobStore: Send + Sync {
 	/// Whether any generation of the digest exists, with the same caveat as
 	/// [`BlobStore::get`].
 	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool>;
-	/// Remove every generation of the digest, including those of other Cells that share the object storage and of writers that
-	/// have not published yet. Collection and Node purge therefore use
+	/// Remove every generation of the digest, including those of other Cells
+	/// that share the object storage and of writers that have not published
+	/// yet. Collection and Node purge therefore use
 	/// [`FencedBlobs::delete_generation`], and Tenant purge uses
 	/// [`BlobStore::delete_tenant`].
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
