@@ -651,7 +651,7 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
 	let model = json!({"id":"responses-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Responses model"},"description":{"en":"Responses route"},
-		"config":{"provider":"openrouter","model_id":"vendor/responses","endpoint":"https://openrouter.ai/api/v1",
+		"config":{"provider":"openrouter","model_id":"anthropic/unprobed-fixture","endpoint":"https://openrouter.ai/api/v1",
 			"provider_credential":"openrouter","wire_api":"responses","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	start_agent(&f, &app, &token, model, "responses-agent").await;
 	let worker = Harness {
@@ -693,6 +693,14 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		.collect();
 	assert_eq!(requests.len(), 2, "{requests:?}");
 	assert!(requests.iter().all(|body| body["stream"] == true));
+	// The slug caches explicitly over Chat. Nobody checked it over Responses, so
+	// its registration sent no breakpoints here (ADR 0251).
+	assert!(
+		requests
+			.iter()
+			.all(|body| !body.to_string().contains("prompt_cache_breakpoint")),
+		"{requests:?}"
+	);
 	// The provider reports five input and three output tokens on turn one.
 	// Turn two compares against the settled five, even after a tool result.
 	let sql = Query::select()

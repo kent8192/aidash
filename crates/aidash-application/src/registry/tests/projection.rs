@@ -363,18 +363,27 @@ async fn replaying_a_model_stored_without_a_cache_mode_is_idempotent() {
 	);
 }
 
-/// A new model on a checked OpenRouter route declares explicit caching (ADR 0115).
+/// A new model on a checked OpenRouter route declares explicit caching (ADR 0115),
+/// over Responses only for a probed family (ADR 0251).
 #[rstest]
-#[case::claude("anthropic/claude-haiku-5.5", None, Some("explicit"))]
-#[case::gpt("openai/gpt-6.1-terra", None, Some("explicit"))]
-#[case::gemini_caches_on_its_own("google/gemini-3.8-flash", None, None)]
-#[case::older_gpt("openai/gpt-5.5", None, None)]
-#[case::declared_off_is_kept("anthropic/claude-haiku-5.5", Some("none"), Some("none"))]
+#[case::claude("anthropic/claude-haiku-5.5", json!({}), Some("explicit"))]
+#[case::gpt("openai/gpt-6.1-terra", json!({}), Some("explicit"))]
+#[case::named_chat("anthropic/claude-haiku-5.5", json!({"wire_api":"chat"}), Some("explicit"))]
+#[case::probed_responses("anthropic/claude-haiku-5.5", json!({"wire_api":"responses"}), Some("explicit"))]
+#[case::unprobed_responses("anthropic/unprobed-fixture", json!({"wire_api":"responses"}), None)]
+#[case::chosen_on_responses(
+	"anthropic/unprobed-fixture",
+	json!({"wire_api":"responses","cache_mode":"explicit"}),
+	Some("explicit")
+)]
+#[case::gemini_caches_on_its_own("google/gemini-3.8-flash", json!({}), None)]
+#[case::older_gpt("openai/gpt-5.5", json!({}), None)]
+#[case::declared_off_is_kept("anthropic/claude-haiku-5.5", json!({"cache_mode":"none"}), Some("none"))]
 #[tokio::test]
 async fn new_models_on_checked_routes_declare_explicit_caching(
 	validation: DefinitionValidation,
 	#[case] model_id: &str,
-	#[case] declared: Option<&str>,
+	#[case] declared: Value,
 	#[case] stored: Option<&str>,
 ) {
 	// Arrange
@@ -382,8 +391,8 @@ async fn new_models_on_checked_routes_declare_explicit_caching(
 	scope.put_builtins(NODE);
 	let mut config = model_config();
 	config["model_id"] = json!(model_id);
-	if let Some(declared) = declared {
-		config["cache_mode"] = json!(declared);
+	for (field, value) in declared.as_object().unwrap() {
+		config[field] = value.clone();
 	}
 	// Act
 	register_definition(

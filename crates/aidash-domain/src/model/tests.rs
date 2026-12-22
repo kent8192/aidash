@@ -439,16 +439,22 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 }
 
 #[rstest::rstest]
-#[case::keyless_endpoint("endpoint", "http://127.0.0.1:11434/v1", false)]
-#[case::chat_api("wire_api", "chat", true)]
-#[case::responses_api("wire_api", "responses", true)]
-fn the_route_and_not_the_wire_api_decides_the_default_cache_mode(
+#[case::keyless_endpoint(
+	"anthropic/claude-haiku-5.5",
+	"endpoint",
+	"http://127.0.0.1:11434/v1",
+	false
+)]
+#[case::chat_api("anthropic/claude-haiku-5.5", "wire_api", "chat", true)]
+#[case::probed_responses_api("anthropic/claude-haiku-5.5", "wire_api", "responses", true)]
+#[case::unprobed_responses_api("anthropic/unprobed-fixture", "wire_api", "responses", false)]
+fn only_a_checked_route_defaults_to_explicit_caching(
+	#[case] model_id: &str,
 	#[case] field: &str,
 	#[case] value: &str,
 	#[case] explicit: bool,
 ) {
-	let mut config =
-		serde_json::to_value(cached_model("anthropic/claude-haiku-5.5", None)).unwrap();
+	let mut config = serde_json::to_value(cached_model(model_id, None)).unwrap();
 	config[field] = serde_json::json!(value);
 	let config: ModelConfig = serde_json::from_value(config).unwrap();
 	assert_eq!(config.explicit_cache_by_default(), explicit);
