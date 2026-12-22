@@ -112,6 +112,7 @@ const copy = {
       procedure: "Procedure",
       router: "Router",
       watcher: "Watcher",
+      allowed_script_tools: "Script tools the code may call",
     } satisfies Record<UpdateField, string>,
     applyUpdate: "Apply this version",
   },
@@ -177,6 +178,7 @@ const copy = {
       procedure: "手順書",
       router: "Router",
       watcher: "Watcher",
+      allowed_script_tools: "コードから呼べる Script tool",
     } satisfies Record<UpdateField, string>,
     applyUpdate: "このバージョンを適用",
   },
@@ -244,14 +246,15 @@ export function DutyTemplateDetail({ template }: { template: DutyTemplate }) {
       )}
       <h3 className="text-xs font-semibold">{words.triggers}</h3>
       <TriggerList triggers={template.triggers} />
-      {template.router && (
+      {(template.router_tool || template.router) && (
         <Hint>
-          {words.router}: {template.router.language}
+          {words.router}: {template.router_tool ?? template.router?.language}
         </Hint>
       )}
       {template.watcher && (
         <Hint>
-          {words.watcher}: {template.watcher.script.language}
+          {words.watcher}:{" "}
+          {template.watcher_tool ?? template.watcher.script?.language}
         </Hint>
       )}
       {template.agent && (

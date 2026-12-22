@@ -31,6 +31,9 @@ export type DutyTemplate = {
   procedure: string;
   router?: Script | null;
   watcher?: Watcher | null;
+  router_tool?: string | null;
+  watcher_tool?: string | null;
+  allowed_script_tools?: string[];
   triggers: ExpectedTrigger[];
   agent?: { id: string; version: string } | null;
 };
@@ -61,6 +64,9 @@ export function templateOf(manifest: {
     procedure: String(config.procedure ?? ""),
     router: config.router ?? null,
     watcher: config.watcher ?? null,
+    router_tool: config.router_tool ?? null,
+    watcher_tool: config.watcher_tool ?? null,
+    allowed_script_tools: config.allowed_script_tools ?? [],
     triggers: Array.isArray(config.triggers) ? config.triggers : [],
     agent: config.agent ?? null,
   };
@@ -239,7 +245,12 @@ export function installBody(
 
 /** What a later template version changes in a Duty: the fields an update
  *  replaces, each as the text the person compares. */
-export type UpdateField = "mission" | "procedure" | "router" | "watcher";
+export type UpdateField =
+  | "mission"
+  | "procedure"
+  | "router"
+  | "watcher"
+  | "allowed_script_tools";
 export type UpdateChange = {
   field: UpdateField;
   before: string;
@@ -248,14 +259,25 @@ export type UpdateChange = {
 /** One line of a line diff: kept, removed or added. */
 export type DiffLine = { kind: " " | "-" | "+"; text: string };
 
-function scriptText(script?: Script | null): string {
+/** The parts of a Duty or a template that say what its scripts run. */
+type Scripts = Pick<
+  DutyTemplate,
+  "router" | "watcher" | "router_tool" | "watcher_tool" | "allowed_script_tools"
+>;
+
+function scriptText(script?: Script | null, tool?: string | null): string {
+  if (tool) return `Script tool ${tool}`;
   return script ? `${script.language}\n${script.source}` : "";
 }
 
-function watcherText(watcher?: Watcher | null): string {
+function watcherText({ watcher, watcher_tool }: Scripts): string {
   return watcher
-    ? `every ${watcher.every_seconds} s\n${scriptText(watcher.script)}`
+    ? `every ${watcher.every_seconds} s\n${scriptText(watcher.script, watcher_tool)}`
     : "";
+}
+
+function allowedText(scripts: Scripts): string {
+  return (scripts.allowed_script_tools ?? []).join("\n");
 }
 
 /** The fields a template update would replace in `duty` and how, in the
@@ -263,19 +285,19 @@ function watcherText(watcher?: Watcher | null): string {
  *  update replaces the mission, procedure and scripts; it keeps the
  *  Duty's title, Agent and triggers (#1011 D4). */
 export function updateChanges(
-  duty: {
-    mission: string;
-    procedure: string;
-    router?: Script | null;
-    watcher?: Watcher | null;
-  },
+  duty: { mission: string; procedure: string } & Scripts,
   template: DutyTemplate,
 ): UpdateChange[] {
   const fields: [UpdateField, string, string][] = [
     ["mission", duty.mission, template.mission],
     ["procedure", duty.procedure, template.procedure],
-    ["router", scriptText(duty.router), scriptText(template.router)],
-    ["watcher", watcherText(duty.watcher), watcherText(template.watcher)],
+    [
+      "router",
+      scriptText(duty.router, duty.router_tool),
+      scriptText(template.router, template.router_tool),
+    ],
+    ["watcher", watcherText(duty), watcherText(template)],
+    ["allowed_script_tools", allowedText(duty), allowedText(template)],
   ];
   return fields
     .filter(([, before, after]) => before !== after)
