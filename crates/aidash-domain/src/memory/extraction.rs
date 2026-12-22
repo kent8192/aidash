@@ -7,8 +7,8 @@
 //! without losing the rest of the batch (#1163). Batch-local causal references
 //! are resolved only to host-issued admitted identities.
 use super::{
-	Bounds, Content, Entity, EntityCanonicalizationCounts, Evidence, Kind, Learning, Link,
-	LinkKind, RawEntity, TimeRange, Verification,
+	Bounds, Content, ContentValidationError, Entity, EntityCanonicalizationCounts, Evidence, Kind,
+	Learning, Link, LinkKind, RawEntity, TimeRange, Verification,
 };
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -72,11 +72,76 @@ pub struct Extraction {
 	pub causal: Vec<CausalRelation>,
 }
 
+/// Why the host did not admit a fact. It never quotes the fact, so it is safe
+/// to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropReason {
+	/// The answer holds more facts than one call may return.
+	FactBoundExceeded,
+	MissingEvidence,
+	/// A position outside the supplied evidence.
+	InvalidEvidenceIndex(usize),
+	/// A Journal citation outside the retained eligible ranges.
+	CitationOutOfRange,
+	Content(ContentValidationError),
+}
+impl std::fmt::Display for DropReason {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::FactBoundExceeded => f.write_str("answer exceeds its fact bound"),
+			Self::MissingEvidence => f.write_str("fact cites no evidence"),
+			Self::InvalidEvidenceIndex(position) => {
+				write!(f, "fact cites evidence {position}, which was not supplied")
+			}
+			Self::CitationOutOfRange => {
+				f.write_str("fact cites Journal events outside the retained eligible ranges")
+			}
+			Self::Content(error) => error.fmt(f),
+		}
+	}
+}
+
 /// A fact the host did not admit, with the position the model gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dropped {
 	pub index: usize,
-	pub reason: String,
+	pub reason: DropReason,
+}
+
+/// What a model claims in one fact, apart from its evidence. Both extraction
+/// contracts reduce to it.
+pub(super) struct Claim {
+	pub text: String,
+	pub kind: ExtractedKind,
+	pub learning: Learning,
+	pub occurred: Option<TimeRange>,
+	pub entities: Vec<RawEntity>,
+}
+
+/// Turn a claim into storable content without links, repairing its entities
+/// first. The caller sets the verification and has resolved the evidence.
+pub(super) fn admit_content(
+	claim: Claim,
+	verification: Verification,
+	evidence: Vec<Evidence>,
+	bounds: &Bounds,
+) -> std::result::Result<(Content, EntityCanonicalizationCounts), DropReason> {
+	let (entities, counts) = Entity::canonicalize_batch(claim.entities, bounds.max_entities);
+	let content = Content {
+		mental_model: None,
+		text: claim.text,
+		kind: claim.kind.into(),
+		learning: claim.learning,
+		verification,
+		occurred: claim.occurred,
+		entities,
+		evidence,
+		links: vec![],
+	};
+	content
+		.validate_detailed(bounds)
+		.map_err(DropReason::Content)?;
+	Ok((content, counts))
 }
 
 /// The facts of one extraction the host can store, as unverified [`Content`]
@@ -86,7 +151,7 @@ pub struct Dropped {
 pub struct Admitted {
 	pub facts: Vec<Content>,
 	pub causal: Vec<CausalRelation>,
-	pub dropped: Vec<Dropped>,
+	dropped: Vec<Dropped>,
 	/// Entity repairs across the admitted facts.
 	pub canonicalization: EntityCanonicalizationCounts,
 }
@@ -192,39 +257,39 @@ impl ExtractedFact {
 		self,
 		supplied: &[Evidence],
 		bounds: &Bounds,
-	) -> std::result::Result<(Content, EntityCanonicalizationCounts), String> {
+	) -> std::result::Result<(Content, EntityCanonicalizationCounts), DropReason> {
 		if self.evidence.is_empty() {
-			return Err("fact cites no evidence".into());
+			return Err(DropReason::MissingEvidence);
 		}
 		let mut evidence = Vec::with_capacity(self.evidence.len());
 		for position in self.evidence {
 			let proof = supplied
 				.get(position)
-				.ok_or_else(|| format!("fact cites evidence {position}, which was not supplied"))?;
+				.ok_or(DropReason::InvalidEvidenceIndex(position))?;
 			if !evidence.contains(proof) {
 				evidence.push(proof.clone());
 			}
 		}
-		let (entities, counts) = Entity::canonicalize_batch(self.entities, bounds.max_entities);
-		let content = Content {
-			mental_model: None,
-			text: self.text,
-			kind: self.kind.into(),
-			learning: self.learning,
-			verification: Verification::Unverified,
-			occurred: self.occurred,
-			entities,
+		admit_content(
+			Claim {
+				text: self.text,
+				kind: self.kind,
+				learning: self.learning,
+				occurred: self.occurred,
+				entities: self.entities,
+			},
+			Verification::Unverified,
 			evidence,
-			links: vec![],
-		};
-		content
-			.validate(bounds)
-			.map_err(|error| error.to_string())?;
-		Ok((content, counts))
+			bounds,
+		)
 	}
 }
 
 impl Admitted {
+	pub fn dropped(&self) -> &[Dropped] {
+		&self.dropped
+	}
+
 	/// Bind the batch's causal relations to the host-issued identities of its
 	/// kept facts, in order.
 	pub fn resolve(mut self, ids: &[Uuid], bounds: &Bounds) -> Result<Vec<Content>> {

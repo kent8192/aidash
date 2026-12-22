@@ -55,6 +55,49 @@ impl Budget {
 	}
 }
 
+/// Log what the host dropped or repaired in one extraction answer. Reasons and
+/// counts never quote the answer, which is Tenant memory.
+pub fn log_admission(
+	mode: std::fmt::Arguments<'_>,
+	dropped: &[extraction::Dropped],
+	canonicalization: &EntityCanonicalizationCounts,
+) {
+	for dropped in dropped {
+		tracing::warn!(
+			mode,
+			fact = dropped.index,
+			reason = %dropped.reason,
+			"memory extraction dropped a fact it could not admit"
+		);
+	}
+	let EntityCanonicalizationCounts {
+		dropped_empty_entities,
+		dropped_empty_aliases,
+		deduped_aliases,
+		truncated_entities,
+		truncated_aliases,
+	} = *canonicalization;
+	if canonicalization.has_truncation() {
+		tracing::info!(
+			mode,
+			dropped_empty_entities,
+			dropped_empty_aliases,
+			deduped_aliases,
+			truncated_entities,
+			truncated_aliases,
+			"memory extraction truncated entities to their bound"
+		);
+	} else if !canonicalization.is_empty() {
+		tracing::debug!(
+			mode,
+			dropped_empty_entities,
+			dropped_empty_aliases,
+			deduped_aliases,
+			"memory extraction repaired entities"
+		);
+	}
+}
+
 /// Model-facing data for Built-in Memory at Task start.
 pub fn start_recall_content(units: &[Unit]) -> serde_json::Value {
 	if units.is_empty() {
@@ -162,14 +205,11 @@ impl Engine<'_> {
 			.await?;
 		budget.charge()?;
 		let admitted = output.output.admit(evidence, &self.policy.bounds)?;
-		for dropped in &admitted.dropped {
-			tracing::warn!(
-				?mode,
-				fact = dropped.index,
-				reason = %dropped.reason,
-				"memory extraction dropped a fact it could not admit"
-			);
-		}
+		log_admission(
+			format_args!("{mode:?}"),
+			admitted.dropped(),
+			&admitted.canonicalization,
+		);
 		Ok(admitted)
 	}
 
@@ -195,7 +235,7 @@ impl Engine<'_> {
 			)
 			.await?;
 		scope.reenter().await?;
-		let dropped = extracted.dropped.len();
+		let dropped = extracted.dropped().len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
 			.collect();
@@ -313,12 +353,13 @@ impl Engine<'_> {
 					.into(),
 			));
 		}
+		let dropped = extracted.dropped().len();
 		Ok(Learned {
 			candidates: scope
 				.propose(bank, source, &extracted.facts, &self.policy.bounds)
 				.await?,
 			facts: extracted.facts,
-			dropped: extracted.dropped.len(),
+			dropped,
 		})
 	}
 

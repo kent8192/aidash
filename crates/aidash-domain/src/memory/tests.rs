@@ -542,22 +542,46 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 /// #1163: one fact the host cannot admit is dropped on its own; the rest of
 /// the range is still learned, and causal relations follow the kept facts.
 #[rstest::rstest]
-#[case::no_evidence(extracted("dropped", vec![]), "fact cites no evidence")]
-#[case::unsupplied_evidence(extracted("dropped", vec![1]), "not supplied")]
-#[case::blank_text(extracted("  ", vec![0]), "exceeds its declared bounds")]
+#[case::no_evidence(extracted("dropped", vec![]), extraction::DropReason::MissingEvidence)]
+#[case::unsupplied_evidence(
+	extracted("dropped", vec![0, 7]),
+	extraction::DropReason::InvalidEvidenceIndex(7)
+)]
+#[case::blank_text(
+	extracted("  ", vec![0]),
+	extraction::DropReason::Content(ContentValidationError::EmptyText)
+)]
+#[case::oversized_text(
+	extracted(&"x".repeat(1024), vec![0]),
+	extraction::DropReason::Content(ContentValidationError::UnitBytesExceeded)
+)]
+#[case::inverted_time(
+	extraction::ExtractedFact {
+		occurred: Some(inverted_time()),
+		..extracted("dropped", vec![0])
+	},
+	extraction::DropReason::Content(ContentValidationError::InvertedTimeRange)
+)]
+#[case::invalid_supplied_evidence(
+	extracted("dropped", vec![1]),
+	extraction::DropReason::Content(ContentValidationError::InvalidEvidence)
+)]
 fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 	#[case] bad: extraction::ExtractedFact,
-	#[case] reason: &str,
+	#[case] reason: extraction::DropReason,
 ) {
 	use extraction::{CausalRelation, Extraction};
 	// Arrange
 	let proof = journal_proof();
+	let invalid = Evidence::JournalRange {
+		run_id: Uuid::nil(),
+		from_seq: 1,
+		through_seq: 1,
+	};
+	let mut kept = extracted("kept before", vec![0, 0]);
+	kept.entities = vec![raw_entity("Kestrel", "device", &["KESTREL"])];
 	let batch = Extraction {
-		facts: vec![
-			extracted("kept before", vec![0, 0]),
-			bad,
-			extracted("kept after", vec![0]),
-		],
+		facts: vec![kept, bad, extracted("kept after", vec![0])],
 		causal: vec![
 			CausalRelation {
 				cause: 0,
@@ -573,9 +597,7 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 	};
 
 	// Act
-	let admitted = batch
-		.admit(std::slice::from_ref(&proof), &bounds())
-		.unwrap();
+	let admitted = batch.admit(&[proof.clone(), invalid], &bounds()).unwrap();
 
 	// Assert
 	let texts: Vec<_> = admitted
@@ -584,13 +606,11 @@ fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
 		.map(|fact| fact.text.as_str())
 		.collect();
 	assert_eq!(texts, ["kept before", "kept after"]);
-	assert_eq!(admitted.dropped.len(), 1);
-	assert_eq!(admitted.dropped[0].index, 1);
-	assert!(
-		admitted.dropped[0].reason.contains(reason),
-		"{}",
-		admitted.dropped[0].reason
+	assert_eq!(
+		admitted.dropped(),
+		[extraction::Dropped { index: 1, reason }]
 	);
+	assert_eq!(admitted.canonicalization.deduped_aliases, 1);
 	// A repeated position cites the evidence once.
 	assert_eq!(admitted.facts[0].evidence, vec![proof]);
 	assert_eq!(admitted.causal.len(), 1);
@@ -973,6 +993,70 @@ fn graph_resolves_explicit_multilingual_aliases_and_occurrence_edges_with_curren
 	);
 }
 
+fn inverted_time() -> TimeRange {
+	TimeRange {
+		start: "2026-01-02T00:00:00Z".parse().unwrap(),
+		end: "2026-01-01T00:00:00Z".parse().unwrap(),
+	}
+}
+
+/// #2143: a caller learns which rule was broken, not only that one was.
+/// `Serialization` is absent because no `Content` value fails to serialize.
+#[rstest::rstest]
+#[case::question(|c: &mut Content| c.kind = Kind::MentalModel, ContentValidationError::MentalModelQuestionInvalid)]
+#[case::text(|c: &mut Content| c.text = " ".into(), ContentValidationError::EmptyText)]
+#[case::bytes(|c: &mut Content| c.text = "x".repeat(1024), ContentValidationError::UnitBytesExceeded)]
+#[case::entities(
+	|c: &mut Content| c.entities = (0..5).map(|n| entity(&n.to_string(), "c", &[])).collect(),
+	ContentValidationError::TooManyEntities
+)]
+#[case::aliases(
+	|c: &mut Content| c.entities = vec![entity("n", "c", &["1", "2", "3", "4", "5"])],
+	ContentValidationError::TooManyEntityAliases
+)]
+#[case::evidence(
+	|c: &mut Content| c.evidence = vec![Evidence::Publication { id: Uuid::from_u128(1), revision: 1 }; 9],
+	ContentValidationError::TooManyEvidence
+)]
+#[case::links(|c: &mut Content| c.links = vec![link(1, 0.5); 5], ContentValidationError::TooManyLinks)]
+#[case::time(|c: &mut Content| c.occurred = Some(inverted_time()), ContentValidationError::InvertedTimeRange)]
+#[case::name(|c: &mut Content| c.entities = vec![entity(" ", "c", &[])], ContentValidationError::EmptyEntityName)]
+#[case::category(|c: &mut Content| c.entities = vec![entity("n", " ", &[])], ContentValidationError::EmptyEntityCategory)]
+#[case::alias(|c: &mut Content| c.entities = vec![entity("n", "c", &[" "])], ContentValidationError::EmptyEntityAlias)]
+#[case::repeated_alias(
+	|c: &mut Content| c.entities = vec![entity("n", "c", &[" N "])],
+	ContentValidationError::DuplicateEntityAlias
+)]
+#[case::link(|c: &mut Content| c.links = vec![link(1, 1.5)], ContentValidationError::InvalidLink)]
+#[case::proof(
+	|c: &mut Content| c.evidence = vec![Evidence::Publication { id: Uuid::nil(), revision: 1 }],
+	ContentValidationError::InvalidEvidence
+)]
+#[case::derived(|c: &mut Content| c.kind = Kind::Observation, ContentValidationError::DerivedSupportInvalid)]
+fn each_broken_content_rule_has_its_own_error(
+	#[case] break_rule: fn(&mut Content),
+	#[case] expected: ContentValidationError,
+) {
+	let mut content = unit(1).content;
+	assert_eq!(content.validate_detailed(&bounds()), Ok(()));
+	break_rule(&mut content);
+
+	assert_eq!(content.validate_detailed(&bounds()), Err(expected.clone()));
+	let Err(Error::Invalid(message)) = content.validate(&bounds()) else {
+		panic!("validate must refuse what validate_detailed refuses");
+	};
+	assert_eq!(message, expected.to_string());
+}
+
+fn link(target: u128, weight: f64) -> Link {
+	Link {
+		target: Uuid::from_u128(target),
+		revision: 1,
+		kind: LinkKind::Entity,
+		weight,
+	}
+}
+
 #[test]
 fn aliases_require_distinct_nonempty_bounded_source_names() {
 	let mut content = unit(1).content;
@@ -1084,7 +1168,7 @@ fn an_extracted_fact_survives_repairable_entities() {
 	.admit(&[journal_proof()], &bounds())
 	.unwrap();
 
-	assert!(admitted.dropped.is_empty());
+	assert!(admitted.dropped().is_empty());
 	assert_eq!(
 		admitted
 			.facts

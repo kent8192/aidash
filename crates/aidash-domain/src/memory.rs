@@ -575,45 +575,128 @@ pub struct MentalModel {
 	pub automatic_refresh: bool,
 }
 
+/// The rule of [`Content::validate_detailed`] a content breaks. It names the
+/// rule only: the content is Tenant memory and must not reach a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentValidationError {
+	MentalModelQuestionInvalid,
+	EmptyText,
+	UnitBytesExceeded,
+	TooManyEntities,
+	TooManyEntityAliases,
+	TooManyEvidence,
+	TooManyLinks,
+	InvertedTimeRange,
+	EmptyEntityName,
+	EmptyEntityCategory,
+	EmptyEntityAlias,
+	DuplicateEntityAlias,
+	InvalidLink,
+	InvalidEvidence,
+	DerivedSupportInvalid,
+	Serialization,
+}
+impl std::fmt::Display for ContentValidationError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::MentalModelQuestionInvalid => {
+				"mental models require a bounded recurring question"
+			}
+			Self::EmptyText => "memory text is empty",
+			Self::UnitBytesExceeded => "memory content exceeds its byte bound",
+			Self::TooManyEntities => "memory content exceeds its entity bound",
+			Self::TooManyEntityAliases => "a memory entity exceeds its alias bound",
+			Self::TooManyEvidence => "memory content exceeds its evidence bound",
+			Self::TooManyLinks => "memory content exceeds its link bound",
+			Self::InvertedTimeRange => "memory time range ends before it starts",
+			Self::EmptyEntityName => "a memory entity has an empty name",
+			Self::EmptyEntityCategory => "a memory entity has an empty category",
+			Self::EmptyEntityAlias => "a memory entity has an empty alias",
+			Self::DuplicateEntityAlias => {
+				"a memory entity repeats its name or an alias, ignoring case and whitespace"
+			}
+			Self::InvalidLink => "invalid memory link",
+			Self::InvalidEvidence => "invalid memory evidence revision",
+			Self::DerivedSupportInvalid => {
+				"derived memory must be unverified and supported by admitted units"
+			}
+			Self::Serialization => "memory content cannot be serialized",
+		})
+	}
+}
+impl std::error::Error for ContentValidationError {}
+
+impl Entity {
+	fn validate(&self, bounds: &Bounds) -> std::result::Result<(), ContentValidationError> {
+		if self.name.trim().is_empty() {
+			return Err(ContentValidationError::EmptyEntityName);
+		}
+		if self.category.trim().is_empty() {
+			return Err(ContentValidationError::EmptyEntityCategory);
+		}
+		if self.aliases.len() > bounds.max_entities {
+			return Err(ContentValidationError::TooManyEntityAliases);
+		}
+		if self.aliases.iter().any(|alias| alias.trim().is_empty()) {
+			return Err(ContentValidationError::EmptyEntityAlias);
+		}
+		if self.keys().len() != self.aliases.len() + 1 {
+			return Err(ContentValidationError::DuplicateEntityAlias);
+		}
+		Ok(())
+	}
+}
+
 impl Content {
 	pub fn validate(&self, bounds: &Bounds) -> Result<()> {
+		self.validate_detailed(bounds)
+			.map_err(|error| Error::Invalid(error.to_string()))
+	}
+
+	/// Check every rule of stored content and name the first one broken.
+	pub fn validate_detailed(
+		&self,
+		bounds: &Bounds,
+	) -> std::result::Result<(), ContentValidationError> {
 		if (self.kind == Kind::MentalModel) != self.mental_model.is_some()
 			|| self.mental_model.as_ref().is_some_and(|m| {
 				m.question.trim().is_empty() || m.question.len() > bounds.max_input_bytes
 			}) {
-			return Err(Error::Invalid(
-				"mental models require a bounded recurring question".into(),
-			));
+			return Err(ContentValidationError::MentalModelQuestionInvalid);
 		}
-		if self.text.trim().is_empty()
-			|| serde_json::to_vec(self)?.len() > bounds.max_unit_bytes
-			|| self.entities.len() > bounds.max_entities
-			|| self.evidence.len() > bounds.max_evidence
-			|| self.links.len() > bounds.max_links
-		{
-			return Err(Error::Invalid(
-				"memory content exceeds its declared bounds".into(),
-			));
+		if self.text.trim().is_empty() {
+			return Err(ContentValidationError::EmptyText);
+		}
+		let bytes = serde_json::to_vec(self).map_err(|_| ContentValidationError::Serialization)?;
+		if bytes.len() > bounds.max_unit_bytes {
+			return Err(ContentValidationError::UnitBytesExceeded);
+		}
+		if self.entities.len() > bounds.max_entities {
+			return Err(ContentValidationError::TooManyEntities);
+		}
+		if self.evidence.len() > bounds.max_evidence {
+			return Err(ContentValidationError::TooManyEvidence);
+		}
+		if self.links.len() > bounds.max_links {
+			return Err(ContentValidationError::TooManyLinks);
 		}
 		if self
 			.occurred
 			.as_ref()
 			.is_some_and(|time| time.start > time.end)
-			|| self.entities.iter().any(|entity| {
-				entity.name.trim().is_empty()
-					|| entity.category.trim().is_empty()
-					|| entity.aliases.len() > bounds.max_entities
-					|| entity.aliases.iter().any(|alias| alias.trim().is_empty())
-					|| entity.keys().len() != entity.aliases.len() + 1
-			}) || self.links.iter().any(|link| {
+		{
+			return Err(ContentValidationError::InvertedTimeRange);
+		}
+		for entity in &self.entities {
+			entity.validate(bounds)?;
+		}
+		if self.links.iter().any(|link| {
 			link.target.is_nil()
 				|| link.revision < 1
 				|| !link.weight.is_finite()
 				|| !(0.0..=1.0).contains(&link.weight)
 		}) {
-			return Err(Error::Invalid(
-				"invalid memory time, entity, or link".into(),
-			));
+			return Err(ContentValidationError::InvalidLink);
 		}
 		for evidence in &self.evidence {
 			let valid = match evidence {
@@ -666,7 +749,7 @@ impl Content {
 				}
 			};
 			if !valid {
-				return Err(Error::Invalid("invalid memory evidence revision".into()));
+				return Err(ContentValidationError::InvalidEvidence);
 			}
 		}
 		if self.kind.derived()
@@ -679,9 +762,7 @@ impl Content {
 					.iter()
 					.any(|e| !matches!(e, Evidence::Unit { .. } | Evidence::Publication { .. })))
 		{
-			return Err(Error::Invalid(
-				"derived memory must be unverified and supported by admitted units".into(),
-			));
+			return Err(ContentValidationError::DerivedSupportInvalid);
 		}
 		Ok(())
 	}
