@@ -51,7 +51,7 @@ async fn registry_read_block(
 	for reference in scope.registry_entries(run).await? {
 		match scope.catalog_read(run, &reference).await {
 			Ok(()) => {}
-			Err(Error::Forbidden) => return Ok(Some(reference)),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Some(reference)),
 			Err(error) => return Err(error),
 		}
 	}
@@ -280,6 +280,16 @@ pub async fn evaluate_run_gates(scope: &mut dyn ReadProvenanceScope, run: Uuid) 
 			silent.get_or_insert(Policy::Unconfirmed { node });
 		} else {
 			return Ok(received_semantic_policy(run));
+		}
+	}
+	if !scope.app_reads_visible(run).await? {
+		if let Some(node) = scope.take_row_silence() {
+			silent.get_or_insert(Policy::Unconfirmed { node });
+		} else {
+			return Ok(Policy::Revoked {
+				check: "app_aidash".into(),
+				subject: run.to_string(),
+			});
 		}
 	}
 	Ok(silent.unwrap_or(Policy::Allowed))

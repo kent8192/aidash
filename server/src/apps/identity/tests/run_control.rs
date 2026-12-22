@@ -284,19 +284,46 @@ impl World {
 	/// Records `error` as the reason the paused Run stopped. An Account suspension's pause also
 	/// records the epoch it paused under, as `pause_for_execution` does.
 	async fn paused_for(&self, error: &str) {
-		sqlx::query(
-			"UPDATE task_executions SET causes = jsonb_set(causes, '{current_wait}', $3, true), \
-			 pending = CASE WHEN $1 = 'account_suspended' \
-			 THEN jsonb_set(pending, '{recovery}', \
-			 COALESCE(pending->'recovery', '{}'::jsonb) || '{\"account_suspension_epoch\": 1}') \
-			 ELSE pending END WHERE id = $2 AND control = 'PAUSED'",
+		use reinhardt::query::{Alias, Expr, ExprTrait as _};
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let wait =
+			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(error)).unwrap();
+		let pending = if error == "account_suspended" {
+			Expr::cust(
+				"jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || '{\"account_suspension_epoch\": 1}')",
+			)
+		} else {
+			Expr::col(Alias::new("pending")).into()
+		};
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("causes"),
+						reinhardt::query::SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?, true)".to_owned(),
+							vec![Expr::value(wait).into()],
+						),
+					)
+					.value_expr(Alias::new("pending"), pending)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.run)))
+					.and_where(Expr::col(Alias::new("control")).eq(Expr::value("PAUSED")));
+			},
 		)
-		.bind(error)
-		.bind(self.run)
-		.bind(serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(error)).unwrap())
-		.execute(self.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// `carol` may control Runs but not read them.
@@ -955,54 +982,68 @@ async fn manual_recompaction_does_not_cascade_grants_to_subnodes(
 	let member_run = common::admitted_run(&w.f, "acme", &sub_task, &w.agent).await;
 	let node_addr =
 		aidash_domain::nodes::NodeAddress::derived(w.f.config.deployment.as_str(), "acme");
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
-	let query = Query::insert()
-		.into_table(Alias::new("subnodes"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"node",
-				"creator_run_id",
-				"creator_task_id",
-				"creator_agent_id",
-				"creator_agent_version",
-				"leader_agent_id",
-				"leader_agent_version",
-				"allowance",
-				"thread_id",
-				"title",
-				"state",
-				"created_at",
-				"creation_key",
-				"creation_fingerprint",
-			]
-			.map(Alias::new),
-		)
-		.values_expr(vec![
-			Expr::value(subnode_id).into(),
-			Expr::value("acme").into(),
-			Expr::value(node_addr.to_string()).into(),
-			Expr::value(w.run).into(),
-			Expr::value(w.task).into(),
-			Expr::value(&w.agent.id).into(),
-			Expr::value(&w.agent.version).into(),
-			Expr::value(&w.agent.id).into(),
-			Expr::value(&w.agent.version).into(),
-			Expr::value(json!({"tools":[],"secrets":[]})).into(),
-			Expr::value(sub_thread.id).into(),
-			Expr::value("Sub").into(),
-			Expr::value("active").into(),
-			Expr::current_timestamp().into(),
-			Expr::value("k").into(),
-			Expr::value("f").into(),
-		])
-		.unwrap()
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&query)
-		.execute(w.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	use reinhardt::query::{Alias, Expr};
+	let mut tx =
+		w.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			subnode_id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"creator_run_id",
+						"creator_task_id",
+						"creator_agent_id",
+						"creator_agent_version",
+						"leader_agent_id",
+						"leader_agent_version",
+						"allowance",
+						"thread_id",
+						"title",
+						"state",
+						"created_at",
+						"creation_key",
+						"creation_fingerprint",
+					]
+					.map(Alias::new),
+				)
+				.values_expr(vec![
+					Expr::value(subnode_id).into(),
+					Expr::value("acme").into(),
+					Expr::value(node_addr.to_string()).into(),
+					Expr::value(w.run).into(),
+					Expr::value(w.task).into(),
+					Expr::value(&w.agent.id).into(),
+					Expr::value(&w.agent.version).into(),
+					Expr::value(&w.agent.id).into(),
+					Expr::value(&w.agent.version).into(),
+					Expr::value(json!({"tools":[],"secrets":[]})).into(),
+					Expr::value(sub_thread.id).into(),
+					Expr::value("Sub").into(),
+					Expr::value("active").into(),
+					Expr::current_timestamp().into(),
+					Expr::value("k").into(),
+					Expr::value("f").into(),
+				])
+				.unwrap();
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let creator_pause = Uuid::new_v4();
 	let member_pause = Uuid::new_v4();

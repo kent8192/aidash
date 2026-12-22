@@ -1,7 +1,6 @@
 //! Reclaim against a committed capacity request, outside Tool authorization.
 //! A pass can free resources. Only a newly authorized caller can place a Pod.
 use super::*;
-use reinhardt::query::{LockBehavior, LockType};
 
 pub(super) struct Request<'a> {
 	pub tenant: &'a str,
@@ -15,28 +14,51 @@ impl Request<'_> {
 	/// Discovery can race cancellation, successful placement and a new wait.
 	/// Neither a stale snapshot nor a missed wake is a reason to evict a Pod.
 	pub(super) async fn current(&self, tx: &mut Transaction) -> Result<bool> {
-		let sql = Query::select()
+		let query = Query::select()
 			.column(("tasks", "id"))
 			.from("execution_task_capacity_waits")
-			.inner_join("tasks", Expr::col(("tasks", "id")).equals(("execution_task_capacity_waits", "task_id")))
-			.inner_join("threads", Expr::col(("threads", "id")).equals(("tasks", "thread_id")))
+			.inner_join(
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("execution_task_capacity_waits", "task_id")),
+			)
+			.inner_join(
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(self.task)))
 			.and_where(Expr::col(("tasks", "tenant")).eq(self.tenant.to_owned()))
-			.and_where(Expr::col(("execution_task_capacity_waits", "tenant")).eq(self.tenant.to_owned()))
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "tenant")).eq(self.tenant.to_owned()),
+			)
 			.and_where(Expr::col(("threads", "scratch_space_id")).eq(Expr::value(self.space)))
 			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
 			.and_where(Expr::col(("execution_task_capacity_waits", "kind")).eq(self.kind.as_str()))
-			.and_where(Expr::col(("execution_task_capacity_waits", "since")).eq(Expr::value(self.since)))
-			// The Task transition and the wait are independent writers.
-			// Neither may cross a retirement or Stow decision.
-			.lock(LockType::NoKeyUpdate)
-			.lock_tables([Alias::new("tasks"), Alias::new("execution_task_capacity_waits")])
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder);
-		Ok(query_scalar::<Uuid>(&sql)
-			.scalar_optional(&mut **tx)
-			.await?
-			.is_some())
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "since")).eq(Expr::value(self.since)),
+			)
+			.to_owned();
+		// The Task transition and the wait are independent writers.
+		// Neither may cross a retirement or Stow decision.
+		let rows = crate::database::lock_order::queries::query_all_multi(
+			&mut **tx,
+			vec![
+				(
+					crate::database::lock_order::LockResource::Tasks,
+					crate::database::lock_order::LockKey::Uuid(self.task),
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+				),
+				(
+					crate::database::lock_order::LockResource::ExecutionTaskCapacityWaits,
+					crate::database::lock_order::LockKey::Uuid(self.task),
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+				),
+			],
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			Some(&["tasks", "execution_task_capacity_waits"]),
+		)
+		.await?;
+		Ok(!rows.is_empty())
 	}
 
 	/// Recompute the request under the Space lock. No settings or authorization
@@ -68,14 +90,25 @@ impl Request<'_> {
 		let effective = storage::effective(store, &mut **tx, self.tenant).await?;
 		settings.task_reservation = effective.reservation;
 		let mut target = effective.capacity;
-		let layer = TaskLayer::objects()
-			.filter(TaskLayer::field_task_id().eq(self.task))
-			.filter(TaskLayer::field_scratch_space_id().eq(self.space))
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
+		let layer: Option<TaskLayer> =
+			crate::database::lock_order::queries::query_all_models::<TaskLayer>(
+				&mut **tx,
+				crate::database::lock_order::LockResource::ExecutionTaskLayers,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				reinhardt::query::Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+					.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(self.task)))
+					.and_where(
+						reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(self.space)),
+					)
+					.order_by("id", reinhardt::query::Order::Asc)
+					.to_owned(),
+				Some("id"),
+			)
+			.await?
 			.into_iter()
 			.find(|l| !(l.state == LayerState::Released.as_str() && l.discarded));
 		if layer.as_ref().is_some_and(|l| {
@@ -88,7 +121,7 @@ impl Request<'_> {
 			return Ok(None);
 		}
 		if !layer.as_ref().is_some_and(|l| l.has_volume) {
-			target.storage_bytes = storage::size(
+			let sized = storage::size(
 				&mut locked,
 				self.tenant,
 				self.space,
@@ -96,8 +129,12 @@ impl Request<'_> {
 				target.storage_bytes,
 				layer.as_ref(),
 			)
-			.await?
-			.bytes;
+			.await?;
+			// What it needs is not known yet, so nothing is released for it.
+			let storage::Sizing::Volume(sized) = sized else {
+				return Ok(None);
+			};
+			target.storage_bytes = sized.bytes;
 		} else if self.kind == waits::WaitKind::Cluster {
 			// A placed Pod needs no new volume. Pending scheduler admission
 			// has its own path based on the submitted operation.

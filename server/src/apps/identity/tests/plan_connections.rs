@@ -1488,48 +1488,48 @@ async fn materialize_plan_run(f: &Federation, run: Uuid) {
 		.await
 		.unwrap();
 	let node = common::default_node(&f.store, "alpha").await;
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::value(run))
-				.expr(Expr::value(task.id))
-				.expr(Expr::value(thread.id))
-				.expr(Expr::value(node.to_string()))
-				.expr(Expr::value(node.node.as_str()))
-				.expr(Expr::value("plan-agent"))
-				.expr(Expr::value("1.0.0"))
-				.expr(Expr::value(json!(
-					aidash_server::context::Context::default()
-				)))
-				.expr(Expr::value("alpha"))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	let mut tx = f
-		.store
-		.control_pool
-		.begin(&scope)
-		.await
-		.unwrap()
-		.into_executor()
-		.await
-		.unwrap();
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let mut tx = f.store.control_pool.begin(&scope).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(node.to_string()))
+						.expr(Expr::value(node.node.as_str()))
+						.expr(Expr::value("plan-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value(json!(
+							aidash_server::context::Context::default()
+						)))
+						.expr(Expr::value("alpha"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 }
 
@@ -1766,13 +1766,26 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 	connect(&fixture, "browser-a", &context).await;
 	let run = Uuid::new_v4();
 	admit_alice(&f, &snapshot, run).await.unwrap();
-	let mut reader = f.store.pool.fixture_driver().begin().await.unwrap();
-	let read: Option<i32> =
-		sqlx::query_scalar("SELECT 1 FROM task_executions WHERE id = $1 FOR KEY SHARE")
-			.bind(run)
-			.fetch_optional(&mut *reader)
-			.await
-			.unwrap();
+	let mut reader = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let read: Option<i32> = aidash_server::database::lock_order::scalar_optional(
+		reader.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert!(read.is_some(), "the reader holds the Run row");
 	let access = AdmittedAccess {
 		store: f.store.clone(),

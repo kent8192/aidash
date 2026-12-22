@@ -355,6 +355,7 @@ fn delivered_evidence_leaves_out_offloaded_items() {
 fn run_start_memory_is_projected_as_data() {
 	let context = context(vec![ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: Some(json!({"facts":["prior fact"]})),
 		legacy_unavailable: Default::default(),
 	}]);
@@ -897,7 +898,7 @@ fn request(native: NativeContext, breakpoints: bool) -> crate::provider::ModelRe
 	crate::provider::ModelRequest {
 		instructions: "Do the task".into(),
 		context: crate::provider::ModelContext::Native(native),
-		max_output_tokens: 100,
+		max_output_tokens: Some(100),
 		cache_breakpoints: breakpoints,
 		..Default::default()
 	}
@@ -1213,14 +1214,14 @@ fn responses_reasoning_items_lead_their_turn_and_stay_off_chat() {
 	assert_eq!(input[2]["role"], "assistant");
 	assert_eq!(input[3]["type"], "function_call");
 	assert!(!request.input_body().to_string().contains("enc-1"));
-	// The request estimate counts the replayed items.
+	// The projection includes the replayed items.
 	let mut without = request.clone();
 	if let crate::provider::ModelContext::Native(native) = &mut without.context
 		&& let NativeMessage::Assistant { reasoning, .. } = &mut native.history[0]
 	{
 		*reasoning = None;
 	}
-	assert!(request.byte_estimate().basis > without.byte_estimate().basis + 60);
+	assert!(request.projection_bytes() > without.projection_bytes() + 60);
 }
 
 /// Contexts recorded before #942 have no reasoning field and still load;
@@ -1606,16 +1607,17 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 	*media = Some(Box::new(MediaReference {
 		selection: ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "books/x.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,
+		unavailable: false,
+		format: None,
 	}));
 	let key = run.history[1].media().next().unwrap().key;
 	let build = |run: &Context| ModelRequest {
@@ -1706,6 +1708,8 @@ fn run_message_attachment_stays_inside_its_evidence_message() {
 				}),
 				name: "capture.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)],
 	);

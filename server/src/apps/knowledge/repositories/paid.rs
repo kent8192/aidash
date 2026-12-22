@@ -23,8 +23,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Expr, ExprTrait, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SelectStatement, SimpleExpr,
+		Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SelectStatement, SimpleExpr,
 	},
 };
 use schemars::JsonSchema;
@@ -48,7 +48,7 @@ pub(crate) enum Build {
 }
 
 impl Build {
-	fn key(self) -> String {
+	pub(crate) fn key(self) -> String {
 		match self {
 			Self::Drive(id) => format!("drive/{id}"),
 			Self::Switch(revision) => format!("switch/{revision}"),

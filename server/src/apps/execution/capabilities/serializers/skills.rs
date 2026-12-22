@@ -21,11 +21,9 @@ pub struct SkillList {
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-#[serde(deny_unknown_fields)]
+#[serde(transparent)]
 pub struct SkillLoad {
-	pub skill_id: Uuid,
-	/// Leave this out: skill_id selects the Skill this Run pinned. A given digest must match it exactly.
-	pub expected_digest: Option<String>,
+	pub call: aidash_domain::capabilities::skills::SkillLoadCall,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]

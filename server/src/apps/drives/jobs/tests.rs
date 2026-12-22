@@ -140,19 +140,21 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	let independent = enqueue(&database).await.id;
 	let mut held = database.begin_fixture().await;
 	// An old publisher still holds this original key across its whole copy.
-	let legacy = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("drive-job:{busy}")).into()],
-			),
-			Alias::new("acquired"),
-		)
-		.to_owned();
-	assert_eq!(
-		db::rows::<Value>(held.as_mut(), &legacy).await.unwrap(),
-		[json!({"acquired":true})]
-	);
+	let legacy = crate::database::lock_order::try_advisory_xact(
+		held.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(busy),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("drive-job:{busy}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
+	assert!(legacy);
 	tokio::time::timeout(Duration::from_secs(5), tick(&store))
 		.await
 		.unwrap()
@@ -164,9 +166,20 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	let mut held = database.begin_fixture().await;
 	let row = db::select("drive_jobs", TENANT)
 		.and_where(db::col("id").eq(Expr::value(busy)))
-		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(db::rows::<Job>(held.as_mut(), &row).await.unwrap().len(), 1);
+	assert!(
+		crate::database::lock_order::queries::query_optional_model::<Job>(
+			held.as_mut(),
+			crate::database::lock_order::LockResource::DriveJobs,
+			vec![crate::database::lock_order::LockKey::Uuid(busy)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			row,
+		)
+		.await
+		.unwrap()
+		.is_some()
+	);
 	let attempt = tokio::time::timeout(Duration::from_secs(5), process(&store, TENANT, busy))
 		.await
 		.unwrap();
@@ -273,6 +286,18 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 			.unwrap()
 			.is_none()
 	);
+	// A digest being collected clears by itself, unlike other conflicts.
+	expire(&database, id).await;
+	let (retried, deadline) = ownership::claim(&restarted, TENANT, id)
+		.await
+		.unwrap()
+		.unwrap();
+	let collecting = crate::apps::execution::repositories::blob_fencing::deleting_conflict("d1");
+	let waiting = Claim::new(&retried, deadline)
+		.settle_error(&restarted, collecting)
+		.await;
+	assert!(matches!(waiting, Err(Error::Conflict(_))), "{waiting:?}");
+	assert_eq!(saved(&database, id).await.state, "pending");
 	expire(&database, id).await;
 	let failure = process(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
@@ -472,6 +497,7 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
+		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,
@@ -501,8 +527,13 @@ impl Publication {
 		db::insert(
 			tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[TENANT.into(), digest.clone().into(), (size as i64).into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				TENANT.into(),
+				digest.clone().into(),
+				(size as i64).into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();
@@ -605,11 +636,22 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	let mut gc = database.begin_fixture().await;
 	let row = db::select("core_blobs", TENANT)
 		.and_where(db::col("digest").eq(f.digest.as_str()))
-		.lock(LockType::Update)
 		.to_owned();
-	assert_eq!(
-		db::rows::<Digest>(gc.as_mut(), &row).await.unwrap().len(),
-		1
+	assert!(
+		crate::database::lock_order::queries::query_optional_model::<Digest>(
+			gc.as_mut(),
+			crate::database::lock_order::LockResource::CoreBlobs,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{TENANT}:{}",
+				f.digest
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			row,
+		)
+		.await
+		.unwrap()
+		.is_some()
 	);
 	let blocked = tokio::time::timeout(Duration::from_secs(5), f.adopt(&staging, &old))
 		.await

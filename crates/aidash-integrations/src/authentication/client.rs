@@ -174,7 +174,7 @@ impl Client {
 			Ok(response) => response,
 			// A definite refusal ends the reuse at once, so open streams of the
 			// session stop at their next frame instead of up to T later.
-			Err(error @ (Error::Forbidden | Error::Unauthorized)) => {
+			Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 				*last = None;
 				return Err(error);
 			}
@@ -312,7 +312,10 @@ fn origin_key(origin: &aidash_domain::accounts::DurableOrigin) -> OriginKey {
 fn definite_refusal(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden | Error::Unauthorized | Error::AccountSuspended { .. }
+		Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::AccountSuspended { .. }
 	)
 }
 

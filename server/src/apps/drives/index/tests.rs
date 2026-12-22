@@ -179,8 +179,13 @@ impl Fixture {
 		db::insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[tenant.into(), digest.to_string().into(), size.into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				tenant.into(),
+				digest.to_string().into(),
+				size.into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();
@@ -219,7 +224,7 @@ impl Fixture {
 		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&base,
@@ -230,6 +235,7 @@ impl Fixture {
 				run_id: None,
 				operation_id: None,
 				task_id: None,
+				sources: None,
 			},
 		)
 		.await;

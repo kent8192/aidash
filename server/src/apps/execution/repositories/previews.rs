@@ -368,9 +368,9 @@ impl application::Scope for Scope<'_> {
 		authorize_live(self.access, live.run_id)
 			.await
 			.map_err(|error| match error {
-				NativeError::Forbidden | NativeError::NotFound(_) => {
-					NativeError::NotFound("live preview unavailable".into())
-				}
+				NativeError::Forbidden
+				| NativeError::ForbiddenBecause(_)
+				| NativeError::NotFound(_) => NativeError::NotFound("live preview unavailable".into()),
 				error => error,
 			})?;
 		let preview = match preview_of_live(self.access, id).await? {
@@ -857,7 +857,7 @@ impl Gateway {
 	) -> NativeResult<Option<application::Proxy>> {
 		let resolved = match self.resolve(host).await {
 			Ok(resolved) => resolved,
-			Err(NativeError::Forbidden) => return Ok(None),
+			Err(NativeError::Forbidden | NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
@@ -935,14 +935,20 @@ impl Gateway {
 		// A stop the gateway decides is committed before the request is refused:
 		// returning the refusal as an error would roll the stop back with it.
 		let outcome: NativeResult<Gate> = async {
-			let row = CoreLivePreviews::objects()
-				.filter(CoreLivePreviews::field_id().eq(live_id))
-				.select_for_update()
-				.all_with_executor(&mut **access.tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.ok_or(NativeError::Forbidden)?;
+			let row: CoreLivePreviews = crate::database::lock_order::queries::query_optional_model(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::CoreLivePreviews,
+				vec![crate::database::lock_order::LockKey::Uuid(live_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(CoreLivePreviews::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(live_id)))
+					.to_owned(),
+			)
+			.await?
+			.ok_or(NativeError::Forbidden)?;
 			let mut live = super::live_previews::domain(row)?;
 			if !matches!(live.state, LiveState::Running | LiveState::Stale) {
 				return Err(NativeError::Forbidden);
@@ -967,6 +973,7 @@ impl Gateway {
 				Ok(()) => {}
 				Err(
 					error @ (NativeError::Forbidden
+					| NativeError::ForbiddenBecause(_)
 					| NativeError::Unauthorized
 					| NativeError::CredentialUnauthorized(_)
 					| NativeError::CredentialForbidden(_)

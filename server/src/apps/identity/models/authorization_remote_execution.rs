@@ -28,4 +28,8 @@ pub struct AuthorizationRemoteExecution {
 	/// without it may belong to a refused activation (#772).
 	#[field(null = true)]
 	pub activated_at: Option<DateTime<Utc>>,
+	/// The latest resume this Home authorized for the Run, until a newer one
+	/// replaces it (#1621).
+	#[field(null = true)]
+	pub resume: Option<Json<Value>>,
 }

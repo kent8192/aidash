@@ -223,14 +223,14 @@ pub async fn raise(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Wai
 	let limit = limit();
 	let started = Instant::now();
 	limit_locks(&mut *tx, limit).await?;
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![flag(tenant)],
-		))
-		.build(PostgresQueryBuilder);
-	if let Err(error) = tx.execute(&sql, convert_values(values)).await {
-		let error = Error::from(error);
+	if let Err(error) = crate::database::lock_order::advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryAuthorityChange,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![flag(tenant)],
+	)
+	.await
+	{
 		return Err(if error.has_database_code("55P03") {
 			refuse(&database, tenant, started.elapsed(), None)
 		} else {

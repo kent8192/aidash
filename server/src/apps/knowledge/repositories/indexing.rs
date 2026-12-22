@@ -18,8 +18,8 @@ use aidash_domain::semantic::indexing::{IndexingEntry, IndexingPlan, IndexingSpe
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -62,6 +62,7 @@ struct UnitEmbedding {
 #[async_trait]
 impl embedding::PendingEmbedding for UnitEmbedding {
 	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			replacement,
@@ -310,25 +311,25 @@ impl SemanticIndexingSession for Session {
 	}
 	async fn lock_entry(&mut self, id: Uuid) -> Result<Option<IndexingEntry>> {
 		let lease = &mut self.lease;
-		let entry: Option<Entry> = {
-			let query_bind_1 = id;
-			crate::database::native::query_as::<Entry>(
-				&Query::select()
-					.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-					.from(Alias::new("semantic_entries"))
-					// Repeat `due`'s eligibility under the row lock: a rebuild
-					// may exclude a queued image after it was selected.
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **lease.tx())
-			.await?
-		};
+		let mut query = Query::select();
+		query
+			.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+			.from(Alias::new("semantic_entries"))
+			// Repeat `due`'s eligibility under the row lock: a rebuild
+			// may exclude a queued image after it was selected.
+			.and_where(SimpleExpr::CustomWithExpr(
+				"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
+				vec![Expr::value(id).into()],
+			));
+		let entry: Option<Entry> = crate::database::lock_order::queries::query_optional_as(
+			lease.tx().as_mut(),
+			crate::database::lock_order::LockResource::SemanticEntries,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			query,
+		)
+		.await?;
 		let output = entry.as_ref().map(snapshot);
 		self.entry = entry;
 		Ok(output)
@@ -660,7 +661,6 @@ impl SemanticIndexingSession for Session {
 		text: &str,
 		entry: Uuid,
 	) -> Result<Box<dyn embedding::PendingEmbedding>> {
-		crate::database::held::check_released("embedding");
 		if let Some(row) = &self.entry
 			&& matches!(
 				serde_json::from_value::<Source>(row.source.clone())?,
@@ -816,20 +816,24 @@ impl SemanticIndexingSession for Session {
 		let claimed: i64 = claim
 			.parse()
 			.map_err(|_| Error::Conflict("indexing claim is malformed".into()))?;
-		let entry: Option<Entry> = crate::database::native::query_as::<Entry>(
-			&Query::select()
-				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-				.from(Alias::new("semantic_entries"))
-				// `lock_entry`'s eligibility, except that the claim, not the
-				// clock, says the entry is still this indexer's.
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND (EXTRACT(EPOCH FROM next_attempt) * 1000000)::bigint = ?)".to_owned(),
-					vec![Expr::value(id).into(), Expr::value(claimed).into()],
-				))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut query = Query::select();
+		query
+			.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+			.from(Alias::new("semantic_entries"))
+			// `lock_entry`'s eligibility, except that the claim, not the
+			// clock, says the entry is still this indexer's.
+			.and_where(SimpleExpr::CustomWithExpr(
+				"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND (EXTRACT(EPOCH FROM next_attempt) * 1000000)::bigint = ?)".to_owned(),
+				vec![Expr::value(id).into(), Expr::value(claimed).into()],
+			));
+		let entry: Option<Entry> = crate::database::lock_order::queries::query_optional_as(
+			self.lease.tx().as_mut(),
+			crate::database::lock_order::LockResource::SemanticEntries,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
 		)
-		.fetch_optional(&mut **self.lease.tx())
 		.await?;
 		let output = entry.as_ref().map(snapshot);
 		self.entry = entry;
@@ -1036,19 +1040,24 @@ impl SwitchSource {
 					.source(thread, &Source::Message { id: message_id })
 					.await?
 					.ok_or(Error::Forbidden)?;
-				let sql = Query::select()
+				let mut query = Query::select();
+				query
 					.columns(["sha256", "description"].map(Alias::new))
 					.from(Alias::new("channel_attachments"))
 					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 					.and_where(Expr::col("message_id").eq(Expr::value(message_id)))
 					.and_where(Expr::col("id").eq(Expr::value(attachment_id)))
-					.and_where(Expr::col("media_type").like("image/%"))
-					.lock(LockType::Share)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder);
-				let (sha, description): (String, Option<String>) = native::query_as(&sql)
-					.columns(&["sha256", "description"])
-					.fetch_one(&mut **lease.tx())
+					.and_where(Expr::col("media_type").like("image/%"));
+				let (sha, description): (String, Option<String>) =
+					crate::database::lock_order::queries::query_one_columns(
+						lease.tx().as_mut(),
+						crate::database::lock_order::LockResource::ChannelAttachments,
+						vec![crate::database::lock_order::LockKey::Uuid(attachment_id)],
+						crate::database::lock_order::LockMode::Share,
+						Some(crate::database::lock_order::NonBlocking::Nowait),
+						query,
+						&["sha256", "description"],
+					)
 					.await?;
 				image_digest(&sha, description.as_deref())
 			}

@@ -56,8 +56,6 @@ export function zdrRefusal(
   return null;
 }
 
-/** The server's closed list of Token Encodings. */
-
 /** A bundled vendor logo, or a one-letter mark; never fetched (#1173). */
 function VendorLogo({
   vendor,
@@ -533,7 +531,8 @@ export function OpenRouterModelPicker({
       <Hint>{t("modelZdr")}</Hint>
       {/* Only an OpenRouter Provider Credential model reaches this picker. */}
       <Field label={t("modelWireApi")}>
-        <NativeSelect name="wire_api" defaultValue="chat">
+        <NativeSelect name="wire_api" defaultValue="">
+          <option value="">{t("modelWireApiDefault")}</option>
           <option value="chat">{t("modelWireApiChat")}</option>
           <option value="responses">{t("modelWireApiResponses")}</option>
         </NativeSelect>
