@@ -29,8 +29,8 @@ use uuid::Uuid;
 
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
-/// How long a restarted Runner lets the result of an aborted cell be saved
-/// before the stop of its interpreter may end the Pod.
+/// How long an interpreter that does not stop keeps its Pod while a cell there
+/// has no saved result.
 const CELL_RESULT_GRACE: Duration = Duration::from_secs(60);
 fn now() -> f64 {
 	SystemTime::now()
@@ -414,21 +414,27 @@ impl Controller {
 		if r["interpreter_stopping"] == true {
 			let ended = self.end_interpreter(r.clone(), &pod, &uid).await;
 			*r = read(&self.command_file(&id)?).map_err(|_| unavailable())?;
-			return ended;
+			// A reader sees a session that still runs; only a stop fails.
+			return if reason.is_some() { ended } else { Ok(()) };
 		}
+		let mut stopping = Ok(());
 		if let Some(reason) = reason {
 			r["stop_pending"] = json!(true);
 			r["requested_stop_reason"] = json!(reason);
 			self.persist(r)?;
-			self.helper(&pod, &["stop", &id, &uid])
+			stopping = self
+				.helper(&pod, &["stop", &id, &uid])
 				.await
-				.map_err(|_| fail("stop_failed"))?;
+				.map(|_| ())
+				.map_err(|_| fail("stop_failed"));
 		}
+		// The helper refuses to stop a command that already ended, so its saved
+		// result counts even then. Without one the stop stays pending.
 		let Ok(result) = self.helper(&pod, &["result", &id]).await else {
-			return Ok(());
+			return stopping;
 		};
 		if !verified(r, &result) {
-			return Ok(());
+			return stopping;
 		}
 		for k in [
 			"status",
@@ -570,12 +576,41 @@ impl Controller {
 			session["interpreter_stop_failed"] = json!(true);
 			self.persist(&session)?;
 		}
+		// The end of the Pod closes every command there, so a cell that already
+		// ended saves its result first. The session stays active meanwhile.
+		if self.awaits_cell(&session)? {
+			return Err(fail("stop_failed"));
+		}
 		self.remove_pod(
 			&json!({"scratch_space_id": session["scratch_space_id"], "pod_uid": uid}),
 			false,
 		)
 		.await?;
+		self.cell_waits
+			.lock()
+			.map_err(|_| unavailable())?
+			.remove(field(&session, "operation_id")?);
 		Ok(())
+	}
+	/// Whether the Pod of a Python session must stay because a cell there has no
+	/// saved result. The first question starts one grace period for every caller:
+	/// the follower, a stop request and the end of another cell.
+	fn awaits_cell(&self, session: &Value) -> Reply<bool> {
+		let id = field(session, "operation_id")?;
+		let unsaved = self.records()?.iter().any(|cell| {
+			cell["session_operation_id"] == id
+				&& cell["pod_uid"] == session["pod_uid"]
+				&& active(cell)
+		});
+		let mut waits = self.cell_waits.lock().map_err(|_| unavailable())?;
+		if !unsaved {
+			waits.remove(id);
+			return Ok(false);
+		}
+		let began = *waits
+			.entry(id.to_owned())
+			.or_insert_with(tokio::time::Instant::now);
+		Ok(began.elapsed() < CELL_RESULT_GRACE)
 	}
 	/// Close a command whose Pod is confirmed gone. `remove_pod` ends its
 	/// commands here, so stopping a Pod never runs the settlement that may
@@ -612,10 +647,11 @@ impl Controller {
 	}
 	async fn stop_python_interpreter(&self, mut session: Value, pod: &str, uid: &str) -> Reply<()> {
 		let session_op = field(&session, "operation_id")?.to_owned();
-		self.helper(pod, &["stop", &session_op, uid])
-			.await
-			.map_err(|_| fail("stop_failed"))?;
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		// A refused stop can mean that the interpreter already ended, so its result
+		// is read once.
+		let accepted = self.helper(pod, &["stop", &session_op, uid]).await.is_ok();
+		let wait = Duration::from_secs(if accepted { 15 } else { 0 });
+		let deadline = tokio::time::Instant::now() + wait;
 		loop {
 			if let Ok(result) = self.helper(pod, &["result", &session_op]).await
 				&& authentic(&session, &result)
@@ -838,31 +874,15 @@ impl Controller {
 	}
 	async fn follow_command(&self, id: &str) {
 		let mut claimed = false;
-		let started = tokio::time::Instant::now();
 		let Ok(path) = self.command_file(id) else {
 			return;
 		};
 		loop {
 			let pause = {
-				let lock = self.execution_lock.lock().await;
+				let _lock = self.execution_lock.lock().await;
 				let Ok(mut r) = read(&path) else { return };
 				if !active(&r) {
 					return;
-				}
-				// The aborted cell saves its result first, because the stop below
-				// may end the Pod.
-				if r["interpreter_stopping"] == true
-					&& started.elapsed() < CELL_RESULT_GRACE
-					&& self.records().is_ok_and(|all| {
-						all.iter().any(|cell| {
-							cell["session_operation_id"] == id
-								&& cell["pod_uid"] == r["pod_uid"]
-								&& active(cell)
-						})
-					}) {
-					drop(lock);
-					tokio::time::sleep(Duration::from_secs(1)).await;
-					continue;
 				}
 				if !claimed
 					&& let (Some(pod), Some(uid)) = (r["pod"].as_str(), r["pod_uid"].as_str())
@@ -890,8 +910,9 @@ impl Controller {
 				if !active(&r) {
 					return;
 				}
-				// Each failed attempt to end the Pod can hold the lock for long.
-				if r["interpreter_stopping"] == true {
+				// Each failed attempt to end the Pod can hold the lock for long. A
+				// wait for a cell only reads the journal.
+				if r["interpreter_stopping"] == true && !self.awaits_cell(&r).unwrap_or(false) {
 					Duration::from_secs(10)
 				} else {
 					Duration::from_secs(2)
@@ -1169,28 +1190,36 @@ impl Controller {
 			}
 			let volume = match volume {
 				Some(v) => v,
-				None => self
-					.kube
-					.create_claim(
-						&serde_json::from_value(settings["claim"].clone()).map_err(|_| bad())?,
-					)
-					.await
-					.map_err(|_| fail("volume_unprovisionable"))?,
+				None => {
+					// The lease can end during the reads above.
+					self.check_owner(b, Owner::Recorded)?;
+					self.kube
+						.create_claim(
+							&serde_json::from_value(settings["claim"].clone())
+								.map_err(|_| bad())?,
+						)
+						.await
+						.map_err(|_| fail("volume_unprovisionable"))?
+				}
 			};
 			let pod = match pod {
 				Some(p) => p,
-				None => self
-					.kube
-					.create(&serde_json::from_value(settings["pod"].clone()).map_err(|_| bad())?)
-					.await
-					.map_err(|_| fail("startup_failed"))?,
+				None => {
+					self.check_owner(b, Owner::Recorded)?;
+					self.kube
+						.create(
+							&serde_json::from_value(settings["pod"].clone()).map_err(|_| bad())?,
+						)
+						.await
+						.map_err(|_| fail("startup_failed"))?
+				}
 			};
 			Ok((volume, state, pod))
 		})
 		.await
 	}
-	/// Whether the claim is still the bound volume `uid`. Once a Pod runs, its
-	/// mount keeps the volume from being replaced.
+	/// Whether the claim is still the bound volume `uid`. Once the first container
+	/// of a Pod runs, its mount keeps the volume from being replaced.
 	async fn mounts(&self, claim: &str, uid: Option<&str>) -> Reply<bool> {
 		let volume = self
 			.kube
@@ -1342,6 +1371,12 @@ impl Controller {
 			return Ok(receipt);
 		}
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+		if state["pod_uid"] != uid {
+			// The proof of an earlier Pod says nothing about this one.
+			let old = state.as_object_mut().ok_or_else(unavailable)?;
+			old.remove("guard");
+			old.remove("guard_terminated");
+		}
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);
 		state["claim"] = json!(claim);
@@ -1384,6 +1419,15 @@ impl Controller {
 						.await;
 					if matches!(waiting.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
 					{
+						// The Pod names its volume by name only, and the name can have
+						// passed to another volume before the Pod mounted it. The init
+						// container waits here before its first write, and the guest
+						// deletes old output as soon as it starts, so nothing goes on
+						// until the mounted volume is confirmed.
+						if !self.mounts(claim, volume.metadata.uid.as_deref()).await? {
+							self.end_pod(b, false).await?;
+							return Err(fail("layer_gone"));
+						}
 						state["guard"] = self.guarded(&pod, b, true).await?.1;
 						save(&path, &state).map_err(|_| unavailable())?;
 						prepared = true
@@ -1400,8 +1444,7 @@ impl Controller {
 		state["guard"] = proof;
 		state["guard_terminated"] = json!(false);
 		save(&path, &state).map_err(|_| unavailable())?;
-		// The Pod names its volume by name only, and the name can have passed to
-		// another volume before the Pod mounted it.
+		// A Runner before this check can have let the Pod go on.
 		if !self.mounts(claim, volume.metadata.uid.as_deref()).await? {
 			self.end_pod(b, false).await?;
 			return Err(fail("layer_gone"));
@@ -1672,16 +1715,18 @@ impl Controller {
 					.map_err(|_| fail("purge_unconfirmed"))
 			};
 			match owner {
-				Some((request, owner)) => self.while_owner(request, owner, delete).await?,
+				Some((request, owner)) => {
+					// A DELETE without an answer can still take effect.
+					let late = || fail("purge_unconfirmed");
+					self.while_owner_or(request, owner, late, delete).await?
+				}
 				None => delete.await?,
 			}
 			loop {
-				let current = self
-					.kube
-					.get_claim(claim)
-					.await
-					.map_err(|_| unavailable())?;
-				if current.as_ref().and_then(|c| c.metadata.uid.as_deref()) != Some(uid) {
+				// A failed read says nothing about the deletion, so it is repeated.
+				if let Ok(current) = self.kube.get_claim(claim).await
+					&& current.as_ref().and_then(|c| c.metadata.uid.as_deref()) != Some(uid)
+				{
 					return Ok(());
 				}
 				tokio::time::sleep(Duration::from_millis(250)).await;

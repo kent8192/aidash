@@ -37,6 +37,8 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
+	/// The helper cannot read the result of this command.
+	pub fail_result_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -56,6 +58,11 @@ pub struct Cluster {
 	/// Claim reads never answer once a claim deletion was accepted.
 	pub hang_after_claim_delete: Arc<AtomicBool>,
 	claim_reads_hang: Arc<AtomicBool>,
+	/// Hold the next claim deletion.
+	pub claim_delete_barrier: Barrier,
+	/// Hold a claim read once `claim_reads_before_barrier` more were answered.
+	pub claim_read_barrier: Barrier,
+	pub claim_reads_before_barrier: Arc<Mutex<usize>>,
 	pub fail_reader_delete: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
 	/// Hold the next archive stream open: the first signal reports its start.
@@ -69,9 +76,16 @@ pub struct Cluster {
 	pub pod_delete_barrier: Barrier,
 	/// The next Pod creation finds this volume replaced by another one.
 	pub replace_claim_on_create: Arc<Mutex<Option<String>>>,
+	/// New Pods wait in their `helpers` init container until the guard lets them go.
+	pub init_phase: Arc<AtomicBool>,
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
+	/// End a command as its supervisor does: the result is saved, and nothing is
+	/// left to stop.
+	pub fn end_command(&self, id: &str) {
+		self.proofs.lock().unwrap().get_mut(id).unwrap().2 = true;
+	}
 	pub fn pending(&self, name: &str) {
 		let mut claims = self.claims.lock().unwrap();
 		let claim = claims.get_mut(name).unwrap();
@@ -132,6 +146,11 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
 	pod
 }
+/// A Pod whose volumes are mounted and whose first init container runs.
+fn initializing(mut pod: Pod) -> Pod {
+	pod.status = Some(serde_json::from_value(json!({"phase":"Pending","initContainerStatuses":[{"containerID":format!("containerd://{}","b".repeat(64)),"name":"helpers","ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
+	pod
+}
 #[async_trait::async_trait]
 impl KubeTransport for Cluster {
 	async fn node_memory(&self, name: &str) -> Result<u64> {
@@ -159,6 +178,11 @@ impl KubeTransport for Cluster {
 			if let Some(st) = p.status.as_mut() {
 				st.phase = Some(phase.into());
 			}
+		}
+		if self.init_phase.load(Ordering::SeqCst)
+			&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
+		{
+			p = initializing(p);
 		}
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
@@ -245,6 +269,15 @@ impl KubeTransport for Cluster {
 		if self.claim_reads_hang.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
 		}
+		let early = {
+			let mut left = self.claim_reads_before_barrier.lock().unwrap();
+			let early = *left > 0;
+			*left = left.saturating_sub(1);
+			early
+		};
+		if !early {
+			hold(&self.claim_read_barrier).await;
+		}
 		let mut delayed = self.delayed_claim_deletes.lock().unwrap();
 		if let Some(remaining) = delayed.get_mut(name) {
 			if *remaining == 0 {
@@ -322,6 +355,7 @@ impl KubeTransport for Cluster {
 		])
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
+		hold(&self.claim_delete_barrier).await;
 		if self.hang_after_claim_delete.load(Ordering::SeqCst) {
 			self.claim_reads_hang.store(true, Ordering::SeqCst);
 			return Ok(());
@@ -377,7 +411,13 @@ impl KubeTransport for Cluster {
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
 				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
-				Some("v2_ready") => json!({"ready":true}),
+				Some("v2_ready") => {
+					let mut pods = self.pods.lock().unwrap();
+					if let Some(pod) = pods.get_mut(payload["pod_name"].as_str().unwrap()) {
+						*pod = ready(pod.clone());
+					}
+					json!({"ready":true})
+				}
 				Some("v2_storage_usage") => {
 					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
 				}
@@ -467,12 +507,21 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
-			if let Some(proof) = self.proofs.lock().unwrap().get_mut(&r.command[2]) {
-				proof.2 = true;
+			let id = &r.command[2];
+			// A command that cannot be stopped keeps its supervisor.
+			let stuck = self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str());
+			if let Some(proof) = self.proofs.lock().unwrap().get_mut(id)
+				&& std::mem::replace(&mut proof.2, true)
+				&& !stuck
+			{
+				return failed();
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
+			if self.fail_result_for.lock().unwrap().as_deref() == Some(id.as_str()) {
+				return failed();
+			}
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
 				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 					let mut result =
@@ -481,7 +530,7 @@ impl KubeTransport for Cluster {
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
 				} else {
-					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
+					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false});
 					result["auth"] =
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result

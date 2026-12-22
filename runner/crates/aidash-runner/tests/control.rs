@@ -146,6 +146,15 @@ impl Server {
 		)
 	}
 	async fn exchange(&self, path: &str, body: Option<&Value>) -> (u16, Value) {
+		self.exchange_within(Duration::from_secs(10), path, body)
+			.await
+	}
+	async fn exchange_within(
+		&self,
+		limit: Duration,
+		path: &str,
+		body: Option<&Value>,
+	) -> (u16, Value) {
 		let method = if body.is_some() { "POST" } else { "GET" };
 		let data = body.map(Value::to_string).unwrap_or_default();
 		let mut conn = TcpStream::connect(self.0).await.unwrap();
@@ -155,7 +164,7 @@ impl Server {
 		);
 		conn.write_all(request.as_bytes()).await.unwrap();
 		let mut raw = String::new();
-		timeout(Duration::from_secs(10), conn.read_to_string(&mut raw))
+		timeout(limit, conn.read_to_string(&mut raw))
 			.await
 			.unwrap_or_else(|_| panic!("timeout on {path}"))
 			.unwrap();
@@ -1093,34 +1102,95 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 
 	// Third case: the Runner ends right after it saved the cell's result. The next
 	// one still ends the Pod when the interpreter does not stop.
+	let (cluster3, after, pod_name, session3_id, cell3_id) = abandon_cell(
+		&cases,
+		json!({"status": "stopped", "exit_code": 143, "stop_pending": false}),
+	)
+	.await;
+	*cluster3.fail_stop_for.lock().unwrap() = Some(session3_id.clone());
+	let _server = Server::start(&cluster3, after.path()).await;
+	await_interrupted(after.path(), &cases[0]["body"], &session3_id).await;
+	assert!(cluster3.get(&pod_name).await.unwrap().is_none());
+	let cell = command_record(after.path(), &cases[0]["body"], &cell3_id);
+	assert_eq!(cell["status"], "stopped", "{cell}");
+
+	// Fourth case: the Runner ends before it saved the cell's result, and the next
+	// one cannot read it at first. A stop from outside waits like the follower, so
+	// the Pod and the result in it stay. The helper refuses every further stop of
+	// the ended cell, and its result is still saved.
+	let (cluster4, after, pod_name, session4_id, cell4_id) = abandon_cell(
+		&cases,
+		json!({"stop_pending": true, "requested_stop_reason": "stopped"}),
+	)
+	.await;
+	*cluster4.fail_stop_for.lock().unwrap() = Some(session4_id.clone());
+	*cluster4.fail_result_for.lock().unwrap() = Some(cell4_id.clone());
+	cluster4.end_command(&cell4_id);
+	let server4 = Server::start(&cluster4, after.path()).await;
+	let python_stop = request("/python/stop");
+	for _ in 0..2 {
+		let (status, refusal) = server4
+			.exchange(path(&python_stop), Some(&python_stop["body"]))
+			.await;
+		assert_eq!(status, 409, "{refusal}");
+		assert_eq!(refusal["code"], "stop_failed");
+		assert!(cluster4.get(&pod_name).await.unwrap().is_some());
+	}
+	*cluster4.fail_result_for.lock().unwrap() = None;
+	await_interrupted(after.path(), &cases[0]["body"], &session4_id).await;
+	assert!(cluster4.get(&pod_name).await.unwrap().is_none());
+	let cell = command_record(after.path(), &cases[0]["body"], &cell4_id);
+	assert_eq!(cell["status"], "stopped", "{cell}");
+	assert_eq!(cell["exit_code"], 143);
+	assert_eq!(cell["stdout"], "c2F2ZWQ=");
+	assert_eq!(cell["stop_pending"], false);
+
+	// Fifth case: an interpreter that ended on its own needs no stop, so the Pod
+	// stays.
+	let (cluster5, after, pod_name, session5_id, _) = abandon_cell(
+		&cases,
+		json!({"status": "stopped", "exit_code": 143, "stop_pending": false}),
+	)
+	.await;
+	cluster5.end_command(&session5_id);
+	let _server = Server::start(&cluster5, after.path()).await;
+	timeout(Duration::from_secs(5), async {
+		while command_record(after.path(), &cases[0]["body"], &session5_id)["status"] != "stopped" {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the restarted Runner should save how the interpreter ended");
+	assert!(cluster5.get(&pod_name).await.unwrap().is_some());
+}
+/// The journal of a Runner that ended while it stopped the interpreter of an
+/// aborted cell. `cell` holds the changes to the cell's record. Returns the
+/// cluster, the journal, the Pod, the session and the cell.
+async fn abandon_cell(
+	cases: &[Value],
+	cell: Value,
+) -> (Cluster, tempfile::TempDir, String, String, String) {
 	let before = tempfile::tempdir().unwrap();
-	let cluster3 = Cluster::default();
-	let server3 = Server::start(&cluster3, before.path()).await;
-	let ensured3 = server3.call(path(&cases[0]), Some(&cases[0]["body"])).await;
-	let pod_name = ensured3["pod"].as_str().unwrap();
-	let session3 = server3.call(path(py_start), Some(&py_start["body"])).await;
-	let session3_id = session3["operation_id"].as_str().unwrap();
-	let cell3 = server3.call(path(py_cell), Some(&py_cell["body"])).await;
-	let cell3_id = cell3["operation_id"].as_str().unwrap();
-	drop(server3);
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, before.path()).await;
+	let ensured = server.call(path(&cases[0]), Some(&cases[0]["body"])).await;
+	let mut operations = vec![];
+	for route in ["/python/start", "/python/cell"] {
+		let case = request(route);
+		let started = server.call(path(&case), Some(&case["body"])).await;
+		operations.push(started["operation_id"].as_str().unwrap().to_owned());
+	}
+	drop(server);
 	// Followers of the stopped server still hold its journal, so the next one
 	// starts from a copy.
 	let after = tempfile::tempdir().unwrap();
 	copy_tree(before.path(), after.path());
-	for (operation, changes) in [
-		(
-			cell3_id,
-			json!({"status": "stopped", "exit_code": 143, "stop_pending": false}),
-		),
-		(
-			session3_id,
-			json!({
-				"interpreter_stopping": true,
-				"stop_pending": true,
-				"requested_stop_reason": "python_cell_aborted",
-			}),
-		),
-	] {
+	let stopping = json!({
+		"interpreter_stopping": true,
+		"stop_pending": true,
+		"requested_stop_reason": "python_cell_aborted",
+	});
+	for (operation, changes) in operations.iter().zip([stopping, cell]) {
 		let mut record = command_record(after.path(), &cases[0]["body"], operation);
 		record
 			.as_object_mut()
@@ -1134,20 +1204,19 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 		)
 		.unwrap();
 	}
-	*cluster3.fail_stop_for.lock().unwrap() = Some(session3_id.to_owned());
-	let _server = Server::start(&cluster3, after.path()).await;
-	timeout(Duration::from_secs(5), async {
-		while command_record(after.path(), &cases[0]["body"], session3_id)["status"]
-			!= "interrupted"
-		{
+	let cell = operations.pop().unwrap();
+	let session = operations.pop().unwrap();
+	let pod = ensured["pod"].as_str().unwrap().to_owned();
+	(cluster, after, pod, session, cell)
+}
+async fn await_interrupted(root: &Path, body: &Value, operation: &str) {
+	timeout(Duration::from_secs(15), async {
+		while command_record(root, body, operation)["status"] != "interrupted" {
 			tokio::time::sleep(Duration::from_millis(20)).await;
 		}
 	})
 	.await
 	.expect("the restarted Runner should end the Pod of the interpreter");
-	assert!(cluster3.get(pod_name).await.unwrap().is_none());
-	let cell = command_record(after.path(), &cases[0]["body"], cell3_id);
-	assert_eq!(cell["status"], "stopped", "{cell}");
 }
 fn copy_tree(from: &Path, to: &Path) {
 	fs::create_dir_all(to).unwrap();
@@ -2289,6 +2358,40 @@ async fn unanswered_claim_read_cannot_extend_the_purge_deadline() {
 }
 
 #[tokio::test]
+async fn unanswered_claim_deletion_ends_as_an_unconfirmed_purge() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	// The default purge deadline is longer than the time one start may take.
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let ensure = request("/pods/ensure");
+	let stop = request("/pods/stop");
+	let mut release = request("/layer/release");
+	let ensured = server.call(path(&ensure), Some(&ensure["body"])).await;
+	server.call(path(&stop), Some(&stop["body"])).await;
+	release["body"]["claim_uid"] = json!(cluster.claim_uid(ensured["claim"].as_str().unwrap()));
+	let (arrived, _never) = arm(&cluster.claim_delete_barrier);
+	let releasing = {
+		let (server, release) = (server.clone(), release.clone());
+		tokio::spawn(async move {
+			server
+				.exchange_within(
+					Duration::from_secs(120),
+					path(&release),
+					Some(&release["body"]),
+				)
+				.await
+		})
+	};
+	arrival(&arrived, "the claim deletion").await;
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_secs(31)).await;
+	tokio::time::resume();
+	let (status, refusal) = releasing.await.unwrap();
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "purge_unconfirmed");
+}
+
+#[tokio::test]
 async fn ensure_naming_a_lost_volume_never_starts_on_an_empty_one() {
 	let cluster = Cluster::default();
 	let root = tempfile::tempdir().unwrap();
@@ -2339,18 +2442,33 @@ async fn ensure_naming_a_lost_volume_never_starts_on_an_empty_one() {
 	let mut end = stop["body"].clone();
 	next_generation(&mut end);
 	server.call(path(&stop), Some(&end)).await;
+	let opened = || {
+		let requests = cluster.guard_requests.lock().unwrap();
+		requests.iter().any(|r| r["action"] == "v2_ready")
+	};
+	for init_phase in [false, true] {
+		cluster.init_phase.store(init_phase, Ordering::SeqCst);
+		next_generation(&mut body);
+		body["claim_uid"] = json!(cluster.claim_uid(claim));
+		*cluster.replace_claim_on_create.lock().unwrap() = Some(claim.to_owned());
+		let (status, refusal) = server.exchange(route, Some(&body)).await;
+		assert_eq!(status, 409, "{refusal}");
+		assert_eq!(refusal["code"], "layer_gone");
+		assert!(
+			cluster
+				.list("aidash.run/task-layer")
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		// The gate stays closed, so neither `prepare` nor the guest touched the
+		// other volume.
+		assert!(!opened(), "init phase: {init_phase}");
+	}
 	next_generation(&mut body);
-	*cluster.replace_claim_on_create.lock().unwrap() = Some(claim.to_owned());
-	let (status, refusal) = server.exchange(route, Some(&body)).await;
-	assert_eq!(status, 409, "{refusal}");
-	assert_eq!(refusal["code"], "layer_gone");
-	assert!(
-		cluster
-			.list("aidash.run/task-layer")
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	body["claim_uid"] = json!(cluster.claim_uid(claim));
+	assert_eq!(server.call(route, Some(&body)).await["generation"], 5);
+	assert!(opened());
 }
 
 /// Wait until the Runner recorded `generation` as the owner of the Pod in `body`.
@@ -2700,8 +2818,9 @@ async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_g
 	let root = tempfile::tempdir().unwrap();
 	// Configure a tiny checkpoint_max_bytes below archive().len() to prove the
 	// streamed endpoint bypasses the legacy capped exec buffer (#2173).
-	let server =
-		Server::start_with(&cluster, root.path(), json!({"checkpoint_max_bytes": 512})).await;
+	let server = Arc::new(
+		Server::start_with(&cluster, root.path(), json!({"checkpoint_max_bytes": 512})).await,
+	);
 	let ensure = request("/pods/ensure");
 	let checkpoint = request("/layer/checkpoint");
 	let checkpoint_path = path(&checkpoint);
@@ -2761,6 +2880,32 @@ async fn v3_streamed_layer_checkpoint_returns_tar_empty_when_unbound_and_layer_g
 	assert_eq!(status, 200);
 	assert_eq!(content_type, "application/x-tar");
 	assert_eq!(body, vec![0u8; 10240]);
+	// The last read of the volume decides: it can be bound, or the lease can end,
+	// after the first one.
+	let placement = &checkpoint_body["placement"];
+	let lease = root
+		.path()
+		.join("task-pods")
+		.join(placement["pod_id"].as_str().unwrap())
+		.join(format!("lease-{}.json", placement["pod_generation"]));
+	for (bound, expected) in [(true, 503), (false, 409)] {
+		cluster.pending(&claim_name);
+		*cluster.claim_reads_before_barrier.lock().unwrap() = 1;
+		let (arrived, release) = arm(&cluster.claim_read_barrier);
+		let reading = send(&server, checkpoint_path, &checkpoint_body);
+		arrival(&arrived, "the last read of the volume").await;
+		if bound {
+			cluster.bind_claims();
+		} else {
+			fs::write(&lease, "1").unwrap();
+		}
+		release.notify_one();
+		let (status, refusal) = reading.await.unwrap();
+		assert_eq!(status, expected, "bound: {bound}, {refusal}");
+		if !bound {
+			assert_eq!(refusal["code"], "stale_generation");
+		}
+	}
 
 	// 5. A volume that carries the labels of another Layer is never read as empty.
 	let space = checkpoint_body["placement"]["scratch_space_id"]
@@ -2851,6 +2996,8 @@ async fn offline_read_stops_when_the_layer_or_its_volume_changes() {
 	next_generation(&mut ensure["body"]);
 	let next = send(&server, path(&ensure), &ensure["body"]);
 	await_bound(root.path(), &ensure["body"], 2).await;
+	// Neither the refusal nor generation 2 waits for the deletion of that reader.
+	let (deleting, deleted) = arm(&cluster.pod_delete_barrier);
 	release.notify_one();
 	let (status, _, refusal) = reading.await.unwrap();
 	let refusal: Value = serde_json::from_slice(&refusal).unwrap();
@@ -2858,6 +3005,12 @@ async fn offline_read_stops_when_the_layer_or_its_volume_changes() {
 	assert_eq!(refusal["code"], "stale_generation");
 	let (status, receipt) = next.await.unwrap();
 	assert_eq!(status, 200, "{receipt}");
+	arrival(&deleting, "the reader deletion").await;
+	assert_eq!(
+		cluster.list("aidash.run/checkpoint").await.unwrap().len(),
+		1
+	);
+	deleted.notify_one();
 
 	// Generation 3 takes the Layer while the archive of generation 2 is read. It
 	// does not wait, and the archive never ends as a whole one.
@@ -2881,12 +3034,23 @@ async fn offline_read_stops_when_the_layer_or_its_volume_changes() {
 	let layer = checkpoint["body"]["placement"]["layer_id"]
 		.as_str()
 		.unwrap();
-	*cluster.replace_claim_on_create.lock().unwrap() = Some(format!("task-layer-{layer}"));
+	let claim = format!("task-layer-{layer}");
+	*cluster.replace_claim_on_create.lock().unwrap() = Some(claim.clone());
+	let (deleting, deleted) = arm(&cluster.pod_delete_barrier);
 	let (status, refusal) = server
 		.exchange(path(&checkpoint), Some(&checkpoint["body"]))
 		.await;
 	assert_eq!(status, 409, "{refusal}");
 	assert_eq!(refusal["code"], "layer_gone");
+	// The refused reader is ready and still there, and it holds up nobody.
+	arrival(&deleting, "the reader deletion").await;
+	next_generation(&mut ensure["body"]);
+	ensure["body"]["claim_uid"] = json!(cluster.claim_uid(&claim));
+	assert_eq!(
+		server.call(path(&ensure), Some(&ensure["body"])).await["generation"],
+		4
+	);
+	deleted.notify_one();
 }
 
 #[tokio::test]

@@ -53,6 +53,10 @@ fn prepare_handshake_and_symlink_refusal() {
 	for p in [&h, &v] {
 		fs::create_dir(p).unwrap()
 	}
+	// The mounted volume can be another one that already holds files.
+	let kept = v.join("operation-output/result");
+	fs::create_dir(kept.parent().unwrap()).unwrap();
+	fs::write(&kept, "saved").unwrap();
 	let args = ["prepare", path(&h), path(&v), "5"];
 	let mut child = Command::new(BIN).args(args).spawn().unwrap();
 	let start = Instant::now();
@@ -61,6 +65,13 @@ fn prepare_handshake_and_symlink_refusal() {
 		std::thread::sleep(Duration::from_millis(10))
 	}
 	assert!(child.try_wait().unwrap().is_none());
+	// Nothing on the volume changes before the gate opens.
+	let names: Vec<_> = fs::read_dir(&v)
+		.unwrap()
+		.map(|entry| entry.unwrap().file_name())
+		.collect();
+	assert_eq!(names, ["operation-output"]);
+	assert_eq!(fs::read(&kept).unwrap(), b"saved");
 	fs::write(h.join(".guard-ready"), "100").unwrap();
 	assert!(child.wait().unwrap().success());
 	let bin = h.join("aidash-pod-helper");
