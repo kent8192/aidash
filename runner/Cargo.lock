@@ -30,7 +30,6 @@ name = "aidash-node-guard"
 version = "0.1.0"
 dependencies = [
  "aidash-runner-protocol",
- "anyhow",
  "base64 0.22.1",
  "bzip2",
  "hex",
@@ -40,6 +39,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "thiserror",
  "toml",
  "uuid",
  "wait-timeout",

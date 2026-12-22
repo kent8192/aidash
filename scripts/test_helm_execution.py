@@ -1234,16 +1234,19 @@ class ChartsTest(unittest.TestCase):
         installer = select(render(self.aidash, values), 'DaemonSet', '-installer')
         self.assertEqual(installer['spec']['template']['spec']['nodeSelector'], {'pool': 'execution'})
         states = []
-        for release in ('alpha', 'beta'):
-            guard = select(render(self.aidash, values, release), 'DaemonSet', '-guard')['spec']['template']['spec']
+        for namespace, release in (('environment', 'alpha'), ('environment', 'beta'), ('other', 'alpha')):
+            guard = select(render(self.aidash, values, release, namespace=namespace), 'DaemonSet', '-guard')['spec']['template']['spec']
             container = guard['containers'][0]
             path = next(volume['hostPath']['path'] for volume in guard['volumes'] if volume['name'] == 'state')
-            self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
+            self.assertEqual(path, f'/var/lib/aidash-node-guard/{namespace}-{release}')
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
+            self.assertNotIn('AIDASH_GUARD_LEGACY_STATE', {entry['name'] for entry in container['env']})
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
+            self.assertNotIn('legacy-state', {mount['name'] for mount in container['volumeMounts']})
+            self.assertNotIn('legacy-state', {volume['name'] for volume in guard['volumes']})
             self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])
             states.append(path)
-        self.assertEqual(len(set(states)), 2)
+        self.assertEqual(len(set(states)), 3)
         custom = dict(values, execution=dict(execution, paths={'guardState': '/srv/guard'}))
         guard = select(render(self.aidash, custom), 'DaemonSet', '-guard')['spec']['template']['spec']
         self.assertIn({'name': 'state', 'hostPath': {'path': '/srv/guard', 'type': 'DirectoryOrCreate'}}, guard['volumes'])

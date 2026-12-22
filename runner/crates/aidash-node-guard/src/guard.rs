@@ -2,6 +2,8 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use host::{Execution, Runsc, v2};
 
+const INLINE_DELETE_TIMEOUT_SECS: u64 = 5;
+
 pub fn watching() -> Result<()> {
 	let f = OpenOptions::new()
 		.append(true)
@@ -142,11 +144,14 @@ pub fn same(a: &V, b: &V) -> bool {
 }
 fn stopped(path: &Path, b: &mut V) -> Result<()> {
 	b["terminated"] = json!(true);
+	if b.get("terminated_at").and_then(V::as_f64).is_none() {
+		b["terminated_at"] = json!(now());
+	}
 	b["frozen"] = json!(false);
 	b["deadline"] = V::Null;
 	save(path, b)?;
-	if watch::handoff(path, b).is_err() {
-		eprintln!("native cleanup handoff pending")
+	if let Err(e) = watch::handoff(path, b) {
+		eprintln!("native cleanup handoff pending: {e}")
 	}
 	Ok(())
 }
@@ -172,7 +177,7 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 	}
 	private(&root())?;
 	let _container = lock(&root().join(format!("{}.container.lock", x.cid)), true)?;
-	let _area = lock(&root().join(format!("{}.lock", x.area)), true)?;
+	let area_lock = lock(&root().join(format!("{}.lock", x.area)), true)?;
 	let path = root().join(format!("{}.json", x.area));
 	let mut prev = optional(load(&path))?.unwrap_or_default();
 	if let Some(old) = snapshot {
@@ -200,6 +205,8 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 			prev["host_task_limit"] = json!((0.0..=2.0).contains(&(now() - t)))
 		}
 		stopped(&path, &mut prev)?;
+		drop(area_lock);
+		let _ = watch::try_delete_queued(&x, &prev, INLINE_DELETE_TIMEOUT_SECS);
 		return Ok(proof(r, &prev, false));
 	}
 	if terminal {
@@ -221,9 +228,15 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 		}
 		if bound {
 			match op {
-				"terminate" | "status" | "cell_status" => return Ok(proof(r, &prev, true)),
+				"terminate" => {
+					drop(area_lock);
+					let _ = watch::try_delete_queued(&x, &prev, INLINE_DELETE_TIMEOUT_SECS);
+					return Ok(proof(r, &prev, true));
+				}
+				"status" | "cell_status" => return Ok(proof(r, &prev, true)),
 				"delete" => {
-					watch::delete(&x, &prev)?;
+					drop(area_lock);
+					watch::delete_and_dequeue(&x, &prev, 15)?;
 					return Ok(proof(r, &prev, true));
 				}
 				"read" | "logs" => {}
@@ -321,8 +334,11 @@ pub fn handle(r: &V, snapshot: Option<&V>) -> Result<V> {
 				)
 			}
 			stopped(&path, &mut b)?;
+			drop(area_lock);
 			if op == "delete" {
-				watch::delete(&x, &b)?
+				watch::delete_and_dequeue(&x, &b, 15)?;
+			} else {
+				let _ = watch::try_delete_queued(&x, &b, INLINE_DELETE_TIMEOUT_SECS);
 			}
 			Ok(proof(r, &b, false))
 		}

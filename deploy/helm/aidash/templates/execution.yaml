@@ -14,7 +14,7 @@ installer, which mounts the host root, lives where the Runner has no rights. */ 
 {{- $selector := mergeOverwrite (deepCopy .Values.nodeSelector) .Values.environment.nodeSelector -}}
 {{- $tolerations := concat .Values.tolerations .Values.environment.tolerations -}}
 {{- $nodeCache := printf "/var/lib/aidash-node-cache/%s-%s" .Release.Namespace .Release.Name -}}
-{{- $guardState := $e.paths.guardState | default (printf "/var/lib/aidash-node-guard/%s" .Release.Name) -}}
+{{- $guardState := $e.paths.guardState | default (printf "/var/lib/aidash-node-guard/%s-%s" .Release.Namespace .Release.Name) -}}
 {{- if eq $sandbox $trusted -}}{{ fail "Execution Pods and trusted DaemonSets require different namespaces" }}{{- end -}}
 {{- if or (eq $installer $trusted) (eq $installer $sandbox) -}}{{ fail "The installer requires its own namespace: the Runner may exec into every Pod of the guard and sandbox namespaces" }}{{- end -}}
 {{- if or (eq $trusted .Release.Namespace) (eq $sandbox .Release.Namespace) (eq $installer .Release.Namespace) -}}{{ fail "Execution, trusted and installer namespaces must be separate from application workloads" }}{{- end -}}
@@ -181,9 +181,6 @@ spec:
             - { name: AIDASH_NODE_CACHE, value: {{ $nodeCache | quote }} }
             - { name: AIDASH_NODE_CACHE_BYTES, value: {{ int64 $e.pods.nodeCacheBytes | quote }} }
             - { name: AIDASH_GUARD_STATE, value: {{ $guardState | quote }} }
-            {{- if not $e.paths.guardState }}
-            - { name: AIDASH_GUARD_LEGACY_STATE, value: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: AIDASH_SENTRY_BINARIES, value: {{ toJson $sentries | quote }} }
           readinessProbe:
             exec:
@@ -192,9 +189,6 @@ spec:
           volumeMounts:
             - { name: node-cache, mountPath: {{ $nodeCache }} }
             - { name: state, mountPath: {{ $guardState }} }
-            {{- if not $e.paths.guardState }}
-            - { name: legacy-state, mountPath: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: containerd-run, mountPath: /run/containerd }
             - { name: runsc-root, mountPath: {{ $e.paths.runscRoot }} }
             {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
@@ -207,9 +201,6 @@ spec:
       volumes:
         - { name: node-cache, hostPath: { path: {{ $nodeCache }}, type: DirectoryOrCreate } }
         - { name: state, hostPath: { path: {{ $guardState }}, type: DirectoryOrCreate } }
-        {{- if not $e.paths.guardState }}
-        - { name: legacy-state, hostPath: { path: /var/lib/aidash-node-guard, type: DirectoryOrCreate } }
-        {{- end }}
         - { name: containerd-run, hostPath: { path: /run/containerd, type: Directory } }
         - { name: runsc-root, hostPath: { path: {{ $e.paths.runscRoot }}, type: DirectoryOrCreate } }
         {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
