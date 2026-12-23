@@ -6,7 +6,8 @@ mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
 use aidash_domain::agent_result::{
-	BreakerResume, NoticeText, Notify, QueueNotice, TeamNotice, render_texts,
+	BreakerResume, NoticeText, Notify, QueueNotice, Said, TeamNotice, Writer, render_quoted,
+	render_texts,
 };
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
@@ -2722,7 +2723,7 @@ async fn deliver_pending_item_work_inner(
 				&notice.pieces,
 			)
 		} else {
-			(render_texts(&notice.messages), Vec::new())
+			(render_quoted(&notice.messages), Vec::new())
 		};
 		let mut request_text = participant_request(
 			item_task_instruction(
@@ -3045,7 +3046,7 @@ fn seat_start(
 	if incoming.is_empty() {
 		incoming.push(QueueNotice::WorkArrivesAsInputs.into());
 	}
-	(render_texts(&incoming), inputs)
+	(render_quoted(&incoming), inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5775,6 +5776,15 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 	instruction
 }
 
+/// Words of whoever wrote an item, marked because Aidash's notices stand around them.
+fn written(text: &str) -> String {
+	Said {
+		by: Writer::Unrecorded,
+		text: text.to_owned(),
+	}
+	.quoted()
+}
+
 fn item_task_instruction(
 	queue_name: &str,
 	participant_id: &str,
@@ -5788,14 +5798,16 @@ fn item_task_instruction(
 		"Work Queue: {queue_name}\nItem ID: {item_id}\nParticipant ID: {participant_id}\n\
 		 Item Output Folder: {output_dir}\n\n\
 		 Task Instruction:\n{}",
-		spec.instruction
+		written(&spec.instruction)
 	);
 	if !spec.inputs.is_empty() {
 		text.push_str("\n\nInputs:\n");
 		for input in &spec.inputs {
 			text.push_str("- ");
 			match input {
-				aidash_domain::topology::QueueItemInputValue::Text(value) => text.push_str(value),
+				aidash_domain::topology::QueueItemInputValue::Text(value) => {
+					text.push_str(&written(value))
+				}
 				aidash_domain::topology::QueueItemInputValue::Media(source) => {
 					text.push_str(&json!(source).to_string())
 				}
@@ -5804,7 +5816,7 @@ fn item_task_instruction(
 		}
 	}
 	text.push_str("\nCompletion Criteria (your Goal):\n");
-	text.push_str(criteria);
+	text.push_str(&written(criteria));
 	if !spec.evidence_requirements.is_empty() {
 		text.push_str("\nAdditional required evidence for this item: ");
 		text.push_str(

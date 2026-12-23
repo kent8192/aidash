@@ -531,10 +531,19 @@ impl RunInput {
 		}
 		// The controller bounds the notice before it reaches the ledger. Like
 		// other execution results, it uses the normal context assembly limits.
-		let content = render_texts(&[
+		// What the command printed is not the Node's record of how it ended.
+		let mut record = notice.clone();
+		let output = record
+			.as_object_mut()
+			.and_then(|fields| fields.remove("output_tail"));
+		let mut texts = vec![
 			PodNotice::BackgroundExit { operation }.into(),
-			NoticeText::records(notice.to_string()),
-		]);
+			NoticeText::records(record.to_string()),
+		];
+		if let Some(output) = output.as_ref().and_then(serde_json::Value::as_str) {
+			texts.push(NoticeText::process(output));
+		}
+		let content = render_texts(&texts);
 		Self::admit_with_media(
 			tx,
 			node,

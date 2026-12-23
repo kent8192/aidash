@@ -266,7 +266,7 @@ impl Work {
 					NoticeText::from(TeamNotice::WorkRetired {
 						piece: piece_id.to_string(),
 					}),
-					NoticeText::records(reason.to_string()),
+					NoticeText::unrecorded(reason.to_string()),
 				];
 				retired_askers.insert(piece.asker.clone());
 				match &piece.asker {

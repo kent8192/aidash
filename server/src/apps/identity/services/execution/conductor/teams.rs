@@ -4,7 +4,9 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
-use aidash_domain::agent_result::{ExchangedFile, NoticeText, Notify, TeamNotice, render_texts};
+use aidash_domain::agent_result::{
+	ExchangedFile, NoticeText, Notify, TeamNotice, render_quoted, render_texts,
+};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::topology::journal::{
@@ -2404,7 +2406,12 @@ async fn deliver_local_part(
 			(Some(id), source)
 		}
 	};
-	let mut content = render_texts(&notice.messages);
+	// When the Aidash file list follows, the words before it are marked.
+	let mut content = if matches!(origin, NoticeOrigin::Exchange(..)) {
+		render_quoted(&notice.messages)
+	} else {
+		render_texts(&notice.messages)
+	};
 	let mut key = key;
 	if let NoticeOrigin::Exchange(_, files, link) = origin {
 		if let Some(link) = link {
@@ -3062,8 +3069,8 @@ async fn participate_external_item_reply(
 			let mut exchange_content = notices
 				.iter()
 				.find(|n| n.recipient.as_deref() == Some(target.asker.as_str()))
-				.map(|n| render_texts(&n.messages))
-				.unwrap_or_else(|| text.to_owned());
+				.map(|n| render_quoted(&n.messages))
+				.unwrap_or_else(|| render_quoted(&[NoticeText::agent(text)]));
 			append_exchange_summary(&mut exchange_content, &files, &exchange_key);
 			let exchange_audience = aidash_domain::provenance::Audience::Run(receiver_run);
 			let (exchange_msg, inserted) = Message::publish_message_keyed(
@@ -3130,7 +3137,7 @@ async fn participate_external_item_reply(
 				.await?;
 			}
 		} else {
-			let mut post_text = text.to_owned();
+			let mut post_text = render_quoted(&[NoticeText::agent(text)]);
 			append_exchange_summary(&mut post_text, &files, &post_key);
 			let (post_msg, inserted) = post_to_thread(
 				access,
