@@ -238,7 +238,7 @@ pub(crate) async fn reconcile_subnode(
 	// it on every pass made each live Subnode an Authority Change every 30 s,
 	// which waited on running work, was refused with POLICY_BUSY and paused the
 	// Tenant (#1732 E2E). Run-end backfill and warnings need only a shared read.
-	let (exclusive, (settled, post_seq, remote_stops)) = crate::database::provider_io::run_owner(
+	let (settled, post_seq, remote_stops) = crate::database::provider_io::run_owner(
 		crate::database::provider_io::run_root(async |outside| {
 			let exclusive = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false)
@@ -253,7 +253,7 @@ pub(crate) async fn reconcile_subnode(
 			})
 			.await?;
 
-			let result = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+			batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
 					.await?;
 				crate::transactions::gate::read_in(&mut *tx).await?;
@@ -478,8 +478,7 @@ pub(crate) async fn reconcile_subnode(
 					&& !saved.state.has_live_runs();
 				Ok((settled, post_seq, remote_stops))
 			})
-			.await?;
-			Ok::<_, Error>((exclusive, result))
+			.await
 		}),
 	)
 	.await?;
@@ -537,6 +536,7 @@ pub(crate) async fn reconcile_subnode(
 						&& !saved.state.has_live_runs();
 					Ok(Some((is_settled, seq)))
 				})
+				.await
 			}),
 		)
 		.await?;

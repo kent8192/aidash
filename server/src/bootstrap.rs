@@ -912,12 +912,12 @@ impl RuntimeTasks {
 		);
 		// A finished sign-in, a new key or an answered account hands the Cards that
 		// waited for it to the Card Writer at once. The pass above is the fallback.
-		let (wakes, mut stopping) = (recovery_runtime.clone(), receiver.clone());
+		let (wakes, mut stop_wakes) = (recovery_runtime.clone(), receiver.clone());
 		tasks.spawn_service("external-agent-card-wakes", async move {
 			use crate::authorization::execution::conductor::work_queues;
-			while !*stopping.borrow() {
+			while !*stop_wakes.borrow() {
 				tokio::select! {
-					_ = stopping.changed() => break,
+					_ = stop_wakes.changed() => break,
 					() = crate::apps::execution::repositories::external_agent_profiles::card_wake() => {}
 				}
 				if let Err(error) =
@@ -3094,6 +3094,7 @@ pub(crate) fn source_semantic_search_repository(
 		journal: crate::apps::knowledge::repositories::remote_journal::Repository {
 			store: std::borrow::Cow::Owned(runtime.store.clone()),
 			scope: scope.clone(),
+			deadline: None,
 		},
 		dispatch: crate::apps::execution::generation::repositories::dispatch::NativeDispatch {
 			store: runtime.store.clone(),

@@ -940,6 +940,7 @@ async fn operate_staged_held(
 		Some(search) => (Some(search.keywords), Some(search.scores)),
 		None => (None, None),
 	};
+	let sources = input.action.sources();
 	let rejoin = Rejoin {
 		store,
 		saved,
@@ -1139,10 +1140,10 @@ pub(crate) async fn run_recall(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	// The binding below ranks after the Thread its bank belongs to.
-	repository::lock_thread(lease, run.thread_id, false).await?;
 	let binding = saved
 		.scoped(outside, store, run.thread_id, async |lease| {
+			// The binding below ranks after the Thread its bank belongs to.
+			repository::lock_thread(lease, run.thread_id, false).await?;
 			super::super::repositories::bindings::for_run(store, lease, run).await
 		})
 		.await?
@@ -1253,10 +1254,10 @@ async fn run_shared_recall_once(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	// The binding below ranks after the Thread its bank belongs to.
-	repository::lock_thread(lease, run.thread_id, false).await?;
 	let (binding, scope, bounds, banks) = saved
 		.scoped(outside, store, run.thread_id, async |lease| {
+			// The binding below ranks after the Thread its bank belongs to.
+			repository::lock_thread(lease, run.thread_id, false).await?;
 			let binding = super::super::repositories::bindings::for_run(store, lease, run)
 				.await?
 				.ok_or(Error::Forbidden)?;

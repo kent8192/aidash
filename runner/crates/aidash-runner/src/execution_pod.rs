@@ -2,7 +2,7 @@
 use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
-	kube_transport::{Exec, Outcome},
+	kube_transport::{Exec, Execution, Outcome},
 	task_pods::Owner,
 	unavailable,
 };
@@ -365,9 +365,8 @@ impl Controller {
 	fn persist(&self, r: &Value) -> Reply<()> {
 		save(&self.command_file(field(r, "operation_id")?)?, r).map_err(|_| unavailable())
 	}
-	async fn helper(&self, pod: &str, args: &[&str]) -> Reply<Value> {
-		let result = self
-			.kube
+	async fn helper_exec(&self, pod: &str, args: &[&str]) -> Execution {
+		self.kube
 			.exec(Exec {
 				pod: pod.into(),
 				container: "execution".into(),
@@ -379,7 +378,10 @@ impl Controller {
 				cap: 1024 * 1024,
 				deadline: Duration::from_secs(15),
 			})
-			.await;
+			.await
+	}
+	async fn helper(&self, pod: &str, args: &[&str]) -> Reply<Value> {
+		let result = self.helper_exec(pod, args).await;
 		if !matches!(result.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
 			|| result.stdout.truncated
 		{
@@ -390,10 +392,52 @@ impl Controller {
 		}
 		serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())
 	}
+	/// The verified result that ends `r`, or `None` when the helper answered that
+	/// there is none it can read. An unreadable or unverified result counts as
+	/// none, so it cannot keep an expired command from being stopped. An error
+	/// means that the helper gave no answer.
+	async fn saved_result(&self, r: &Value, pod: &str) -> Reply<Option<Value>> {
+		let id = field(r, "operation_id")?;
+		let result = self.helper_exec(pod, &["result", id]).await;
+		let Outcome::Remote(status) = result.outcome else {
+			return Err(unavailable());
+		};
+		match (status.status.as_deref(), status.reason.as_deref()) {
+			(Some("Success"), _) if !result.stdout.truncated => {
+				Ok(serde_json::from_slice(&result.stdout.data)
+					.ok()
+					.filter(|v| verified(r, v)))
+			}
+			(Some("Failure"), Some("NonZeroExitCode")) => Ok(None),
+			_ => Err(unavailable()),
+		}
+	}
 	async fn pod(&self, name: &str) -> Reply<Option<Pod>> {
 		self.kube.get(name).await.map_err(|_| unavailable())
 	}
+	/// Record how a command ended. With a `reason` it is stopped first, and so is
+	/// the process that it left running.
 	async fn settle(&self, r: &mut Value, reason: Option<&str>) -> Reply<()> {
+		self.settle_command(r, reason).await?;
+		if reason.is_some()
+			&& let Some(mut left) = self.left_to_stop(r)?
+		{
+			self.settle_command(&mut left, reason).await?;
+		}
+		Ok(())
+	}
+	/// The process that `r` left running, while its stop is pending.
+	fn left_to_stop(&self, r: &Value) -> Reply<Option<Value>> {
+		let Some(left) = r["left_running"].as_str() else {
+			return Ok(None);
+		};
+		match read(&self.command_file(left)?) {
+			Ok(v) => Ok(Some(v).filter(|v| v["stop_pending"] == true)),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+			Err(_) => Err(unavailable()),
+		}
+	}
+	async fn settle_command(&self, r: &mut Value, reason: Option<&str>) -> Reply<()> {
 		if !active(r) {
 			return Ok(());
 		}
@@ -417,8 +461,18 @@ impl Controller {
 			// A reader sees a session that still runs; only a stop fails.
 			return if reason.is_some() { ended } else { Ok(()) };
 		}
+		// A command shares its supervisor with the process it left running, and that
+		// process has no time limit. So an expired command is stopped only when it
+		// has no result yet.
+		let saved = if reason == Some("timed_out") {
+			self.saved_result(r, &pod).await?
+		} else {
+			None
+		};
 		let mut stopping = Ok(());
-		if let Some(reason) = reason {
+		if saved.is_none()
+			&& let Some(reason) = reason
+		{
 			r["stop_pending"] = json!(true);
 			r["requested_stop_reason"] = json!(reason);
 			self.persist(r)?;
@@ -430,12 +484,13 @@ impl Controller {
 		}
 		// The helper refuses to stop a command that already ended, so its saved
 		// result counts even then. Without one the stop stays pending.
-		let Ok(result) = self.helper(&pod, &["result", &id]).await else {
-			return stopping;
+		let result = match saved {
+			Some(result) => result,
+			None => match self.saved_result(r, &pod).await {
+				Ok(Some(result)) => result,
+				_ => return stopping,
+			},
 		};
-		if !verified(r, &result) {
-			return stopping;
-		}
 		for k in [
 			"status",
 			"outcome",
@@ -517,7 +572,10 @@ impl Controller {
 				return Err(fail("runner_protocol_mismatch"));
 			}
 			let path = self.command_file(left)?;
-			if !path.try_exists().map_err(|_| unavailable())? {
+			let known = path.try_exists().map_err(|_| unavailable())?;
+			let mut adopted = if known {
+				read(&path).map_err(|_| unavailable())?
+			} else {
 				let mut adopted = json!({"operation_id":left,"status":"running","kind":"left","background":true,"accepted_at":now(),"running_at":now()});
 				for key in [
 					"scratch_space_id",
@@ -533,7 +591,23 @@ impl Controller {
 				] {
 					adopted[key] = r[key].clone()
 				}
+				adopted
+			};
+			// A pending stop moves to the process that still runs, before the command
+			// itself ends. The time limit of the command does not apply to it, and
+			// neither does a stop of the waiting commands alone (ADR 0148).
+			let carried = r["stop_pending"] == true
+				&& r["stop_waiting_only"] != true
+				&& r["requested_stop_reason"] != "timed_out"
+				&& active(&adopted);
+			if carried {
+				adopted["stop_pending"] = json!(true);
+				adopted["requested_stop_reason"] = r["requested_stop_reason"].clone();
+			}
+			if carried || !known {
 				self.persist(&adopted)?;
+			}
+			if !known {
 				self.track_command(left.to_owned());
 			}
 		}
@@ -1008,10 +1082,21 @@ impl Controller {
 			if !matches {
 				continue;
 			}
-			if self.settle(&mut r, Some(reason)).await.is_err() || active(&r) {
+			let id = field(&r, "operation_id")?.to_owned();
+			// An earlier turn may have ended this record together with its own.
+			r = read(&self.command_file(&id)?).map_err(|_| unavailable())?;
+			// Recorded with the pending stop, which a restarted Runner repeats. It
+			// never narrows a stop of everything that is still pending.
+			r["stop_waiting_only"] = json!(
+				filter == "cancel" && (r["stop_pending"] != true || r["stop_waiting_only"] == true)
+			);
+			if self.settle(&mut r, Some(reason)).await.is_err()
+				|| active(&r)
+				|| self.left_to_stop(&r)?.is_some()
+			{
 				failed = true
 			} else {
-				stopped.push(field(&r, "operation_id")?.to_owned())
+				stopped.push(id)
 			}
 		}
 		if failed {

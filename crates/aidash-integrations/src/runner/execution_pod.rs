@@ -158,6 +158,20 @@ pub struct SnapshotStream<'a> {
 	outside: &'a mut aidash_application::OutsideTx,
 }
 
+impl SnapshotStream<'_> {
+	/// Upload the whole archive to a temporary object. The upload holds the
+	/// capability that the stream borrows, so no transaction opens before the
+	/// Runner's answer is read or dropped.
+	pub async fn stage_into<B: aidash_application::ports::blob_store::BlobStore + ?Sized>(
+		self,
+		blobs: &B,
+		tenant: &str,
+	) -> aidash_application::Result<aidash_application::ports::blob_store::StagedBlob> {
+		use aidash_application::ports::blob_store::FencedBlobs as _;
+		blobs.stage_stream(self.outside, tenant, self.reader).await
+	}
+}
+
 impl tokio::io::AsyncRead for SnapshotStream<'_> {
 	fn poll_read(
 		self: std::pin::Pin<&mut Self>,

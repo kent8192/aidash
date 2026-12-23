@@ -608,6 +608,7 @@ pub(crate) async fn handle_prepare(
 				)
 				.await
 			})
+			.await
 		},
 	))
 	.await
@@ -729,6 +730,7 @@ pub(crate) async fn handle_apply_decision(
 				)
 				.await
 			})
+			.await
 		},
 	))
 	.await

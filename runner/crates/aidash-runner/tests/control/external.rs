@@ -186,7 +186,7 @@ async fn profile_modes_are_validated_and_reported() {
 		})
 	);
 
-	let valid = requests()[29]["body"].clone();
+	let valid = request(JOBS)["body"].clone();
 	for (key, value) in [
 		("profile_mode", json!(null)),
 		("profile_mode", json!("shared")),
@@ -236,7 +236,7 @@ fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
 /// A new job on the same profile and harness. Returns its body and ID.
 fn job(request: Value, mode: &str) -> (Value, String) {
 	let id = Uuid::new_v4().to_string();
-	let mut body = requests()[29]["body"].clone();
+	let mut body = super::request(JOBS)["body"].clone();
 	body["operation_id"] = json!(id);
 	body["job"]["request"] = request;
 	body["profile_mode"] = json!(mode);

@@ -14,7 +14,7 @@ use aidash_domain::{
 	federation::Delegation,
 	generation::{
 		policy::{Allowances, Policy},
-		requests::{Assignment, Request},
+		requests::Request,
 	},
 	policy::{PolicyBundle, Resource},
 	registry::{EntityRef, Entry, Search},

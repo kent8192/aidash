@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// 1. Execution lifecycle: active, ending (Settle Wait / Failure Delivery / Cancel requested),
-/// or terminal.
+///    or terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionLifecycle {
 	Active,
@@ -94,7 +94,7 @@ pub enum ActivationTrigger {
 }
 
 /// 3. Input admission: accept, defer, or refuse new `RunInput`
-/// (preserving ADR 0118: locally paused Runs accept messages).
+///    (preserving ADR 0118: locally paused Runs accept messages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAdmission {
 	Accept,
@@ -130,7 +130,7 @@ pub struct ProgressContext {
 }
 
 /// 4. Progress / intervention: whether an active automatic recovery condition
-/// currently holds, or which resolvers can act (not mutually exclusive).
+///    currently holds, or which resolvers can act (not mutually exclusive).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressContract {
 	AutoRecovering(AutoRecovery),
@@ -178,7 +178,7 @@ impl ProgressContract {
 }
 
 /// 5. Settlement: whether a `Terminal Cause` is fixed and held work awaits
-/// Settle or Failure Delivery.
+///    Settle or Failure Delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettlementContract {
 	None,

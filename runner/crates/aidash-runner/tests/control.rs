@@ -773,7 +773,8 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 	assert_eq!(cancelled["stdout"], "");
 	assert_eq!(cancelled["files"], json!([]));
 	// Release the blocked worker; late completion must stay fenced as cancelled.
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
 	let after = server
 		.call(&format!("/v2/document-jobs/{doc_op}"), None)
@@ -864,7 +865,8 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 		)
 		.await;
 	assert_eq!(cancel_status, 503);
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
 	let pending = server
 		.call(&format!("/v2/document-jobs/{doc_op}"), None)
@@ -1172,6 +1174,149 @@ async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
 	.expect("the restarted Runner should save how the interpreter ended");
 	assert!(cluster5.get(&pod_name).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn refused_stop_of_an_ended_command_stops_the_process_it_left_running() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let stop = path(&submit).replace("/commands/submit", "/runs/stop");
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	for refused in [false, true] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		server.call(path(&ensure), Some(&ensure["body"])).await;
+		server.call(path(&submit), Some(&submit["body"])).await;
+		*cluster.leaves_running.lock().unwrap() = Some(id.to_owned());
+		if refused {
+			*cluster.refuse_stop_of.lock().unwrap() = Some(left.clone());
+		}
+		let record = |operation: &str| command_record(root.path(), &submit["body"], operation);
+		let (status, reply) = server.exchange(&stop, Some(&submit["body"])).await;
+		assert_eq!(record(id)["status"], "completed");
+		assert_eq!(record(id)["left_running"], left);
+		if refused {
+			// The stop stays pending on the process, and its follower repeats it.
+			assert_eq!(status, 409, "{reply}");
+			assert_eq!(reply["code"], "stop_failed");
+			assert_eq!(record(&left)["status"], "running");
+			assert_eq!(record(&left)["stop_pending"], true);
+			*cluster.refuse_stop_of.lock().unwrap() = None;
+			timeout(Duration::from_secs(10), async {
+				while record(&left)["status"] != "stopped" {
+					tokio::time::sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.expect("the follower should stop the process");
+		} else {
+			assert_eq!(status, 200, "{reply}");
+			assert_eq!(reply["stopped"], json!([id]));
+		}
+		let ended = record(&left);
+		assert_eq!(ended["status"], "stopped", "{ended}");
+		assert_eq!(ended["stop_reason"], "stopped");
+		assert_eq!(ended["stop_pending"], false);
+	}
+}
+
+#[tokio::test]
+async fn cancelling_the_waiting_commands_keeps_the_process_one_of_them_left_running() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let route = |name| path(&submit).replace("/commands/submit", name);
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	server.call(path(&ensure), Some(&ensure["body"])).await;
+	server.call(path(&submit), Some(&submit["body"])).await;
+	*cluster.leaves_running.lock().unwrap() = Some(id.to_owned());
+	let record = |operation: &str| command_record(root.path(), &submit["body"], operation);
+	let (status, reply) = server
+		.exchange(&route("/runs/cancel"), Some(&submit["body"]))
+		.await;
+	assert_eq!(status, 200, "{reply}");
+	assert_eq!(record(id)["status"], "completed");
+	assert_eq!(record(&left)["status"], "running");
+	assert_ne!(record(&left)["stop_pending"], true);
+	// A stop of the whole Run still ends it.
+	let (status, reply) = server
+		.exchange(&route("/runs/stop"), Some(&submit["body"]))
+		.await;
+	assert_eq!(status, 200, "{reply}");
+	assert_eq!(record(&left)["status"], "stopped");
+}
+
+#[tokio::test]
+async fn expired_command_is_stopped_only_when_it_has_no_saved_result() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	for completed in [true, false] {
+		let before = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, before.path()).await;
+		server.call(path(&ensure), Some(&ensure["body"])).await;
+		server.call(path(&submit), Some(&submit["body"])).await;
+		drop(server);
+		// The next Runner starts long after the time limit of the command.
+		let after = tempfile::tempdir().unwrap();
+		copy_tree(before.path(), after.path());
+		let record = |operation: &str| command_record(after.path(), &submit["body"], operation);
+		let mut expired = record(id);
+		expired["accepted_at"] = json!(0);
+		fs::write(
+			task_journal(after.path(), &submit["body"])
+				.join("execution-v2")
+				.join(format!("{id}.json")),
+			expired.to_string(),
+		)
+		.unwrap();
+		let stops = || {
+			let commands = cluster.commands.lock().unwrap();
+			commands
+				.iter()
+				.filter(|c| c.get(1).is_some_and(|s| s == "stop"))
+				.count()
+		};
+		if completed {
+			cluster.leave_process(id);
+			*cluster.lose_result_of.lock().unwrap() = Some(id.to_owned());
+		}
+		let _server = Server::start(&cluster, after.path()).await;
+		if completed {
+			// Without an answer nobody knows whether the command still runs.
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			assert_eq!(record(id)["status"], "running");
+			assert_eq!(stops(), 0);
+			*cluster.lose_result_of.lock().unwrap() = None;
+		}
+		timeout(Duration::from_secs(10), async {
+			while record(id)["status"] == "running" {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("the restarted Runner should settle the command");
+		let ended = record(id);
+		if completed {
+			assert_eq!(ended["status"], "completed", "{ended}");
+			assert_eq!(ended["exit_code"], 0);
+			assert_eq!(ended["left_running"], left);
+			assert_eq!(stops(), 0);
+			assert_eq!(record(&left)["status"], "running");
+			assert_ne!(record(&left)["stop_pending"], true);
+		} else {
+			assert_eq!(ended["status"], "stopped", "{ended}");
+			assert_eq!(ended["stop_reason"], "timed_out");
+			assert_eq!(stops(), 1);
+		}
+	}
+}
 /// The journal of a Runner that ended while it stopped the interpreter of an
 /// aborted cell. `cell` holds the changes to the cell's record. Returns the
 /// cluster, the journal, the Pod, the session and the cell.
@@ -1449,6 +1594,49 @@ async fn document_cancel_intent_before_submit_and_restart() {
 			.call(&ack_path, Some(&serde_json::to_value(&ack).unwrap()))
 			.await["acknowledged"],
 		true
+	);
+}
+
+/// A 630-page book gets 120 s and 30 s for each page, and its extraction may use
+/// all of it.
+#[tokio::test]
+async fn a_long_document_extraction_keeps_its_own_time() {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	use sha2::{Digest as _, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let original = b"a long book";
+	let receipt = server
+		.call(
+			"/v2/document-jobs",
+			Some(&json!({
+				"profile": "document",
+				"operation_id": Uuid::new_v4(),
+				"usage_tenant": "tenant-a",
+				"operation": {"kind": "extract", "mode": 18_990},
+				"input": {
+					"path": "original",
+					"size": original.len(),
+					"digest": hex::encode(Sha256::digest(original)),
+				},
+				"chunk": {"offset": 0, "data": STANDARD.encode(original)},
+				"seconds": 19_020,
+				"output_bytes": 1024,
+				"disk_bytes": 2048,
+			})),
+		)
+		.await;
+	assert_eq!(receipt["status"], "completed");
+	let commands = cluster.commands.lock().unwrap();
+	let extraction = commands
+		.iter()
+		.position(|command| command.iter().any(|part| part.contains("extract.py")))
+		.unwrap();
+	assert_eq!(
+		cluster.deadlines.lock().unwrap()[extraction],
+		std::time::Duration::from_secs(19_020)
 	);
 }
 
@@ -1798,7 +1986,8 @@ async fn journal_stop_interrupts_inflight_query_without_blocking() {
 	.expect("journal /stop blocked behind in-flight /query");
 	assert_eq!(stop_reply["termination_confirmed"], true);
 
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), query_task).await;
 }
 

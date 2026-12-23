@@ -309,7 +309,7 @@ async fn post_locked(
 /// Topology Request, linked to its Task Plan proposal when it is one.
 async fn open_person_request(
 	f: &Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	card: Uuid,
 	admission: &str,
 	message: Uuid,

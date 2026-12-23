@@ -34,10 +34,12 @@ impl Channels {
 		thread: Uuid,
 		action: &str,
 		require_thread_read: bool,
-		work: impl for<'l, 's, 'g, 'c> AsyncFnOnce(
-			&'l Federation,
+		// The runtime and the guard are passed by value: a closure over several
+		// borrowed arguments beside the `Lease` cannot be shown `Send`.
+		work: impl for<'l, 's, 'c> AsyncFnOnce(
+			Federation,
 			&'l mut Lease<'s>,
-			&'g ChannelGuard<'c>,
+			ChannelGuard<'c>,
 		) -> Result<T>,
 	) -> Result<T> {
 		use crate::apps::federation::remote::services::wire::Wire;
@@ -84,7 +86,7 @@ impl Channels {
 				upload_source: (location.placement.cell != "default").then_some(directory),
 			};
 			let mut lease = Lease::from_borrowed(access);
-			work(&runtime, &mut lease, &guard).await
+			work(runtime.clone(), &mut lease, guard).await
 		};
 		if let Some(home) = &location.placement.home {
 			let scope = identity.tenancy()?;
@@ -188,7 +190,7 @@ impl Channels {
 								}
 								let (mut message, inserted) = posting::post(
 									&runtime.store,
-									Some(runtime),
+									Some(&runtime),
 									lease,
 									thread,
 									input.clone(),
@@ -206,14 +208,14 @@ impl Channels {
 								let delivered = if let Some(card) = card.filter(|_| inserted) {
 									crate::authorization::execution::conductor::teams::requester_note(
 										lease.access_mut(),
-										runtime,
+										&runtime,
 										card,
 										&mut message.message,
 										posting,
 									)
 									.await?
 								} else if let Some(root) = root.filter(|_| inserted) {
-									Some(posting::deliver(runtime, lease, root, &message).await?)
+									Some(posting::deliver(&runtime, lease, root, &message).await?)
 								} else {
 									Some(false)
 								};

@@ -1300,7 +1300,7 @@ impl PodOperationRepository for Repository<'_> {
 			.store
 			.pool
 			.scoped_with(outside, &scope, async |tx| {
-				if run_revoked(tx, &operation.tenant, operation.run_id).await? {
+				if run_revoked(&mut **tx, &operation.tenant, operation.run_id).await? {
 					return Err(NativeError::Forbidden);
 				}
 				let task = crate::database::native::query_scalar::<Uuid>(

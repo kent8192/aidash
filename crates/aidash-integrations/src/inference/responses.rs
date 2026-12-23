@@ -574,7 +574,7 @@ impl ResponsesProvider {
 				{
 					return Err(plan_unavailable());
 				}
-				return result;
+				result
 			}
 			Err((status, body)) => {
 				if let Some(error) =

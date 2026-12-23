@@ -8643,9 +8643,10 @@ async fn dispatch_node(
 			.await?;
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
-		let mut access = authority.access.write().await;
-		if teams::lock_open_root(&mut access, card).await?
-			&& let Some(mut state) = super::saved(&mut access, card).await?
+		let mut slot = authority.access.write().await;
+		let access = slot.active_mut()?;
+		if teams::lock_open_root(access, card).await?
+			&& let Some(mut state) = super::saved(access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
 			&& *id == task

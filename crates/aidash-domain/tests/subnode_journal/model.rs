@@ -2046,17 +2046,22 @@ mod requests {
 				Property::<Self>::sometimes("participant_commits_a_wait", |_, w| {
 					!w.waits.is_empty()
 				}),
-				Property::<Self>::sometimes("a_run_parks_on_a_reply_still_in_transit", |_, w| {
-					w.waits.iter().any(|(req, run)| {
-						w.ledger
-							.request(req.id())
-							.is_some_and(|r| match r.delivery() {
-								Some(DeliveryState::PendingDelivery) => true,
-								Some(DeliveryState::Delivered { run: sent, .. }) => sent != run,
-								_ => false,
-							})
-					})
-				}),
+				// The Card Writer records a successor before it answers it, so a
+				// Run the ledger does not know yet never commits a wait.
+				Property::<Self>::sometimes(
+					"a_successor_is_refused_a_wait_until_it_is_recorded",
+					|_, w| {
+						Req::PARTICIPANTS.into_iter().any(|req| {
+							let (Some(request), Some((task, run))) =
+								(w.ledger.request(req.id()), live_run(&w.journal, req))
+							else {
+								return false;
+							};
+							request.participant_wait_commit(&reader(&req.seat(), task, run))
+								== WaitCommit::NotRecipient
+						})
+					},
+				),
 				Property::<Self>::sometimes(
 					"a_reply_delivered_to_an_ended_run_is_owed_again",
 					|_, w| {
