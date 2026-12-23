@@ -760,6 +760,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        # It signs App API tokens as the server does, and gets no other key of that Secret.
+        self.assertIn({'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': self.base['existingSecret'], 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}},
+            gateway['template']['spec']['containers'][0]['env'])
+        self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
         hpa = select(objects, 'HorizontalPodAutoscaler', '-egress')['spec']
@@ -815,10 +820,11 @@ class ChartsTest(unittest.TestCase):
                      'guard': {'enabled': True, 'image': 'control' + DIGEST},
                      'egress': {'enabled': True, 'clusterIP': '10.96.0.90', 'port': 8950},
                      'pods': {'enabled': True, 'helperImage': 'control' + DIGEST, 'storageClassName': 'bounded'}}
-        named = lambda objects, name: [value for value in objects if value['kind'] == 'NetworkPolicy'
-                                       and value['metadata']['name'] == name]
-        framework_key = {'name': 'REINHARDT_SECRET_KEY', 'valueFrom': {'secretKeyRef': {
-            'name': 'fixture', 'key': 'REINHARDT_SECRET_KEY', 'optional': True}}}
+        def named(objects, name):
+            return [value for value in objects if value['kind'] == 'NetworkPolicy'
+                    and value['metadata']['name'] == name]
+        token_key = {'name': 'AIDASH_APP_API_TOKEN_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': 'fixture', 'key': 'AIDASH_APP_API_TOKEN_KEY', 'optional': True}}}
         for in_process, component in ((False, 'preview'), (True, 'server')):
             with self.subTest(in_process=in_process):
                 preview = {'enabled': True, 'domain': 'aidashusercontent.app', 'inProcess': in_process}
@@ -828,10 +834,11 @@ class ChartsTest(unittest.TestCase):
                 self.assertEqual(json.loads(data['execution-pods.json'])['proxy_endpoint'], 'http://10.96.0.90:8950')
                 (policy,) = named(objects, 'fixture-app-pods')
                 self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
-                peer = lambda role: {
-                    'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
-                    'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
-                                                    'app.kubernetes.io/component': role}}}
+                def peer(role):
+                    return {
+                        'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'environment'}},
+                        'podSelector': {'matchLabels': {'app.kubernetes.io/instance': 'fixture',
+                                                        'app.kubernetes.io/component': role}}}
                 self.assertEqual(policy['spec'], {
                     'podSelector': {'matchLabels': {'aidash-app-pod': 'true'}},
                     'policyTypes': ['Ingress', 'Egress'],
@@ -844,12 +851,12 @@ class ChartsTest(unittest.TestCase):
                 (runner,) = named(objects, 'fixture-execution-runner')
                 callers = runner['spec']['ingress'][0]['from'][0]['podSelector']['matchExpressions'][0]['values']
                 self.assertEqual('preview' in callers, not in_process)
-                # A gateway derives the token key from the framework key and gets no other key.
+                # A gateway gets the key of App API tokens and no other entry of the Secret.
                 for name in ['fixture-egress'] + ([] if in_process else ['fixture-preview']):
                     (gateway,) = [value for value in objects if value['kind'] == 'Deployment'
                                   and value['metadata']['name'] == name]
                     (container,) = gateway['spec']['template']['spec']['containers']
-                    self.assertIn(framework_key, container['env'], name)
+                    self.assertIn(token_key, container['env'], name)
                     self.assertNotIn('envFrom', container)
         plain = dict(execution, runner={key: value for key, value in execution['runner'].items() if key != 'appPods'})
         objects = render(self.aidash, dict(self.base, execution=plain))
