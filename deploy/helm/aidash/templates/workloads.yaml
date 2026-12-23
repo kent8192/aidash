@@ -110,6 +110,11 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $volumes = append $volumes (dict "name" "workload" "emptyDir" (dict "medium" "Memory")) }}
 {{- $mounts = append $mounts (dict "name" "workload-trust" "mountPath" "/run/aidash/trust" "readOnly" true) }}
 {{- $volumes = append $volumes (dict "name" "workload-trust" "configMap" (dict "name" (printf "%s-workload-trust" $.Release.Name))) }}
+{{- /* Task Layer archives are spooled whole (ADR 0255 section 4) and are far
+larger than /tmp. The volume and the process budget come from one size. */}}
+{{- $archiveSpool := "/var/lib/aidash/archive-spool" }}
+{{- $mounts = append $mounts (dict "name" "archive-spool" "mountPath" $archiveSpool) }}
+{{- $volumes = append $volumes (dict "name" "archive-spool" "emptyDir" (dict "sizeLimit" $settings.archiveSpool.sizeLimit)) }}
 {{- /* Each role spools privately (ADR 0246): the worker for in-flight media and
 Closing Extraction, the server for WAV renditions made while admitting a Run message. */}}
 {{- $spool := $settings.spool }}
@@ -278,6 +283,8 @@ spec:
             {{- end }}
             - name: AIDASH_ENDPOINT
               value: {{ $.Values.deployment.endpoint | default (printf "http://%s.%s.svc:8080" $backend $.Release.Namespace) | quote }}
+            - { name: AIDASH_ARCHIVE_SPOOL_DIR, value: {{ $archiveSpool | quote }} }
+            - { name: AIDASH_ARCHIVE_SPOOL_BYTES, value: {{ include "aidash.quantityBytes" (dict "name" (printf "%s.archiveSpool.sizeLimit" $role) "value" $settings.archiveSpool.sizeLimit) | float64 | int64 | quote }} }
             - { name: AIDASH_LISTEN, value: "0.0.0.0:8080" }
             - { name: AIDASH_PROBE_LISTEN, value: "0.0.0.0:8081" }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" (printf "aidash-%s" $role) "metricExportIntervalMs" $exportInterval) | nindent 12 }}

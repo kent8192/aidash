@@ -115,6 +115,7 @@ pub trait SelectedMediaScope: Send {
 	/// authority, metadata, and the first 12 header bytes only (ADR 0246).
 	async fn resolve_handle(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_selection: &aidash_domain::media::ModelMedia,
 		_files: &[aidash_domain::media::SelectedFile],
 	) -> Result<HandleResolution> {
@@ -123,6 +124,7 @@ pub trait SelectedMediaScope: Send {
 	/// Return the verified digest and bytes of a single complete snapshot.
 	async fn scratch_snapshot(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_path: &str,
 		_max_bytes: u64,
 	) -> Result<(String, Vec<u8>)> {

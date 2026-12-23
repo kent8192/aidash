@@ -76,6 +76,6 @@ kubectl label namespace aidash-sandbox pod-security.kubernetes.io/enforce=privil
 jq -e --arg node "$node" --arg helper "$helper" --arg endpoint "http://$address:8080" \
   --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
   'select(.cache_node == $node and (.node_cache | type == "string" and length > 0))
-  | . + {enabled:true,helper_image:$helper,helper_base_abi:"rust",storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
+  | . + {enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
     proxy_namespace:"aidash-ci-egress",proxy_selector:{app:"gateway"},metadata_server_absent:$absent,
     allow_docker:false}' "$state/private/execution-pod-cache.json" > "$state/private/execution-pods.json"

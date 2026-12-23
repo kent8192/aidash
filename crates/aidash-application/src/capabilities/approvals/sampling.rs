@@ -65,7 +65,9 @@ pub async fn request(
 	let destination = request.target.allow_target();
 	let target = resource(scope, &request.target, run.id);
 	let direct = match ordinary(scope, &target, SAMPLE_UNAPPROVED) {
-		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			return Ok(ToolCallApproval::Refused(Refusal::Forbidden));
+		}
 		other => other?,
 	};
 	let grant = scope.grants(run.id).await?.into_iter().find(|grant| {

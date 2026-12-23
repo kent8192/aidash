@@ -21,6 +21,7 @@ fn wait(producer: &str, result: &str) -> TaskDependency {
 		result: result.into(),
 		confirmed_by: Confirmation::Conductor,
 		version: None,
+		consumed_deliverables: vec![],
 	}
 }
 
@@ -83,6 +84,7 @@ fn dependencies_need_a_result_and_a_confirmer_in_the_producing_team() {
 		result: " ".into(),
 		confirmed_by: Confirmation::ExitPoint("reviewer".into()),
 		version: None,
+		consumed_deliverables: vec![],
 	}];
 	let mut plan = TaskPlan {
 		tasks: vec![producer, consumer],
@@ -302,5 +304,171 @@ fn invalid_controls_keep_the_task_plan_path() {
 	assert_eq!(
 		issue.path,
 		"/operations/0/task/topology/threads/0/back/0/control"
+	);
+}
+
+#[test]
+fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_tainted_tasks() {
+	use crate::settlement::{
+		AttemptId, DeliverableId, DeliverableKind, LineageGraph, NonEmptyReason,
+		ProducedDeliverable, Sha256Digest, TaintDispute,
+	};
+	use chrono::Utc;
+
+	let d_good = DeliverableId::new();
+	let d_bad = DeliverableId::new();
+	let digest = Sha256Digest::parse(&"a".repeat(64)).unwrap();
+	let now = Utc::now();
+	let mut graph = LineageGraph::new();
+	graph
+		.record_produced(
+			ProducedDeliverable::new(
+				d_good,
+				AttemptId::new(),
+				"producer",
+				DeliverableKind::DriveFile,
+				Some(digest.clone()),
+				Some(10),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+	graph
+		.record_produced(
+			ProducedDeliverable::new(
+				d_bad,
+				AttemptId::new(),
+				"producer",
+				DeliverableKind::DriveFile,
+				Some(digest),
+				Some(10),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+
+	let producer = ready_task("producer");
+	let mut consumer_bad = ready_task("consumer_bad");
+	consumer_bad.dependencies.push(TaskDependency {
+		producer: "producer".into(),
+		result: "bad".into(),
+		confirmed_by: Confirmation::Conductor,
+		version: Some(Uuid::from_u128(1)),
+		consumed_deliverables: vec![d_bad],
+	});
+	let mut consumer_good = ready_task("consumer_good");
+	consumer_good.dependencies.push(TaskDependency {
+		producer: "producer".into(),
+		result: "good".into(),
+		confirmed_by: Confirmation::Conductor,
+		version: Some(Uuid::from_u128(2)),
+		consumed_deliverables: vec![d_good],
+	});
+
+	let mut plan = ActivePlan::default()
+		.transition(Change {
+			revision: 0,
+			operations: vec![Operation::Append { task: producer }],
+		})
+		.ok()
+		.unwrap()
+		.plan;
+	plan.entries.get_mut("producer").unwrap().execution = Execution::Finished;
+	plan = plan
+		.transition(Change {
+			revision: 1,
+			operations: vec![
+				Operation::Append { task: consumer_bad },
+				Operation::Append {
+					task: consumer_good,
+				},
+			],
+		})
+		.ok()
+		.unwrap()
+		.plan;
+	plan.entries.get_mut("consumer_bad").unwrap().execution = Execution::Finished;
+	plan.entries.get_mut("consumer_good").unwrap().execution = Execution::Finished;
+
+	// Ordinary Replace (empty invalidate_deliverables) produces zero taints.
+	let ordinary = plan
+		.transition(Change {
+			revision: 2,
+			operations: vec![Operation::Replace {
+				id: "producer".into(),
+				reason: "Plan improvement".into(),
+				successor: None,
+				invalidate_deliverables: vec![],
+			}],
+		})
+		.ok()
+		.unwrap();
+	assert!(ordinary.invalidate_deliverables.is_empty());
+	assert!(ordinary.plan.tainted_deliverables(&graph).is_empty());
+	assert!(ordinary.plan.taint_affected_tasks(&graph).is_empty());
+
+	// Explicit invalidate_deliverables raises confirmed taint only for d_bad.
+	let invalidating = plan
+		.transition(Change {
+			revision: 2,
+			operations: vec![Operation::Replace {
+				id: "producer".into(),
+				reason: "Source retracted".into(),
+				successor: None,
+				invalidate_deliverables: vec![d_bad],
+			}],
+		})
+		.ok()
+		.unwrap();
+	assert_eq!(invalidating.invalidate_deliverables.len(), 1);
+	let inv = &invalidating.invalidate_deliverables[0];
+	graph
+		.apply_replace(
+			&inv.replaced_task_id,
+			&inv.deliverable_ids,
+			Uuid::from_u128(99),
+			NonEmptyReason::parse(&inv.reason).unwrap(),
+			now,
+		)
+		.unwrap();
+	assert_eq!(
+		invalidating.plan.tainted_deliverables(&graph),
+		BTreeSet::from([d_bad])
+	);
+	assert_eq!(
+		invalidating.plan.taint_affected_tasks(&graph),
+		BTreeSet::from(["consumer_bad".to_owned()])
+	);
+
+	// Unconfirmed dispute shows in open_disputes without tainting consumer_good.
+	let dispute_id = Uuid::from_u128(100);
+	graph
+		.record_dispute(TaintDispute {
+			dispute_id,
+			deliverable_id: d_good,
+			reported_by_task: "consumer_good".into(),
+			reported_by_attempt: AttemptId::new(),
+			reason: NonEmptyReason::parse("stale").unwrap(),
+			reported_at: now,
+		})
+		.unwrap();
+	assert_eq!(invalidating.plan.open_disputes(&graph).len(), 1);
+	assert_eq!(
+		invalidating.plan.taint_affected_tasks(&graph),
+		BTreeSet::from(["consumer_bad".to_owned()])
+	);
+	graph
+		.confirm_dispute(
+			Uuid::from_u128(101),
+			dispute_id,
+			"conductor",
+			NonEmptyReason::parse("confirmed").unwrap(),
+			now,
+		)
+		.unwrap();
+	assert!(invalidating.plan.open_disputes(&graph).is_empty());
+	assert_eq!(
+		invalidating.plan.taint_affected_tasks(&graph),
+		BTreeSet::from(["consumer_bad".to_owned(), "consumer_good".to_owned()])
 	);
 }

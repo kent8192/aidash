@@ -12,9 +12,10 @@ use aidash_domain::{
 	memory::{
 		documents::{MemoryScope, PersonalOwner},
 		ere::Ere,
-		lookup::{Data, Entry, Hit, Lookup, PAGE, Page, SCAN, Scope},
+		lookup::{Data, Entry, Hit, Lookup, PAGE, PAGE_OUTPUT_BYTES, Page, SCAN, Scope},
 	},
 	nodes::{NodeAddress, NodeName},
+	registry::bindings::{AgentBindings, BindingSnapshot, QualifiedRef},
 	tool::preinstalled::MemoryGroup,
 };
 use chrono::{DateTime, Utc};
@@ -23,17 +24,74 @@ use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+pub(crate) mod l0;
+
+/// Live check covering both Tenant `disabled_preinstalled_tools` and Agent
+/// `remove_default` exclusions for Internal Preinstalled `Memory Lookup`,
+/// as the legacy recall tools and `Memory Semantic Search` apply it.
+pub(crate) async fn lookup_disabled(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	snapshot: Option<&BindingSnapshot>,
+) -> Result<bool> {
+	let (disabled, agent) = switches(tx, tenant, snapshot).await?;
+	Ok(MemoryGroup::Lookup.disabled(&disabled, &[])
+		|| agent.is_some_and(|(_, config)| config.memory_lookup_disabled(&disabled)))
+}
+
+/// The same switches for document reads and L0 injection. The default Conductor
+/// removes the legacy recall names and still reads the shared scopes (ADR 0241).
+pub(crate) async fn document_lookup_disabled(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	snapshot: Option<&BindingSnapshot>,
+) -> Result<bool> {
+	let (disabled, agent) = switches(tx, tenant, snapshot).await?;
+	Ok(MemoryGroup::Lookup.disabled(&disabled, &[])
+		|| agent.is_some_and(|(agent, config)| config.excludes_document_lookup(agent)))
+}
+
+async fn switches<'a>(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	snapshot: Option<&'a BindingSnapshot>,
+) -> Result<(Vec<String>, Option<(&'a QualifiedRef, AgentBindings)>)> {
+	let disabled = execution_settings::get(tx, tenant)
+		.await?
+		.disabled_preinstalled_tools;
+	let agent = match snapshot.and_then(|snapshot| {
+		snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+	}) {
+		Some(entry) => Some((
+			&entry.identity,
+			serde_json::from_value(entry.definition.config.clone())?,
+		)),
+		None => None,
+	};
+	Ok((disabled, agent))
+}
+
 pub(crate) async fn local(
 	store: &Store,
 	run: &Run,
 	request: Lookup,
 	ere: Option<Ere>,
 ) -> Result<Data> {
-	let mut access = execution::access_for_run(store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
 	let result = async {
 		execution::memory_run_check(&mut access, &run.metadata()).await?;
+		if document_lookup_disabled(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.context.binding_snapshot.as_deref(),
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
+		}
 		let personal = if request.target().0 == Scope::Personal {
 			Some(owner(&mut access, run.thread_id).await?)
 		} else {
@@ -65,19 +123,20 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 	.await?
 	.ok_or(Error::Forbidden)?;
 	Ok(match current.duty_id {
-		// A Duty keeps its Thread across a transfer and gets a fresh UUID on
-		// replacement. Its mutable configuration revision is not a generation.
-		Some(duty_id) => PersonalOwner::Duty {
-			duty_id,
-			thread_generation: thread_generation(thread),
-		},
+		// A Duty keeps its own Thread across handover (ADR 0142) and gets a
+		// fresh Thread UUID on replacement (ADR 0145), even when individual
+		// invocations open separate Card Threads (ADR 0173).
+		Some(duty_id) => {
+			let duty_thread = db::duty_thread_id(&mut **access.tx, &account.tenant, duty_id)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			PersonalOwner::Duty {
+				duty_id,
+				thread_generation: PersonalOwner::duty_thread_generation(duty_thread),
+			}
+		}
 		None => PersonalOwner::Subject(account.subject.clone()),
 	})
-}
-fn thread_generation(thread: Uuid) -> i64 {
-	use sha2::{Digest, Sha256};
-	let bytes = Sha256::digest(thread.as_bytes());
-	i64::from_be_bytes(bytes[..8].try_into().expect("digest prefix")) & i64::MAX
 }
 
 fn participant(bank: &aidash_domain::memory::Bank) -> Result<PersonalOwner> {
@@ -94,7 +153,7 @@ pub(crate) async fn remote(
 	ere: Option<Ere>,
 ) -> Result<Data> {
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding = super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank();
 	if !binding
 		.read_banks()
@@ -132,46 +191,54 @@ async fn node_allowed(access: &mut Access, node: &NodeName) -> Result<bool> {
 		.await
 }
 
+pub(crate) async fn scope_allowed(
+	access: &mut Access,
+	reader: Reader,
+	remote: Option<&aidash_domain::memory::Bank>,
+	scope: &MemoryScope,
+) -> Result<bool> {
+	let tenant = access.identity.tenant.clone();
+	Ok(match scope {
+		MemoryScope::Tenant => true,
+		MemoryScope::Node(node) => node_allowed(access, node).await?,
+		MemoryScope::Personal(owner_key) => match (owner_key, remote) {
+			(_, Some(bank)) => participant(bank)? == *owner_key,
+			(PersonalOwner::Subject(subject), None) => {
+				matches!(reader, Reader::Run(_)) && subject == &access.identity.subject
+			}
+			(PersonalOwner::Duty { .. }, None) => {
+				let Some(run) = access.read_run else {
+					return Ok(false);
+				};
+				let thread = db::run_thread(&mut **access.tx, &tenant, run).await?;
+				owner(access, thread).await? == *owner_key
+			}
+			_ => false,
+		},
+	})
+}
+
 pub(crate) async fn visible(
 	access: &mut Access,
 	reader: Reader,
 	remote: Option<&aidash_domain::memory::Bank>,
 ) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
-	for (scope, id, revision, sources) in db::reads(&mut **access.tx, &tenant, reader).await? {
-		let allowed = match &scope {
-			MemoryScope::Tenant => true,
-			MemoryScope::Node(node) => node_allowed(access, node).await?,
-			MemoryScope::Personal(owner_key) => match (owner_key, remote) {
-				(_, Some(bank)) => participant(bank)? == *owner_key,
-				(PersonalOwner::Subject(subject), None) => {
-					matches!(reader, Reader::Run(_)) && subject == &access.identity.subject
-				}
-				(PersonalOwner::Duty { .. }, None) => {
-					let Some(run) = access.read_run else {
-						return Ok(false);
-					};
-					let thread = db::run_thread(&mut **access.tx, &tenant, run).await?;
-					owner(access, thread).await? == *owner_key
-				}
-				_ => false,
-			},
-		};
-		if !allowed
-			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
-			|| !db::authorized(
-				&mut **access.tx,
-				&tenant,
-				&access.subjects,
-				&scope,
-				&sources,
-			)
-			.await?
+	let reads = db::reads(&mut **access.tx, &tenant, reader).await?;
+	let mut refs = Vec::new();
+	for (scope, id, revision, sources) in &reads {
+		let recorded = !sources.is_empty();
+		if !scope_allowed(access, reader, remote, scope).await?
+			|| !db::active(&mut **access.tx, &tenant, scope, *id, *revision, recorded).await?
 		{
 			return Ok(false);
 		}
+		refs.extend(sources.iter().copied());
 	}
-	Ok(true)
+	let authority = db::Authority::load(&mut access.tx, &tenant, &refs, true).await?;
+	Ok(reads
+		.iter()
+		.all(|(scope, _, _, sources)| authority.permits(&access.subjects, Some(scope), sources)))
 }
 
 fn normalize(s: &str, sensitive: bool) -> String {
@@ -194,6 +261,20 @@ fn literal(body: &str, terms: &[String], sensitive: bool) -> Option<Hit> {
 			snippet: line.chars().take(256).collect(),
 		})
 	})
+}
+
+/// Serialized bytes kept free for the cursor and the names around the items.
+const PAGE_ENVELOPE_BYTES: usize = 512;
+
+/// Take the serialized size of `item` and its separator from the page. An item
+/// that no longer fits starts the next page. The first one always fits.
+fn fits(item: &impl serde::Serialize, room: &mut usize, first: bool) -> Result<bool> {
+	let bytes = serde_json::to_vec(item)?.len() + 1;
+	if bytes > *room && !first {
+		return Ok(false);
+	}
+	*room = room.saturating_sub(bytes);
+	Ok(true)
 }
 
 pub(crate) async fn execute(
@@ -273,7 +354,7 @@ pub(crate) async fn execute(
 	} else {
 		(Utc::now(), None)
 	};
-	let tx = &mut **access.tx;
+	let tx = &mut *access.tx;
 	let docs = db::candidates(
 		tx,
 		&tenant,
@@ -289,6 +370,8 @@ pub(crate) async fn execute(
 	let mut remaining = SCAN.max_total_scanned_bytes;
 	let mut truncated = false;
 	let mut last = None;
+	// The rest of the page holds the cursor and the field names around the items.
+	let mut room = PAGE_OUTPUT_BYTES - PAGE_ENVELOPE_BYTES;
 	let start = Instant::now();
 	for (index, doc) in docs.iter().enumerate() {
 		if entries.len() + hits.len() >= limit || index == SCAN.max_documents {
@@ -299,8 +382,16 @@ pub(crate) async fn execute(
 			Lookup::Read(p) => p.revision.unwrap_or(doc.revision),
 			_ => doc.revision,
 		};
+		// Another transaction may publish the next revision between any two
+		// statements here. Its body must not pass on the check of the sources
+		// that it did not have yet, so only a revision known now is readable.
+		if revision > doc.revision {
+			last = Some(doc.id);
+			continue;
+		}
 		let sources = db::provenance(tx, &tenant, doc.id, revision).await?;
-		if !db::authorized(tx, &tenant, &access.subjects, &scope, &sources).await? {
+		let authority = db::Authority::load(tx, &tenant, &sources, true).await?;
+		if !authority.permits(&access.subjects, Some(&scope), &sources) {
 			last = Some(doc.id);
 			continue;
 		}
@@ -311,11 +402,18 @@ pub(crate) async fn execute(
 				db::record(tx, &tenant, reader, doc.id, revision, &scope, &sources).await?;
 				return Ok(Data::Read(range));
 			}
-			Lookup::List(_) => entries.push(Entry {
-				path: doc.path.clone(),
-				title: doc.title.clone(),
-				revision,
-			}),
+			Lookup::List(_) => {
+				let entry = Entry {
+					path: doc.path.clone(),
+					title: doc.title.clone(),
+					revision,
+				};
+				if !fits(&entry, &mut room, entries.is_empty())? {
+					truncated = true;
+					break;
+				}
+				entries.push(entry);
+			}
 			Lookup::Grep(p) => {
 				if ere.is_some() {
 					if doc.bytes > remaining || start.elapsed() >= SCAN.max_scan_duration {
@@ -349,6 +447,10 @@ pub(crate) async fn execute(
 					last = Some(doc.id);
 					continue;
 				};
+				if !fits(&hit, &mut room, hits.is_empty())? {
+					truncated = true;
+					break;
+				}
 				hits.push(hit);
 			}
 		}

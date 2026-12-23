@@ -6,6 +6,45 @@ use crate::agent_plugin::{PluginName, stdio_session::saved_data_directory};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// What became of the files a completed Task left to its Fold: the current
+/// Space Base for a root Task, its parent for a child. A Work Queue releases
+/// an item from this and never from the words of the Completion Message.
+#[derive(
+	Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(tag = "result", content = "detail", rename_all = "snake_case")]
+pub enum FoldResult {
+	/// Every change in the Fold Scope was taken.
+	Published,
+	/// The named paths were left out; the others were taken.
+	Conflict(String),
+	/// None of the Task's own changes were taken.
+	Refused(String),
+	/// The Task's own changes were taken, but not all those of its children.
+	ParticipantFailed(String),
+}
+
+impl FoldResult {
+	/// Why some of the work did not arrive; `None` when all of it did.
+	pub fn withheld(&self) -> Option<&str> {
+		match self {
+			Self::Published => None,
+			Self::Conflict(detail) | Self::Refused(detail) | Self::ParticipantFailed(detail) => {
+				Some(detail)
+			}
+		}
+	}
+
+	/// This result once the children in `failed` are counted, each named with
+	/// its reason.
+	pub fn with_children(self, failed: &[String]) -> Self {
+		match self {
+			Self::Published if !failed.is_empty() => Self::ParticipantFailed(failed.join("; ")),
+			own => own,
+		}
+	}
+}
+
 pub const MAX_BYTES: u64 = 2 << 30;
 pub const MAX_FILES: usize = 50_000;
 

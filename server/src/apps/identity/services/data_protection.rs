@@ -36,8 +36,8 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				administrator
-					.locked_for(
+				let (_, (evaluation, decision)) = administrator
+					.locked_authorized(
 						tx,
 						if update.is_some() {
 							POLICY_UPDATE
@@ -74,6 +74,13 @@ impl TenantAdministrations {
 					.await?;
 				}
 				let policy = repository::stored(tx, &tenant).await?;
+				crate::apps::identity::models::AuthorizationDecision::append(
+					tx,
+					administrator.tenant(),
+					&evaluation,
+					&decision,
+				)
+				.await?;
 				Ok(Settings {
 					revision: revision + u64::from(writing),
 					policy,

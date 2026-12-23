@@ -16,6 +16,7 @@ use std::{
 
 mod agent_plugins;
 mod memory;
+mod pinned_policies;
 mod projection;
 
 struct CoreContracts;

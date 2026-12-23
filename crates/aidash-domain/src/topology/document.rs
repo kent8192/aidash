@@ -267,12 +267,14 @@ impl LoadBalancing {
 
 	/// Validate effective evidence requirements for a single item against `doc`,
 	/// including bounded safe fields, declared routes, and independent reader reachability.
+	/// `mode` is `Admission` for a new item and `Replay` for one the queue already stores.
 	pub fn validate_item_evidence(
 		&self,
 		doc: &Topology,
 		spec: &QueueItemSpec,
+		mode: super::validation::ValidationMode,
 	) -> Result<(), String> {
-		super::evidence::validate_item_evidence(self, doc, spec)
+		super::evidence::validate_item_evidence(self, doc, spec, mode)
 	}
 }
 

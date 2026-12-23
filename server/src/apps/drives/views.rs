@@ -13,7 +13,7 @@ use aidash_domain::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use reinhardt::query::{Alias, Expr, ExprTrait, LockType, Order};
+use reinhardt::query::{Alias, Expr, ExprTrait, Order};
 use reinhardt::{Path, Query, Request, Response, get, http::ViewResult, post};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -110,11 +110,16 @@ pub enum MutationResult {
 	},
 }
 
-async fn subject(f: &Federation, actor: Actor) -> Result<Access> {
+async fn with_subject<T>(
+	f: &Federation,
+	outside: &mut aidash_application::OutsideTx,
+	actor: Actor,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	Access::begin(&f.store, &identity).await
+	Access::scoped(outside, &f.store, &identity, work).await
 }
 
 #[get("/api/nodes/{node}/drive", name = "drive-browse", auth = "protected")]
@@ -133,138 +138,156 @@ async fn browse_inner(
 	node: String,
 	input: BrowseQuery,
 ) -> Result<Browse> {
-	let mut access = subject(f, actor).await?;
-	let result = async {
-		let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, false).await?;
-		let mut query = db::snapshot(&drive, &grant.tenant, input.version.unwrap_or(drive.head))?;
-		db::readable(&mut query, &grant);
-		let mut meter = db::select("drive_entries", &grant.tenant);
-		meter.and_where(db::col("drive_id").eq(Expr::value(drive.id)));
-		db::readable(&mut meter, &grant);
-		let mut visible = BTreeMap::new();
-		let mut digests = BTreeSet::new();
-		let mut drive_bytes = 0_u64;
-		for entry in db::rows::<db::Entry>(access.tx.as_mut(), &meter).await? {
-			let version = entry.file.added_in_version;
-			if let std::collections::btree_map::Entry::Vacant(slot) = visible.entry(version) {
-				slot.insert(
-					db::producer_readable(&mut access, &grant.tenant, drive.id, version).await?,
-				);
-			}
-			if visible[&version] && digests.insert(entry.file.digest) {
-				drive_bytes = drive_bytes.saturating_add(entry.file.size as u64);
-			}
-		}
-		if let Some(prefix) = input.prefix {
-			let prefix = prefix.trim_matches('/');
-			if !prefix.is_empty() {
-				aidash_domain::registry::rules::validate_path(prefix)?;
-				query.and_where(db::col("path").like(format!("{}/%", db::escape_like(prefix))));
-			}
-		}
-		if let Some(after) = input.after {
-			query.and_where(db::col("path").gt(Expr::value(after)));
-		}
-		const PAGE: usize = 200;
-		query
-			.order_by(Alias::new("path"), Order::Asc)
-			.limit((PAGE + 1) as u64);
-		let mut files: Vec<_> = db::rows::<db::Entry>(access.tx.as_mut(), &query)
-			.await?
-			.into_iter()
-			.map(|entry| entry.file)
-			.collect();
-		let next_after = if files.len() > PAGE {
-			files.pop();
-			files.last().map(|file| file.path.clone())
-		} else {
-			None
-		};
-		files.retain(|file| visible.get(&file.added_in_version) == Some(&true));
-		let mut versions = db::versions(access.tx.as_mut(), &drive, &grant, 100).await?;
-		let mut permitted_versions = Vec::with_capacity(versions.len());
-		for version in versions.drain(..) {
-			if db::producer_readable(&mut access, &grant.tenant, drive.id, version.version).await? {
-				permitted_versions.push(version);
-			}
-		}
-		let mut trash = db::select("drive_trash", &grant.tenant);
-		trash
-			.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
-			.and_where(db::col("expires_at").gt(Expr::value(Utc::now())))
-			.order_by(Alias::new("expires_at"), Order::Asc)
-			.limit(200);
-		db::readable(&mut trash, &grant);
-		let mut visible_trash = Vec::new();
-		for entry in db::rows::<Trash>(access.tx.as_mut(), &trash).await? {
-			if db::source_visible(&mut access, entry.entry_id).await? {
-				visible_trash.push(entry);
-			}
-		}
-		let index_confirmations =
-			index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
-		let (index_retries, index_progress) =
-			index::consent::status(&mut access, drive.id, &grant).await?;
-		let index_states =
-			index::file_states(access.tx.as_mut(), &grant.tenant, drive.id, &files).await?;
-		let (scratch_capacity_bytes, scratch_spaces) =
-			scratch_capacity(&mut access, &drive, &grant).await?;
-		let mut retained_bytes = 0u64;
-		if !scratch_spaces.is_empty() {
-			let query = reinhardt::query::Query::select()
-				.column("retained_bytes")
-				.from("execution_task_layers")
-				.and_where(db::col("tenant").eq(Expr::value(grant.tenant.as_str())))
-				.and_where(
-					db::col("scratch_space_id")
-						.is_in(scratch_spaces.iter().copied().map(Expr::value)),
-				)
-				.and_where(db::col("retained_bytes").is_not_null())
-				.to_owned();
-			#[derive(Deserialize)]
-			struct Retained {
-				retained_bytes: u64,
-			}
-			for layer in db::rows::<Retained>(access.tx.as_mut(), &query).await? {
-				retained_bytes = retained_bytes.saturating_add(layer.retained_bytes);
-			}
-		}
+	let (mut browse, spaces, retained_bytes) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			with_subject(f, outside, actor, async |access| {
+				let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, false).await?;
+				let mut query =
+					db::snapshot(&drive, &grant.tenant, input.version.unwrap_or(drive.head))?;
+				db::readable(&mut query, &grant);
+				let mut meter = db::select("drive_entries", &grant.tenant);
+				meter.and_where(db::col("drive_id").eq(Expr::value(drive.id)));
+				db::readable(&mut meter, &grant);
+				let mut visible = BTreeMap::new();
+				let mut digests = BTreeSet::new();
+				let mut drive_bytes = 0_u64;
+				for entry in db::rows::<db::Entry>(access.tx.as_mut(), &meter).await? {
+					let version = entry.file.added_in_version;
+					if let std::collections::btree_map::Entry::Vacant(slot) = visible.entry(version)
+					{
+						slot.insert(
+							db::producer_readable(access, &grant.tenant, drive.id, version).await?,
+						);
+					}
+					if visible[&version] && digests.insert(entry.file.digest) {
+						drive_bytes = drive_bytes.saturating_add(entry.file.size as u64);
+					}
+				}
+				if let Some(prefix) = input.prefix {
+					let prefix = prefix.trim_matches('/');
+					if !prefix.is_empty() {
+						aidash_domain::registry::rules::validate_path(prefix)?;
+						query.and_where(
+							db::col("path").like(format!("{}/%", db::escape_like(prefix))),
+						);
+					}
+				}
+				if let Some(after) = input.after {
+					query.and_where(db::col("path").gt(Expr::value(after)));
+				}
+				const PAGE: usize = 200;
+				query
+					.order_by(Alias::new("path"), Order::Asc)
+					.limit((PAGE + 1) as u64);
+				let mut files: Vec<_> = db::rows::<db::Entry>(access.tx.as_mut(), &query)
+					.await?
+					.into_iter()
+					.map(|entry| entry.file)
+					.collect();
+				let next_after = if files.len() > PAGE {
+					files.pop();
+					files.last().map(|file| file.path.clone())
+				} else {
+					None
+				};
+				files.retain(|file| visible.get(&file.added_in_version) == Some(&true));
+				let mut versions = db::versions(access.tx.as_mut(), &drive, &grant, 100).await?;
+				let mut permitted_versions = Vec::with_capacity(versions.len());
+				for version in versions.drain(..) {
+					if db::producer_readable(access, &grant.tenant, drive.id, version.version)
+						.await?
+					{
+						permitted_versions.push(version);
+					}
+				}
+				let mut trash = db::select("drive_trash", &grant.tenant);
+				trash
+					.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
+					.and_where(db::col("expires_at").gt(Expr::value(Utc::now())))
+					.order_by(Alias::new("expires_at"), Order::Asc)
+					.limit(200);
+				db::readable(&mut trash, &grant);
+				let mut visible_trash = Vec::new();
+				for entry in db::rows::<Trash>(access.tx.as_mut(), &trash).await? {
+					if db::source_visible(access, entry.entry_id).await? {
+						visible_trash.push(entry);
+					}
+				}
+				let index_confirmations =
+					index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
+				let (index_retries, index_progress) =
+					index::consent::status(access, drive.id, &grant).await?;
+				let index_states =
+					index::file_states(access.tx.as_mut(), &grant.tenant, drive.id, &files).await?;
+				let (scratch_capacity_bytes, scratch_spaces) =
+					scratch_capacity(access, &drive, &grant).await?;
+				let mut retained_bytes = 0u64;
+				if !scratch_spaces.is_empty() {
+					let query = reinhardt::query::Query::select()
+						.column("retained_bytes")
+						.from("execution_task_layers")
+						.and_where(db::col("tenant").eq(Expr::value(grant.tenant.as_str())))
+						.and_where(
+							db::col("scratch_space_id")
+								.is_in(scratch_spaces.iter().copied().map(Expr::value)),
+						)
+						.and_where(db::col("retained_bytes").is_not_null())
+						.to_owned();
+					#[derive(Deserialize)]
+					struct Retained {
+						retained_bytes: u64,
+					}
+					for layer in db::rows::<Retained>(access.tx.as_mut(), &query).await? {
+						retained_bytes = retained_bytes.saturating_add(layer.retained_bytes);
+					}
+				}
 
-		Ok((
-			Browse {
-				drive,
-				files,
-				next_after,
-				versions: permitted_versions,
-				trash: visible_trash,
-				drive_bytes,
-				scratch_capacity_bytes,
-				scratch_bytes: None,
-				can_write: grant.may_request_work,
-				can_administer: grant.administrator,
-				index_confirmations,
-				index_retries,
-				index_progress,
-				index_states,
-			},
-			scratch_spaces,
-			retained_bytes,
-		))
-	}
-	.await;
-	let (mut browse, spaces, retained_bytes) = access.finish(result).await?;
+				Ok((
+					Browse {
+						drive,
+						files,
+						next_after,
+						versions: permitted_versions,
+						trash: visible_trash,
+						drive_bytes,
+						scratch_capacity_bytes,
+						scratch_bytes: None,
+						can_write: grant.may_request_work,
+						can_administer: grant.administrator,
+						index_confirmations,
+						index_retries,
+						index_progress,
+						index_states,
+					},
+					scratch_spaces,
+					retained_bytes,
+				))
+			})
+			.await
+		}),
+	)
+	.await?;
 	// Ask the Runner after releasing the authority transaction. Missing or
 	// stopped Pods leave the live measurement unavailable.
 	if !spaces.is_empty()
 		&& let Ok(runner) = crate::bootstrap::operation_runner(&f.store)
 	{
-		use futures_util::{StreamExt, TryStreamExt, stream};
-		// Limit the total measurement, including all batches of Spaces.
-		let usage = stream::iter(spaces.into_iter().map(|space| runner.scratch_bytes(space)))
-			.buffer_unordered(4)
-			.try_fold(retained_bytes, |sum, bytes| {
-				std::future::ready(Ok(sum.saturating_add(bytes)))
-			});
+		let runner = std::sync::Arc::new(runner);
+		// Limit the total measurement, including all batches of Spaces, with
+		// one isolated OutsideTx root per Space.
+		let usage = async move {
+			let outcomes = crate::database::provider_io::map_isolated_roots(spaces, 4, |space| {
+				let runner = std::sync::Arc::clone(&runner);
+				move |outside| Box::pin(async move { runner.scratch_bytes(outside, space).await })
+			})
+			.await;
+			outcomes
+				.into_iter()
+				.try_fold(retained_bytes, |sum, outcome| {
+					let bytes = outcome.map_err(|error| Error::Conflict(error.to_string()))??;
+					Ok::<u64, Error>(sum.saturating_add(bytes))
+				})
+		};
 		browse.scratch_bytes = tokio::time::timeout(std::time::Duration::from_secs(2), usage)
 			.await
 			.ok()
@@ -323,26 +346,31 @@ pub async fn download(
 	request: Request,
 ) -> ViewResult<Response> {
 	let result = async {
-		let mut access = subject(&f, actor).await?;
-		let result = async {
-			let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, false).await?;
-			let entry = db::file(&mut access, &drive, &grant, &input.path, input.version).await?;
-			let size = entry.file.size as u64;
-			let range = request.headers.get("range").map(|header| {
-				header
-					.to_str()
-					.ok()
-					.and_then(|value| transfer::byte_range(value, size))
-			});
-			if range == Some(None) {
-				return Ok(Err(size));
-			}
-			let range = range.flatten();
-			let reader = transfer::open(&f.store, &grant, &entry, range.clone()).await?;
-			Ok(Ok((entry, reader, range)))
-		}
-		.await;
-		let (entry, reader, range) = match access.finish(result).await? {
+		let opened = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				with_subject(&f, outside, actor, async |access| {
+					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, false).await?;
+					let entry =
+						db::file(access, &drive, &grant, &input.path, input.version).await?;
+					let size = entry.file.size as u64;
+					let range = request.headers.get("range").map(|header| {
+						header
+							.to_str()
+							.ok()
+							.and_then(|value| transfer::byte_range(value, size))
+					});
+					if range == Some(None) {
+						return Ok(Err(size));
+					}
+					let range = range.flatten();
+					let reader = transfer::open(&f.store, &grant, &entry, range.clone()).await?;
+					Ok(Ok((entry, reader, range)))
+				})
+				.await
+			}),
+		)
+		.await?;
+		let (entry, reader, range) = match opened {
 			Ok(value) => value,
 			Err(size) => {
 				return Ok(Response::new(::http::StatusCode::RANGE_NOT_SATISFIABLE)
@@ -406,11 +434,14 @@ pub async fn mutation(
 	Path(node): Path<String>,
 	Json(input): Json<Mutation>,
 ) -> ViewResult<Response> {
-	let result = async {
-		let mut access = subject(&f, actor).await?;
-		let result = mutate(&mut access, &NodeName::parse(&node)?, input).await;
-		access.finish(result).await
-	}
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			with_subject(&f, outside, actor, async |access| {
+				mutate(access, &NodeName::parse(&node)?, input).await
+			})
+			.await
+		},
+	))
 	.await;
 	crate::http::json(result)
 }
@@ -517,6 +548,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 		task_id: None,
 		run_id: producer,
 		operation_id: None,
+		sources: None,
 	};
 	let result = db::publish(
 		access.tx.native_mut(),
@@ -566,19 +598,38 @@ async fn move_drive(
 		.and_where(db::col("node").eq(Expr::value(source.as_str())))
 		.and_where(db::col("restored_at").is_null())
 		.and_where(db::col("purged_at").is_null())
-		.lock(LockType::Update)
 		.to_owned();
-	let deletion = db::rows::<NodeDeletion>(access.tx.as_mut(), &deletion)
-		.await?
-		.pop()
-		.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
+	let deletion = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::NodeDeletions,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"{tenant}:{source}"
+		))],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		deletion,
+	)
+	.await?
+	.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
 	if deletion.purge_step.is_some() || deletion.purge_after <= Utc::now() {
 		return Err(Error::Conflict(
 			"the Node deletion grace period has ended".into(),
 		));
 	}
-	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, true).await?;
-	let current = db::by_node(access.tx.as_mut(), &tenant, destination, true).await?;
+	let (drive_id, other_id) = {
+		let source_drive = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
+		let dest_drive = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
+		(source_drive.id, dest_drive.id)
+	};
+	access
+		.tx
+		.lock_scope()
+		.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
+			crate::database::lock_order::SortedIds::new([drive_id, other_id]),
+		)
+		.await?;
+	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
+	let current = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 	if current.head != 0 {
 		return Err(Error::Conflict(
 			"destination Node Drive already contains work".into(),
@@ -647,13 +698,16 @@ pub async fn upload(
 ) -> ViewResult<Response> {
 	let result = async {
 		crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), spec.upload_id).await?;
-		let mut access = subject(&f, actor).await?;
-		let result = async {
-			let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, true).await?;
-			transfer::publish(&f.store, &mut access, &drive, &grant, spec).await
-		}
-		.await;
-		access.finish(result).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				with_subject(&f, outside, actor, async |access| {
+					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, true).await?;
+					transfer::publish(&f.store, access, &drive, &grant, spec).await
+				})
+				.await
+			},
+		))
+		.await
 	}
 	.await;
 	crate::http::json(result)

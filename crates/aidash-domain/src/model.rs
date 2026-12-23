@@ -31,10 +31,12 @@ pub struct ModelConfig {
 	/// ever falls back to the other.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub plan_connection: Option<String>,
-	/// The provider API this route speaks (ADR 0103). Omitted means `chat`,
-	/// so existing model definitions keep their bytes. `responses` is accepted
-	/// only for an OpenRouter model served by a Provider Credential; Plan
-	/// Connections already use the Responses API and Keyless endpoints never do.
+	/// The provider API this route speaks (ADR 0103). Registration writes
+	/// [`Self::default_wire_api`] into a new definition that names none; a
+	/// stored definition that omits it keeps its bytes and means `chat`.
+	/// `responses` is accepted only for an OpenRouter model served by a Provider
+	/// Credential; Plan Connections already use the Responses API and Keyless
+	/// endpoints never do.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wire_api: Option<WireApi>,
 	/// Total inference request timeout in seconds, including the response body.
@@ -177,6 +179,83 @@ const AUTOMATIC_CACHE_PREFIXES: &[&str] = &["deepseek/", "google/gemini", "opena
 /// every unmarked request, at the same premium. Their requests use explicit mode.
 const EXPLICIT_ONLY_CACHE_PREFIXES: &[&str] = &["openai/gpt-5.6", "openai/gpt-6"];
 
+/// An OpenRouter model family that the live probe called over both APIs.
+struct ResponsesFamily {
+	/// The model slug prefix.
+	prefix: &'static str,
+	parity: ResponsesParity,
+}
+
+/// What the probe established about a family's Responses route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsesParity {
+	/// One of the criteria was not established, so new definitions keep `chat`.
+	NotEstablished,
+	/// At parity with Chat Completions, except for audio input.
+	WithoutAudio,
+	/// At parity with Chat Completions, audio input included.
+	WithAudio,
+}
+
+/// Families whose live probe found the Responses API at parity with Chat
+/// Completions for cache reads, writes and cost, Tenant Cache Salt separation,
+/// tool calls, replayed reasoning, structured output, images and usage. The
+/// first matching prefix decides, so a model that missed a criterion comes
+/// before its family. Every other family keeps `chat` until it is probed.
+///
+/// Evidence: `docs/operations/evidence/2026-12-22-openrouter-responses-probes`.
+const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
+	// Tenant Cache Salt not established: the model refused every call that
+	// would have shown it (README, "Tenant Cache Salt").
+	ResponsesFamily {
+		prefix: "anthropic/claude-sonnet-5.6",
+		parity: ResponsesParity::NotEstablished,
+	},
+	ResponsesFamily {
+		prefix: "anthropic/claude-",
+		parity: ResponsesParity::WithoutAudio,
+	},
+	ResponsesFamily {
+		prefix: "openai/gpt-5.6",
+		parity: ResponsesParity::WithoutAudio,
+	},
+	// Its Chat route takes the same audio formats as its Responses route.
+	ResponsesFamily {
+		prefix: "openai/gpt-6.3-astra",
+		parity: ResponsesParity::WithAudio,
+	},
+	ResponsesFamily {
+		prefix: "openai/gpt-6",
+		parity: ResponsesParity::WithoutAudio,
+	},
+	// Tenant Cache Salt not established: even the repeated body read nothing,
+	// so a miss under another salt proves nothing (same section).
+	ResponsesFamily {
+		prefix: "google/gemini-3.1-flash-lite",
+		parity: ResponsesParity::NotEstablished,
+	},
+	// Chat also takes `aac` and `flac` from these, so their audio stays there.
+	ResponsesFamily {
+		prefix: "google/gemini-3",
+		parity: ResponsesParity::WithoutAudio,
+	},
+	ResponsesFamily {
+		prefix: "google/gemini-4",
+		parity: ResponsesParity::WithoutAudio,
+	},
+];
+
+/// Audio formats OpenRouter's Responses API refuses for every model with HTTP
+/// 400 "Invalid Responses API request". Chat Completions takes them where the
+/// provider does.
+const RESPONSES_REFUSED_AUDIO: &[&str] = &["aac", "flac"];
+
+/// Whether OpenRouter's Responses API refuses `input_audio` of this format.
+/// Registration and the Credential Broker both ask here.
+pub fn responses_refuses_audio(format: &str) -> bool {
+	RESPONSES_REFUSED_AUDIO.contains(&format)
+}
+
 /// A wire route that could carry Exposure Entries instead of rebuilding the
 /// Request Head (ADR 0188). Each has its own live probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +273,9 @@ pub enum ExposureRoute {
 /// Routes whose live probe confirmed cache reads past the Request Head and
 /// correct calls to appended tools. A route stays off until it is listed; its
 /// Runs then keep rebuilding the head on every Load and Unload.
+///
+/// `OpenRouterResponses` was probed on 2026-12-22 and failed: GPT models called
+/// appended tools correctly but rewrote the whole cached head.
 pub const IN_HISTORY_EXPOSURE_ROUTES: &[ExposureRoute] = &[];
 
 /// OpenRouter's normalized reasoning levels; omission retains the model default.
@@ -391,11 +473,13 @@ impl ModelConfig {
 	/// by a Provider Credential. Plan Connections already use the Responses API,
 	/// and a Keyless endpoint has no such choice, so neither may declare one.
 	/// An explicit `chat` is accepted on a Provider Credential model because it
-	/// preserves today's bytes.
+	/// keeps the model on that API. Both APIs take the same modalities and Cache
+	/// Modes (ADR 0251), except that Responses refuses some audio formats; a
+	/// media route naming one is rejected here rather than on the first call.
 	pub fn validate_wire_api(&self) -> Result<()> {
-		let Some(wire_api) = self.wire_api else {
+		if self.wire_api.is_none() {
 			return Ok(());
-		};
+		}
 		if self.uses_plan_connection() {
 			return Err(Error::Invalid(format!(
 				"model {} uses a Plan Connection, which already speaks the Responses API; wire_api must be omitted",
@@ -414,20 +498,52 @@ impl ModelConfig {
 				self.model_id
 			)));
 		}
-		if wire_api == WireApi::Responses {
-			if self.modalities.iter().any(|modality| modality == "audio") {
-				return Err(Error::Invalid(
-					"The OpenRouter Responses adapter does not accept audio input".into(),
-				));
-			}
-			if self.cache_mode == Some(CacheMode::Explicit) {
-				return Err(Error::Invalid(
-					"The OpenRouter Responses adapter does not support explicit prompt caching"
-						.into(),
-				));
-			}
+		if self.wire_api == Some(WireApi::Responses)
+			&& let Some(format) = self.responses_refused_format()
+		{
+			return Err(Error::Invalid(format!(
+				"model {} declares wire_api responses with a {format} media route, which OpenRouter's Responses API refuses; use wire_api chat or remove {format} from the route",
+				self.model_id
+			)));
 		}
 		Ok(())
+	}
+
+	fn responses_refused_format(&self) -> Option<&str> {
+		self.media_routes
+			.iter()
+			.flat_map(|route| &route.formats)
+			.map(String::as_str)
+			.find(|format| responses_refuses_audio(format))
+	}
+
+	/// The wire API a new definition of this model declares when it names none
+	/// (ADR 0251). `None` for a model that may not declare one: a Keyless
+	/// endpoint or a Plan Connection.
+	///
+	/// `responses` needs a family found at parity for everything the definition
+	/// declares. A media route's compression opt-out approval also keeps `chat`:
+	/// its digest names the API the operator approved, and an omitted field has
+	/// always meant `chat` there.
+	pub fn default_wire_api(&self) -> Option<WireApi> {
+		if !self.is_openrouter() || self.provider_credential.is_none() {
+			return None;
+		}
+		let audio = self.modalities.iter().any(|kind| kind == "audio");
+		let at_parity = self
+			.responses_parity()
+			.is_some_and(|parity| parity == ResponsesParity::WithAudio || !audio);
+		let approved_for_chat = self
+			.media_routes
+			.iter()
+			.any(|route| route.compression_opt_out.is_some());
+		Some(
+			if at_parity && !approved_for_chat && self.responses_refused_format().is_none() {
+				WireApi::Responses
+			} else {
+				WireApi::Chat
+			},
+		)
 	}
 
 	/// Plan usage reaches only OpenAI's Responses API, which needs a stream and
@@ -486,8 +602,9 @@ impl ModelConfig {
 			.is_some_and(|route| IN_HISTORY_EXPOSURE_ROUTES.contains(&route))
 	}
 
-	/// Whether this route may receive `cache_control` breakpoints. Only an
-	/// OpenRouter route does; a Keyless endpoint never receives them (#1169).
+	/// Whether this route may receive cache breakpoints, over Chat or the
+	/// Responses API. Only an OpenRouter route does; a Keyless endpoint never
+	/// receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
 		self.is_openrouter()
 			&& self.cache_mode == Some(CacheMode::Explicit)
@@ -511,18 +628,27 @@ impl ModelConfig {
 	}
 
 	/// Whether a new definition of this model declares `explicit` when it names
-	/// no Cache Mode: an OpenRouter Chat route on an allowlisted slug. A keyless
+	/// no Cache Mode: an OpenRouter route on an allowlisted slug, over Chat, or
+	/// over Responses for a family found at parity there. Any other Responses definition
+	/// may declare `explicit` but never gets it by default (ADR 0251). A keyless
 	/// endpoint may be anything, so it keeps the omitted default (ADR 0115).
 	pub fn explicit_cache_by_default(&self) -> bool {
 		self.provider == "openrouter"
 			&& self.endpoint.starts_with("https://openrouter.ai/")
 			&& !self.uses_plan_connection()
-			&& self
-				.wire_api
-				.is_none_or(|wire_api| wire_api == WireApi::Chat)
+			&& (self.wire_api != Some(WireApi::Responses) || self.responses_parity().is_some())
 			&& EXPLICIT_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))
+	}
+
+	/// The parity the probe established for this model's family, if any.
+	fn responses_parity(&self) -> Option<ResponsesParity> {
+		RESPONSES_FAMILIES
+			.iter()
+			.find(|family| self.model_id.starts_with(family.prefix))
+			.map(|family| family.parity)
+			.filter(|parity| *parity != ResponsesParity::NotEstablished)
 	}
 
 	/// A bounded `family` label for the token counters. A model ID is Tenant

@@ -374,6 +374,15 @@ Use `model_calls` and `tool_calls` to distinguish fast calls from no calls.
 A step without a model call includes `no_model_reason`. The Run and Tenant
 are on the worker span. The timings contain no prompts or tool arguments.
 
+Task Layer archives are spooled to one anonymous temporary file per archive
+and parsed on Tokio's blocking pool, not on the async workers (ADR 0255).
+One process-wide budget bounds this work. `AIDASH_ARCHIVE_SPOOL_BYTES`
+(default 17179869184, 16 GiB) caps the spooled bytes held at once.
+`AIDASH_ARCHIVE_BLOCKING_OPS` (default 4) caps the concurrent blocking
+archive operations. `AIDASH_ARCHIVE_SPOOL_WAIT_SECONDS` (default 120) is how
+long a spool waits for room before it fails as retryable. An archive larger
+than the whole byte cap fails at once.
+
 ## Tools and coordination
 
 Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.

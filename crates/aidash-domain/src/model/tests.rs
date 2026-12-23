@@ -191,6 +191,93 @@ fn wire_api_requires_an_openrouter_provider_credential(
 	assert!(model.validate_wire_api().is_err());
 }
 
+fn media_route(formats: &[&str], opt_out: Option<&str>) -> MediaRouteEvidence {
+	let now = chrono::Utc::now();
+	MediaRouteEvidence {
+		compression_opt_out: opt_out.map(str::to_owned),
+		tag: "vendor/route".into(),
+		formats: formats.iter().map(|format| (*format).to_owned()).collect(),
+		source: "approval".into(),
+		verified_at: now - chrono::Duration::minutes(1),
+		expires_at: now + chrono::Duration::days(1),
+	}
+}
+
+/// Only families the live probe found at parity default to Responses, and only
+/// for the modalities at parity (ADR 0251).
+#[rstest::rstest]
+#[case::claude("anthropic/claude-haiku-5.5", &["image"], WireApi::Responses)]
+#[case::claude_without_a_checked_salt("anthropic/claude-sonnet-5.6", &["image"], WireApi::Chat)]
+#[case::gpt_5_6("openai/gpt-5.6-luna", &["image"], WireApi::Responses)]
+#[case::gpt_6("openai/gpt-6.1-terra", &["image"], WireApi::Responses)]
+#[case::gpt_with_audio("openai/gpt-6.3-astra", &["image", "audio"], WireApi::Responses)]
+#[case::gpt_with_unprobed_audio("openai/gpt-6.1-terra", &["audio"], WireApi::Chat)]
+#[case::gemini("google/gemini-4-hydrogen", &["image"], WireApi::Responses)]
+#[case::gemini_with_audio("google/gemini-3.8-flash", &["image", "audio"], WireApi::Chat)]
+#[case::gemini_without_a_checked_salt("google/gemini-3.1-flash-lite", &["image"], WireApi::Chat)]
+#[case::older_gemini("google/gemini-2.5-pro", &[], WireApi::Chat)]
+#[case::older_gpt("openai/gpt-5.5", &[], WireApi::Chat)]
+#[case::audio_only_gpt("openai/gpt-audio-mini", &["audio"], WireApi::Chat)]
+#[case::unprobed_vendor("deepseek/deepseek-v4", &[], WireApi::Chat)]
+fn the_default_wire_api_follows_the_probed_family_and_its_modalities(
+	#[case] model_id: &str,
+	#[case] modalities: &[&str],
+	#[case] expected: WireApi,
+) {
+	let mut model = openrouter_model(None);
+	model.model_id = model_id.into();
+	model
+		.modalities
+		.extend(modalities.iter().map(|kind| (*kind).to_owned()));
+	assert_eq!(model.default_wire_api(), Some(expected));
+	model.wire_api = model.default_wire_api();
+	model.validate_wire_api().unwrap();
+}
+
+#[rstest::rstest]
+#[case::accepted_formats(&["wav", "mp3", "m4a", "ogg", "webm"], None, WireApi::Responses)]
+#[case::aac(&["wav", "aac"], None, WireApi::Chat)]
+#[case::flac(&["flac"], None, WireApi::Chat)]
+#[case::approved_for_chat(&["image/png"], Some("sha256:approval"), WireApi::Chat)]
+fn a_media_route_responses_cannot_serve_keeps_chat(
+	#[case] formats: &[&str],
+	#[case] opt_out: Option<&str>,
+	#[case] expected: WireApi,
+) {
+	let mut model = openrouter_model(None);
+	model.model_id = "openai/gpt-6.3-astra".into();
+	model.modalities.push("audio".into());
+	model.media_routes = vec![media_route(formats, opt_out)];
+	assert_eq!(model.default_wire_api(), Some(expected));
+}
+
+#[test]
+fn only_an_openrouter_provider_credential_model_has_a_default_wire_api() {
+	let mut keyless = openrouter_model(None);
+	keyless.model_id = "openai/gpt-6.1-terra".into();
+	keyless.provider_credential = None;
+	assert_eq!(keyless.default_wire_api(), None);
+	assert_eq!(plan_model(&["text"]).default_wire_api(), None);
+}
+
+/// OpenRouter's Responses API answers these formats with HTTP 400, so an
+/// explicit choice is refused before any upload can reach it.
+#[rstest::rstest]
+#[case::aac("aac")]
+#[case::flac("flac")]
+fn responses_refuses_a_media_route_with_an_unsupported_audio_format(#[case] format: &str) {
+	let mut model = openrouter_model(Some("responses"));
+	model.modalities.push("audio".into());
+	model.media_routes = vec![media_route(&["wav", format], None)];
+	let error = model.validate_wire_api().unwrap_err().to_string();
+	assert!(
+		error.contains(&format!("a {format} media route")),
+		"{error}"
+	);
+	model.wire_api = Some(WireApi::Chat);
+	model.validate_wire_api().unwrap();
+}
+
 #[test]
 fn input_formats_follow_the_model_wire_api() {
 	use crate::provider::InputFormat;
@@ -208,27 +295,20 @@ fn input_formats_follow_the_model_wire_api() {
 	);
 }
 
+/// ADR 0251: the wire API decides neither modality nor Cache Mode. The slug
+/// allowlist still decides which models may declare explicit caching.
 #[test]
-fn responses_definitions_cannot_advertise_unsupported_input_or_explicit_caching() {
+fn responses_definitions_may_declare_audio_and_explicit_caching() {
 	let mut model = openrouter_model(Some("responses"));
 	model.modalities.push("audio".into());
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("audio")
-	);
-	model.modalities = vec!["text".into()];
 	model.model_id = "anthropic/claude-fixture".into();
 	model.cache_mode = Some(CacheMode::Explicit);
-	assert!(
-		model
-			.validate_wire_api()
-			.unwrap_err()
-			.to_string()
-			.contains("explicit")
-	);
+	model.validate_wire_api().unwrap();
+	model.validate_cache_mode().unwrap();
+	assert!(model.accepts_cache_breakpoints());
+	model.model_id = "google/gemini-fixture".into();
+	assert!(!model.accepts_cache_breakpoints());
+	assert!(model.validate_cache_mode().is_err());
 }
 
 #[rstest::rstest]
@@ -361,18 +441,27 @@ fn only_checked_routes_accept_breakpoints_or_default_to_them(
 }
 
 #[rstest::rstest]
-#[case::keyless_endpoint(|config: &mut serde_json::Value| {
-	config["endpoint"] = serde_json::json!("http://127.0.0.1:11434/v1");
-})]
-#[case::responses_api(|config: &mut serde_json::Value| {
-	config["wire_api"] = serde_json::json!("responses");
-})]
-fn other_transports_keep_the_omitted_cache_mode(#[case] change: fn(&mut serde_json::Value)) {
-	let mut config =
-		serde_json::to_value(cached_model("anthropic/claude-haiku-5.5", None)).unwrap();
-	change(&mut config);
+#[case::keyless_endpoint(
+	"anthropic/claude-haiku-5.5",
+	"endpoint",
+	"http://127.0.0.1:11434/v1",
+	false
+)]
+#[case::chat_api("anthropic/claude-haiku-5.5", "wire_api", "chat", true)]
+#[case::probed_responses_api("anthropic/claude-haiku-5.5", "wire_api", "responses", true)]
+#[case::unprobed_responses_api("anthropic/unprobed-fixture", "wire_api", "responses", false)]
+#[case::unestablished_responses_api("anthropic/claude-sonnet-5.6", "wire_api", "responses", false)]
+#[case::unestablished_chat_api("anthropic/claude-sonnet-5.6", "wire_api", "chat", true)]
+fn only_a_checked_route_defaults_to_explicit_caching(
+	#[case] model_id: &str,
+	#[case] field: &str,
+	#[case] value: &str,
+	#[case] explicit: bool,
+) {
+	let mut config = serde_json::to_value(cached_model(model_id, None)).unwrap();
+	config[field] = serde_json::json!(value);
 	let config: ModelConfig = serde_json::from_value(config).unwrap();
-	assert!(!config.explicit_cache_by_default());
+	assert_eq!(config.explicit_cache_by_default(), explicit);
 }
 
 #[rstest::rstest]

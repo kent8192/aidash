@@ -19,12 +19,6 @@ pub(super) enum IsolatedTool {
 	WorkReturn,
 }
 
-pub(super) enum WorkReturnOutcome {
-	NotApplicable,
-	Released,
-	TeamWait(i64),
-}
-
 /// Identify whether `contract` is `file_read` or `work_return` (never a provider or tenant tool).
 pub(super) fn identify_tool(run: &Run, contract: &ToolContract) -> Option<IsolatedTool> {
 	if contract.provider_owned || contract.behavior.tenant_tool_call() {
@@ -357,28 +351,18 @@ pub(super) fn permits_run_input(input: &aidash_domain::run_input::RunInput) -> b
 		|| (key.starts_with(TEAM_NOTICE_PREFIX) && key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)))
 }
 
-/// Only a trusted reading receipt can release isolation or park the reader.
-pub(super) fn work_return_outcome(
+/// Only a trusted reading receipt can release isolation or park the reader:
+/// the reader's own `work_return` while it still holds assigned pages.
+pub(super) fn trusted_receipt(
 	run: &Run,
 	tool: &dyn ExecutionTool,
 	output: &Value,
 	resumed_operation: bool,
-) -> WorkReturnOutcome {
-	if resumed_operation || run.context.independent_pages.is_empty() {
-		return WorkReturnOutcome::NotApplicable;
+) -> Option<IndependentReadingReceipt> {
+	if resumed_operation || run.context.independent_pages.is_empty() || !is_work_return(run, tool) {
+		return None;
 	}
-	if !is_work_return(run, tool) {
-		return WorkReturnOutcome::NotApplicable;
-	}
-	match serde_json::from_value::<IndependentReadingReceipt>(output.clone()) {
-		Ok(IndependentReadingReceipt::AllReleased) => WorkReturnOutcome::Released,
-		Ok(IndependentReadingReceipt::WaitingForPeers { wait_seconds }) => {
-			WorkReturnOutcome::TeamWait(
-				wait_seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as u64) as i64,
-			)
-		}
-		Ok(IndependentReadingReceipt::MorePages) | Err(_) => WorkReturnOutcome::NotApplicable,
-	}
+	serde_json::from_value(output.clone()).ok()
 }
 
 impl Executor<'_> {
@@ -415,7 +399,11 @@ impl Executor<'_> {
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		store
-			.save_run(run, token, "execution.independent_reading_required")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::IndependentReadingRequired,
+			)
 			.await
 	}
 }
@@ -484,7 +472,13 @@ mod tests {
 		fn replay_safe(&self) -> bool {
 			self.contract.replay_safe()
 		}
-		async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+		async fn invoke(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			input: Value,
+			_: &str,
+		) -> Result<Value> {
 			self.calls.lock().unwrap().push(input);
 			if let Some(output) = self.outputs.lock().unwrap().pop_front() {
 				return Ok(output);
@@ -624,19 +618,29 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionStore for TestBackend {
-		async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-			Ok(ThreadEvents::default())
+		async fn wait_events(
+			&self,
+			_: &Run,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<WaitEvents> {
+			Ok(WaitEvents::default())
 		}
 		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 			Ok(0)
 		}
-		async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+		async fn save_run(
+			&self,
+			run: &Run,
+			token: Uuid,
+			event: aidash_domain::run_state::RunEventKind,
+		) -> Result<()> {
 			assert_eq!(token, self.0.token);
 			self.0
 				.writes
 				.lock()
 				.unwrap()
-				.push((event.to_owned(), run.clone()));
+				.push((event.as_str().to_owned(), run.clone()));
 			Ok(())
 		}
 		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
@@ -852,14 +856,25 @@ mod tests {
 		async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
 			Ok(())
 		}
-		async fn response_message(&self, _: Uuid, _: i64, _: &str, _: &str) -> Result<()> {
+		async fn response_message(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: Uuid,
+			_: i64,
+			_: &str,
+			_: &str,
+		) -> Result<()> {
 			Ok(())
 		}
 	}
 
 	#[async_trait]
 	impl InferenceReservation for TestBackend {
-		async fn settle(self: Box<Self>, _: &ModelResponse) -> Result<()> {
+		async fn settle(
+			self: Box<Self>,
+			_: &mut aidash_application::OutsideTx,
+			_: &ModelResponse,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn abort(self: Box<Self>) -> Result<()> {
@@ -869,6 +884,9 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionAuthority for TestBackend {
+		async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+			aidash_application::task_group::LentLease::unheld()
+		}
 		fn is_remote(&self) -> bool {
 			false
 		}
@@ -915,7 +933,11 @@ mod tests {
 		) -> Result<bool> {
 			Ok(true)
 		}
-		async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+		async fn model_media(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			request: MediaRequest<'_>,
+		) -> Result<Vec<ContentPart>> {
 			let mut parts = Vec::new();
 			for selection in request.selections() {
 				let label = match selection {
@@ -951,7 +973,7 @@ mod tests {
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
 			Ok(Some(Box::new(self.clone())))
 		}
-		async fn suspend(&self) -> Result<()> {
+		async fn release(&self) -> Result<()> {
 			Ok(())
 		}
 		async fn recheck_inference(&self) -> Result<()> {
@@ -966,6 +988,7 @@ mod tests {
 	impl ModelProvider for TestBackend {
 		async fn infer(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			request: ModelRequest,
 			_: &dyn InferenceProgressSink,
 		) -> Result<ModelResponse> {
@@ -1019,7 +1042,7 @@ mod tests {
 				conversation_memory: true,
 				context_policy: None,
 				tool_parallelism: 2,
-				harness_contract: Default::default(),
+				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
 			})
 		}
@@ -1051,15 +1074,22 @@ mod tests {
 				},
 			])
 		}
-		async fn run_start_memory(&self, _: &Run, _: &Task) -> Result<Option<StartMemory>> {
+		async fn run_start_memory(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: &Task,
+		) -> Result<Option<StartMemory>> {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
+				documents: vec![],
 				content: json!({"facts": ["peer transcription"]}),
 			}))
 		}
 		async fn context_source(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			handle: &ContextSourceHandle,
 			_: Uuid,
@@ -1135,6 +1165,15 @@ mod tests {
 			_: i64,
 		) -> Result<InferenceInterruption> {
 			std::future::pending().await
+		}
+		fn watch_inference_interruption(
+			&self,
+			_: Uuid,
+			_: i64,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+		> {
+			Box::pin(std::future::pending())
 		}
 		async fn summary_dependencies_current(
 			&self,
@@ -1273,17 +1312,29 @@ mod tests {
 		];
 
 		let token = run.lease_owner.unwrap();
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.start_memory_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		let requests = backend.0.requests.lock().unwrap();
@@ -1386,10 +1437,16 @@ mod tests {
 		let token = run.lease_owner.unwrap();
 
 		for _ in 0..7 {
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 
 		assert!(shell.calls.lock().unwrap().is_empty());
@@ -1419,10 +1476,16 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(!backend.0.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
@@ -1459,10 +1522,16 @@ mod tests {
 		let backend_wait = TestBackend::new(&run_wait, tools);
 		let token_wait = run_wait.lease_owner.unwrap();
 
-		Executor::new(&backend_wait)
-			.advance(&mut run_wait, token_wait, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_wait)
+					.advance(outside, &mut run_wait, token_wait, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(run_wait.recovery.team_wait);
 		assert!(matches!(
@@ -1499,10 +1568,16 @@ mod tests {
 		let backend_other = TestBackend::new(&run_other, tools);
 		let token_other = run_other.lease_owner.unwrap();
 
-		Executor::new(&backend_other)
-			.advance(&mut run_other, token_other, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_other)
+					.advance(outside, &mut run_other, token_other, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			run_other.context.independent_pages,
 			vec![(
@@ -1535,11 +1610,67 @@ mod tests {
 		let backend_rel = TestBackend::new(&run_rel, tools);
 		let token_rel = run_rel.lease_owner.unwrap();
 
-		Executor::new(&backend_rel)
-			.advance(&mut run_rel, token_rel, &mut NoVisibility)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_rel)
+					.advance(outside, &mut run_rel, token_rel, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(run_rel.context.independent_pages.is_empty());
+	}
+
+	/// ADR 0240 defects #7 and #8: an incomplete reading (`more_pages`) and a
+	/// `work_return` that leaves held work go on at once. Neither the typed
+	/// receipts nor the legacy contradictory ones (`wait_seconds: 0`, or
+	/// `team_wait: false` with `wait_seconds: 3600`) park the reader.
+	#[tokio::test]
+	async fn incomplete_reading_and_more_held_work_continue_without_waiting() {
+		for output in [
+			aidash_domain::ToolOutcome::IndependentReading(IndependentReadingReceipt::MorePages)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 0}),
+			aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 3600, "status": "returned"}),
+		] {
+			let (tools, _, work_return, _) = default_tools();
+			work_return.push_output(output.clone());
+			let mut run = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
+				response: ModelResponse {
+					tool_calls: vec![ToolCall {
+						id: "wr-more".into(),
+						name: "work_return".into(),
+						arguments: json!({
+							"content": "Page 2 text",
+							"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
+						}),
+					}],
+					..Default::default()
+				},
+				response_epoch: 1,
+				request_window: 128_000,
+				..Default::default()
+			})));
+			let backend = TestBackend::new(&run, tools);
+			let token = run.lease_owner.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
 			.await
 			.unwrap();
-		assert!(run_rel.context.independent_pages.is_empty());
+			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
+			assert!(!run.recovery.team_wait, "{output}");
+			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
+		}
 	}
 
 	#[test]

@@ -36,6 +36,7 @@ fn findings_request<'a>(
 impl Executor<'_> {
 	pub(super) async fn extract_external_agent_findings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
@@ -67,6 +68,7 @@ impl Executor<'_> {
 		request.cache_scope = cache_scope;
 		let (findings, _) = self
 			.infer_auxiliary(
+				outside,
 				run,
 				token,
 				visibility,

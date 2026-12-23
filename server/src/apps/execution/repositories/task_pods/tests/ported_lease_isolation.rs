@@ -3,10 +3,13 @@
 //! renewals or expired-lease retirements on other Tasks, and stale Runner
 //! observations or older generations are fenced across retirements and handovers.
 use super::machines::{
-	Gate, GatedBlobs, Rig, observation_runner, observed, started as machine_started,
+	Gate, GatedBlobs, Rig, catalogue, observation_runner, observed, started as machine_started,
 };
 use super::*;
-use aidash_domain::scratch::{execution_pod::ExecutionFence, lifecycle::Command};
+use aidash_domain::scratch::{
+	execution_pod::ExecutionFence,
+	lifecycle::{CheckpointKey, CheckpointState, Command},
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -182,11 +185,12 @@ async fn healthy_pod_renews_and_expired_retires_while_copy_verification_is_block
 		],
 	);
 
+	catalogue(&rig.store, Digest::from_bytes([11; 32])).await;
 	let store = rig.store.clone();
 	let verifying = tokio::spawn(async move { outbox::run(&store).await });
 	gate.entered.notified().await;
 
-	// With VerifyCopy blocked in GatedBlobs::exists, maintain still renews
+	// With VerifyCopy blocked in GatedBlobs, maintain still renews
 	// healthy and retires lapsed without waiting on any lock.
 	tokio::time::timeout(std::time::Duration::from_secs(10), maintain(&rig.store))
 		.await
@@ -306,6 +310,7 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_copy_verification_bl
 		.await
 		.unwrap();
 
+	catalogue(&rig.store, Digest::from_bytes([12; 32])).await;
 	let store = rig.store.clone();
 	let verifying = tokio::spawn(async move { outbox::run(&store).await });
 	gate.entered.notified().await;
@@ -457,6 +462,7 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 			rig.space,
 			new_task,
 			&rig.settings,
+			None,
 		)
 		.await
 		.unwrap();
@@ -867,4 +873,121 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 			json!("worker")
 		);
 	}
+}
+
+/// ADR 0255 §1c: a copy the store did not hold is recorded as Missing only
+/// while the catalogue still names the generation that was asked for. A writer
+/// that stored the bytes again meanwhile keeps the copy.
+#[rstest::rstest]
+#[case::the_catalogue_moved_on(true)]
+#[case::the_copy_is_gone(false)]
+#[tokio::test]
+async fn a_copy_stored_again_during_its_check_is_not_missing(
+	#[future] database: DatabaseFixture,
+	#[case] repaired: bool,
+) {
+	let db = database.await;
+	let mut rig = Rig::new(&db, None).await;
+	let digest = fixtures::store_blobs(&rig.store, "acme", [b"saved copy".to_vec()]).await[0];
+	let stored: i64 = sqlx::query_scalar(
+		"SELECT storage_generation FROM core_blobs WHERE tenant = 'acme' AND digest = $1",
+	)
+	.bind(digest.to_string())
+	.fetch_one(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let driver = rig.store.pool.fixture_driver().clone();
+	let name_generation = async |generation: i64| {
+		sqlx::query(
+			"UPDATE core_blobs SET storage_generation = $2 WHERE tenant = 'acme' AND digest = $1",
+		)
+		.bind(digest.to_string())
+		.bind(generation)
+		.execute(&driver)
+		.await
+		.unwrap();
+	};
+	let gate = Arc::new(Gate::default());
+	let inner = rig.store.capabilities.blob_store().await.unwrap();
+	rig.store.capabilities = rig
+		.store
+		.capabilities
+		.clone()
+		.with_blob_store(Arc::new(GatedBlobs {
+			inner,
+			gate: gate.clone(),
+		}));
+
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(
+		layer,
+		observed(&placed, machine_started("claim-1"), now),
+		now,
+	)
+	.await;
+	let stint = rig.stint(task).await;
+	let ended = rig
+		.step(layer, Event::StintEnded { stint_id: stint }, now)
+		.await;
+	let generation = ended.step.slot.layer.task_generation;
+	for kind in [
+		ObservationKind::SnapshotUploaded {
+			checkpoint: CheckpointKey::Stint(stint),
+			digest: digest.to_string(),
+			bytes: 10,
+		},
+		ObservationKind::VolumeGone {
+			claim_uid: Some("claim-1".into()),
+		},
+	] {
+		rig.step(
+			layer,
+			Event::Observed(Observation {
+				pod_id: None,
+				task_layer_id: Some(layer),
+				pod_generation: None,
+				task_generation: Some(generation),
+				observed_at: now,
+				kind,
+			}),
+			now,
+		)
+		.await;
+	}
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Recovering);
+
+	// The catalogue names a generation whose object is lost.
+	name_generation(stored + 40).await;
+	let store = rig.store.clone();
+	let verifying = tokio::spawn(async move { outbox::run(&store).await });
+	gate.entered.notified().await;
+	if repaired {
+		name_generation(stored).await;
+	}
+	gate.release.notify_one();
+	verifying.await.unwrap().unwrap();
+
+	let slot = rig.slot(layer).await;
+	let copy = slot
+		.checkpoints
+		.iter()
+		.find(|c| c.key == CheckpointKey::Stint(stint))
+		.unwrap();
+	if !repaired {
+		assert_eq!(copy.state, CheckpointState::Missing);
+		assert_eq!(slot.layer.state, LayerState::Stowed);
+		assert_eq!(slot.layer.restore, None);
+		return;
+	}
+	assert_eq!(copy.state, CheckpointState::Saved);
+	assert_eq!(slot.layer.state, LayerState::Recovering);
+
+	// The command looks again, at the generation the catalogue names now.
+	gate.release.notify_one();
+	outbox::run(&rig.store).await.unwrap();
+	let slot = rig.slot(layer).await;
+	assert_eq!(slot.layer.state, LayerState::Stowed);
+	assert_eq!(slot.layer.restore, Some(digest.to_string()));
 }

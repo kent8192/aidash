@@ -34,9 +34,18 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.column(Alias::new("shared_revision"))
 		.from(Alias::new("cell_node_copies"))
 		.and_where(claim())
-		.lock_exclusive()
-		.to_string(PostgresQueryBuilder);
-	let Some(receipt) = native::query(&receipt).fetch_optional(&mut *dst).await? else {
+		.to_owned();
+	let Some(receipt) = crate::database::lock_order::query_optional(
+		&mut *dst,
+		crate::database::lock_order::LockResource::CellNodeCopies,
+		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		receipt,
+		None,
+	)
+	.await?
+	else {
 		return Err(Error::Unavailable(
 			"Node is not ready for a home update".into(),
 		));

@@ -89,6 +89,7 @@ pub async fn open_conducted(
 	title: &str,
 	request: &str,
 	node: Option<&NodeName>,
+	requirements: serde_json::Value,
 ) -> Result<(Thread, Task)> {
 	let id = Uuid::new_v4();
 	let thread = create(scope, id, title, node).await?;
@@ -101,7 +102,7 @@ pub async fn open_conducted(
 			title: title.into(),
 			description: request.into(),
 			goal: None,
-			requirements: json!({}),
+			requirements,
 			parent_id: None,
 			dependencies: vec![],
 		},

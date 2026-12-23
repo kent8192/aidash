@@ -67,6 +67,16 @@ pub enum ProjectionFamily {
 	Native,
 }
 
+impl ProjectionFamily {
+	/// What a definition that names no Projection family means.
+	pub const fn from_omitted() -> Self {
+		Self::Native
+	}
+	pub const fn latest() -> Self {
+		Self::Native
+	}
+}
+
 /// A definition can still carry a retired pin in its immutable JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
