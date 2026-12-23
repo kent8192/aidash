@@ -551,6 +551,7 @@ async fn list_of(
 	.await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_of(
 	sessions: &dyn StdioPluginSessions,
 	run: Uuid,

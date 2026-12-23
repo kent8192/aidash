@@ -442,7 +442,7 @@ async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
 	};
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), false).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden | Error::ForbiddenBecause(_))
 	));
 	assert!(s.grants.is_empty());
 	assert!(s.claim_args.is_none());

@@ -1,7 +1,7 @@
 use super::*;
 use crate::ports::transactions::{
 	coordination::{CoordinatorRepository, ParticipantTransport, RecoveryBatch, RecoveryScope},
-	participation::{ParticipantOps, PendingParticipants},
+	participation::{ParticipantOps, ParticipantScope, PendingParticipants},
 };
 use aidash_domain::transactions::{
 	CoordinatorTransition, Isolation, Manifest, Mutation, Participant as Node,

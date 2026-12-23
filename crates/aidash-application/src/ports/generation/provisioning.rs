@@ -64,6 +64,26 @@ pub trait GenerationProvisionRead: Send {
 	fn notify(&self);
 }
 
+/// Work that borrows one [`GenerationTerminalScope`] and leaves the transaction with its scope.
+pub type GenerationTerminalScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationTerminalScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// Work that borrows one [`GenerationActivationScope`] and leaves the transaction with its scope.
+pub type GenerationActivationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationActivationScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationProvisioning: Send + Sync {
 	fn now(&self) -> DateTime<Utc>;
@@ -80,14 +100,7 @@ pub trait GenerationProvisioning: Send + Sync {
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
 		job: &'o Request,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationActivationScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationActivationScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Drain explicitly opted-in completion work under the original live allowance.
 	/// False defers natural retirement only; expiry and explicit controls still win.
@@ -99,13 +112,6 @@ pub trait GenerationProvisioning: Send + Sync {
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
 		job: &'o Request,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationTerminalScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationTerminalScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

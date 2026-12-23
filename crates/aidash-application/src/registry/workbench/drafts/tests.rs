@@ -1,6 +1,9 @@
 use super::*;
 use crate::outside_tx::Within;
-use crate::ports::registry::{DefinitionLookup, workbench::DraftAuthority};
+use crate::ports::registry::{
+	DefinitionLookup,
+	workbench::{DraftAuthority, DraftScope},
+};
 use crate::ports::registry::{DefinitionWriter, workbench::PublicationScope};
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord, ShareRecord};
 use aidash_domain::{
@@ -681,7 +684,7 @@ async fn incomplete_cursor_does_not_query_a_page(draft: Draft) {
 		.to_string(),
 		"draft cursor requires both timestamp and ID"
 	);
-	assert_eq!(repository.logs(), ["begin"]);
+	assert!(repository.logs().is_empty());
 }
 #[rstest]
 #[tokio::test]

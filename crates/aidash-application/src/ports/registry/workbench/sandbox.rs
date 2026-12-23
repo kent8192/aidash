@@ -56,6 +56,13 @@ pub trait SandboxScope: Send {
 		Err(crate::Error::Forbidden)
 	}
 }
+/// Work that borrows one [`SandboxScope`] and leaves the transaction with its scope.
+pub type SandboxScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn SandboxScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait SandboxRepository: Send + Sync {
 	fn principal(&self) -> Principal;
@@ -66,14 +73,7 @@ pub trait SandboxRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn SandboxScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: SandboxScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// This is the original atomic payload purge and abandoned-active-slot cleanup.
 	async fn purge(&self) -> Result<u64>;
