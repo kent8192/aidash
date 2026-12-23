@@ -192,13 +192,14 @@ impl InputShape {
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;
 		// A shorter admitted human Run Message prefix is a real reduction even
-		// when it drops only a text message after the last attachment.
+		// when it drops only a text message after the last attachment. Do not
+		// compare text: the media intake instruction the retry adds can be
+		// longer than the message it leaves out. The prefix only gets shorter,
+		// so this cannot repeat.
 		let shorter_human = previous.human_through.is_some_and(|before| {
 			self.human_through.is_none_or(|now| now < before)
 				&& self.media.len() <= previous.media.len()
 				&& self.media_bytes <= previous.media_bytes
-				&& (self.text_bytes < previous.text_bytes
-					|| self.media_bytes < previous.media_bytes)
 		});
 		if rejection.cause.is_payload() {
 			(fewer && self.media_bytes < previous.media_bytes)
@@ -379,6 +380,12 @@ mod tests {
 				..previous.clone()
 			};
 			assert!(shorter.reduced_from(&rejection), "{cause:?}");
+			// The intake instruction outweighs a short trailing message.
+			let instructed = InputShape {
+				text_bytes: 600,
+				..shorter.clone()
+			};
+			assert!(instructed.reduced_from(&rejection), "{cause:?}");
 			let same = InputShape {
 				projection: "again".into(),
 				..previous.clone()
