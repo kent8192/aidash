@@ -89,3 +89,29 @@ Exercise these boundaries in the same suite. The Card race needs the [team settl
 | Block one of A's recipients while B finishes                                                          | B reaches its recipient once. A's deliveries commit together on retry and its wave returns one manifest                                                      |
 | Let A complete and block the next start in the slot it freed                                          | A stays complete. Its notices and downstream registrations appear once while the next start retries independently                                            |
 | Replay a stream spanning the Deployment switch                                                        | Both formats reproduce the committed state. Reject an incomplete legacy batch and a new dispatch that skips the first eligible item                          |
+
+## Amendment on 2026-12-16 for readmission and event order
+
+An item returning to a running slot counts toward the same one-item
+limit as a fresh start. Keep its existing Item Task and attempt on
+resumption. Commit the slot, required deliveries and Journal change
+together. Immediately reassess the next candidate in a fresh transaction.
+A lower limit, a stop or a Budget refusal can intervene. A worker
+resuming placement for an item that still has its slot takes no new slot.
+
+Suppose an earlier wave's `p1` can resume when an explicit enqueue submits
+`p2`. If `p1` is first eligible, resume it and accept the new wave together.
+A conflict rolls both back. On success the new wave's receipt says
+`enqueued: 1`, `dispatched: 0` and `child_tasks: []`. Replaying the
+request after `p2` starts still returns that receipt. With two slots
+available both items can progress in successive commits. If the limit
+drops to one between them, `p2` waits.
+
+Before writing a new record, check every reader and recovery build against
+the full set of records the Deployment can produce, including readmissions.
+Prove the outer commit boundary separately. Several one-item records can
+still share a transaction.
+
+[ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md) extends the event order rule to every
+writer of the same stream. It replaces the exemption for other writers
+above. The busy receiver and settlement rules still apply here.

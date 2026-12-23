@@ -154,12 +154,25 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                   </time>
                 </p>
               )}
+              {!!card.interventions?.length && (
+                <span
+                  className="text-sm font-medium"
+                  title={card.interventions.map((item) => item.kind).join(", ")}
+                >
+                  {t("kanbanInterventions")} · {card.interventions.length}
+                </span>
+              )}
               {card.capacity_wait && (
                 <p
                   role="status"
                   className="w-fit rounded border border-border px-2 py-0.5 text-xs"
                 >
                   {t("kanbanCapacityWait")} · {card.capacity_wait}
+                </p>
+              )}
+              {card.has_tainted_deliverables && (
+                <p className="w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                  {t("kanbanTainted")}
                 </p>
               )}
               {column === "ended" && card.ending && (

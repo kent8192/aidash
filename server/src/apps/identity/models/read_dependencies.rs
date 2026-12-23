@@ -9,8 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, QueryRow};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -20,18 +19,21 @@ impl AuthorizationThread {
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
 	) -> Result<Option<String>> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.map(|row| row.get("tenant"))
-			.transpose()
-			.map_err(FrameworkError::from)?)
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::AuthorizationThreads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_owned(),
+			None,
+		)
+		.await?;
+		row.map(|row| row.try_get("tenant")).transpose()
 	}
 
 	/// The live Thread's owner and, for a Duty's own Thread, its Duty, from one
@@ -69,11 +71,27 @@ impl AuthorizationThread {
 			)
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		let row = if lock {
+			use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+			let keys = vec![LockKey::Uuid(thread)];
+			let behavior =
+				lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+			lock_order::query_optional(
+				tx,
+				LockResource::AuthorizationThreads,
+				keys,
+				LockMode::Share,
+				behavior,
+				query,
+				None,
+			)
+			.await?
+			.map(crate::database::native::Row::into_inner)
+		} else {
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
+		};
+		let Some(row) = row else {
 			return Ok(None);
 		};
 		let owner: String = row.get("owner_subject").map_err(FrameworkError::from)?;
@@ -106,13 +124,26 @@ impl AuthorizationCatalog {
 			.and_where(Expr::col("node").eq(Expr::value(node)))
 			.and_where(Expr::col("entry_id").eq(Expr::value(&entry.id)))
 			.and_where(Expr::col("entry_version").eq(Expr::value(&entry.version)));
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
+		let row = if lock {
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationCatalog,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{node}:{}@{}",
+					entry.id, entry.version
+				))],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
+			)
 			.await?
+			.map(crate::database::native::Row::into_inner)
+		} else {
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
+		};
+		Ok(row
 			.map(|row| row.get("enabled"))
 			.transpose()
 			.map_err(FrameworkError::from)?)
@@ -129,18 +160,25 @@ impl AuthorizationRunRead {
 	) -> Result<String> {
 		let tenant =
 			crate::database::scope::parent_tenant(tx, "task_executions", "id", run).await?;
-		let (sql, values) = Query::select()
-			.column(Alias::new("thread_id"))
-			.from(Alias::new("authorization_threads"))
-			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(LockType::KeyShare)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
-		{
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		let keys = vec![LockKey::Uuid(thread)];
+		let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+		let found = lock_order::query_optional(
+			tx,
+			LockResource::AuthorizationThreads,
+			keys,
+			LockMode::KeyShare,
+			behavior,
+			Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("authorization_threads"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_owned(),
+			None,
+		)
+		.await?;
+		if found.is_none() {
 			return Err(Error::Forbidden);
 		}
 		Ok(tenant)
@@ -228,6 +266,8 @@ impl AuthorizationRunRead {
 }
 
 impl AuthorizationRunOutput {
+	/// Test fixture only: production outputs are written by `run_inputs::publish` (ADR 0221).
+	#[cfg(test)]
 	pub(crate) async fn record(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -271,53 +311,6 @@ impl AuthorizationRunOutput {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		Ok(())
-	}
-
-	/// The messages `run` wrote itself, as `(thread, kind, id)`. Only a message whose writer is
-	/// `run` counts: other outputs, such as an existing Task handed into a Subnode, are records
-	/// the Run did not author and may have read (#1430).
-	pub(crate) async fn of_run(
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-	) -> Result<Vec<(Uuid, String, Uuid)>> {
-		let table = Self::table_name();
-		let (sql, values) = Query::select()
-			.columns(
-				["thread_id", "resource_kind", "resource_id"]
-					.map(|column| (Alias::new(table), Alias::new(column))),
-			)
-			.from(Alias::new(table))
-			.and_where(Expr::col((Alias::new(table), Alias::new("run_id"))).eq(Expr::value(run)))
-			.and_where(
-				Expr::col((Alias::new(table), Alias::new("resource_kind")))
-					.eq(Expr::value("message")),
-			)
-			.and_where(Expr::exists(
-				Query::select()
-					.expr(Expr::val(1))
-					.from(Alias::new("messages"))
-					.and_where(
-						Expr::col((Alias::new("messages"), Alias::new("id")))
-							.equals((Alias::new(table), Alias::new("resource_id"))),
-					)
-					.and_where(
-						Expr::col((Alias::new("messages"), Alias::new("run_id")))
-							.eq(Expr::value(run)),
-					)
-					.to_owned(),
-			))
-			.build(PostgresQueryBuilder);
-		tx.fetch_all(&sql, convert_values(values))
-			.await?
-			.into_iter()
-			.map(|row| {
-				Ok((
-					row.get("thread_id").map_err(FrameworkError::from)?,
-					row.get("resource_kind").map_err(FrameworkError::from)?,
-					row.get("resource_id").map_err(FrameworkError::from)?,
-				))
-			})
-			.collect()
 	}
 
 	pub(crate) async fn producers(

@@ -18,7 +18,62 @@ fn identity(now: DateTime<Utc>) -> ExternalIdentity {
 		status: IdentityStatus::Enabled,
 		disable_epoch: 0,
 		last_valid_at: Some(now),
+		restored_by: None,
+		withdrawn_restorations: Vec::new(),
+		withdrawn_before: None,
 	}
+}
+
+// A withdrawal undoes only the restoration that enabled the source, also when
+// that restoration is delivered after it.
+#[rstest]
+fn only_the_enabling_restoration_can_be_withdrawn(mut identity: ExternalIdentity) {
+	let [first, second, late] = [11, 12, 13].map(Uuid::from_u128);
+	identity.status = IdentityStatus::Disabled;
+	identity.disable_epoch = 1;
+	assert_eq!(identity.restore(first), Ok(true));
+	assert_eq!(identity.restore(second), Ok(false));
+	assert_eq!(identity.withdraw_restoration(second), Ok(false));
+	assert_eq!(identity.status, IdentityStatus::Enabled);
+	assert_eq!(identity.withdraw_restoration(first), Ok(true));
+	assert_eq!(identity.withdraw_restoration(first), Ok(false));
+	assert_eq!(identity.status, IdentityStatus::Disabled);
+	assert_eq!(identity.disable_epoch, 2);
+	assert_eq!(identity.withdraw_restoration(late), Ok(false));
+	for withdrawn in [first, second, late] {
+		assert_eq!(
+			identity.restore(withdrawn),
+			Err(AccountError::RestorationWithdrawn)
+		);
+	}
+	assert_eq!(identity.status, IdentityStatus::Disabled);
+	assert_eq!(identity.restore(Uuid::from_u128(14)), Ok(true));
+}
+
+// However many restorations are withdrawn after it, a withdrawn one that is
+// delivered late stays refused, and a newer one still works.
+#[rstest]
+fn a_withdrawn_restoration_is_refused_after_any_number_of_others(mut identity: ExternalIdentity) {
+	identity.status = IdentityStatus::Disabled;
+	let others = WITHDRAWN_RESTORATIONS as u128 * 2;
+	for id in 1..=others {
+		assert_eq!(
+			identity.withdraw_restoration(Uuid::from_u128(id)),
+			Ok(false)
+		);
+	}
+	assert_eq!(
+		identity.withdrawn_restorations.len(),
+		WITHDRAWN_RESTORATIONS
+	);
+	for id in 1..=others {
+		assert_eq!(
+			identity.restore(Uuid::from_u128(id)),
+			Err(AccountError::RestorationWithdrawn)
+		);
+	}
+	assert_eq!(identity.status, IdentityStatus::Disabled);
+	assert_eq!(identity.restore(Uuid::from_u128(others + 1)), Ok(true));
 }
 
 // Protects source and historical Account provenance even after login unlinking.

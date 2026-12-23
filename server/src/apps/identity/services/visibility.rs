@@ -19,28 +19,6 @@ impl NativeAccess {
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn run_for_interaction(&mut self, id: Uuid) -> Result<domain::Run> {
-		let mark = self.access.call_mark();
-		let result = aidash_application::authorization::threads::run_for_interaction(
-			&mut crate::bootstrap::native_run_visibility_scope(self),
-			id,
-		)
-		.await
-		.map_err(Into::into);
-		result.map_err(|error| self.access.named_since(mark, error))
-	}
-
-	pub(crate) async fn human_resource(
-		&mut self,
-		request: &domain::HumanRequest,
-	) -> Result<Resource> {
-		aidash_application::authorization::visibility::resources::human_resource(
-			&mut crate::bootstrap::native_run_visibility_scope(self),
-			request,
-		)
-		.await
-		.map_err(Into::into)
-	}
 
 	pub(crate) async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		aidash_application::authorization::threads::resource(
@@ -83,7 +61,19 @@ impl NativeAccess {
 		.map_err(Into::into)
 	}
 
+	pub(crate) async fn person_visible_task(&mut self, task: &domain::Task) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_task(
+			&mut crate::bootstrap::native_run_visibility_scope(self),
+			task,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn task_visible(&mut self, task: &domain::Task) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return self.person_visible_task(task).await;
+		}
 		aidash_application::authorization::visibility::resources::task_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			task,
@@ -92,7 +82,22 @@ impl NativeAccess {
 		.map_err(Into::into)
 	}
 
+	pub(crate) async fn person_visible_message(
+		&mut self,
+		message: &domain::Message,
+	) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_message(
+			&mut crate::bootstrap::native_run_visibility_scope(self),
+			message,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn message_visible(&mut self, message: &domain::Message) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return self.person_visible_message(message).await;
+		}
 		aidash_application::authorization::visibility::resources::message_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			message,
@@ -107,6 +112,9 @@ impl NativeAccess {
 		kind: &str,
 		id: Uuid,
 	) -> Result<bool> {
+		if self.access.walking_run.or(self.access.read_run).is_some() {
+			return Ok(true);
+		}
 		aidash_application::authorization::visibility::provenance::local_output_visible(
 			&mut crate::bootstrap::native_run_visibility_scope(self),
 			thread,
@@ -133,11 +141,13 @@ impl NativeAccess {
 		let Some(_visit) = self.access.checking_reads.enter(key) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self
 			.access
 			.begin_read_walk(DecisionOwner::Run(run), outermost);
 		let result = self.run_reads_visible_in(run).await;
 		// A `false` reached while a Node did not answer is not a verdict (#751).
+		let result = self.access.end_read_walk(walk, result).await;
 		let unconfirmed = matches!(result, Ok(false)) && !self.access.unavailable_peers.is_empty();
 		match result {
 			Ok(_) if unconfirmed && outermost => self.access.read_verdicts.abandon(),
@@ -149,7 +159,7 @@ impl NativeAccess {
 			Err(_) if outermost => self.access.read_verdicts.abandon(),
 			Err(_) => {}
 		}
-		self.access.end_read_walk(walk, result).await
+		result
 	}
 
 	async fn run_reads_visible_in(&mut self, run: Uuid) -> Result<bool> {

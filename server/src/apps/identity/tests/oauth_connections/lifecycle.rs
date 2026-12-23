@@ -652,8 +652,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	};
 
 	// Not connected yet: the call is refused before anything is sent.
-	let refused = tool
-		.invoke(&context, json!({"q":"a"}), "before-consent")
+	let refused =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"a"}), "before-consent")
+					.await
+			},
+		))
 		.await;
 	assert!(
 		matches!(
@@ -666,8 +672,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	assert!(calls(&t).is_empty());
 
 	t.connect().await;
-	let called = tool
-		.invoke(&context, json!({"q":"a"}), "current-token")
+	let called =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"a"}), "current-token")
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(called["content"][0]["text"], "connected call");
@@ -675,9 +687,15 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 
 	// An expired token is refreshed at dispatch, once, before the call.
 	t.expire().await;
-	tool.invoke(&context, json!({"q":"b"}), "refreshed-token")
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tool.invoke(outside, &context, json!({"q":"b"}), "refreshed-token")
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let refreshes: Vec<_> = t
 		.forms("/token")
 		.into_iter()
@@ -690,8 +708,14 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 
 	// The server wants more scope: a typed cause naming what to consent to.
 	t.state.lock().unwrap().narrow = Some("oauth-access-2-canary".into());
-	let narrow = tool
-		.invoke(&context, json!({"q":"c"}), "narrow-token")
+	let narrow =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"c"}), "narrow-token")
+					.await
+			},
+		))
 		.await;
 	assert!(
 		matches!(
@@ -706,7 +730,15 @@ async fn dispatch_refreshes_expired_tokens_and_types_scope_and_grant_refusals(
 	t.state.lock().unwrap().refresh = None;
 	t.expire().await;
 	let sent = t.issuer.calls_to("/mcp").count();
-	let ended = tool.invoke(&context, json!({"q":"d"}), "ended-grant").await;
+	let ended =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({"q":"d"}), "ended-grant")
+					.await
+			},
+		))
+		.await;
 	assert!(
 		matches!(
 			&ended,

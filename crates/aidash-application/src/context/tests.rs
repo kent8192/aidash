@@ -15,48 +15,23 @@ fn tool(id: &str, result: &str) -> ContextEvent {
 		json!({"kind":"tool","call":{"id":id,"name":"read","arguments":{"path":id}},"result":result}),
 	)
 }
-#[rstest::rstest]
-fn request_check_reserves_completion_tokens() {
-	let request = provider::ModelRequest {
-		provider_tools: vec![],
-		instructions: String::new(),
-		context: json!({}).into(),
-		tools: vec![],
-		max_output_tokens: 4096,
-		response_format: None,
-		media_anchors: Default::default(),
-		content_parts: vec![],
-		cache_scope: None,
-		cache_breakpoints: false,
-		tool_choice_none: false,
-		in_history_exposure: false,
-		routing_run: None,
-		disable_provider_transforms: false,
-		input_format: Default::default(),
-		estimate: Default::default(),
-	};
-	assert!(check_request(2000, &request).is_err());
-}
 
 #[rstest::rstest]
-fn request_check_reserves_the_registered_model_maximum_with_input_and_framing() {
+fn ordinary_run_request_omits_output_cap() {
 	let budget = RequestBudget {
 		input_format: Default::default(),
 		window: 1_048_576,
 		instructions: "",
 		tools: &[],
-		reply_room: 65_536,
+
 		projection: &PROJECTION,
-		estimate: Default::default(),
 	};
 	let request = budget.request(&Context::default(), &json!({}));
-	assert_eq!(request.max_output_tokens, 65_536);
-	assert!(check_request(66_000, &request).is_err());
-	assert!(check_request(67_000, &request).is_ok());
+	assert_eq!(request.max_output_tokens, None);
 }
 
 #[test]
-fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
+fn a_soft_target_does_not_block_when_the_projection_cannot_shrink() {
 	let context = journaled(vec![tool("first", "result"), tool("second", "result")]);
 	let pinned = json!({});
 	let policy = Effective::of(None);
@@ -64,12 +39,12 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 		window: 32768,
 		instructions: "",
 		tools: &[],
-		reply_room: 8192,
+
 		projection: &PROJECTION,
-		estimate: Default::default(),
+
 		input_format: Default::default(),
 	};
-	let fixed = budget.request(&context, &pinned).estimated_total_tokens();
+	let fixed = budget.request(&context, &pinned).projection_bytes();
 	let padding = "x".repeat(budget.window - fixed);
 	budget.instructions = &padding;
 	let fitting = Fitting {
@@ -90,7 +65,7 @@ fn compaction_starts_when_remaining_input_space_crosses_the_reply_room() {
 		policy: &policy,
 	};
 	assert!(!fitting.fits(&context));
-	assert!(!matches!(
+	assert!(matches!(
 		compact(&context, &fitting, fitting.budget.window, 1),
 		Ok(Compaction::Fits)
 	));
@@ -125,14 +100,13 @@ fn tool_event_growth_matches_the_complete_request_delta() {
 		window: usize::MAX,
 		instructions: "instructions with newline\n",
 		tools: &tools,
-		reply_room: 2048,
+
 		projection: &PROJECTION,
-		estimate: Default::default(),
 	};
 	let delta = budget
 		.request(&after, &pinned)
-		.estimated_total_tokens()
-		.saturating_sub(budget.request(&context, &pinned).estimated_total_tokens());
+		.projection_bytes()
+		.saturating_sub(budget.request(&context, &pinned).projection_bytes());
 	assert!(tool_event_growth(&context, &event) >= delta);
 }
 
@@ -153,21 +127,17 @@ async fn fitting_and_final_checks_share_escaped_input_tools_and_output_budget() 
 			window: usize::MAX,
 			instructions: text,
 			tools: &tools,
-			reply_room: 4096,
+
 			projection: &PROJECTION,
-			estimate: Default::default(),
 		};
 		let request = budget.request(&context, &pinned);
-		budget.window = request.estimated_total_tokens();
+		budget.window = request.projection_bytes();
 		prune_only(&mut context, &budget, &pinned).await.unwrap();
-		check_request(budget.window, &budget.request(&context, &pinned)).unwrap();
+		assert!(budget.request(&context, &pinned).projection_bytes() <= budget.window);
 		let before = json!(context);
 		budget.window -= 1;
-		assert!(check_request(budget.window, &request).is_err());
-		assert!(matches!(
-			prune_only(&mut context, &budget, &pinned).await,
-			Err(Error::Context(recovery::Failure::ContextUnreducible))
-		));
+		assert!(request.projection_bytes() > budget.window);
+		prune_only(&mut context, &budget, &pinned).await.unwrap();
 		assert_eq!(json!(context), before);
 	}
 }
@@ -202,29 +172,25 @@ fn registration_and_execution_share_the_context_reserve_at_its_boundary(
 ) {
 	let instructions = "Use the private reference documents.";
 	let specifications = vec![];
-	let output = 4096;
 	let private_context = json!({"reference_documents":"private \"quoted\" reference"});
 	let request = RequestBudget {
 		input_format,
 		window: 0,
 		instructions,
 		tools: &specifications,
-		reply_room: output,
+
 		projection: &PROJECTION,
-		estimate: Default::default(),
 	};
 	let window = request
 		.request(&Context::default(), &private_context)
-		.estimated_total_tokens();
+		.projection_bytes();
 	let registration_budget = request_context_budget(
 		window,
-		output,
 		instructions,
 		&specifications,
 		&private_context,
 		&PROJECTION,
 		input_format,
-		Default::default(),
 	)
 	.unwrap();
 	let execution_budget =
@@ -234,15 +200,13 @@ fn registration_and_execution_share_the_context_reserve_at_its_boundary(
 	assert!(
 		request_context_budget(
 			window - 1,
-			output,
 			instructions,
 			&specifications,
 			&private_context,
 			&PROJECTION,
 			input_format,
-			Default::default(),
 		)
-		.is_err()
+		.unwrap() == 0
 	);
 }
 
@@ -311,9 +275,6 @@ fn append_journaled(context: &mut Context, events: impl IntoIterator<Item = Cont
 		context.push(event);
 	}
 }
-fn check_request(window: usize, request: &provider::ModelRequest) -> aidash_domain::Result<()> {
-	request.ensure_fits(window)
-}
 
 fn recovery_policy(summary: bool) -> policy::Effective {
 	let mut value = json!({"version":"context-recovery/1"});
@@ -367,7 +328,7 @@ impl Scenario {
 			.retain(|entry| !json!(entry.event).to_string().contains("old-"));
 		let window = Self::budget(usize::MAX)
 			.request(&retained, &pinned)
-			.estimated_total_tokens()
+			.projection_bytes()
 			+ 2_000;
 		Self { pinned, window }
 	}
@@ -377,9 +338,8 @@ impl Scenario {
 			window,
 			instructions: "Work on the task",
 			tools: &[],
-			reply_room: 256,
+
 			projection: &PROJECTION,
-			estimate: Default::default(),
 		}
 	}
 	async fn plan(&self, context: &mut Context, policy: &policy::Effective) -> Result<Compaction> {
@@ -407,7 +367,7 @@ impl Scenario {
 			pinned: &self.pinned,
 			policy,
 		};
-		summary_candidate(plan, text, Default::default(), summarizer(), 1024, &fitting)
+		summary_candidate(plan, text, Default::default(), summarizer(), &fitting)
 	}
 }
 
@@ -421,7 +381,7 @@ fn needs_summary(compaction: Compaction) -> SummaryPlan {
 #[test]
 fn repeated_journal_reads_request_a_summary_even_when_request_fits() {
 	let mut context = journaled(vec![
-		tool("original", "saved evidence"),
+		tool("original", &"saved evidence".repeat(300)),
 		tool("later", "later"),
 	]);
 	context.journal.inferred_through = context.journal.head;
@@ -448,15 +408,8 @@ fn repeated_journal_reads_request_a_summary_even_when_request_fits() {
 	assert!(plan.absorbed.iter().any(|entry| entry.seq == 1));
 	let draft =
 		json!({"retained":[],"labels":[],"prose":"The original was read repeatedly."}).to_string();
-	let (adopted, _) = summary_candidate(
-		&plan,
-		&draft,
-		Default::default(),
-		summarizer(),
-		1024,
-		&fitting,
-	)
-	.unwrap();
+	let (adopted, _) =
+		summary_candidate(&plan, &draft, Default::default(), summarizer(), &fitting).unwrap();
 	assert!(!adopted.offload_reads.summary_pending);
 }
 
@@ -469,7 +422,7 @@ async fn summary_merges_old_history_and_refuses_a_dropped_previous_item() {
 	let saved = json!(context);
 	let plan = needs_summary(scenario.plan(&mut context, &policy).await.unwrap());
 	assert_eq!(json!(context), saved);
-	let request = summary_request(&plan, &scenario.pinned, 1024);
+	let request = summary_request(&plan, &scenario.pinned);
 	assert!(request.tools.is_empty());
 	assert!(
 		!json!(request.context)
@@ -555,13 +508,13 @@ async fn invalid_summaries_are_rejected_and_reductions_can_continue() {
 		.adopt(&plan, &summary_text(&["c1"], &[], &[]), &policy)
 		.unwrap();
 	assert!(after > tight.window);
-	assert!(after < plan.before_tokens);
+	assert!(after < plan.before_bytes);
 	assert!(partial.execution_summary.is_some());
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn unreducible_context_pauses_when_no_events_can_be_summarized() {
+async fn a_request_without_candidates_proceeds_to_inference() {
 	let policy = policy::Effective::of(None);
 	let context = Context::default();
 	let budget = Scenario::budget(256);
@@ -573,7 +526,7 @@ async fn unreducible_context_pauses_when_no_events_can_be_summarized() {
 	};
 	assert!(matches!(
 		super::compact(&context, &fitting, fitting.budget.window, 0),
-		Err(Error::Context(recovery::Failure::ContextUnreducible))
+		Ok(Compaction::Fits)
 	));
 }
 
@@ -680,15 +633,11 @@ fn an_oversized_rehydrated_original_goes_back_to_its_marker_so_the_summary_fits(
 		pruned: context.clone(),
 		absorbed: context.history[..4].to_vec(),
 		people: vec![],
-		before_tokens: usize::MAX,
+		before_bytes: usize::MAX,
 	};
 	let pinned = json!({"task":{"description":"Work"}});
 	let window = 8_000;
-	assert!(
-		summary_request(&plan, &pinned, 512)
-			.ensure_fits(window)
-			.is_err()
-	);
+	assert!(summary_request(&plan, &pinned).projection_bytes() > window);
 
 	// Act
 	assert!(offload_largest_absorbed(&mut plan.absorbed, 0));
@@ -703,11 +652,7 @@ fn an_oversized_rehydrated_original_goes_back_to_its_marker_so_the_summary_fits(
 		&plan.absorbed[3].event,
 		ContextEvent::Tool { result, .. } if result == "ok"
 	));
-	assert!(
-		summary_request(&plan, &pinned, 512)
-			.ensure_fits(window)
-			.is_ok()
-	);
+	assert!(summary_request(&plan, &pinned).projection_bytes() <= window);
 	assert!(!offload_largest_absorbed(&mut plan.absorbed[2..], 0));
 	let policy = recovery_policy(true);
 	let budget = Scenario::budget(window);
@@ -717,15 +662,8 @@ fn an_oversized_rehydrated_original_goes_back_to_its_marker_so_the_summary_fits(
 		policy: &policy,
 	};
 	let draft = json!({"retained":[],"labels":[],"prose":"read the huge file"}).to_string();
-	let (adopted, _) = summary_candidate(
-		&plan,
-		&draft,
-		Default::default(),
-		summarizer(),
-		512,
-		&fitting,
-	)
-	.unwrap();
+	let (adopted, _) =
+		summary_candidate(&plan, &draft, Default::default(), summarizer(), &fitting).unwrap();
 	let summary = adopted.execution_summary.unwrap();
 	assert!(
 		summary

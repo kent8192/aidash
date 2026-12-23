@@ -138,7 +138,6 @@ pub struct Effective {
 	pub version: &'static str,
 	pub preserve_recent: usize,
 	pub overflow_retries: u8,
-	pub overflow_shrink_permille: u16,
 	pub offload_target_permille: u16,
 	pub protected_tail_permille: u16,
 	pub reread_immunity_steps: u32,
@@ -161,7 +160,6 @@ impl Effective {
 				version: RECOVERY_V1,
 				preserve_recent: MIN_PRESERVE_RECENT,
 				overflow_retries: overflow_retries(),
-				overflow_shrink_permille: (overflow_shrink() * 1000.0) as u16,
 				offload_target_permille: (offload_target() * 1000.0) as u16,
 				protected_tail_permille: (protected_tail_fraction() * 1000.0) as u16,
 				reread_immunity_steps: reread_immunity_steps(),
@@ -172,7 +170,7 @@ impl Effective {
 			Some(ContextPolicy::RecoveryV1 {
 				preserve_recent,
 				overflow_retries,
-				overflow_shrink,
+				overflow_shrink: _,
 				offload_target,
 				protected_tail_fraction,
 				reread_immunity_steps,
@@ -182,7 +180,6 @@ impl Effective {
 				version: RECOVERY_V1,
 				preserve_recent: *preserve_recent,
 				overflow_retries: *overflow_retries,
-				overflow_shrink_permille: (overflow_shrink * 1000.0).round() as u16,
 				offload_target_permille: (offload_target * 1000.0).round() as u16,
 				protected_tail_permille: (protected_tail_fraction * 1000.0).round() as u16,
 				reread_immunity_steps: *reread_immunity_steps,
@@ -214,7 +211,6 @@ mod tests {
 		let effective = Effective::of(Some(&policy));
 		assert_eq!(effective.preserve_recent, 6);
 		assert_eq!(effective.overflow_retries, 2);
-		assert_eq!(effective.overflow_shrink_permille, 750);
 		assert!(effective.summary.is_some());
 		assert_eq!(effective.offload_target_permille, 700);
 		for invalid in [

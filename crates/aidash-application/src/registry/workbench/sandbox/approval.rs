@@ -8,7 +8,7 @@ use crate::{
 	Error, Result,
 	ports::registry::workbench::sandbox::{
 		Approver, SandboxRepository, SandboxScope, dispatch::RealDispatchRepository,
-		execution::TestApproval,
+		dispatch::with_real, execution::TestApproval, with_sandbox,
 	},
 };
 use aidash_domain::{
@@ -118,7 +118,7 @@ async fn judge(scope: &mut dyn SandboxScope, id: Uuid, approval: &TestApproval) 
 async fn may_test(scope: &mut dyn SandboxScope, draft: &Draft) -> Result<bool> {
 	match scope.authorize_draft(draft, "agent_draft.test", true).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -127,7 +127,7 @@ async fn may_test(scope: &mut dyn SandboxScope, draft: &Draft) -> Result<bool> {
 fn refused<T>(result: Result<T>) -> Result<Option<T>> {
 	match result {
 		Ok(value) => Ok(Some(value)),
-		Err(Error::Forbidden | Error::Unauthorized) => Ok(None),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
@@ -136,62 +136,74 @@ fn refused<T>(result: Result<T>) -> Result<Option<T>> {
 /// dispatch, which rechecks it. No answer ever grants a Run.
 pub async fn ask(
 	repository: &dyn RealDispatchRepository,
+	outside: &mut crate::OutsideTx,
 	id: Uuid,
 	approval: &TestApproval,
 ) -> Result<bool> {
 	let request = Uuid::now_v7();
+	if let Some(done) = with_real(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let Some(judged) = refused(judge(scope, id, approval).await)? else {
+				return Ok(Some(false));
+			};
+			if judged.session.status != "running" {
+				return Ok(Some(false));
+			}
+			match judged.standing {
+				Standing::Allowed => return Ok(Some(true)),
+				Standing::Refused => return Ok(Some(false)),
+				Standing::Askable => {}
+			}
+			let draft = scope.draft(judged.session.draft_id, false).await?;
+			if !may_test(scope, &draft).await? {
+				return Ok(Some(false));
+			}
+			let mut scenario = judged.session.scenario;
+			scenario["pending_approval"] = json!({"id":request,"call":approval.call,"resource":approval.resource,"action":approval.action,"state":"pending"});
+			scope.write_scenario(id, scenario).await?;
+			Ok(None)
+		})
+	})
+	.await?
 	{
-		let mut scope = repository.begin_real().await?;
-		let Some(judged) = refused(judge(scope.as_mut(), id, approval).await)? else {
-			return Ok(false);
-		};
-		if judged.session.status != "running" {
-			return Ok(false);
-		}
-		match judged.standing {
-			Standing::Allowed => return Ok(true),
-			Standing::Refused => return Ok(false),
-			Standing::Askable => {}
-		}
-		let draft = scope.draft(judged.session.draft_id, false).await?;
-		if !may_test(scope.as_mut(), &draft).await? {
-			return Ok(false);
-		}
-		let mut scenario = judged.session.scenario;
-		scenario["pending_approval"] = json!({"id":request,"call":approval.call,"resource":approval.resource,"action":approval.action,"state":"pending"});
-		scope.write_scenario(id, scenario).await?;
-		scope.commit().await?;
+		return Ok(done);
 	}
 	loop {
 		tokio::time::sleep(POLL).await;
-		let mut scope = repository.begin_real().await?;
-		let Some(judged) = refused(judge(scope.as_mut(), id, approval).await)? else {
-			return Ok(false);
-		};
-		let pending = &judged.session.scenario["pending_approval"];
-		if judged.session.status != "running"
-			|| pending["id"] != json!(request)
-			|| pending["state"] == "deny"
+		if let Some(done) = with_real(repository, outside, |scope, _within| {
+			Box::pin(async move {
+				let Some(judged) = refused(judge(scope, id, approval).await)? else {
+					return Ok(Some(false));
+				};
+				let pending = &judged.session.scenario["pending_approval"];
+				if judged.session.status != "running"
+					|| pending["id"] != json!(request)
+					|| pending["state"] == "deny"
+				{
+					return Ok(Some(false));
+				}
+				// A change of policy settles the request before any answer does.
+				let settled = match judged.standing {
+					Standing::Askable => None,
+					Standing::Allowed => Some("superseded"),
+					Standing::Refused => Some("refused"),
+				};
+				if let Some(state) = settled {
+					let mut scenario = judged.session.scenario;
+					scenario["pending_approval"]["state"] = json!(state);
+					scope.write_scenario(id, scenario).await?;
+					return Ok(Some(judged.standing == Standing::Allowed));
+				}
+				match pending["state"].as_str() {
+					Some("pending") => Ok(None),
+					Some("allow_once") => Ok(Some(true)),
+					_ => Ok(Some(false)),
+				}
+			})
+		})
+		.await?
 		{
-			return Ok(false);
-		}
-		// A change of policy settles the request before any answer does.
-		let settled = match judged.standing {
-			Standing::Askable => None,
-			Standing::Allowed => Some("superseded"),
-			Standing::Refused => Some("refused"),
-		};
-		if let Some(state) = settled {
-			let mut scenario = judged.session.scenario;
-			scenario["pending_approval"]["state"] = json!(state);
-			scope.write_scenario(id, scenario).await?;
-			scope.commit().await?;
-			return Ok(judged.standing == Standing::Allowed);
-		}
-		match pending["state"].as_str() {
-			Some("pending") => scope.commit().await?,
-			Some("allow_once") => return Ok(true),
-			_ => return Ok(false),
+			return Ok(done);
 		}
 	}
 }
@@ -230,39 +242,43 @@ pub async fn recheck(
 /// The starter answers the request `approval_id` of session `id`.
 pub async fn answer(
 	repository: &dyn SandboxRepository,
+	outside: &mut crate::OutsideTx,
 	id: Uuid,
 	approval_id: Uuid,
 	choice: Choice,
 ) -> Result<TestSession> {
-	let mut scope = repository.begin().await?;
-	let bundle = scope.approval_policy().await?;
-	let session = scope.session(id, true).await?;
-	let pending = &session.scenario["pending_approval"];
-	if session.status != "running"
-		|| pending["id"] != json!(approval_id)
-		|| pending["state"] != "pending"
-	{
-		return Err(Error::Forbidden);
-	}
-	let approval = requested(pending).ok_or(Error::Forbidden)?;
-	let askable = standing(
-		&bundle,
-		scope.approver().as_ref(),
-		&session,
-		&approval,
-		scope.outbound_admitted(&approval.resource.id),
-	) == Standing::Askable;
-	let draft = scope.draft(session.draft_id, false).await?;
-	if !askable || !may_test(scope.as_mut(), &draft).await? {
-		return Err(Error::Forbidden);
-	}
-	let mut scenario = session.scenario;
-	scenario["pending_approval"]["state"] = json!(match choice {
-		Choice::AllowOnce => "allow_once",
-		Choice::Deny => "deny",
-	});
-	let mut result = scope.write_scenario(id, scenario).await?;
-	scope.commit().await?;
+	let mut result = with_sandbox(repository, outside, |scope, _within| {
+		Box::pin(async move {
+			let bundle = scope.approval_policy().await?;
+			let session = scope.session(id, true).await?;
+			let pending = &session.scenario["pending_approval"];
+			if session.status != "running"
+				|| pending["id"] != json!(approval_id)
+				|| pending["state"] != "pending"
+			{
+				return Err(Error::Forbidden);
+			}
+			let approval = requested(pending).ok_or(Error::Forbidden)?;
+			let askable = standing(
+				&bundle,
+				scope.approver().as_ref(),
+				&session,
+				&approval,
+				scope.outbound_admitted(&approval.resource.id),
+			) == Standing::Askable;
+			let draft = scope.draft(session.draft_id, false).await?;
+			if !askable || !may_test(scope, &draft).await? {
+				return Err(Error::Forbidden);
+			}
+			let mut scenario = session.scenario;
+			scenario["pending_approval"]["state"] = json!(match choice {
+				Choice::AllowOnce => "allow_once",
+				Choice::Deny => "deny",
+			});
+			scope.write_scenario(id, scenario).await
+		})
+	})
+	.await?;
 	conceal(&mut result);
 	Ok(result)
 }

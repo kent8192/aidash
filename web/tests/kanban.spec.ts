@@ -27,6 +27,18 @@ const card = (
   requester: "Alice",
   open_questions: 2,
   open_approvals: 1,
+  interventions:
+    column === "doing"
+      ? [
+          {
+            intervention_id: "cba3193b-2dc8-458c-8493-e46bb3dadc80",
+            kind: "context_unreducible",
+            origin: "system",
+            protection: "none",
+            resolvers: ["run_control", "conductor"],
+          },
+        ]
+      : [],
   tasks_by_status: { RUNNING: 3 },
   last_changed_at: "2026-09-22T10:00:00Z",
   closed_at: null,
@@ -56,7 +68,10 @@ test("five named columns show Card facts and page independently", async ({
             }
           : {
               cards: [
-                card(16, "Released", "ended", "completed"),
+                {
+                  ...card(16, "Released", "ended", "completed"),
+                  has_tainted_deliverables: true,
+                },
                 card(13, "Stopped", "ended", "cancelled"),
               ],
               next_cursor: 13,
@@ -82,6 +97,7 @@ test("five named columns show Card facts and page independently", async ({
     "Requester · Alice",
     "Open questions · 2",
     "Open approvals · 1",
+    "Open interventions · 1",
     "Running 3",
   ])
     await expect(doing).toContainText(text);
@@ -92,6 +108,12 @@ test("five named columns show Card facts and page independently", async ({
   const ended = page.getByRole("region", { name: "Ended" });
   await expect(ended.getByText("Completed", { exact: true })).toBeVisible();
   await expect(ended.getByText("Cancelled", { exact: true })).toBeVisible();
+  await expect(
+    ended.getByRole("listitem").filter({ hasText: "Released" }),
+  ).toContainText("Has a result that needs correction");
+  await expect(
+    ended.getByRole("listitem").filter({ hasText: "Stopped" }),
+  ).not.toContainText("Has a result that needs correction");
   await doing.getByRole("button", { name: "Load more cards" }).click();
   await expect(doing).toContainText("Second page");
   await ended.getByRole("button", { name: "Load more cards" }).click();

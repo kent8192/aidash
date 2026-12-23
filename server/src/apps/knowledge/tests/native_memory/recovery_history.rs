@@ -120,16 +120,15 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 	let owner = aidash_domain::qualified_agent(&home, "a", "1.0.0");
 	authorization.replace("acme", 1, serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent","node":&home.node}},"policies":[{"id":"backup-proof","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(), "deployment_administrator").await.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&home.node,
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
@@ -163,14 +162,19 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 	.await
 	.unwrap();
 	let job = read_only_job(&store, database.recovery_directory.path()).await;
-	let receipt = management::protection::backup_all(
-		&job,
-		database.recovery_directory.path(),
-		Arc::new(Objects::default()),
-		Default::default(),
-	)
-	.await
-	.unwrap();
+	let receipt =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management::protection::backup_all(
+				outside,
+				&job,
+				database.recovery_directory.path(),
+				Arc::new(Objects::default()),
+				Default::default(),
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		receipt.complete,
 		"Subject-origin authority checks must not require audit writes under the read-only Job login"

@@ -20,7 +20,13 @@ struct Retirement {
 }
 #[async_trait]
 impl plans::Repository for Retirement {
-	async fn begin(&self, _: &Owner) -> aidash_application::Result<Box<dyn plans::Scope>> {
+	async fn read_snapshot(&self, _: &Owner) -> aidash_application::Result<plans::Snapshot> {
+		unreachable!()
+	}
+	async fn settled_row(
+		&self,
+		_: &Owner,
+	) -> aidash_application::Result<Option<aidash_domain::plan_connections::PlanConnection>> {
 		unreachable!()
 	}
 	async fn owner_of(&self, _: Uuid) -> aidash_application::Result<Option<Owner>> {
@@ -40,6 +46,153 @@ impl plans::Repository for Retirement {
 			.await
 			.map_err(aidash_application::Error::from)?;
 		Ok(vec![])
+	}
+	async fn insert_registered(
+		&self,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: Uuid,
+		_: bool,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn save_reconnected(
+		&self,
+		_: &Owner,
+		_: Uuid,
+		_: i64,
+		_: i64,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn save_state(
+		&self,
+		_: &Owner,
+		_: i64,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn acquire_refresh_claim(
+		&self,
+		_: &Owner,
+		_: aidash_domain::plan_connections::Pin,
+		_: i64,
+		_: chrono::Duration,
+	) -> aidash_application::Result<plans::ClaimOutcome> {
+		unreachable!()
+	}
+	async fn mark_refresh_dispatched(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+		_: &str,
+		_: chrono::Duration,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn commit_refreshed(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+		_: &str,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<plans::CommitRefreshOutcome> {
+		unreachable!()
+	}
+	async fn commit_recovered(
+		&self,
+		_: &Owner,
+		_: i64,
+		_: Option<i64>,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn mark_refresh_uncertain(
+		&self,
+		_: &Owner,
+		_: Option<plans::RefreshClaim>,
+		_: i64,
+		_: Option<i64>,
+		_: Option<String>,
+		_: Option<plans::StateUpdate>,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn release_refresh_claim(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+		_: Option<String>,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn release_undispatched_expired_claim(
+		&self,
+		_: &Owner,
+		_: i64,
+		_: i64,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn finish_discard(
+		&self,
+		_: &Owner,
+		_: Option<plans::RefreshClaim>,
+		_: i64,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<bool> {
+		unreachable!()
+	}
+	async fn begin_disconnect(
+		&self,
+		_: &Owner,
+		_: i64,
+	) -> aidash_application::Result<Option<plans::Ending>> {
+		unreachable!()
+	}
+	async fn begin_retire(
+		&self,
+		_: &Owner,
+		_: bool,
+	) -> aidash_application::Result<Option<plans::Ending>> {
+		unreachable!()
+	}
+	async fn extend_ending(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+	) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn release_ending(
+		&self,
+		_: &Owner,
+		_: plans::RefreshClaim,
+	) -> aidash_application::Result<()> {
+		unreachable!()
+	}
+	async fn finish_disconnect(
+		&self,
+		_: &aidash_domain::plan_connections::PlanConnection,
+		_: bool,
+		_: &'static str,
+		_: &str,
+	) -> aidash_application::Result<()> {
+		unreachable!()
 	}
 }
 // No connection exists in this scenario. Any use of tokens/provider I/O would

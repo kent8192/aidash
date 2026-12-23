@@ -444,6 +444,10 @@ export type LimitEditor = {
     limit: { max_concurrency: number; why_limit: string } | null,
     expected_revision: number,
   ) => void;
+  /// Each held queue's Breaker Hold. A person resumes or closes it beside the
+  /// limit (#1849).
+  holds: Record<string, import("./api").BreakerHold>;
+  breaker: (queue: string, action: "resume" | "close") => void;
 };
 function QueueLimitFields({
   queue,
@@ -456,6 +460,7 @@ function QueueLimitFields({
 }) {
   const { t } = useI18n();
   const current = editor.limits.find((limit) => limit.queue === queue);
+  const hold = editor.holds[queue];
   return (
     <>
       <p className="text-xs text-muted-foreground">{t("topLimitPersonOnly")}</p>
@@ -501,6 +506,45 @@ function QueueLimitFields({
         <p className="text-xs text-muted-foreground">
           {t("topLimitSetBy")} {current.updated_by}
         </p>
+      )}
+      {hold && (
+        <div
+          role="group"
+          aria-label={t("wqBreakerHold")}
+          className="space-y-1 rounded border border-destructive p-2 text-xs"
+        >
+          <p className="text-destructive">{hold.reason}</p>
+          <p>
+            {t("wqBreakerHeldItems")}: {hold.failed_items.join(", ")}
+          </p>
+          <p>
+            {hold.person_required
+              ? t("wqBreakerPersonRequired")
+              : t("wqBreakerConductorResumes").replace(
+                  "{count}",
+                  String(hold.conductor_resumes_left),
+                )}
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              className="rounded border px-2 py-0.5"
+              onClick={() => editor.breaker(queue, "resume")}
+            >
+              {t("wqBreakerResume")}
+            </button>
+            <button
+              type="button"
+              className="rounded border px-2 py-0.5 text-destructive"
+              onClick={() => {
+                if (window.confirm(t("wqBreakerCloseConfirm")))
+                  editor.breaker(queue, "close");
+              }}
+            >
+              {t("wqBreakerClose")}
+            </button>
+          </div>
+        </div>
       )}
     </>
   );
