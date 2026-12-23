@@ -1804,6 +1804,12 @@ impl ReceiptRefusal {
 	}
 }
 
+impl fmt::Display for PodEnd {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(&self.row().text)
+	}
+}
+
 impl Explain for PodEnd {
 	fn explain(&self) -> Explanation {
 		explanation(self.row())

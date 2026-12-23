@@ -236,6 +236,41 @@ pub(crate) async fn cache(
 	.await
 	.map_err(Into::into)
 }
+/// Keep the result of a copy into `run`'s Scratch Space under `key`.
+pub(crate) async fn cache_written(
+	access: &mut Access,
+	key: Uuid,
+	digest: &str,
+	run: Uuid,
+	result: &Value,
+) -> Result<()> {
+	cache(
+		access,
+		key,
+		digest,
+		&serde_json::json!({"run": run, "result": result}),
+	)
+	.await
+}
+/// What [`cache_written`] kept, for a call admitted with the same `digest`.
+pub(crate) async fn cached_written(
+	access: &mut Access,
+	key: Uuid,
+	digest: &str,
+) -> Result<Option<Value>> {
+	Ok(cached(access, key, digest)
+		.await?
+		.map(|mut record| record["result"].take()))
+}
+/// What an earlier attempt of `run`'s copy kept under `key`. A retry answers it before any
+/// check can refuse, since a refusal would say that nothing was written (ADR 0258). The caller
+/// still matches the source the result names against the one asked for.
+pub(crate) async fn written(access: &mut Access, key: Uuid, run: Uuid) -> Result<Option<Value>> {
+	let record = crate::apps::execution::repositories::sessions::recorded(access, key).await?;
+	Ok(record
+		.filter(|record| record["run"] == serde_json::json!(run))
+		.map(|mut record| record["result"].take()))
+}
 #[cfg(test)]
 fn received_scope_matches(subjects: &[String], owner: &str, agent: &str) -> bool {
 	aidash_domain::capabilities::sessions::received_scope_matches(subjects, owner, agent)

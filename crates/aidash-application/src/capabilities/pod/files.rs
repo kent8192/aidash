@@ -770,31 +770,41 @@ pub async fn write(
 			final_chunk: end == bytes.len(),
 			mode,
 		};
-		let (answered, otherwise): (_, fn(ExecutionPodError) -> Error) =
-			match context.runtime.file_write(outside, &request).await {
-				// Neither refusal ran anything, so the chunk is sent once more.
-				Err(error) if unavailable(&error) || stale(&error) => {
-					ensure(outside, context).await.map_err(retried_error)?;
-					(
-						context.runtime.file_write(outside, &request).await,
-						retried_error,
-					)
-				}
-				result => (result, tool_error),
-			};
-		let written = match answered {
-			Ok(written) => written,
-			Err(error) => {
-				return match write_end(&error) {
-					Some(end) => Ok(Written::Unfinished(end)),
-					None => Err(otherwise(error)),
-				};
-			}
+		let size = match send_chunk(outside, context, &request).await? {
+			Ok(size) => size,
+			Err(end) => return Ok(Written::Unfinished(end)),
 		};
 		if end == bytes.len() {
-			return Ok(Written::Whole(written.size));
+			return Ok(Written::Whole(size));
 		}
 		offset = end;
+	}
+}
+
+/// Send one chunk of a write: the size the Runner now holds, or how the write stopped.
+async fn send_chunk(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	request: &FileWriteRequest,
+) -> Result<std::result::Result<u64, PodEnd>> {
+	let (answered, otherwise): (_, fn(ExecutionPodError) -> Error) =
+		match context.runtime.file_write(outside, request).await {
+			// Neither refusal ran anything, so the chunk is sent once more.
+			Err(error) if unavailable(&error) || stale(&error) => {
+				ensure(outside, context).await.map_err(retried_error)?;
+				(
+					context.runtime.file_write(outside, request).await,
+					retried_error,
+				)
+			}
+			result => (result, tool_error),
+		};
+	match answered {
+		Ok(written) => Ok(Ok(written.size)),
+		Err(error) => match write_end(&error) {
+			Some(end) => Ok(Err(end)),
+			None => Err(otherwise(error)),
+		},
 	}
 }
 
@@ -809,7 +819,7 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 	mut reader: R,
 	size: u64,
 	mode: Option<u32>,
-) -> Result<u64> {
+) -> Result<Written> {
 	use tokio::io::AsyncReadExt as _;
 	aidash_domain::registry::rules::validate_path(path)?;
 	let mut buffer = vec![0_u8; CHUNK_BYTES];
@@ -840,13 +850,12 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 			final_chunk,
 			mode,
 		};
-		let written = in_pod!(
-			outside,
-			context,
-			context.runtime.file_write(outside, &request)
-		)?;
+		let written = match send_chunk(outside, context, &request).await? {
+			Ok(written) => written,
+			Err(end) => return Ok(Written::Unfinished(end)),
+		};
 		if final_chunk {
-			return Ok(written.size);
+			return Ok(Written::Whole(written));
 		}
 		offset = end;
 	}

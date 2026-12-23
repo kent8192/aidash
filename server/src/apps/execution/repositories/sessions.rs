@@ -656,43 +656,7 @@ impl SessionScope for Scope<'_> {
 				)],
 			)
 			.await?;
-			let previous = {
-				let query_bind_1 = &access.identity.tenant;
-				let query_bind_2 = &access.identity.subject;
-				let query_bind_3 = key;
-				crate::database::native::query_as(
-					&Query::select()
-						.columns(["digest", "result"].map(Alias::new))
-						.from(Alias::new("core_requests"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("principal")))
-								.eq(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
-								)),
-						)
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("key"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["digest", "result"])
-				.fetch_optional(&mut **access.tx)
-				.await?
-			};
+			let previous = request(access, key).await?;
 			Ok(previous)
 		}
 		.await;
@@ -734,4 +698,36 @@ impl SessionScope for Scope<'_> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+}
+
+/// The digest and result kept under `key` for this caller.
+async fn request(access: &mut Access, key: Uuid) -> NativeResult<Option<(String, Value)>> {
+	let column = |name: &str, value| {
+		reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(name)))
+			.eq(SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![value]))
+	};
+	crate::database::native::query_as(
+		&Query::select()
+			.columns(["digest", "result"].map(Alias::new))
+			.from(Alias::new("core_requests"))
+			.and_where(column(
+				"tenant",
+				Expr::value(access.identity.tenant.to_owned()).into(),
+			))
+			.and_where(column(
+				"principal",
+				Expr::value(access.identity.subject.to_owned()).into(),
+			))
+			.and_where(column("key", Expr::value(key).into()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "result"])
+	.fetch_optional(&mut **access.tx)
+	.await
+}
+
+/// The result kept under `key`, read without the key's lock. The lock is ordered after the rows
+/// a write's admission takes, so a replay that answers before admission does not hold it.
+pub(crate) async fn recorded(access: &mut Access, key: Uuid) -> NativeResult<Option<Value>> {
+	Ok(request(access, key).await?.map(|(_, result)| result))
 }

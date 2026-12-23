@@ -188,7 +188,7 @@ fn response_text(result: &Value) -> String {
 fn unsaved_files(result: &Value) -> Option<String> {
 	let error = result["artifacts_error"].as_str()?;
 	Some(format!(
-		"The External Agent's files were not saved: {error}"
+		"The External Agent's files were not all saved: {error}"
 	))
 }
 

@@ -169,7 +169,13 @@ async fn three_phases<P: CopyPhases>(
 				Ok(answer) => cause_of(&answer),
 				Err(error) => match super::tools::refusal_of(&error) {
 					Some(refusal) => refusal,
-					None => return Err(error),
+					None => match error {
+						// Another family's refusal says that nothing ran, which is not so.
+						Error::ToolRefused(refusal) => DriveRefusal::Conflict {
+							detail: refusal.message(),
+						},
+						error => return Err(error),
+					},
 				},
 			};
 			Ok(DataRefusal::Drive(DriveRefusal::CopyUndone {
@@ -237,7 +243,7 @@ impl CopyPhases for Phases<'_> {
 	) -> Result<u64> {
 		let size = u64::try_from(admitted.entry.file.size)
 			.map_err(|_| super::tools::because(DriveReason::ObjectIntegrity))?;
-		files::write_stream(
+		let written = files::write_stream(
 			outside,
 			&admitted.pod,
 			&self.run.id.to_string(),
@@ -246,8 +252,8 @@ impl CopyPhases for Phases<'_> {
 			size,
 			None,
 		)
-		.await
-		.map_err(Error::from)
+		.await?;
+		whole(written)
 	}
 	async fn complete(&mut self, admitted: &Box<Admitted>, written: u64) -> Result<Value> {
 		finish(
@@ -302,7 +308,7 @@ async fn empty(
 	copied: &Admitted,
 	run: &Run,
 ) -> Result<u64> {
-	files::write_stream(
+	let written = files::write_stream(
 		outside,
 		&copied.pod,
 		&run.id.to_string(),
@@ -311,8 +317,17 @@ async fn empty(
 		0,
 		None,
 	)
-	.await
-	.map_err(Into::into)
+	.await?;
+	whole(written)
+}
+
+/// The size of a finished write. One that stopped midway is a conflict, which
+/// [`three_phases`] answers as a copy that was undone.
+fn whole(written: files::Written) -> Result<u64> {
+	match written {
+		files::Written::Whole(size) => Ok(size),
+		files::Written::Unfinished(end) => Err(Error::Conflict(end.to_string())),
+	}
 }
 
 /// Check the Run, the Drive read authority and the disclosure, and find an
@@ -333,6 +348,13 @@ async fn admit(
 		workspaces::repositories::scratch,
 	};
 
+	// Repeating a call with the same key returns its first result, so that record answers
+	// before any check can refuse. A key reused for another file goes on to the digest check.
+	if let Some(first) = sessions::written(access, input.idempotency_key, run.id).await?
+		&& names_source(store, &first, &input.drive)
+	{
+		return Ok(Admission::Answer(first));
+	}
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
 		return Err(super::tools::because(DriveReason::RunNotActive));
@@ -416,7 +438,7 @@ async fn admit(
 		path,
 		entry.file.digest
 	]));
-	if let Some(cached) = sessions::cached(access, input.idempotency_key, &digest).await? {
+	if let Some(cached) = sessions::cached_written(access, input.idempotency_key, &digest).await? {
 		return Ok(Admission::Answer(cached));
 	}
 	if check_storage_hold {
@@ -430,6 +452,15 @@ async fn admit(
 		path,
 		digest,
 	})))
+}
+
+/// Whether a recorded copy is of the Drive file `asked` names.
+fn names_source(store: &Store, result: &Value, asked: &aidash_domain::drive::FileLocation) -> bool {
+	let source = &result["source"]["drive"];
+	let node = store.deployment.parse_tool_node(&asked.node).ok();
+	let path = aidash_domain::drive::path(&asked.path).ok();
+	node.is_some_and(|node| source["node"] == json!(node.as_str()))
+		&& path.is_some_and(|path| source["path"] == json!(path))
 }
 
 /// Admit the copy again now that its bytes are in place, and record its result.
@@ -463,7 +494,14 @@ async fn complete(
 		"media_type": copied.entry.file.media_type,
 		"source": {"drive": {"node": copied.node, "path": copied.entry.file.path, "version": copied.entry.file.added_in_version}},
 	});
-	sessions::cache(access, input.idempotency_key, &copied.digest, &value).await?;
+	sessions::cache_written(
+		access,
+		input.idempotency_key,
+		&copied.digest,
+		run.id,
+		&value,
+	)
+	.await?;
 	Ok(value)
 }
 
