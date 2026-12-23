@@ -4,6 +4,8 @@
 use crate::{Error, Result, tools::required};
 use aidash_domain::{
 	agent_plugin::PluginTools,
+	agent_result::AgentResult,
+	capabilities::faults::PodFault,
 	exposure::{self, Capability, CapabilityIdentity, DeferredBudgets, ExposureState},
 	provider::{ToolCall, ToolSpec},
 	registry::{
@@ -135,18 +137,12 @@ impl Deferred {
 				.contains(&call.name))
 		};
 		if !exposed(state)? {
-			let message = if exposed(&state.effective())? {
-				format!(
-					"capability {} was loaded in this response; call it after the next model request",
-					call.name
-				)
+			let alias = call.name.clone();
+			return Ok(Some(refused(if exposed(&state.effective())? {
+				PodFault::CapabilityLoadedThisResponse { alias }
 			} else {
-				format!(
-					"capability {} is not loaded; use capability_load",
-					call.name
-				)
-			};
-			return Ok(Some(Evaluated::Result(json!({ "error": message }))));
+				PodFault::CapabilityNotLoaded { alias }
+			})));
 		}
 		let Some(operation) = binding
 			.filter(|binding| binding.definition.kind == "tool")
@@ -201,10 +197,9 @@ impl Deferred {
 				}
 			}
 			Ok(output) => output,
-			Err(
-				Error::Invalid(message) | Error::Domain(aidash_domain::Error::Invalid(message)),
-			) => {
-				json!({ "error": message })
+			// Exposure rules belong to the capability tools, so their words are quoted.
+			Err(Error::Invalid(words) | Error::Domain(aidash_domain::Error::Invalid(words))) => {
+				return Ok(Some(refused(PodFault::CapabilityRequestRefused { words })));
 			}
 			Err(error) => return Err(error),
 		};
@@ -213,6 +208,11 @@ impl Deferred {
 		}
 		Ok(Some(Evaluated::Result(output)))
 	}
+}
+
+/// The answer for a call this session did not run, in the shape a Run's Agent reads.
+pub(crate) fn refused(fault: PodFault) -> Evaluated {
+	Evaluated::Result(json!(AgentResult::rejected(&fault)))
 }
 
 /// A call this session answered itself.

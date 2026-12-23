@@ -669,8 +669,8 @@ async fn deferred_load_results_reshape_the_next_request() {
 	assert_eq!(outcome.tool_calls[0]["result"]["status"], "loaded");
 	assert_eq!(outcome.tool_calls[1]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[1]["result"]["error"],
-		"capability thread_observe was loaded in this response; call it after the next model request"
+		outcome.tool_calls[1]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	let requests = model.requests.lock().unwrap();
 	let exposes = |request: &ModelRequest| {
@@ -1250,15 +1250,13 @@ async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
 	assert_eq!(outcome.error, None);
 	assert_eq!(outcome.tool_calls[0]["outcome"], deferred::EVALUATED);
 	assert_eq!(
-		outcome.tool_calls[0]["result"]["error"],
-		format!("capability {PLUGIN_TOOL} is not loaded; use capability_load")
+		outcome.tool_calls[0]["result"]["error"]["code"],
+		"capability_not_loaded"
 	);
 	assert_eq!(outcome.tool_calls[1]["result"]["status"], "loaded");
 	assert_eq!(
-		outcome.tool_calls[2]["result"]["error"],
-		format!(
-			"capability {PLUGIN_TOOL} was loaded in this response; call it after the next model request"
-		)
+		outcome.tool_calls[2]["result"]["error"]["code"],
+		"capability_not_loaded_yet"
 	);
 	assert_eq!(outcome.tool_calls[3]["outcome"], "simulated");
 	let requests = model.requests.lock().unwrap();
