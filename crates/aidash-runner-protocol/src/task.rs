@@ -466,11 +466,15 @@ pub struct Quiesce {}
 pub enum SnapshotRequest {
 	Layer {
 		checkpoint: Checkpoint,
+		/// The volume incarnation to read; another one answers `layer_gone`.
+		claim_uid: Option<String>,
 		task_generation: u64,
 		versions: Versions,
 	},
 	Stint {
 		stint_id: Uuid,
+		/// As in `Layer`.
+		claim_uid: Option<String>,
 	},
 }
 
@@ -510,6 +514,9 @@ pub struct PodEnded {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LayerRelease {
 	pub scratch_space_id: Uuid,
+	/// `null` when the server never observed the claim. The key itself is
+	/// required, so an incomplete request never deletes a volume.
+	#[serde(deserialize_with = "Option::deserialize")]
 	pub claim_uid: Option<String>,
 	pub task_generation: u64,
 }

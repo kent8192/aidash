@@ -22,7 +22,7 @@ fn outage_tracking_survives_wake_and_is_cleared_after_progress(
 		short_retries_exhausted,
 	});
 	run.recovery.decider_retry = decider_retry;
-	let resumed = run.worker_snapshot("execution.outage_resumed").unwrap();
+	let resumed = run.worker_snapshot(RunEventKind::OutageResumed).unwrap();
 	let (_, recovery) = crate::run_state::decode(run.phase(), resumed.pending).unwrap();
 	let outage = recovery.outage.unwrap();
 	assert_eq!(outage.service, service);
@@ -30,9 +30,12 @@ fn outage_tracking_survives_wake_and_is_cleared_after_progress(
 	assert_eq!(outage.short_retries_exhausted, short_retries_exhausted);
 	assert_eq!(recovery.decider_retry, decider_retry);
 	assert!(recovery.retry.is_none());
-	let completed = run.worker_snapshot("model.completed").unwrap();
+	let completed = run.worker_snapshot(RunEventKind::ModelCompleted).unwrap();
 	assert!(completed.pending["recovery"].get("outage").is_none());
 	assert!(completed.pending["recovery"].get("decider_retry").is_none());
+	assert!(completed.effects.require_fresh_input);
+	assert!(completed.effects.accept_sources);
+	assert!(!completed.effects.allow_cancelled);
 }
 #[fixture]
 fn run() -> Run {
@@ -46,19 +49,19 @@ fn run() -> Run {
     })).unwrap().decode().unwrap()
 }
 #[rstest]
-#[case::retry("execution.retrying", true, true)]
-#[case::semantic_retry("execution.semantic_retrying", true, true)]
-#[case::decider_retry("execution.decider_retrying", true, true)]
-#[case::node_retry("execution.node_retrying", true, true)]
-#[case::failure_delivery("execution.failure_pending", true, true)]
-#[case::failed("execution.failed", false, false)]
-#[case::model_completed("model.completed", false, false)]
-#[case::run_completed("execution.completed", false, false)]
-#[case::cancelled("execution.cancelled", false, false)]
-#[case::unknown("execution.future", false, false)]
+#[case::retry(RunEventKind::Retrying, true, true)]
+#[case::semantic_retry(RunEventKind::SemanticRetrying, true, true)]
+#[case::decider_retry(RunEventKind::DeciderRetrying, true, true)]
+#[case::node_retry(RunEventKind::NodeRetrying, true, true)]
+#[case::failure_delivery(RunEventKind::FailurePending, true, true)]
+#[case::settle_waiting(RunEventKind::SettleWaiting, false, true)]
+#[case::failed(RunEventKind::Failed, false, false)]
+#[case::model_completed(RunEventKind::ModelCompleted, false, false)]
+#[case::run_completed(RunEventKind::Completed, false, false)]
+#[case::cancelled(RunEventKind::Cancelled, false, false)]
 fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 	run: Run,
-	#[case] event: &str,
+	#[case] event: RunEventKind,
 	#[case] keep_retry: bool,
 	#[case] keep_wait: bool,
 ) {
@@ -75,8 +78,7 @@ fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 		.remove("lease_recoveries");
 	assert_eq!(snapshot.pending, pending);
 	assert_eq!(snapshot.causes.current_wait.is_some(), keep_wait, "{event}");
-	// Hole 1 of #1848: no save turns the last retry into the Run's end, and
-	// none forgets that the Run had to retry.
+	assert_eq!(snapshot.effects.lease, super::machine::LeaseEffect::Release);
 	assert_eq!(
 		snapshot.causes.last_transient_error,
 		Some(crate::run_state::TransientError::Database)
@@ -89,27 +91,30 @@ fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 	);
 }
 #[rstest]
-#[case::sources("execution.sources_observed")]
-#[case::degraded("execution.semantic_degraded")]
-#[case::skill_rendering("execution.skill_rendering_pinned")]
-#[case::mcp("execution.mcp_checkpoint")]
-#[case::summary_revoked("context.summary_revoked")]
-#[case::early_abandonment("execution.unassigned_tasks_abandoned")]
-fn lease_retaining_checkpoints_keep_the_lease_recovery_count(run: Run, #[case] event: &str) {
-	assert!(retains_lease(event));
+#[case::sources(RunEventKind::SourcesObserved)]
+#[case::degraded(RunEventKind::SemanticDegraded)]
+#[case::skill_rendering(RunEventKind::SkillRenderingPinned)]
+#[case::mcp(RunEventKind::McpCheckpoint)]
+#[case::summary_revoked(RunEventKind::ContextSummaryRevoked)]
+#[case::early_abandonment(RunEventKind::UnassignedTasksAbandoned)]
+fn lease_retaining_checkpoints_keep_the_lease_recovery_count(
+	run: Run,
+	#[case] event: RunEventKind,
+) {
+	assert!(event.retains_lease());
 	let snapshot = run.worker_snapshot(event).unwrap();
+	assert_eq!(snapshot.effects.lease, super::machine::LeaseEffect::Keep);
 	assert_eq!(snapshot.pending["recovery"]["lease_recoveries"], 1);
 }
 #[rstest]
 fn only_a_scheduled_decider_retry_carries_its_count_to_the_next_lease(mut run: Run) {
 	run.recovery.decider_retry = 2;
-	let scheduled = run.worker_snapshot("execution.decider_retrying").unwrap();
+	let scheduled = run.worker_snapshot(RunEventKind::DeciderRetrying).unwrap();
 	assert_eq!(scheduled.pending["recovery"]["decider_retry"], 2);
-	// Any other save, a generic retry included, starts the count again.
 	for event in [
-		"execution.retrying",
-		"execution.semantic_retrying",
-		"model.completed",
+		RunEventKind::Retrying,
+		RunEventKind::SemanticRetrying,
+		RunEventKind::ModelCompleted,
 	] {
 		let snapshot = run.worker_snapshot(event).unwrap();
 		assert_eq!(
@@ -122,13 +127,12 @@ fn only_a_scheduled_decider_retry_carries_its_count_to_the_next_lease(mut run: R
 #[rstest]
 fn only_a_scheduled_node_retry_carries_its_count_to_the_next_lease(mut run: Run) {
 	run.recovery.node_retry = 3;
-	let scheduled = run.worker_snapshot("execution.node_retrying").unwrap();
+	let scheduled = run.worker_snapshot(RunEventKind::NodeRetrying).unwrap();
 	assert_eq!(scheduled.pending["recovery"]["node_retry"], 3);
 	for event in [
-		"execution.retrying",
-		"execution.decider_retrying",
-		"execution.node_unreachable",
-		"model.completed",
+		RunEventKind::Retrying,
+		RunEventKind::DeciderRetrying,
+		RunEventKind::ModelCompleted,
 	] {
 		let snapshot = run.worker_snapshot(event).unwrap();
 		assert_eq!(
@@ -139,11 +143,36 @@ fn only_a_scheduled_node_retry_carries_its_count_to_the_next_lease(mut run: Run)
 	}
 }
 #[rstest]
+fn a_node_pause_drops_the_retry_count_and_never_comes_from_a_step_save(mut run: Run) {
+	run.recovery.node_retry = 3;
+	assert!(run.worker_snapshot(RunEventKind::NodeUnreachable).is_err());
+	let paused = machine::next(
+		RunSlot::from_run(&run),
+		RunEvent::Observed(machine::StepObservation::PauseRequested {
+			kind: crate::intervention::Kind::OutageExhausted,
+			event_kind: RunEventKind::NodeUnreachable,
+			source: crate::entities::ControlSource::System,
+			detail: "Node unreachable".into(),
+			identity_refresh_scheduled: false,
+			account_suspension_epoch: None,
+			semantic_reason: None,
+			context_reason: None,
+		}),
+		run.updated_at,
+	)
+	.unwrap();
+	assert_eq!(paused.slot.recovery.node_retry, 0);
+	assert_eq!(
+		paused.slot.active_intervention,
+		Some(crate::intervention::Kind::OutageExhausted)
+	);
+}
+#[rstest]
 fn absent_diagnostics_and_retries_remain_absent_for_retry_events(mut run: Run) {
 	run.causes = Default::default();
 	run.recovery.retry = None;
 	run.recovery.lease_recoveries = 0;
-	let snapshot = run.worker_snapshot("execution.retrying").unwrap();
+	let snapshot = run.worker_snapshot(RunEventKind::Retrying).unwrap();
 	assert_eq!(snapshot.causes, Default::default());
 	assert_eq!(snapshot.pending["recovery"]["retry"], Value::Null);
 	assert_eq!(snapshot.pending, run.stored_pending().unwrap());

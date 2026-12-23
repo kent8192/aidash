@@ -274,6 +274,57 @@ async fn corrupt_storage_does_not_discard_a_resumable_upload(
 	c.close().await;
 }
 
+/// An assembly that finds its upload expired when it comes to publish gives
+/// its reservation back: the Tenant's next assembly need not wait for the lease.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_assembly_that_publishes_nothing_returns_the_tenants_turn(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = Box::pin(capability_fixture).await;
+	let driver = c.f.store.pool.fixture_driver();
+	for statement in [
+		"CREATE FUNCTION expire_assembled() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+		 UPDATE core_tus_uploads SET expires_at = created_at + interval '1 microsecond' \
+		 WHERE tenant = NEW.tenant AND id = NEW.tus_id; RETURN NEW; END $$",
+		"CREATE TRIGGER expire_assembled AFTER UPDATE OF digest ON core_blob_uploads \
+		 FOR EACH ROW WHEN (NEW.assembling AND NEW.digest IS NOT NULL) \
+		 EXECUTE FUNCTION expire_assembled()",
+	] {
+		sqlx::query(statement).execute(driver).await.unwrap();
+	}
+	let metadata = tus_metadata("late.txt", "text/plain", b"abcd");
+	let created = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", "4"), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(created.status_code(), 201, "{}", body(&created));
+	let expired = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		created.header("Location").unwrap(),
+		&[("Upload-Offset", "0"), OCTETS],
+		b"abcd",
+	)
+	.await;
+	assert_ne!(expired.status_code(), 204, "{}", body(&expired));
+	assert_eq!(count(&c, "core_objects").await, 0);
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		while count(&c, "core_blob_uploads").await != 0 {
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("an assembly that published nothing kept its reservation");
+	c.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn an_upload_whose_bytes_miss_its_digest_is_removed(

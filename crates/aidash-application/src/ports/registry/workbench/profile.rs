@@ -1,5 +1,5 @@
 //! Profile reads keep draft-test authority separate from the existing profile transaction.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	registry::{
@@ -11,6 +11,8 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub trait ProfileConfiguration: Send + Sync {
 	/// How a test endpoint may connect: public addresses only, unless the
@@ -25,12 +27,22 @@ pub trait ProfileDraftScope: Send {
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot>;
 	async fn draft(&mut self, id: Uuid) -> Result<Draft>;
 	async fn authorize(&mut self, draft: &Draft, action: &str, shares: bool) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 #[async_trait]
 pub trait ProfileRepository: Send + Sync {
 	fn principal(&self) -> Principal;
-	async fn begin_draft(&self) -> Result<Box<dyn ProfileDraftScope + '_>>;
+	fn with_draft<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ProfileDraftScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Preserve the existing ordered 100-row native profile transaction.
 	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>>;
 	/// At most 100 ordered profiles after the exclusive ID cursor. A Subject
@@ -53,4 +65,31 @@ pub trait ProfileRepository: Send + Sync {
 	/// update/reload. A Subject needs `workbench.test_profile.update` in the
 	/// same transaction.
 	async fn save(&self, tenant: &str, id: &str, input: &ProfileInput) -> Result<TestProfile>;
+}
+
+pub async fn with_profile_draft<'o, T: Send + 'static>(
+	repository: &'o dyn ProfileRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn ProfileDraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_draft(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("profile draft slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("profile draft slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("profile draft scope lost its value".into()))
 }

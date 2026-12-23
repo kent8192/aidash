@@ -6,6 +6,7 @@
 //! is visible only to the person who started it. Consumers take a finished
 //! upload by its id through their own endpoints.
 use super::service::{self, Upload};
+use crate::apps::identity::services::credential_cells::{Beside, Issuer, Routes};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -80,14 +81,18 @@ async fn with_upload<T>(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let routes =
-		crate::apps::identity::services::credential_cells::Routes::load(f, actor, &identity.tenant)
-			.await?;
-	let (authority, _credential) = routes.issuer(identity).await?;
+	let routes = Routes::load(f, actor, &identity.tenant).await?;
+	// `issuer` keeps the credential's own Cell open until the operation ends. When
+	// that Cell is the original database, the upload's transaction holds it.
+	let mut issuer = routes.issuer(identity, Beside::Directory).await?;
 	if routes.home_is_default() {
-		return operation(authority).await;
+		let Issuer { access, cells, .. } = issuer;
+		let result = operation(access).await;
+		drop(cells);
+		return result;
 	}
-	let source = Access::under_lease_on(&authority, &f.store.pool).await?;
+	let source =
+		Access::under_lease_with(&issuer.access, &f.store.pool, issuer.cells.take("default")?)?;
 	operation(source).await
 }
 

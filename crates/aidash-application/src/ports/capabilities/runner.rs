@@ -4,7 +4,13 @@ use async_trait::async_trait;
 use serde_json::Value;
 #[async_trait]
 pub trait RunnerTransport: Send + Sync {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value>;
+	async fn request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value>;
 }
 
 /// The migration cleanup endpoint still identifies a legacy volume by Space.
@@ -49,9 +55,12 @@ pub fn pod_lifecycle(space: uuid::Uuid, pod_generation: std::num::NonZeroU64) ->
 }
 
 /// `Snapshot`: the Runner names a non-final reader by UUID, so an on-demand
-/// copy travels as a Stint and only the server tells them apart.
+/// copy travels as a Stint and only the server tells them apart. The claim is
+/// named so that a volume recreated under the same name is never saved as this
+/// Layer.
 pub fn layer_snapshot(
 	checkpoint: &aidash_domain::scratch::lifecycle::CheckpointKey,
+	claim_uid: Option<&str>,
 	task_generation: std::num::NonZeroU64,
 	base: impl serde::Serialize,
 	inherited: impl serde::Serialize,
@@ -63,14 +72,16 @@ pub fn layer_snapshot(
 	};
 	serde_json::json!({
 		"checkpoint": checkpoint,
+		"claim_uid": claim_uid,
 		"task_generation": task_generation,
 		"versions": {"base": base, "inherited": inherited},
 	})
 }
 
-/// A Stint reader streams the snapshot of the Stint it names.
-pub fn stint_snapshot(stint: uuid::Uuid) -> Value {
-	serde_json::json!({"stint_id": stint})
+/// A Stint reader streams the snapshot of the Stint it names. The claim is
+/// named for the same reason as in [`layer_snapshot`].
+pub fn stint_snapshot(stint: uuid::Uuid, claim_uid: Option<&str>) -> Value {
+	serde_json::json!({"stint_id": stint, "claim_uid": claim_uid})
 }
 
 /// `DeleteVolume`: release the claim the server named, for its generation.

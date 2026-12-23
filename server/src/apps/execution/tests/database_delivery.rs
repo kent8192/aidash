@@ -100,10 +100,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 			updated_at: Utc::now() + Duration::seconds(index as i64),
 			..terminal_run.clone()
 		};
-		Run::objects()
-			.create_with_conn(&mut db, &run)
-			.await
-			.unwrap();
+		crate::run_fixtures::insert_run(&store.pool, &run).await;
 		if input {
 			let record = RunInput::build()
 				.tenant("acme")
@@ -115,6 +112,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 				.idempotency_key(format!("input-{index}"))
 				.delivery_retry_at(retry)
 				.reference_only(false)
+				.ask_delivery(None)
 				.finish();
 			RunInput::objects()
 				.create_with_conn(&mut db, &record)
@@ -186,7 +184,7 @@ async fn egress_event_obeys_the_atomic_gate_without_directory_or_gate_privileges
 	#[future] database: DatabaseFixture,
 ) {
 	use aidash_server::database::{native, runtime};
-	use reinhardt::query::{LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::Query;
 
 	let db = database.await;
 	let scope = db.tenant("acme").await;
@@ -205,16 +203,20 @@ async fn egress_event_obeys_the_atomic_gate_without_directory_or_gate_privileges
 			.unwrap(),
 	);
 	let mut gate = db.begin_fixture().await;
-	let lock = Query::select()
-		.column("singleton")
-		.from("atomic_gate")
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
 	assert!(
-		native::query_scalar::<bool>(&lock)
-			.scalar_one(&mut *gate)
-			.await
-			.unwrap()
+		aidash_server::database::lock_order::scalar_one::<bool>(
+			&mut *gate,
+			aidash_server::database::lock_order::LockResource::AtomicGate,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column("singleton")
+				.from("atomic_gate")
+				.to_owned(),
+		)
+		.await
+		.unwrap()
 	);
 	let mut tx = egress.begin(&scope).await.unwrap();
 	let error = store

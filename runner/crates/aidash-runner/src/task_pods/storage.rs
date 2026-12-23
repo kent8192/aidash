@@ -563,10 +563,9 @@ impl Controller {
 		let incarnation = json!({"pod_id":pod_id,"pod_generation":generation});
 		self.refuse_retired(&incarnation)?;
 		let _lock = self.task_lock.lock().await;
-		let lease = self
-			.task_folder(&incarnation)?
-			.join(format!("lease-{generation}.json"));
-		if self.stop_recorded(&incarnation)? || load(&lease)?.as_u64().is_none_or(|t| t <= now()) {
+		// The Pod and claim below prove the rest. A lease file would fail here for
+		// good once the Runner has lost its journal (ADR 0217).
+		if self.stop_recorded(&incarnation)? {
 			return Err(stale());
 		}
 		let pod_name = name(&incarnation);

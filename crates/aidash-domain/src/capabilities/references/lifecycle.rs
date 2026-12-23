@@ -227,6 +227,7 @@ pub fn lose_extraction(record: &mut Record, admission: bool) {
 	record.data["instance"] = Value::Null;
 	record.data["document_job"] = Value::Null;
 	record.data["dispatch_pending"] = json!(false);
+	record.data["extraction_sent"] = Value::Null;
 	record.data["result_digest"] = Value::Null;
 	record.data["extraction_state"] = json!("runtime_lost");
 }

@@ -104,6 +104,10 @@ server:
   # Optional role-scoped override of existingSecret.
   existingSecret: ""
   replicas: 1
+  # Disk for Task Layer archives spooled while a live volume is inspected
+  # (ADR 0255 section 4). An archive larger than this is refused.
+  archiveSpool:
+    sizeLimit: 2Gi
   # ADR 0246 disk spool for WAV renditions of uncached compressed audio, made
   # while admitting a Run message. Same rules as worker.spool.
   spool:
@@ -112,9 +116,10 @@ server:
     sizeLimit: 1Gi
     maxBytes: null
   resources:
-    # 1Gi spool + 64Mi /tmp + 960Mi for logs and the writable layer per Pod.
-    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 2Gi }
-    limits: { cpu: "2", memory: 2Gi, ephemeral-storage: 2Gi }
+    # 2Gi archive spool + 1Gi spool + 64Mi /tmp + 960Mi for logs and the writable
+    # layer per Pod.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 4Gi }
+    limits: { cpu: "2", memory: 2Gi, ephemeral-storage: 4Gi }
 sse:
   reconcileIntervalMs: 5000
   backpressureTimeoutSeconds: 30
@@ -160,11 +165,16 @@ worker:
     maxReplicas: 8
     targetRunnableItemsPerPod: 4
     metricsPipelineManagedExternally: false
+  # Disk for Task Layer archives spooled while their Checkpoint Trees are built
+  # (ADR 0255 section 4). A checkpoint larger than this has no tree.
+  archiveSpool:
+    sizeLimit: 2Gi
   resources:
-    # 2Gi spool + 64Mi /tmp + 960Mi for logs and the writable layer per Pod.
-    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 3Gi }
+    # 2Gi archive spool + 2Gi spool + 64Mi /tmp + 960Mi for logs and the writable
+    # layer per Pod.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 5Gi }
     # ADR 0246 keeps the 1Gi worker memory ceiling while media streams from disk.
-    limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 3Gi }
+    limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 5Gi }
 frontend:
   # Disable when the application image serves the web bundle itself.
   enabled: true
@@ -302,6 +312,15 @@ execution:
       gatewayIP: ""
       gatewayPort: 0
       gatewayOrigin: ""
+      # How a job will copy a profile: serialized, csi_clone or snapshotter_pod.
+      # It has no effect yet. Every job uses the master profile, because nothing
+      # stores ACP sessions across Pods (ADR 0252).
+      snapshotStrategy: serialized
+      # Harnesses with a recorded test that a refresh from a copied token does
+      # not invalidate the master profile. None has one yet.
+      snapshotHarnesses: []
+      # How long a clone may take to bind, or a copy to finish.
+      snapshotWaitSeconds: 120
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
     existingSecret: ""

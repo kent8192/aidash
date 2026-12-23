@@ -71,7 +71,11 @@ async function core(page: Page) {
           version: "1.0.0",
           kind: "agent",
           name: { en: "Researcher" },
-          config: { schema_version: 1, bindings: [], remove_default: [] },
+          config: {
+            schema_version: 1,
+            bindings: [],
+            remove_default: ["workspace_message"],
+          },
         },
         {
           id: "skill-source",
@@ -222,12 +226,12 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   );
   await expect(config.getByLabel("Registering Node")).not.toBeEditable();
   await expect(
-    config.getByText("workspace_read and human_request are always included.", {
+    config.getByText("thread_read and human_request are always included.", {
       exact: false,
     }),
   ).toBeVisible();
   await expect(
-    config.getByRole("checkbox", { name: "workspace_read", exact: true }),
+    config.getByRole("checkbox", { name: "thread_read", exact: true }),
   ).toHaveCount(0);
   await expect(
     config.getByRole("checkbox", { name: "human_request", exact: true }),
@@ -264,6 +268,10 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   await config
     .getByLabel("Member IDs (empty selects all)")
     .fill("shell_exec, shell_poll, shell_cancel");
+  // Saved before the Workspace tools became Thread tools (#1008).
+  await expect(
+    config.getByRole("checkbox", { name: "thread_message", exact: true }),
+  ).not.toBeChecked();
   await config
     .getByRole("checkbox", { name: "task_delegate", exact: true })
     .uncheck();
@@ -277,7 +285,7 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   expect(saved).toMatchObject({
     source_version: "1.0.0",
     new_version: "1.1.0",
-    remove_default: ["task_delegate"],
+    remove_default: ["thread_message", "task_delegate"],
     bindings: [
       {
         kind: "source",

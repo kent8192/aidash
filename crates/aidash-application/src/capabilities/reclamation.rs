@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		reclamation::{ReclamationRepository, ReclamationScope},
+		reclamation::{PendingReferenceRelease, ReclamationRepository, ReclamationScope},
 		runner::RunnerTransport,
 	},
 };
@@ -12,22 +12,6 @@ use aidash_domain::capabilities::{
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-#[derive(PartialEq)]
-struct PendingReferenceRelease {
-	revision: i64,
-	instance: Value,
-	operation: Uuid,
-	dispatch_pending: bool,
-	original: Value,
-	document_job: Value,
-}
-
-fn reference_removing(record: &Record, expired: bool) -> bool {
-	record.kind == "reference"
-		&& (record.state == "revoked"
-			|| (expired && matches!(record.state.as_str(), "uploading" | "extracting" | "failed")))
-}
 
 fn pending_reference_release(
 	record: &Record,
@@ -51,25 +35,47 @@ fn pending_reference_release(
 	}))
 }
 
+pub async fn reclaim_or_prepare_in(
+	scope: &mut dyn ReclamationScope,
+	id: Uuid,
+) -> Result<(bool, Option<PendingReferenceRelease>)> {
+	let loaded = scope.load(id).await?;
+	let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
+	if let Some(release) = pending_reference_release(&loaded, expired)? {
+		return Ok((true, Some(release)));
+	}
+	let changed = reclaim_loaded(scope, loaded).await?;
+	Ok((changed, None))
+}
+
+pub async fn finish_reference_release_in(
+	scope: &mut dyn ReclamationScope,
+	id: Uuid,
+	pending: &PendingReferenceRelease,
+) -> Result<bool> {
+	let mut loaded = scope.load(id).await?;
+	let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
+	if pending_reference_release(&loaded, expired)?.as_ref() != Some(pending) {
+		return Ok(false);
+	}
+	loaded.data["dispatch_pending"] = json!(false);
+	loaded.data["runner_released"] = json!(true);
+	reclaim_loaded(scope, loaded).await
+}
+
+fn reference_removing(record: &Record, expired: bool) -> bool {
+	record.kind == "reference"
+		&& (record.state == "revoked"
+			|| (expired && matches!(record.state.as_str(), "uploading" | "extracting" | "failed")))
+}
+
 pub async fn reclaim(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = repository.begin().await?;
-	let mut release = None;
-	let result = async {
-		let loaded = scope.load(id).await?;
-		let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
-		release = pending_reference_release(&loaded, expired)?;
-		if release.is_some() {
-			return Ok(true);
-		}
-		reclaim_loaded(&mut *scope, loaded).await
-	}
-	.await;
-	scope.finish(result).await?;
-	let Some(pending) = release else {
+	let Some(pending) = repository.reclaim_or_prepare(outside, id).await? else {
 		return Ok(());
 	};
 
@@ -78,7 +84,7 @@ pub async fn reclaim(
 		// This row names no Document job, so no Runner route can start it (ADR
 		// 0237). Only an absence the Runner verifies settles it; any other
 		// answer keeps the row and its bytes.
-		if runner.request("GET", &path, None).await?["status"] != "absent" {
+		if runner.request(outside, "GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
 	} else {
@@ -87,7 +93,7 @@ pub async fn reclaim(
 			"document_job": pending.document_job,
 		}))?;
 		let observed = runner
-			.request("POST", &format!("{path}/cancel"), Some(&body))
+			.request(outside, "POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
 		// A Runner without a record of the job holds nothing of it. A Pod left
 		// behind by an earlier Runner reads only its own copy (ADR 0237).
@@ -101,7 +107,7 @@ pub async fn reclaim(
 				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
 			);
 			if runner
-				.request("POST", &format!("{path}/ack"), Some(&proof))
+				.request(outside, "POST", &format!("{path}/ack"), Some(&proof))
 				.await?["acknowledged"]
 				!= true
 			{
@@ -110,19 +116,9 @@ pub async fn reclaim(
 		}
 	}
 
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let mut loaded = scope.load(id).await?;
-		let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
-		if pending_reference_release(&loaded, expired)?.as_ref() != Some(&pending) {
-			return Ok(false);
-		}
-		loaded.data["dispatch_pending"] = json!(false);
-		loaded.data["runner_released"] = json!(true);
-		reclaim_loaded(&mut *scope, loaded).await
-	}
-	.await;
-	scope.finish(result).await
+	repository
+		.finish_reference_release(outside, id, &pending)
+		.await
 }
 
 async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) -> Result<bool> {
@@ -251,18 +247,18 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 	}
 	Ok(true)
 }
-async fn working_objects(repository: &dyn ReclamationRepository, cursor: &mut Uuid) -> Result<()> {
+async fn working_objects(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReclamationRepository,
+	cursor: &mut Uuid,
+) -> Result<()> {
 	let ids = repository.working(*cursor).await?;
 	if ids.is_empty() {
 		*cursor = Uuid::nil();
 	}
 	for id in ids {
 		*cursor = id;
-		let mut scope = repository.begin().await?;
-		if let Some(tenant) = scope.working_tenant(id).await? {
-			scope.erase(&tenant, id).await?;
-		}
-		scope.finish(Ok(true)).await?;
+		repository.reclaim_working(outside, id).await?;
 	}
 	Ok(())
 }
@@ -273,18 +269,21 @@ pub struct Cursor {
 	working: Uuid,
 }
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	cursor: &mut Cursor,
 ) -> Result<()> {
-	if let Err(error) = working_objects(repository, &mut cursor.working).await {
+	if let Err(error) = working_objects(outside, repository, &mut cursor.working).await {
 		tracing::warn!(%error,"superseded working bytes reclamation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.journal(&mut cursor.journal).await {
 		tracing::warn!(%error, "Journal kernel reclamation pending");
 	}
-	if let Err(error) = repository.orphans().await {
+	if let Err(error) = repository.orphans(outside).await {
 		tracing::warn!(%error,"object ownership reconciliation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.expire_previews().await {
 		tracing::warn!(%error,"preview ticket and session expiry pending");
@@ -295,8 +294,9 @@ pub async fn sweep(
 	}
 	for id in ids {
 		cursor.records = id;
-		if let Err(error) = Box::pin(reclaim(repository, runner, id)).await {
+		if let Err(error) = Box::pin(reclaim(outside, repository, runner, id)).await {
 			tracing::warn!(%id,%error,"retained object reconciliation pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

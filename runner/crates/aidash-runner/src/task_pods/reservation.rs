@@ -146,6 +146,9 @@ impl Controller {
 		if base_transfer::expire(&self.root).is_err() {
 			tracing::warn!("Base staging cleanup failed")
 		}
+		if self.sweep_readers().await.is_err() {
+			tracing::warn!("Task Layer reader inventory unavailable")
+		}
 		let Ok(pods) = self.placed_pods().await else {
 			tracing::error!("Task Pod inventory unavailable");
 			return;
@@ -172,22 +175,6 @@ impl Controller {
 		{
 			return Err(stale());
 		}
-		let ready = pod["status"]["conditions"].as_array().is_some_and(|a| {
-			a.iter()
-				.any(|c| c["type"] == "Ready" && c["status"] == "True")
-		});
-		let unready = journal.join("unready.json");
-		let mut startup_timeout = false;
-		if !ready && pod["status"]["phase"] == "Running" && !p["task_id"].is_null() {
-			let seen = load(&unready)?;
-			if seen["uid"] != uid {
-				store(&unready, &json!({"uid":uid,"at":now()}))?
-			} else {
-				startup_timeout = now().saturating_sub(positive(&seen["at"])?) >= 300
-			}
-		} else if unready.exists() {
-			fs::remove_file(unready).map_err(|_| unavailable())?
-		}
 		let retirement = journal.join("retire.json");
 		let evicted = pod["status"]["phase"] == "Failed" && pod["status"]["reason"] == "Evicted";
 		let oom = pod["status"]["containerStatuses"]
@@ -204,21 +191,17 @@ impl Controller {
 		}
 		let terminal = load(&retirement)?;
 		// Finish a stop that began. Every other one is the server's decision,
-		// also for an idle Pod or one without a journal (ADR 0217).
-		if terminal["uid"] == uid || startup_timeout || prior["unconfirmed_stop"] == true {
+		// also for an idle or unready Pod or one without a journal (ADR 0217).
+		if terminal["uid"] == uid || prior["unconfirmed_stop"] == true {
 			let _execution = self.execution_lock.lock().await;
 			let current = self.space_record(p)?;
-			if !startup_timeout && terminal["uid"] != uid && current["unconfirmed_stop"] != true {
+			if terminal["uid"] != uid && current["unconfirmed_stop"] != true {
 				return Ok(());
 			}
-			let reason = if startup_timeout {
-				"startup_failed"
-			} else {
-				terminal["reason"]
-					.as_str()
-					.or(current["stop_reason"].as_str())
-					.unwrap_or("stopped")
-			};
+			let reason = terminal["reason"]
+				.as_str()
+				.or(current["stop_reason"].as_str())
+				.unwrap_or("stopped");
 			let request = json!({"placement":p,"pod_uid":uid,"reason":reason});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 			return store(

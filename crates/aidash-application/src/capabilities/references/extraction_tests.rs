@@ -17,6 +17,8 @@ enum Runner {
 	DiskFull,
 	/// Loses its record of this many extractions after accepting them.
 	Loses(u32),
+	/// Accepted the extraction, but its reply never arrived.
+	LosesReply,
 }
 
 struct State {
@@ -78,8 +80,38 @@ impl ReferenceRepository for Shared {
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
-		Ok(Box::new(self.clone()))
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		id: Uuid,
+	) -> Result<(Limits, Record)> {
+		let mut scope = self.clone();
+		let limits = scope.limits()?;
+		let record = get(&mut scope, id, "reference.upload").await?;
+		Ok((limits, record))
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		scope.read_chunk(file, offset).await
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		record: &mut Record,
+		output: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		write_extraction(&mut scope, record, output).await
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
@@ -97,13 +129,19 @@ impl ReferenceRepository for Shared {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		Ok(Box::new(extraction::Collected::default()))
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		let instance = self.0.lock().unwrap().instance;
 		Ok(
 			json!({"verified":true,"image":"runner@sha256:image","instance":instance,"maximum_seconds":600}),
 		)
 	}
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		let mut state = self.0.lock().unwrap();
 		match (method, path) {
 			("GET", "/v2/document-jobs/limits") => {
@@ -138,6 +176,14 @@ impl ReferenceRepository for Shared {
 					body["operation_id"].as_str().unwrap().to_owned(),
 					body.clone(),
 				);
+				if state.runner == Runner::LosesReply && body["operation"]["mode"] != "count" {
+					state.runner = Runner::Completes;
+					return Err(Error::upstream(
+						crate::upstream::Service::Runner,
+						"call Runner",
+						"no reply",
+					));
+				}
 				Ok(
 					json!({"profile":"document","operation_id":body["operation_id"],"writer_frozen":false,"acknowledged":false,"termination_confirmed":false,"status":if end==ORIGINAL.len() as u64{"running"}else{"awaiting_files"}}),
 				)
@@ -146,6 +192,15 @@ impl ReferenceRepository for Shared {
 				// Admission failed before the operation journal was written.
 				assert!(state.commands.is_empty());
 				Ok(json!({"status":"absent"}))
+			}
+			("POST", path)
+				if path.ends_with("/ack") && matches!(state.runner, Runner::Loses(_)) =>
+			{
+				Err(Error::Runner(Box::new(RunnerRefusal {
+					code: ExecutionPodErrorCode::OperationNotFound,
+					message: "the isolated operation is unknown".into(),
+					call: None,
+				})))
 			}
 			("POST", path) if path.ends_with("/ack") => {
 				assert!(path.starts_with("/v2/document-jobs/"));
@@ -288,7 +343,12 @@ impl ReferenceScope for Shared {
 
 async fn drive_until_ready(shared: &Shared) -> Record {
 	for _ in 0..4 {
-		drive(shared, Uuid::from_u128(7)).await.unwrap();
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| drive(outside, shared, Uuid::from_u128(7)).await,
+		))
+		.await
+		.unwrap();
 		let record = shared.0.lock().unwrap().record.clone();
 		if record.state == "ready" {
 			return record;
@@ -342,7 +402,12 @@ async fn a_truncated_summary_settles_as_a_failed_extraction() {
 #[tokio::test]
 async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 	let shared = shared(Runner::DiskFull);
-	drive(&shared, Uuid::from_u128(7)).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, &shared, Uuid::from_u128(7)).await,
+	))
+	.await
+	.unwrap();
 	let record = shared.0.lock().unwrap().record.clone();
 	assert_eq!(record.state, "extracting");
 	assert_eq!(record.data["extraction_state"], "runner_disk_full");
@@ -354,11 +419,20 @@ async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 	);
 }
 
+/// One pass of the sweep over the Reference.
+async fn pass(shared: &Shared) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, shared, Uuid::from_u128(7)).await,
+	))
+	.await
+}
+
 /// Drive until the extraction leaves `extracting`, keeping what each step shows.
 async fn shown_until_settled(shared: &Shared) -> (Record, Vec<Option<u32>>) {
 	let mut shown = Vec::new();
 	for _ in 0..12 {
-		drive(shared, Uuid::from_u128(7)).await.unwrap();
+		pass(shared).await.unwrap();
 		let record = shared.0.lock().unwrap().record.clone();
 		let attempt = lifecycle::view(&record).unwrap().extraction_attempt;
 		if record.state != "extracting" {
@@ -399,9 +473,14 @@ async fn an_extraction_lost_three_times_fails_with_the_loss() {
 async fn an_extraction_of_a_replaced_runner_is_sent_again() {
 	let shared = shared(Runner::Completes);
 	for _ in 0..2 {
-		drive(&shared, Uuid::from_u128(7)).await.unwrap();
+		pass(&shared).await.unwrap();
 	}
-	shared.0.lock().unwrap().instance = "two";
+	{
+		// Another Runner does not know what the first one accepted.
+		let mut state = shared.0.lock().unwrap();
+		state.instance = "two";
+		state.runner = Runner::Loses(1);
+	}
 	let (record, shown) = shown_until_settled(&shared).await;
 	assert_eq!(record.data["extraction_state"], "ready");
 	assert_eq!(shown, [Some(2)]);
@@ -410,11 +489,78 @@ async fn an_extraction_of_a_replaced_runner_is_sent_again() {
 }
 
 #[tokio::test]
+async fn a_runner_replaced_before_the_first_request_loses_nothing() {
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["dispatch_pending"],
+		true
+	);
+	shared.0.lock().unwrap().instance = "two";
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [None]);
+	assert_eq!(record.data["extraction_losses"], Value::Null);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 1);
+}
+
+#[tokio::test]
+async fn an_extraction_the_new_runner_accepted_without_a_reply_is_found_again() {
+	let shared = shared(Runner::LosesReply);
+	pass(&shared).await.unwrap();
+	let operation = shared.0.lock().unwrap().record.data["operation_id"].clone();
+	pass(&shared).await.unwrap_err();
+	shared.0.lock().unwrap().instance = "two";
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["operation_id"], operation);
+	assert!(shown.iter().all(Option::is_none), "{shown:?}");
+}
+
+#[tokio::test]
+async fn a_runner_with_room_again_clears_the_reason_it_waited_for() {
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	shared.0.lock().unwrap().runner = Runner::DiskFull;
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		state.runner = Runner::Completes;
+	}
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["extraction_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_receipt_of_a_job_the_runner_lost_is_settled() {
+	let shared = shared(Runner::Completes);
+	drive_until_ready(&shared).await;
+	shared.0.lock().unwrap().runner = Runner::Loses(1);
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &shared, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["receipt_pending"],
+		false
+	);
+}
+
+#[tokio::test]
 async fn committed_reference_receipt_releases_only_the_proven_result() {
 	let shared = shared(Runner::Completes);
 	let record = drive_until_ready(&shared).await;
 	assert_eq!(record.data["receipt_pending"], true);
-	sweep(&shared, &mut Cursor::default()).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &shared, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		shared.0.lock().unwrap().record.data["receipt_pending"],
 		false

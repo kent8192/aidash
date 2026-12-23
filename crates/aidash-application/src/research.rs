@@ -46,7 +46,11 @@ pub fn page_host(input: &Value) -> Option<String> {
 
 /// Read one part of the page `input` names through `provider`. Every refusal
 /// is an ordinary result the model can act on; nothing is recorded.
-pub async fn read(provider: &dyn PageProvider, input: &Value) -> Result<Value> {
+pub async fn read(
+	outside: &mut crate::OutsideTx,
+	provider: &dyn PageProvider,
+	input: &Value,
+) -> Result<Value> {
 	let operation = Operation::Fetch;
 	let Ok(input) = ReadInput::deserialize(input) else {
 		return Ok(failure(operation, Failure::InvalidInput));
@@ -61,7 +65,7 @@ pub async fn read(provider: &dyn PageProvider, input: &Value) -> Result<Value> {
 	if let Err(error) = provider.admit(&url) {
 		return Ok(failure(operation, error));
 	}
-	let page = match provider.fetch(&url).await {
+	let page = match provider.fetch(outside, &url).await {
 		Ok(page) => page,
 		Err(error) => return Ok(failure(operation, error)),
 	};

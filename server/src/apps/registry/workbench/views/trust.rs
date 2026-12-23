@@ -21,7 +21,12 @@ pub async fn inspect(
 	#[inject] actor: Actor,
 	Path((id, version)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.inspect(actor, (id, version)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.inspect(outside, actor, (id, version)).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -36,9 +41,14 @@ pub async fn permission_context(
 	Json(input): Json<PermissionInput>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.permission_context(actor, (id, version), input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.permission_context(outside, actor, (id, version), input)
+					.await
+			},
+		))
+		.await,
 	)
 }
 
@@ -53,5 +63,10 @@ pub async fn report(
 	Path((id, version)): Path<(String, String)>,
 	Query(query): Query<ReportQuery>,
 ) -> ViewResult<Response> {
-	crate::http::response(service.report(actor, (id, version), query).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.report(outside, actor, (id, version), query).await,
+		))
+		.await,
+	)
 }

@@ -6,13 +6,17 @@ use aidash_application::{
 use aidash_domain::RunControl;
 use uuid::Uuid;
 
-pub async fn advance(scope: &mut dyn WorkerStep, token: Uuid) -> Result<()> {
+pub async fn advance(
+	outside: &mut aidash_application::OutsideTx,
+	scope: &mut dyn WorkerStep,
+	token: Uuid,
+) -> Result<()> {
 	if scope.cancel_scoped(token).await? {
 		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
 	scope.admit().await?;
-	let result = scope.invoke(token).await;
+	let result = scope.invoke(outside, token).await;
 	scope.finish_authority(result).await
 }
 

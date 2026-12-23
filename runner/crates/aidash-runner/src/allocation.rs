@@ -2,6 +2,7 @@
 use crate::{
 	Controller, Failure, Reply, bad, conflict,
 	journal::{mkdir, read, save},
+	refusal::unwritten,
 	task_pods::Placed,
 	unavailable,
 };
@@ -351,7 +352,7 @@ impl Controller {
 			return Err(mismatch());
 		}
 		record["acknowledged"] = json!(true);
-		save(&path, &record).map_err(|_| unavailable())?;
+		save(&path, &record).map_err(unwritten)?;
 		Ok(AllocationAcknowledgement {
 			instance,
 			allocation_id: id,

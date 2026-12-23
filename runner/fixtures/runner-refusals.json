@@ -36,7 +36,7 @@
     "status": 507,
     "body": {
       "code": "runner_disk_full",
-      "message": "the Runner state volume /state lacks staging capacity"
+      "message": "the Runner state volume /state would hold 10500 staged bytes (limit 10000)"
     }
   },
   {

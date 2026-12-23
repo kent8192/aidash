@@ -2,7 +2,7 @@ use super::*;
 use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Watch};
 use k8s_openapi::{api::networking::v1::NetworkPolicy, apimachinery::pkg::apis::meta::v1::Status};
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{Arc, LazyLock, Mutex},
 };
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -17,6 +17,21 @@ pub(super) async fn pause(at: Pause, operation: Uuid) {
 		let _ = reached.send(());
 		let _ = release.await;
 	}
+}
+
+static FULL: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// Refuse a write below a state volume that a test filled.
+pub(super) fn space(path: &Path) -> std::io::Result<()> {
+	if FULL
+		.lock()
+		.unwrap()
+		.iter()
+		.any(|root| path.starts_with(root))
+	{
+		return Err(std::io::ErrorKind::StorageFull.into());
+	}
+	Ok(())
 }
 
 /// Holds one submission at `at`. Dropping it lets the submission go on and
@@ -89,7 +104,9 @@ fn document_dispatch_rejects_command_and_page_injection() {
 	assert_eq!(outputs, ["document.pdf"]);
 	let (args, outputs) =
 		command(json!({"kind":"documents","action":"create","output":"a.pdf"})).unwrap();
-	assert_eq!(args[3..], ["create", "/references/original", "a.pdf"]);
+	// Without the variable the script accepts no source outside /work.
+	assert_eq!(args[..2], ["/usr/bin/env", "AIDASH_ISOLATED_DOCUMENT=1"]);
+	assert_eq!(args[5..], ["create", "/references/original", "a.pdf"]);
 	assert_eq!(outputs, ["a.pdf"]);
 }
 
@@ -288,6 +305,8 @@ async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
 	let mut worker = submit(&controller, extraction(op_a, &[b'X'; 8192], 8192));
 	held.reached(&mut worker).await;
 
+	// The callers wait for a job that runs, and know no other word for it.
+	assert_eq!(promptly(controller.document(op_a)).await.status, "running");
 	// Unrelated job B can stage, cancel, and ACK while job A is verifying!
 	let op_b = Uuid::new_v4();
 	let staged = promptly(controller.submit_document(extraction(op_b, b"unrelated-doc", 4))).await;
@@ -316,6 +335,43 @@ async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
 		kube.pods.lock().unwrap().is_empty(),
 		"cancelled job must not dispatch after paused verification"
 	);
+}
+
+#[tokio::test]
+async fn a_full_state_volume_only_delays_how_an_operation_ends() {
+	for at in [Pause::Verify, Pause::Settle] {
+		let root = tempfile::tempdir().unwrap();
+		let controller = admitted(&RaceKube::default(), root.path()).await;
+		let op = Uuid::new_v4();
+		let mut held = Held::new(at, op);
+		let mut worker = submit(&controller, extraction(op, b"hello", 5));
+		held.reached(&mut worker).await;
+		FULL.lock().unwrap().insert(root.path().into());
+		drop(held);
+		let waiting = timeout(Duration::from_millis(1500), &mut worker).await;
+		assert!(waiting.is_err(), "the outcome was dropped: {waiting:?}");
+		assert_eq!(promptly(controller.document(op)).await.status, "running");
+		FULL.lock().unwrap().remove(root.path());
+		let settled = timeout(Duration::from_secs(20), worker).await.unwrap();
+		let settled = settled.unwrap().unwrap();
+		assert!(settled.termination_confirmed, "{settled:?}");
+		assert_eq!(controller.document(op).await.unwrap(), settled);
+	}
+}
+
+#[tokio::test]
+async fn outputs_are_written_once_there_is_space() {
+	let root = tempfile::tempdir().unwrap();
+	let controller = admitted(&RaceKube::default(), root.path()).await;
+	let op = Uuid::new_v4();
+	let outputs = json!({"object": STANDARD.encode("text")});
+	FULL.lock().unwrap().insert(root.path().into());
+	let full = controller.save_outputs(op, &outputs).unwrap_err();
+	assert_eq!(full.code(), &ExecutionPodErrorCode::RunnerDiskFull);
+	FULL.lock().unwrap().remove(root.path());
+	controller.save_outputs(op, &outputs).unwrap();
+	let saved = controller.isolated_output_dir(op).join("object");
+	assert_eq!(fs::read(saved).unwrap(), b"text");
 }
 
 #[tokio::test]

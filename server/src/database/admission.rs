@@ -266,7 +266,7 @@ mod tests {
 	use rstest::rstest;
 
 	#[rstest]
-	// The local budget of 65 leaves 47 Work connections: 15 kept, 32 for steps.
+	// The local budget of 66 leaves 47 Work connections: 15 kept, 32 for steps.
 	#[case(47, 1, 16)]
 	// The minimum budget of 12 leaves 8: 3 kept, 5 for steps of weight 2.
 	#[case(8, 1, 2)]

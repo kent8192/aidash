@@ -80,9 +80,19 @@ impl Rig {
 	pub fn claim_uid(&self, claim: &str) -> String {
 		self.cluster.claim(claim).unwrap().metadata.uid.unwrap()
 	}
+	/// A checkpoint request for the volume the corpus Layer holds now.
+	pub fn checkpoint(&self, scenario: &str) -> Value {
+		let mut case = request(scenario);
+		let layer = case["body"]["placement"]["layer_id"].as_str().unwrap();
+		let claim = self.cluster.claim(&format!("task-layer-{layer}"));
+		if let Some(claim) = claim {
+			case["body"]["claim_uid"] = json!(claim.metadata.uid);
+		}
+		case
+	}
 	/// Start a copy and wait for its first bytes. The helper reads the rest
 	/// after the notification.
-	async fn start_copy(&self, case: &Value) -> (TcpStream, Vec<u8>, Arc<Notify>) {
+	pub async fn start_copy(&self, case: &Value) -> (TcpStream, Vec<u8>, Arc<Notify>) {
 		let gate = Arc::new(Notify::new());
 		*self.cluster.hold_copy.lock().unwrap() = Some(gate.clone());
 		let path = case["path"].as_str().unwrap();
@@ -113,7 +123,6 @@ async fn a_missing_volume_the_server_expects_is_never_created_again() {
 		ensure(Some(lost), None, false),
 		ensure(Some(lost), None, true),
 		ensure(Some(lost), Some("stint"), false),
-		ensure(None, None, false),
 	] {
 		refused(&rig.server, &expected, "layer_gone").await;
 		assert!(rig.cluster.claim(layer).is_none(), "{expected}");
@@ -145,6 +154,19 @@ async fn a_missing_volume_the_server_expects_is_never_created_again() {
 	}
 	assert!(rig.cluster.claim(&claim).is_none());
 	assert_eq!(rig.cluster.pod(&pod), running);
+}
+
+/// The outbox names no claim until a Pod reported one, and no sandbox wrote to a
+/// volume before that.
+#[tokio::test]
+async fn the_first_command_of_a_layer_creates_its_volume() {
+	let rig = Rig::new().await;
+	let first = ensure(None, None, false);
+	let receipt = accepted(&rig.server, &first).await;
+	let claim = receipt["claim"].as_str().unwrap();
+	let uid = rig.claim_uid(claim);
+	accepted(&rig.server, &first).await;
+	assert_eq!(rig.claim_uid(claim), uid);
 }
 
 /// A stowed Layer has no volume, and its files arrive as the placement's patch.
@@ -241,7 +263,9 @@ async fn a_checkpoint_streams_the_layer_and_leaves_no_copy() {
 			_ => {}
 		}
 		*rig.cluster.layer.lock().unwrap() = Some(archive.clone());
-		let (mut conn, mut raw, gate) = rig.start_copy(&request("layer_checkpoint_final")).await;
+		let (mut conn, mut raw, gate) = rig
+			.start_copy(&rig.checkpoint("layer_checkpoint_final"))
+			.await;
 		// Without a sandbox that runs, a Pod that can only read mounts the volume.
 		let readers = pods(&rig.cluster, READER).await;
 		assert_eq!(readers.len(), usize::from(state != "running"), "{state}");
@@ -289,7 +313,7 @@ async fn a_copy_that_breaks_off_is_no_whole_archive() {
 	accepted(&rig.server, &request("pod_stop")).await;
 	let archive = cluster::archive_of(&vec![7; 1 << 20]);
 	*rig.cluster.layer.lock().unwrap() = Some(archive.clone());
-	let case = request("layer_checkpoint_stint");
+	let case = rig.checkpoint("layer_checkpoint_stint");
 	let path = case["path"].as_str().unwrap();
 
 	*rig.cluster.break_copy.lock().unwrap() = Some(200 << 10);
@@ -346,8 +370,59 @@ async fn a_checkpoint_needs_the_layer_and_the_current_generation() {
 			.lock()
 			.unwrap()
 			.iter()
-			.any(|c| c.get(1).is_some_and(|s| s == "checkpoint"))
+			.any(|c| c.iter().any(|s| s == "checkpoint"))
 	);
+}
+
+/// An empty archive is right only while no Pod ever used the volume.
+#[tokio::test]
+async fn a_volume_that_binds_during_the_checks_is_not_read_as_empty() {
+	let rig = Rig::new().await;
+	let (_, claim) = rig.running().await;
+	accepted(&rig.server, &request("pod_stop")).await;
+	rig.cluster.unbind(&claim);
+	let case = rig.checkpoint("layer_checkpoint_stint");
+	let path = case["path"].as_str().unwrap();
+	let empty = rig.server.fetch(path, Some(&case["body"])).await;
+	assert!(empty.complete && empty.body == vec![0; 10240]);
+
+	*rig.cluster.bind_on_list.lock().unwrap() = Some(claim);
+	refused(&rig.server, &case, "stale_generation").await;
+	let whole = rig.server.fetch(path, Some(&case["body"])).await;
+	assert!(whole.complete && whole.body != empty.body);
+}
+
+/// The deletion of a reader can fail after its request was answered.
+#[tokio::test]
+async fn the_monitor_removes_a_reader_that_no_request_uses() {
+	let rig = Rig::new().await;
+	rig.running().await;
+	accepted(&rig.server, &request("pod_stop")).await;
+	*rig.cluster.layer.lock().unwrap() = Some(cluster::archive_of(&vec![7; 1 << 20]));
+	let case = rig.checkpoint("layer_checkpoint_stint");
+	let (_conn, _, gate) = rig.start_copy(&case).await;
+	let mut left: k8s_openapi::api::core::v1::Pod =
+		serde_json::from_value(pods(&rig.cluster, READER).await[0].clone()).unwrap();
+	let used = left.metadata.name.clone().unwrap();
+	let other = uuid::Uuid::new_v4().to_string();
+	left.metadata.name = Some(format!("layer-read-{other}"));
+	left.metadata
+		.labels
+		.as_mut()
+		.unwrap()
+		.insert(READER.into(), other);
+	rig.cluster.create(&left).await.unwrap();
+
+	rig.server.monitor();
+	timeout(Duration::from_secs(5), async {
+		while pods(&rig.cluster, READER).await.len() > 1 {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the abandoned reader stayed");
+	assert!(rig.cluster.pod(&used).is_some());
+	gate.notify_one();
 }
 
 #[tokio::test]
@@ -429,7 +504,7 @@ async fn a_late_command_never_reaches_a_newer_incarnation() {
 		ensure(None, None, true),
 		request("pod_ensure"),
 		request("layer_quiesce"),
-		request("layer_checkpoint_final"),
+		rig.checkpoint("layer_checkpoint_final"),
 		rig.release(&uid),
 	] {
 		refused(&rig.server, &late, "stale_generation").await;

@@ -203,6 +203,15 @@ task_calls!(GuestControl {
 	start_preview(PreviewStartRequest) -> PreviewTarget = {"operation_id":"","address":"10.0.0.2:1"};
 	stop_preview(OperationRequest) -> CommandResult = {"operation_id":"preview-stop","status":"cancelled"};
 });
+/// How a route answers a body it does not accept: a size over its own limit
+/// names itself, so that nobody looks for a fault in the content (#2197).
+fn refused_body(size: usize, limit: usize) -> (u16, &'static str) {
+	if size > limit {
+		(413, "request_too_large")
+	} else {
+		(400, "invalid_request")
+	}
+}
 /// Answers what was asked of it as the status.
 fn job(job: Uuid, asked: &str) -> Reply<JobResponse> {
 	Ok(serde_json::from_value(json!({"operation_id":job,"status":asked})).unwrap())
@@ -214,6 +223,7 @@ impl ExternalAgentControl for Controller {
 			protocol: "jobs".into(),
 			verified: true,
 			sign_in: true,
+			capabilities: None,
 		})
 	}
 	async fn submit_job(&self, request: JobRequest) -> Reply<JobResponse> {
@@ -482,8 +492,9 @@ async fn send(mut stream: impl AsyncRead + AsyncWrite + Unpin, route: &str, body
 		"{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-request-id: abc\r\ntraceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-01\r\nContent-Length: {}\r\n\r\n",
 		body.len()
 	);
-	stream.write_all(request.as_bytes()).await.unwrap();
-	let _ = stream.write_all(body).await;
+	// In one write: a route that answers without reading the body closes the
+	// connection, and a body still on its way would then reset it.
+	let _ = stream.write_all(&[request.as_bytes(), body].concat()).await;
 	let mut response = String::new();
 	let _ = timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
 		.await
@@ -582,8 +593,12 @@ async fn typed_routes_keep_the_boundary_of_the_others() {
 		padded.resize(8193, b' ');
 		for body in [&b"{}"[..], b"not json", &padded] {
 			let (status, refusal) = call(route, body).await;
-			assert_eq!(status, 400, "{route}: {refusal}");
-			assert_eq!(refusal["code"], "invalid_request", "{route}");
+			let want = refused_body(body.len(), 8192);
+			assert_eq!(
+				(status, refusal["code"].as_str()),
+				(want.0, Some(want.1)),
+				"{route}"
+			);
 		}
 		assert_eq!(call(route, &vec![b' '; (2 << 20) + 1]).await.0, 413);
 	}
@@ -659,8 +674,11 @@ async fn task_layer_routes_take_their_own_requests_only() {
 		}
 		for (route, body) in wrong {
 			let (status, _, refusal) = call(&route, &body).await;
-			assert_eq!(status, 400, "{route}: {refusal}");
-			assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+			// Only the reset has a limit of its own.
+			let limit = if named { usize::MAX } else { 512 };
+			let (want, code) = refused_body(body.len(), limit);
+			assert_eq!(status, want, "{route}: {refusal}");
+			assert!(refusal.contains(code), "{route}: {refusal}");
 		}
 	}
 	for method in ["OPTIONS", "HEAD", "PATCH"] {
@@ -887,8 +905,9 @@ async fn the_routes_of_a_space_answer_its_state_and_refuse_its_reset() {
 		(refuse, format!("{reset:513}")),
 	] {
 		let (status, refusal) = exchange(addr, route, &body).await;
-		assert_eq!(status, 400, "{route}: {refusal}");
-		assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+		let (want, code) = refused_body(body.len(), 512);
+		assert_eq!(status, want, "{route}: {refusal}");
+		assert!(refusal.contains(code), "{route}: {refusal}");
 	}
 	for path in [health, refuse] {
 		let get = path.replace("POST", "GET");
@@ -968,8 +987,14 @@ async fn external_agent_routes_take_their_own_requests_only() {
 		),
 	] {
 		let (status, refusal) = exchange(addr, &route, &body).await;
-		assert_eq!(status, 400, "{route}: {refusal}");
-		assert!(refusal.contains("invalid_request"), "{route}: {refusal}");
+		let limit = if route.contains("callback") {
+			16384
+		} else {
+			4096
+		};
+		let (want, code) = refused_body(body.len(), limit);
+		assert_eq!(status, want, "{route}: {refusal}");
+		assert!(refusal.contains(code), "{route}: {refusal}");
 	}
 	for path in ["/log", "/auth/other", "/inputs"] {
 		let route = format!("POST {JOB}{path}");

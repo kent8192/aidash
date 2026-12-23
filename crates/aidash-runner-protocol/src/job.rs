@@ -17,6 +17,56 @@ pub struct JobRequest {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub files: Option<Manifest>,
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub profile_mode: Option<ProfileMode>,
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub credential_generation: Option<u64>,
+	/// The Runner instance that may run the job. Another one refuses it, because
+	/// the first may have run it already (#2197).
+	#[serde(
+		default,
+		deserialize_with = "present",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub instance: Option<Uuid>,
+}
+
+/// How a job mounts the person's profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileMode {
+	/// A private copy that is deleted with the job and never written back.
+	EphemeralSnapshot,
+	/// The master profile, one job at a time.
+	MasterSerialized,
+}
+
+/// How the Runner copies a profile for `ProfileMode::EphemeralSnapshot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotStrategy {
+	#[default]
+	Serialized,
+	CsiClone,
+	SnapshotterPod,
+}
+
+/// What the job API of this Runner supports. Older Runners omit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCapabilities {
+	pub profile_modes: Vec<ProfileMode>,
+	pub snapshot_strategy: SnapshotStrategy,
+	pub structured_failures: bool,
+	pub credential_generation: bool,
+	pub gateway_ephemeral_profile: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,8 +115,21 @@ pub struct JobResponse {
 	pub artifacts: Option<Manifest>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub artifacts_error: Option<String>,
+	/// `collected`, `absent` or `not_collected`: what became of the job's files.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub artifacts_state: Option<String>,
+	/// The exit code of the ACP process, when its end was observed.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub exit_code: Option<i64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub permissions: Option<Vec<Permission>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub effective_profile_mode: Option<ProfileMode>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub credential_generation: Option<u64>,
+	/// The Runner had no record of this job when it was cancelled.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unknown: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,8 +181,8 @@ pub enum Call {
 	Authenticate {},
 	Prompt {
 		text: String,
-		/// The server sends null when the Agent chose no model.
-		#[serde(skip_serializing_if = "Option::is_none")]
+		/// The server sends null when the Agent chose no model. The digest of an
+		/// accepted job covers that null, so it is never left out.
 		model: Option<String>,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		session: Option<String>,
@@ -231,6 +294,8 @@ pub struct JobHealth {
 	pub protocol: String,
 	pub verified: bool,
 	pub sign_in: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub capabilities: Option<JobCapabilities>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

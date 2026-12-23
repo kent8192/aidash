@@ -54,10 +54,23 @@ fn findings(pinned: &PluginTools) -> Vec<(String, Reason, String)> {
 		.collect()
 }
 
+async fn pin_for_run(
+	sessions: &Arc<FakeSessions>,
+	run: Uuid,
+	snapshot: &BindingSnapshot,
+) -> Result<PluginTools> {
+	let sessions: Arc<dyn PluginSessions> = sessions.clone();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::pin_for_run(outside, &sessions, run, snapshot).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn a_listed_server_pins_its_tools_over_the_runs_session() {
 	let snapshot = plugin_snapshot(vec![stored_plugin("acme", &[])], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", Listed::Tools(vec![listed_tool("search")]));
 	let run = Uuid::new_v4();
 
@@ -75,7 +88,7 @@ async fn a_listed_server_pins_its_tools_over_the_runs_session() {
 #[tokio::test]
 async fn an_invalid_listed_schema_is_excluded_from_the_runs_provider_tools() {
 	let snapshot = plugin_snapshot(vec![stored_plugin("acme", &[])], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	let mut invalid = listed_tool("broken");
 	invalid.input_schema = json!({"type": 7});
 	sessions.script("docs", Listed::Tools(vec![invalid, listed_tool("search")]));
@@ -111,7 +124,7 @@ async fn a_server_the_plugin_serves_over_stdio_is_not_listed() {
 		&[],
 	);
 	let snapshot = plugin_snapshot(vec![plugin], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", Listed::Tools(vec![]));
 
 	pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
@@ -152,7 +165,7 @@ async fn a_server_that_fails_is_left_out_with_a_typed_cause_and_nothing_else(
 	#[case] cause: &str,
 ) {
 	let snapshot = plugin_snapshot(vec![stored_plugin("acme", &[])], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", listed);
 
 	let pinned = pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
@@ -173,7 +186,7 @@ async fn a_server_that_never_answers_times_out_after_ten_seconds_and_the_others_
 		vec![plugin("acme", &["docs", "slow", "wiki"])],
 		serde_json::Value::Null,
 	);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions
 		.script("docs", Listed::Tools(vec![listed_tool("search")]))
 		.script("slow", Listed::Hang)
@@ -201,7 +214,7 @@ async fn all_remote_listings_start_concurrently() {
 	let names: Vec<String> = (0..6).map(|index| format!("s{index}")).collect();
 	let refs: Vec<&str> = names.iter().map(String::as_str).collect();
 	let snapshot = plugin_snapshot(vec![plugin("acme", &refs)], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	for name in &names {
 		sessions.script_after(
 			name,
@@ -239,7 +252,7 @@ async fn aliases_of_the_runs_bindings_are_taken() {
 			)]);
 		},
 	);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script(
 		"docs",
 		Listed::Tools(vec![listed_tool("search"), listed_tool("read")]),
@@ -262,7 +275,7 @@ async fn the_agents_choices_narrow_the_pin() {
 		vec![stored_plugin("acme", &[])],
 		json!({"acme": {"docs": {"tools": ["read"]}}}),
 	);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script(
 		"docs",
 		Listed::Tools(vec![listed_tool("search"), listed_tool("read")]),
@@ -278,7 +291,7 @@ async fn the_agents_choices_narrow_the_pin() {
 #[tokio::test]
 async fn an_agent_without_plugins_lists_nothing() {
 	let snapshot = plugin_snapshot(vec![], serde_json::Value::Null);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 
 	let pinned = pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
 		.await
@@ -313,7 +326,7 @@ async fn pinning_retains_a_structured_authentication_finding_without_waiting(
 			resource: resource.clone(),
 		},
 	};
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", Listed::Connection(challenge.clone()));
 	let pinned = pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
 		.await
@@ -338,7 +351,7 @@ async fn consent_relists_only_the_missing_server_and_preserves_the_other_pins() 
 		vec![plugin("acme", &["docs", "other"])],
 		serde_json::Value::Null,
 	);
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	let resource = "https://docs.example.com/mcp";
 	sessions.script(
 		"docs",
@@ -352,9 +365,15 @@ async fn consent_relists_only_the_missing_server_and_preserves_the_other_pins() 
 	let kept = pinned.servers[0].clone();
 	sessions.script("docs", Listed::Tools(vec![listed_tool("search")]));
 	sessions.script("other", Listed::Tools(vec![listed_tool("changed")]));
-	let connected = reconnect_for_run(&sessions, run, &snapshot, &pinned, resource)
-		.await
-		.unwrap();
+	let dyn_sessions: Arc<dyn PluginSessions> = sessions.clone();
+	let connected = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			reconnect_for_run(outside, &dyn_sessions, run, &snapshot, &pinned, resource).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(connected.servers[0], kept);
 	assert_eq!(
 		aliases(&connected),
@@ -392,14 +411,17 @@ fn attach_target() -> (PluginServer, RemoteServer) {
 
 #[tokio::test]
 async fn an_attach_time_listing_returns_names_and_the_digests_the_run_start_pin_checks() {
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	let tool = listed_tool("search");
 	sessions.script("docs", Listed::Tools(vec![tool.clone()]));
 	let (server, config) = attach_target();
 
-	let listing = list_for_attach(&sessions, &server, &config, None)
-		.await
-		.unwrap();
+	let listing = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| list_for_attach(outside, sessions.as_ref(), &server, &config, None).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(
 		listing,
@@ -432,13 +454,16 @@ async fn an_attach_time_listing_that_fails_says_why_and_lists_nothing(
 	#[case] listed: Listed,
 	#[case] reason: &str,
 ) {
-	let sessions = FakeSessions::default();
+	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", listed);
 	let (server, config) = attach_target();
 
-	let listing = list_for_attach(&sessions, &server, &config, None)
-		.await
-		.unwrap();
+	let listing = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| list_for_attach(outside, sessions.as_ref(), &server, &config, None).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(
 		listing,

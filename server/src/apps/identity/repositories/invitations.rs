@@ -14,7 +14,6 @@ use aidash_domain::identity::tenant_administration::{
 };
 use aidash_domain::policy::PolicyBundle;
 use chrono::{DateTime, Duration, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::orm::{AtomicTransaction, Json, Model};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -156,22 +155,18 @@ pub(crate) async fn list(
 const ISSUE_LOCK: i64 = 23_800_239;
 
 async fn lock_issues(tx: &mut AtomicTransaction, tenant: &str) -> Result<()> {
-	use reinhardt::db::backends::TransactionExecutor;
-	use reinhardt::db::orm::execution::convert_values;
-	use reinhardt::query::{
-		Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-	};
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(tenant).into(), Expr::value(ISSUE_LOCK).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
-	Ok(())
+	use crate::database::lock_order::{self, LockKey, LockResource};
+	use reinhardt::query::{Expr, IntoIden, SimpleExpr};
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryInvitation,
+		LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(tenant).into(), Expr::value(ISSUE_LOCK).into()],
+		)],
+	)
+	.await
 }
 
 pub(crate) async fn revoke(
@@ -180,15 +175,23 @@ pub(crate) async fn revoke(
 	id: Uuid,
 	actor: &AdministrationActor,
 ) -> Result<TenantInvitation> {
-	let mut invitation = TenantInvitation::objects()
-		.filter(TenantInvitation::field_id().eq(id))
-		.filter(TenantInvitation::field_tenant().eq(tenant.to_owned()))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("invitation".into()))?;
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+	let mut invitation = lock_order::queries::query_optional_model::<TenantInvitation>(
+		tx,
+		LockResource::TenantInvitations,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(TenantInvitation::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.to_owned(),
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("invitation".into()))?;
 	if invitation.redeemed_at.is_some() || invitation.revoked_at.is_some() {
 		return Err(Error::Conflict(
 			"the Invitation was already used or revoked".into(),
@@ -230,16 +233,35 @@ pub(crate) async fn usable(
 		.filter(TenantInvitation::field_revoked_at().is_null())
 		.filter(TenantInvitation::field_redeemed_at().is_null())
 		.filter(TenantInvitation::field_expires_at().gt(now));
-	let mut rows = if lock {
-		query
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-	} else {
-		query.all_with_db(tx).await?
-	};
-	Ok(rows.pop())
+	if lock {
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
+		let token_hash = digest(secret);
+		return lock_order::queries::query_optional_model::<TenantInvitation>(
+			tx,
+			LockResource::TenantInvitations,
+			vec![LockKey::Text(
+				token_hash
+					.iter()
+					.map(|byte| format!("{byte:02x}"))
+					.collect::<String>(),
+			)],
+			LockMode::Update,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(TenantInvitation::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+				.and_where(Expr::col("token_hash").eq(Expr::value(token_hash)))
+				.and_where(Expr::col("revoked_at").is_null())
+				.and_where(Expr::col("redeemed_at").is_null())
+				.and_where(Expr::col("expires_at").gt(Expr::value(now)))
+				.to_owned(),
+		)
+		.await;
+	}
+	let rows = query.all_with_db(tx).await?;
+	Ok(rows.into_iter().next())
 }
 
 /// Spends `invitation` on a new Registration Request addressed to its Tenant,
@@ -255,12 +277,24 @@ pub(crate) async fn redeem(
 	// An approval maps the identity under this row lock, so taking it before
 	// the membership check means one committing meanwhile is seen here and
 	// the link stays unspent. `open_addressed` takes the same lock again.
-	DashboardIdentity::objects()
-		.filter(DashboardIdentity::field_id().eq(identity))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?;
+	{
+		use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+		use reinhardt::query::{Alias, Expr, ExprTrait, Query};
+		lock_order::query_optional(
+			tx,
+			LockResource::DashboardIdentities,
+			vec![LockKey::Uuid(identity)],
+			LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(DashboardIdentity::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(identity)))
+				.to_owned(),
+			None,
+		)
+		.await?;
+	}
 	// The session, after the identity as at the write boundary: a logout
 	// committing meanwhile waits, or is seen here and spends nothing.
 	session.current(tx, true).await?;

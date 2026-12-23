@@ -40,9 +40,11 @@ fn request_timeout(path: &str) -> Duration {
 impl RunnerHttp {
 	async fn raw_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&Value>,
+		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
 		let timeout = request_timeout(path);
@@ -54,13 +56,21 @@ impl RunnerHttp {
 				format!("{}{path}", self.endpoint.trim_end_matches('/')),
 			)
 			.timeout(timeout);
+		if let Some(trace) = trace {
+			request = request.header("traceparent", &trace.header);
+		}
 		if let Some(body) = body {
 			request = request.json(body);
 		}
-		let response = request.send().await.map_err(crate::http_error)?;
-		let status = response.status();
-		let value: Value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
-		Ok((status, value))
+		outside
+			.exclusive(async || {
+				let response = request.send().await.map_err(crate::http_error)?;
+				let status = response.status();
+				let value: Value =
+					crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+				Ok((status, value))
+			})
+			.await
 	}
 }
 /// Whether `operation_not_found` on this route is an observation the caller
@@ -83,7 +93,12 @@ fn observes_a_job(method: &str, path: &str) -> bool {
 /// The typed error of a refusal. Only its code decides what it means: a reply
 /// without one comes from another version or from a proxy, and is never taken
 /// for lost work (#2197).
-fn refusal(path: &str, status: u16, value: &Value) -> Error {
+fn refusal(
+	path: &str,
+	status: u16,
+	value: &Value,
+	trace: Option<crate::telemetry::TraceParent>,
+) -> Error {
 	let Some(code) = value["code"].as_str() else {
 		return Error::upstream(
 			Service::Runner,
@@ -98,6 +113,7 @@ fn refusal(path: &str, status: u16, value: &Value) -> Error {
 			route: path.into(),
 			status,
 			detail: value.get("detail").filter(|d| !d.is_null()).cloned(),
+			trace_id: trace.map(|trace| trace.trace_id),
 			..RunnerCall::default()
 		})),
 	}))
@@ -105,7 +121,13 @@ fn refusal(path: &str, status: u16, value: &Value) -> Error {
 
 #[async_trait]
 impl RunnerTransport for RunnerHttp {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		// Reject retired paths even when the peer still serves the old API.
 		if path.starts_with("/v1/")
 			&& matches!(
@@ -114,11 +136,14 @@ impl RunnerTransport for RunnerHttp {
 			) {
 			return Err(Error::Forbidden);
 		}
-		let (status, value) = self.raw_request(method, path, body).await?;
+		let trace = crate::telemetry::traceparent();
+		let (status, value) = self
+			.raw_request(outside, method, path, body, trace.as_ref())
+			.await?;
 		if status.is_success() {
 			return Ok(value);
 		}
-		let refused = refusal(path, status.as_u16(), &value);
+		let refused = refusal(path, status.as_u16(), &value, trace);
 		if refused.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound)
 			&& observes_a_job(method, path)
 		{
@@ -131,6 +156,7 @@ mod execution_pod;
 pub use aidash_runner_protocol::task::{
 	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
 };
+pub use execution_pod::SnapshotStream;
 
 mod space_base_staging;
 #[cfg(test)]

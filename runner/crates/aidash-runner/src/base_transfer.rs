@@ -2,6 +2,7 @@
 use crate::{
 	Controller, Reply, bad,
 	kube_transport::{Exec, Outcome},
+	refusal::unwritten,
 	unavailable,
 };
 use aidash_runner_protocol::task::PruneChunk;
@@ -64,15 +65,15 @@ pub(crate) fn chunk(folder: &Path, r: &PruneChunk) -> Reply<bool> {
 	let bytes = STANDARD.decode(&r.data).map_err(|_| bad())?;
 	let (at, last) = (r.offset, r.complete);
 	if bytes.len() > 1 << 20 {
-		return Err(bad());
+		return Err(crate::too_large("a prune chunk exceeds 1 MiB"));
 	}
-	fs::create_dir_all(folder).map_err(|_| unavailable())?;
+	fs::create_dir_all(folder).map_err(unwritten)?;
 	let mut file = File::options()
 		.create(true)
 		.append(true)
 		.read(true)
 		.open(path.with_extension("partial"))
-		.map_err(|_| unavailable())?;
+		.map_err(unwritten)?;
 	let size = file.metadata().map_err(|_| unavailable())?.len();
 	if at > size || last && (!bytes.is_empty() || size != at) {
 		return Err(bad());
@@ -83,11 +84,10 @@ pub(crate) fn chunk(folder: &Path, r: &PruneChunk) -> Reply<bool> {
 		.and_then(|_| file.read_exact(&mut existing))
 		.map_err(|_| unavailable())?;
 	if existing != bytes[..overlap] {
-		return Err(bad());
+		return Err(crate::changed());
 	}
-	file.write_all(&bytes[overlap..])
-		.map_err(|_| unavailable())?;
-	if last && !publish(&path).map_err(|_| unavailable())? {
+	file.write_all(&bytes[overlap..]).map_err(unwritten)?;
+	if last && !publish(&path).map_err(unwritten)? {
 		return Err(bad());
 	}
 	Ok(true)
@@ -157,21 +157,21 @@ fn transfer(parts: &Parts, body: Bytes, path: &Path) -> Reply<Response> {
 			{
 				return Err(bad());
 			}
-			fs::create_dir_all(path.parent().unwrap()).map_err(|_| unavailable())?;
+			fs::create_dir_all(path.parent().unwrap()).map_err(unwritten)?;
 			if stored.is_none()
 				&& let Some(n) = declared
 			{
-				crate::journal::save(&side, &Value::from(n)).map_err(|_| unavailable())?;
+				crate::journal::save(&side, &Value::from(n)).map_err(unwritten)?;
 			}
 			let mut f = File::options()
 				.append(true)
 				.create(true)
 				.open(&tmp)
-				.map_err(|_| unavailable())?;
+				.map_err(unwritten)?;
 			f.write_all(&body)
 				.and_then(|_| f.sync_all())
-				.map_err(|_| unavailable())?;
-			if length == Some(offset) && !publish(path).map_err(|_| unavailable())? {
+				.map_err(unwritten)?;
+			if length == Some(offset) && !publish(path).map_err(unwritten)? {
 				return Ok(StatusCode::from_u16(460).unwrap().into_response());
 			}
 		}

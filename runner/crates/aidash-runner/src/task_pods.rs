@@ -13,9 +13,12 @@ mod storage;
 mod thread_wipe;
 use crate::{
 	Controller, ExecutionPodErrorCode as Code, Failure, Reply, bad, base_transfer,
+	execution_pod::CLAIM_WAIT,
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
-	refusal, unavailable,
+	refusal,
+	refusal::unwritten,
+	unavailable,
 };
 use aidash_runner_protocol::task::{PoolRequest, PoolResponse, TaskRequest};
 use axum::http::StatusCode;
@@ -66,7 +69,7 @@ fn load(p: &Path) -> Reply<V> {
 	}
 }
 fn store(p: &Path, v: &V) -> Reply<()> {
-	save(p, v).map_err(|_| unavailable())
+	save(p, v).map_err(unwritten)
 }
 fn allocation(p: &V) -> String {
 	format!(
@@ -134,6 +137,13 @@ fn granted(expires: u64) -> Reply<()> {
 	}
 	Ok(())
 }
+/// Refuse a request whose lease ended while it waited for a lock.
+fn still_granted(expires: i64) -> Reply<()> {
+	if expires.unsigned_abs() <= now() {
+		return Err(stale());
+	}
+	Ok(())
+}
 /// Check the envelope of one typed Task call and return its placement.
 fn accept<T>(task: Uuid, request: &TaskRequest<T>) -> Reply<V> {
 	let p = serde_json::to_value(&request.placement).map_err(|_| bad())?;
@@ -185,23 +195,26 @@ impl Controller {
 		let claim_name = live::claim_name(&pod_id);
 
 		let _lock = self.execution_lock.lock().await;
-		let pods = self.pods_of(&pod_id).await?;
+		let pods = if settings.is_some() {
+			self.pods_of(&pod_id).await?
+		} else {
+			self.every_pod_of(&pod_id).await?
+		};
 		let claim = self
 			.kube
 			.get_claim(&claim_name)
 			.await
 			.map_err(|_| unavailable())?;
 		// A Task that claimed the Pod owns both, and a newer request goes first.
-		if pods
-			.iter()
-			.map(|pod| &pod.metadata)
-			.chain(claim.iter().map(|claim| &claim.metadata))
-			.any(|meta| {
-				live::label(meta, live::TASK_GENERATION).is_some()
-					|| live::label(meta, live::SPACE) != Some(&space)
-					|| live::generation(meta, live::POD_GENERATION)
-						.is_none_or(|held| held > generation)
-			}) {
+		if pods.iter().map(|pod| &pod.metadata).any(|meta| {
+			live::label(meta, live::TASK_GENERATION).is_some()
+				|| live::label(meta, live::SPACE) != Some(&space)
+				|| live::generation(meta, live::POD_GENERATION).is_none_or(|held| held > generation)
+		}) || claim
+			.as_ref()
+			.is_some_and(|claim| live::label(&claim.metadata, live::SPACE) != Some(&space))
+			|| self.newer_journal(&placement)?
+		{
 			return Err(stale());
 		}
 		let warm = pods
@@ -238,9 +251,6 @@ impl Controller {
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
-		if let Some(claim) = &claim {
-			self.label_claim(&placement, claim).await?;
-		}
 		let mut body = serde_json::to_value(settings).map_err(|_| bad())?;
 		body["scratch_space_id"] = space.into();
 		body["placement"] = placement;
@@ -252,7 +262,7 @@ impl Controller {
 			retired: false,
 		})
 	}
-	/// Delete the live Warm Pods of one row, the requested generation even if
+	/// Delete the Warm Pods of one row, ended ones too, the requested generation even if
 	/// only its journal is left, and the volume no Task claimed.
 	async fn retire_warm_pods(
 		&self,
@@ -260,6 +270,7 @@ impl Controller {
 		requested: V,
 		claim_name: &str,
 	) -> Reply<()> {
+		let placement_layer = requested["layer_id"].clone();
 		if !warm.iter().any(|p| name(p) == name(&requested))
 			&& self.task_journal(&requested)?.is_dir()
 		{
@@ -269,19 +280,22 @@ impl Controller {
 			let request = json!({"placement":p});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
 		}
-		let held = || async {
-			self.kube
-				.get_claim(claim_name)
-				.await
-				.map_err(|_| unavailable())
-		};
-		if let Some(claim) = held().await? {
+		// Another Pod on the volume belongs to a Task that took the Layer over.
+		if self.layer_mounted(id(&placement_layer)?).await? {
+			return Err(stale());
+		}
+		if let Some(claim) = self
+			.kube
+			.get_claim(claim_name)
+			.await
+			.map_err(|_| unavailable())?
+		{
 			let uid = claim.metadata.uid.ok_or_else(unavailable)?;
 			self.kube
 				.delete_claim(claim_name, &uid)
 				.await
 				.map_err(|_| unavailable())?;
-			if held().await?.is_some() {
+			if !self.claim_gone(claim_name, &uid, CLAIM_WAIT).await {
 				return Err(unavailable());
 			}
 		}

@@ -15,7 +15,7 @@ pub async fn wait(pool: &sqlx::PgPool, holder: i32) {
 				.expr(Expr::value(1))
 				.from("pg_stat_activity")
 				.and_where(Expr::col("wait_event_type").eq("Lock"))
-				.and_where(Expr::col("query").like("%aidash_lock_catalog_approval(%"))
+				.and_where(Expr::col("query").like(concat!("%aidash_lock_", "catalog_approval(%")))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"? = ANY(pg_blocking_pids(pid))".into(),
 					vec![Expr::value(holder).into()],

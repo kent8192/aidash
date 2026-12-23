@@ -31,6 +31,10 @@ pub enum Kind {
 	AccountSuspended,
 	IdentityStatusUnavailable,
 	IdentityDisabled,
+	/// The Root Conductor ended two turns in a row leaving the same Conductor
+	/// Requests undecided (ADR 0240 §6). A person guides or resumes it, or
+	/// replaces the Conductor.
+	ConductorRequestsUnresolved,
 }
 
 impl From<Failure> for Kind {

@@ -24,17 +24,43 @@ impl TenantAdministrator {
 		Ok(snapshot)
 	}
 
-	/// [`Self::locked_for`] for an Authority Change decided by [`Self::may_change`].
-	pub(crate) async fn locked_for_change(
+	/// Evaluates under the locked policy without taking the audit cursor yet.
+	/// Callers that lock more tables append the returned decision at the end.
+	pub(crate) async fn locked_authorized(
 		&self,
 		tx: &mut AtomicTransaction,
 		action: &str,
 		exclusive: bool,
-	) -> Result<Snapshot> {
+	) -> Result<(Snapshot, (Evaluation, Decision))> {
+		let snapshot = self.lock(tx, exclusive).await?;
+		let decision = self.authorize(&snapshot, action, rules::COLLECTION, json!({}))?;
+		Ok((snapshot, decision))
+	}
+
+	/// [`Self::locked_authorized`] for a change of the Tenant's own settings.
+	/// The Tenant row serializes such changes and ranks between the policy and
+	/// this administrator's credential, so it is taken between them.
+	pub(crate) async fn locked_settings(
+		&self,
+		tx: &mut AtomicTransaction,
+		action: &str,
+		exclusive: bool,
+	) -> Result<(Snapshot, (Evaluation, Decision))> {
+		let snapshot = self.lock_settings(tx, exclusive).await?;
+		let decision = self.authorize(&snapshot, action, rules::COLLECTION, json!({}))?;
+		Ok((snapshot, decision))
+	}
+
+	/// [`Self::locked_for`] for an Authority Change decided by [`Self::may_change`].
+	pub(crate) async fn locked_change_authorized(
+		&self,
+		tx: &mut AtomicTransaction,
+		action: &str,
+		exclusive: bool,
+	) -> Result<(Snapshot, (Evaluation, Decision))> {
 		let snapshot = self.lock_change(tx, exclusive, action).await?;
-		self.require(tx, &snapshot, action, rules::COLLECTION, json!({}))
-			.await?;
-		Ok(snapshot)
+		let decision = self.authorize(&snapshot, action, rules::COLLECTION, json!({}))?;
+		Ok((snapshot, decision))
 	}
 
 	pub(crate) async fn policy_snapshot(&self, db: &Pool) -> Result<Snapshot> {
@@ -127,8 +153,8 @@ impl TenantAdministrator {
 		)?;
 		let exclusive = self.may_change(db, rules::POLICY_UPDATE).await?;
 		db.atomic(&self.scope()?, async |tx| {
-			let mut snapshot = self
-				.locked_for_change(tx, rules::POLICY_UPDATE, exclusive)
+			let (mut snapshot, (evaluation, decision)) = self
+				.locked_change_authorized(tx, rules::POLICY_UPDATE, exclusive)
 				.await?;
 			if snapshot.revision != expected_revision {
 				return Err(Error::Conflict("authorization revision changed".into()));
@@ -151,6 +177,7 @@ impl TenantAdministrator {
 					},
 				)
 				.await?;
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
 			Ok(snapshot)
 		})
 		.await

@@ -1,6 +1,10 @@
 //! Task completion conditions and the evidence returned by the Goal judge.
 
-use crate::{Error, Result, registry::EntityRef};
+use crate::{
+	Error, Result,
+	registry::EntityRef,
+	settlement::{AdoptedVerdictRef, AttemptId, EvidenceFingerprint, Sha256Digest},
+};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -130,6 +134,111 @@ pub struct VerdictRecord {
 	pub model: Option<EntityRef>,
 	pub cost_nanocredits: Option<i64>,
 	pub judged_at: DateTime<Utc>,
+	/// Digest of the evidence and the answer the judge was shown. Peers that
+	/// predate it send none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_digest: Option<Sha256Digest>,
+	/// Given by the Home that stores the verdict, never by its sender.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub identity: Option<VerdictIdentity>,
+}
+
+/// What a stored verdict was judged for: one attempt at one Goal revision
+/// (ADR 0253).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictIdentity {
+	pub verdict_id: Uuid,
+	pub attempt_id: AttemptId,
+	pub goal_revision: scope::GoalRevision,
+	pub evidence_fingerprint: EvidenceFingerprint,
+}
+
+impl VerdictRecord {
+	/// Bind the verdict to the attempt and Goal revision the Home judged it
+	/// for. The fingerprint covers what the judge saw; without a digest from
+	/// the judge it covers the verdict itself, which is all the Home received.
+	pub fn identified(
+		&self,
+		verdict_id: Uuid,
+		attempt_id: AttemptId,
+		goal_revision: scope::GoalRevision,
+	) -> Result<Self> {
+		use evidence::{feed_bytes, feed_i64, feed_str, feed_u64, finalize_hex};
+		use sha2::{Digest, Sha256};
+		let mut hasher = Sha256::new();
+		feed_bytes(&mut hasher, b"aidash-verdict-evidence-v1");
+		feed_u64(&mut hasher, goal_revision.get());
+		hasher.update(attempt_id.as_uuid().as_bytes());
+		feed_str(&mut hasher, &self.goal);
+		match &self.input_digest {
+			Some(digest) => {
+				hasher.update([1]);
+				feed_str(&mut hasher, digest.as_str());
+			}
+			None => {
+				hasher.update([0]);
+				hasher.update(self.run_id.as_bytes());
+				feed_i64(&mut hasher, self.response_epoch);
+				feed_str(&mut hasher, &serde_json::to_string(&self.judgment)?);
+			}
+		}
+		Ok(Self {
+			identity: Some(VerdictIdentity {
+				verdict_id,
+				attempt_id,
+				goal_revision,
+				evidence_fingerprint: EvidenceFingerprint::new(Sha256Digest::parse(
+					&finalize_hex(hasher),
+				)?),
+			}),
+			..self.clone()
+		})
+	}
+
+	/// Adopt this verdict for `attempt_id` at `goal_revision`. A verdict that
+	/// is not final, or was judged for another attempt or an earlier Goal,
+	/// settles nothing.
+	pub fn adopt(
+		&self,
+		attempt_id: AttemptId,
+		goal_revision: scope::GoalRevision,
+	) -> Result<AdoptedVerdictRef> {
+		let identity = self
+			.identity
+			.as_ref()
+			.filter(|identity| {
+				self.judgment.verdict != Verdict::NotYet
+					&& identity.attempt_id == attempt_id
+					&& identity.goal_revision == goal_revision
+			})
+			.ok_or_else(|| {
+				Error::Conflict("Completion requires a current terminal Goal verdict".into())
+			})?;
+		AdoptedVerdictRef::new(
+			identity.verdict_id,
+			identity.attempt_id,
+			identity.goal_revision.get(),
+			identity.evidence_fingerprint.clone(),
+		)
+	}
+}
+
+/// Digest of what a judge is shown for one answer.
+pub fn judge_input_digest(evidence: &evidence::Evidence, answer: &str) -> Result<Sha256Digest> {
+	Sha256Digest::parse(
+		evidence::JudgmentValidityFingerprint::compute(&evidence::ValidityFingerprintInput {
+			goal_revision: scope::GoalRevision::INITIAL,
+			generation: 0,
+			revision: 0,
+			participant_run_id: None,
+			participant_attempt: None,
+			evidence,
+			attachment_digests: &[],
+			submitted_content: answer,
+		})
+		.as_str(),
+	)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

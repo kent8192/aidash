@@ -29,19 +29,31 @@ pub async fn get(
 	reinhardt::Query(query): reinhardt::Query<ManagementQuery>,
 	reinhardt::Path(id): reinhardt::Path<Uuid>,
 ) -> reinhardt::http::ViewResult<reinhardt::Response> {
-	crate::http::json(match actor {
-		Actor::DeploymentAdministrator => {
-			crate::authorization::execution::safety_stop::facts(&runtime, id, query.tenant)
-				.await
-				.map(ManagementView::Administrator)
-		}
-		Actor::Subject(_) if query.tenant.is_some() => Err(crate::Error::Invalid(
-			"tenant is for Deployment Administrators".into(),
-		)),
-		actor => crate::authorization::execution::management::get(runtime, actor, id)
-			.await
-			.map(|run| ManagementView::Subject(Box::new(run))),
-	})
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| match actor {
+				Actor::DeploymentAdministrator => {
+					crate::authorization::execution::safety_stop::facts(
+						outside,
+						&runtime,
+						id,
+						query.tenant,
+					)
+					.await
+					.map(ManagementView::Administrator)
+				}
+				Actor::Subject(_) if query.tenant.is_some() => Err(crate::Error::Invalid(
+					"tenant is for Deployment Administrators".into(),
+				)),
+				actor => {
+					crate::authorization::execution::management::get(outside, runtime, actor, id)
+						.await
+						.map(|run| ManagementView::Subject(Box::new(run)))
+				}
+			},
+		))
+		.await,
+	)
 }
 #[reinhardt::post(
 	"/api/executions/{id}/management",
@@ -57,33 +69,38 @@ pub async fn control(
 	crate::http::json::Json(body): crate::http::json::Json<ManagementRequest>,
 ) -> reinhardt::http::ViewResult<reinhardt::Response> {
 	crate::http::json(
-		async {
-			Ok(match actor {
-				Actor::DeploymentAdministrator => {
-					let input = body.for_administrator()?;
-					let operation = operation_id(&request)?;
-					ManagementResult::Administrator(
-						crate::authorization::execution::safety_stop::stop(
-							&runtime,
-							stop_actor(browser),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Ok(match actor {
+					Actor::DeploymentAdministrator => {
+						let input = body.for_administrator()?;
+						let operation = operation_id(&request)?;
+						ManagementResult::Administrator(
+							crate::authorization::execution::safety_stop::stop(
+								outside,
+								&runtime,
+								browser.as_ref(),
+								stop_actor(browser.clone()),
+								id,
+								input,
+								operation,
+							)
+							.await?,
+						)
+					}
+					actor => ManagementResult::Subject(Box::new(
+						crate::authorization::execution::management::control(
+							outside,
+							runtime,
+							actor,
 							id,
-							input,
-							operation,
+							body.for_subject()?,
 						)
 						.await?,
-					)
-				}
-				actor => ManagementResult::Subject(Box::new(
-					crate::authorization::execution::management::control(
-						runtime,
-						actor,
-						id,
-						body.for_subject()?,
-					)
-					.await?,
-				)),
-			})
-		}
+					)),
+				})
+			},
+		))
 		.await,
 	)
 }

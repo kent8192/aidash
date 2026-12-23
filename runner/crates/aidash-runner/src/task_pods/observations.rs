@@ -320,7 +320,10 @@ impl Controller {
 		let (Ok(pod_uid), Some(base_digest)) = (Uuid::parse_str(uid), digest) else {
 			return Ok(None);
 		};
-		let configured = self.config["helper_image"].as_str();
+		// The image a new Pod gets.
+		let configured = self.config["pod_image"]
+			.as_str()
+			.or_else(|| self.config["helper_image"].as_str());
 		let live_processes = self
 			.execution_scope(&json!({"placement":placement}))?
 			.records()?

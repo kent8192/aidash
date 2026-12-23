@@ -34,6 +34,7 @@ impl Controller {
 		let mut body = serde_json::to_value(&settings).map_err(|_| bad())?;
 
 		let _lock = self.execution_lock.lock().await;
+		still_granted(lease_expires_at)?;
 		body["placement"] = self.mountable(&p, &volume).await?;
 		self.renew_lease(&p, lease_expires_at.unsigned_abs())
 			.await?;
@@ -43,8 +44,7 @@ impl Controller {
 	}
 
 	/// Check that this placement may run a Pod now, and put its generations on
-	/// the claim and on the Warm Pod it takes over. Returns the placement the
-	/// Pod runs with.
+	/// the Warm Pod it takes over. Returns the placement the Pod runs with.
 	async fn mountable(&self, p: &V, volume: &Volume) -> Reply<V> {
 		let (pod, claim) = self.held(p).await?;
 		let warm = pod.as_ref().filter(|pod| live::claimable(pod, p));
@@ -66,8 +66,9 @@ impl Controller {
 		{
 			return Err(stale());
 		}
-		if let Some(claim) = &claim {
-			self.label_claim(p, claim).await?;
+		if pod.is_none() {
+			// A copy that still reads the volume would mix in what this Pod writes.
+			self.remove_reader(id(&p["layer_id"])?).await?;
 		}
 		if let Some(pod) = warm {
 			self.claim_warm_pod(p, pod).await?;
@@ -100,8 +101,9 @@ impl Controller {
 	/// Runs under `execution_lock`.
 	async fn end_pod(&self, p: &V, reason: &str) -> Reply<bool> {
 		let Some(pod) = self.kube.get(&name(p)).await.map_err(|_| unavailable())? else {
+			// The guard still has to prove that a sandbox it knew has stopped.
 			let body = json!({"placement":p,"reason":reason});
-			self.execution_scope(&body)?.close_gone_pod(&body)?;
+			self.execution_scope(&body)?.stop_pod(&body).await?;
 			return Ok(false);
 		};
 		let recorded = live::placement(&pod)

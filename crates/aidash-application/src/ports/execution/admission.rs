@@ -6,6 +6,5 @@ use uuid::Uuid;
 pub trait InferenceAdmissionRepository<R: Send>: Send + Sync {
 	async fn local_attribution(&self, attempt: Uuid) -> Result<Option<R>>;
 	fn remote(&self) -> bool;
-	async fn suspend(&self) -> Result<()>;
 	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<R>;
 }

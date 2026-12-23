@@ -14,10 +14,11 @@ use crate::{
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Error, Result,
+	OutsideTx, Result,
+	capabilities::references::{check_current, get, write_extraction},
 	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
+	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::capabilities::{
 	operations::MountedFile, records::Record, references::lifecycle::Reference,
@@ -75,19 +76,16 @@ pub(crate) struct Repository<'a> {
 	pub(crate) store: &'a Store,
 }
 pub(crate) enum Authority<'a> {
-	Owned(Box<Access>),
 	Borrowed(&'a mut Access),
 }
 impl Authority<'_> {
 	fn get(&self) -> &Access {
 		match self {
-			Self::Owned(access) => access,
 			Self::Borrowed(access) => access,
 		}
 	}
 	fn get_mut(&mut self) -> &mut Access {
 		match self {
-			Self::Owned(access) => access,
 			Self::Borrowed(access) => access,
 		}
 	}
@@ -97,8 +95,16 @@ pub(crate) struct Scope<'a> {
 	pub(crate) authority: Authority<'a>,
 	pub(crate) pending: Option<PendingObject>,
 }
-fn missing() -> Error {
-	Error::Internal("reference repository scope invariant".into())
+fn missing() -> aidash_application::Error {
+	aidash_application::Error::Internal("reference repository scope invariant".into())
+}
+fn identity_for(record: &Record) -> NativeResult<SubjectIdentity> {
+	Ok(SubjectIdentity {
+		http_session: None,
+		credential_id: serde_json::from_value(record.data["identity"]["credential_id"].clone())?,
+		tenant: record.tenant.clone(),
+		subject: record.owner.clone(),
+	})
 }
 impl From<Reference> for NativeReference {
 	fn from(value: Reference) -> Self {
@@ -140,8 +146,8 @@ impl ReferenceRepository for Repository<'_> {
 			crate::apps::execution::capabilities::services::extraction::StagedText::new()?,
 		))
 	}
-	async fn verified_health(&self) -> Result<Value> {
-		operations::verified_health(self.store, false)
+	async fn verified_health(&self, outside: &mut aidash_application::OutsideTx) -> Result<Value> {
+		operations::verified_health(self.store, outside, false)
 			.await
 			.map_err(Into::into)
 	}
@@ -169,21 +175,76 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn begin(&self, record: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
-		let identity = SubjectIdentity {
-			http_session: None,
-			credential_id: serde_json::from_value(
-				record.data["identity"]["credential_id"].clone(),
-			)?,
-			tenant: record.tenant.clone(),
-			subject: record.owner.clone(),
-		};
-		let access = Access::begin(self.store, &identity).await?;
-		Ok(Box::new(Scope {
-			store: Some(self.store),
-			authority: Authority::Owned(Box::new(access)),
-			pending: None,
-		}))
+	async fn read_for_drive(
+		&self,
+		outside: &mut OutsideTx,
+		snapshot: &Record,
+		id: Uuid,
+	) -> Result<(Limits, Record)> {
+		let identity = identity_for(snapshot)?;
+		Access::scoped(outside, self.store, &identity, async |access| {
+			let mut scope = Scope {
+				store: Some(self.store),
+				authority: Authority::Borrowed(access),
+				pending: None,
+			};
+			let limits = scope.limits().map_err(NativeError::from)?;
+			let record = get(&mut scope, id, "reference.upload")
+				.await
+				.map_err(NativeError::from)?;
+			Ok((limits, record))
+		})
+		.await
+		.map_err(Into::into)
+	}
+	async fn read_checked_chunk(
+		&self,
+		outside: &mut OutsideTx,
+		expected: &Record,
+		file: &MountedFile,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let identity = identity_for(expected)?;
+		Access::scoped(outside, self.store, &identity, async |access| {
+			let mut scope = Scope {
+				store: Some(self.store),
+				authority: Authority::Borrowed(access),
+				pending: None,
+			};
+			check_current(&mut scope, expected)
+				.await
+				.map_err(NativeError::from)?;
+			scope
+				.read_chunk(file, offset)
+				.await
+				.map_err(NativeError::from)
+		})
+		.await
+		.map_err(Into::into)
+	}
+	async fn update_checked(
+		&self,
+		outside: &mut OutsideTx,
+		expected: &Record,
+		record: &mut Record,
+		output: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		let identity = identity_for(expected)?;
+		Access::scoped(outside, self.store, &identity, async |access| {
+			let mut scope = Scope {
+				store: Some(self.store),
+				authority: Authority::Borrowed(access),
+				pending: None,
+			};
+			check_current(&mut scope, expected)
+				.await
+				.map_err(NativeError::from)?;
+			write_extraction(&mut scope, record, output)
+				.await
+				.map_err(NativeError::from)
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>> {
 		let result: NativeResult<Vec<Uuid>> = async {
@@ -274,10 +335,16 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
+			.request(outside, method, path, body.as_ref())
 			.await
 	}
 }
@@ -441,14 +508,7 @@ impl ReferenceScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope { authority, .. } = *self;
-		match authority {
-			Authority::Owned(access) => (*access)
-				.finish(result.map_err(NativeError::from))
-				.await
-				.map_err(Into::into),
-			Authority::Borrowed(_) => Err(missing()),
-		}
+	async fn finish(self: Box<Self>, _result: Result<()>) -> Result<()> {
+		Err(missing())
 	}
 }

@@ -341,7 +341,9 @@ fn parse<T: DeserializeOwned>(body: &Bytes) -> Reply<T> {
 /// Parse a body that has a tighter limit than its router.
 fn parse_within<T: DeserializeOwned>(limit: usize, body: &Bytes) -> Reply<T> {
 	if body.len() > limit {
-		return Err(bad());
+		return Err(crate::too_large(&format!(
+			"the request exceeds {limit} bytes"
+		)));
 	}
 	parse(body)
 }
@@ -763,9 +765,15 @@ async fn cancel_document(
 	Path(operation): Path<String>,
 	body: Bytes,
 ) -> Reply<Json<IsolatedReceipt>> {
-	let intent = match body.trim_ascii() {
-		b"" | b"{}" => None,
-		_ => Some(parse(&body)?),
+	// An empty object names no intent, however it is written.
+	let intent = if body.trim_ascii().is_empty()
+		|| parse::<serde_json::Value>(&body)?
+			.as_object()
+			.is_some_and(serde_json::Map::is_empty)
+	{
+		None
+	} else {
+		Some(parse(&body)?)
 	};
 	p.cancel_document(uuid(&operation)?, intent).await.map(Json)
 }

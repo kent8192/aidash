@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
 	ExecutionPodControl,
+	refusal::unwritten,
 	task_pods::{Bound, Gate},
 };
 use aidash_runner_protocol::{
@@ -44,7 +45,7 @@ impl Bound {
 			&path,
 			&json!({"scratch_space_id":self.allocation,"all_commands":all||sealed}),
 		)
-		.map_err(|_| unavailable())
+		.map_err(unwritten)
 	}
 	/// A record that belongs to the Run a request names.
 	fn record_of(&self, operation: &str, run: &str) -> Reply<Value> {
@@ -90,10 +91,20 @@ impl ExecutionPodControl for Controller {
 	) -> Reply<CommandResult> {
 		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
 		let operation = &request.operation_id;
-		if at.scope.record(operation)?["background"] == true {
+		let record = at.scope.record(operation)?;
+		if record["background"] == true {
 			return Err(bad());
 		}
-		at.reply(&at.scope.settle(operation, Some("stopped")).await?)
+		let ended = at.scope.settle(operation, Some("stopped")).await?;
+		// The command may end by itself before its stop arrives. The stop is then
+		// for what it left running, which its follower repeats after a failure.
+		if active(&record)
+			&& let Some(left) = ended["left_running"].as_str()
+			&& active(&at.scope.settle(left, Some("stopped")).await?)
+		{
+			return Err(fail("stop_failed"));
+		}
+		at.reply(&ended)
 	}
 	async fn refuse_command(
 		&self,
@@ -265,7 +276,7 @@ impl ExecutionPodControl for Controller {
 		let mut state = read(&path).map_err(|_| unavailable())?;
 		let until = (now() + VIEWER_SECONDS).max(state["last_command_at"].as_f64().unwrap_or(0.));
 		state["last_command_at"] = json!(until);
-		save(&path, &state).map_err(|_| unavailable())?;
+		save(&path, &state).map_err(unwritten)?;
 		Ok(Active { active: true })
 	}
 	/// The one Task Pod of a Space, or an empty row when there is none or the

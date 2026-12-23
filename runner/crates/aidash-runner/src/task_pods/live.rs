@@ -90,16 +90,15 @@ pub(super) fn unconfirmed_volume(message: &str) -> Failure {
 pub(crate) enum Volume {
 	/// The claim with this UID. Another one under its name is not the Layer.
 	Named(String),
-	/// The Layer's claim, which must exist.
-	Existing,
 	/// The Layer's claim, created when there is none.
 	New,
 }
 
 impl Volume {
-	/// An ensure without an incarnation comes from a worker, which can be the
-	/// first to start the Pod. A Layer that resumes from a saved copy has no
-	/// claim either; its bytes arrive as the placement's patch.
+	/// The server names the claim once a Pod reported it. Before that no sandbox
+	/// wrote to one, so it may be created: for the first Pod of a Layer, for an
+	/// ensure without an incarnation, which comes from a worker, and for a Layer
+	/// that resumes from a saved copy, whose bytes arrive as the placement's patch.
 	pub(super) fn of(incarnation: Option<&Incarnation>) -> Reply<Self> {
 		let Some(named) = incarnation else {
 			return Ok(Self::New);
@@ -109,8 +108,7 @@ impl Volume {
 		}
 		Ok(match &named.claim_uid {
 			Some(uid) => Self::Named(uid.clone()),
-			None if named.fresh || named.restore.is_some() => Self::New,
-			None => Self::Existing,
+			None => Self::New,
 		})
 	}
 
@@ -120,7 +118,7 @@ impl Volume {
 		let Some(claim) = claim else {
 			return match self {
 				Self::New => Ok(()),
-				Self::Named(_) | Self::Existing => Err(layer_gone()),
+				Self::Named(_) => Err(layer_gone()),
 			};
 		};
 		let deleting = claim.metadata.deletion_timestamp.is_some();
@@ -151,13 +149,16 @@ impl Controller {
 
 	/// The Pods that may still run a sandbox for one Execution Pod row.
 	pub(super) async fn pods_of(&self, pod_id: &str) -> Reply<Vec<Pod>> {
-		let mut pods = self
-			.kube
-			.list(&format!("{POD}={pod_id}"))
-			.await
-			.map_err(|_| unavailable())?;
+		let mut pods = self.every_pod_of(pod_id).await?;
 		pods.retain(|pod| !ended(pod));
 		Ok(pods)
+	}
+	/// Also the ended ones, which still hold their volume.
+	pub(super) async fn every_pod_of(&self, pod_id: &str) -> Reply<Vec<Pod>> {
+		self.kube
+			.list(&format!("{POD}={pod_id}"))
+			.await
+			.map_err(|_| unavailable())
 	}
 
 	/// Every labelled Task Pod that carries the placement its name derives from.
@@ -193,65 +194,84 @@ impl Controller {
 		Ok(false)
 	}
 
-	/// Refuse a Pod generation this Runner already retired from the Warm Pool.
-	/// In memory only: the server's generations are the fence across restarts.
+	/// Refuse a Pod generation this Runner already retired from the Warm Pool, or
+	/// one with a newer generation in the operation journal. The Pods in
+	/// Kubernetes are the fence when the journal is lost.
 	pub(super) fn refuse_retired(&self, p: &V) -> Reply<()> {
-		if self.retired_generation(id(&p["pod_id"])?)? >= positive(&p["pod_generation"])? {
+		if self.retired_generation(id(&p["pod_id"])?)? >= positive(&p["pod_generation"])?
+			|| self.newer_journal(p)?
+		{
 			return Err(stale());
 		}
 		Ok(())
+	}
+	/// Whether a later generation of this Pod row left a journal here, or a later
+	/// Task generation ran in this one.
+	pub(super) fn newer_journal(&self, p: &V) -> Reply<bool> {
+		let generation = positive(&p["pod_generation"])?;
+		let prefix = format!("task-{}-", id(&p["pod_id"])?);
+		let folder = match fs::read_dir(self.task_folder(p)?) {
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+			folder => folder.map_err(|_| unavailable())?,
+		};
+		for entry in folder {
+			let name = entry.map_err(|_| unavailable())?.file_name();
+			let held = name.to_str().and_then(|name| name.strip_prefix(&prefix));
+			if held
+				.and_then(|held| held.parse::<u64>().ok())
+				.is_some_and(|held| held > generation)
+			{
+				return Ok(true);
+			}
+		}
+		// A Warm Pod names no Task, but a request for the Pod alone has no such key.
+		let Some(task) = p.get("task_generation") else {
+			return Ok(false);
+		};
+		let ran = self.space_record(p)?["task_generation"].as_u64();
+		Ok(ran.unwrap_or(0) > task.as_u64().unwrap_or(0))
 	}
 	pub(super) fn retired_generation(&self, pod_id: &str) -> Reply<u64> {
 		let retired = self.pool_retired.lock().map_err(|_| unavailable())?;
 		Ok(retired.get(pod_id).copied().unwrap_or(0))
 	}
 
+	/// Refuse a placement that a later one replaced, as this Runner's journal or a
+	/// Pod says, also an ended one. Returns the Pods of the row and the Layer.
+	pub(super) async fn refuse_replaced(&self, p: &V) -> Reply<Vec<Pod>> {
+		self.refuse_retired(p)?;
+		let layer = format!("{LAYER}={}", id(&p["layer_id"])?);
+		let (mut pods, mounted) = tokio::try_join!(self.every_pod_of(id(&p["pod_id"])?), async {
+			self.kube.list(&layer).await.map_err(|_| unavailable())
+		})?;
+		let later = |pod: &Pod, key, field: &str| {
+			generation(&pod.metadata, key) > Some(p[field].as_u64().unwrap_or(0))
+		};
+		if pods
+			.iter()
+			.any(|pod| later(pod, POD_GENERATION, "pod_generation"))
+			|| mounted
+				.iter()
+				.any(|pod| later(pod, TASK_GENERATION, "task_generation"))
+		{
+			return Err(stale());
+		}
+		pods.extend(mounted);
+		Ok(pods)
+	}
+
 	/// Refuse while another incarnation can still write this Task Layer. The
 	/// server stops it or ensures this one; the Runner never decides that.
 	pub(super) async fn refuse_other_writers(&self, p: &V) -> Reply<()> {
-		let layer = format!("{LAYER}={}", id(&p["layer_id"])?);
-		let (own, mounted) = tokio::try_join!(self.pods_of(id(&p["pod_id"])?), async {
-			self.kube.list(&layer).await.map_err(|_| unavailable())
-		})?;
+		let pods = self.refuse_replaced(p).await?;
 		let own_name = name(p);
-		if own
+		if pods
 			.iter()
-			.chain(mounted.iter().filter(|pod| !ended(pod)))
+			.filter(|pod| !ended(pod))
 			.any(|pod| pod.metadata.name.as_deref() != Some(&own_name))
 		{
 			return Err(stale());
 		}
-		Ok(())
-	}
-
-	/// Name the newest placement on the claim it mounts. The UID and resource
-	/// version make a concurrent change win over this one.
-	pub(super) async fn label_claim(&self, p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
-		let mut wanted = json!({
-			LAYER: p["layer_id"],
-			SPACE: p["scratch_space_id"],
-			POD: p["pod_id"],
-			POD_GENERATION: p["pod_generation"].to_string(),
-		});
-		if let Some(task) = p["task_generation"].as_u64() {
-			wanted[TASK_GENERATION] = task.to_string().into();
-		}
-		let held = json!(claim.metadata.labels);
-		if wanted
-			.as_object()
-			.is_some_and(|w| w.iter().all(|(k, v)| held[k] == *v))
-		{
-			return Ok(());
-		}
-		let patch = json!({"metadata":{
-			"uid": claim.metadata.uid,
-			"resourceVersion": claim.metadata.resource_version,
-			"labels": wanted,
-		}});
-		self.kube
-			.patch_claim(&claim_name(id(&p["layer_id"])?), patch)
-			.await
-			.map_err(|_| unavailable())?;
 		Ok(())
 	}
 
@@ -271,7 +291,8 @@ impl Controller {
 	}
 }
 
-/// The claim belongs to this Layer, and no newer placement holds it.
+/// The claim belongs to this Layer. Its labels never change, so they say nothing
+/// about generations: the Pods and the claim's UID fence those (ADR 0217).
 pub(super) fn check_claim(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 	let meta = &claim.metadata;
 	if label(meta, LAYER) != p["layer_id"].as_str()
@@ -280,16 +301,6 @@ pub(super) fn check_claim(p: &V, claim: &PersistentVolumeClaim) -> Reply<()> {
 		return Err(unconfirmed_volume(
 			"Task Layer claim labels do not match the placement",
 		));
-	}
-	let newer = |key: &str, requested: &V| {
-		generation(meta, key)
-			.zip(requested.as_u64())
-			.is_some_and(|(held, requested)| held > requested)
-	};
-	if newer(TASK_GENERATION, &p["task_generation"])
-		|| label(meta, POD) == p["pod_id"].as_str() && newer(POD_GENERATION, &p["pod_generation"])
-	{
-		return Err(stale());
 	}
 	Ok(())
 }

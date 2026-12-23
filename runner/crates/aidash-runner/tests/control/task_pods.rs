@@ -30,9 +30,6 @@ pub fn successor(cluster: &Cluster, claim: &str) -> Value {
 	case["body"]["fresh"] = json!(false);
 	case
 }
-fn label<'a>(labels: &'a Option<std::collections::BTreeMap<String, String>>, key: &str) -> &'a str {
-	&labels.as_ref().unwrap()[key]
-}
 
 #[tokio::test]
 async fn a_successor_waits_until_the_server_stops_the_incumbent() {
@@ -44,17 +41,17 @@ async fn a_successor_waits_until_the_server_stops_the_incumbent() {
 	let (old_name, claim) = (old["pod"].as_str().unwrap(), old["claim"].as_str().unwrap());
 	let second = successor(&cluster, claim);
 	let uid = cluster.pod(old_name).unwrap().metadata.uid;
+	let labels = cluster.claim(claim).unwrap().metadata.labels;
+	let keys: Vec<_> = labels.as_ref().unwrap().keys().collect();
+	assert_eq!(keys, ["aidash.run/scratch-space", "aidash.run/task-layer"]);
 
 	refused_as_stale(&server, &second).await;
 	assert_eq!(cluster.pod(old_name).unwrap().metadata.uid, uid);
 
 	accepted(&server, &request("pod_stop")).await;
 	let new = accepted(&server, &second).await;
-	let volume = cluster.claim(claim).unwrap();
-	assert_eq!(
-		label(&volume.metadata.labels, "aidash.run/pod-generation"),
-		"2"
-	);
+	// A claim outlives its Pods, so its labels never change (ADR 0217).
+	assert_eq!(cluster.claim(claim).unwrap().metadata.labels, labels);
 
 	refused_as_stale(&server, &first).await;
 	assert!(cluster.pod(old_name).is_none());
@@ -117,6 +114,47 @@ async fn a_task_claims_a_warm_pod_and_the_pool_lets_go_of_it() {
 	assert_eq!(poll["snapshot"]["pods"][0]["uid"], spare["uid"]);
 }
 
+/// The Pod that carried the Task's label is gone, but its volume is the Task's.
+#[tokio::test]
+async fn a_late_retire_keeps_the_volume_a_task_took_over() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let (warm, retire) = (request("warm_pod_ensure"), request("warm_pod_retire"));
+	accepted(&server, &warm).await;
+	let mut task = request("pod_ensure");
+	task["body"]["placement"]["pod_id"] = warm["body"]["pod_id"].clone();
+	task["body"]["placement"]["layer_id"] = warm["body"]["pod_id"].clone();
+	let pod = accepted(&server, &task).await["pod"].clone();
+	cluster.evict(pod.as_str().unwrap());
+
+	refused_as_stale(&server, &retire).await;
+	refused_as_stale(&server, &warm).await;
+	assert_eq!(cluster.claim_names().len(), 1);
+}
+
+/// Without the journal, only the ended Pod still says that a later one ran.
+#[tokio::test]
+async fn an_ended_later_pod_still_refuses_the_earlier_generation() {
+	let cluster = Cluster::default();
+	let (lost, fresh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+	let server = Server::start(&cluster, lost.path()).await;
+	let first = accepted(&server, &request("pod_ensure")).await;
+	let claim = first["claim"].as_str().unwrap();
+	accepted(&server, &request("pod_stop")).await;
+	let second = accepted(&server, &successor(&cluster, claim)).await;
+	cluster.crash(second["pod"].as_str().unwrap());
+	server.shutdown().await;
+
+	let server = Server::start(&cluster, fresh.path()).await;
+	let mut release = request("layer_release");
+	release["body"]["claim_uid"] = json!(cluster.claim(claim).unwrap().metadata.uid);
+	for late in [request("pod_ensure"), request("layer_quiesce"), release] {
+		refused_as_stale(&server, &late).await;
+	}
+	assert!(cluster.claim(claim).is_some());
+}
+
 #[tokio::test]
 async fn a_retired_warm_generation_never_comes_back() {
 	let root = tempfile::tempdir().unwrap();
@@ -133,6 +171,27 @@ async fn a_retired_warm_generation_never_comes_back() {
 	refused_as_stale(&server, &warm).await;
 	warm["body"]["generation"] = json!(2);
 	assert_eq!(accepted(&server, &warm).await, json!({"accepted":true}));
+}
+
+/// An ended Pod still holds its volume, and a Runner that lost its journal
+/// knows it only from Kubernetes.
+#[tokio::test]
+async fn an_ended_warm_pod_is_retired_without_the_journal() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	accepted(&server, &request("warm_pod_ensure")).await;
+	let pods = cluster.list("").await.unwrap();
+	let name = pods[0].metadata.name.clone().unwrap();
+	cluster.crash(&name);
+	server.shutdown().await;
+	std::fs::remove_dir_all(root.path().join("task-pods")).unwrap();
+
+	let server = Server::start(&cluster, root.path()).await;
+	let retired = accepted(&server, &request("warm_pod_retire")).await;
+	assert_eq!(retired, json!({"retired":true}));
+	assert!(cluster.pod(&name).is_none());
+	assert!(cluster.claim_names().is_empty());
 }
 
 /// The server stops an incompatible Pod at once, so a Pod that has not proved
@@ -183,7 +242,7 @@ async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	accepted(&other, &request("warm_pod_ensure")).await;
 	other.shutdown().await;
 
-	// Long idle, and a Pod seen without a journal long ago.
+	// Long idle and unready, and a Pod seen without a journal long ago.
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&cluster, root.path()).await;
 	let ensure = request("pod_ensure");
@@ -200,6 +259,10 @@ async fn the_monitor_stops_neither_an_idle_nor_an_unknown_pod() {
 	assert_eq!(state["admitted"], true);
 	state["last_command_at"] = json!(1.0);
 	fs::write(&record, state.to_string()).unwrap();
+	cluster.starting(&name);
+	let unready = json!({"uid":cluster.pod(&name).unwrap().metadata.uid,"at":1});
+	let journal = folder.join(format!("{pod}/task-{pod}-1"));
+	fs::write(journal.join("unready.json"), unready.to_string()).unwrap();
 	let running = async || -> serde_json::Map<String, Value> {
 		let pods = cluster.list("aidash.run/task-layer").await.unwrap();
 		pods.into_iter()

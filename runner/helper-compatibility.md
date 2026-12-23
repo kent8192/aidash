@@ -14,9 +14,12 @@ missing version or another major.
 The base image contains `/opt/aidash/aidash-pod-helper`. The no-argument
 `manifest` command must report the manifest that `prepare` installs at
 `/.aidash-helpers/manifest.json`. Browser clients read the file directly.
-The helpers init container runs `prepare` to populate `/helpers`. The other
-containers mount that volume read-only at `/.aidash-helpers`. The helper also
-runs directly from the base in the disposable probe, canary and reader Pods.
+The helpers init container runs `prepare` to populate `/helpers`. `prepare`
+writes to the scratch volume only after the guard gate opens. The Runner opens
+the gate once it confirmed the UID and the binding of the mounted claim. The
+other containers mount `/helpers` read-only at `/.aidash-helpers`. The helper
+also runs directly from the base in the disposable probe, canary and reader
+Pods.
 
 | Purpose                      | Static helper arguments                                                                                                                                     |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |

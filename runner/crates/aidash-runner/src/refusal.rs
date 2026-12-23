@@ -7,7 +7,7 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Failure {
 	status: StatusCode,
 	body: Box<Refusal>,
@@ -93,6 +93,19 @@ pub(crate) fn unavailable() -> Failure {
 		"Runner evidence unavailable",
 	)
 }
+/// A write to the Runner's state volume failed. A full one is named, because an
+/// operator has to free space there (#2189).
+pub(crate) fn unwritten(error: std::io::Error) -> Failure {
+	use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+	if !matches!(error.kind(), StorageFull | QuotaExceeded) {
+		return unavailable();
+	}
+	refusal(
+		StatusCode::INSUFFICIENT_STORAGE,
+		Code::RunnerDiskFull,
+		"the Runner state volume has no space left",
+	)
+}
 /// The Runner holds no record under this ID. `what` names the kind of work.
 pub(crate) fn absent(what: &str) -> Failure {
 	refusal(StatusCode::NOT_FOUND, Code::OperationNotFound, what)
@@ -101,6 +114,14 @@ pub(crate) fn absent(what: &str) -> Failure {
 pub(crate) fn conflict(message: &str) -> Failure {
 	refusal(StatusCode::CONFLICT, Code::OperationConflict, message)
 }
+/// The request exceeds a limit that its message names.
+pub(crate) fn too_large(message: &str) -> Failure {
+	refusal(
+		StatusCode::PAYLOAD_TOO_LARGE,
+		Code::RequestTooLarge,
+		message,
+	)
+}
 /// A repeated transfer brought other bytes than the ones already stored.
 pub(crate) fn changed() -> Failure {
 	refusal(
@@ -108,4 +129,22 @@ pub(crate) fn changed() -> Failure {
 		Code::InputChanged,
 		"The input differs from the bytes already stored",
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::io::{Error, ErrorKind};
+
+	#[test]
+	fn a_write_names_only_a_full_volume_as_full() {
+		for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+			let full = unwritten(Error::from(kind));
+			assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+			assert_eq!(full.code(), &Code::RunnerDiskFull);
+		}
+		let denied = unwritten(Error::from(ErrorKind::PermissionDenied));
+		assert_eq!(denied.status, StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(denied.code(), &Code::PodUnavailable);
+	}
 }

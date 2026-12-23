@@ -6,6 +6,7 @@ use crate::{
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
 	refusal,
+	refusal::unwritten,
 	task_pods::{Bound, Gate},
 	unavailable,
 };
@@ -32,6 +33,8 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 const PYTHON: &str = include_str!("../../../python_session.py");
+/// How long a request waits until its browser is proven to have ended.
+const BROWSER_STOP: Duration = Duration::from_secs(5);
 const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 /// A forwarded browser call may wait for its page this long.
 const BROWSER_CALL_SECONDS: u64 = 120;
@@ -76,7 +79,7 @@ fn load(path: &Path) -> Reply<Option<V>> {
 	}
 }
 fn store(path: &Path, v: &V) -> Reply<()> {
-	save(path, v).map_err(|_| unavailable())
+	save(path, v).map_err(unwritten)
 }
 fn seconds(named: u32, max: u32) -> Reply<u64> {
 	if !(1..=max).contains(&named) {
@@ -300,7 +303,6 @@ impl Bound {
 		&self,
 		run: &str,
 		expected: Option<Uuid>,
-		cwd: Option<String>,
 		credential: Option<EgressCredential>,
 	) -> Reply<PythonSession> {
 		let target = self.target().await?;
@@ -338,7 +340,8 @@ impl Bound {
 			operation: &operation,
 			run,
 			code: format!("exec python3 -I -c {} serve {socket}", quote(PYTHON)),
-			cwd,
+			// The interpreter resolves the directory of each cell from `/work`.
+			cwd: None,
 			credential,
 		})
 		.await?;
@@ -379,12 +382,7 @@ impl Bound {
 		let timeout = seconds(request.timeout_seconds.unwrap_or(600), 86400)?;
 		let credential = request.proxy_credential.take();
 		let session = self
-			.python_session(
-				&request.run_id,
-				request.expected_session_id,
-				request.cwd.clone(),
-				credential,
-			)
+			.python_session(&request.run_id, request.expected_session_id, credential)
 			.await?;
 		let cap = self.scope.config["output_bytes"]
 			.as_u64()
@@ -703,9 +701,20 @@ impl Browser<'_> {
 			storage_state: held,
 		})
 	}
+	/// The link is what finds the browser again, so it stays until the stop is
+	/// proven.
 	async fn end(&self, id: &str) -> Reply<()> {
-		self.at.scope.stop_operation(id, "mcp_session").await?;
-		self.forget()
+		let deadline = Instant::now() + BROWSER_STOP;
+		loop {
+			let record = self.at.scope.stop_operation(id, "mcp_session").await?;
+			if !crate::execution_pod::active(&record) {
+				return self.forget();
+			}
+			if Instant::now() >= deadline {
+				return Err(failure(Code::StopFailed));
+			}
+			sleep(Duration::from_millis(200)).await;
+		}
 	}
 	fn forget(&self) -> Reply<()> {
 		std::fs::remove_file(&self.link).map_err(|_| unavailable())
@@ -773,7 +782,7 @@ impl GuestControl for Controller {
 		let _serial = lock.lock().await;
 		at.python_open(&request.run_id)?;
 		let mut session = at
-			.python_session(&request.run_id, None, None, request.proxy_credential)
+			.python_session(&request.run_id, None, request.proxy_credential)
 			.await?;
 		session.scratch_space_id = at.space;
 		Ok(session)

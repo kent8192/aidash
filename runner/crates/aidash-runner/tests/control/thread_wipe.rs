@@ -172,16 +172,25 @@ async fn a_layer_is_measured_with_and_without_its_pod() {
 	assert_eq!(accepted(&rig.server, &usage).await, json!({"bytes":4096}));
 	assert!(pods(&rig.cluster, READER).await.is_empty());
 
-	// A checkpoint in progress keeps its reader.
+	// A checkpoint in progress keeps its reader, and the measurement waits.
 	let name = format!("layer-read-{LAYER}");
+	*rig.cluster.layer.lock().unwrap() = Some(cluster::archive_of(&vec![7; 1 << 20]));
+	let checkpoint = rig.checkpoint("layer_checkpoint_final");
+	let (mut copy, mut raw, gate) = rig.start_copy(&checkpoint).await;
+	let held = rig.cluster.pod(&name).unwrap().metadata.uid;
+	let measured = accepted(&rig.server, &usage);
+	tokio::pin!(measured);
+	let early = timeout(Duration::from_millis(300), &mut measured).await;
+	assert!(early.is_err(), "the measurement did not wait");
+	assert_eq!(rig.cluster.pod(&name).unwrap().metadata.uid, held);
+	gate.notify_one();
+	copy.read_to_end(&mut raw).await.unwrap();
+	assert!(Answer::read(&raw).complete);
+	assert_eq!(measured.await, json!({"bytes":4096}));
+	// One that an ended Runner left behind is replaced.
 	let reader = json!({"metadata":{"name":name,"labels":{READER:LAYER}},"spec":{"containers":[]}});
 	let reader = serde_json::from_value(reader).unwrap();
-	let held = rig.cluster.create(&reader).await.unwrap().metadata.uid;
-	let (status, refusal) = send(&rig.server, &usage).await;
-	assert_eq!((status, &refusal["code"]), (503, &json!("pod_unavailable")));
-	assert_eq!(rig.cluster.pod(&name).unwrap().metadata.uid, held);
-	// One that ended is only left over.
-	rig.cluster.crash(&name);
+	rig.cluster.create(&reader).await.unwrap();
 	assert_eq!(accepted(&rig.server, &usage).await, json!({"bytes":4096}));
 	assert!(pods(&rig.cluster, READER).await.is_empty());
 

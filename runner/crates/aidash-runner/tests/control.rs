@@ -3,6 +3,8 @@
 mod cluster;
 #[path = "control/external.rs"]
 mod external;
+#[path = "control/races.rs"]
+mod races;
 #[path = "control/task_layers.rs"]
 mod task_layers;
 #[path = "control/task_pods.rs"]
@@ -176,6 +178,14 @@ impl Server {
 		Self::start_with(cluster, root, json!({})).await
 	}
 	async fn start_with(cluster: &Cluster, root: &Path, overrides: Value) -> Self {
+		Self::start_as(cluster, root, overrides, |controller| controller).await
+	}
+	async fn start_as(
+		cluster: &Cluster,
+		root: &Path,
+		overrides: Value,
+		adjust: impl FnOnce(Controller) -> Controller,
+	) -> Self {
 		let image = request("pod_ensure")["body"]["image"].clone();
 		let mut cfg = json!({"runtime_class":"runsc","image":"runner","maximum_seconds":60,"node_guard":{"namespace":"guard","selector":"app=node-guard"},
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
@@ -200,7 +210,8 @@ impl Server {
 			.on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&logs)))
 			.build()
 			.unwrap();
-		let controller = Arc::new(Controller::new(Arc::new(cluster.clone()), root.into(), cfg));
+		let controller = Controller::new(Arc::new(cluster.clone()), root.into(), cfg);
+		let controller = Arc::new(adjust(controller));
 		// Owned from here on, so that a failed start cannot drop the runtime in async code.
 		let mut server = Self {
 			addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -300,6 +311,10 @@ async fn server_requests_through_tcp() {
 		}))
 		.unwrap(),
 	);
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	// The corpus holds the archive of an empty Layer.
+	let empty = response("layer_checkpoint_final")["stream"].clone();
+	*cluster.layer.lock().unwrap() = Some(STANDARD.decode(empty.as_str().unwrap()).unwrap());
 	let mut mounted = None;
 	let submit = request("command_submit")["path"]
 		.as_str()
@@ -342,7 +357,6 @@ async fn server_requests_through_tcp() {
 			_ => {}
 		}
 		if let Some(stream) = reference["stream"].as_str() {
-			use base64::{Engine, engine::general_purpose::STANDARD};
 			let answer = server.fetch(path, Some(&case["body"])).await;
 			assert_eq!(answer.status, 200, "{scenario}: {}", answer.json());
 			assert!(answer.complete, "{scenario}");
@@ -961,6 +975,13 @@ async fn storage_capacity_and_task_pod_expand_endpoints() {
 	}
 	assert_eq!(requested(), grown.to_string());
 
+	// A Runner that lost its journal reads the Pod and claim from Kubernetes.
+	server.shutdown().await;
+	std::fs::remove_dir_all(root.path().join("task-pods")).unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let answer = server.call(path, Some(&request(grown))).await;
+	assert_eq!(answer["requested_bytes"], grown);
+
 	// The claim itself says how large it is, so a shrink and a request for
 	// another volume, pool or Pod incarnation are stale.
 	let mut stale = vec![request(8 << 30)];
@@ -1119,6 +1140,39 @@ async fn stopping_a_run_stops_what_its_ended_command_left_running() {
 	let ended = server.call(&result_path, Some(&result["body"])).await;
 	assert_eq!(ended["status"], "stopped");
 	assert_eq!(ended["stop_reason"], "run_cancelled");
+}
+
+/// A stop can arrive when its command has just ended by itself. The end of a
+/// Run stops only what the Run waits for, so there the process stays.
+#[tokio::test]
+async fn a_late_stop_reaches_the_left_process_unless_only_waiting_commands_stop() {
+	for (route, expected) in [("/commands/stop", "stopped"), ("/runs/cancel", "running")] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		let submit = request("command_submit");
+		for case in [&request("pod_ensure"), &submit] {
+			server
+				.call(case["path"].as_str().unwrap(), Some(&case["body"]))
+				.await;
+		}
+		let command = submit["body"]["operation_id"].as_str().unwrap();
+		*cluster.leaves_processes.lock().unwrap() = Some(command.to_owned());
+		let mut result = request("command_result");
+		let result_path = result["path"].as_str().unwrap().to_owned();
+		let stop_path = result_path.replace("/commands/result", route);
+		let named = if route == "/runs/cancel" {
+			&submit
+		} else {
+			&result
+		};
+		server.call(&stop_path, Some(&named["body"])).await;
+		let ended = server.call(&result_path, Some(&result["body"])).await;
+		assert_eq!(ended["status"], "completed", "{route}");
+		result["body"]["operation_id"] = json!(format!("{command}.left"));
+		let left = server.call(&result_path, Some(&result["body"])).await;
+		assert_eq!(left["status"], expected, "{route}");
+	}
 }
 
 #[tokio::test]
@@ -1786,8 +1840,8 @@ async fn task_pod_observations_reports_snapshot_generations_and_pod_gone() {
 	// fact the Runner reports; the server starts and keeps its deadline (ADR 0235).
 	server.shutdown().await;
 	let helper = format!("base@sha256:{}", "f".repeat(64));
-	let restarted =
-		Server::start_with(&cluster, root.path(), json!({"helper_image": helper})).await;
+	let newer = json!({"helper_image": helper, "pod_image": helper});
+	let restarted = Server::start_with(&cluster, root.path(), newer).await;
 	let second = restarted
 		.call(&since(&first["boot"], &first["next"]), None)
 		.await;

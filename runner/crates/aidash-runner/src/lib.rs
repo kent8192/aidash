@@ -61,7 +61,7 @@ async fn receipts(State(p): State<Plane>, Query(q): Query<HashMap<String, String
 
 async fn ack(State(p): State<Plane>, Path(id): Path<Uuid>, body: Bytes) -> Response {
 	if body.len() > 256 {
-		return bad().into_response();
+		return too_large("the acknowledgement exceeds 256 bytes").into_response();
 	}
 	let Ok(payload) = serde_json::from_slice(&body) else {
 		return bad().into_response();
@@ -156,7 +156,7 @@ mod task_pods;
 use aidash_runner_protocol::ExecutionPodErrorCode;
 pub use controller::Controller;
 pub use refusal::Failure;
-use refusal::{absent, bad, changed, conflict, refusal, unavailable};
+use refusal::{absent, bad, changed, conflict, refusal, too_large, unavailable};
 
 /// The caller's identity does not permit the route. That is a fault of the
 /// Deployment, never of the work the request names.

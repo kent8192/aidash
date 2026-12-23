@@ -25,6 +25,7 @@ pub(crate) fn resource(access: &Access, id: &str) -> Resource {
 	access.resource("generation_policy", id, json!({}))
 }
 pub async fn assign(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &SubjectIdentity,
 	task_id: Uuid,
@@ -32,6 +33,7 @@ pub async fn assign(
 	reason: &str,
 ) -> Result<Assignment> {
 	aidash_application::generation::assignment::assign(
+		outside,
 		&crate::bootstrap::generation_assignment_repository(f, identity),
 		task_id,
 		policy_id,

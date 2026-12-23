@@ -78,9 +78,18 @@ pub(crate) async fn bound_files(
 		.map_err(Into::into)
 }
 pub(crate) async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
-	aidash_runtime::references::run(&crate::bootstrap::reference_repository(&store), stopping)
-		.await
-		.map_err(Into::into)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			aidash_runtime::references::run(
+				outside,
+				&crate::bootstrap::reference_repository(&store),
+				stopping,
+			)
+			.await
+			.map_err(crate::Error::from)
+		},
+	))
+	.await
 }
 #[cfg(test)]
 use aidash_domain::capabilities::references::lifecycle::next_receipt_cursor;
