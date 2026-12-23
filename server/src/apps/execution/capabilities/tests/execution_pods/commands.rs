@@ -157,8 +157,8 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	let mut changed = input;
 	changed["command"] = json!("echo other");
 	let (status, conflict) = p.shell(run.id, changed).await;
-	assert_eq!(status, 409, "{conflict}");
-	assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+	assert_eq!(status, 400, "{conflict}");
+	assert_eq!(conflict["error"]["code"], "idempotency_conflict");
 	// A command's download endpoint only exposes artifacts listed in its receipt.
 	let unlisted_file = Uuid::new_v4();
 	let (status, denied) = request(
@@ -287,9 +287,9 @@ enum Limit {
 
 /// A time limit is checked at admission: nothing reaches the Runner (#756).
 #[rstest::rstest]
-#[case::above_the_maximum(Limit::AboveMaximum, "INVALID_SHELL_LIMIT")]
-#[case::background_without_a_limit(Limit::BackgroundUnbounded, "BACKGROUND_TIME_LIMIT_REQUIRED")]
-#[case::notice_without_background(Limit::NoticeWithoutBackground, "INVALID_BACKGROUND_OPTIONS")]
+#[case::above_the_maximum(Limit::AboveMaximum, "invalid_shell_limit")]
+#[case::background_without_a_limit(Limit::BackgroundUnbounded, "background_time_limit_required")]
+#[case::notice_without_background(Limit::NoticeWithoutBackground, "invalid_background_options")]
 #[tokio::test]
 async fn an_invalid_time_limit_is_refused_before_the_runner(
 	#[case] limit: Limit,
