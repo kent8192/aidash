@@ -775,11 +775,39 @@ pub(crate) async fn receive_from_node(
 		if !matches!(admitted.acting, Acting::SameTenant { .. }) {
 			return Err(not_found());
 		}
+		let duty_id = trigger.duty_id;
+		let readable = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::authorization::peer::with_access(
+					outside,
+					f,
+					&admitted,
+					false,
+					move |access, _within| {
+						Box::pin(async move {
+							let mut scope = Adapter {
+								access,
+								store: &f.store,
+								scratch_policy: &f.config.scratch_policy,
+								now: Utc::now(),
+							};
+							match app::detail(&mut scope, duty_id).await {
+								Ok(_) => Ok(true),
 								Err(
 									aidash_application::Error::NotFound(_)
 									| aidash_application::Error::Forbidden
 									| aidash_application::Error::ForbiddenBecause(_),
 								) => Ok(false),
+								Err(error) => Err(error.into()),
+							}
+						})
+					},
+				)
+				.await
+			}),
+		)
+		.await?;
+		if !readable {
 			return Err(not_found());
 		}
 	}

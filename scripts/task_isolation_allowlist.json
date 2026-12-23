@@ -2059,14 +2059,6 @@
       "reason": "Top-level runtime supervisor task draining workers and services on shutdown (ADR 0234)."
     },
     {
-      "path": "server/src/bootstrap.rs",
-      "site": "initialize_as",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/bootstrap/compatibility.rs",
       "site": "egress_gateway",
       "kind": "mux",

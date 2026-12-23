@@ -546,10 +546,7 @@ pub async fn list<R: HomeRepository + 'static>(
 	let holder_result = with_scope(repository.as_ref(), move |scope| {
 		Box::pin(async move {
 			if let Err(error) = scope.task_read(task).await {
-				denied_for_holder.store(
-					error.is_forbidden(),
-					std::sync::atomic::Ordering::Relaxed,
-				);
+				denied_for_holder.store(error.is_forbidden(), std::sync::atomic::Ordering::Relaxed);
 				return Err(error);
 			}
 			scope.holder_grants(task).await

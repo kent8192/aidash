@@ -2340,7 +2340,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/duty_events.rs", "deliver"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "execute"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 2,
     ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
     ("server/src/apps/workspaces/services/management.rs", "lift_send_hold"): 1,
     ("server/src/apps/workspaces/services/management.rs", "queue_breaker"): 1,
@@ -5079,7 +5079,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2909
+FORBIDDEN_BASELINE = 2908
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
