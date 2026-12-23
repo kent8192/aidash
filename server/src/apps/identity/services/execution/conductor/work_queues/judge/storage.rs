@@ -19,6 +19,7 @@ use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _, FileManifestRequest,
 };
 use aidash_domain::agent_result::{AgentStatus, Recorded, payload};
+use aidash_domain::capabilities::faults::files_may_differ;
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -702,11 +703,15 @@ fn verify_participant_read_back(
 			continue;
 		};
 		let op = resolve_operation(snapshot, &call.name);
-		// A rejected call changed nothing.
+		// A rejected call changed nothing. A patch still says so when the files it was read
+		// from are gone or may differ (#2188).
 		let rejected = Recorded::read(result)
 			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
+		let files_differ = op == "apply_patch" && files_may_differ(result);
 		let result = payload(result);
-		if !rejected && invalidates_read(op.as_str(), &call.arguments, result, rel) {
+		if files_differ
+			|| (!rejected && invalidates_read(op.as_str(), &call.arguments, result, rel))
+		{
 			ranges.clear();
 			zero_byte_read = false;
 			read_count = 0;
@@ -812,12 +817,9 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 	}
 	match op {
 		"apply_patch" => {
+			// `files_may_differ` has already judged a patch that did not succeed.
 			if !result["error"].is_null() {
-				// These refusals say the files may differ from what was read (#2188).
-				return matches!(
-					result["error"]["code"].as_str(),
-					Some("PATCH_OUTCOME_UNCERTAIN" | "SCRATCH_VOLUME_CHANGED")
-				);
+				return false;
 			}
 			let Some(changed) = result.get("changed").and_then(Value::as_array) else {
 				return true;
@@ -1039,6 +1041,8 @@ fn verified_metadata(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::AgentResult;
+	use aidash_domain::capabilities::faults::{PodEnd, PodFault};
 	use aidash_domain::provider::ToolCall;
 
 	fn sample_file(size: u64) -> VerifiedFile {
@@ -1432,18 +1436,21 @@ mod tests {
 
 		// A patch the server cannot account for may have changed any file, or
 		// the whole volume was replaced (#2188).
-		for code in ["PATCH_OUTCOME_UNCERTAIN", "SCRATCH_VOLUME_CHANGED"] {
+		for failure in [
+			json!(AgentResult::uncertain(&PodEnd::PatchReceiptMissing)),
+			json!(AgentResult::rejected(&PodFault::VolumeChangedBeforePatch)),
+		] {
 			let mut unknown = entries.clone();
 			unknown.push(tool_record(
 				3,
 				"apply_patch",
 				json!({"patch": "..."}),
-				json!({"status": "blocked", "error": {"code": code}}),
+				failure.clone(),
 			));
 			assert!(
 				verify_participant_read_back(task_id, None, "out.txt", &file, &unknown, &[])
 					.is_none(),
-				"{code} must invalidate prior read"
+				"{failure} must invalidate prior read"
 			);
 		}
 

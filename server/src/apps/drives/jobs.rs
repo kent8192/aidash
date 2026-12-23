@@ -32,7 +32,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	Run, RunMetadata,
-	capabilities::files::FileSelector,
+	capabilities::{faults::FaultKind, files::FileSelector},
 	drive::{self, IndexSelection, Publish, PublishBase},
 	nodes::{NodeAddress, NodeName},
 };
@@ -1623,6 +1623,7 @@ fn permanent_failure(error: &Error) -> bool {
 				| Error::Conflict(_)
 				| Error::Invalid(_)
 				| Error::NotFound(_)
+				| Error::ToolRefused(_)
 		)
 }
 
@@ -1632,6 +1633,14 @@ fn failed_publication(id: Uuid, error: &Error) -> Value {
 		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",
+		// A Scratch Space read the job made answered with a typed fault.
+		Error::ToolRefused(refusal) => match refusal.pod_fault().map(|fault| fault.kind()) {
+			Some(FaultKind::Conflict) => "conflict",
+			Some(FaultKind::NotFound) => "not_found",
+			Some(FaultKind::Invalid) => "invalid",
+			Some(FaultKind::Forbidden) => "forbidden",
+			None => "drive_publish_failed",
+		},
 		_ => "drive_publish_failed",
 	};
 	json!({"status":"failed", "job_id":id, "error":error.to_string(), "error_code":code})
