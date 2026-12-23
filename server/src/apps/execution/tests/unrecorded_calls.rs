@@ -214,6 +214,8 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 #[rstest]
 #[case::recorded_nowhere("STARTED", LostOutcome::Unrecorded)]
 #[case::left_uncertain("UNCERTAIN", LostOutcome::Uncertain)]
+// A refusal on a retry: the result is uncertain under the refusal's own code.
+#[case::finished_uncertain("COMPLETED", LostOutcome::Unrecorded)]
 #[tokio::test]
 async fn an_ended_run_names_the_changes_without_an_outcome(
 	#[future] database: DatabaseFixture,
@@ -222,12 +224,16 @@ async fn an_ended_run_names_the_changes_without_an_outcome(
 	#[case] outcome: LostOutcome,
 ) {
 	let world = world(database.await, run).await;
-	sqlx::query("UPDATE invocations SET status = $2 WHERE run_id = $1")
-		.bind(world.id)
-		.bind(status)
-		.execute(world.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE invocations SET status = $2, result = CASE WHEN $2 = 'COMPLETED' \
+		 THEN jsonb_build_object('status', 'uncertain', 'error', jsonb_build_object('code', 'refused')) \
+		 ELSE result END WHERE run_id = $1",
+	)
+	.bind(world.id)
+	.bind(status)
+	.execute(world.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let named = async || {
 		let mut tx = world.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, &[world.id])

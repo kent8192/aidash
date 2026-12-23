@@ -29,17 +29,8 @@ pub(crate) enum LostOutcome {
 	Unrecorded,
 }
 
-/// A finished row whose outcome Aidash lost and left to the Agent to check (ADR 0258).
-pub(crate) fn outcome_unknown() -> SimpleExpr {
-	Expr::cust_with_values(
-		"result->'error'->>'code' = ?",
-		[aidash_domain::lost_call::OUTCOME_UNKNOWN],
-	)
-	.into()
-}
-
-/// A finished row that may or may not have had its effect, whatever the reason: a
-/// refusal on a retry keeps the refusal's code.
+/// A finished row that may or may not have had its effect, whatever the reason
+/// (ADR 0258): a refusal on a retry keeps the refusal's code.
 pub(crate) fn result_uncertain() -> SimpleExpr {
 	Expr::cust("result->>'status' = 'uncertain'").into()
 }
@@ -177,7 +168,7 @@ impl Invocation {
 				Cond::any()
 					.add(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
 					// The Agent was left to check these; a successor is still warned.
-					.add(outcome_unknown()),
+					.add(result_uncertain()),
 			)
 			.and_where(Expr::col("replay_safe").eq(Expr::value(false)))
 			.order_by(Alias::new("created_at"), Order::Asc)

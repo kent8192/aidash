@@ -117,6 +117,10 @@ async fn aidash_s_record_is_read_first(
 	let (status, result) = journalled(&fixture, &key);
 	assert_eq!(status == "UNCERTAIN", asked == 1, "{status}");
 	assert_eq!(result.as_ref().and_then(code_of).as_deref(), code);
+	// The record's own word that nothing ran stands.
+	if code.is_some() {
+		assert_eq!(result.unwrap()["status"], "failed");
+	}
 }
 
 #[rstest]

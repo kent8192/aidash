@@ -5054,6 +5054,8 @@ impl<'a> Executor<'a> {
 							match record {
 								CallRecord::NothingCommitted => {
 									let result = AgentResult::failed(&NothingCommitted, false);
+									// The record speaks for the earlier attempt too.
+									let at = At { dispatched: false, ..at };
 									return self
 										.tool_invocation_error(run, token, &call, at, Some(key.as_str()), result)
 										.await;

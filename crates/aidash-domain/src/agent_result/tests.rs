@@ -51,15 +51,19 @@ fn each_status_has_one_wire_shape(#[case] result: AgentResult, #[case] wire: Val
 
 #[rstest]
 #[case::a_refusal(AgentResult::rejected(&explanation()), error_wire("uncertain", true))]
-#[case::a_failure(
+#[case::a_failure_before_any_effect(
 	AgentResult::failed(&explanation(), false),
-	error_wire("failed", false)
+	error_wire("uncertain", true)
+)]
+#[case::a_failure_after_an_effect(
+	AgentResult::failed(&explanation(), true),
+	error_wire("failed", true)
 )]
 #[case::a_success(
 	AgentResult::Done { data: json!({}) },
 	json!({"status": "done", "data": {}})
 )]
-fn an_earlier_attempt_turns_only_a_refusal_into_an_unknown_outcome(
+fn an_earlier_attempt_takes_back_that_nothing_ran(
 	#[case] result: AgentResult,
 	#[case] wire: Value,
 ) {
