@@ -1007,12 +1007,14 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 	let drive_version_id = Uuid::new_v4();
 	let drive_entry_id = Uuid::new_v4();
 	let drive_digest = "a".repeat(64);
-	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ($1,$2,10)")
-		.bind(TENANT)
-		.bind(&drive_digest)
-		.execute(f.driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs(tenant,digest,size,storage_generation) VALUES ($1,$2,10,1)",
+	)
+	.bind(TENANT)
+	.bind(&drive_digest)
+	.execute(f.driver())
+	.await
+	.unwrap();
 	sqlx::query("INSERT INTO drive_versions(id,tenant,drive_id,version,author,created_at,change_count) VALUES ($1,$2,$3,$4,'alice',clock_timestamp(),1)")
 		.bind(drive_version_id)
 		.bind(TENANT)
