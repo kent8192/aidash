@@ -920,7 +920,14 @@ impl<'a> Executor<'a> {
 			};
 			let sealed = outcome.and_then(|outcome| {
 				let called = tool(&calls[cursor + offset])?;
-				outcome.envelope(called.as_ref(), true, false, std::time::Duration::ZERO)
+				outcome.envelope(
+					called.as_ref(),
+					true,
+					false,
+					std::time::Duration::ZERO,
+					run,
+					tools,
+				)
 			});
 			let result = match sealed {
 				Ok(output) => {
@@ -1009,8 +1016,14 @@ impl<'a> Executor<'a> {
 			let outcome =
 				output.ok_or_else(|| Error::Conflict("batched call has no result".into()))?;
 			let called = tool(call)?;
-			let mut output =
-				outcome.envelope(called.as_ref(), true, false, std::time::Duration::ZERO)?;
+			let mut output = outcome.envelope(
+				called.as_ref(),
+				true,
+				false,
+				std::time::Duration::ZERO,
+				run,
+				tools,
+			)?;
 			let observed = boundary::observe(run, call, &output);
 			observed.note(&mut output);
 			if observed.observation.is_some() {
@@ -5021,7 +5034,7 @@ impl<'a> Executor<'a> {
 				// The envelope as the journal keeps it. An operation that ends in a wait says so.
 				let waiting = boundary::continuation(run, &contract, call, outcome.data(), resumed_operation)
 					.is_ok_and(|continuation| !matches!(continuation, ToolContinuation::Continue));
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run))?;
+				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), waiting, boundary::waited(run), run, &tools)?;
 				let observed = boundary::observe(run, call, &output);
 				observed.note(&mut output);
 				let mut anchor = None;
@@ -5415,7 +5428,7 @@ impl<'a> Executor<'a> {
 					return Ok(());
 				}
 				// The event holds what was added after storage, and says how the call stands now.
-				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run))?;
+				let mut output = outcome.envelope(tool.as_ref(), contract.replay_safe(), !matches!(framework, ToolContinuation::Continue), boundary::waited(run), run, &tools)?;
 				observed.note(&mut output);
 				let repeat_observation = observed.observation;
 				let receipt = outcome.data().unwrap_or(&output).clone();

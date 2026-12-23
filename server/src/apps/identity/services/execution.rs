@@ -1011,11 +1011,72 @@ mod image_search_tests {
 	}
 }
 
+/// What a Live preview start answers when it is refused after it stopped the running
+/// preview. Part of the call is done, so it cannot say that nothing ran.
+fn refused_after_replacement(error: Error) -> Result<Value> {
+	use aidash_domain::agent_result::PART_COMMITTED;
+	use aidash_domain::capabilities::faults::PodFault;
+	let refusal = match error {
+		Error::ToolRefused(refusal) => refusal,
+		Error::Invalid(words) => Box::new(PodFault::InvalidElsewhere { words }.refusal()),
+		error => return Err(error),
+	};
+	Ok(json!({"status": "refused", PART_COMMITTED: true, "refusal": refusal}))
+}
+
+/// The Agent's answer to a start: one whose preview is not serving failed.
+fn answered_start(started: Value) -> Value {
+	use aidash_domain::capabilities::faults::PodEnd;
+	if started["status"]["state"] != "stopped" {
+		return started;
+	}
+	let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+	PodEnd::PreviewNotServing {
+		stop_reason: text(&started["status"]["stop_reason"]),
+		startup_log: text(&started["startup_log"]),
+	}
+	.receipt(&text(&started["status"]["id"]))
+}
+
+#[cfg(test)]
+mod live_preview_answers {
+	use super::*;
+	use aidash_domain::agent_result::AgentStatus;
+	use aidash_domain::tool::ReceiptRefusal;
+
+	fn status(receipt: &Value) -> AgentStatus {
+		aidash_domain::agent_result::Recorded::read(&json!(
+			ReceiptRefusal::result(receipt).expect("a typed receipt")
+		))
+		.expect("a result")
+		.status()
+	}
+
+	#[test]
+	fn a_start_that_is_not_serving_is_failed() {
+		let answer = answered_start(json!({
+			"status": {"id": Uuid::nil(), "state": "stopped", "stop_reason": "start_failed"},
+			"startup_log": "address already in use",
+		}));
+		assert_eq!(status(&answer), AgentStatus::Failed);
+		let running = json!({"status": {"state": "running"}, "startup_log": ""});
+		assert_eq!(answered_start(running.clone()), running);
+	}
+
+	#[test]
+	fn a_refusal_after_the_replacement_is_not_answered_as_nothing_ran() {
+		let answer = refused_after_replacement(Error::Invalid("words".into())).unwrap();
+		assert_eq!(status(&answer), AgentStatus::Failed);
+		assert_eq!(answered_start(answer.clone()), answer);
+	}
+}
+
 fn attachment_copy_ids(input: &Value) -> Result<(Uuid, Uuid)> {
+	use aidash_domain::capabilities::faults::PodFault;
 	let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
-		.map_err(|_| Error::Invalid("invalid attachment id".into()))?;
+		.map_err(|_| Error::from(PodFault::AttachmentIdInvalid))?;
 	let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
-			.map_err(|_| Error::Invalid("Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.".into()))?;
+		.map_err(|_| Error::from(PodFault::AttachmentCopyKeyNotUuid))?;
 	Ok((attachment_id, key))
 }
 
@@ -1031,11 +1092,11 @@ mod attachment_copy_arguments {
                                "idempotency_key":"copy-sample","expected_revision":revision});
 			let error = attachment_copy_ids(&input).unwrap_err().to_string();
 			assert!(error.contains("idempotency_key") && error.contains("UUID"));
-			assert!(error.contains("keep it for retries"));
+			assert!(error.contains("across its retries"));
 			assert!(
 				error
 					.split_whitespace()
-					.any(|word| Uuid::parse_str(word.trim_end_matches('.')).is_ok())
+					.any(|word| Uuid::parse_str(word.trim_end_matches(',')).is_ok())
 			);
 		}
 	}
@@ -1699,6 +1760,7 @@ impl WorkerAuthority {
 			workspaces::repositories::scratch,
 		};
 		use aidash_application::{capabilities::pod::files, scratch::copy_would_disclose};
+		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
 		use aidash_domain::registry::rules::validate_path;
 
 		let (attachment_id, key) = attachment_copy_ids(&input)?;
@@ -1726,7 +1788,7 @@ impl WorkerAuthority {
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active
 				{
-					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+					return Err(PodFault::RunNotActive.into());
 				}
 				let local_input = open_delivered_attachment(access,
 					run.id,
@@ -1755,8 +1817,11 @@ impl WorkerAuthority {
 					placed.as_ref(),
 					pods::space_refused,)
 					.await?
-					.ok_or_else(||
-						Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+					.ok_or_else(|| {
+						Error::from(PodFault::RuntimeUnavailable {
+							gap: RuntimeGap::NoExecutionPod,
+						})
+					})?;
 				use reinhardt::query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 				let message: Uuid = serde_json::from_value(record["message_id"].clone())?;
 				let exchange = remote_attachment.is_some() || local_input.is_some() || crate::database::native::query(
@@ -1821,14 +1886,17 @@ impl WorkerAuthority {
 					None => {
 						let filename =
 							record["attachment"]["filename"].as_str().ok_or_else(|| {
-								Error::Invalid("attachment filename is required".into())
+								Error::from(PodFault::AttachmentFilenameMissing)
 							})?;
 						validate_path(filename)?;
 						format!("threads/{}/{filename}", run.thread_id)
 					}
 				};
 				if exchange && !path.starts_with(&format!("threads/{}/", run.thread_id)) {
-					return Err(Error::Invalid("Import team files below the receiving Task Layer's Thread directory.".into()));
+					return Err(PodFault::CopyOutsideTaskLayer {
+						directory: format!("threads/{}/", run.thread_id),
+					}
+					.into());
 				}
 				validate_path(&path)?;
 				let digest = crate::registry::digest(&json!([
@@ -1863,8 +1931,20 @@ impl WorkerAuthority {
 						(attachment.media_type, content)
 					}
 				};
-				let size =
-					files::write(outside, &pod, &run.id.to_string(), &path, &content, None).await?;
+				let size = match files::write(
+					outside,
+					&pod,
+					&run.id.to_string(),
+					&path,
+					&content,
+					None,
+				)
+				.await?
+				{
+					files::Written::Whole(size) => size,
+					// Not cached under the key, so a repeat of the call writes again.
+					files::Written::Unfinished(end) => return Ok(end.receipt(&key.to_string())),
+				};
 				let value = json!({
 					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
 					"digest":record["sha256"], "media_type":media_type,
@@ -3531,7 +3611,9 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		use crate::apps::execution::repositories::{operations::remote_tools, subnodes};
+		use crate::apps::execution::repositories::{
+			files::RequestPatchClaims, operations::remote_tools, subnodes,
+		};
 		use crate::capabilities::service::Invocation;
 		let mut outer = self.access.write().await;
 		// The harness can carry an active authority lease into preparation.
@@ -3588,13 +3670,23 @@ impl WorkerAuthority {
 			};
 			let metadata = run.metadata();
 			drop(visibility);
+			// The principal whose request rows hold this call's patch claim.
+			let (tenant, principal) = (
+				outer.identity.tenant.clone(),
+				outer.identity.subject.clone(),
+			);
+			let claims = RequestPatchClaims {
+				store,
+				tenant: &tenant,
+				principal: &principal,
+			};
 			let (completed, _visibility) = self
 				.without_pod_file_authority(
 					&mut outer,
 					store,
 					run,
 					|| scratch_policy_changed(run.id, name).into(),
-					request.execute(outside, &metadata),
+					request.execute(outside, &metadata, &claims),
 				)
 				.await?;
 			Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
@@ -3688,7 +3780,8 @@ impl WorkerAuthority {
 			access.finish(result.map_err(Into::into)).await?
 		};
 		let input: aidash_application::preview::live::Start = serde_json::from_value(input)?;
-		self.live_preview_start(outside, store, run, input).await
+		let started = self.live_preview_start(outside, store, run, input).await?;
+		Ok(answered_start(started))
 	}
 
 	/// Start the Run's Live preview from a request that passed admission. Once
@@ -3701,15 +3794,26 @@ impl WorkerAuthority {
 		input: aidash_application::preview::live::Start,
 	) -> Result<Value> {
 		use crate::apps::execution::repositories::live_previews as previews;
-		use aidash_domain::preview::live::StopReason;
+		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
+		use aidash_domain::preview::live::{StopReason, admit_start};
 		let domain = store.preview_domain.clone();
 		if let Some(port) = store.preview_pod_port
 			&& input.port != port
 		{
-			return Err(Error::Conflict(format!(
-				"PREVIEW_PORT_NOT_ALLOWED: this Deployment admits Live previews on port {port}"
-			)));
+			return Err(PodFault::PreviewPortNotAllowed { port }.into());
 		}
+		// Refused before the running preview is replaced, so nothing has run.
+		if domain.is_none() {
+			return Err(PodFault::PreviewUnavailable.into());
+		}
+		admit_start(&input.command, input.port)?;
+		let preview_tenant = self.access.read().await.identity().tenant.clone();
+		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			store,
+			&preview_tenant,
+			run.task_id,
+		)
+		.await?;
 		// Starting another replaces the Run's Live preview before a new row exists.
 		let previous = {
 			let outer = self.access.read().await;
@@ -3717,8 +3821,11 @@ impl WorkerAuthority {
 			let result = previews::status(store, &mut access, run, domain.clone()).await;
 			access.finish(result).await?
 		};
+		let replaces = previous
+			.as_ref()
+			.is_some_and(|previous| !previous.state.is_stopped());
 		if let Some(previous) = previous
-			&& !previous.state.is_stopped()
+			&& replaces
 		{
 			let replaced = {
 				let outer = self.access.read().await;
@@ -3745,14 +3852,7 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
-		let preview_tenant = self.access.read().await.identity().tenant.clone();
-		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-			store,
-			&preview_tenant,
-			run.task_id,
-		)
-		.await?;
-		let pending = {
+		let recorded = {
 			let outer = self.access.read().await;
 			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let result = async {
@@ -3766,7 +3866,11 @@ impl WorkerAuthority {
 				previews::prepare(store, &mut access, run, domain.clone(), input.clone()).await
 			}
 			.await;
-			access.finish(result).await?
+			access.finish(result).await
+		};
+		let pending = match recorded {
+			Err(error) if replaces => return refused_after_replacement(error),
+			recorded => recorded?,
 		};
 		let mut refused = false;
 		let mut rounds = OutsideRounds::default();
@@ -3799,7 +3903,9 @@ impl WorkerAuthority {
 					)
 					.await?
 					.ok_or_else(|| {
-						Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
+						Error::from(PodFault::RuntimeUnavailable {
+							gap: RuntimeGap::NoIsolatedRunner,
+						})
 					})?;
 					let directory = pods::working_directory(&mut access, &metadata).await?;
 					Ok((pod, directory))
@@ -3849,7 +3955,10 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
-		let (pod, working_directory) = accepted?;
+		let (pod, working_directory) = match accepted {
+			Err(error) if replaces => return refused_after_replacement(error),
+			accepted => accepted?,
+		};
 		let dispatched = match aidash_application::capabilities::pod::previews::start(
 			outside,
 			&pod,

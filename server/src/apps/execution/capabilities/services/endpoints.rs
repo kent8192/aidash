@@ -8,6 +8,10 @@ use crate::{
 	registry::EntityRef,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::{
+	capabilities::faults::{FaultKind, PodCause},
+	tool::ReceiptRefusal,
+};
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -203,7 +207,7 @@ async fn dispatch(
 	input: Value,
 ) -> Result<Envelope> {
 	use super::service::Invocation;
-	use crate::apps::execution::repositories::subnodes;
+	use crate::apps::execution::repositories::{files::RequestPatchClaims, subnodes};
 
 	let key = Uuid::new_v4().to_string();
 	let writes = !matches!(
@@ -217,8 +221,8 @@ async fn dispatch(
 	let mut admitted = None;
 	let mut drawn = None;
 	let mut rounds = 0;
-	let (policy_revision, metadata, request) = loop {
-		let (revision, metadata, invocation) =
+	let (policy_revision, (tenant, principal), metadata, request) = loop {
+		let (revision, caller, metadata, invocation) =
 			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
 				let revision = access.snapshot.revision;
 				if admitted.is_some_and(|admitted| admitted != revision) {
@@ -237,13 +241,18 @@ async fn dispatch(
 					drawn.take(),
 				)
 				.await?;
-				Ok((revision, run.metadata(), invocation))
+				// The principal whose request rows hold this call's patch claim.
+				let caller = (
+					access.identity.tenant.clone(),
+					access.identity.subject.clone(),
+				);
+				Ok((revision, caller, run.metadata(), invocation))
 			})
 			.await?;
 		admitted = Some(revision);
 		match invocation {
 			Invocation::Complete(output) => return Ok(*output),
-			Invocation::Pod(request) => break (revision, metadata, request),
+			Invocation::Pod(request) => break (revision, caller, metadata, request),
 			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
 				rounds += 1;
 				drawn = Some(work.execute(&f.store, outside).await?);
@@ -251,7 +260,12 @@ async fn dispatch(
 			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 		}
 	};
-	let ran = request.execute(outside, &metadata).await;
+	let claims = RequestPatchClaims {
+		store: &f.store,
+		tenant: &tenant,
+		principal: &principal,
+	};
+	let ran = request.execute(outside, &metadata, &claims).await;
 	with_run_access(outside, &f, actor, id, async |access, run| {
 		if access.snapshot.revision != policy_revision {
 			return Err(
@@ -264,9 +278,27 @@ async fn dispatch(
 		}
 		let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
 		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+		answer_person(&output)?;
 		service::envelope(output)
 	})
 	.await
+}
+
+/// A person's client keeps its idempotency key only after an error. A call whose receipt
+/// says it did not succeed is therefore answered with the status and sentence of that
+/// receipt's `error`, so the same patch can be asked for again (#2188).
+fn answer_person(output: &aidash_domain::capabilities::files::Envelope) -> Result<()> {
+	let Ok(ReceiptRefusal::Pod(PodCause::Ended(end))) =
+		serde_json::from_value(output.result["refusal"].clone())
+	else {
+		return Ok(());
+	};
+	Err(match end.kind() {
+		FaultKind::Invalid => Error::Invalid(end.sentence()),
+		FaultKind::Conflict => Error::Conflict(end.sentence()),
+		FaultKind::NotFound => Error::NotFound(end.sentence()),
+		FaultKind::Forbidden => Error::Forbidden,
+	})
 }
 
 pub(crate) async fn shell(

@@ -36,6 +36,10 @@ pub(crate) struct Runtime {
 	pub(crate) search: Mutex<Option<FileSearchResult>>,
 	pub(crate) searches: Mutex<Vec<FileSearchRequest>>,
 	pub(crate) patches: Mutex<Vec<FilePatchRequest>>,
+	/// Answers the next patch call with this Runner code, as the helper would.
+	pub(crate) patch_refusal: Mutex<Option<&'static str>>,
+	/// Answers the next write call with this Runner code, as the helper would.
+	pub(crate) write_refusal: Mutex<Option<&'static str>>,
 	pub(crate) processes: Mutex<Vec<CommandResult>>,
 	pub(crate) logs: Mutex<Vec<LogRequest>>,
 	pub(crate) stopped: Mutex<Vec<String>>,
@@ -117,6 +121,8 @@ impl ExecutionPodRuntime for Runtime {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
 	async fn execute(
@@ -284,6 +290,13 @@ impl ExecutionPodRuntime for Runtime {
 		self.call("file_patch");
 		self.available()?;
 		self.patches.lock().unwrap().push(request.clone());
+		if let Some(code) = self.patch_refusal.lock().unwrap().take() {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::from(code),
+				message: "the patch was not answered".into(),
+				call: None,
+			});
+		}
 		Ok(FilePatchResult {
 			changed: vec!["a.txt".into()],
 		})
@@ -295,6 +308,13 @@ impl ExecutionPodRuntime for Runtime {
 	) -> PodResult<FileWriteResult> {
 		self.call("file_write");
 		self.available()?;
+		if let Some(code) = self.write_refusal.lock().unwrap().take() {
+			return Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::from(code),
+				message: "words".into(),
+				call: None,
+			});
+		}
 		self.writes.lock().unwrap().push(request.clone());
 		let mut files = self.files.lock().unwrap();
 		let file = files.entry(request.path.clone()).or_default();

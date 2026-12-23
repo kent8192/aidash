@@ -342,14 +342,8 @@ async fn missing_pod_runner_refuses_operation_at_either_mount_budget(
 		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
 	)
 	.await;
-	assert_eq!(status, 409, "{denied}");
-	assert!(
-		denied["error"]["code"]
-			.as_str()
-			.unwrap()
-			.starts_with("RUNTIME_UNAVAILABLE"),
-		"{denied}"
-	);
+	assert_eq!(status, 400, "{denied}");
+	assert_eq!(denied["error"]["code"], "runtime_unavailable", "{denied}");
 	let (_, area) = request(
 		&c.app,
 		&c.token,

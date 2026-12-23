@@ -91,6 +91,8 @@ impl ExecutionPodRuntime for Pod {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
 	async fn execute(

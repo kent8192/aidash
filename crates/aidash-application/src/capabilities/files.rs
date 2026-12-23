@@ -6,17 +6,19 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		execution_pod::{self, ManifestFile},
-		files::{Action, FileScopePort, ScratchSource, VerifiedFile},
+		files::{Action, FileScopePort, PatchClaims, PendingPatch, ScratchSource, VerifiedFile},
 		pod_operations::{PodAdmission, PodContext},
 	},
 };
 use aidash_domain::capabilities::extraction::{
 	PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, PageTarget, PageView,
 };
+use aidash_domain::tool::ReceiptRefusal;
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
 		errors::CapabilityError,
+		faults::{Moved, OversizedResult, PodCause, PodEnd, PodFault, RuntimeGap, SearchSource},
 		files::*,
 		operations::{FileScope, MountedFile as FileEntry},
 		sessions::Area,
@@ -51,10 +53,10 @@ pub(crate) async fn require_usable(scope: &mut dyn FileScopePort, file: &FileEnt
 	if scope.unusable_references(&[id]).await?.is_empty() {
 		Ok(())
 	} else {
-		Err(Error::NotFound(format!(
-			"reference unavailable: {}",
-			file.path
-		)))
+		Err(PodFault::ReferenceUnavailable {
+			path: file.path.clone(),
+		}
+		.into())
 	}
 }
 pub async fn settings(scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<AgentConfig> {
@@ -76,7 +78,7 @@ pub async fn output_file(
 	id: Uuid,
 ) -> Result<FileEntry> {
 	let row: Option<(String, i64, String)> = scope.output(area, id).await?;
-	let (digest, size, kind) = row.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+	let (digest, size, kind) = row.ok_or_else(|| PodFault::FileUnavailable)?;
 	Ok(FileEntry {
 		file_id: id,
 		path: id.to_string(),
@@ -116,9 +118,7 @@ async fn admit(
 		.await?;
 	scope.check_pinned(&current).await?;
 	if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?) != binding.digest {
-		return Err(Error::Conflict(
-			"admitted Binding definition changed".into(),
-		));
+		return Err(PodFault::BindingChanged.into());
 	}
 	let mut input = input;
 	binding.narrow.apply(&mut input)?;
@@ -158,7 +158,7 @@ pub async fn invoke(
 		name,
 		"file_save" | "file_remove" | "file_copy" | "file_share"
 	) {
-		return Err(Error::NotFound(format!("retired file tool: {name}")));
+		return Err(PodFault::RetiredFileTool { name: name.into() }.into());
 	}
 	let scratch_run =
 		aidash_domain::tool::concurrency::pod_file_call(name, &input).then_some(run.id);
@@ -208,9 +208,10 @@ pub async fn invoke(
 		None
 	};
 	if pod.is_none() && (scratch || POD_TOOLS.contains(&name)) {
-		return Err(Error::Conflict(
-			"RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into(),
-		));
+		return Err(PodFault::RuntimeUnavailable {
+			gap: RuntimeGap::NoExecutionPods,
+		}
+		.into());
 	}
 	if let Some(pod) = pod.as_ref()
 		&& aidash_domain::tool::concurrency::pod_file_call(name, &input)
@@ -305,7 +306,14 @@ fn legacy_input(name: &str, input: Value) -> Value {
 	input
 }
 fn parse<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
-	serde_json::from_value(without_nulls(input)).map_err(|e| Error::Invalid(e.to_string()))
+	serde_json::from_value(without_nulls(input)).map_err(unreadable)
+}
+/// The arguments did not decode. The decoder's words are quoted.
+fn unreadable(error: serde_json::Error) -> Error {
+	PodFault::InputUnreadable {
+		words: error.to_string(),
+	}
+	.into()
 }
 pub(crate) enum Prepared<T> {
 	Replay(Value),
@@ -325,8 +333,10 @@ enum PodFile {
 		patch: String,
 		key: Uuid,
 		digest: String,
-		claim: Uuid,
-		apply: bool,
+		pending: PendingPatch,
+		/// Storage writes are held: only the receipt of an earlier dispatch is
+		/// looked up.
+		held: Option<crate::CapacityPending>,
 	},
 	ProcessList,
 	ProcessLog(super::pod::processes::ProcessLog),
@@ -355,21 +365,16 @@ fn scratch_check(run: Option<Uuid>, check: &'static str) -> impl FnOnce(Error) -
 }
 
 pub fn scratch_policy_changed(run: Uuid, name: &str) -> Error {
-	scratch_context_changed(run, name, "the Tenant policy")
+	scratch_context_changed(run, name, Moved::TenantPolicy)
 }
 
-fn scratch_context_changed(run: Uuid, name: &str, moved: &str) -> Error {
-	tracing::warn!(%run, name, moved, "Scratch Space result withheld at settlement");
-	let advice = match name {
-		"apply_patch" => {
-			"The patch may already have been applied. Check the affected files before retrying."
-		}
-		"file_search" => "No results were returned. Submit the search again.",
-		_ => "No content was returned. Submit the read again.",
-	};
-	Error::Conflict(format!(
-		"SCRATCH_CONTEXT_CHANGED: {moved} changed while {name} ran. {advice}"
-	))
+fn scratch_context_changed(run: Uuid, name: &str, moved: Moved) -> Error {
+	tracing::warn!(%run, name, ?moved, "Scratch Space result withheld at settlement");
+	PodFault::ScratchContextChanged {
+		moved,
+		tool: name.into(),
+	}
+	.into()
 }
 
 impl PodFileAccess {
@@ -398,20 +403,18 @@ impl PodFileAccess {
 			"Execution Pod access was denied",
 		))?;
 		let moved = match &pod {
-			None => Some("the Run's Execution Pod"),
-			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
-				Some("the Execution Pod settings")
-			}
+			None => Some(Moved::ExecutionPod),
+			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => Some(Moved::PodSettings),
 			// Runner credentials are reissued for the same Run and Scratch Space.
 			Some(pod) if pod.credential.is_some() != self.pod.credential.is_some() => {
-				Some("the Execution Pod credential")
+				Some(Moved::PodCredential)
 			}
 			Some(_)
 				if area.id != self.area.id
 					|| area.generation != self.area.generation
 					|| area.epoch != self.area.epoch =>
 			{
-				Some("the Working Area")
+				Some(Moved::WorkingArea)
 			}
 			Some(_) => None,
 		};
@@ -435,8 +438,10 @@ enum PodFileResult {
 		value: Value,
 		key: Uuid,
 		digest: String,
-		claim: Uuid,
+		pending: PendingPatch,
 	},
+	/// A patch that may have changed files and has no result to record.
+	Unsettled(PodEnd),
 }
 
 pub struct CompletedPodFile {
@@ -463,37 +468,55 @@ async fn prepare_pod_file(
 		}
 		"apply_patch" => {
 			let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
-				.map_err(|_| Error::Invalid("idempotency_key must be a UUID".into()))?;
+				.map_err(|_| PodFault::IdempotencyKeyNotUuid)?;
 			let patch = input["patch"]
 				.as_str()
-				.ok_or_else(|| Error::Invalid("patch must be a string".into()))?
+				.ok_or_else(|| PodFault::PatchNotText)?
 				.to_owned();
 			let digest =
 				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
 			require_scratch_write(scope, run, area).await?;
-			let (claim, apply) = match scope.cached(key, &digest).await? {
-				Some(value) if value.is_string() => (serde_json::from_value(value)?, false),
-				Some(value) => return Ok(Prepared::Replay(value)),
+			let pending = match scope.cached(key, &digest).await? {
+				Some(row) => match PendingPatch::from_row(&row)? {
+					Some(pending) => Some(pending),
+					None => return Ok(Prepared::Replay(row)),
+				},
 				None => {
 					aidash_domain::capabilities::patch::parse(&patch)?;
-					if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err()
-						&& let Some(pending) = scope.storage_write_hold(run).await?
-					{
-						return Err(Error::TaskPodCapacityPending(pending));
-					}
+					None
+				}
+			};
+			// A resumed claim can write too, so a storage hold covers it.
+			let held = if aidash_domain::capabilities::patch::parse_delete_only(&patch).is_err() {
+				scope.storage_write_hold(run).await?
+			} else {
+				None
+			};
+			// Nothing was sent for a claim without a volume: there is no receipt
+			// to look up, and it waits like a new patch.
+			if let Some(hold) = &held
+				&& pending.as_ref().is_none_or(|claim| claim.volume.is_none())
+			{
+				return Err(Error::TaskPodCapacityPending(hold.clone()));
+			}
+			let pending = match pending {
+				Some(pending) => pending,
+				None => {
 					// Under the request's advisory lock, reserve the principal's key.
-					// A string UUID is the pending claim; the completed result is an object.
-					let claim = Uuid::new_v4();
-					scope.cache(key, &digest, &json!(claim)).await?;
-					(claim, true)
+					let pending = PendingPatch {
+						claim: Uuid::new_v4(),
+						volume: None,
+					};
+					scope.cache(key, &digest, &pending.row()).await?;
+					pending
 				}
 			};
 			PodFile::Patch {
 				patch,
 				key,
 				digest,
-				claim,
-				apply,
+				pending,
+				held,
 			}
 		}
 		_ => unreachable!("Scratch Space file tool"),
@@ -521,7 +544,7 @@ async fn require_scratch_write(
 		.await
 		.map_err(scratch_check(Some(run.id), "file.write was denied"))?;
 	if run.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
-		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		return Err(PodFault::RunNotActive.into());
 	}
 	Ok(())
 }
@@ -532,6 +555,7 @@ impl DeferredPodFile {
 		self,
 		outside: &mut crate::OutsideTx,
 		run: &RunMetadata,
+		claims: &dyn PatchClaims,
 	) -> Result<CompletedPodFile> {
 		let Self {
 			operation,
@@ -561,15 +585,45 @@ impl DeferredPodFile {
 				patch,
 				key,
 				digest,
-				claim,
-				apply,
-			} => PodFileResult::Patch {
-				value: pod_files::patch(outside, pod, &run.id.to_string(), patch, claim, apply)
-					.await?,
-				key,
-				digest,
-				claim,
-			},
+				mut pending,
+				held,
+			} => {
+				// The volume is recorded before the first send, so a retry can
+				// tell a missing receipt from a volume that was replaced.
+				let sent_before = pending.volume.is_some();
+				let volume = match pending.volume.take() {
+					Some(volume) => volume,
+					None => {
+						let volume = pod_files::volume(outside, pod).await?;
+						claims
+							.record_volume(key, &digest, pending.claim, volume)
+							.await?
+					}
+				};
+				pending.volume = Some(volume.clone());
+				let outcome = pod_files::patch(
+					outside,
+					pod,
+					&run.id.to_string(),
+					patch,
+					pod_files::PatchDispatch {
+						claim: pending.claim,
+						volume,
+						sent_before,
+						held,
+					},
+				)
+				.await?;
+				match outcome {
+					pod_files::PatchOutcome::Applied(value) => PodFileResult::Patch {
+						value,
+						key,
+						digest,
+						pending,
+					},
+					pod_files::PatchOutcome::Unsettled(end) => PodFileResult::Unsettled(end),
+				}
+			}
 			PodFile::ProcessList => PodFileResult::Process(
 				super::pod::processes::list(outside, pod, &run.id.to_string()).await?,
 			),
@@ -610,9 +664,7 @@ impl ScratchQuery {
 			"file_read" => Query::Read(parse(input.clone())?, limits.read_bytes),
 			"file_search" => Query::Search(parse(input.clone())?, limits),
 			_ => {
-				return Err(Error::Invalid(format!(
-					"{name} reads no Scratch Space tree"
-				)));
+				return Err(PodFault::NoScratchTree { name: name.into() }.into());
 			}
 		}))
 	}
@@ -672,8 +724,33 @@ fn stale_read(error: Error) -> Error {
 }
 
 impl CompletedPodFile {
-	/// Recheck the Run's authority before disclosing bytes or committing results.
+	/// Recheck the Run's authority before disclosing bytes or committing results. A call that
+	/// changed something cannot be answered as refused: a refusal of the recheck becomes an
+	/// `uncertain` receipt, and a pending claim stays pending.
 	pub async fn settle(
+		self,
+		scope: &mut dyn FileScopePort,
+		run: &RunMetadata,
+		name: &str,
+		key: &str,
+	) -> Result<Envelope> {
+		let acted = matches!(
+			self.result,
+			PodFileResult::Patch { .. } | PodFileResult::Unsettled(_)
+		) || name == "process_stop";
+		let admitted = self.access.area.clone();
+		match self.disclose(scope, run, name, key).await {
+			Err(error) if acted && error.is_refusal() => {
+				let end = PodEnd::ResultWithheld {
+					words: error.to_string(),
+				};
+				envelope(scope, &admitted, key, end.receipt(key))
+			}
+			disclosed => disclosed,
+		}
+	}
+
+	async fn disclose(
 		self,
 		scope: &mut dyn FileScopePort,
 		run: &RunMetadata,
@@ -687,20 +764,23 @@ impl CompletedPodFile {
 				value
 			}
 			PodFileResult::Process(value) => value,
+			PodFileResult::Unsettled(end) => end.receipt(key),
 			PodFileResult::Patch {
 				value,
-				key,
+				key: claim,
 				digest,
-				claim,
+				pending,
 			} => {
 				require_scratch_write(scope, run, &area).await?;
-				match scope.cached(key, &digest).await? {
-					Some(previous) if previous == json!(claim) => {
-						scope.complete_patch(key, &digest, claim, &value).await?;
+				match scope.cached(claim, &digest).await? {
+					Some(previous) if previous == pending.row() => {
+						scope
+							.complete_patch(claim, &digest, &pending, &value)
+							.await?;
 						value
 					}
-					Some(previous) if previous.is_object() => previous,
-					_ => return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into())),
+					Some(previous) if PendingPatch::from_row(&previous)?.is_none() => previous,
+					_ => PodEnd::PatchClaimChanged.receipt(key),
 				}
 			}
 		};
@@ -727,9 +807,12 @@ async fn dispatch(
 				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
-			let pod = scope.pod(run).await?.ok_or_else(|| {
-				Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
-			})?;
+			let pod = scope
+				.pod(run)
+				.await?
+				.ok_or_else(|| PodFault::RuntimeUnavailable {
+					gap: RuntimeGap::NoIsolatedRunner,
+				})?;
 			let action = Action::PodCommand {
 				kind,
 				scratch_space_id: pod.scratch_space_id().to_owned(),
@@ -772,18 +855,13 @@ async fn dispatch(
 				|| fields.contains_key("path")
 				|| fields.contains_key("drive")
 			{
-				return Err(Error::Invalid(
-					"provide only the attachment_id selector".into(),
-				));
+				return Err(PodFault::AttachmentSelectorNotAlone.into());
 			}
 			let id = fields.remove("attachment_id").ok_or(Error::Forbidden)?;
 			fields.insert("file_id".into(), id);
-			let input: FileRead =
-				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			let input: FileRead = serde_json::from_value(input).map_err(unreadable)?;
 			if !matches!(input.representation, Representation::PageImage) {
-				return Err(Error::Invalid(
-					"use page_image to open an attachment by location".into(),
-				));
+				return Err(PodFault::AttachmentNeedsPageImage.into());
 			}
 			admit(
 				scope,
@@ -802,13 +880,9 @@ async fn dispatch(
 			if let Some(object) = input.as_object_mut() {
 				object.remove("scope");
 			}
-			let selection: FileRead =
-				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			let selection: FileRead = serde_json::from_value(input).map_err(unreadable)?;
 			if matches!(selection.representation, Representation::ModelInput) {
-				return Err(Error::Invalid(
-					"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image"
-						.into(),
-				));
+				return Err(PodFault::ReferenceDocumentAsModelInput.into());
 			}
 			let documents = reference_documents(scope, run, area).await?;
 			if matches!(selection.representation, Representation::PageImage) {
@@ -817,8 +891,7 @@ async fn dispatch(
 			read(scope, &documents, selection).await?
 		}
 		"file_read" => {
-			let selection: FileRead =
-				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			let selection: FileRead = serde_json::from_value(input).map_err(unreadable)?;
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
@@ -829,7 +902,7 @@ async fn dispatch(
 				let file = files(&references)?
 					.into_iter()
 					.find(|file| file.file_id == selection.file_id)
-					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+					.ok_or_else(|| PodFault::FileUnavailable)?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
 				run_model(scope, run)
 					.await?
@@ -838,8 +911,7 @@ async fn dispatch(
 			read(scope, &references, selection).await?
 		}
 		"file_search" => {
-			let selection: FileSearch =
-				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			let selection: FileSearch = serde_json::from_value(input).map_err(unreadable)?;
 			if selection.scope == FileScope::ReferenceDocuments {
 				let documents = reference_documents(scope, run, area).await?;
 				// As for Reference files: the search returns at its slice with a
@@ -850,17 +922,14 @@ async fn dispatch(
 					search(scope, &documents, selection),
 				)
 				.await
-				.map_err(|_| {
-					Error::Invalid(format!(
-						"SEARCH_STALLED: a Reference Document did not answer within {stalled} s; retry"
-					))
+				.map_err(|_| PodFault::SearchStalled {
+					source: SearchSource::ReferenceDocument,
+					seconds: stalled,
 				})?
 				.map(Some);
 			}
 			if selection.scope != FileScope::References {
-				return Err(Error::Invalid(
-					"Unsupported search scope. Use scratch, references or reference_documents. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.".into(),
-				));
+				return Err(PodFault::UnsupportedSearchScope.into());
 			}
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
@@ -873,10 +942,9 @@ async fn dispatch(
 				search(scope, &references, selection),
 			)
 			.await
-			.map_err(|_| {
-				Error::Invalid(format!(
-					"SEARCH_STALLED: a Reference file did not answer within {stalled} s; retry"
-				))
+			.map_err(|_| PodFault::SearchStalled {
+				source: SearchSource::ReferenceFile,
+				seconds: stalled,
 			})??
 		}
 		_ => return Err(Error::Forbidden),
@@ -888,7 +956,7 @@ async fn run_model(scope: &mut dyn FileScopePort, _run: &RunMetadata) -> Result<
 	scope
 		.binding_snapshot()?
 		.model()
-		.ok_or_else(|| Error::NotFound("the Run has no model".into()))
+		.ok_or_else(|| PodFault::NoRunModel.into())
 }
 /// Build the same model-facing response for every document source. A text-only
 /// read has no media selection and explicitly names what could not be verified.
@@ -917,7 +985,7 @@ pub fn document_view(
 
 fn requested_page(input: &FileRead, model: &ModelConfig) -> Result<PageTarget> {
 	if input.offset.is_some() || input.max_bytes.is_some() {
-		return Err(Error::Invalid("a page image has no byte range".into()));
+		return Err(PodFault::PageImageWithByteRange.into());
 	}
 	Ok(PageTarget::new(
 		input.page,
@@ -936,13 +1004,13 @@ async fn page_image(
 	let file = files(area)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
-		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+		.ok_or_else(|| PodFault::FileUnavailable)?;
 	if input
 		.expected_digest
 		.as_ref()
 		.is_some_and(|digest| digest != &file.digest)
 	{
-		return Err(Error::Conflict("FILE_CHANGED".into()));
+		return Err(PodFault::FileChanged.into());
 	}
 	let target = requested_page(&input, &run_model(scope, run).await?)?;
 	let (digest, view) = if private {
@@ -1046,23 +1114,21 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	let file = files(area)?
 		.into_iter()
 		.find(|f| f.file_id == input.file_id)
-		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+		.ok_or_else(|| PodFault::FileUnavailable)?;
 	require_usable(scope, &file).await?;
 	if input
 		.expected_digest
 		.as_ref()
 		.is_some_and(|digest| digest != &file.digest)
 	{
-		return Err(Error::Conflict("FILE_CHANGED".into()));
+		return Err(PodFault::FileChanged.into());
 	}
 	if matches!(input.representation, Representation::ModelInput) {
 		if input.expected_digest.as_deref() != Some(file.digest.as_str())
 			|| input.offset.is_some()
 			|| input.max_bytes.is_some()
 		{
-			return Err(Error::Invalid(
-				"model input requires an exact digest and no read range".into(),
-			));
+			return Err(PodFault::ModelInputNeedsDigest.into());
 		}
 		// No size is checked beforehand: a provider that refuses the size says so
 		// as `provider_input_too_large` (#1168 decision 12).
@@ -1076,9 +1142,7 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 		|| input.page.is_some()
 		|| input.visual.is_some()
 	{
-		return Err(Error::Invalid(
-			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
-		));
+		return Err(PodFault::PageImageFromOtherSource.into());
 	}
 	let requested = input.offset.unwrap_or(0);
 	let offset = requested.min(usize::try_from(file.size).unwrap_or(usize::MAX));
@@ -1088,7 +1152,7 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	let read_bytes = scope.limits()?.read_bytes;
 	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
 	if limit == 0 {
-		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		return Err(PodFault::InvalidReadRange.into());
 	}
 	let read_limit = limit.saturating_add(offset - read_start);
 	let bytes = if file.scope == FileScope::ReferenceDocuments {
@@ -1101,14 +1165,14 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			scope.open(&file),
 		)
 		.await
-		.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
+		.map_err(|_| PodFault::ReadTimeLimit)??;
 		object
 			.read_range(read_start as u64, read_limit as u64)
 			.await?
 	};
 	let mut start = offset - read_start;
 	if start > bytes.len() {
-		return Err(Error::Conflict("FILE_CHANGED".into()));
+		return Err(PodFault::FileChanged.into());
 	}
 	while !super::projection::boundary(&bytes, start) {
 		start -= 1;
@@ -1121,16 +1185,12 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
 		}
 		Err(_) => {
-			return Err(Error::Invalid(
-				"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET".into(),
-			));
+			return Err(PodFault::NotUtf8AtOffset.into());
 		}
 	};
 	let end = offset + text.len();
 	if end == offset && (offset as u64) < file.size {
-		return Err(Error::Invalid(
-			"READ_BUDGET: max_bytes cannot contain the next UTF-8 character".into(),
-		));
+		return Err(PodFault::ReadBudget.into());
 	}
 	let mut result = json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size});
 	if offset != requested {
@@ -1150,7 +1210,7 @@ pub async fn search(
 		|| input.query.len() > 1024
 		|| limit == 0
 	{
-		return Err(Error::Invalid("INVALID_SEARCH_BUDGET".into()));
+		return Err(PodFault::InvalidSearchBudget.into());
 	}
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
@@ -1160,7 +1220,7 @@ pub async fn search(
 			regex::RegexBuilder::new(&input.query)
 				.size_limit(65536)
 				.build()
-				.map_err(|_| Error::Invalid("INVALID_REGEX".into()))?,
+				.map_err(|_| PodFault::InvalidRegex)?,
 		),
 		_ => None,
 	};
@@ -1179,10 +1239,10 @@ pub async fn search(
 		Some(encoded) if encoded.len() <= 2048 => serde_json::from_slice::<Cursor>(
 			&URL_SAFE_NO_PAD
 				.decode(encoded)
-				.map_err(|_| Error::Invalid("INVALID_CURSOR".into()))?,
+				.map_err(|_| PodFault::InvalidCursor)?,
 		)
-		.map_err(|_| Error::Invalid("INVALID_CURSOR".into()))?,
-		Some(_) => return Err(Error::Invalid("INVALID_CURSOR".into())),
+		.map_err(|_| PodFault::InvalidCursor)?,
+		Some(_) => return Err(PodFault::InvalidCursor.into()),
 		None => Cursor {
 			area: area.id,
 			generation: area.generation,
@@ -1197,7 +1257,7 @@ pub async fn search(
 		|| cursor.revision != area.revision
 		|| cursor.query != hash
 	{
-		return Err(Error::Conflict("STALE_CURSOR".into()));
+		return Err(PodFault::StaleCursor.into());
 	}
 	let files = files(area)?;
 	// A Reference file revoked after the Area was given it drops out of the search
@@ -1252,9 +1312,11 @@ pub async fn search(
 				Ok(None) => break,
 				// A file with a very long line, such as minified JSON, must not
 				// stop a search of everything else.
-				Err(Error::Invalid(message))
-					if message.starts_with("SEARCH_LINE_LIMIT")
-						&& input.path.as_deref() != Some(&file.path) =>
+				Err(Error::ToolRefused(refusal))
+					if matches!(
+						*refusal,
+						ReceiptRefusal::Pod(PodCause::Refused(PodFault::SearchLineLimit))
+					) && input.path.as_deref() != Some(&file.path) =>
 				{
 					// A full page must not lose what it found: stop here with a cursor, and
 					// the next page, which starts empty, reports this file and moves on.
@@ -1282,9 +1344,7 @@ pub async fn search(
 			}
 			let Ok(line) = std::str::from_utf8(&line) else {
 				if input.path.as_deref() == Some(&file.path) {
-					return Err(Error::Invalid(
-						"REPRESENTATION_UNAVAILABLE: invalid UTF-8".into(),
-					));
+					return Err(PodFault::SearchedFileNotUtf8.into());
 				}
 				let item = json!({"file_id":file.file_id,"error":"REPRESENTATION_UNAVAILABLE"});
 				let bytes = page_bytes + item.to_string().len() + 1;
@@ -1315,10 +1375,10 @@ pub async fn search(
 				let byte_count = page_bytes + item.to_string().len() + 1;
 				if matches.len() + unavailable.len() >= limit || byte_count > page_budget {
 					if matches.is_empty() && unavailable.is_empty() {
-						return Err(Error::Invalid(
-							"SEARCH_RESULT_LIMIT: one match exceeds the configured page budget"
-								.into(),
-						));
+						return Err(PodFault::SearchResultTooLarge {
+							result: OversizedResult::ConfiguredMatch,
+						}
+						.into());
 					}
 					cursor.line = index;
 					exhausted = false;
@@ -1352,9 +1412,7 @@ async fn bounded_line(reader: &mut dyn VerifiedFile) -> Result<Option<Vec<u8>>> 
 		let end = bytes.iter().position(|b| *b == b'\n');
 		let count = end.map_or(bytes.len(), |n| n + 1);
 		if output.len() + count > 65536 {
-			return Err(Error::Invalid(
-				"SEARCH_LINE_LIMIT: select a smaller text representation".into(),
-			));
+			return Err(PodFault::SearchLineLimit.into());
 		}
 		output.extend_from_slice(&bytes[..count]);
 		reader.consume(count);
@@ -1371,10 +1429,9 @@ struct MemoryReader {
 #[async_trait::async_trait]
 impl VerifiedFile for MemoryReader {
 	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
-		let offset =
-			usize::try_from(offset).map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
+		let offset = usize::try_from(offset).map_err(|_| PodFault::InvalidReadRange)?;
 		if offset > self.bytes.len() {
-			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+			return Err(PodFault::InvalidReadRange.into());
 		}
 		Ok(
 			self.bytes[offset..self.bytes.len().min(offset.saturating_add(limit as usize))]
@@ -1406,7 +1463,7 @@ impl MessageFiles {
 		let (_, file) = self
 			.files
 			.get(index)
-			.ok_or_else(|| Error::Invalid("message file index out of range".into()))?;
+			.ok_or_else(|| PodFault::MessageFileIndex)?;
 		pod_files::read_part(outside, &self.pod, file, offset).await
 	}
 }
@@ -1429,7 +1486,9 @@ pub async fn prepare_message_files_once(
 	let pod = scope
 		.pod(run)
 		.await?
-		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+		.ok_or_else(|| PodFault::RuntimeUnavailable {
+			gap: RuntimeGap::NoExecutionPod,
+		})?;
 	Ok(Some(pod))
 }
 

@@ -1946,19 +1946,20 @@ pub fn thread_read_subnode(
 /// attachment's SHA-256 in hexadecimal, optionally prefixed with `sha256:`; a
 /// different digest is refused before anything is written.
 pub fn attachment_copy_digest(input: &Value, actual: &str) -> Result<()> {
+	use aidash_domain::capabilities::faults::PodFault;
 	let Some(expected) = input.get("expected_sha256").and_then(Value::as_str) else {
 		return Ok(());
 	};
 	let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
 	if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-		return Err(Error::Invalid(
-			"expected_sha256 must be a SHA-256 digest in hexadecimal".into(),
-		));
+		return Err(PodFault::ExpectedDigestInvalid.into());
 	}
 	if !actual.eq_ignore_ascii_case(expected) {
-		return Err(Error::Invalid(format!(
-			"ATTACHMENT_DIGEST_MISMATCH: the attachment is {actual}, not {expected}"
-		)));
+		return Err(PodFault::AttachmentDigestMismatch {
+			actual: actual.into(),
+			expected: expected.into(),
+		}
+		.into());
 	}
 	Ok(())
 }

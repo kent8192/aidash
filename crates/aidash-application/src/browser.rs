@@ -19,6 +19,7 @@ use crate::{
 	},
 	site_signins::SiteSignins,
 };
+use aidash_domain::capabilities::faults::{PodEnd, PodFault, RuntimeGap};
 use aidash_domain::{
 	browser::{self, HANDOVER_REQUEST_KIND, HANDOVER_SECONDS, HANDOVER_TOOL, HandoverPrompt},
 	entities::HumanRequest,
@@ -105,12 +106,12 @@ impl BrowserSessions {
 		key: &str,
 	) -> Result<Value> {
 		if !browser::is_browser_tool(tool) {
-			return Err(Error::Invalid(format!("{tool} is not a browser tool")));
+			return Err(PodFault::NotABrowserTool { name: tool.into() }.into());
 		}
 		let input = match input {
 			Value::Null => json!({}),
 			input if input.is_object() => input,
-			_ => return Err(Error::Invalid("tool arguments must be an object".into())),
+			_ => return Err(PodFault::BrowserArgumentsNotObject.into()),
 		};
 		if tool == HANDOVER_TOOL {
 			browser::validate_reason(input["reason"].as_str().unwrap_or_default())?;
@@ -150,9 +151,7 @@ impl BrowserSessions {
 				code: ExecutionPodErrorCode::InvalidRequest,
 				message,
 				..
-			}) => Err(Error::Invalid(format!(
-				"BROWSER_REQUEST_INVALID: {message}"
-			))),
+			}) => Err(PodFault::BrowserRequestInvalid { words: message }.into()),
 			Err(ExecutionPodError::Remote { code, message, .. }) if outcome_unknown(&code) => {
 				// The Runner sent the call but lost its answer: reconciled, never resent.
 				tracing::warn!(%run, tool, %code, "browser call outcome unknown");
@@ -163,7 +162,12 @@ impl BrowserSessions {
 				))
 			}
 			Err(ExecutionPodError::Remote { code, message, .. }) => {
-				Err(Error::Invalid(format!("BROWSER_ERROR: {code}: {message}")))
+				// The browser ran the call, so this is a `failed` receipt, not an error.
+				Ok(PodEnd::BrowserError {
+					code: code.to_string(),
+					words: message,
+				}
+				.receipt(key))
 			}
 			Err(error) => {
 				// The request may have reached the browser, so it is reconciled, never resent.
@@ -282,13 +286,15 @@ async fn ensure_started(
 	if state.browser.is_some() {
 		return Ok(());
 	}
-	let pod = state.host.pod(outside).await?.ok_or_else(|| {
-		Error::Conflict("RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into())
-	})?;
+	let pod = state
+		.host
+		.pod(outside)
+		.await?
+		.ok_or_else(|| PodFault::RuntimeUnavailable {
+			gap: RuntimeGap::NoExecutionPods,
+		})?;
 	if pod.browser_credential.is_empty() {
-		return Err(Error::Conflict(
-			"BROWSER_UNAVAILABLE: this Deployment gives Runs no browser credential".into(),
-		));
+		return Err(PodFault::BrowserUnavailable.into());
 	}
 	let person = state.host.acting_person().await?;
 	let signins = state.host.site_signins();

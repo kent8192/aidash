@@ -1,6 +1,7 @@
 //! Agent tools in the Execution Pod of a Run's Scratch Space (#745): the Pod a
 //! tool call reaches, and the capability worker's view of Pod operations.
 use super::{Operation, reconciliation::Repository};
+use crate::apps::execution::repositories::outages::Waiter;
 use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::{
@@ -31,7 +32,11 @@ use aidash_application::{
 	scratch::space_base::TaskPlacement,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
-use aidash_domain::{RunMetadata, scratch::ScratchSpace};
+use aidash_domain::{
+	RunMetadata,
+	capabilities::faults::{PodFault, RuntimeGap},
+	scratch::ScratchSpace,
+};
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
@@ -55,10 +60,10 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 		.get()
 		.map(|bound| bound.config.scratch_policy.clone())
 		.ok_or_else(|| {
-			NativeError::Conflict(
-				"RUNTIME_UNAVAILABLE: this process has no Scratch Space policy for Execution Pods"
-					.into(),
-			)
+			PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoPodPolicy,
+			}
+			.into()
 		})
 }
 
@@ -431,10 +436,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 				.await?;
 			let current = authority.hold(&mut placement_tx).await?;
 			if current.id != space.id || current.wipe_generation != space.wipe_generation {
-				return Err(NativeError::Conflict(
-					"SCRATCH_CONTEXT_CHANGED: the Run's Scratch Space or its wipe generation changed before the Task Pod was placed. Call the tool again."
-						.into(),
-				));
+				return Err(PodFault::SpaceChangedBeforePlacement.into());
 			}
 			*settings = pod_settings(&current, tenant, policy, image)?;
 			// The Runner sizes the Pod's requests from this; an existing Pod gets
@@ -522,13 +524,18 @@ async fn context(
 	run: Uuid,
 	task: Uuid,
 	allocate: Option<&RunAuthority>,
+	waiter: Waiter,
 ) -> NativeResult<(PodContext, TaskPlacement)> {
 	let image = &store
 		.capabilities
 		.0
 		.runner
 		.as_ref()
-		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
+		.ok_or_else(|| {
+			NativeError::from(PodFault::RuntimeUnavailable {
+				gap: RuntimeGap::NoRunnerImage,
+			})
+		})?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
 	let binding = if let Some(authority) = allocate {
@@ -595,7 +602,11 @@ async fn context(
 	let runner = Gate::new(&store.pool, tenant, "Runner", &[&endpoint], run);
 	Ok((
 		PodContext {
-			admission: Some(Arc::new(PodGates { pod, runner })),
+			admission: Some(Arc::new(PodGates {
+				pod,
+				runner,
+				waiter,
+			})),
 			runtime,
 			settings,
 			credential: Some(EgressCredential(credential)),
@@ -660,6 +671,7 @@ impl Admitted {
 			self.run,
 			self.task,
 			Some(&self.authority),
+			Waiter::Step,
 		)
 		.await?;
 		Ok(Placed {
@@ -699,10 +711,8 @@ impl Placed {
 	/// the same wipe generation, and its Task the same placement (Pod and
 	/// Task generations, Layer, base and patches).
 	async fn recheck(&self, access: &mut Access, admitted: &Admitted) -> Result<PodContext> {
-		let changed = |what: &str| {
-			Error::Conflict(format!(
-				"SCRATCH_CONTEXT_CHANGED: {what} changed while the Task Pod was placed. Call the tool again."
-			))
+		let changed = |what: &str| -> Error {
+			PodFault::PlacementContextChanged { what: what.into() }.into()
 		};
 		if admitted.space.id != self.space || admitted.task != self.task {
 			return Err(changed("the Run's Scratch Space"));
@@ -974,6 +984,7 @@ pub(crate) async fn settle_file_context(
 			admitted.run,
 			admitted.task,
 			None,
+			Waiter::Step,
 		),
 	)
 	.await?;
@@ -985,7 +996,10 @@ fn outside(work: OutsideWork) -> Error {
 }
 
 fn no_runner() -> Error {
-	Error::Conflict("RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into())
+	PodFault::RuntimeUnavailable {
+		gap: RuntimeGap::NoExecutionPods,
+	}
+	.into()
 }
 
 pub(crate) async fn recheck_attachment_space(
@@ -1055,7 +1069,16 @@ pub(crate) async fn inspection_context(
 	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
 	let (context, _) = crate::database::native::beside(
 		"inspection_pod_context",
-		context(store, &policy, &space, &tenant, run.id, target, None),
+		context(
+			store,
+			&policy,
+			&space,
+			&tenant,
+			run.id,
+			target,
+			None,
+			Waiter::Step,
+		),
 	)
 	.await?;
 	Ok(context)
@@ -1347,6 +1370,7 @@ impl PodOperationRepository for Repository<'_> {
 			operation.run_id,
 			task,
 			authority.as_ref(),
+			Waiter::Sweep,
 		)
 		.await?;
 		Ok(result)

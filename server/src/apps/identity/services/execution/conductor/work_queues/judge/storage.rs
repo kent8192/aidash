@@ -19,6 +19,7 @@ use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _, FileManifestRequest,
 };
 use aidash_domain::agent_result::{AgentStatus, Recorded, payload};
+use aidash_domain::capabilities::faults::files_may_differ;
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -702,11 +703,20 @@ fn verify_participant_read_back(
 			continue;
 		};
 		let op = resolve_operation(snapshot, &call.name);
-		// A rejected call changed nothing.
-		let rejected = Recorded::read(result)
-			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
+		// A rejected call changed nothing. A patch still says so when the files it was read
+		// from are gone or may differ (#2188). A copy whose last chunk may have taken its name
+		// is an error with no `data`, which `invalidates_read` reads as no change.
+		let status = Recorded::read(result).map(|recorded| recorded.status());
+		let rejected = status == Some(AgentStatus::Rejected);
+		let files_differ = match op.as_str() {
+			"apply_patch" => files_may_differ(result),
+			"attachment_copy" => status == Some(AgentStatus::Uncertain),
+			_ => false,
+		};
 		let result = payload(result);
-		if !rejected && invalidates_read(op.as_str(), &call.arguments, result, rel) {
+		if files_differ
+			|| (!rejected && invalidates_read(op.as_str(), &call.arguments, result, rel))
+		{
 			ranges.clear();
 			zero_byte_read = false;
 			read_count = 0;
@@ -812,6 +822,7 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 	}
 	match op {
 		"apply_patch" => {
+			// `files_may_differ` has already judged a patch that did not succeed.
 			if !result["error"].is_null() {
 				return false;
 			}
@@ -1035,6 +1046,8 @@ fn verified_metadata(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::AgentResult;
+	use aidash_domain::capabilities::faults::{PodEnd, PodFault};
 	use aidash_domain::provider::ToolCall;
 
 	fn sample_file(size: u64) -> VerifiedFile {
@@ -1424,6 +1437,41 @@ mod tests {
 			verify_participant_read_back(task_id, None, "out.txt", &file, &invalidated, &[])
 				.is_none(),
 			"patch touching out.txt must invalidate prior read"
+		);
+
+		// A patch the server cannot account for may have changed any file, or
+		// the whole volume was replaced (#2188).
+		for failure in [
+			json!(AgentResult::uncertain(&PodEnd::PatchReceiptMissing)),
+			json!(AgentResult::rejected(&PodFault::VolumeChangedBeforePatch)),
+		] {
+			let mut unknown = entries.clone();
+			unknown.push(tool_record(
+				3,
+				"apply_patch",
+				json!({"patch": "..."}),
+				failure.clone(),
+			));
+			assert!(
+				verify_participant_read_back(task_id, None, "out.txt", &file, &unknown, &[])
+					.is_none(),
+				"{failure} must invalidate prior read"
+			);
+		}
+
+		// A write the Runner stopped midway may have taken the file's name.
+		let mut copied = entries.clone();
+		copied.push(tool_record(
+			3,
+			"attachment_copy",
+			json!({"path": "out.txt"}),
+			json!(AgentResult::uncertain(&PodEnd::WriteHelperFailed {
+				words: "exec dropped".into()
+			})),
+		));
+		assert!(
+			verify_participant_read_back(task_id, None, "out.txt", &file, &copied, &[]).is_none(),
+			"an unsettled copy must invalidate prior read"
 		);
 
 		let mut shell_invalidated = entries;

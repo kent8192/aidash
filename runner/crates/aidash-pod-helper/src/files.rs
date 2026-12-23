@@ -11,6 +11,8 @@ mod walk;
 const MB: u64 = 1 << 20;
 const INVALID: &str = "invalid path component";
 const UNCERTAIN: &str = "patch receipt unavailable; effect is uncertain";
+/// A receipt saved before the files changed and never completed.
+const INCOMPLETE: &str = "patch receipt incomplete; the patch may be partly applied";
 fn string(v: &Value) -> Result<&str> {
 	v.as_str().context("expected string")
 }
@@ -280,6 +282,7 @@ fn error(e: anyhow::Error) -> Value {
 		Some(_) => "runner_internal_error",
 		None if message == INVALID => "invalid_path",
 		None if message == UNCERTAIN => "patch_receipt_unavailable",
+		None if message == INCOMPLETE => "patch_receipt_incomplete",
 		None if message.contains("time budget") => "file_time_limit",
 		None if message.starts_with("expected ") => "file_protocol_mismatch",
 		None => "invalid_file_request",
@@ -398,14 +401,36 @@ mod tests {
 		let d = File::open(temp.path())?;
 		let state = temp.path().join("state");
 		fs::write(temp.path().join("a"), b"old")?;
-		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
+		let q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
 		assert!(patch::apply(&d, &state, &q).is_err());
-		q["apply"] = json!(false);
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_incomplete"
+		);
+		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		Ok(())
+	}
+	#[test]
+	fn a_missing_receipt_and_an_unfinished_one_have_different_codes() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		let state = temp.path().join("state");
+		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000002","apply":false,"patch":"*** Begin Patch\n*** Add File: b\n+new\n*** End Patch"});
 		assert_eq!(
 			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
 			"patch_receipt_unavailable"
 		);
-		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		// A helper stopped midway leaves the receipt it saved before changing files.
+		q["apply"] = json!(true);
+		patch::apply(&d, &state, &q)?;
+		let receipt = state.join("patch-00000000-0000-0000-0000-000000000002.json");
+		let mut saved: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+		saved["result"] = Value::Null;
+		fs::write(&receipt, saved.to_string())?;
+		assert_eq!(
+			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
+			"patch_receipt_incomplete"
+		);
 		Ok(())
 	}
 	#[test]

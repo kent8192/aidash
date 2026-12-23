@@ -8,6 +8,7 @@ use aidash_domain::agent_result::{
 	AgentReply, AgentResult, Explain, Explanation, Means, Quote, QuoteAuthor, Recorded, SameCall,
 	Statement, ToolName, add_notice, restate,
 };
+use aidash_domain::capabilities::faults;
 use aidash_domain::{agent_code, statement};
 use std::time::Duration;
 
@@ -84,6 +85,8 @@ impl Outcome {
 		replay_safe: bool,
 		waiting: bool,
 		waited: Duration,
+		run: &Run,
+		tools: &Tools,
 	) -> Result<Value> {
 		let result = match self {
 			Self::Stored(envelope) => {
@@ -94,6 +97,15 @@ impl Outcome {
 			Self::Refused(result) => result.clone(),
 			Self::Receipt(receipt) => tool.agent_result(receipt.clone(), replay_safe),
 		};
+		// An explanation that already offers something was made where the tools were known.
+		let ways = result
+			.explanation()
+			.filter(|error| error.available().is_empty())
+			.map_or(&[][..], |error| faults::ways(error.code()));
+		let result = result.offering(
+			ways.iter()
+				.filter_map(|operation| means(run, tools, operation)),
+		);
 		sealed(result, waiting, waited)
 	}
 }

@@ -2339,19 +2339,19 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 #[case::omitted(json!({}), None)]
 #[case::matching(json!({"expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), None)]
 #[case::matching_with_prefix(json!({"expected_sha256":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}), None)]
-#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some("ATTACHMENT_DIGEST_MISMATCH"))]
-#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some("expected_sha256 must be a SHA-256 digest"))]
+#[case::different(json!({"expected_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}), Some(aidash_domain::capabilities::faults::PodFault::AttachmentDigestMismatch { actual: "a".repeat(64), expected: "b".repeat(64) }))]
+#[case::not_a_digest(json!({"expected_sha256":"not-a-digest"}), Some(aidash_domain::capabilities::faults::PodFault::ExpectedDigestInvalid))]
 fn attachment_copy_checks_an_optional_expected_digest(
 	#[case] input: Value,
-	#[case] refusal: Option<&str>,
+	#[case] refusal: Option<aidash_domain::capabilities::faults::PodFault>,
 ) {
 	let actual = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 	let result = attachment_copy_digest(&input, actual);
 	match refusal {
 		None => result.unwrap(),
 		Some(refusal) => {
-			let message = result.unwrap_err().to_string();
-			assert!(message.contains(refusal), "{message}");
+			let error = result.unwrap_err();
+			assert_eq!(error.pod_fault(), Some(&refusal), "{error}");
 		}
 	}
 	let tool = builtins().remove("attachment_copy").unwrap();

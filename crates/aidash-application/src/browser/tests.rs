@@ -7,6 +7,8 @@ use crate::ports::capabilities::execution_pod::{
 	McpCallRequest, McpCallResult, McpSession, McpStartRequest, PodReceipt, PreviewStartRequest,
 	PreviewTarget, PythonSession, PythonStartRequest, Result as PodResult, RunStopReason,
 };
+use aidash_domain::capabilities::faults::PodCause;
+use aidash_domain::tool::ReceiptRefusal;
 use std::collections::VecDeque;
 
 fn run() -> Uuid {
@@ -67,6 +69,8 @@ impl ExecutionPodRuntime for Pod {
 			claim: "claim".into(),
 			reset: false,
 			image_changed: false,
+			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
 	async fn browser_start(
@@ -673,8 +677,22 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 
 	// Assert
 	assert!(matches!(lost, Err(Error::Upstream(_))));
-	assert!(matches!(&invalid, Err(Error::Invalid(m)) if m.starts_with("BROWSER_REQUEST_INVALID")));
-	assert!(matches!(&timeout, Err(Error::Invalid(m)) if m.starts_with("BROWSER_ERROR: timeout")));
+	assert!(matches!(
+		&invalid,
+		Err(error) if error.pod_fault()
+			== Some(&PodFault::BrowserRequestInvalid { words: "bad tool".into() })
+	));
+	// The browser ran the call, so this is a `failed` receipt that names why.
+	let timeout = timeout.unwrap();
+	assert_eq!(timeout["status"], "failed", "{timeout}");
+	assert!(
+		matches!(
+			serde_json::from_value(timeout["refusal"].clone()),
+			Ok(ReceiptRefusal::Pod(PodCause::Ended(PodEnd::BrowserError { ref code, .. })))
+				if code == "timeout"
+		),
+		"{timeout}"
+	);
 	// The Runner sent the call but cannot say whether it ran: uncertain, not a tool error.
 	assert!(
 		matches!(&unknown, Err(Error::Upstream(f)) if f.to_string().starts_with("BROWSER_OUTCOME_UNKNOWN"))
@@ -695,7 +713,9 @@ async fn a_deployment_without_a_browser_credential_refuses_before_starting() {
 	let result = call(&sessions, &host, "browser_snapshot", json!({})).await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Conflict(m)) if m.starts_with("BROWSER_UNAVAILABLE")));
+	assert!(
+		matches!(result, Err(error) if error.pod_fault() == Some(&PodFault::BrowserUnavailable))
+	);
 	assert!(pod.calls().is_empty());
 }
 

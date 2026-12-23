@@ -75,6 +75,13 @@ impl PlacementContention {
 	}
 }
 
+/// Nothing ran, so the harness answers the call as `rejected`.
+impl From<aidash_domain::capabilities::faults::PodFault> for Error {
+	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
+		Self::ToolRefused(Box::new(fault.refusal()))
+	}
+}
+
 /// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
 /// [`Error::Domain`].
 impl From<aidash_domain::Error> for Error {
@@ -366,6 +373,14 @@ impl Error {
 			Self::Forbidden | Self::ForbiddenBecause(_) => true,
 			Self::Domain(error) => error.is_forbidden(),
 			_ => false,
+		}
+	}
+
+	/// The typed fault of a file or Pod tool call that was refused.
+	pub fn pod_fault(&self) -> Option<&aidash_domain::capabilities::faults::PodFault> {
+		match self {
+			Self::ToolRefused(refusal) => refusal.pod_fault(),
+			_ => None,
 		}
 	}
 

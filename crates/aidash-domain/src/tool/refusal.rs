@@ -143,6 +143,8 @@ pub enum ReceiptRefusal {
 	DriveAccess,
 	/// A Topology, queue, Task or configuration tool, or a core tool that was stopped.
 	Coordination(crate::coordination::Refusal),
+	/// A file, Scratch Space, command, Python, process, browser or sandbox call.
+	Pod(crate::capabilities::faults::PodCause),
 }
 
 impl Explain for ReceiptRefusal {
@@ -151,6 +153,7 @@ impl Explain for ReceiptRefusal {
 			Self::Team(refusal) => refusal.explain(),
 			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
 			Self::Coordination(refusal) => refusal.explain(),
+			Self::Pod(cause) => cause.explain(),
 		}
 	}
 }

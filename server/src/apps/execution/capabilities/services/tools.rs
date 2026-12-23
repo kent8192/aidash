@@ -19,6 +19,9 @@ impl Tool for CoreTool {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
+		if aidash_domain::capabilities::faults::covers(self.name) {
+			return aidash_domain::capabilities::faults::result_of(self.name, receipt, replay_safe);
+		}
 		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| {
 			aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
 		})

@@ -12,6 +12,9 @@ impl std::fmt::Debug for EgressCredential {
 		f.write_str("EgressCredential(..)")
 	}
 }
+fn is_zero(count: &u64) -> bool {
+	*count == 0
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PodReceipt {
 	pub protocol: String,
@@ -22,6 +25,14 @@ pub struct PodReceipt {
 	/// The persisted system tree was initialized from a different or unknown image.
 	#[serde(default)]
 	pub image_changed: bool,
+	/// The UID of the Scratch Space volume's claim. A volume that was
+	/// recreated or restored has another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub claim_uid: Option<String>,
+	/// The Thread wipes this volume has had. A wipe removes files from the
+	/// volume and keeps its claim.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub clears: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandRequest {
@@ -170,8 +181,14 @@ pub struct FilePatchRequest {
 	pub scratch_space_id: String,
 	pub run_id: String,
 	pub claim_id: uuid::Uuid,
-	/// Only the original admission can apply the patch. Retries reconcile its receipt.
+	/// Apply the patch when the volume holds no receipt of this claim.
 	pub apply: bool,
+	/// The volume the patch was claimed for, with `clears`. The Runner answers
+	/// `layer_gone` for any other, so a receipt is never looked for on a new or
+	/// wiped volume.
+	pub claim_uid: String,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub clears: u64,
 	/// Require the Runner to independently validate a cleanup-only patch.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub delete_only: bool,
