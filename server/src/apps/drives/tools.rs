@@ -389,7 +389,13 @@ pub(crate) async fn seat_file(
 	let (version, _) =
 		super::dependencies::version(access, run, &drive, &grant, None, false).await?;
 	let path = aidash_domain::drive::path(path)?;
-	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
+	// A hidden file answers as an absent one, as in `file_read`.
+	let db::Named::Found(entry) =
+		db::named_file(access, &drive, &grant, path, Some(version)).await?
+	else {
+		return Err(Error::NotFound("Drive file not found".into()));
+	};
+	let entry = *entry;
 	super::dependencies::record(
 		access,
 		run,
