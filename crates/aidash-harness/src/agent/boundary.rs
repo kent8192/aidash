@@ -239,7 +239,7 @@ pub(super) fn observe(
 pub(super) fn means(run: &Run, tools: &Tools, operation: &str) -> Option<Means> {
 	let name = tools.iter().find_map(|(name, tool)| {
 		let contract = tool.contract();
-		(core_operation(run, &contract.identity) == Some(operation)).then_some(name)
+		(named_operation(run, &contract.identity) == Some(operation)).then_some(name)
 	})?;
 	Means::bound(name, tools)
 }

@@ -560,6 +560,82 @@ async fn held_work_recovery_keeps_the_committed_failure_instead_of_the_draft() {
 	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
 }
 
+#[test]
+fn publication_receipts_record_only_trusted_pre_job_failures() {
+	use aidash_domain::tool::receipts::{PublishJobReceipt, RefusalReceipt};
+	let mut context = fixture().run.context;
+	let call = call(
+		"publish",
+		"drive_publish",
+		json!({"destination":"/reports/"}),
+	);
+	let core = aidash_domain::tool::builtin_contract("drive_publish").unwrap();
+	let blocked = json!(RefusalReceipt::Blocked {
+		operation_id: "call:0".into(),
+		error: aidash_domain::capabilities::errors::CapabilityError::message(409, "stale"),
+	});
+	completion::record_completion_tool(
+		&mut context,
+		&Scripted::tenant("drive_publish").contract(),
+		&call,
+		&blocked,
+	);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!(PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "durable".into(),
+			error_code: "conflict".into(),
+		}),
+	);
+	assert!(context.publish_failures.is_empty());
+	completion::record_completion_tool(&mut context, &core, &call, &blocked);
+	completion::record_completion_tool(
+		&mut context,
+		&core,
+		&call,
+		&json!({"error":{"kind":"legacy","message":"字".repeat(310)}}),
+	);
+	let [first, second] = context.publish_failures.as_slice() else {
+		panic!("expected two refusals")
+	};
+	assert_eq!(first.destination, "reports");
+	assert_eq!(first.failure.as_ref().unwrap().message, "stale");
+	let failure = second.failure.as_ref().unwrap();
+	assert_eq!(failure.code, "legacy");
+	assert_eq!(failure.message, "字".repeat(300));
+}
+
+#[rstest]
+#[case::core("core.drives@1", 1)]
+#[case::untrusted("integration.mcp@1", 0)]
+fn descriptor_publish_receipts_require_the_admitted_drive_provider(
+	#[case] provider: &str,
+	#[case] count: usize,
+) {
+	let mut context = fixture().run.context;
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		QualifiedRef::builtin(NODE, "drive_publish"),
+		"tool",
+		"Publish",
+		json!({"operation":"drive_publish","provider":provider}),
+		Some("publish"),
+		BindingOrigin::Explicit,
+	);
+	context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
+	let contract = Scripted::core_descriptor("drive_publish").contract();
+	completion::record_completion_tool(
+		&mut context,
+		&contract,
+		&call("id", "publish", json!({"destination":"reports"})),
+		&json!({"error":"denied"}),
+	);
+	assert_eq!(context.publish_failures.len(), count);
+}
+
 #[rstest]
 fn repeated_goal_judgments_append_corrections_as_data_and_refresh_the_answer() {
 	use crate::agent::completion::{JudgeCache, build_judge_request};

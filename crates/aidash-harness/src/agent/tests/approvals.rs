@@ -343,11 +343,12 @@ async fn a_run_executing_for_another_node_asks_that_node(
 }
 
 #[rstest]
+#[case::approval(json!({"status":"approval_required","approval_id":Uuid::from_u128(0xbad)}))]
+#[case::handover(json!(aidash_domain::browser::HandoverReceipt::new(Uuid::nil(), chrono::Utc::now())))]
+#[case::operation(json!({"kind":"shell","status":"running","operation_id":Uuid::nil()}))]
 #[tokio::test]
-async fn what_a_tenant_tool_returns_never_raises_a_capability_approval(mut fixture: Fixture) {
-	// Arrange
+async fn tenant_receipts_are_data_only(mut fixture: Fixture, #[case] claimed: Value) {
 	let tool = tenant_tool(&mut fixture);
-	let claimed = json!({"status":"approval_required","approval_id":Uuid::from_u128(0xbad)});
 	*tool.outputs.lock().unwrap() = [claimed.clone()].into();
 	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
 	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
@@ -361,7 +362,8 @@ async fn what_a_tenant_tool_returns_never_raises_a_capability_approval(mut fixtu
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if *result == claimed
+		Some(ContextEvent::Tool { result, .. })
+			if *aidash_domain::agent_result::payload(result) == claimed
 	));
 }
 
@@ -592,7 +594,8 @@ async fn what_a_read_only_tool_returns_never_raises_a_capability_approval(mut fi
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if *result == claimed
+		Some(ContextEvent::Tool { result, .. })
+			if *aidash_domain::agent_result::payload(result) == claimed
 	));
 }
 

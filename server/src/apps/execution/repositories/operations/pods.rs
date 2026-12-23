@@ -1165,7 +1165,9 @@ async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid
 		.from(Alias::new("core_operations"))
 		.and_where(
 			Condition::any()
-				.add(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+				.add(Expr::col("state").is_in(
+					aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
+				))
 				.add(
 					Condition::all()
 						.add(Expr::cust("result->>'left_running' IS NOT NULL"))

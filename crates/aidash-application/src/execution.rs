@@ -950,10 +950,9 @@ pub fn decode_continuation(
 		Continuation::Wait => ToolContinuation::decode_wait_receipt(receipt, output)
 			.map_err(|error| Error::Invalid(error.to_string())),
 		Continuation::Operation => {
-			let active = matches!(
-				output["status"].as_str(),
-				Some("prepared" | "submitted" | "running" | "cancelling")
-			);
+			use aidash_domain::capabilities::operations::projection::OperationHeader;
+			use serde::Deserialize;
+			let header = OperationHeader::deserialize(output)?;
 			let default_wait =
 				if contract.authorization.requirements.contains(
 					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
@@ -970,11 +969,10 @@ pub fn decode_continuation(
 				.min(3600);
 			match BoundedWaitSeconds::try_new(seconds) {
 				// Zero seconds asks not to wait for the command at all.
-				Ok(poll_after) if active => {
-					let operation_id = serde_json::from_value(output["operation_id"].clone())
-						.map_err(|_| {
-							Error::Invalid("operation result is missing a valid ID".into())
-						})?;
+				Ok(poll_after) if header.active() => {
+					let operation_id = header.id().ok_or_else(|| {
+						Error::Invalid("operation result is missing a valid ID".into())
+					})?;
 					Ok(ToolContinuation::AwaitOperation {
 						operation_id,
 						poll_after,
