@@ -114,7 +114,7 @@ fn loaded_skill_missing_instructions_is_rejected() {
 	};
 	assert!(matches!(
 		pinned_context_reserve(&[pinned]),
-		Err(Error::Forbidden)
+		Err(Error::Internal(_))
 	));
 }
 #[rstest::rstest]
@@ -141,6 +141,7 @@ mod exposure {
 	use crate::ports::capabilities::files::{
 		Action, FileScopePort, Limits as FileLimits, VerifiedFile,
 	};
+	use aidash_domain::ForbiddenReason;
 	use aidash_domain::{
 		RunControl, RunPhase,
 		capabilities::records::Record,
@@ -237,7 +238,7 @@ mod exposure {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 			self.reads.push(file.file_id);
 			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			Ok(self
 				.stored
@@ -988,7 +989,7 @@ mod exposure {
 					"SKILL.md"
 				)
 				.await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 			));
 			assert_eq!(
 				scope.reads,
@@ -1001,7 +1002,7 @@ mod exposure {
 		assert!(
 			matches!(
 				invoke(&mut scope, &run(), "skill_read", read.clone()).await,
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(_))
 			),
 			"manual read reaches the same denied private object"
 		);

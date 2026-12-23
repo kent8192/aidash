@@ -7,6 +7,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::approvals::{ApprovalScope, Creation},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RunControl, RunMetadata as Run,
 	approval_rules::{
@@ -387,7 +388,7 @@ fn ordinary(scope: &dyn ApprovalScope, target: &Resource, action: &str) -> Resul
 			.bundle()
 			.evaluate(&scope.evaluation(subject, target, action));
 		if !decision.allowed && decision.reason != "no_matching_allow" {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		all &= decision.allowed;
 	}
@@ -774,7 +775,7 @@ pub async fn home_settle(
 		}
 		HomeAnswer::Read { request, verdict } => {
 			if record.data["home_request_id"] != json!(request) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			verdict
 		}
@@ -796,7 +797,9 @@ pub async fn home_settle(
 			// Origins are the receiving Node's to allow, and can change while the Home thinks.
 			let limits = scope.limits()?;
 			permitted_origin(
-				record.data["url"].as_str().ok_or(Error::Forbidden)?,
+				record.data["url"]
+					.as_str()
+					.ok_or_else(|| Error::Internal("approval record holds no URL".into()))?,
 				&limits.origins,
 			)?;
 			record.state = "approved".into();
@@ -935,7 +938,9 @@ pub async fn decide(
 	}
 	let run_id: Uuid = serde_json::from_value(record.data["run_id"].clone())?;
 	let run = scope.run_context(run_id).await?;
-	let origin = record.data["targets"][0].as_str().ok_or(Error::Forbidden)?;
+	let origin = record.data["targets"][0]
+		.as_str()
+		.ok_or_else(|| Error::Internal("approval record holds no target".into()))?;
 	let (target, action) = target_of(scope, &record, origin, run_id)?;
 	let principal = scope.principal().to_owned();
 	let targets = targets_of(scope, &record)
@@ -990,7 +995,9 @@ pub async fn decide(
 	allowed?;
 	if record.kind == OUTBOUND {
 		permitted_origin(
-			record.data["url"].as_str().ok_or(Error::Forbidden)?,
+			record.data["url"]
+				.as_str()
+				.ok_or_else(|| Error::Internal("approval record holds no URL".into()))?,
 			&limits.origins,
 		)?;
 	}
@@ -1014,7 +1021,7 @@ pub async fn decide(
 			// rule would be stored and ignored, so "Always allow" cannot mean
 			// what it says: refuse it and leave "Allow once" available.
 			if !can_allow_always(scope, &run, &record).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			let (kind, name) = rule_of(&record)?;
 			let rule = ApprovalRule {
@@ -1137,11 +1144,13 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 		|| run.control == RunControl::Cancelled
 		|| run.phase.is_terminal()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	scope.context_authority().await?;
 	let (_, origin) = permitted_origin(
-		record.data["url"].as_str().ok_or(Error::Forbidden)?,
+		record.data["url"]
+			.as_str()
+			.ok_or_else(|| Error::Internal("approval record holds no URL".into()))?,
 		&limits.origins,
 	)?;
 	let target = resource(scope, &origin, id);
@@ -1155,15 +1164,22 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 	if !direct && !home_approved && record.data["preinstalled_read"] != true {
 		if !eligible(
 			scope,
-			record.data["approver"].as_str().ok_or(Error::Forbidden)?,
+			record.data["approver"]
+				.as_str()
+				.ok_or_else(|| Error::Internal("approval record holds no approver".into()))?,
 			&record.owner,
 			&target,
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}
 		if let Some(grant) = record.data["grant_id"].as_str() {
 			let grant = scope
-				.load(grant.parse().map_err(|_| Error::Forbidden)?, "grant")
+				.load(
+					grant.parse().map_err(|_| {
+						Error::Internal("approval record holds an unreadable grant id".into())
+					})?,
+					"grant",
+				)
 				.await?;
 			if grant.state != "active"
 				|| grant.expires_at.is_none_or(|t| t <= Utc::now())
@@ -1176,10 +1192,10 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 					.as_array()
 					.is_some_and(|a| a.contains(&json!(origin)))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 		} else if !once(record) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 	}
 	Ok(run)
@@ -1470,7 +1486,9 @@ fn is_person(bundle: &PolicyBundle, author: &str) -> bool {
 /// as the Tenant's policy, the person's rules and the Run's blocks stand now.
 async fn judged_now(scope: &mut dyn ApprovalScope, run: &Run, record: &Record) -> Result<bool> {
 	let (kind, name) = rule_of(record)?;
-	let destination = record.data["targets"][0].as_str().ok_or(Error::Forbidden)?;
+	let destination = record.data["targets"][0]
+		.as_str()
+		.ok_or_else(|| Error::Internal("approval record holds no target".into()))?;
 	let (target, _) = target_of(scope, record, destination, run.id)?;
 	Ok(matches!(
 		advise(scope, run, kind, &name, &target).await?,
@@ -1501,7 +1519,7 @@ pub async fn judgement(
 	let (kind, _) = rule_of(&record)?;
 	let target = record.data["targets"][0]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or_else(|| Error::Internal("approval record holds no target".into()))?
 		.to_owned();
 	let inputs = scope.run_inputs(run).await?;
 	let bundle = scope.bundle();
@@ -1531,7 +1549,10 @@ pub async fn settle(
 	if record.data["run_id"] != json!(run.id) || record.data["judge"] != true {
 		return Err(Error::NotFound("approval unavailable".into()));
 	}
-	let person = scope.chain_root().ok_or(Error::Forbidden)?.to_owned();
+	let person = scope
+		.chain_root()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed))?
+		.to_owned();
 	let (advice, state, evidence) = match settlement {
 		Settlement::Shadow { .. } => return Ok(false),
 		Settlement::Allowed { evidence } => (

@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::transfer::receiver::{ReceiverRepository, ReceiverScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	capabilities::{
 		operations::{FileScope, MountedFile as FileEntry},
@@ -50,7 +51,7 @@ fn description<'a>(
 		|| description.input_digest != input.input_digest
 		|| description.transfer_id != input.transfer_id
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(description)
 }
@@ -67,7 +68,11 @@ async fn current<'a>(
 		|| record.data["mapped_credential"] != json!(scope.credential())
 		|| record.data["description"] != json!(description)
 	{
-		return finish(scope, Err(Error::Forbidden)).await;
+		return finish(
+			scope,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
+		)
+		.await;
 	}
 	Ok((scope, record, description))
 }
@@ -165,7 +170,9 @@ pub async fn chunk(
 			}
 			return Ok(view(&record));
 		}
-		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
+		let reserved = record.data["reserved"]
+			.as_i64()
+			.ok_or_else(|| Error::Internal("transfer record holds no reserved size".into()))?;
 		if reserved < bytes.len() as i64 {
 			return Err(Error::Conflict("TRANSFER_RESERVATION_CHANGED".into()));
 		}
@@ -204,7 +211,9 @@ pub async fn settle(
 		if record.state != "staging" {
 			return Err(Error::Conflict("TRANSFER_UNAVAILABLE".into()));
 		}
-		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
+		let reserved = record.data["reserved"]
+			.as_i64()
+			.ok_or_else(|| Error::Internal("transfer record holds no reserved size".into()))?;
 		scope.lock_conversion().await?;
 		record.state = "committed".into();
 		record.expires_at = None;

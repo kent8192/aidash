@@ -8,6 +8,7 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::capabilities::operations::{
 	lost_area_state,
 	reconciliation::{Limits, Snapshot},
@@ -72,7 +73,7 @@ async fn validate_and_authorize(
 		return Ok(None);
 	}
 	if !loaded.operation.writer_matches(&loaded.area) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 	}
 	let limits = scope.limits();
 	let cancelling = loaded.operation.cancelling(limits, &loaded.run);
@@ -80,7 +81,7 @@ async fn validate_and_authorize(
 		let config = scope.configuration().await?;
 		let capability = &loaded.operation.kind;
 		if !config.permits(capability) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 		}
 		scope.require_builtin(capability).await?;
 	}

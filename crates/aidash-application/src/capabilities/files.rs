@@ -1,4 +1,5 @@
 //! File tools share current authority, immutable content and generation-bound search cursors.
+use aidash_domain::ForbiddenReason;
 pub mod documents;
 
 use super::pod::files as pod_files;
@@ -109,7 +110,7 @@ async fn admit(
 				"the Binding belongs to a different Registry Deployment",
 			));
 		}
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let current = scope
 		.entry(&binding.identity.local(), "registry.read")
@@ -381,7 +382,7 @@ impl PodFileAccess {
 		input: Value,
 	) -> Result<Area> {
 		if run.id != self.run_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		if scope.policy_revision() != self.policy_revision {
 			return Err(scratch_policy_changed(run.id, name));
@@ -763,10 +764,12 @@ async fn dispatch(
 				.binding_snapshot()?
 				.supports_thread_attachment_selection()
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 			let mut input = input;
-			let fields = input.as_object_mut().ok_or(Error::Forbidden)?;
+			let fields = input
+				.as_object_mut()
+				.ok_or_else(|| Error::Invalid("attachment_copy input must be an object".into()))?;
 			if fields.contains_key("file_id")
 				|| fields.contains_key("scope")
 				|| fields.contains_key("path")
@@ -776,7 +779,9 @@ async fn dispatch(
 					"provide only the attachment_id selector".into(),
 				));
 			}
-			let id = fields.remove("attachment_id").ok_or(Error::Forbidden)?;
+			let id = fields
+				.remove("attachment_id")
+				.ok_or_else(|| Error::Invalid("attachment_copy needs attachment_id".into()))?;
 			fields.insert("file_id".into(), id);
 			let input: FileRead =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -879,7 +884,7 @@ async fn dispatch(
 				))
 			})??
 		}
-		_ => return Err(Error::Forbidden),
+		_ => return Err(Error::Internal("unknown file operation".into())),
 	}))
 }
 /// The model the Run uses: its Task Model when one was selected, else its
@@ -1118,7 +1123,9 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	let text = match std::str::from_utf8(bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {
-			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
+			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| {
+				Error::Internal("file text did not decode up to its valid length".into())
+			})?
 		}
 		Err(_) => {
 			return Err(Error::Invalid(
@@ -1424,7 +1431,7 @@ pub async fn prepare_message_files_once(
 		return Ok(None);
 	}
 	if !settings(scope, run).await?.core_capabilities.files {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	let pod = scope
 		.pod(run)

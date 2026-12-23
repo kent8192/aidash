@@ -1,5 +1,6 @@
 //! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_domain::ForbiddenReason;
 use aidash_runner_protocol::isolated::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -59,7 +60,7 @@ pub async fn create(
 			.await?,
 	)?;
 	if session.run_id != run_id || session.instance.to_string() != instance {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	Ok(session.session_id)
 }
@@ -97,17 +98,19 @@ pub async fn query(
 	let body = json!(JournalQuery {
 		profile: JournalProfile::JournalEval,
 		run_id: cell.area,
-		instance: cell.runner_instance.parse().map_err(|_| Error::Forbidden)?,
+		instance: cell.runner_instance.parse().map_err(|_| Error::Internal(
+			"stored journal cell holds an unreadable Runner instance".into()
+		))?,
 		operation_id: cell.operation,
 		usage_tenant: cell.tenant.into(),
 		epoch: u32::try_from(cell.epoch)
 			.ok()
 			.and_then(std::num::NonZeroU32::new)
-			.ok_or(Error::Forbidden)?,
+			.ok_or_else(|| Error::Internal("stored journal cell holds no epoch".into()))?,
 		seconds: u32::try_from(cell.seconds.min(600))
 			.ok()
 			.and_then(std::num::NonZeroU32::new)
-			.ok_or(Error::Forbidden)?,
+			.ok_or_else(|| Error::Internal("stored journal cell holds no time limit".into()))?,
 		code: cell.code.into(),
 		input: prepared.input.clone(),
 		chunk
@@ -126,7 +129,9 @@ pub async fn query(
 		|| receipt.acknowledged
 		|| (receipt.writer_frozen && receipt.result_digest.is_none())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"journal Runner receipt does not match its operation".into(),
+		));
 	}
 	Ok(reply)
 }
@@ -168,7 +173,11 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 		return Err(Error::Conflict("JOURNAL_CELL_NOT_SETTLED".into()));
 	}
 	let bytes = STANDARD
-		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?)
+		.decode(
+			observed["stdout"]
+				.as_str()
+				.ok_or_else(|| Error::Internal("journal Runner reply holds no stdout".into()))?,
+		)
 		.map_err(|_| Error::Invalid("invalid Journal Query output".into()))?;
 	let text = String::from_utf8_lossy(&bytes);
 	let end = text
