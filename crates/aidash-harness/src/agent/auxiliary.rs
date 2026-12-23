@@ -18,8 +18,10 @@ pub(super) struct Call<'a> {
 }
 
 impl Executor<'_> {
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn infer_auxiliary<T: Send>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
@@ -53,7 +55,7 @@ impl Executor<'_> {
 		}
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
-		let (result, attempt, progress, reservation) = loop {
+		let (result, attempt, progress, reservation, checked) = loop {
 			if let Some(guard) = guard {
 				guard.inference().await?;
 			}
@@ -84,9 +86,6 @@ impl Executor<'_> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						estimate: request.request_estimate(),
-						shadow_estimates: Vec::new(),
-						calibration_sample: false,
 						cache_identity: request.cache_identity(),
 					},
 				)
@@ -98,15 +97,24 @@ impl Executor<'_> {
 				return Err(error);
 			}
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
-			let recheck = async {
-				match guard {
-					Some(guard) => wait_for_inference_refusal(guard).await,
-					None => std::future::pending().await,
-				}
-			};
+			// Lives only from the race to its match, so its size costs nothing.
+			#[allow(clippy::large_enum_variant)]
+			enum AuxiliaryRace {
+				Interrupted(Result<InferenceInterruption>),
+				Revoked,
+				Completed {
+					result: Result<aidash_domain::provider::ModelResponse>,
+					retry: aidash_application::model_calls::PlanRetry,
+				},
+			}
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, run.included_input_seq());
+			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let mut probe = cache::prepare(
 				store,
 				run,
@@ -122,32 +130,91 @@ impl Executor<'_> {
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
 				probe.authorization_rewrites = run.context.authorization_rewrites;
+				// A windowed call continues the main request's Run attachments.
+				probe.rebuild = cache::skill_rendering_changed(&probe.previous, &run.context);
 			}
-			let progress = cache::Silent(probe);
-			let result = tokio::select! {
-				biased;
-				interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
+			let progress = std::sync::Arc::new(cache::Silent(probe));
+			let infer_provider = std::sync::Arc::clone(&provider);
+			let infer_progress = std::sync::Arc::clone(&progress);
+			let infer_request = request.clone();
+			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let mut group: aidash_application::TaskGroup<AuxiliaryRace> =
+				aidash_application::TaskGroup::new();
+			if let Err(error) =
+				group.try_spawn_with_context(outside, independent_child_context(), async move {
+					AuxiliaryRace::Interrupted(interruption_watch.await)
+				}) {
+				return Err(Error::Conflict(error.to_string()));
+			}
+			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
+			if let Some(refusal) = refusal
+				&& let Err(error) =
+					group.try_spawn_with_context(outside, independent_child_context(), async move {
+						let _ = refusal.await;
+						AuxiliaryRace::Revoked
+					}) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			if let Err(error) = group.try_spawn_root_with_context(
+				outside,
+				independent_child_context(),
+				move |child| {
+					Box::pin(async move {
+						let (result, retry) =
+							aidash_application::ports::execution::worker::run_in_task_scope(
+								task_scope,
+								step_times.during(async move {
+									// An auxiliary call has no turn in which the model could
+									// correct broken arguments (#1193).
+									let result = timings::model(infer_provider.infer_attempt(
+										child,
+										infer_request,
+										infer_progress.as_ref(),
+										&mut infer_retry,
+									))
+									.await
+									.and_then(
+										aidash_application::model_calls::require_parsed_arguments,
+									);
+									(result, infer_retry)
+								}),
+							)
+							.await;
+						AuxiliaryRace::Completed { result, retry }
+					})
+				},
+			) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			let winner = group.join_first().await;
+			winner.apply_refusal_note();
+			// A check that already started still decides, whoever won the race.
+			let mut checked = recheck.finish().await;
+			let result = match winner.value {
+				AuxiliaryRace::Interrupted(interrupted) => {
 					interrupted.and(Err(Error::TransactionPending))
 				}
-				error = recheck => Err(error),
-				// An auxiliary call has no turn in which the model could correct broken
-				// arguments (#1193).
-				result = provider.infer_attempt(request, &progress, &mut plan_retry) => {
-					result.and_then(aidash_application::model_calls::require_parsed_arguments)
+				AuxiliaryRace::Revoked => Err(refused(std::mem::replace(&mut checked, Ok(())))),
+				AuxiliaryRace::Completed { result, retry } => {
+					plan_retry = retry;
+					result
 				}
 			};
 			if let Some(guard) = guard {
-				let suspended = guard.suspend().await;
-				if let Err(error) = suspended {
+				let released = guard.release().await;
+				if let Err(error) = released {
 					visibility.resume().await?;
 					return Err(error);
 				}
 			}
 			let Some(again) = plan_retry.take() else {
-				break (result, attempt, progress, reservation);
+				break (result, attempt, progress, reservation, checked);
 			};
 			let refused = usage_outcome(&result);
 			let recorded = cache::settle(
+				outside,
 				store,
 				run,
 				attempt,
@@ -162,6 +229,7 @@ impl Executor<'_> {
 			}
 			resumed?;
 			recorded?;
+			checked?;
 			if let Some(guard) = guard {
 				guard.resume().await?;
 			}
@@ -179,6 +247,7 @@ impl Executor<'_> {
 		};
 		let usage = usage_outcome(&result);
 		let recorded = cache::settle(
+			outside,
 			store,
 			run,
 			attempt,
@@ -190,13 +259,14 @@ impl Executor<'_> {
 		let resumed = visibility.resume().await;
 		if let Some(reservation) = reservation {
 			if let Some(response) = settled_usage(&result) {
-				reservation.settle(response).await?;
+				reservation.settle(outside, response).await?;
 			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
 				reservation.abort().await?;
 			}
 		}
 		resumed?;
 		recorded?;
+		checked?;
 		if let Some(guard) = guard {
 			guard.resume().await?;
 		}

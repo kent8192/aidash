@@ -969,7 +969,14 @@ async fn status_fanout_is_bounded_and_preserves_grant_order() {
 		state.grants = GRANTS;
 		state.delay_status = true;
 	}
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		statuses.iter().map(|s| s.grant.id).collect::<Vec<_>>(),
 		(4..4 + GRANTS as u128)
@@ -1001,7 +1008,14 @@ async fn slow_peer_status_preserves_home_owned_human_continuations() {
 		state.human_requests = vec![request.clone()];
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].human_requests.len(), 1);
@@ -1029,7 +1043,14 @@ async fn authority_recheck_uses_the_same_status_deadline() {
 		state.delay_recheck = true;
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1061,7 +1082,14 @@ async fn ended_grant_cleanup_failure_is_isolated(
 		state.replies = vec![activation(), ended];
 	}
 
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(statuses.len(), 2);
 	assert!(!statuses[0].unavailable);
@@ -1118,7 +1146,13 @@ async fn terminal_remote_run_reports_its_cause_without_recovery(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1151,7 +1185,13 @@ async fn paused_remote_run_never_waits_on_a_scheduled_semantic_retry(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(
@@ -1361,7 +1401,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 			state.replies = vec![paused.clone()];
 			state.denied = denied;
 		}
-		let statuses = list(&repository, task().id).await.unwrap();
+		let repository = Arc::new(repository);
+		let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async move |outside| list(outside, repository, task().id).await,
+		))
+		.await
+		.unwrap();
 		let call = statuses[0]
 			.execution
 			.as_ref()
@@ -1374,7 +1420,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 async fn requester_list_survives_unreachable_holder_task_read() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().task_read_unreachable = true;
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(statuses.len(), 1);
 	assert!(statuses[0].requester);
 }
@@ -1527,6 +1579,9 @@ async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

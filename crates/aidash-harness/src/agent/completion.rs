@@ -6,7 +6,8 @@ use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
-		evidence::{Evidence, PublishAttempt, PublishFailure},
+		evidence::{Evidence, PublishAttempt},
+		judge_input_digest,
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -22,7 +23,11 @@ impl Executor<'_> {
 		run.state = RunState::Thinking(ThinkingState::default());
 		self.environment
 			.store()
-			.save_run(run, token, "execution.goal_changed")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalChanged,
+			)
 			.await
 	}
 
@@ -31,6 +36,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_goal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -59,7 +65,7 @@ impl Executor<'_> {
 		if record.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
-			match self.judge_model(run, agent, &goal).await {
+			match self.judge_model(run, agent).await {
 				Ok(_) => {
 					record = Some(VerdictRecord {
 						run_id: run.id,
@@ -72,11 +78,14 @@ impl Executor<'_> {
 						model: None,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
+						input_digest: Some(judge_input_digest(evidence, answer)?),
+						identity: None,
 					});
 				}
 				Err(
 					error @ (Error::BudgetExhausted { .. }
 					| Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::TransactionPending),
 				) => return Err(error),
@@ -86,7 +95,9 @@ impl Executor<'_> {
 		if record.is_none() && last_error.is_none() {
 			for _ in 0..2 {
 				match self
-					.call_goal_judge(run, token, agent, visibility, &goal, answer, evidence)
+					.call_goal_judge(
+						outside, run, token, agent, visibility, &goal, answer, evidence,
+					)
 					.await
 				{
 					Ok((judgment, model, cost_nanocredits)) => {
@@ -98,12 +109,15 @@ impl Executor<'_> {
 							model: Some(model),
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
+							input_digest: Some(judge_input_digest(evidence, answer)?),
+							identity: None,
 						});
 						break;
 					}
 					Err(
 						error @ (Error::BudgetExhausted { .. }
 						| Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::TransactionPending),
 					) => return Err(error),
@@ -113,6 +127,7 @@ impl Executor<'_> {
 					{
 						return Err(Error::Port(source));
 					}
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => last_error = Some(error),
 				}
 			}
@@ -164,7 +179,13 @@ impl Executor<'_> {
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
 				run.state = RunState::Thinking(ThinkingState::default());
-				store.save_run(run, token, "execution.goal_not_yet").await?;
+				store
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::GoalNotYet,
+					)
+					.await?;
 				return Ok(None);
 			}
 			format!(
@@ -196,7 +217,13 @@ impl Executor<'_> {
 			answer_by: None,
 			resume: ResumeState::Thinking(ThinkingState::default()),
 		}));
-		store.save_run(run, token, "execution.goal_waiting").await?;
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalWaiting,
+			)
+			.await?;
 		Ok(None)
 	}
 
@@ -204,7 +231,6 @@ impl Executor<'_> {
 		&self,
 		run: &Run,
 		agent: &ExecutionAgent,
-		goal: &str,
 	) -> Result<(EntityRef, ModelConfig)> {
 		let remote = self
 			.environment
@@ -229,13 +255,13 @@ impl Executor<'_> {
 			version: definition.version,
 		};
 		let config = ModelConfig::from_stored(definition.config)?;
-		aidash_domain::goal::validate_goal_window(goal, config.context_window)?;
 		Ok((reference, config))
 	}
 
 	#[allow(clippy::too_many_arguments)]
 	async fn call_goal_judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -244,7 +270,7 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent, goal).await?;
+		let (reference, config) = self.judge_model(run, agent).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
@@ -263,6 +289,7 @@ impl Executor<'_> {
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
+				outside,
 				run,
 				token,
 				visibility,
@@ -283,6 +310,35 @@ impl Executor<'_> {
 	}
 }
 
+/// Counts the exact UTF-8 byte length a JSON string acquires when serialized
+/// inside another JSON string (e.g. `NativeContext.volatile` inside a message).
+struct EscapedStringCountWriter(usize);
+
+impl std::io::Write for EscapedStringCountWriter {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		for &b in buf {
+			self.0 += match b {
+				b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+				0x00..=0x1f => 6,
+				_ => 1,
+			};
+		}
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
+///
+/// Measures candidate sizes via borrowed slices without cloning `transcript`
+/// per candidate; clones `transcript` at most once for the winning request (ADR 0246).
 pub(super) struct JudgeCache {
 	pub scope: aidash_domain::projection::CacheScope,
 	pub run: Uuid,
@@ -343,7 +399,7 @@ fn independent_transcript(
 		current["omitted_attachments"] = json!(omitted_attachments);
 	}
 	ModelContext::Native(NativeContext {
-		revision: ProjectionVersion::NativeV5,
+		revision: aidash_domain::projection::ProjectionVersion::NativeV5,
 		standalone: false,
 		attachments,
 		history,
@@ -380,7 +436,11 @@ pub(super) fn build_judge_request(
 ) -> Result<(ModelRequest, Option<HistoryWindow>)> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
-	let build = |omitted: usize, attachments: bool, output: u32, commands: &[Value]| {
+	let input_format = InputFormat::for_model(config);
+	let byte_quota = config.context_window;
+
+	// Build a single owned ModelRequest from the winning candidate parameters.
+	let build_owned = |omitted: usize, attachments: bool, cmds: &[Value]| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -401,16 +461,14 @@ pub(super) fn build_judge_request(
 						transcript,
 						answer,
 						&deliverable,
-						commands,
+						cmds,
 						omitted,
 						omitted_attachments,
 					),
 					cache_scope: Some(cache.scope.clone()),
 					routing_run: Some(cache.run),
 					cache_breakpoints: cache.explicit,
-					max_output_tokens: output,
-					disable_provider_transforms: true,
-					input_format: InputFormat::for_model(config),
+					input_format,
 					..Default::default()
 				},
 				Some(HistoryWindow::Goal {
@@ -422,7 +480,7 @@ pub(super) fn build_judge_request(
 		let mut data = json!({
 			"goal": goal,
 			"aidash_deliverable_record": deliverable,
-			"aidash_captured_shell_results": commands,
+			"aidash_captured_shell_results": cmds,
 			"transcript": {"context": transcript, "answer": answer},
 		});
 		if omitted > 0 || omitted_attachments > 0 {
@@ -433,19 +491,113 @@ pub(super) fn build_judge_request(
 			ModelRequest {
 				instructions: GOAL_JUDGE_PROMPT.into(),
 				context: ModelContext::native_data(&data),
-				max_output_tokens: output,
-				disable_provider_transforms: true,
-				input_format: InputFormat::for_model(config),
+				input_format,
 				..Default::default()
 			},
 			None,
 		)
 	};
-	let window = config.context_window;
-	let fit_output = |(mut request, selection): (ModelRequest, Option<HistoryWindow>)| {
-		request.fit_output(window, config.provider_max_output_tokens as usize)?;
-		Ok((request, selection))
+
+	// Constant wire framing overhead outside `native.volatile` (measured once with empty data).
+	let empty_volatile = ModelRequest {
+		instructions: GOAL_JUDGE_PROMPT.into(),
+		context: ModelContext::Native(aidash_domain::projection::native::NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: true,
+			attachments: Vec::new(),
+			history: Vec::new(),
+			volatile: String::new(),
+			harness: None,
+		}),
+		input_format,
+		..Default::default()
 	};
+	let frame_overhead = empty_volatile.projection_bytes();
+
+	let candidate_bytes = |omitted: usize, attachments: bool, cmds: &[Value]| -> usize {
+		let mut omitted_attachments = 0;
+		let mut count = EscapedStringCountWriter(0);
+		let mut emit = || -> aidash_domain::Result<()> {
+			let mut obj = aidash_domain::digest::CanonicalObject::begin(&mut count)?;
+			obj.field_json("aidash_captured_shell_results", cmds)?;
+			obj.field_json("aidash_deliverable_record", &deliverable)?;
+			obj.field_str("goal", goal)?;
+			let show_omitted = match transcript {
+				ModelContext::Native(native) => {
+					if !attachments {
+						omitted_attachments = native.attachments.len()
+							+ usize::from(native.run_message_summary.is_some());
+					}
+					omitted > 0 || omitted_attachments > 0
+				}
+				ModelContext::Sampling(_) => omitted > 0,
+			};
+			if show_omitted {
+				obj.field_u64("omitted_attachments", omitted_attachments as u64)?;
+				obj.field_u64("omitted_earlier_messages", omitted as u64)?;
+			}
+			obj.field_with("transcript", |w| {
+				let mut inner = aidash_domain::digest::CanonicalObject::begin(w)?;
+				inner.field_str("answer", answer)?;
+				inner.field_with("context", |w| match transcript {
+					ModelContext::Native(native) => {
+						let mut ctx = aidash_domain::digest::CanonicalObject::begin(w)?;
+						if attachments {
+							ctx.field_with("attachments", |w| {
+								aidash_domain::digest::write_canonical_slice(w, &native.attachments)
+							})?;
+						} else {
+							ctx.field_with("attachments", |w| {
+								use std::io::Write as _;
+								w.write_all(b"[]")
+									.map_err(|e| aidash_domain::Error::Invalid(e.to_string()))
+							})?;
+						}
+						if let Some(harness) = &native.harness {
+							ctx.field_str("harness", harness)?;
+						}
+						let start = omitted.min(native.history.len());
+						ctx.field_with("history", |w| {
+							aidash_domain::digest::write_canonical_slice(
+								w,
+								&native.history[start..],
+							)
+						})?;
+						if !native.revision.is_original_native() {
+							ctx.field_json("revision", &native.revision)?;
+						}
+						if attachments && let Some(summary) = &native.run_message_summary {
+							ctx.field_json("run_message_summary", summary)?;
+						}
+						if native.standalone {
+							ctx.field_bool("standalone", true)?;
+						}
+						ctx.field_str("volatile", &native.volatile)?;
+						ctx.finish()
+					}
+					ModelContext::Sampling(sample) => {
+						let mut ctx = aidash_domain::digest::CanonicalObject::begin(w)?;
+						ctx.field_with("sampling_messages", |w| {
+							aidash_domain::digest::write_canonical_slice(
+								w,
+								&sample.sampling_messages,
+							)
+						})?;
+						ctx.finish()
+					}
+				})?;
+				inner.finish()
+			})?;
+			obj.finish()
+		};
+		if emit().is_err() {
+			usize::MAX
+		} else {
+			frame_overhead.saturating_add(count.0)
+		}
+	};
+
 	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
 		.iter()
@@ -461,47 +613,37 @@ pub(super) fn build_judge_request(
 		ModelContext::Native(native) => native.history.len(),
 		ModelContext::Sampling(_) => 0,
 	};
-	// Preserve command evidence and prefer the configured Reply Room when it fits.
-	for reserve in [config.reply_room(window).max(1), 1] {
-		let full = build(0, true, reserve, &full_commands);
-		if full.0.ensure_fits(window).is_ok() {
-			return fit_output(full);
-		}
-		for limit in limits.clone() {
-			let shortened;
-			let commands = if limit == usize::MAX {
-				&full_commands
-			} else {
-				shortened = judge_commands(&commands, limit);
-				&shortened
-			};
-			// Leaving out more messages never makes the request larger, so search for the fewest.
-			for attachments in [true, false] {
-				if build(history, attachments, reserve, commands)
-					.0
-					.ensure_fits(window)
-					.is_err()
-				{
-					continue;
-				}
-				let (mut fits, mut low) = (history, 0);
-				while low < fits {
-					let middle = low + (fits - low) / 2;
-					if build(middle, attachments, reserve, commands)
-						.0
-						.ensure_fits(window)
-						.is_ok()
-					{
-						fits = middle;
-					} else {
-						low = middle + 1;
-					}
-				}
-				return fit_output(build(fits, attachments, reserve, commands));
+	// Keep command evidence and the most recent optional history within
+	// the byte quota. Mandatory evidence is always sent.
+	if candidate_bytes(0, true, &full_commands) <= byte_quota {
+		return Ok(build_owned(0, true, &full_commands));
+	}
+	for limit in limits {
+		let shortened;
+		let commands = if limit == usize::MAX {
+			&full_commands
+		} else {
+			shortened = judge_commands(&commands, limit);
+			&shortened
+		};
+		// Leaving out more messages never makes the request larger, so search for the fewest.
+		for attachments in [true, false] {
+			if candidate_bytes(history, attachments, commands) > byte_quota {
+				continue;
 			}
+			let (mut fits, mut low) = (history, 0);
+			while low < fits {
+				let middle = low + (fits - low) / 2;
+				if candidate_bytes(middle, attachments, commands) <= byte_quota {
+					fits = middle;
+				} else {
+					low = middle + 1;
+				}
+			}
+			return Ok(build_owned(fits, attachments, commands));
 		}
 	}
-	fit_output(build(history, false, 1, &judge_commands(&commands, 0)))
+	Ok(build_owned(history, false, &judge_commands(&commands, 0)))
 }
 
 fn judge_commands(
@@ -541,7 +683,10 @@ pub(super) fn record_completion_tool(
 	}
 	let operation = match &contract.identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
-		ToolIdentity::Descriptor(reference) => reference.id.strip_prefix("aidash."),
+		ToolIdentity::Descriptor(reference) => reference
+			.id
+			.strip_prefix("aidash.")
+			.filter(|name| core_operation(context, &contract.identity) == Some(*name)),
 		_ => None,
 	};
 	if operation == Some("task_outcome")
@@ -550,26 +695,229 @@ pub(super) fn record_completion_tool(
 	{
 		context.task_outcome = Some(declaration);
 	}
+	use aidash_domain::tool::receipts::{PublishCall, PublishReceipt};
+	use serde::Deserialize;
 	if operation == Some("drive_publish")
-		&& output["job_id"].is_null()
-		&& let Some(destination) = call.arguments["destination"].as_str()
-		&& let Some(error) = output.get("error").filter(|error| !error.is_null())
+		&& let Ok(call) = PublishCall::deserialize(&call.arguments)
+		&& let Ok(receipt) = PublishReceipt::deserialize(output)
+		&& let Some(failure) = receipt.immediate_failure()
 	{
-		let message = error
-			.as_str()
-			.or_else(|| error["message"].as_str())
-			.unwrap_or("Drive publication failed");
-		let code = error["code"]
-			.as_str()
-			.or_else(|| error["kind"].as_str())
-			.unwrap_or("drive_publish_failed");
 		context.publish_failures.push(PublishAttempt {
-			destination: destination.trim_matches('/').to_owned(),
+			destination: call.destination.trim_matches('/').to_owned(),
 			at: chrono::Utc::now(),
-			failure: Some(PublishFailure {
-				code: code.to_owned(),
-				message: message.chars().take(300).collect(),
-			}),
+			failure: Some(failure),
 		});
+	}
+}
+
+#[cfg(test)]
+mod judge_tests {
+	use super::*;
+	use aidash_domain::projection::native::{
+		Envelope, NativeContext, NativeMessage, Source, Trust,
+	};
+
+	fn test_envelope(provenance: Value, content: Value) -> Envelope {
+		Envelope {
+			source: Source::Step,
+			provenance,
+			revision: None,
+			trust: Trust::Data,
+			content,
+		}
+	}
+
+	#[test]
+	fn judge_request_zero_clone_binary_search_respects_quota() {
+		let history: Vec<NativeMessage> = (0..20)
+			.map(|i| NativeMessage::Data {
+				envelope: test_envelope(
+					json!({"i": i}),
+					json!(format!("message-{i}-{}", "東京\"\\\n\t".repeat(20))),
+				),
+				media: Vec::new(),
+			})
+			.collect();
+		let transcript = ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: false,
+			attachments: vec![test_envelope(json!({"a": 1}), json!("attachment-payload"))],
+			history,
+			volatile: "{\"k\":\"v\\\"東京\\n\"}".into(),
+			harness: None,
+		});
+		let config: ModelConfig = serde_json::from_value(json!({
+			"provider": "openai_compatible",
+			"model_id": "judge",
+			"endpoint": "http://localhost/v1",
+			"context_window": 4000,
+			"modalities": ["text"],
+			"cost": {}
+		}))
+		.unwrap();
+		let req = judge_request(
+			"Finish task",
+			&transcript,
+			"done",
+			&config,
+			&Evidence::default(),
+		)
+		.unwrap();
+		assert!(req.projection_bytes() <= config.context_window);
+		assert!(req.context.projection_version().number() >= 1);
+	}
+
+	#[test]
+	fn judge_request_candidate_size_matches_projection_bytes_for_utf8_and_truncation() {
+		let history: Vec<NativeMessage> = (0..6)
+			.map(|i| NativeMessage::Data {
+				envelope: test_envelope(
+					json!({"i": i}),
+					json!(format!(
+						"東京\"\\\r\n\t\x08\x0c\x01-{i}-{}",
+						"あ".repeat(12)
+					)),
+				),
+				media: Vec::new(),
+			})
+			.collect();
+		let transcript = ModelContext::Native(NativeContext {
+			revision: Default::default(),
+			run_message_summary: None,
+			standalone: false,
+			attachments: vec![test_envelope(
+				json!({"att": "x\"y"}),
+				json!("添付\\ファイル\n内容"),
+			)],
+			history,
+			volatile: "{\"note\":\"v\\n\\\"東京\\\"\"}".into(),
+			harness: None,
+		});
+		let mut evidence = Evidence::default();
+		evidence.commands.push((
+			"cmd-1".into(),
+			Some(aidash_domain::goal::evidence::CommandResult {
+				command: "echo \"hi\"".into(),
+				exit_code: Some(0),
+				output: format!("line1\n{}\t\"end\"", "漢".repeat(1500)),
+				cut_after_bytes: None,
+				runner_output_incomplete: false,
+			}),
+		));
+		let empty_volatile = ModelRequest {
+			instructions: GOAL_JUDGE_PROMPT.into(),
+			context: ModelContext::Native(NativeContext {
+				revision: Default::default(),
+				run_message_summary: None,
+				standalone: true,
+				attachments: Vec::new(),
+				history: Vec::new(),
+				volatile: String::new(),
+				harness: None,
+			}),
+			input_format: InputFormat::Chat,
+			..Default::default()
+		};
+		let frame_overhead = empty_volatile.projection_bytes();
+		let deliverable = evidence.deliverable_block().unwrap();
+		let cmds_ref = evidence.command_block();
+		for (omitted, attachments, max_out) in [
+			(0usize, true, usize::MAX),
+			(2usize, true, 1024usize),
+			(6usize, false, 256usize),
+			(6usize, false, 0usize),
+		] {
+			let cmds = judge_commands(&cmds_ref, max_out);
+			let mut owned_transcript = transcript.clone();
+			let mut omitted_attachments = 0;
+			if let ModelContext::Native(native) = &mut owned_transcript {
+				native.history.drain(..omitted.min(native.history.len()));
+				if !attachments {
+					omitted_attachments = native.attachments.len()
+						+ usize::from(native.run_message_summary.take().is_some());
+					native.attachments.clear();
+				}
+			}
+			let mut data = json!({
+				"goal": "Goal \"東京\"",
+				"aidash_deliverable_record": deliverable,
+				"aidash_captured_shell_results": cmds,
+				"transcript": {"context": owned_transcript, "answer": "Ans\n\"\\"},
+			});
+			if omitted > 0 || omitted_attachments > 0 {
+				data["omitted_earlier_messages"] = json!(omitted);
+				data["omitted_attachments"] = json!(omitted_attachments);
+			}
+			let owned = ModelRequest {
+				instructions: GOAL_JUDGE_PROMPT.into(),
+				context: ModelContext::native_data(&data),
+				input_format: InputFormat::Chat,
+				..Default::default()
+			};
+			let mut count = EscapedStringCountWriter(0);
+			let mut obj = aidash_domain::digest::CanonicalObject::begin(&mut count).unwrap();
+			obj.field_json("aidash_captured_shell_results", &cmds)
+				.unwrap();
+			obj.field_json("aidash_deliverable_record", &deliverable)
+				.unwrap();
+			obj.field_str("goal", "Goal \"東京\"").unwrap();
+			if omitted > 0 || omitted_attachments > 0 {
+				obj.field_u64("omitted_attachments", omitted_attachments as u64)
+					.unwrap();
+				obj.field_u64("omitted_earlier_messages", omitted as u64)
+					.unwrap();
+			}
+			obj.field_with("transcript", |w| {
+				let mut inner = aidash_domain::digest::CanonicalObject::begin(w)?;
+				inner.field_str("answer", "Ans\n\"\\")?;
+				inner.field_with("context", |w| match &transcript {
+					ModelContext::Native(native) => {
+						let mut ctx = aidash_domain::digest::CanonicalObject::begin(w)?;
+						if attachments {
+							ctx.field_with("attachments", |w| {
+								aidash_domain::digest::write_canonical_slice(w, &native.attachments)
+							})?;
+						} else {
+							ctx.field_with("attachments", |w| {
+								use std::io::Write as _;
+								w.write_all(b"[]")
+									.map_err(|e| aidash_domain::Error::Invalid(e.to_string()))
+							})?;
+						}
+						if let Some(harness) = &native.harness {
+							ctx.field_str("harness", harness)?;
+						}
+						let start = omitted.min(native.history.len());
+						ctx.field_with("history", |w| {
+							aidash_domain::digest::write_canonical_slice(
+								w,
+								&native.history[start..],
+							)
+						})?;
+						if !native.revision.is_original_native() {
+							ctx.field_json("revision", &native.revision)?;
+						}
+						if attachments && let Some(summary) = &native.run_message_summary {
+							ctx.field_json("run_message_summary", summary)?;
+						}
+						if native.standalone {
+							ctx.field_bool("standalone", true)?;
+						}
+						ctx.field_str("volatile", &native.volatile)?;
+						ctx.finish()
+					}
+					ModelContext::Sampling(_) => unreachable!(),
+				})?;
+				inner.finish()
+			})
+			.unwrap();
+			obj.finish().unwrap();
+			assert_eq!(
+				frame_overhead + count.0,
+				owned.projection_bytes(),
+				"mismatch for omitted={omitted}, attachments={attachments}, max_out={max_out}"
+			);
+		}
 	}
 }

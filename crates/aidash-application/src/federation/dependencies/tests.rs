@@ -733,9 +733,8 @@ async fn admission_must_exist_and_match_its_bound_grant_before_visibility(
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: "2026-10-03T00:00:00Z".parse().unwrap(),
 		});
 	}

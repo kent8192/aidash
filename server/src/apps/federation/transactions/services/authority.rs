@@ -3,6 +3,8 @@ use crate::{Error, Result, authorization::access::Access, federation::Federation
 use aidash_application::federation::inbound::Admitted;
 use aidash_application::transactions::authority::control as application;
 use aidash_domain::transactions::{authority::Status, share::Share};
+use futures_util::future::BoxFuture;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub(in crate::apps::federation::transactions) async fn preflight(
@@ -11,7 +13,9 @@ pub(in crate::apps::federation::transactions) async fn preflight(
 	input: &Preflight,
 ) -> Result<()> {
 	application::preflight(
-		&crate::bootstrap::transaction_authority_repository_as(f, admitted),
+		Arc::new(crate::bootstrap::transaction_authority_repository_as(
+			f, admitted,
+		)),
 		&admitted.sender.to_string(),
 		&input.into(),
 	)
@@ -25,7 +29,7 @@ pub(in crate::apps::federation::transactions) async fn issue(
 	node: &str,
 ) -> Result<()> {
 	application::issue(
-		&crate::bootstrap::transaction_authority_repository(f),
+		Arc::new(crate::bootstrap::transaction_authority_repository(f)),
 		state,
 		node,
 	)
@@ -39,7 +43,9 @@ pub(in crate::apps::federation::transactions) async fn ticket(
 	id: Uuid,
 ) -> Result<Preflight> {
 	application::ticket(
-		&crate::bootstrap::transaction_authority_repository_as(f, admitted),
+		Arc::new(crate::bootstrap::transaction_authority_repository_as(
+			f, admitted,
+		)),
 		id,
 		&admitted.sender.to_string(),
 	)
@@ -48,12 +54,13 @@ pub(in crate::apps::federation::transactions) async fn ticket(
 	.map_err(Into::into)
 }
 
-pub(in crate::apps::federation::transactions) async fn admission(
+pub(in crate::apps::federation::transactions) async fn with_admission<T: Send + 'static>(
 	f: &Federation,
 	admitted: Option<&Admitted>,
 	caller: &str,
 	share: &Share,
-) -> Result<Option<Access>> {
+	work: impl for<'a> FnOnce(&'a mut Access) -> BoxFuture<'a, Result<T>> + Send + 'static,
+) -> Result<Option<T>> {
 	let repository = match admitted {
 		Some(admitted) => crate::bootstrap::transaction_authority_repository_as(f, admitted),
 		None => crate::bootstrap::transaction_authority_repository(f),
@@ -61,20 +68,28 @@ pub(in crate::apps::federation::transactions) async fn admission(
 	let Some(bound) = application::prepare_admission(&repository, caller, share).await? else {
 		return Ok(None);
 	};
+	let caller_owned = caller.to_owned();
 	// The participant must retain this exact locked transaction for its write.
-	let mut access = persistence::mapped(f, admitted, &bound.request.clone().into()).await?;
-	let result = application::check_admission(
-		&mut crate::bootstrap::transaction_authority_scope(&mut access),
-		&repository,
-		&bound,
-		caller,
+	let value = persistence::with_mapped_scoped(
+		f,
+		admitted,
+		&bound.request.clone().into(),
+		move |access| {
+			Box::pin(async move {
+				application::check_admission(
+					&mut crate::bootstrap::transaction_authority_scope(access),
+					&repository,
+					&bound,
+					&caller_owned,
+				)
+				.await
+				.map_err(Error::from)?;
+				work(access).await
+			})
+		},
 	)
-	.await
-	.map_err(Error::from);
-	if let Err(error) = result {
-		return access.finish(Err(error)).await;
-	}
-	Ok(Some(access))
+	.await?;
+	Ok(Some(value))
 }
 
 pub(in crate::apps::federation::transactions) async fn read_access(
@@ -83,7 +98,9 @@ pub(in crate::apps::federation::transactions) async fn read_access(
 	input: &Preflight,
 ) -> Result<()> {
 	application::read_access(
-		&crate::bootstrap::transaction_authority_repository_as(f, admitted),
+		Arc::new(crate::bootstrap::transaction_authority_repository_as(
+			f, admitted,
+		)),
 		&admitted.sender.to_string(),
 		&input.into(),
 	)

@@ -76,7 +76,7 @@ impl Team {
 			for req in &mut entry.evidence_requirements {
 				use crate::topology::EvidenceRequirement::{IndependentReading, PageImage};
 				if let PageImage { source, .. } | IndependentReading { source, .. } = req {
-					*source = "$input".into();
+					*source = crate::topology::EvidenceSource::Input;
 				}
 			}
 		}

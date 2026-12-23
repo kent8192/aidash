@@ -1,8 +1,9 @@
 //! A Reference file's extraction step by step against a fake Runner (#1168).
 use super::*;
-use crate::ports::capabilities::references::Limits;
+use crate::ports::capabilities::{execution_pod::RunnerRefusal, references::Limits};
 use aidash_domain::capabilities::extraction::Summary;
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::{Arc, Mutex};
 
 const TEXT: &[u8] = b"[Page 1]\nfirst\n\x0c[Page 2: skipped after 30 s]\n\n";
@@ -14,11 +15,18 @@ enum Runner {
 	Completes,
 	TruncatesSummary,
 	DiskFull,
+	/// Loses its record of this many extractions after accepting them.
+	Loses(u32),
+	/// Accepted the extraction, but its reply never arrived.
+	LosesReply,
 }
 
 struct State {
 	record: Record,
 	runner: Runner,
+	instance: &'static str,
+	/// The operation ID of each extraction sent, once per dispatch.
+	sent: Vec<String>,
 	dispatched: Option<Value>,
 	commands: std::collections::BTreeMap<String, Value>,
 	staged: Vec<u8>,
@@ -58,6 +66,8 @@ fn shared(runner: Runner) -> Shared {
 			expires_at: None,
 		},
 		runner,
+		instance: "one",
+		sent: Vec::new(),
 		dispatched: None,
 		commands: Default::default(),
 		staged: Vec::new(),
@@ -70,20 +80,180 @@ impl ReferenceRepository for Shared {
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
-		Ok(Box::new(self.clone()))
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		id: Uuid,
+	) -> Result<(Limits, Record)> {
+		let mut scope = self.clone();
+		let limits = scope.limits()?;
+		let record = get(&mut scope, id, "reference.upload").await?;
+		Ok((limits, record))
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		scope.read_chunk(file, offset).await
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		record: &mut Record,
+		output: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		write_extraction(&mut scope, record, output).await
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
 	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
-		Ok(vec![])
+		let state = self.0.lock().unwrap();
+		Ok(vec![(state.record.id, state.record.data.clone())])
 	}
-	async fn acknowledge(&self, _: Uuid) -> Result<()> {
+	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+		let mut state = self.0.lock().unwrap();
+		assert_eq!(id, state.record.id);
+		state.record.data["receipt_pending"] = json!(false);
 		Ok(())
 	}
-	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
-		unreachable!("the scope asks the Runner")
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		Ok(Box::new(extraction::Collected::default()))
+	}
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
+		let instance = self.0.lock().unwrap().instance;
+		Ok(
+			json!({"verified":true,"image":"runner@sha256:image","instance":instance,"maximum_seconds":600}),
+		)
+	}
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
+		let mut state = self.0.lock().unwrap();
+		match (method, path) {
+			("GET", "/v2/document-jobs/limits") => {
+				Ok(json!({"output_bytes":8388608,"disk_bytes":16777216}))
+			}
+			("POST", "/v2/document-jobs") => {
+				if state.runner == Runner::DiskFull {
+					return Err(Error::Runner(Box::new(RunnerRefusal {
+						code: ExecutionPodErrorCode::RunnerDiskFull,
+						message: "the Runner state volume /state would be 91.00% used (limit 90%)"
+							.into(),
+						call: None,
+					})));
+				}
+				let body = body.unwrap();
+				// The authorized transport charges the uploader's Tenant.
+				assert_eq!(body["usage_tenant"], "acme");
+				if body["operation"]["mode"] != "count" {
+					state.dispatched = Some(body.clone());
+					if body["chunk"]["offset"] == 0 {
+						state
+							.sent
+							.push(body["operation_id"].as_str().unwrap().into());
+					}
+				}
+				let data = STANDARD
+					.decode(body["chunk"]["data"].as_str().unwrap())
+					.unwrap();
+				let end = body["chunk"]["offset"].as_u64().unwrap() + data.len() as u64;
+				state.staged.extend(data);
+				state.commands.insert(
+					body["operation_id"].as_str().unwrap().to_owned(),
+					body.clone(),
+				);
+				if state.runner == Runner::LosesReply && body["operation"]["mode"] != "count" {
+					state.runner = Runner::Completes;
+					return Err(Error::upstream(
+						crate::upstream::Service::Runner,
+						"call Runner",
+						"no reply",
+					));
+				}
+				Ok(
+					json!({"profile":"document","operation_id":body["operation_id"],"writer_frozen":false,"acknowledged":false,"termination_confirmed":false,"status":if end==ORIGINAL.len() as u64{"running"}else{"awaiting_files"}}),
+				)
+			}
+			("POST", path) if path.ends_with("/cancel") && state.runner == Runner::DiskFull => {
+				// Admission failed before the operation journal was written.
+				assert!(state.commands.is_empty());
+				Ok(json!({"status":"absent"}))
+			}
+			("POST", path)
+				if path.ends_with("/ack") && matches!(state.runner, Runner::Loses(_)) =>
+			{
+				Err(Error::Runner(Box::new(RunnerRefusal {
+					code: ExecutionPodErrorCode::OperationNotFound,
+					message: "the isolated operation is unknown".into(),
+					call: None,
+				})))
+			}
+			("POST", path) if path.ends_with("/ack") => {
+				assert!(path.starts_with("/v2/document-jobs/"));
+				assert_eq!(body, Some(json!({"result_digest":"proof"})));
+				Ok(json!({"acknowledged":true}))
+			}
+			("GET", path) if path.contains("/files/") => {
+				let (path, offset) = path.rsplit_once("?offset=").unwrap();
+				let bytes = if path.ends_with("outline.json") {
+					OUTLINE
+				} else {
+					TEXT
+				};
+				let offset: usize = offset.parse().unwrap();
+				let end = (offset + 5).min(bytes.len());
+				Ok(
+					json!({"offset":offset,"size":bytes.len(),"digest":digest(bytes),"data":STANDARD.encode(&bytes[offset..end])}),
+				)
+			}
+			("GET", path)
+				if state
+					.commands
+					.get(path.rsplit('/').next().unwrap())
+					.is_some_and(|body| body["operation"]["mode"] == "count") =>
+			{
+				Ok(
+					json!({"profile":"document","operation_id":path.rsplit('/').next(),"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":"completed","termination_confirmed":true,
+					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}),
+				)
+			}
+			("GET", _) if matches!(state.runner, Runner::Loses(times) if state.sent.len() <= times as usize) => {
+				Ok(json!({"status":"absent"}))
+			}
+			("GET", _) => {
+				let summary = Summary {
+					state: "ready".into(),
+					output: Some("extracted.txt".into()),
+					bytes: TEXT.len() as u64,
+					page_count: Some(2),
+					pages_without_text: vec![],
+					skipped_pages: vec![2],
+					outline: Some("outline.json".into()),
+				};
+				Ok(
+					json!({"profile":"document","operation_id":path.rsplit('/').next(),"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":"completed","termination_confirmed":true,
+					"stdout":STANDARD.encode(serde_json::to_vec(&summary).unwrap()),
+					"truncated":state.runner == Runner::TruncatesSummary,
+					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)},
+						{"path":"outline.json","size":OUTLINE.len(),"object_id":digest(OUTLINE),"digest":digest(OUTLINE)}]}),
+				)
+			}
+			other => unreachable!("{other:?}"),
+		}
 	}
 }
 
@@ -166,79 +336,6 @@ impl ReferenceScope for Shared {
 		assert_eq!(digest(bytes), expected);
 		Ok((Uuid::from_u128(12), expected.to_owned()))
 	}
-	async fn verified_health(&mut self) -> Result<Value> {
-		Ok(
-			json!({"verified":true,"image":"runner@sha256:image","instance":"one","maximum_seconds":600}),
-		)
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		let mut state = self.0.lock().unwrap();
-		match (method, path) {
-			("POST", "/v1/operations") => {
-				if state.runner == Runner::DiskFull {
-					return Err(Error::upstream(
-						crate::upstream::Service::Runner,
-						"call Runner",
-						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)",
-					));
-				}
-				let body = body.unwrap();
-				if !body["code"].as_str().unwrap().ends_with("--count") {
-					state.dispatched = Some(body.clone());
-				}
-				state
-					.commands
-					.insert(body["operation_id"].as_str().unwrap().to_owned(), body);
-				Ok(json!({"status":"awaiting_files"}))
-			}
-			("POST", path) if path.ends_with("/ack") => Ok(json!({"acknowledged":true})),
-			("POST", path) if path.contains("/inputs/") => {
-				let data = STANDARD
-					.decode(body.unwrap()["data"].as_str().unwrap())
-					.unwrap();
-				state.staged.extend(data);
-				Ok(json!({}))
-			}
-			("POST", path) if path.ends_with("/start") => Ok(json!({"status":"running"})),
-			("GET", path) if path.contains("/files/") => {
-				let (path, offset) = path.rsplit_once("?offset=").unwrap();
-				let bytes = if path.ends_with(&digest(OUTLINE)) {
-					OUTLINE
-				} else {
-					TEXT
-				};
-				let offset: usize = offset.parse().unwrap();
-				let end = (offset + 5).min(bytes.len());
-				Ok(json!({"data":STANDARD.encode(&bytes[offset..end])}))
-			}
-			("GET", path)
-				if state
-					.commands
-					.get(path.rsplit('/').next().unwrap())
-					.is_some_and(|body| body["code"].as_str().unwrap().ends_with("--count")) =>
-			{
-				Ok(json!({"status":"completed","termination_confirmed":true,
-					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}))
-			}
-			("GET", _) => {
-				let summary = Summary {
-					state: "ready".into(),
-					output: Some("extracted.txt".into()),
-					bytes: TEXT.len() as u64,
-					page_count: Some(2),
-					pages_without_text: vec![],
-					skipped_pages: vec![2],
-					outline: Some("outline.json".into()),
-				};
-				Ok(json!({"status":"completed","termination_confirmed":true,
-					"stdout":STANDARD.encode(serde_json::to_vec(&summary).unwrap()),
-					"truncated":state.runner == Runner::TruncatesSummary,
-					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)},
-						{"path":"outline.json","size":OUTLINE.len(),"object_id":digest(OUTLINE),"digest":digest(OUTLINE)}]}))
-			}
-			other => unreachable!("{other:?}"),
-		}
-	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
 		result
 	}
@@ -246,7 +343,12 @@ impl ReferenceScope for Shared {
 
 async fn drive_until_ready(shared: &Shared) -> Record {
 	for _ in 0..4 {
-		drive(shared, Uuid::from_u128(7)).await.unwrap();
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| drive(outside, shared, Uuid::from_u128(7)).await,
+		))
+		.await
+		.unwrap();
 		let record = shared.0.lock().unwrap().record.clone();
 		if record.state == "ready" {
 			return record;
@@ -267,12 +369,11 @@ async fn a_book_is_dispatched_with_its_output_staged_in_parts_and_its_text_store
 	let state = shared.0.lock().unwrap();
 	let dispatched = state.dispatched.clone().unwrap();
 	assert_eq!(
-		dispatched["outputs"],
-		json!(["extracted.txt", "outline.json"])
+		dispatched["operation"],
+		json!({"kind":"extract","mode":150})
 	);
-	assert_eq!(dispatched["code"], "python -I /opt/aidash/extract.py 150");
-	assert_eq!(dispatched["seconds"], 120 + 2 * 30);
-	assert_eq!(dispatched["work_units"], 2);
+	assert_eq!(dispatched["seconds"], 180);
+	assert_eq!(record.data["result_digest"], "proof");
 	assert_eq!(state.staged, [ORIGINAL, ORIGINAL].concat());
 	let (kind, size, bytes) = state.object.clone().unwrap();
 	assert_eq!(
@@ -301,7 +402,12 @@ async fn a_truncated_summary_settles_as_a_failed_extraction() {
 #[tokio::test]
 async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 	let shared = shared(Runner::DiskFull);
-	drive(&shared, Uuid::from_u128(7)).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, &shared, Uuid::from_u128(7)).await,
+	))
+	.await
+	.unwrap();
 	let record = shared.0.lock().unwrap().record.clone();
 	assert_eq!(record.state, "extracting");
 	assert_eq!(record.data["extraction_state"], "runner_disk_full");
@@ -311,4 +417,160 @@ async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 			.unwrap()
 			.contains("/state would be 91.00% used")
 	);
+}
+
+/// One pass of the sweep over the Reference.
+async fn pass(shared: &Shared) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, shared, Uuid::from_u128(7)).await,
+	))
+	.await
+}
+
+/// Drive until the extraction leaves `extracting`, keeping what each step shows.
+async fn shown_until_settled(shared: &Shared) -> (Record, Vec<Option<u32>>) {
+	let mut shown = Vec::new();
+	for _ in 0..12 {
+		pass(shared).await.unwrap();
+		let record = shared.0.lock().unwrap().record.clone();
+		let attempt = lifecycle::view(&record).unwrap().extraction_attempt;
+		if record.state != "extracting" {
+			assert_eq!(attempt, None);
+			return (record, shown);
+		}
+		if shown.last() != Some(&attempt) {
+			shown.push(attempt);
+		}
+	}
+	panic!("extraction did not settle");
+}
+
+#[tokio::test]
+async fn an_extraction_the_runner_lost_is_sent_again_and_shows_its_attempt() {
+	let shared = shared(Runner::Loses(2));
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.state, "ready");
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [None, Some(2), Some(3)]);
+	let sent = shared.0.lock().unwrap().sent.clone();
+	let distinct: std::collections::BTreeSet<_> = sent.iter().collect();
+	assert_eq!((sent.len(), distinct.len()), (3, 3), "{sent:?}");
+}
+
+#[tokio::test]
+async fn an_extraction_lost_three_times_fails_with_the_loss() {
+	let shared = shared(Runner::Loses(3));
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.state, "failed");
+	assert_eq!(record.data["extraction_state"], "runtime_lost");
+	assert_eq!(shown, [None, Some(2), Some(3)]);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 3);
+	assert!(record.data["original"].is_object());
+}
+
+#[tokio::test]
+async fn an_extraction_of_a_replaced_runner_is_sent_again() {
+	let shared = shared(Runner::Completes);
+	for _ in 0..2 {
+		pass(&shared).await.unwrap();
+	}
+	{
+		// Another Runner does not know what the first one accepted.
+		let mut state = shared.0.lock().unwrap();
+		state.instance = "two";
+		state.runner = Runner::Loses(1);
+	}
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [Some(2)]);
+	assert_eq!(record.data["instance"], "two");
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 2);
+}
+
+#[tokio::test]
+async fn a_runner_replaced_before_the_first_request_loses_nothing() {
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["dispatch_pending"],
+		true
+	);
+	shared.0.lock().unwrap().instance = "two";
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(shown, [None]);
+	assert_eq!(record.data["extraction_losses"], Value::Null);
+	assert_eq!(shared.0.lock().unwrap().sent.len(), 1);
+}
+
+#[tokio::test]
+async fn an_extraction_the_new_runner_accepted_without_a_reply_is_found_again() {
+	let shared = shared(Runner::LosesReply);
+	pass(&shared).await.unwrap();
+	let operation = shared.0.lock().unwrap().record.data["operation_id"].clone();
+	pass(&shared).await.unwrap_err();
+	shared.0.lock().unwrap().instance = "two";
+	let (record, shown) = shown_until_settled(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["operation_id"], operation);
+	assert!(shown.iter().all(Option::is_none), "{shown:?}");
+}
+
+#[tokio::test]
+async fn a_runner_with_room_again_clears_the_reason_it_waited_for() {
+	let shared = shared(Runner::Completes);
+	pass(&shared).await.unwrap();
+	shared.0.lock().unwrap().runner = Runner::DiskFull;
+	pass(&shared).await.unwrap();
+	{
+		let mut state = shared.0.lock().unwrap();
+		assert_eq!(state.record.data["extraction_state"], "runner_disk_full");
+		state.runner = Runner::Completes;
+	}
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.data["extraction_state"], "ready");
+	assert_eq!(record.data["extraction_reason"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_receipt_of_a_job_the_runner_lost_is_settled() {
+	let shared = shared(Runner::Completes);
+	drive_until_ready(&shared).await;
+	shared.0.lock().unwrap().runner = Runner::Loses(1);
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &shared, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["receipt_pending"],
+		false
+	);
+}
+
+#[tokio::test]
+async fn committed_reference_receipt_releases_only_the_proven_result() {
+	let shared = shared(Runner::Completes);
+	let record = drive_until_ready(&shared).await;
+	assert_eq!(record.data["receipt_pending"], true);
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &shared, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		shared.0.lock().unwrap().record.data["receipt_pending"],
+		false
+	);
+}
+
+#[async_trait]
+impl extraction::OriginalSource for extraction::Collected {
+	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		let start = offset as usize;
+		Ok(self.bytes[start..(start + 8).min(self.bytes.len())].to_vec())
+	}
 }

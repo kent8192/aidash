@@ -29,6 +29,9 @@ pub struct Reference {
 	/// Why the extraction waits or failed, such as which Runner volume is full.
 	#[serde(default)]
 	pub extraction_reason: Option<String>,
+	/// Which of the [`EXTRACTION_ATTEMPTS`] this is, once the Runner lost one.
+	#[serde(default)]
+	pub extraction_attempt: Option<u32>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
 	/// Pages, counted from 1, that took longer than their time to extract and
@@ -186,6 +189,10 @@ pub fn view(record: &Record) -> serde_json::Result<Reference> {
 		extraction: serde_json::from_value(record.data["extraction"].clone())?,
 		extraction_state: record.data["extraction_state"].as_str().map(str::to_owned),
 		extraction_reason: record.data["extraction_reason"].as_str().map(str::to_owned),
+		extraction_attempt: (record.state == "extracting")
+			.then(|| record.data["extraction_losses"].as_u64())
+			.flatten()
+			.map(|losses| losses as u32 + 1),
 		pages_without_text: serde_json::from_value(record.data["pages_without_text"].clone())
 			.unwrap_or_default(),
 		skipped_pages: serde_json::from_value(record.data["skipped_pages"].clone())
@@ -199,6 +206,30 @@ pub fn finish_extraction(record: &mut Record, state: &str, digest: &str) {
 	record.data["extraction_state"] = json!(state);
 	record.data["receipt_pending"] = json!(true);
 	record.data["runner_digest"] = json!(digest);
+}
+/// How often an extraction is sent when the Runner keeps losing it (#2197).
+pub const EXTRACTION_ATTEMPTS: u64 = 3;
+
+/// The Runner has no record of the extraction any more. An extraction only reads
+/// its own copy of the original, so it is sent again under a new operation ID.
+/// Without `admission` nothing can be sent, and past the last attempt the loss
+/// is what the person sees; the document itself was never judged.
+pub fn lose_extraction(record: &mut Record, admission: bool) {
+	let losses = record.data["extraction_losses"].as_u64().unwrap_or(0) + 1;
+	record.data["extraction_losses"] = json!(losses);
+	record.data["extraction_reason"] = Value::Null;
+	if !admission || losses >= EXTRACTION_ATTEMPTS {
+		record.state = "failed".into();
+		record.data["extraction_state"] = json!("runtime_lost");
+		return;
+	}
+	record.data["operation_id"] = json!(Uuid::new_v4());
+	record.data["instance"] = Value::Null;
+	record.data["document_job"] = Value::Null;
+	record.data["dispatch_pending"] = json!(false);
+	record.data["extraction_sent"] = Value::Null;
+	record.data["result_digest"] = Value::Null;
+	record.data["extraction_state"] = json!("runtime_lost");
 }
 pub fn next_receipt_cursor(receipts: &[(Uuid, Value)]) -> Uuid {
 	receipts.last().map_or_else(Uuid::nil, |(id, _)| *id)

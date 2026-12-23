@@ -1,54 +1,43 @@
 //! Selected disclosure is an explicit grant; it does not confer private-bank authority.
 use super::{access::Lease, candidates::human, native_memory as repository, units};
+use crate::database::lock_order::GatewayLock;
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::*;
 use chrono::Utc;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
 /// Resolve negative lineage without admitting a withdrawn disclosure. The
 /// immutable source identity remains necessary for transitive body purge.
 pub(crate) async fn retained_source(lease: &mut Lease<'_>, id: Uuid) -> Result<(Uuid, i64)> {
-	let row = native::query(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.columns(["source_id", "source_revision"].map(Alias::new))
-				.from(Alias::new("memory_publications"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_publication(?)",
-			vec![Expr::value(id).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(["source_id", "source_revision"].map(Alias::new))
+		.from(Alias::new("memory_publications"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	let row = crate::database::lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		query,
+		GatewayLock::Publication(id).late(),
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	Ok((row.try_get("source_id")?, row.try_get("source_revision")?))
 }
 
 pub(crate) async fn source(lease: &mut Lease<'_>, id: Uuid, revision: i64) -> Result<(Uuid, i64)> {
-	let row = native::query(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_publications"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_publication(?)",
-			vec![Expr::value(id).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_publications"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	let row = crate::database::lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		query,
+		GatewayLock::Publication(id).late(),
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	if row.try_get::<i64>("revision")? != revision || row.try_get::<bool>("deleted")? {
@@ -65,22 +54,16 @@ pub(crate) async fn check(
 	visits: &mut usize,
 	reader: Option<Uuid>,
 ) -> Result<()> {
-	let row = native::query(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_publications"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_publication(?)",
-			vec![Expr::value(id).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_publications"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	let row = crate::database::lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		query,
+		GatewayLock::Publication(id).late(),
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	if row.try_get::<i64>("revision")? != revision || row.try_get::<bool>("deleted")? {
@@ -151,10 +134,8 @@ pub(crate) async fn check(
 			return Err(Error::Forbidden);
 		}
 		let proof = lease.proof();
-		let pool = lease.tx().pool().clone();
-		let mut access = crate::authorization::access::Access::from_transaction(
-			lease.tx().lend(),
-			&pool,
+		let mut access = crate::authorization::access::Access::borrow(
+			lease.tx(),
 			aidash_domain::nodes::deployment_of(&destination.home),
 			None,
 			&identity,
@@ -163,23 +144,17 @@ pub(crate) async fn check(
 		access.audit = !proof;
 		access.subjects = saved.subjects;
 		access.worker();
-		let mut publisher = PublisherTransaction {
-			access,
-			target: lease.tx(),
-		};
-		let result = Box::pin(check_source(
-			&mut Lease::Inherited(&mut publisher.access),
+		let result = native::borrowed(Box::pin(check_source(
+			&mut Lease::Inherited(&mut access),
 			&destination,
 			source_id,
 			source_revision,
 			max_visits,
 			visits,
 			reader,
-		))
+		)))
 		.await;
-		let audit = publisher.access.flush_audit().await;
-		drop(publisher);
-		audit?;
+		access.finish_borrow().await?;
 		result
 	} else {
 		if saved.subject != super::access::WITHOUT_SUBJECT
@@ -205,16 +180,6 @@ pub(crate) async fn check(
 		.await
 	}
 }
-struct PublisherTransaction<'a> {
-	access: crate::authorization::access::Access,
-	target: &'a mut native::Transaction,
-}
-impl Drop for PublisherTransaction<'_> {
-	fn drop(&mut self) {
-		self.target.restore(self.access.return_transaction());
-	}
-}
-
 async fn check_source(
 	lease: &mut Lease<'_>,
 	destination: &Bank,

@@ -104,13 +104,16 @@ async fn source_target(
 /// chain broken meanwhile would keep reaching the Live preview. Both
 /// transactions end before the Viewer's request goes to the receiver.
 async fn viewer_target(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	run_id: uuid::Uuid,
 ) -> Result<(Sender, String)> {
-	let mut access = crate::authorization::access::Access::begin(&f.store, identity).await?;
-	let result = source_target(f, &mut access, run_id).await;
-	let (sender, node, grant) = access.finish(result).await?;
+	let (sender, node, grant) =
+		crate::authorization::access::Access::scoped(outside, &f.store, identity, async |access| {
+			source_target(f, access, run_id).await
+		})
+		.await?;
 	let (lease, _) = crate::authorization::remote::description_lease(f, &node, grant)
 		.await
 		.map_err(|error| match error {
@@ -316,6 +319,7 @@ pub(crate) async fn issue(
 /// V checks its own viewer against the source Run's immutable requester before
 /// asking H. The source authority transaction ends before peer I/O begins.
 pub(crate) async fn request(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	run_id: uuid::Uuid,
@@ -331,7 +335,7 @@ pub(crate) async fn request(
 	{
 		return Err(Error::Forbidden);
 	}
-	let (sender, node) = viewer_target(&f, &identity, run_id).await?;
+	let (sender, node) = viewer_target(outside, &f, &identity, run_id).await?;
 	let input = TicketRequest {
 		run_id,
 		target,
@@ -349,6 +353,7 @@ pub(crate) async fn request(
 
 /// V checks the same immutable source binding before a scoped metadata read.
 pub(crate) async fn inspect_remote(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	run_id: uuid::Uuid,
@@ -356,7 +361,7 @@ pub(crate) async fn inspect_remote(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let (sender, node) = viewer_target(&f, &identity, run_id).await?;
+	let (sender, node) = viewer_target(outside, &f, &identity, run_id).await?;
 	f.request(
 		&sender,
 		&node,

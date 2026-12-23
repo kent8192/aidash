@@ -107,8 +107,7 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 			}
 			Target::Registry {
 				config,
-				preinstalled: aidash_application::registry::system::is_deployment_definition(entry)
-					&& entry.config["tier"] == "preinstalled",
+				preinstalled: aidash_application::registry::system::is_external_preinstalled(entry),
 			}
 		}
 		ToolKey::Plugin {
@@ -377,72 +376,79 @@ pub(super) async fn execute(
 		if let Some(id) = journal {
 			journal::authentication(store, owner, id, &auth).await?;
 		}
-		match target {
-			Target::Registry {
-				config,
-				preinstalled,
-			} => {
-				crate::bootstrap::tool_transport(store)
-					.with_preinstalled(preinstalled)
-					.invoke(
-						&config,
-						call.arguments.clone(),
-						&call.idempotency_key,
-						Some(&auth),
-					)
-					.await
-			}
-			Target::Plugin {
-				server,
-				config,
-				schema_digest,
-			} => {
-				// A fresh session per call; it is always ended before returning across Nodes.
-				let sessions =
-					crate::apps::execution::repositories::mcp_connections::session_manager(store)
-						.scoped(&owner.tenant);
-				let session = Uuid::now_v7();
-				let result = if list {
-					sessions
-						.list(session, &server, &config, Some(&auth))
-						.await
-						.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
-				} else {
-					let refusing = Arc::new(RefuseInput::default());
-					let result = match sessions
-						.round(
-							session,
-							&server,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| match target {
+				Target::Registry {
+					config,
+					preinstalled,
+				} => {
+					crate::bootstrap::tool_transport(store)
+						.with_preinstalled(preinstalled)
+						.invoke(
+							outside,
 							&config,
-							&call.tool_name,
-							schema_digest.as_deref().unwrap_or_default(),
-							// The Home journal executes at most once. Any peer response is
-							// definitive, including an unsafe 5xx; do not retry it here.
-							false,
 							call.arguments.clone(),
 							&call.idempotency_key,
-							None,
-							Some(refusing.clone()),
 							Some(&auth),
 						)
 						.await
-					{
-						Ok(ToolRound::Complete(value)) => Ok(value),
-						Ok(ToolRound::InputRequired(_)) => {
-							Ok(json!({"error":"connection_remote_refused"}))
-						}
-						Err(error) => Err(error),
-					};
-					if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-						Ok(json!({"error":"connection_remote_refused"}))
+				}
+				Target::Plugin {
+					server,
+					config,
+					schema_digest,
+				} => {
+					// A fresh session per call; it is always ended before returning across Nodes.
+					let sessions =
+						crate::apps::execution::repositories::mcp_connections::session_manager(
+							store,
+						)
+						.scoped(&owner.tenant);
+					let session = Uuid::now_v7();
+					let result = if list {
+						sessions
+							.list(outside, session, &server, &config, Some(&auth))
+							.await
+							.and_then(|tools| serde_json::to_value(tools).map_err(Into::into))
 					} else {
-						result
-					}
-				};
-				sessions.close(session).await;
-				result
-			}
-		}
+						let refusing = Arc::new(RefuseInput::default());
+						let result = match sessions
+							.round(
+								outside,
+								session,
+								&server,
+								&config,
+								&call.tool_name,
+								schema_digest.as_deref().unwrap_or_default(),
+								// The Home journal executes at most once. Any peer response is
+								// definitive, including an unsafe 5xx; do not retry it here.
+								false,
+								call.arguments.clone(),
+								&call.idempotency_key,
+								None,
+								Some(refusing.clone()),
+								Some(&auth),
+							)
+							.await
+						{
+							Ok(ToolRound::Complete(value)) => Ok(value),
+							Ok(ToolRound::InputRequired(_)) => {
+								Ok(json!({"error":"connection_remote_refused"}))
+							}
+							Err(error) => Err(error),
+						};
+						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
+							Ok(json!({"error":"connection_remote_refused"}))
+						} else {
+							result
+						}
+					};
+					sessions.close(outside, session).await;
+					result
+				}
+			},
+		))
+		.await
 		.map(Some)
 	}
 	.await;

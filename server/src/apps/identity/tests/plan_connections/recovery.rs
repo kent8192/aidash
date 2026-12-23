@@ -78,6 +78,7 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 	let fixture = Fixture::new(application, parts);
 	map(&fixture, "browser-a", "alice").await;
 	let row = interrupt_refresh(&fixture, false).await;
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let (mut service, store) = service_with_key(&fixture, &"41".repeat(32), vec![]).await;
 	assert!(matches!(
 		service.bearer(row.pin()).await,
@@ -85,14 +86,28 @@ async fn uncertainty_survives_interrupted_terminal_cleanup(
 	));
 	let row = connect_durable(&fixture, &service).await;
 	if expire {
-		let mut scope = service.repository.begin(&owner()).await.unwrap();
-		let mut expired = scope.owned(Provider::Chatgpt).await.unwrap().unwrap();
-		expired.refresh_expires_at = chrono::Utc::now();
-		scope
-			.save(&expired, "fixture.expired", "fixture")
+		let mut expired = service
+			.repository
+			.read_snapshot(&owner())
 			.await
+			.unwrap()
+			.row
 			.unwrap();
-		scope.commit().await.unwrap();
+		let expected_revision = expired.revision;
+		expired.refresh_expires_at = chrono::Utc::now();
+		assert!(
+			service
+				.repository
+				.save_state(
+					&owner(),
+					expected_revision,
+					&expired,
+					"fixture.expired",
+					"fixture",
+				)
+				.await
+				.unwrap()
+		);
 		assert!(matches!(
 			service.bearer(row.pin()).await,
 			Err(Error::Plan(Failure::NeedsReconnection))

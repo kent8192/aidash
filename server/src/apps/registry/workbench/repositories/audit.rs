@@ -11,7 +11,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::audit::{AuditRepository, AuditScope},
 };
 use aidash_domain::{
@@ -26,14 +27,15 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
 	pub(crate) actor: Actor,
 }
-struct Scope {
-	tx: crate::database::native::Transaction,
+struct Scope<'t> {
+	tx: &'t mut crate::database::native::Transaction,
 	actor: Actor,
 }
 #[async_trait]
@@ -41,22 +43,37 @@ impl AuditRepository for Repository<'_> {
 	fn principal(&self) -> Principal {
 		super::authority::principal(&self.actor)
 	}
-	async fn begin(&self) -> Result<Box<dyn AuditScope + '_>> {
-		Ok(Box::new(Scope {
-			tx: self
-				.runtime
-				.store
-				.pool
-				.begin(&self.actor.tenancy()?)
-				.await?,
-			actor: self.actor.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.runtime.store.pool;
+		let actor = self.actor.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { tx, actor };
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
-	async fn incidents(&self, reference: &EntityRef) -> Result<Vec<Uuid>> {
+	async fn incidents(&self, outside: &mut OutsideTx, reference: &EntityRef) -> Result<Vec<Uuid>> {
 		incident::Incidents {
 			runtime: self.runtime.clone(),
 		}
 		.list(
+			outside,
 			self.actor.clone(),
 			(reference.id.clone(), reference.version.clone()),
 		)
@@ -64,8 +81,12 @@ impl AuditRepository for Repository<'_> {
 		.map(|rows| rows.into_iter().map(|r| r.id).collect())
 		.map_err(Into::into)
 	}
-	async fn incident_events(&self, id: Uuid) -> Result<Vec<IncidentChange>> {
-		incident::read_events(self.runtime, &self.actor, id, 100)
+	async fn incident_events(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+	) -> Result<Vec<IncidentChange>> {
+		incident::read_events(outside, self.runtime, &self.actor, id, 100)
 			.await
 			.map(|rows| {
 				rows.into_iter()
@@ -80,18 +101,18 @@ impl AuditRepository for Repository<'_> {
 	}
 }
 #[async_trait]
-impl AuditScope for Scope {
+impl AuditScope for Scope<'_> {
 	async fn require_inspection(&mut self, reference: &EntityRef) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
 		aidash_application::registry::workbench::inspection::require(
-			&mut crate::bootstrap::draft_authority_scope(&mut self.tx, &self.actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy),
 			reference,
 		)
 		.await
 	}
 	async fn registrations(&mut self, reference: &EntityRef) -> Result<Vec<Registration>> {
 		Ok(
-			AgentDraftRegistration::for_agent(&mut self.tx, &reference.id, &reference.version, 100)
+			AgentDraftRegistration::for_agent(self.tx, &reference.id, &reference.version, 100)
 				.await?
 				.into_iter()
 				.map(|r| Registration {
@@ -104,12 +125,12 @@ impl AuditScope for Scope {
 		)
 	}
 	async fn draft(&mut self, id: Uuid) -> Result<Draft> {
-		Ok(AgentDraft::read(&mut self.tx, id, false).await?.into())
+		Ok(AgentDraft::read(self.tx, id, false).await?.into())
 	}
 	async fn authorize_draft(&mut self, draft: &Draft) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
 		aidash_application::registry::workbench::authorize(
-			&mut crate::bootstrap::draft_authority_scope(&mut self.tx, &self.actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy),
 			draft,
 			"agent_draft.read",
 			true,
@@ -118,7 +139,7 @@ impl AuditScope for Scope {
 	}
 	async fn test_records(&mut self, draft: Uuid, revision: i64) -> Result<Vec<TestRecord>> {
 		Ok(
-			AgentTestSession::evidence_page(&mut self.tx, draft, revision, 100)
+			AgentTestSession::evidence_page(self.tx, draft, revision, 100)
 				.await?
 				.into_iter()
 				.map(|r| TestRecord {
@@ -131,7 +152,7 @@ impl AuditScope for Scope {
 		)
 	}
 	async fn evaluate(&mut self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Authorization::evaluate_native(&mut self.tx, tenant, input)
+		Authorization::evaluate_native(self.tx, tenant, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -141,7 +162,7 @@ impl AuditScope for Scope {
 		reference: &EntityRef,
 	) -> Result<Vec<CatalogChange>> {
 		Ok(AuthorizationCatalogHistory::for_entry(
-			&mut self.tx,
+			self.tx,
 			tenant,
 			&reference.id,
 			&reference.version,
@@ -156,12 +177,5 @@ impl AuditScope for Scope {
 			created_at: r.created_at,
 		})
 		.collect())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		Box::new(self.tx)
-			.commit()
-			.await
-			.map_err(crate::Error::from)
-			.map_err(Into::into)
 	}
 }

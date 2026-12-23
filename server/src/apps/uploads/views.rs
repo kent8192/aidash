@@ -6,6 +6,7 @@
 //! is visible only to the person who started it. Consumers take a finished
 //! upload by its id through their own endpoints.
 use super::service::{self, Upload};
+use crate::apps::identity::services::credential_cells::{Beside, Issuer, Routes};
 use crate::{
 	Error, Result,
 	authorization::{access::Access, identity::Actor},
@@ -80,14 +81,18 @@ async fn with_upload<T>(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let routes =
-		crate::apps::identity::services::credential_cells::Routes::load(f, actor, &identity.tenant)
-			.await?;
-	let (authority, _credential) = routes.issuer(identity).await?;
+	let routes = Routes::load(f, actor, &identity.tenant).await?;
+	// `issuer` keeps the credential's own Cell open until the operation ends. When
+	// that Cell is the original database, the upload's transaction holds it.
+	let mut issuer = routes.issuer(identity, Beside::Directory).await?;
 	if routes.home_is_default() {
-		return operation(authority).await;
+		let Issuer { access, cells, .. } = issuer;
+		let result = operation(access).await;
+		drop(cells);
+		return result;
 	}
-	let source = Access::under_lease_on(&authority, &f.store.pool).await?;
+	let source =
+		Access::under_lease_with(&issuer.access, &f.store.pool, issuer.cells.take("default")?)?;
 	operation(source).await
 }
 
@@ -254,18 +259,42 @@ pub async fn append(
 	};
 	let expiry = f.config.upload_expiry_seconds;
 	answer(
-		with_upload(&f, &actor, async |access| {
-			let mut upload =
-				service::append(&f.store, access, id, offset, request.body(), expiry).await?;
-			// The last byte (or an empty PATCH at the end, which a client
-			// sends to wait for assembly) assembles the upload. 204 means
-			// it is assembled; `UPLOAD_ASSEMBLING` (409) asks the client to
-			// send it again shortly.
+		async {
+			let body = request.body().clone();
+			let (mut upload, plan) = with_upload(&f, &actor, async |mut access| {
+				let result = service::begin_append(&f.store, &mut access, id, offset, body).await;
+				access.finish(result).await
+			})
+			.await?;
+			if let Some(plan) = plan {
+				// Sending user data requires a live issuer lease. Reopen the
+				// normal route for adoption, including when the issuer moved.
+				let started = std::time::Instant::now();
+				let (stored, transport) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.transfer(&f.store, &mut access).await;
+					access.finish(result).await
+				})
+				.await?;
+				let authorized_transfer = started.elapsed();
+				let publication = std::time::Instant::now();
+				let (committed, locked) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.publish(&mut access, stored, expiry).await;
+					access.finish(result).await
+				})
+				.await?;
+				upload = committed;
+				plan.committed();
+				tracing::debug!(
+					%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
+					row_held = ?locked.elapsed(), "upload part committed"
+				);
+			}
+			// The final PATCH waits for assembly with no request transaction.
 			if upload.received == upload.length && !upload.assembled {
 				upload = assemble(&f, &actor, id).await?;
 			}
 			Ok(progress(&upload, StatusCode::NO_CONTENT))
-		})
+		}
 		.await,
 	)
 }

@@ -34,7 +34,7 @@ pub async fn resolve(
 			Err(Error::Forbidden)
 		};
 	}
-	if !scope.inherited_lease() {
+	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
 	let mut candidates = std::collections::BTreeMap::new();
@@ -51,12 +51,17 @@ pub async fn resolve(
 		}
 		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
 			Ok(admitted) => admitted,
-			Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::Refused(_)) => continue,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::AuthorityRefused(_)
+				| Error::Refused(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		match scope.check_pinned(&admitted).await {
 			Ok(()) => return Ok(admitted),
-			Err(Error::Forbidden) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -151,7 +156,7 @@ async fn admit(
 	// A cache hit already holds the distribution lock taken by its first
 	// admission in this transaction; a new admission takes it before reading
 	// the restriction so a concurrent change cannot slip in between.
-	if !scope.inherited_lease() && scope.admitted(reference, action).is_none() {
+	if !scope.lease_holds_locks() && scope.admitted(reference, action).is_none() {
 		scope.distribution_lock().await?;
 	}
 	// The restriction is checked on every use, including a cached or inherited
@@ -228,8 +233,8 @@ async fn current_definition(
 			.require(&resource, action)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden => {
-					tool.map_or(Error::Forbidden, |tool| policy_refusal(tool, action))
+				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => {
+					tool.map_or(error, |tool| policy_refusal(tool, action))
 				}
 				error => error,
 			})?;
@@ -237,7 +242,7 @@ async fn current_definition(
 	Ok(entry)
 }
 pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<Entry>> {
-	if !scope.inherited_lease() {
+	if !scope.lease_holds_locks() {
 		scope.distribution_lock().await?;
 	}
 	let documents = scope.documents().await?;
@@ -265,7 +270,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 			scope.remember(&reference);
 			match scope.check_pinned(&entry).await {
 				Ok(()) => entries.push(entry),
-				Err(Error::Forbidden) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}

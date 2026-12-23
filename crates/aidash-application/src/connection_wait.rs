@@ -42,7 +42,7 @@ impl Need {
 		let key = run.context.binding_snapshot.as_ref().and_then(|snapshot| {
 			snapshot.bindings.iter().find_map(|binding| {
 				if binding.alias.as_deref() != Some(self.tool.as_str())
-					|| !crate::registry::system::is_preinstalled(&binding.definition)
+					|| !crate::registry::system::is_external_preinstalled(&binding.definition)
 				{
 					return None;
 				}
