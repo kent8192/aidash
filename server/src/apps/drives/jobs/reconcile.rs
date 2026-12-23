@@ -1,12 +1,19 @@
-//! One optimistic merge attempt. Stage blobs before acquiring manifest locks.
-//! Final publication checks both the observed write revisions and all Run reads.
+//! One optimistic merge attempt plus durable staging reservation recovery.
+//! Stage blobs under committed reservations with no transaction open during
+//! I/O. Final publication checks both the observed write revisions and all
+//! Run reads under the exact job claim owner.
 use super::*;
+use crate::database::lock_order::{LockMode, LockResource, NonBlocking, queries};
 use aidash_domain::{
 	drive::{BaseVersion, NewFile},
 	merge::{self, ContentLoader, Resolution},
 };
 use dependencies::Reason;
-use reinhardt::query::OnConflict;
+use reinhardt::{
+	db::orm::execution::convert_values,
+	query::{OnConflict, PostgresQueryBuilder, QueryStatementBuilder},
+};
+use staging::StagingRow;
 use tokio::io::AsyncReadExt;
 
 pub(super) struct Prepared {
@@ -123,13 +130,223 @@ pub(super) async fn save_keys(
 	Ok(())
 }
 
+/// Recover staging reservations left by an earlier crashed or interrupted
+/// claim owner. Live foreign reservations block takeover without burning
+/// backoff; expired `'uploaded'` reservations with a matching catalogue blob
+/// transfer cleanly to the new owner. Every other expired row stays for
+/// `Staging::reserve` to replace or for the reaper: nothing here waits for the
+/// blob store while the job is locked.
+pub(super) async fn recover_staging(
+	outside: &mut OutsideTx,
+	staging: &Staging<'_>,
+	owner: &Claim<'_>,
+) -> Result<()> {
+	let job = owner.job;
+	let store = staging.store;
+	let owner_token = owner.owner_token();
+	let scope = TenancyScope::tenant(&job.tenant)?;
+	let needed: BTreeMap<String, i64> = job
+		.plan
+		.files
+		.iter()
+		.filter_map(|file| {
+			i64::try_from(file.size)
+				.ok()
+				.map(|size| (file.sha256.clone(), size))
+		})
+		.collect();
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			owner.require(tx.as_mut()).await?;
+			let query = db::select("drive_job_staging", &job.tenant)
+				.and_where(db::col("job_id").eq(Expr::value(job.id)))
+				.order_by("id", Order::Asc)
+				.to_owned();
+			let rows = queries::query_all_models::<StagingRow>(
+				tx.as_mut(),
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				query,
+				Some("id"),
+			)
+			.await?;
+			if rows.is_empty() {
+				return Ok(());
+			}
+			let now = ownership::now(tx.as_mut()).await?;
+			let next_lease = now + ownership::LEASE;
+			for row in rows {
+				if row.owner_token == owner_token && row.lease_until > now {
+					continue;
+				}
+				if row.owner_token != owner_token && row.lease_until > now {
+					return Err(Error::SweepBusy("Drive staging"));
+				}
+				let reusable = row.state == "uploaded"
+					&& needed.get(row.digest.as_str()) == Some(&row.size)
+					&& store
+						.capabilities
+						.drive_staging_blob_matches(tx, &row.tenant, &row.digest, row.size)
+						.await?;
+				if reusable {
+					store
+						.capabilities
+						.ensure_drive_staging_upload(
+							tx,
+							&row.tenant,
+							row.id,
+							job.id,
+							&row.digest,
+							row.size,
+							next_lease,
+						)
+						.await?;
+					let (sql, values) = Query::update()
+						.table("drive_job_staging")
+						.value("owner_token", owner_token)
+						.value("lease_until", next_lease)
+						.and_where(db::col("tenant").eq(row.tenant.as_str()))
+						.and_where(db::col("id").eq(Expr::value(row.id)))
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await?;
+				}
+			}
+			Ok(())
+		})
+		.await
+}
+
+/// Expire the staging rows of `current_owner` inside the caller's claim-locked
+/// settlement or finalization transaction. An immediate retry then never waits
+/// on its own lease, and the result commits whatever the blob store does: the
+/// sweeps release the rows and delete unreferenced bytes afterwards.
+pub(super) async fn expire_job_staging_in(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	job_id: Uuid,
+	current_owner: Uuid,
+) -> Result<()> {
+	let query = Query::select()
+		.column("id")
+		.from("drive_job_staging")
+		.and_where(db::col("tenant").eq(tenant))
+		.and_where(db::col("job_id").eq(Expr::value(job_id)))
+		.and_where(db::col("owner_token").eq(Expr::value(current_owner)))
+		.order_by("id", Order::Asc)
+		.to_owned();
+	let ids = queries::locked_ids(
+		tx.as_mut(),
+		LockResource::DriveJobStaging,
+		Vec::new(),
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		"id",
+	)
+	.await?;
+	if ids.is_empty() {
+		return Ok(());
+	}
+	let (sql, values) = Query::update()
+		.table("drive_job_staging")
+		.value_expr("lease_until", ownership::clock())
+		.and_where(db::col("tenant").eq(tenant))
+		.and_where(db::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	store
+		.capabilities
+		.expire_drive_staging_uploads(tx, tenant, &ids)
+		.await
+}
+
+/// Remove expired `drive_job_staging` rows across Tenants so crashed workers
+/// never pin unreferenced blobs or quota indefinitely. The paired upload row
+/// has expired as well, and the transfer sweep releases it with any bytes that
+/// were never catalogued.
+///
+/// An uploaded row of a pending job is left alone: the next claim reuses it,
+/// even when its source file has changed or gone since. Locked rows are passed
+/// over, so nothing at the head of the queue can hold up the rows behind it.
+pub(super) async fn reap_expired_staging(outside: &mut OutsideTx, store: &Store) -> Result<usize> {
+	const BATCH: u64 = 32;
+	let staging = |column: &str| Expr::col((Alias::new("drive_job_staging"), Alias::new(column)));
+	let job = |column: &str| Expr::col((Alias::new("drive_jobs"), Alias::new(column)));
+	let resumable = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("drive_jobs"))
+		.and_where(job("tenant").equals((Alias::new("drive_job_staging"), Alias::new("tenant"))))
+		.and_where(job("id").equals((Alias::new("drive_job_staging"), Alias::new("job_id"))))
+		.and_where(job("state").eq("pending"))
+		.to_owned();
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("drive_job_staging"))
+		.and_where(db::col("lease_until").lte(ownership::clock()))
+		.and_where(
+			staging("state")
+				.ne("uploaded")
+				.or(Expr::not_exists(resumable)),
+		)
+		.order_by(Alias::new("lease_until"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(BATCH)
+		.to_owned();
+	store
+		.pool
+		.atomic_with(outside, &MAINTENANCE, async |tx| {
+			let tx: &mut dyn TransactionExecutor = tx;
+			let ids = queries::locked_ids(
+				tx,
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				query,
+				"id",
+			)
+			.await?;
+			if ids.is_empty() {
+				return Ok(0);
+			}
+			let (sql, values) = Query::delete()
+				.from_table(Alias::new("drive_job_staging"))
+				.and_where(db::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+			Ok(ids.len())
+		})
+		.await
+}
+
 struct Candidate {
 	observation: dependencies::Evidence,
 	current: Option<db::Entry>,
 	csv_key: Option<String>,
 }
 
-pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Result<Prepared> {
+#[allow(clippy::large_enum_variant)]
+enum ScanOutcome {
+	Done,
+	Conflicts {
+		drive: db::Drive,
+		grant: db::Grant,
+		candidates: BTreeMap<String, Candidate>,
+		sources: BTreeSet<Uuid>,
+		evidence: Vec<dependencies::Evidence>,
+		observed_keys: Vec<(Option<String>, dependencies::Evidence)>,
+	},
+}
+
+pub(super) async fn prepare(
+	outside: &mut OutsideTx,
+	staging: &Staging<'_>,
+	owner: &mut Claim<'_>,
+) -> Result<Prepared> {
 	let job = owner.job;
 	let run = staging.run;
 	let store = staging.store;
@@ -144,94 +361,141 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 	if job.plan.dependencies.is_empty() {
 		return Ok(prepared);
 	}
-	let mut access = recheck(store, run).await?;
-	let (drive, grant) = db::drive(&mut access, &NodeName::parse(&job.plan.node)?, false).await?;
-	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return access.finish(Err(Error::Forbidden)).await;
-	}
-	let states =
-		db::path_states(access.tx.as_mut(), &drive, &grant.tenant, &prepared.changes).await?;
-	let conflicts = aidash_application::drive::conflicts(
-		drive.head,
-		&prepared.base,
-		&states,
-		&prepared.changes,
-	);
-	if conflicts.is_empty() {
-		return access.finish(Ok(prepared)).await;
-	}
-	let proposed: BTreeMap<_, _> = prepared
-		.changes
-		.iter()
-		.map(|change| (change.path(), change.digest()))
-		.collect();
-	let mut candidates = BTreeMap::new();
-	for path in conflicts {
-		if !grant.authority().writes(&path) {
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		let ancestor = match prepared.base.for_path(&path) {
-			Some(BaseVersion::Version(v)) if v > 0 && v <= drive.head => {
-				db::find_file(&mut access, &drive, &grant, &path, Some(v)).await?
+	let metadata = run.metadata();
+	let base_for_scan = prepared.base.clone();
+	let changes_for_scan = prepared.changes.clone();
+	let scan = crate::apps::identity::services::execution::with_run_access(
+		outside,
+		store,
+		&metadata,
+		false,
+		async |access| {
+			let (drive, grant) =
+				db::drive(access, &NodeName::parse(&job.plan.node)?, false).await?;
+			if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
 			}
-			Some(BaseVersion::New(_)) => None,
-			_ => continue, // Invalid or missing bases still fail the locked base check.
-		};
-		let current = db::find_file(&mut access, &drive, &grant, &path, Some(drive.head)).await?;
-		for e in ancestor.iter().chain(&current) {
-			prepared.sources.insert(e.id);
-		}
-		let disconnected = match (&ancestor, &current) {
-			(Some(ancestor), Some(current)) => {
-				!continuous(&mut access, &drive, &grant, ancestor, current).await?
+			let states =
+				db::path_states(access.tx.as_mut(), &drive, &grant.tenant, &changes_for_scan)
+					.await?;
+			let conflicts = aidash_application::drive::conflicts(
+				drive.head,
+				&base_for_scan,
+				&states,
+				&changes_for_scan,
+			);
+			if conflicts.is_empty() {
+				return Ok(ScanOutcome::Done);
 			}
-			// A numeric base claims a known ancestor. Never infer its content
-			// from a missing historical row after retention.
-			(None, _) => matches!(prepared.base.for_path(&path), Some(BaseVersion::Version(_))),
-			_ => false,
-		};
-		let mut observation = dependencies::Evidence::write(
-			&drive,
-			&path,
-			match prepared.base.for_path(&path) {
-				Some(BaseVersion::Version(v)) => Some(v),
-				_ => None,
-			},
-			[
-				ancestor.as_ref().map(|e| e.file.digest.as_str()),
-				proposed[path.as_str()],
-				current.as_ref().map(|e| e.file.digest.as_str()),
-			],
-			Reason::WriteBaseChanged,
-		);
-		if disconnected {
-			observation.kind = Reason::AncestorDisconnected;
-			prepared.evidence.push(observation);
-			continue;
+			let proposed: BTreeMap<_, _> = changes_for_scan
+				.iter()
+				.map(|change| (change.path(), change.digest()))
+				.collect();
+			let mut candidates = BTreeMap::new();
+			let mut sources = BTreeSet::new();
+			let mut evidence = Vec::new();
+			let mut observed_keys = Vec::new();
+			for path in conflicts {
+				if !grant.authority().writes(&path) {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
+				}
+				let ancestor = match base_for_scan.for_path(&path) {
+					Some(BaseVersion::Version(v)) if v > 0 && v <= drive.head => {
+						db::find_file(access, &drive, &grant, &path, Some(v)).await?
+					}
+					Some(BaseVersion::New(_)) => None,
+					_ => continue, // Invalid or missing bases still fail the locked base check.
+				};
+				let current =
+					db::find_file(access, &drive, &grant, &path, Some(drive.head)).await?;
+				for e in ancestor.iter().chain(&current) {
+					sources.insert(e.id);
+				}
+				let disconnected = match (&ancestor, &current) {
+					(Some(ancestor), Some(current)) => {
+						!continuous(access, &drive, &grant, ancestor, current).await?
+					}
+					// A numeric base claims a known ancestor. Never infer its content
+					// from a missing historical row after retention.
+					(None, _) => {
+						matches!(base_for_scan.for_path(&path), Some(BaseVersion::Version(_)))
+					}
+					_ => false,
+				};
+				let mut observation = dependencies::Evidence::write(
+					&drive,
+					&path,
+					match base_for_scan.for_path(&path) {
+						Some(BaseVersion::Version(v)) => Some(v),
+						_ => None,
+					},
+					[
+						ancestor.as_ref().map(|e| e.file.digest.as_str()),
+						proposed[path.as_str()],
+						current.as_ref().map(|e| e.file.digest.as_str()),
+					],
+					Reason::WriteBaseChanged,
+				);
+				if disconnected {
+					observation.kind = Reason::AncestorDisconnected;
+					evidence.push(observation);
+					continue;
+				}
+				let key = if path.to_ascii_lowercase().ends_with(".csv") {
+					let stored = csv_key(access.tx.as_mut(), &drive, &grant, &path).await?;
+					observed_keys.push((
+						stored.clone(),
+						dependencies::Evidence {
+							kind: Reason::CsvKeyChanged,
+							..observation.clone()
+						},
+					));
+					job.plan.csv_keys.get(&path).cloned().or(stored)
+				} else {
+					None
+				};
+				candidates.insert(
+					path,
+					Candidate {
+						observation,
+						current,
+						csv_key: key,
+					},
+				);
+			}
+			Ok(ScanOutcome::Conflicts {
+				drive,
+				grant,
+				candidates,
+				sources,
+				evidence,
+				observed_keys,
+			})
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+
+	let (drive, grant, mut candidates) = match scan {
+		ScanOutcome::Done => return Ok(prepared),
+		ScanOutcome::Conflicts {
+			drive,
+			grant,
+			candidates,
+			sources,
+			evidence,
+			observed_keys,
+		} => {
+			prepared.sources = sources;
+			prepared.evidence = evidence;
+			prepared.observed_keys = observed_keys;
+			(drive, grant, candidates)
 		}
-		let key = if path.to_ascii_lowercase().ends_with(".csv") {
-			let stored = csv_key(access.tx.as_mut(), &drive, &grant, &path).await?;
-			prepared.observed_keys.push((
-				stored.clone(),
-				dependencies::Evidence {
-					kind: Reason::CsvKeyChanged,
-					..observation.clone()
-				},
-			));
-			job.plan.csv_keys.get(&path).cloned().or(stored)
-		} else {
-			None
-		};
-		candidates.insert(
-			path,
-			Candidate {
-				observation,
-				current,
-				csv_key: key,
-			},
-		);
-	}
-	access.finish(Ok(())).await?;
+	};
 	if candidates.is_empty() {
 		return Ok(prepared);
 	}
@@ -245,22 +509,26 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 			continue;
 		};
 		let observation = candidate.observation;
-		let digests = [
-			observation.expected_digest.as_deref(),
-			observation.proposed_digest.as_deref(),
-			observation.current_digest.as_deref(),
+		let owned_digests = [
+			observation.expected_digest.clone(),
+			observation.proposed_digest.clone(),
+			observation.current_digest.clone(),
 		];
+		let resolve_store = store.clone();
+		let resolve_tenant = grant.tenant.clone();
+		let resolve_path = path.clone();
+		let resolve_key = candidate.csv_key.clone();
 		let result = match owner
-			.during(
-				store,
+			.during(outside, store, async move {
 				resolve(
-					store,
-					&grant.tenant,
-					&path,
-					digests,
-					candidate.csv_key.as_deref(),
-				),
-			)
+					&resolve_store,
+					&resolve_tenant,
+					&resolve_path,
+					owned_digests,
+					resolve_key.as_deref(),
+				)
+				.await
+			})
 			.await
 		{
 			Ok(resolution) => resolution,
@@ -290,16 +558,29 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 				continue;
 			}
 			Resolution::Merged(bytes) => {
+				let _slot = owner.transfer_slot(outside, store).await?;
 				let size = bytes.len() as u64;
-				let (_slot, mut tx) = owner.during(store, staging.begin()).await?;
-				let sealed = owner
-					.during(store, async {
-						let mut pending = store
-							.capabilities
-							.begin_object_for(&mut tx, &grant.tenant, None, "drive", size, false)
-							.await?;
-						pending.write_block(&bytes).await?;
-						pending.seal(None).await
+				let merged_digest =
+					crate::apps::execution::repositories::capability_objects::digest(&bytes);
+				let mut reservations = staging
+					.reserve(outside, owner, &[(&merged_digest, size)], false)
+					.await?;
+				let reservation = reservations.pop().expect("one merged staging reservation");
+				let upload_store = store.clone();
+				let job_key = owner.lease_key();
+				let upload_reservation = reservation.clone();
+				owner
+					.during_root(outside, store, move |child_outside| {
+						Box::pin(async move {
+							upload_bytes_reserved(
+								child_outside,
+								&upload_store,
+								&job_key,
+								&upload_reservation,
+								bytes,
+							)
+							.await
+						})
 					})
 					.await?;
 				let Change::Put {
@@ -310,9 +591,12 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 						"merged Drive path has no proposed file".into(),
 					));
 				};
-				*digest = sealed.digest().to_owned();
-				*len = size as i64;
-				staging.adopt(tx, owner, &[sealed.digest()]).await?;
+				*digest = reservation.digest.clone();
+				*len = reservation.size;
+				let adopted_digest = reservation.digest.clone();
+				staging
+					.adopt(outside, owner, &[adopted_digest.as_str()], &[reservation])
+					.await?;
 			}
 			Resolution::TakeTheirs | Resolution::Identical | Resolution::Unchanged => {
 				let requested_index = matches!(change, Change::Put { index: true, .. });
@@ -346,17 +630,27 @@ async fn resolve(
 	store: &Store,
 	tenant: &str,
 	path: &str,
-	[base, ours, theirs]: [Option<&str>; 3],
+	[base, ours, theirs]: [Option<String>; 3],
 	csv_key: Option<&str>,
 ) -> Result<Resolution> {
 	// The engine can answer identity, absence and lockfile cases from
 	// manifests alone. Fetch bytes only when the engine requests content.
 	let mut inputs = Loaded(BTreeMap::new());
-	if let Ok(resolution) = merge::merge_path(path, base, ours, theirs, csv_key, &inputs) {
+	if let Ok(resolution) = merge::merge_path(
+		path,
+		base.as_deref(),
+		ours.as_deref(),
+		theirs.as_deref(),
+		csv_key,
+		&inputs,
+	) {
 		return Ok(resolution);
 	}
 	let store = store.capabilities.blob_store().await?;
-	for id in [base, ours, theirs].into_iter().flatten() {
+	for id in [base.as_deref(), ours.as_deref(), theirs.as_deref()]
+		.into_iter()
+		.flatten()
+	{
 		let digest = id
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
@@ -371,15 +665,14 @@ async fn resolve(
 		}
 		inputs.0.insert(id.to_owned(), content);
 	}
-	let [b, o, t] = [base, ours, theirs].map(|id| id.map(str::to_owned));
 	let key = csv_key.map(str::to_owned);
 	let path = path.to_owned();
 	tokio::task::spawn_blocking(move || {
 		merge::merge_path(
 			&path,
-			b.as_deref(),
-			o.as_deref(),
-			t.as_deref(),
+			base.as_deref(),
+			ours.as_deref(),
+			theirs.as_deref(),
 			key.as_deref(),
 			&inputs,
 		)

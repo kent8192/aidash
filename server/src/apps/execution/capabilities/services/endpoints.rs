@@ -7,22 +7,29 @@ use crate::{
 	federation::Federation,
 	registry::EntityRef,
 };
+use aidash_application::OutsideTx;
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(crate) async fn access(f: &Federation, actor: Actor) -> Result<Access> {
+async fn with_access<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<T> {
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Invalid(
 			"core file operations require a tenant subject credential".into(),
 		));
 	};
-	Access::begin(&f.store, &identity).await
+	Access::scoped(outside, &f.store, &identity, work).await
 }
 fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
 	Ok(serde_json::from_value(value)?)
 }
 pub(crate) async fn configure_agent(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: String,
@@ -33,61 +40,82 @@ pub(crate) async fn configure_agent(
 			"core file operations require a tenant subject credential".into(),
 		));
 	};
-	let mut access =
-		Access::begin_change(&f.store, &identity, &["agent.configure", "registry.create"]).await?;
-	let result = super::configuration::configure(&f.store, &mut access, id, input).await;
-	typed(access.finish(result).await?)
+	let value = Access::scoped_change(
+		outside,
+		&f.store,
+		&identity,
+		&["agent.configure", "registry.create"],
+		async |access| super::configuration::configure(&f.store, access, id, input).await,
+	)
+	.await?;
+	typed(value)
 }
-async fn run_access(f: &Federation, actor: Actor, id: Uuid) -> Result<(Access, Run)> {
-	let mut access = access(f, actor).await?;
-	// Bind the caller to the immutable execution grant before session constraints
-	// inspect its subject chain; the visibility checks still run afterward.
-	// Authority is checked before existence is disclosed: a missing run and a run
-	// outside the caller's immutable grant both answer with the same 403.
-	let unavailable = |error| match error {
-		Error::NotFound(_) => Error::Forbidden,
-		error => error,
-	};
-	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	execution::inherit_run_authority(&mut access, &run)
-		.await
-		.map_err(unavailable)?;
-	let run = access.run_for_action(id).await?;
-	let config = service::settings(&mut access, &run).await?;
-	if config.core_capabilities.enabled() {
-		sessions::initialize(&f.store, &mut access, &run, &config).await?;
-	}
-	Ok((access, run))
+async fn with_run_access<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access, Run) -> Result<T>,
+) -> Result<T> {
+	with_access(outside, f, actor, async |access| {
+		// Bind the caller to the immutable execution grant before session constraints
+		// inspect its subject chain; the visibility checks still run afterward.
+		// Authority is checked before existence is disclosed: a missing run and a run
+		// outside the caller's immutable grant both answer with the same 403.
+		let unavailable = |error| match error {
+			Error::NotFound(_) => Error::Forbidden,
+			error => error,
+		};
+		let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		execution::inherit_run_authority(access, &run)
+			.await
+			.map_err(unavailable)?;
+		let run = access.run_for_action(id).await?;
+		let config = service::settings(access, &run).await?;
+		if config.core_capabilities.enabled() {
+			sessions::initialize(&f.store, access, &run, &config).await?;
+		}
+		work(access, run).await
+	})
+	.await
 }
 
 // Status and Stop belong to the viewer's Run authority. They do not execute
 // tools or read the Run's Working Area under its original execution grant.
-async fn viewer_run_access(f: &Federation, actor: Actor, id: Uuid) -> Result<(Access, Run)> {
+async fn with_viewer_run_access<T>(
+	outside: &mut OutsideTx,
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access, Run) -> Result<T>,
+) -> Result<T> {
 	if matches!(&actor, Actor::DeploymentAdministrator) {
 		return Err(Error::NotFound("run unavailable".into()));
 	}
-	let mut access = access(f, actor).await?;
-	let run = access
-		.run_for_interaction(id)
-		.await
-		.map_err(|error| match error {
-			Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-				Error::NotFound("run unavailable".into())
-			}
-			error => error,
-		})?;
-	Ok((access, run))
+	with_access(outside, f, actor, async |access| {
+		let run = access
+			.run_for_interaction(id)
+			.await
+			.map_err(|error| match error {
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+					Error::NotFound("run unavailable".into())
+				}
+				error => error,
+			})?;
+		work(access, run).await
+	})
+	.await
 }
 
 pub(crate) async fn areas(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	QueryInput(page): QueryInput<AreaQuery>,
 ) -> Result<AreaPage> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
+	with_access(outside, &f, actor, async |access| {
 		let rows: Vec<Area> = {
 			let query_bind_1 = &access.identity.tenant;
 			let query_bind_2 = &access.identity.subject;
@@ -123,39 +151,51 @@ pub(crate) async fn areas(
 		};
 		let mut items = vec![];
 		for area in rows.into_iter().take(50) {
-			match sessions::authorize(&mut access, &area, "file.read").await {
+			match sessions::authorize(access, &area, "file.read").await {
 				Ok(()) => items.push(area),
 				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
 		Ok(AreaPage { items, next_cursor })
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
-pub(crate) async fn area_for_run(f: Federation, actor: Actor, id: Uuid) -> Result<Area> {
-	let (mut access, run) = run_access(&f, actor, id).await?;
-	let result = sessions::for_run(&mut access, &run).await;
-	access.finish(result).await
+pub(crate) async fn area_for_run(
+	outside: &mut OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<Area> {
+	with_run_access(outside, &f, actor, id, async |access, run| {
+		sessions::for_run(access, &run).await
+	})
+	.await
 }
 pub(crate) async fn file_read(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: ToolFileRead,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "file_read", json!(input)).await
+	dispatch(outside, f, actor, id, "file_read", json!(input)).await
 }
 pub(crate) async fn file_search(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: ToolFileSearch,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "file_search", json!(input)).await
+	dispatch(outside, f, actor, id, "file_search", json!(input)).await
 }
+/// The most rounds of outside work one file call runs: placing its Task Pod,
+/// then drawing a page or reading a saved tree.
+const OUTSIDE_ROUNDS: usize = 3;
+
 async fn dispatch(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -165,44 +205,54 @@ async fn dispatch(
 	use super::service::Invocation;
 	use crate::apps::execution::repositories::subnodes;
 
-	let (mut access, run) = run_access(&f, actor.clone(), id).await?;
 	let key = Uuid::new_v4().to_string();
 	let writes = !matches!(
 		name,
 		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
 	);
-	let result = async {
-		if writes {
-			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
-		}
-		service::invoke(&f.store, &mut access, &run, name, input.clone(), &key, None).await
-	}
-	.await;
-	let policy_revision = access.snapshot.revision;
-	let request = match access.finish(result).await? {
-		Invocation::Complete(output) => return Ok(*output),
-		Invocation::Page(plan) => {
-			let drawn = plan.execute(&f.store).await?;
-			let (mut access, run) = run_access(&f, actor, id).await?;
-			let result = async {
-				if access.snapshot.revision != policy_revision {
+	// Work the call runs outside its transaction (a page to draw, a Task Pod
+	// to place, a saved tree to read) is run here with the authority
+	// committed, then the call is made again under a fresh one, which must
+	// have the policy the first one had.
+	let mut admitted = None;
+	let mut drawn = None;
+	let mut rounds = 0;
+	let (policy_revision, metadata, request) = loop {
+		let (revision, metadata, invocation) =
+			with_run_access(outside, &f, actor.clone(), id, async |access, run| {
+				let revision = access.snapshot.revision;
+				if admitted.is_some_and(|admitted| admitted != revision) {
 					return Err(Error::Forbidden);
 				}
-				match service::invoke(&f.store, &mut access, &run, name, input, &key, Some(drawn))
-					.await?
-				{
-					Invocation::Complete(output) => Ok(*output),
-					_ => Err(Error::Conflict("FILE_CHANGED".into())),
+				if writes {
+					subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 				}
+				let invocation = service::invoke(
+					&f.store,
+					access,
+					&run,
+					name,
+					input.clone(),
+					&key,
+					drawn.take(),
+				)
+				.await?;
+				Ok((revision, run.metadata(), invocation))
+			})
+			.await?;
+		admitted = Some(revision);
+		match invocation {
+			Invocation::Complete(output) => return Ok(*output),
+			Invocation::Pod(request) => break (revision, metadata, request),
+			Invocation::Outside(work) if rounds < OUTSIDE_ROUNDS => {
+				rounds += 1;
+				drawn = Some(work.execute(&f.store, outside).await?);
 			}
-			.await;
-			return access.finish(result).await;
+			Invocation::Outside(_) => return Err(Error::Conflict("FILE_CHANGED".into())),
 		}
-		Invocation::Pod(request) => request,
 	};
-	let ran = request.execute(&run.metadata()).await;
-	let (mut access, run) = run_access(&f, actor, id).await?;
-	let result = async {
+	let ran = request.execute(outside, &metadata).await;
+	with_run_access(outside, &f, actor, id, async |access, run| {
 		if access.snapshot.revision != policy_revision {
 			return Err(
 				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
@@ -212,57 +262,63 @@ async fn dispatch(
 		if writes {
 			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 		}
-		let mut scope = crate::bootstrap::file_scope(Some(&f.store), &mut access, Some(&run));
+		let mut scope = crate::bootstrap::file_scope(Some(&f.store), access, Some(&run));
 		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
 		service::envelope(output)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn shell(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: Shell,
 ) -> Result<OperationResult> {
-	let value = dispatch(f, actor, id, "shell", json!(input)).await?;
+	let value = dispatch(outside, f, actor, id, "shell", json!(input)).await?;
 	Ok(serde_json::from_value(json!(value))?)
 }
 pub(crate) async fn apply_patch(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: Patch,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "apply_patch", json!(input)).await
+	dispatch(outside, f, actor, id, "apply_patch", json!(input)).await
 }
 pub(crate) async fn shell_poll(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: OperationInput,
 ) -> Result<OperationResult> {
-	let value = dispatch(f, actor, id, "shell_poll", json!(input)).await?;
+	let value = dispatch(outside, f, actor, id, "shell_poll", json!(input)).await?;
 	Ok(serde_json::from_value(json!(value))?)
 }
 pub(crate) async fn shell_cancel(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: OperationInput,
 ) -> Result<OperationResult> {
-	let value = dispatch(f, actor, id, "shell_cancel", json!(input)).await?;
+	let value = dispatch(outside, f, actor, id, "shell_cancel", json!(input)).await?;
 	Ok(serde_json::from_value(json!(value))?)
 }
-pub(crate) async fn session(f: Federation, actor: Actor, id: Uuid) -> Result<SessionStatus> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
-		let area = sessions::load(&mut access, id).await?;
-		sessions::status(&mut access, &area).await
-	}
-	.await;
-	access.finish(result).await
+pub(crate) async fn session(
+	outside: &mut OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<SessionStatus> {
+	with_access(outside, &f, actor, async |access| {
+		let area = sessions::load(access, id).await?;
+		sessions::status(access, &area).await
+	})
+	.await
 }
 /// The Run just admitted for `task` in this transaction.
 pub(crate) async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
@@ -319,81 +375,74 @@ async fn record_url_intents(
 	.await
 }
 
-pub(crate) async fn steer(f: Federation, actor: Actor, id: Uuid, input: Steer) -> Result<Steered> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
-		let area = sessions::load(&mut access, id).await?;
+pub(crate) async fn steer(
+	outside: &mut OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+	input: Steer,
+) -> Result<Steered> {
+	let (result, tenant) = with_access(outside, &f, actor, async |access| {
+		let area = sessions::load(access, id).await?;
 		let digest = crate::registry::digest(&json!(["steer", id, input]));
-		if let Some(result) = sessions::cached(&mut access, input.idempotency_key, &digest).await? {
-			return Ok((Some(serde_json::from_value::<Steered>(result)?), None));
-		}
-		if sessions::status(&mut access, &area).await?.active_run_id != Some(input.expected_run_id)
+		let (result, tenant) = if let Some(result) =
+			sessions::cached(access, input.idempotency_key, &digest).await?
 		{
-			return Err(Error::Conflict(
-				"ACTIVE_RUN_CHANGED: reload before steering".into(),
-			));
-		}
-		let run = access.run_for_interaction(input.expected_run_id).await?;
-		access
-			.require(&access.resource("run", run.id, json!({})), "run.message")
-			.await?;
-		access
-			.require(
-				&access.resource("thread", area.thread_id, json!({})),
-				"message.create",
+			(
+				serde_json::from_value::<Steered>(result)?,
+				access.identity.tenant.clone(),
 			)
-			.await?;
-		let limit = f.run_message_limit(&run).await?;
-		let sender = access.identity.subject.clone();
-		check_url_intents(&input.read_pages)?;
-		Ok((None, Some((run, sender, limit, digest))))
-	}
-	.await;
-	let (cached, ready) = match result {
-		Ok(result) => result,
-		Err(error) => return access.finish(Err(error)).await,
-	};
-	if let Some(cached) = cached {
-		return access.finish(Ok(cached)).await;
-	}
-	let (run, sender, limit, digest) = ready.expect("fresh steer input");
-	let tenant = access.identity.tenant.clone();
-	let mut access = access.into_native()?;
-	let result = async {
-		f.store
-			.accept_run_message_in(
+		} else {
+			if sessions::status(access, &area).await?.active_run_id != Some(input.expected_run_id) {
+				return Err(Error::Conflict(
+					"ACTIVE_RUN_CHANGED: reload before steering".into(),
+				));
+			}
+			let run = access.run_for_interaction(input.expected_run_id).await?;
+			let run_resource = access.resource("run", run.id, json!({}));
+			access.require(&run_resource, "run.message").await?;
+			let thread_resource = access.resource("thread", area.thread_id, json!({}));
+			access.require(&thread_resource, "message.create").await?;
+			let limit = f.run_message_limit(&run).await?;
+			let sender = access.identity.subject.clone();
+			check_url_intents(&input.read_pages)?;
+			let tenant = access.identity.tenant.clone();
+			let key = format!("steer:{}:{}", run.id, input.idempotency_key);
+			f.store
+				.accept_run_message_in(
+					access.tx.as_mut(),
+					run.id,
+					&sender,
+					&input.content,
+					&key,
+					limit,
+				)
+				.await?;
+			record_url_intents(
 				access.tx.as_mut(),
-				run.id,
+				&run,
+				Some(&key),
+				&input.read_pages,
 				&sender,
-				&input.content,
-				&format!("steer:{}:{}", run.id, input.idempotency_key),
-				limit,
 			)
 			.await?;
-		record_url_intents(
-			access.tx.as_mut(),
-			&run,
-			Some(&format!("steer:{}:{}", run.id, input.idempotency_key)),
-			&input.read_pages,
-			&sender,
-		)
-		.await?;
-		let result = Steered {
-			accepted_run_id: run.id,
+			let result = Steered {
+				accepted_run_id: run.id,
+			};
+			crate::apps::execution::capabilities::models::CoreRequest::remember(
+				access.tx.as_mut(),
+				&tenant,
+				&sender,
+				input.idempotency_key,
+				&digest,
+				json!(result),
+			)
+			.await?;
+			(result, tenant)
 		};
-		crate::apps::execution::capabilities::models::CoreRequest::remember(
-			access.tx.as_mut(),
-			&tenant,
-			&sender,
-			input.idempotency_key,
-			&digest,
-			json!(result),
-		)
-		.await?;
-		Ok(result)
-	}
-	.await;
-	let result = access.finish(result).await?;
+		Ok((result, tenant))
+	})
+	.await?;
 	let run = f
 		.store
 		.run(
@@ -409,18 +458,17 @@ pub(crate) async fn steer(f: Federation, actor: Actor, id: Uuid, input: Steer) -
 }
 
 pub(crate) async fn skill_import(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	input: crate::skill_import::ImportRequest,
 ) -> Result<super::skills::SkillAttachment> {
-	let mut access = access(&f, actor).await?;
-	access
-		.require(
-			&access.resource("skill_attachment", "import", json!({})),
-			"skill.import",
-		)
-		.await?;
-	access.finish(Ok(())).await?;
+	with_access(outside, &f, actor, async |access| {
+		let resource = access.resource("skill_attachment", "import", json!({}));
+		access.require(&resource, "skill.import").await?;
+		Ok(())
+	})
+	.await?;
 	let result = crate::skill_import::import(input).await?;
 	super::skills::imported(
 		result
@@ -429,28 +477,31 @@ pub(crate) async fn skill_import(
 	)
 }
 pub(crate) async fn skill_list(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::skills::SkillList,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "skill_list", json!(input)).await
+	dispatch(outside, f, actor, id, "skill_list", json!(input)).await
 }
 pub(crate) async fn skill_load(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::skills::SkillLoad,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "skill_load", json!(input)).await
+	dispatch(outside, f, actor, id, "skill_load", json!(input)).await
 }
 pub(crate) async fn skill_read(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::skills::SkillRead,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "skill_read", json!(input)).await
+	dispatch(outside, f, actor, id, "skill_read", json!(input)).await
 }
 
 /// Checks that `thread` is a live Thread the caller may read, holding
@@ -546,38 +597,41 @@ pub(crate) async fn start_root_execution(
 }
 
 pub(crate) async fn thread_run(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	target: (Uuid, String),
 	input: Enqueue,
 ) -> Result<Area> {
-	let mut access = access(&f, actor).await?;
-	let result = start_in_thread(&f, &mut access, target, input, None)
-		.await
-		.map(|(area, _)| area);
-	let result = access.finish(result).await?;
+	let result = with_access(outside, &f, actor, async |access| {
+		start_in_thread(&f, access, target, input, None)
+			.await
+			.map(|(area, _)| area)
+	})
+	.await?;
 	f.notify.notify_waiters();
 	Ok(result)
 }
 
 pub(crate) async fn outbound_get(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::approvals::Outbound,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "outbound_get", json!(input)).await
+	dispatch(outside, f, actor, id, "outbound_get", json!(input)).await
 }
 
 pub(crate) async fn outbound_history(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<OutboundPage> {
-	let (mut access, run) = run_access(&f, actor, id).await?;
-	let result = async {
-		sessions::context_authority(&mut access, &run).await?;
+	with_run_access(outside, &f, actor, id, async |access, run| {
+		sessions::context_authority(access, &run).await?;
 		let records: Vec<super::records::Record> = {
 			let query_bind_1 = &access.identity.tenant;
 			let query_bind_2 = &access.identity.subject;
@@ -609,15 +663,14 @@ pub(crate) async fn outbound_history(
 		let next_cursor = (records.len() == 51).then(|| records[49].id);
 		let mut items = vec![];
 		for record in records.into_iter().take(50) {
-			let mut item = super::approvals::view(&f.store, &mut access, &run, &record).await?;
+			let mut item = super::approvals::view(&f.store, access, &run, &record).await?;
 			item["url"] = record.data["url"].clone();
 			item["final_url"] = record.data["final_url"].clone();
 			items.push(serde_json::from_value(item)?);
 		}
 		Ok(OutboundPage { items, next_cursor })
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 /// Approval records that end with their Run, so a pending one whose Run has
 /// ended is closed rather than left to be decided.
@@ -632,12 +685,12 @@ const APPROVAL_PAGE: usize = 50;
 /// mostly invisible rows costs.
 const APPROVAL_SCAN: usize = 10 * APPROVAL_PAGE;
 pub(crate) async fn approval_list(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	QueryInput(query): QueryInput<ApprovalQuery>,
 ) -> Result<ApprovalPage> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
+	let value = with_access(outside, &f, actor, async |access| {
 		let subject = access.identity.subject.clone();
 		// Only a requester or a `capability_approver` can be an Eligible
 		// approver of anything (ADR 0135), so anyone else is shown only their
@@ -735,7 +788,7 @@ pub(crate) async fn approval_list(
 			for (index, row) in rows.into_iter().enumerate() {
 				cursor = row.id;
 				scanned += 1;
-				let reader = super::approvals::reader(&mut access, &row).await?;
+				let reader = super::approvals::reader(access, &row).await?;
 				// An inbox lists only what the reader may decide, or revoke as an
 				// approver; otherwise their own requests are listed too.
 				let listed = match query.role {
@@ -743,9 +796,7 @@ pub(crate) async fn approval_list(
 					None => reader.visible,
 				};
 				if listed {
-					items.push(
-						approval_card(&f, &mut access, &subject, &row, reader, &ended).await?,
-					);
+					items.push(approval_card(&f, access, &subject, &row, reader, &ended).await?);
 				}
 				let rest = more || index + 1 < count;
 				if items.len() == APPROVAL_PAGE || (scanned >= APPROVAL_SCAN && rest) {
@@ -758,9 +809,9 @@ pub(crate) async fn approval_list(
 			}
 		}
 		Ok(json!({"items": items, "next_cursor": next_cursor}))
-	}
-	.await;
-	typed(access.finish(result).await?)
+	})
+	.await?;
+	typed(value)
 }
 /// One approval card as `subject` may see it.
 async fn approval_card(
@@ -835,14 +886,16 @@ async fn approval_card(
 	}))
 }
 pub(crate) async fn approval_decide(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::approvals::ApprovalDecision,
 ) -> Result<ApprovalDecided> {
-	let mut access = access(&f, actor).await?;
-	let result = super::approvals::decide(&f.store, &mut access, id, input).await;
-	let (value, external_agent_wait) = access.finish(result).await?;
+	let (value, external_agent_wait) = with_access(outside, &f, actor, async |access| {
+		super::approvals::decide(&f.store, access, id, input).await
+	})
+	.await?;
 	if let Some(wait) = external_agent_wait {
 		wait.record();
 	}
@@ -850,96 +903,110 @@ pub(crate) async fn approval_decide(
 	typed(value)
 }
 pub(crate) async fn approval_revoke(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::approvals::Revoke,
 ) -> Result<Revoked> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
-		let kind = super::approvals::revocable_kind(&mut access, id).await?;
-		super::approvals::revoke(&mut access, id, kind, input).await
-	}
-	.await;
-	typed(access.finish(result).await?)
+	let value = with_access(outside, &f, actor, async |access| {
+		let kind = super::approvals::revocable_kind(access, id).await?;
+		super::approvals::revoke(access, id, kind, input).await
+	})
+	.await?;
+	typed(value)
 }
 pub(crate) async fn grant_revoke(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::approvals::Revoke,
 ) -> Result<Revoked> {
-	let mut access = access(&f, actor).await?;
-	let result = super::approvals::revoke(&mut access, id, "grant", input).await;
-	typed(access.finish(result).await?)
+	let value = with_access(outside, &f, actor, async |access| {
+		super::approvals::revoke(access, id, "grant", input).await
+	})
+	.await?;
+	typed(value)
 }
 
 pub(crate) async fn python(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::python::Python,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "code_interpreter", json!(input)).await
+	dispatch(outside, f, actor, id, "code_interpreter", json!(input)).await
 }
 pub(crate) async fn python_poll(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: OperationInput,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "python_poll", json!(input)).await
+	dispatch(outside, f, actor, id, "python_poll", json!(input)).await
 }
 pub(crate) async fn python_cancel(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: OperationInput,
 ) -> Result<Envelope> {
-	dispatch(f, actor, id, "python_cancel", json!(input)).await
+	dispatch(outside, f, actor, id, "python_cancel", json!(input)).await
 }
 
 /// Make a finished upload a Reference file (ADR 0168). An upload whose last
 /// PATCH could not assemble it is assembled here first.
 pub(crate) async fn reference_create(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	input: super::references::FromUpload,
 ) -> Result<super::references::Added> {
 	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
-	let mut access = access(&f, actor).await?;
-	let result = super::references::from_upload(&f.store, &mut access, input).await;
-	access.finish(result).await
+	with_access(outside, &f, actor, async |access| {
+		super::references::from_upload(&f.store, access, input).await
+	})
+	.await
 }
 pub(crate) async fn reference_inspect(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 ) -> Result<super::references::Reference> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::inspect(&mut access, id).await;
-	access.finish(result).await
+	with_access(outside, &f, actor, async |access| {
+		super::references::inspect(access, id).await
+	})
+	.await
 }
 
 pub(crate) async fn reference_revocation(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 ) -> Result<ReferenceRevocation> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::revocation(&mut access, id).await;
-	access.finish(result).await
+	with_access(outside, &f, actor, async |access| {
+		super::references::revocation(access, id).await
+	})
+	.await
 }
 
 pub(crate) async fn reference_revoke(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	input: ExpectedRevision,
 ) -> Result<ReferenceRevoked> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::revoke(&mut access, id, input.expected_revision).await;
-	access.finish(result).await?;
+	with_access(outside, &f, actor, async |access| {
+		super::references::revoke(access, id, input.expected_revision).await
+	})
+	.await?;
 	typed(json!({"reference_id":id,"status":"revoked"}))
 }
 
@@ -960,32 +1027,30 @@ async fn download(
 	})
 }
 pub(crate) async fn reference_download(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	QueryInput(input): QueryInput<Offset>,
 ) -> Result<DownloadChunk> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
-		let reference = super::references::get(&mut access, id, "reference.read").await?;
+	with_access(outside, &f, actor, async |access| {
+		let reference = super::references::get(access, id, "reference.read").await?;
 		let file = serde_json::from_value(reference.data["original"].clone())
 			.map_err(|_| Error::Conflict("REFERENCE_NOT_READY".into()))?;
-		download(&f.store, &mut access, file, input.offset.unwrap_or(0)).await
-	}
-	.await;
-	access.finish(result).await
+		download(&f.store, access, file, input.offset.unwrap_or(0)).await
+	})
+	.await
 }
 pub(crate) async fn command_output_download(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	(run_id, operation_id, file_id): (Uuid, Uuid, Uuid),
 	QueryInput(input): QueryInput<Offset>,
 ) -> Result<DownloadChunk> {
-	let (mut access, run) = run_access(&f, actor, run_id).await?;
-	let result = async {
+	with_run_access(outside, &f, actor, run_id, async |access, run| {
 		let operation =
-			crate::apps::execution::repositories::operations::get(&mut access, operation_id)
-				.await?;
+			crate::apps::execution::repositories::operations::get(access, operation_id).await?;
 		if operation.run_id != run.id
 			|| operation.principal != access.identity.subject
 			|| !matches!(
@@ -1012,38 +1077,37 @@ pub(crate) async fn command_output_download(
 			.into_iter()
 			.find(|entry| entry.file_id == file_id)
 			.ok_or_else(|| Error::NotFound("command output unavailable".into()))?;
-		download(&f.store, &mut access, entry, input.offset.unwrap_or(0)).await
-	}
-	.await;
-	access.finish(result).await
+		download(&f.store, access, entry, input.offset.unwrap_or(0)).await
+	})
+	.await
 }
 
 pub(crate) async fn operation_history(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<OperationPage> {
-	let (mut access, run) = run_access(&f, actor, id).await?;
-	let result=async {
-        let area=sessions::for_run(&mut access,&run).await?;
+	let value = with_run_access(outside, &f, actor, id, async |access, run| {
+        let area=sessions::for_run(access,&run).await?;
         let rows:Vec<(Uuid,String,String)>={ let query_bind_1 = run.id; let query_bind_2 = area.id; let query_bind_3 = page.cursor.unwrap_or(Uuid::nil()); crate::database::native::query_as(&reinhardt::query::Query::select().columns(["id","kind","state"].map(Alias::new)).from(Alias::new("core_operations"))
             .and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(query_bind_1.to_owned())))
             .and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(query_bind_2.to_owned())))
             .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned()))).order_by(Alias::new("id"),Order::Asc).limit(33).to_string(PostgresQueryBuilder)).columns(&["id", "kind", "state"]).fetch_all(&mut **access.tx).await? };
         let cursor=if rows.len()==33 {Some(rows[31].0)}else{None};
         Ok(json!({"items":rows.into_iter().take(32).map(|(id,kind,status)|json!({"operation_id":id,"kind":kind,"status":status})).collect::<Vec<_>>(),"next_cursor":cursor}))
-    }.await;
-	typed(access.finish(result).await?)
+    }).await?;
+	typed(value)
 }
 
 pub(crate) async fn reference_list(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<ReferencePage> {
-	let mut access = access(&f, actor).await?;
-	let result = async {
+	with_access(outside, &f, actor, async |access| {
 		let ids: Vec<Uuid> = {
 			let query_bind_1 = &access.identity.tenant;
 			let query_bind_2 = &access.identity.subject;
@@ -1074,27 +1138,28 @@ pub(crate) async fn reference_list(
 		let next_cursor = if ids.len() == 51 { Some(ids[49]) } else { None };
 		let mut items = vec![];
 		for id in ids.into_iter().take(50) {
-			match super::references::inspect(&mut access, id).await {
+			match super::references::inspect(access, id).await {
 				Ok(v) => items.push(v),
 				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(e) => return Err(e),
 			}
 		}
 		Ok(ReferencePage { items, next_cursor })
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn thread_delete(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	thread: Uuid,
 	input: super::thread_lifecycle::DeleteThread,
 ) -> Result<DeletedThread> {
-	let mut access = access(&f, actor).await?;
-	let result = super::thread_lifecycle::delete(&f.store, &mut access, thread, input).await;
-	let result = access.finish(result).await?;
+	let result = with_access(outside, &f, actor, async |access| {
+		super::thread_lifecycle::delete(&f.store, access, thread, input).await
+	})
+	.await?;
 	f.notify.notify_waiters();
 	typed(result)
 }
@@ -1138,28 +1203,30 @@ pub(crate) fn preview_availability(f: &Federation) -> aidash_application::previe
 
 /// The Run's Live preview, or `None` when it has never started one.
 pub(crate) async fn live_preview(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
 ) -> Result<crate::apps::execution::capabilities::serializers::previews::LivePreviewStatus> {
 	use crate::apps::execution::capabilities::serializers::previews::LivePreviewStatus;
-	let (mut access, run) = viewer_run_access(&f, actor.clone(), id).await?;
 	let domain = f.config.preview.as_ref().map(|p| p.domain.clone());
-	let result = crate::apps::execution::repositories::live_previews::status(
-		&f.store,
-		&mut access,
-		&run,
-		domain,
-	)
-	.await;
-	let status = access.finish(result).await?;
-	let may_stop = may_stop(&f, &actor, &run, id).await?;
+	let (status, run) =
+		with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
+			let status = crate::apps::execution::repositories::live_previews::status(
+				&f.store, access, &run, domain,
+			)
+			.await?;
+			Ok((status, run))
+		})
+		.await?;
+	let may_stop = may_stop(outside, &f, &actor, &run, id).await?;
 	Ok(LivePreviewStatus::of(status, may_stop))
 }
 
 /// The viewer may stop a Live preview when they requested the Run or may
 /// cancel it; viewing alone does not allow it (ADR 0070).
 async fn may_stop(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	actor: &Actor,
 	run: &crate::domain::Run,
@@ -1180,6 +1247,7 @@ async fn may_stop(
 	}
 	match aidash_application::authorization::runs::authorize_run(
 		&crate::bootstrap::run_control_repository(f, &identity),
+		outside,
 		id,
 	)
 	.await
@@ -1197,6 +1265,7 @@ async fn may_stop(
 /// Stop the Run's Live preview. Its requester and whoever may cancel the Run
 /// may stop it; viewing alone does not allow it (ADR 0070).
 pub(crate) async fn live_preview_stop(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -1205,8 +1274,11 @@ pub(crate) async fn live_preview_stop(
 	use crate::apps::execution::repositories::live_previews as previews;
 	use aidash_domain::preview::live::StopReason;
 	let domain = f.config.preview.as_ref().map(|p| p.domain.clone());
-	let (mut access, run) = viewer_run_access(&f, actor.clone(), id).await?;
-	let identity = access.identity.clone();
+	let (identity, run) =
+		with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
+			Ok((access.identity.clone(), run))
+		})
+		.await?;
 	let requester = aidash_application::authorization::execution::grant(
 		&crate::bootstrap::execution_grants(&f.store),
 		&run.metadata(),
@@ -1216,75 +1288,84 @@ pub(crate) async fn live_preview_stop(
 	if !requester {
 		aidash_application::authorization::runs::authorize_run(
 			&crate::bootstrap::run_control_repository(&f, &identity),
+			outside,
 			id,
 		)
 		.await?;
 	}
-	let status = previews::status(&f.store, &mut access, &run, domain.clone()).await;
-	let status = access.finish(status).await?;
+	let status = with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
+		previews::status(&f.store, access, &run, domain.clone()).await
+	})
+	.await?;
 	let Some(status) = status else {
 		return Ok(LivePreviewStatus::of(None, false));
 	};
 	if status.state.is_stopped() {
 		return Ok(LivePreviewStatus::of(Some(status), false));
 	}
-	let stopped = {
-		let (mut access, run) = viewer_run_access(&f, actor.clone(), id).await?;
-		let result = previews::request_stop(
+	let stopped = with_viewer_run_access(outside, &f, actor.clone(), id, async |access, run| {
+		previews::request_stop(
 			&f.store,
-			&mut access,
+			access,
 			&run,
 			domain.clone(),
 			status.id,
 			StopReason::Stopped,
 		)
-		.await;
-		access.finish(result).await?
-	};
-	if previews::terminate(&f.store, &stopped)
+		.await
+	})
+	.await?;
+	if previews::terminate(outside, &f.store, &stopped)
 		.await
 		.unwrap_or(false)
 	{
-		let (mut access, run) = viewer_run_access(&f, actor, id).await?;
-		let result = previews::settle(&f.store, &mut access, &run, domain, stopped.id).await;
-		access.finish(result).await?;
+		with_viewer_run_access(outside, &f, actor, id, async |access, run| {
+			previews::settle(&f.store, access, &run, domain, stopped.id).await
+		})
+		.await?;
 	}
-	let (mut access, run) = viewer_run_access(&f, Actor::Subject(identity), id).await?;
-	let result = previews::status(&f.store, &mut access, &run, None).await;
-	access
-		.finish(result)
-		.await
-		.map(|status| LivePreviewStatus::of(status, false))
+	with_viewer_run_access(
+		outside,
+		&f,
+		Actor::Subject(identity),
+		id,
+		async |access, run| previews::status(&f.store, access, &run, None).await,
+	)
+	.await
+	.map(|status| LivePreviewStatus::of(status, false))
 }
 
 /// Issue a one-time ticket for a Run's Live preview under the same authority as
 /// downloading that Working Area's files.
 pub(crate) async fn preview_live_ticket(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	input: crate::apps::execution::capabilities::serializers::previews::LivePreviewTicketInput,
 	origin: String,
 ) -> Result<aidash_application::preview::Issued> {
-	let mut access = access(&f, actor).await?;
 	let preview = f.config.preview.as_ref();
-	let result = {
+	with_access(outside, &f, actor, async |access| {
 		let mut scope = crate::apps::execution::repositories::previews::Scope {
-			access: &mut access,
+			access,
 			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
 			peer: None,
 		};
-		aidash_application::preview::issue_live(&mut scope, input.live_preview_id).await
-	};
-	access.finish(result.map_err(Into::into)).await
+		aidash_application::preview::issue_live(&mut scope, input.live_preview_id)
+			.await
+			.map_err(Into::into)
+	})
+	.await
 }
 
 /// Issue a one-time ticket for the Agent Browser's screen of one open Browser
 /// Handover. Only the person at the root of the Run's chain gets one, while the
 /// request is unanswered and before its deadline (ADR 0163).
 pub(crate) async fn handover_ticket(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	request: Uuid,
@@ -1298,44 +1379,49 @@ pub(crate) async fn handover_ticket(
 		.unwrap_or(aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT);
 	// First decide who may open the screen, then ask the Runner for the Pod's
 	// current address outside any transaction, then record the screen.
-	let screen = {
-		let mut access = access(&f, actor.clone()).await?;
+	let screen = with_access(outside, &f, actor.clone(), async |access| {
 		let mut scope = Scope {
-			access: &mut access,
+			access,
 			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
 			peer: None,
 		};
-		let result = scope.check_handover(request).await;
-		access.finish(result).await?
-	};
+		scope.check_handover(request).await
+	})
+	.await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
 	let address = runner
-		.browser_address(&screen.scratch_space_id.to_string(), &screen.run_id)
+		.browser_address(
+			outside,
+			&screen.scratch_space_id.to_string(),
+			&screen.run_id,
+		)
 		.await
 		.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
 	let pod_host = usable_pod_address(&address)
 		.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
 		.to_string();
-	let mut access = access(&f, actor).await?;
-	let result = {
+	with_access(outside, &f, actor, async |access| {
 		let mut scope = Scope {
-			access: &mut access,
+			access,
 			store: &f.store,
 			domain: preview.map(|preview| preview.domain.as_str()),
 			public_port: preview.and_then(|preview| preview.public_port),
 			origin: &origin,
 			peer: None,
 		};
-		aidash_application::preview::issue_handover(&mut scope, request, port, &pod_host).await
-	};
-	access.finish(result.map_err(Into::into)).await
+		aidash_application::preview::issue_handover(&mut scope, request, port, &pod_host)
+			.await
+			.map_err(Into::into)
+	})
+	.await
 }
 
 /// A Tenant's stored Live preview limits and the Deployment's ceilings.
 pub(crate) async fn preview_limits(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	tenant: String,
@@ -1349,29 +1435,32 @@ pub(crate) async fn preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
-	let mut tx = f
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+	let policy = f.store.pool.dashboard_policy();
+	let result = f
 		.store
 		.pool
-		.begin(&aidash_application::tenancy::TenancyScope::tenant(&tenant)?)
-		.await?;
-	let policy = f.store.pool.dashboard_policy();
-	actions
-		.require(
-			&mut *tx,
-			policy.as_ref(),
-			&tenant,
-			TEST_LIMITS_UPDATE,
-			COLLECTION,
-		)
-		.await?;
-	let stored = CorePreviewLimits::objects()
-		.filter(CorePreviewLimits::field_tenant().eq(&tenant))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
+		.scoped_with(outside, &scope, async |tx| {
+			actions
+				.require(
+					&mut **tx,
+					policy.as_ref(),
+					&tenant,
+					TEST_LIMITS_UPDATE,
+					COLLECTION,
+				)
+				.await?;
+			let stored = CorePreviewLimits::objects()
+				.filter(CorePreviewLimits::field_tenant().eq(&tenant))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop();
+			Ok(stored)
+		})
+		.await;
 	actions.record_denial(&f.store.pool).await?;
-	tx.commit().await?;
+	let stored = result?;
 	let ceilings = f.store.preview_limits.clone();
 	let ceiling_background_maximum_seconds = f.store.capabilities.0.background_maximum_seconds;
 	let background_maximum_seconds = stored
@@ -1398,6 +1487,7 @@ pub(crate) async fn preview_limits(
 
 /// Lower a Tenant's Live preview limits within the Deployment's ceilings.
 pub(crate) async fn set_preview_limits(
+	outside: &mut OutsideTx,
 	f: Federation,
 	actor: Actor,
 	input: crate::apps::execution::capabilities::serializers::previews::PreviewLimitInput,
@@ -1429,74 +1519,85 @@ pub(crate) async fn set_preview_limits(
 		actor,
 		f.config.deployment.to_string(),
 	);
-	let mut tx = f
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&input.tenant)?;
+	let policy = f.store.pool.dashboard_policy();
+	let result = f
 		.store
 		.pool
-		.begin(&aidash_application::tenancy::TenancyScope::tenant(
-			&input.tenant,
-		)?)
-		.await?;
-	let policy = f.store.pool.dashboard_policy();
-	actions
-		.require(
-			&mut *tx,
-			policy.as_ref(),
-			&input.tenant,
-			TEST_LIMITS_UPDATE,
-			COLLECTION,
-		)
-		.await?;
-	let stored = CorePreviewLimits::objects()
-		.filter(CorePreviewLimits::field_tenant().eq(&input.tenant))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
-	if stored
-		.as_ref()
-		.is_some_and(|row| row.revision != input.expected_revision)
-	{
-		return Err(Error::Conflict("PREVIEW_LIMITS_REVISION_CHANGED".into()));
-	}
-	let background_override = input
-		.background_maximum_seconds
-		.map(|seconds| seconds as i64)
-		.or_else(|| {
-			stored
+		.scoped_with(outside, &scope, async |tx| {
+			actions
+				.require(
+					&mut **tx,
+					policy.as_ref(),
+					&input.tenant,
+					TEST_LIMITS_UPDATE,
+					COLLECTION,
+				)
+				.await?;
+			use reinhardt::query::{ColumnRef, ExprTrait as _, Query};
+			let mut query = Query::select();
+			query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(CorePreviewLimits::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(input.tenant.clone())));
+			let stored = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::CorePreviewLimits,
+				vec![crate::database::lock_order::LockKey::Text(
+					input.tenant.clone(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| {
+				serde_json::from_value::<CorePreviewLimits>(
+					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+				)
+				.map_err(Error::from)
+			})
+			.transpose()?;
+			if stored
 				.as_ref()
-				.and_then(|row| row.background_maximum_seconds)
-		});
-	let revision = stored.as_ref().map_or(1, |row| row.revision + 1);
-	if stored.is_some() {
-		let row = CorePreviewLimits::build()
-			.tenant(input.tenant.clone())
-			.background_maximum_seconds(background_override)
-			.idle_seconds(limits.idle_seconds)
-			.absolute_seconds(limits.absolute_seconds)
-			.revision(revision)
-			.updated_at(chrono::Utc::now())
-			.finish();
-		CorePreviewLimits::objects()
-			.save_with_executor(&mut *tx, &row)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-	} else {
-		let row = CorePreviewLimits::build()
-			.tenant(input.tenant.clone())
-			.background_maximum_seconds(background_override)
-			.idle_seconds(limits.idle_seconds)
-			.absolute_seconds(limits.absolute_seconds)
-			.revision(revision)
-			.updated_at(chrono::Utc::now())
-			.finish();
-		CorePreviewLimits::objects()
-			.insert_with_executor(&mut *tx, &row)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-	}
+				.is_some_and(|row| row.revision != input.expected_revision)
+			{
+				return Err(Error::Conflict("PREVIEW_LIMITS_REVISION_CHANGED".into()));
+			}
+			let background_override = input
+				.background_maximum_seconds
+				.map(|seconds| seconds as i64)
+				.or_else(|| {
+					stored
+						.as_ref()
+						.and_then(|row| row.background_maximum_seconds)
+				});
+			let revision = stored.as_ref().map_or(1, |row| row.revision + 1);
+			let row = CorePreviewLimits::build()
+				.tenant(input.tenant.clone())
+				.background_maximum_seconds(background_override)
+				.idle_seconds(limits.idle_seconds)
+				.absolute_seconds(limits.absolute_seconds)
+				.revision(revision)
+				.updated_at(chrono::Utc::now())
+				.finish();
+			if stored.is_some() {
+				CorePreviewLimits::objects()
+					.save_with_executor(&mut **tx, &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			} else {
+				CorePreviewLimits::objects()
+					.insert_with_executor(&mut **tx, &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			Ok((background_override, revision))
+		})
+		.await;
 	actions.record_denial(&f.store.pool).await?;
-	tx.commit().await?;
+	let (background_override, revision) = result?;
 	Ok(TenantPreviewLimits {
 		background_maximum_seconds: background_override
 			.and_then(|seconds| u64::try_from(seconds).ok())

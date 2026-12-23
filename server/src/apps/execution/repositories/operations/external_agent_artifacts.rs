@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn retain(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	pod: &PodContext,
 	run: Uuid,
@@ -44,13 +46,22 @@ pub(super) async fn retain(
 	// same paths again.
 	let mut spool = tokio::fs::File::from_std(tempfile::tempfile().map_err(io_error)?);
 	for file in files {
-		download(runner, job, file, &mut spool).await?;
+		download(outside, runner, job, file, &mut spool).await?;
 	}
 	spool.rewind().await.map_err(io_error)?;
 	let mut retained = Vec::with_capacity(files.len());
 	for (file, path) in files.iter().zip(destinations) {
 		let bytes = (&mut spool).take(file.size);
-		scratch::write_stream(pod, &run.to_string(), &path, bytes, file.size, None).await?;
+		scratch::write_stream(
+			outside,
+			pod,
+			&run.to_string(),
+			&path,
+			bytes,
+			file.size,
+			None,
+		)
+		.await?;
 		retained.push(json!({"path":path,"digest":file.digest,"size":file.size}));
 	}
 	Ok(json!(retained))
@@ -120,6 +131,7 @@ fn collision(path: &str) -> Error {
 }
 
 async fn download(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	job: Uuid,
 	file: &TransferFile,
@@ -129,7 +141,7 @@ async fn download(
 	let mut offset = 0;
 	while offset < file.size {
 		let path = format!("{JOBS_PATH}/{job}/artifacts/{}?offset={offset}", file.id);
-		let chunk = runner.request("GET", &path, None).await?;
+		let chunk = runner.request(outside, "GET", &path, None).await?;
 		let bytes = STANDARD
 			.decode(chunk["data"].as_str().ok_or_else(integrity)?)
 			.map_err(|_| integrity())?;

@@ -1,28 +1,64 @@
 //! Inspection discloses persisted diagnostics only after the current Run visibility decision.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::authorization::run_details::{
 		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
 	},
 };
 use aidash_domain::RunInspection;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub async fn inspect(
 	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
 	id: Uuid,
 	page: InspectionPage,
 ) -> Result<RunDetails> {
-	let mut scope = repository.begin().await?;
-	let result = inspect_in(scope.as_mut(), id, page).await;
-	scope.finish(result).await
+	let slot = Arc::new(Mutex::new(None::<RunDetails>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let details = inspect_in(scope, id, page).await?;
+					*slot_for_work.lock().expect("run details slot") = Some(details);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run details slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run details scope lost its result".into()))
 }
 /// The same visibility decision as [`inspect`], without reading the Run's
 /// persisted diagnostics. A missing or invisible Run is `Forbidden`.
-pub async fn visible(repository: &dyn RunDetailsRepository, id: Uuid) -> Result<RunInspection> {
-	let mut scope = repository.begin().await?;
-	let result = visible_in(scope.as_mut(), id).await;
-	scope.finish_visible(result).await
+pub async fn visible(
+	repository: &dyn RunDetailsRepository,
+	outside: &mut OutsideTx,
+	id: Uuid,
+) -> Result<RunInspection> {
+	let slot = Arc::new(Mutex::new(None::<RunInspection>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					let run = visible_in(scope, id).await?;
+					*slot_for_work.lock().expect("run visibility slot") = Some(run);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("run visibility slot")
+		.take()
+		.ok_or_else(|| Error::Internal("run visibility scope lost its run".into()))
 }
 pub async fn visible_in(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspection> {
 	let run = in_thread(scope, id).await?;

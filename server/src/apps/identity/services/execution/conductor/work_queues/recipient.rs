@@ -13,14 +13,19 @@ pub(super) enum Recipient<'a> {
 }
 
 impl<'a> Recipient<'a> {
-	pub(super) async fn bind(
+	pub(super) async fn bind(self, store: &Store, run: &Run) -> Result<Option<BorrowedAccess<'a>>> {
+		self.bind_with_threads(store, run, &BTreeSet::new()).await
+	}
+
+	pub(super) async fn bind_with_threads(
 		mut self,
 		store: &Store,
 		run: &Run,
+		proof_threads: &BTreeSet<Uuid>,
 	) -> Result<Option<BorrowedAccess<'a>>> {
 		let tx = match &mut self {
 			Self::Proof(tx) => &mut **tx,
-			Self::Recheck(owner, _) => owner.tx.try_native_mut()?,
+			Self::Recheck(owner, _) => owner.tx.native_mut(),
 		};
 		let Some(grant) = Grant::lookup(&mut **tx, run.id).await? else {
 			return Ok(None);
@@ -38,7 +43,7 @@ impl<'a> Recipient<'a> {
 		// Take the loan before any online checks. A cancelled future must
 		// restore the executor and prevent the owner from committing a prefix.
 		let snapshot = Authorization::load(tx, &identity.tenant).await?;
-		let (mut reader, retire) = match self {
+		let (mut reader, retire, same_credential) = match self {
 			Self::Proof(tx) => {
 				let mut reader = Access::borrow(
 					tx,
@@ -48,10 +53,17 @@ impl<'a> Recipient<'a> {
 					snapshot,
 				);
 				reader.audit = false;
-				(reader, None)
+				(reader, None, false)
 			}
 			Self::Recheck(owner, retire) => {
-				(owner.borrow_recipient(&identity, snapshot)?, Some(retire))
+				let same_credential = owner.identity.credential_id == identity.credential_id
+					&& owner.identity.tenant == identity.tenant
+					&& owner.identity.subject == identity.subject;
+				(
+					owner.borrow_recipient(&identity, snapshot)?,
+					Some(retire),
+					same_credential,
+				)
 			}
 		};
 		let bound: Result<()> = async {
@@ -62,9 +74,25 @@ impl<'a> Recipient<'a> {
 				}
 				return Err(Error::Forbidden);
 			}
-			identity
-				.lock_under_policy(&mut access.tx, &access.snapshot)
+			if same_credential {
+				identity
+					.recheck_same_credential(&mut access.tx, &access.snapshot)
+					.await?;
+			} else {
+				identity
+					.lock_under_policy(&mut access.tx, &access.snapshot)
+					.await?;
+			}
+			// Pre-lock proof source Threads in ascending UUID order after
+			// AuthorizationBundles (140) and AuthorizationCredentials (520) and
+			// before bind_worker locks AuthorizationThreads(run.thread_id) (ADR 0256).
+			if !proof_threads.is_empty() {
+				super::deliveries::lock_authorization_threads(
+					&mut **access.tx,
+					proof_threads.clone(),
+				)
 				.await?;
+			}
 			// Re-read the grant under SHARE NOWAIT, validate the saved online
 			// origin, then check thread.read with the recipient's subject chain.
 			bind_worker(&mut QueueGrantScope { access }, &metadata, &initial, false).await?;

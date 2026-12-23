@@ -18,7 +18,10 @@ use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	capabilities::multipart::{self, AppendRefusal, Metadata, SNIFF_BYTES, Span},
-	ports::{blob_store::BlobStore, uploads::UploadedFile},
+	ports::{
+		blob_store::{BlobStore, FencedBlobs as _, StorageGeneration},
+		uploads::UploadedFile,
+	},
 };
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{Expr, ExprTrait};
@@ -446,18 +449,26 @@ fn start(store: &Store, tenant: &str, id: Uuid) -> Result<Waiting> {
 	let (done, waiting) = tokio::sync::watch::channel(None);
 	running.insert(id, (tenant.to_owned(), waiting.clone()));
 	drop(running);
+	// Owned by the task's closure from here, so a task that is refused or
+	// aborted before it starts leaves no entry behind for later requests.
+	let registered = Registered(id);
 	let store = store.clone();
 	let tenant = tenant.to_owned();
-	tokio::spawn(async move {
-		let _registered = Registered(id);
-		let outcome = assemble_until_done(store, tenant, id)
-			.await
-			.map_err(|error| {
-				tracing::warn!(%id, %error, "an upload's assembly will be tried again");
-				Refusal::from(&error)
-			});
-		let _ = done.send(Some(std::sync::Arc::new(outcome)));
-	});
+	let _ = crate::database::provider_io::spawn_detached_root_under(
+		store.run_drains.service_slot("upload_assembly"),
+		move |outside| {
+			Box::pin(async move {
+				let _registered = registered;
+				let outcome = assemble_until_done(outside, store, tenant, id)
+					.await
+					.map_err(|error| {
+						tracing::warn!(%id, %error, "an upload's assembly will be tried again");
+						Refusal::from(&error)
+					});
+				let _ = done.send(Some(std::sync::Arc::new(outcome)));
+			})
+		},
+	);
 	Ok(waiting)
 }
 
@@ -515,70 +526,98 @@ async fn credit(
 
 /// Serialize each short decision with Tenant deletion on the upload
 /// database. No user credentials are delegated to the maintenance task.
-async fn assembly_transaction(
+async fn with_assembly_transaction<T>(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
-) -> Result<crate::database::native::Transaction> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	crate::apps::identity::models::AuthorizationBundle::lock_snapshot(tx.as_mut(), tenant, false)
-		.await?;
-	Ok(tx)
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
+) -> Result<T> {
+	store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+				tx.as_mut(),
+				tenant,
+				false,
+			)
+			.await?;
+			work(tx).await
+		})
+		.await
 }
 
 /// A fully received upload is durable work, independent of the request.
 /// Admission leaves its original parts in place across a replica failure.
-async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
-	let mut tx = assembly_transaction(store, tenant).await?;
-	if !db::assembly_turn(tx.as_mut(), tenant).await? {
-		tx.rollback().await?;
-		return Ok(Step::Busy);
+async fn assemble_once(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Step> {
+	#[allow(clippy::large_enum_variant)]
+	enum Admission {
+		Done(Step),
+		Reserved {
+			row: Row,
+			parts: Vec<db::Part>,
+			hold: Reservation,
+		},
 	}
-	let Some(row) = db::assembling(tx.as_mut(), tenant, id).await? else {
-		let exists = db::peek(tx.as_mut(), tenant, None, id).await?;
-		tx.rollback().await?;
-		return Ok(match exists {
-			Some(row) if row.expires_at > Utc::now() => Step::Busy,
-			_ => Step::Gone,
-		});
-	};
-	if row.expires_at <= Utc::now() {
-		tx.rollback().await?;
-		return Ok(Step::Gone);
-	}
-	if row.digest.is_some() || row.claim.is_some() {
-		tx.rollback().await?;
-		return Ok(Step::Verified(row));
-	}
-	if row.received != row.length {
-		return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
-	}
-	if db::transferring(tx.as_mut(), tenant, id).await? {
-		tx.rollback().await?;
-		return Ok(Step::Busy);
-	}
-	let parts = db::parts(tx.as_mut(), tenant, id).await?;
-	let additional = if db::blob_exists(tx.as_mut(), tenant, &row.sha256).await? {
-		0
-	} else {
-		(row.length - credit(&mut tx, tenant, id).await?).max(0)
-	};
-	store
-		.capabilities
-		.check_assembly_quota(&mut tx, tenant, additional)
-		.await?;
-	let mut hold = store
-		.capabilities
-		.reserve_tus(&mut tx, tenant, id, row.length, true)
-		.await?;
-	tx.commit().await?;
+	let (row, parts, mut hold) =
+		match with_assembly_transaction(outside, store, tenant, async |tx| {
+			if !db::assembly_turn(tx.as_mut(), tenant).await? {
+				return Ok(Admission::Done(Step::Busy));
+			}
+			let Some(row) = db::assembling(tx.as_mut(), tenant, id).await? else {
+				let exists = db::peek(tx.as_mut(), tenant, None, id).await?;
+				return Ok(Admission::Done(match exists {
+					Some(row) if row.expires_at > Utc::now() => Step::Busy,
+					_ => Step::Gone,
+				}));
+			};
+			if row.expires_at <= Utc::now() {
+				return Ok(Admission::Done(Step::Gone));
+			}
+			if row.digest.is_some() || row.claim.is_some() {
+				return Ok(Admission::Done(Step::Verified(row)));
+			}
+			if row.received != row.length {
+				return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
+			}
+			if db::transferring(tx.as_mut(), tenant, id).await? {
+				return Ok(Admission::Done(Step::Busy));
+			}
+			let parts = db::parts(tx.as_mut(), tenant, id).await?;
+			let additional = if db::blob_exists(tx.as_mut(), tenant, &row.sha256).await? {
+				0
+			} else {
+				(row.length - credit(tx, tenant, id).await?).max(0)
+			};
+			store
+				.capabilities
+				.check_assembly_quota(tx, tenant, additional)
+				.await?;
+			let hold = store
+				.capabilities
+				.reserve_tus(tx, tenant, id, row.length, true)
+				.await?;
+			Ok(Admission::Reserved { row, parts, hold })
+		})
+		.await?
+		{
+			Admission::Done(step) => return Ok(step),
+			Admission::Reserved { row, parts, hold } => (row, parts, hold),
+		};
 
 	let started = Instant::now();
 	let spool = hold.during(copy_parts(store, tenant, &row, &parts)).await?;
 	let copy = started.elapsed();
 	let (stored, transport) = if let Some(mut file) = spool {
-		let mut tx = assembly_transaction(store, tenant).await?;
-		hold.bind(&mut tx, &row.sha256).await?;
-		tx.commit().await?;
+		let sha256 = row.sha256.clone();
+		with_assembly_transaction(outside, store, tenant, async |tx| {
+			hold.bind(tx, &sha256).await
+		})
+		.await?;
 		let started = Instant::now();
 		let stored = hold
 			.during(async {
@@ -592,52 +631,57 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 		(None, std::time::Duration::ZERO)
 	};
 	let publication = Instant::now();
-	let mut tx = assembly_transaction(store, tenant).await?;
-	let Some(current) = db::assembling(tx.as_mut(), tenant, id).await? else {
-		tx.rollback().await?;
-		return Ok(Step::Busy);
-	};
-	let locked = Instant::now();
-	if current.expires_at <= Utc::now() {
-		tx.rollback().await?;
-		return Ok(Step::Gone);
+	let mut locked = publication;
+	let step = with_assembly_transaction(outside, store, tenant, async |tx| {
+		let Some(current) = db::assembling(tx.as_mut(), tenant, id).await? else {
+			return Ok(Step::Busy);
+		};
+		locked = Instant::now();
+		if current.expires_at <= Utc::now() {
+			return Ok(Step::Gone);
+		}
+		if current != row || db::parts(tx.as_mut(), tenant, id).await? != parts {
+			return Err(transfer::busy());
+		}
+		if let Some(stored) = stored {
+			// Recalculate credit under the quota lock. Another owner may have
+			// appeared while copying. A repeated digest frees space just once.
+			capability_objects::lock_tenant_quota(tx, tenant).await?;
+			let freed = credit(tx, tenant, id).await?;
+			let digest = hold.publish(tx, stored, freed).await?;
+			db::update(
+				tx.as_mut(),
+				tenant,
+				id,
+				[("digest", Expr::value(digest.clone()).into())],
+			)
+			.await?;
+			db::delete(
+				tx.as_mut(),
+				PARTS,
+				tenant,
+				col("upload_id").eq(Expr::value(id)),
+			)
+			.await?;
+			Ok(Step::Verified(Row {
+				digest: Some(digest),
+				..row.clone()
+			}))
+		} else {
+			// Only a verified mismatch of this exact source can destroy parts.
+			// A failed put, corrupt part or expired attempt must leave them intact.
+			hold.reject_mismatch(tx).await?;
+			db::delete(tx.as_mut(), UPLOADS, tenant, col("id").eq(Expr::value(id))).await?;
+			Ok(Step::DigestMismatch)
+		}
+	})
+	.await?;
+	// Only a commit that consumed the reservation ends it. An upload that was
+	// locked or expired publishes nothing, so its reservation, which holds the
+	// Tenant's assembly turn, is released as the hold drops.
+	if matches!(step, Step::Verified(_) | Step::DigestMismatch) {
+		hold.committed();
 	}
-	if current != row || db::parts(tx.as_mut(), tenant, id).await? != parts {
-		return Err(transfer::busy());
-	}
-	let step = if let Some(stored) = stored {
-		// Recalculate credit under the quota lock. Another owner may have
-		// appeared while copying. A repeated digest frees space just once.
-		capability_objects::lock_tenant_quota(&mut tx, tenant).await?;
-		let freed = credit(&mut tx, tenant, id).await?;
-		let digest = hold.publish(&mut tx, stored, freed).await?;
-		db::update(
-			tx.as_mut(),
-			tenant,
-			id,
-			[("digest", Expr::value(digest.clone()).into())],
-		)
-		.await?;
-		db::delete(
-			tx.as_mut(),
-			PARTS,
-			tenant,
-			col("upload_id").eq(Expr::value(id)),
-		)
-		.await?;
-		Step::Verified(Row {
-			digest: Some(digest),
-			..row
-		})
-	} else {
-		// Only a verified mismatch of this exact source can destroy parts.
-		// A failed put, corrupt part or expired attempt must leave them intact.
-		hold.reject_mismatch(&mut tx).await?;
-		db::delete(tx.as_mut(), UPLOADS, tenant, col("id").eq(Expr::value(id))).await?;
-		Step::DigestMismatch
-	};
-	tx.commit().await?;
-	hold.committed();
 	tracing::debug!(
 		%id, ?copy, ?transport, publication = ?publication.elapsed(),
 		row_held = ?locked.elapsed(), "upload assembly committed"
@@ -688,14 +732,19 @@ async fn copy_parts(
 
 /// Assembles an upload until it is assembled, removed or refused, taking a
 /// turn when another assembly holds it or its Tenant.
-async fn assemble_until_done(store: Store, tenant: String, id: Uuid) -> Result<Step> {
+async fn assemble_until_done(
+	outside: &mut aidash_application::OutsideTx,
+	store: Store,
+	tenant: String,
+	id: Uuid,
+) -> Result<Step> {
 	loop {
 		let step = {
 			let _permit = ASSEMBLIES
 				.acquire()
 				.await
 				.map_err(|_| Error::Conflict("UPLOAD_ASSEMBLING".into()))?;
-			assemble_once(&store, &tenant, id).await?
+			assemble_once(outside, &store, &tenant, id).await?
 		};
 		match step {
 			Step::Busy => tokio::time::sleep(TURN).await,
@@ -913,13 +962,32 @@ pub(crate) async fn claim_attachment(
 	.await
 }
 
+/// The generation the home Cell's catalogue names for a digest it shares.
+pub(crate) async fn shared_generation(
+	home: &mut Access,
+	digest: &str,
+) -> Result<StorageGeneration> {
+	let tenant = home.identity.tenant.clone();
+	crate::apps::execution::repositories::blob_fencing::catalogued(
+		home.tx.native_mut(),
+		&tenant,
+		digest,
+	)
+	.await?
+	.map(|(_, generation)| generation)
+	.ok_or_else(unavailable)
+}
+
 /// Receive a verified upload on the Thread's transaction. The Federation
 /// shares one content-addressed store across Cells. A fresh upload would
-/// discard the existing physical bytes when the local catalog is empty.
+/// discard the existing physical bytes when the local catalog is empty, so
+/// this Cell's row names `shared`, the home Cell's object. Without a home Cell
+/// the digest is already catalogued here.
 pub(crate) async fn receive_attachment(
 	store: &Store,
 	access: &mut Access,
 	file: &UploadedFile,
+	shared: Option<StorageGeneration>,
 ) -> Result<Uuid> {
 	let tenant = access.identity.tenant.clone();
 	let size = i64::try_from(file.size).map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?;
@@ -929,9 +997,13 @@ pub(crate) async fn receive_attachment(
 		&file.digest,
 	)
 	.await?;
-	if prior.is_some_and(|stored| stored != size) {
+	if prior.is_some_and(|(stored, _)| stored != size) {
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
+	let generation = match prior {
+		Some((_, generation)) => generation,
+		None => shared.ok_or_else(unavailable)?,
+	};
 	if prior.is_none() {
 		store
 			.capabilities
@@ -947,11 +1019,12 @@ pub(crate) async fn receive_attachment(
 		db::insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
+			["tenant", "digest", "size", "storage_generation"],
 			[
 				tenant.clone().into(),
 				file.digest.clone().into(),
 				size.into(),
+				generation.get().into(),
 			],
 		)
 		.await?;
@@ -971,13 +1044,16 @@ pub(crate) async fn receive_attachment(
 		.digest
 		.parse()
 		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	if !store
-		.capabilities
-		.blob_store()
-		.await?
-		.exists(&tenant, digest)
-		.await?
-	{
+	let blobs = store.capabilities.blob_store().await?;
+	let stored = crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move {
+			blobs
+				.exists_generation(outside, &tenant, digest, generation)
+				.await
+		})
+	})
+	.await?;
+	if !stored {
 		return Err(unavailable());
 	}
 	Ok(object)

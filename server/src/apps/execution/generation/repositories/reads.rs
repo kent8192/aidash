@@ -11,10 +11,7 @@ use aidash_application::ports::generation::{
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	entities::Task,
-	generation::{
-		policy::Spec,
-		requests::{History, Request, Usage},
-	},
+	generation::requests::{History, Request, Usage},
 	identity::Principal,
 	policy::Resource,
 };
@@ -53,19 +50,8 @@ impl GenerationPages for Pages {
 			.map_err(crate::authorization::remote::deployment_administrator::application_error)
 	}
 }
-struct Scope {
-	access: Access,
-}
-impl Scope {
-	async fn finish<T: Send>(
-		self,
-		result: aidash_application::Result<T>,
-	) -> aidash_application::Result<T> {
-		self.access
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
-	}
+struct Scope<'a> {
+	access: &'a mut Access,
 }
 #[async_trait]
 impl GenerationReads for NativeReads {
@@ -77,17 +63,42 @@ impl GenerationReads for NativeReads {
 			store: self.store.clone(),
 		}))
 	}
-	async fn begin_subject(&self) -> aidash_application::Result<Box<dyn GenerationReadScope>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationReadScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
 		};
-		Ok(Box::new(Scope {
-			access: Access::begin(&self.store, identity).await?,
-		}))
+		let fut = Access::scoped_boxed_mode(
+			outside,
+			&self.store,
+			identity,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { access };
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 }
 #[async_trait]
-impl GenerationVisibility for Scope {
+impl GenerationVisibility for Scope<'_> {
 	fn inherited_lease(&self) -> bool {
 		self.access.inherited_lease
 	}
@@ -102,7 +113,7 @@ impl GenerationVisibility for Scope {
 	}
 	async fn task(&mut self, id: Uuid, thread: Uuid) -> aidash_application::Result<Option<Task>> {
 		GenerationVisibility::task(
-			&mut crate::bootstrap::generation_visibility_scope(&mut self.access),
+			&mut crate::bootstrap::generation_visibility_scope(self.access),
 			id,
 			thread,
 		)
@@ -126,7 +137,7 @@ impl GenerationVisibility for Scope {
 	}
 }
 #[async_trait]
-impl GenerationReadScope for Scope {
+impl GenerationReadScope for Scope<'_> {
 	async fn job(&mut self, tenant: &str, id: Uuid) -> aidash_application::Result<Option<Request>> {
 		let access = &mut self.access;
 		let job: Option<Request> = {
@@ -175,30 +186,6 @@ impl GenerationReadScope for Scope {
 			.bind(id)
 			.scalar_one(&mut **self.access.tx)
 			.await?)
-	}
-	async fn finish_requests(
-		self: Box<Self>,
-		result: aidash_application::Result<Vec<Request>>,
-	) -> aidash_application::Result<Vec<Request>> {
-		(*self).finish(result).await
-	}
-	async fn finish_history(
-		self: Box<Self>,
-		result: aidash_application::Result<Vec<History>>,
-	) -> aidash_application::Result<Vec<History>> {
-		(*self).finish(result).await
-	}
-	async fn finish_usage(
-		self: Box<Self>,
-		result: aidash_application::Result<Usage>,
-	) -> aidash_application::Result<Usage> {
-		(*self).finish(result).await
-	}
-	async fn finish_specification(
-		self: Box<Self>,
-		result: aidash_application::Result<Spec>,
-	) -> aidash_application::Result<Spec> {
-		(*self).finish(result).await
 	}
 }
 

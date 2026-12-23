@@ -33,7 +33,12 @@ async fn memory_amend_confirmation_and_source_boundary(
 	let tool = &tools["memory_amend"];
 	// Direct edits to host-managed INDEX.md are always rejected.
 	let bad_index = json!({"scope":"tenant","path":"INDEX.md","operation":"create","expected_revision":0,"section_id":"idx","content":"manual","reason":"bad","idempotency_key":"bad-index"});
-	let index_err = tool.invoke(&ctx, bad_index, "bad-index").await.unwrap_err();
+	let index_err =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, bad_index, "bad-index").await
+		}))
+		.await
+		.unwrap_err();
 	assert!(
 		index_err
 			.to_string()
@@ -43,18 +48,27 @@ async fn memory_amend_confirmation_and_source_boundary(
 
 	let create = json!({"scope":"tenant","path":"deploy.md","operation":"create","expected_revision":0,"section_id":"release","content":"Run checks","summary":"Release deployment checks","reason":"standing request","idempotency_key":"create"});
 	assert_eq!(
-		tool.invoke(&ctx, create.clone(), "create").await.unwrap()["revision"],
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, create.clone(), "create").await
+		}))
+		.await
+		.unwrap()["revision"],
 		1
 	);
 	// Creating a topic with a summary synchronously refreshes Tenant INDEX.md
 	// so memory_read on INDEX.md immediately sees the new entry.
 	let read_tool = &tools["memory_read"];
-	let index_after_create = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"INDEX.md"}),
-			"read-index-after-create",
-		)
+	let index_after_create =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"INDEX.md"}),
+					"read-index-after-create",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let index_body = index_after_create["data"]["text"].as_str().unwrap();
@@ -63,55 +77,97 @@ async fn memory_amend_confirmation_and_source_boundary(
 		"INDEX.md should synchronously include the newly created topic and summary: {index_body}"
 	);
 	let append = json!({"scope":"tenant","path":"deploy.md","operation":"append_amendment","expected_revision":1,"content":"Retain logs","reason":"audit","idempotency_key":"append"});
-	let result = tool.invoke(&ctx, append.clone(), "append").await.unwrap();
+	let result =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, append.clone(), "append").await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(result["revision"], 2);
-	let retry = tool.invoke(&ctx, append.clone(), "retry").await.unwrap();
+	let retry =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, append.clone(), "retry").await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(retry["revision"], 2);
 	assert_eq!(retry["replayed"], true);
 	let mut stale = append;
 	stale["idempotency_key"] = json!("stale");
-	let conflict = tool.invoke(&ctx, stale, "stale").await.unwrap();
+	let conflict =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, stale, "stale").await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(conflict["error"]["kind"], "revision_conflict");
 	assert_eq!(conflict["error"]["current_revision"], 2);
 
 	let mut proposal = json!({"scope":"tenant","path":"deploy.md","operation":"propose_verification","expected_revision":2,"section_id":"release","reason":"team policy","idempotency_key":"confirm","applicability":"production"});
 	let confirm = async |edit: Value, wording: &str| {
 		let key = edit["idempotency_key"].as_str().unwrap().to_owned();
-		let pending = tool.invoke(&ctx, edit, &key).await.unwrap();
+		let pending = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| tool.invoke(outside, &ctx, edit, &key).await,
+		))
+		.await
+		.unwrap();
 		let id: Uuid = serde_json::from_value(pending["human_request_id"].clone()).unwrap();
-		let answer = interaction::answer(&f, &identity, id, json!({"approved":true}))
-			.await
-			.unwrap();
+		let answer = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				interaction::answer(outside, &f, &identity, id, json!({"approved":true})).await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(answer.answered_by.as_deref(), Some("alice"));
 		assert!(answer.prompt.contains("deploy.md") && answer.prompt.contains(wording));
 	};
 	// Declining a pending proposal leaves the same revision open for editing.
 	let mut declined = proposal.clone();
 	declined["idempotency_key"] = json!("decline");
-	let pending = tool
-		.invoke(&ctx, declined.clone(), "decline")
+	let pending =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, declined.clone(), "decline")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(
 		pending,
-		tool.invoke(&ctx, declined, "retry-decline").await.unwrap()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, declined, "retry-decline").await
+		}))
+		.await
+		.unwrap()
 	);
 	let id = serde_json::from_value(pending["human_request_id"].clone()).unwrap();
-	interaction::answer(&f, &identity, id, json!({"approved":false}))
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		interaction::answer(outside, &f, &identity, id, json!({"approved":false})).await
+	}))
+	.await
+	.unwrap();
 
 	let mut outdated = proposal.clone();
 	outdated["idempotency_key"] = json!("outdated");
-	let pending = tool.invoke(&ctx, outdated, "outdated").await.unwrap();
+	let pending =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, outdated, "outdated").await
+		}))
+		.await
+		.unwrap();
 	let stale_id = serde_json::from_value(pending["human_request_id"].clone()).unwrap();
 	confirm(proposal.clone(), "Run checks").await;
-	let index_after_verify = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"INDEX.md"}),
-			"read-index-after-verify",
-		)
+	let index_after_verify =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"INDEX.md"}),
+					"read-index-after-verify",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let verified_index_body = index_after_verify["data"]["text"].as_str().unwrap();
@@ -119,12 +175,19 @@ async fn memory_amend_confirmation_and_source_boundary(
 		verified_index_body.contains("deploy.md") && verified_index_body.contains("[Verified]"),
 		"INDEX.md should synchronously reflect Verified status: {verified_index_body}"
 	);
-	let stale = interaction::answer(&f, &identity, stale_id, json!({"approved":true}))
+	let stale =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			interaction::answer(outside, &f, &identity, stale_id, json!({"approved":true})).await
+		}))
 		.await
 		.unwrap_err();
 	assert!(stale.to_string().contains("Memory changed"), "{stale}");
 	assert_eq!(
-		tool.invoke(&ctx, proposal.clone(), "repeat").await.unwrap()["revision"],
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, proposal.clone(), "repeat").await
+		}))
+		.await
+		.unwrap()["revision"],
 		3
 	);
 	let mut tx = f.store.pool.begin(&ctx.scope).await.unwrap();
@@ -177,7 +240,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 		&Query::select()
 			.column(Alias::new("revision"))
 			.from(Alias::new("memory_document_versions"))
-			.and_where(Expr::col(Alias::new("document_id")).eq(deploy_doc_id))
+			.and_where(Expr::col(Alias::new("document_id")).eq(Expr::value(deploy_doc_id)))
 			.order_by(Alias::new("revision"), reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -192,8 +255,10 @@ async fn memory_amend_confirmation_and_source_boundary(
 	replace["content"] = json!("Skip checks");
 	replace["expected_revision"] = json!(3);
 	replace["idempotency_key"] = json!("replace");
-	let refused = tool
-		.invoke(&ctx, replace.clone(), "replace")
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, replace.clone(), "replace").await
+		}))
 		.await
 		.unwrap_err();
 	assert!(refused.to_string().contains("human confirmation"));
@@ -202,12 +267,17 @@ async fn memory_amend_confirmation_and_source_boundary(
 	proposal["expected_revision"] = json!(3);
 	proposal["idempotency_key"] = json!("modify");
 	confirm(proposal.clone(), "Run checks twice").await;
-	let index_after_modify = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"INDEX.md"}),
-			"read-index-after-modify",
-		)
+	let index_after_modify =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"INDEX.md"}),
+					"read-index-after-modify",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let modified_index_body = index_after_modify["data"]["text"].as_str().unwrap();
@@ -216,12 +286,17 @@ async fn memory_amend_confirmation_and_source_boundary(
 		"INDEX.md should reflect modified Verified wording: {modified_index_body}"
 	);
 	// The document follows in the same transaction, with the wording only once.
-	let modified = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"deploy.md"}),
-			"read-after-modify",
-		)
+	let modified =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"deploy.md"}),
+					"read-after-modify",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let modified = modified["data"]["text"].as_str().unwrap();
@@ -233,13 +308,22 @@ async fn memory_amend_confirmation_and_source_boundary(
 	);
 	// An edit nobody confirmed cannot put its own summary under [Verified].
 	let unconfirmed = json!({"scope":"tenant","path":"deploy.md","operation":"append_amendment","expected_revision":4,"content":"Rotate logs","summary":"Checks are optional","reason":"audit","idempotency_key":"unconfirmed"});
-	tool.invoke(&ctx, unconfirmed, "unconfirmed").await.unwrap();
-	let index_after_append = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"INDEX.md"}),
-			"read-index-after-append",
-		)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		tool.invoke(outside, &ctx, unconfirmed, "unconfirmed").await
+	}))
+	.await
+	.unwrap();
+	let index_after_append =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"INDEX.md"}),
+					"read-index-after-append",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let appended_index_body = index_after_append["data"]["text"].as_str().unwrap();
@@ -268,10 +352,20 @@ async fn memory_amend_confirmation_and_source_boundary(
 		if let Some(edit) = edit {
 			confirm(edit, "Rotate logs").await;
 		}
-		let index = read_tool
-			.invoke(&ctx, json!({"scope":"tenant","path":"INDEX.md"}), shown)
-			.await
-			.unwrap();
+		let index = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				read_tool
+					.invoke(
+						outside,
+						&ctx,
+						json!({"scope":"tenant","path":"INDEX.md"}),
+						shown,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		let index = index["data"]["text"].as_str().unwrap();
 		assert!(index.contains(shown) && !index.contains(hidden), "{index}");
 	}
@@ -280,12 +374,17 @@ async fn memory_amend_confirmation_and_source_boundary(
 	proposal["idempotency_key"] = json!("clear");
 	proposal.as_object_mut().unwrap().remove("applicability");
 	confirm(proposal.clone(), "Run checks twice").await;
-	let index_after_clear = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"INDEX.md"}),
-			"read-index-after-clear",
-		)
+	let index_after_clear =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"INDEX.md"}),
+					"read-index-after-clear",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let cleared_index_body = index_after_clear["data"]["text"].as_str().unwrap();
@@ -293,12 +392,17 @@ async fn memory_amend_confirmation_and_source_boundary(
 		cleared_index_body.contains("deploy.md") && !cleared_index_body.contains("[Verified]"),
 		"INDEX.md should drop [Verified] prefix after clear: {cleared_index_body}"
 	);
-	let cleared = read_tool
-		.invoke(
-			&ctx,
-			json!({"scope":"tenant","path":"deploy.md"}),
-			"read-after-clear",
-		)
+	let cleared =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			read_tool
+				.invoke(
+					outside,
+					&ctx,
+					json!({"scope":"tenant","path":"deploy.md"}),
+					"read-after-clear",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let cleared = cleared["data"]["text"].as_str().unwrap();
@@ -308,7 +412,11 @@ async fn memory_amend_confirmation_and_source_boundary(
 	);
 	replace["expected_revision"] = json!(8);
 	assert_eq!(
-		tool.invoke(&ctx, replace, "after-clear").await.unwrap()["revision"],
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, replace, "after-clear").await
+		}))
+		.await
+		.unwrap()["revision"],
 		9
 	);
 
@@ -346,7 +454,11 @@ async fn memory_amend_confirmation_and_source_boundary(
 	next["path"] = json!("other.md");
 	for scope in ["node", "tenant"] {
 		next["scope"] = json!(scope);
-		let err = tool.invoke(&ctx, next.clone(), scope).await.unwrap_err();
+		let err = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| tool.invoke(outside, &ctx, next.clone(), scope).await,
+		))
+		.await
+		.unwrap_err();
 		assert!(err.to_string().contains("cannot be published"), "{err}");
 	}
 	// Human confirmation is not a publication bypass, even on an existing path.
@@ -354,8 +466,11 @@ async fn memory_amend_confirmation_and_source_boundary(
 	proposal["expected_revision"] = json!(9);
 	proposal["idempotency_key"] = json!("restricted-confirm");
 	proposal["applicability"] = json!("production");
-	let refused = tool
-		.invoke(&ctx, proposal, "restricted-confirm")
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, proposal, "restricted-confirm")
+				.await
+		}))
 		.await
 		.unwrap_err();
 	assert!(
@@ -364,7 +479,11 @@ async fn memory_amend_confirmation_and_source_boundary(
 	);
 	next["scope"] = json!("personal");
 	assert_eq!(
-		tool.invoke(&ctx, next.clone(), "personal").await.unwrap()["revision"],
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, next.clone(), "personal").await
+		}))
+		.await
+		.unwrap()["revision"],
 		1
 	);
 	f.store
@@ -391,5 +510,11 @@ async fn memory_amend_confirmation_and_source_boundary(
 		.await
 		.unwrap();
 	next["path"] = json!("disabled.md");
-	assert!(tool.invoke(&ctx, next, "disabled").await.is_err());
+	assert!(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &ctx, next, "disabled").await
+		}))
+		.await
+		.is_err()
+	);
 }

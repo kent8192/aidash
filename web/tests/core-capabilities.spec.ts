@@ -342,6 +342,8 @@ test("failed-extraction originals stay private and downloadable", async ({
   const { errors } = await core(page);
   const writes: { method: string; path: string; body: unknown }[] = [];
   let uploaded = false;
+  // The Runner lost the first extraction, so the second attempt is shown first.
+  let lost = true;
   const upload = "11111111-1111-4111-8111-111111111111";
   // The file goes in resumable parts (tus 1.0, ADR 0168).
   await page.route("**/api/uploads**", (route) => {
@@ -401,9 +403,14 @@ test("failed-extraction originals stay private and downloadable", async ({
               {
                 reference_id: "uploaded-original",
                 revision: 2,
-                state: "ready",
                 name: "broken.pdf",
-                extraction_state: "malformed",
+                ...(lost
+                  ? {
+                      state: "extracting",
+                      extraction_state: "runtime_lost",
+                      extraction_attempt: 2,
+                    }
+                  : { state: "ready", extraction_state: "malformed" }),
                 digest: "b".repeat(64),
               },
             ]
@@ -420,6 +427,10 @@ test("failed-extraction originals stay private and downloadable", async ({
       mimeType: "application/pdf",
       buffer: Buffer.from("%PDF-broken"),
     });
+  await expect(
+    page.getByText("Reading the document again (2/3)", { exact: true }),
+  ).toBeVisible();
+  lost = false;
   await expect(
     page.getByText("ready · malformed", { exact: true }),
   ).toBeVisible();

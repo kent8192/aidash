@@ -12,6 +12,9 @@ use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Topic slug, title and summary of one stored part.
+type PartMeta = (Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Source {
 	pub id: Uuid,
@@ -27,7 +30,7 @@ pub(super) async fn describe(
 	run: Option<Uuid>,
 	proof: Option<&Evidence>,
 ) -> Result<Source> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let subject = access.identity.subject.clone();
 	let node = access.thread_node(bank.thread).await?;
 	let mut producer = run.or_else(|| proof.and_then(Evidence::run_id));
@@ -40,15 +43,17 @@ pub(super) async fn describe(
 				crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			producer = origin.run_id;
 			private = aidash_domain::drive::private_owner(&entry.path).is_some();
-			let closed: bool = native::query_scalar(
-				&Query::select()
+			let closed: bool = crate::database::lock_order::late::scalar_one(
+				&mut *access.tx,
+				crate::database::lock_order::LockResource::Drives,
+				vec![crate::database::lock_order::LockKey::Uuid(file.drive_id)],
+				crate::database::lock_order::LockMode::Share,
+				Query::select()
 					.column("closed")
 					.from("drives")
 					.and_where(Expr::col("id").eq(Expr::value(file.drive_id)))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
 			)
-			.scalar_one(&mut *access.tx)
 			.await?;
 			public_drive = !private && !closed && producer.is_none();
 			("drive", file.entry_id, file.version)
@@ -128,8 +133,12 @@ pub(super) async fn describe(
 	let mut owner = PersonalOwner::Subject(subject.clone());
 	let mut shared = kind == "drive" && producer.is_none() && !private;
 	if kind != "drive" || producer.is_some() {
-		let row = native::query(
-			&Query::select()
+		let row = crate::database::lock_order::late::query_one(
+			&mut **lease.tx(),
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(thread)],
+			crate::database::lock_order::LockMode::Share,
+			Query::select()
 				.columns([
 					"created_by",
 					"node_readable",
@@ -139,17 +148,15 @@ pub(super) async fn describe(
 				.from("threads")
 				.and_where(Expr::col("id").eq(Expr::value(thread)))
 				.and_where(Expr::col("deleted_at").is_null())
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut **lease.tx())
 		.await?;
 		case = row
 			.try_get::<Option<Uuid>>("card_thread_id")?
 			.unwrap_or(thread);
 		shared = row.try_get("node_readable")?;
 		let other_people = if !shared {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let resource = access.thread(thread).await?;
 			access.snapshot.bundle.subjects.iter().any(|(id, person)| {
 				id != &subject
@@ -188,16 +195,18 @@ pub(super) async fn describe(
 			}
 			if let Some(duty_id) = duty {
 				// A replacement gets a fresh Thread UUID. Handover preserves it.
-				let generation: Uuid = native::query_scalar(
-					&Query::select()
+				let generation: Uuid = crate::database::lock_order::late::scalar_one(
+					&mut **lease.tx(),
+					crate::database::lock_order::LockResource::Duties,
+					vec![crate::database::lock_order::LockKey::Uuid(duty_id)],
+					crate::database::lock_order::LockMode::Share,
+					Query::select()
 						.column("thread_id")
 						.from("duties")
 						.and_where(Expr::col("id").eq(Expr::value(duty_id)))
 						.and_where(Expr::col("requester").eq(subject.as_str()))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.scalar_one(&mut **lease.tx())
 				.await?;
 				if generation != case {
 					return Err(Error::Forbidden);
@@ -210,7 +219,7 @@ pub(super) async fn describe(
 		}
 	}
 	let (node_enabled, tenant_enabled) =
-		memory_learning::dreaming::sharing(lease.access().ok_or(Error::Forbidden)?, &node).await?;
+		memory_learning::dreaming::sharing(lease.require_access()?, &node).await?;
 	let scope = destination(
 		owner,
 		private,
@@ -287,7 +296,7 @@ impl Source {
 		refs: &Sources,
 		parts: &BTreeMap<usize, Sources>,
 	) -> Result<Vec<usize>> {
-		let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+		let subjects = lease.require_access()?.subjects.clone();
 		let audience = phase2::Audience::new(&self.origin.scope, &subjects);
 		let seen: Vec<_> = models
 			.hints_seen()
@@ -353,8 +362,12 @@ impl Source {
 	}
 
 	pub async fn open(&self, lease: &mut Lease<'_>) -> Result<Option<Value>> {
-		let meta: Option<Value> = native::query_scalar(
-			&Query::select()
+		let meta: Option<Value> = crate::database::lock_order::late::scalar_optional(
+			&mut **lease.tx(),
+			crate::database::lock_order::LockResource::MemorySources,
+			vec![crate::database::lock_order::LockKey::Uuid(self.id)],
+			crate::database::lock_order::LockMode::Update,
+			Query::select()
 				.column("metadata")
 				.from("memory_sources")
 				.and_where(Expr::col("id").eq(Expr::value(self.id)))
@@ -363,10 +376,8 @@ impl Source {
 				.and_where(Expr::col("revocation_kind").is_null())
 				.and_where(Expr::col("do_not_relearn").eq(false))
 				.and_where(Expr::col("fence_epoch").eq(0i64))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **lease.tx())
 		.await?;
 		if meta
 			.as_ref()
@@ -407,8 +418,7 @@ impl Source {
 			authorized.insert(part, episode.facts.clone());
 		} else {
 			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = stored(&meta["parts"])?;
-			let mut prior_meta: BTreeMap<usize, (Option<String>, Option<String>, Option<String>)> =
-				stored(&meta["part_meta"])?;
+			let mut prior_meta: BTreeMap<usize, PartMeta> = stored(&meta["part_meta"])?;
 			// The hints that the answer for each stored part had seen.
 			let mut prior_hints: BTreeMap<usize, Sources> = stored(&meta["part_hints"])?;
 			prior_hints.remove(&part);

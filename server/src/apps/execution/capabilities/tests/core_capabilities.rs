@@ -1,4 +1,5 @@
-#![recursion_limit = "256"] // Layout of nested async duty test futures exceeds 128 queries.
+// Nested futures of the Router and the Duty tests exceed the default query depth.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
@@ -99,10 +100,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -110,11 +112,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(
@@ -1098,20 +1101,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 		})
 		.unwrap()
 		.revision;
-	authorization
-		.set_catalog(
-			"acme",
-			&run.node,
-			&aidash_server::registry::EntityRef {
-				id: run.agent_id.clone(),
-				version: run.agent_version.clone(),
-			},
-			revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&run.node,
+				&aidash_server::registry::EntityRef {
+					id: run.agent_id.clone(),
+					version: run.agent_version.clone(),
+				},
+				revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let WorkerControl { stop, receiver } = worker_control;
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),

@@ -734,43 +734,76 @@ impl HandingScope {
 		}
 	}
 }
-#[async_trait]
 impl HandOnRepository for Handing {
-	type Scope = HandingScope;
-	async fn begin(&self, chain: &[String]) -> Result<Self::Scope> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("begin:{}", chain.join(",")));
-		Ok(HandingScope {
-			revoked: self.revoked,
-			refused: self.refused,
-			calls: self.calls.clone(),
-			chain: chain.to_vec(),
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		chain: &'o [String],
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HandOnScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("begin:{}", chain.join(",")));
+			let mut scope = HandingScope {
+				revoked: self.revoked,
+				refused: self.refused,
+				calls: self.calls.clone(),
+				chain: chain.to_vec(),
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope
+				.calls
+				.lock()
+				.unwrap()
+				.push(if result.is_ok() { "commit" } else { "refuse" }.into());
+			result
 		})
 	}
-	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation> {
-		self.calls
-			.lock()
-			.unwrap()
-			.push(format!("delegate:{}", chain.len()));
-		Ok(Delegation {
-			task_id: onward.child,
-			node_id: onward.node.clone(),
-			agent_id: onward.agent.id.clone(),
-			agent_version: onward.agent.version.clone(),
+	fn delegate<'o>(
+		&'o self,
+		chain: Vec<String>,
+		onward: &'o Onward,
+	) -> futures_util::future::BoxFuture<'o, Result<Delegation>> {
+		Box::pin(async move {
+			self.calls
+				.lock()
+				.unwrap()
+				.push(format!("delegate:{}", chain.len()));
+			Ok(Delegation {
+				task_id: onward.child,
+				node_id: onward.node.clone(),
+				agent_id: onward.agent.id.clone(),
+				agent_version: onward.agent.version.clone(),
+			})
 		})
 	}
-	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()> {
-		self.calls.lock().unwrap().push("save".into());
-		if self.save_fails {
-			return Err(Error::Internal("fault:save".into()));
-		}
-		self.saved
-			.lock()
-			.unwrap()
-			.push((grant, replay.clone(), result.clone()));
-		Ok(())
+	fn save_replay<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		grant: Uuid,
+		replay: &'o OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.calls.lock().unwrap().push("save".into());
+			if self.save_fails {
+				return Err(Error::Internal("fault:save".into()));
+			}
+			self.saved
+				.lock()
+				.unwrap()
+				.push((grant, replay.clone(), result.clone()));
+			Ok(())
+		})
 	}
 }
 #[async_trait]
@@ -815,10 +848,6 @@ impl HandOnScope for HandingScope {
 		}
 		Ok(())
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.call(if result.is_ok() { "commit" } else { "refuse" });
-		result
-	}
 }
 fn handed() -> Onward {
 	Onward {
@@ -851,7 +880,21 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 		revoked: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed()).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert_eq!(
 		home.calls(),
@@ -882,7 +925,11 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 		refused,
 		..Default::default()
 	};
-	let result = hand_on(&home, root, Uuid::from_u128(4), chain(), handed()).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| hand_on(&home, outside, root, Uuid::from_u128(4), chain(), handed()).await,
+	))
+	.await;
 	let calls = home.calls();
 	if handed_on {
 		let result = result.unwrap();
@@ -918,9 +965,22 @@ async fn a_hand_on_whose_answer_is_not_saved_still_answers_it() {
 		save_fails: true,
 		..Default::default()
 	};
-	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed())
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			hand_on(
+				&home,
+				outside,
+				"root",
+				Uuid::from_u128(4),
+				chain(),
+				handed(),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(result["node_id"], "aidash://third/quiet-falcon-4f8k2m1z");
 	assert_eq!(home.calls().last().unwrap(), "save");
 }

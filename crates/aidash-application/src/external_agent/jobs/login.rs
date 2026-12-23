@@ -6,8 +6,10 @@ use super::{
 use crate::{
 	Error, Result,
 	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode as Code,
 		reconciliation::{
 			OperationReconciliationRepository, OperationReconciliationScope, SignInEnd, SignInWait,
+			in_scope,
 		},
 		runner::RunnerTransport,
 	},
@@ -89,8 +91,10 @@ impl Login {
 		Ok(())
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn drive(
 		mut self,
+		outside: &mut crate::OutsideTx,
 		repository: &dyn OperationReconciliationRepository,
 		runner: &dyn RunnerTransport,
 		snapshot: &Snapshot,
@@ -99,43 +103,43 @@ impl Login {
 		declined: bool,
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
-			acknowledge(runner, self.job_id).await?;
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, expected, current_cancelling, cancelling) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				let end = match (signed_in, cancelling, declined) {
-					(true, ..) => SignInEnd::SignedIn,
-					(false, true, _) => SignInEnd::Abandoned,
-					(false, false, true) => SignInEnd::Declined,
-					(false, false, false) => SignInEnd::Expired,
-				};
-				self.end(&mut *scope, &operation, end).await?;
-				finish(&mut operation, end, cancelling, true);
-				persist(&mut *scope, &operation, &before).await
-			}
+			acknowledge(outside, runner, self.job_id).await?;
+			return in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, expected.id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, expected, current_cancelling, cancelling) {
+						return Ok(());
+					}
+					let before = operation.state.clone();
+					let end = match (signed_in, cancelling, declined) {
+						(true, ..) => SignInEnd::SignedIn,
+						(false, true, _) => SignInEnd::Abandoned,
+						(false, false, true) => SignInEnd::Declined,
+						(false, false, false) => SignInEnd::Expired,
+					};
+					self.end(scope, &operation, end).await?;
+					finish(&mut operation, end, cancelling, true);
+					persist(scope, &operation, &before).await
+				})
+			})
 			.await;
-			return scope.finish(outcome).await;
 		}
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling || declined {
 			runner
-				.request("POST", &format!("{path}/cancel"), None)
+				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request("GET", &path, None).await?
+			runner.request(outside, "GET", &path, None).await?
 		} else {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.
-			acknowledge(runner, expected.id).await?;
+			acknowledge(outside, runner, expected.id).await?;
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
@@ -147,7 +151,9 @@ impl Login {
 					body["credential_generation"] = json!(generation);
 				}
 			}
-			runner.request("POST", JOBS_PATH, Some(&body)).await?
+			runner
+				.request(outside, "POST", JOBS_PATH, Some(&body))
+				.await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;
@@ -172,9 +178,13 @@ impl Login {
 				.ok_or_else(|| Error::Invalid("invalid External Agent selection".into()))?;
 			let harness: Harness = serde_json::from_value(expected.input["job"]["harness"].clone())
 				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
-			let challenge = match runner.request("GET", &format!("{path}/auth"), None).await {
+			let challenge = match runner
+				.request(outside, "GET", &format!("{path}/auth"), None)
+				.await
+			{
 				Ok(value) => Some(value),
-				Err(Error::NotFound(_)) => None,
+				// The harness has not written its challenge yet.
+				Err(error) if error.runner_code() == Some(&Code::PodUnavailable) => None,
 				Err(error) => return Err(error),
 			};
 			if let Some(value) = challenge {
@@ -186,39 +196,39 @@ impl Login {
 			}
 		}
 
-		let mut scope = repository.begin(snapshot).await?;
-		let outcome = async {
-			let Some((loaded, current_cancelling)) =
-				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-			else {
-				return Ok(());
-			};
-			let mut operation = loaded.operation;
-			if !state_matches(&operation, expected, current_cancelling, cancelling) {
-				return Ok(());
-			}
-			let before = operation.state.clone();
-			if matches!(observed.state, State::Absent) {
-				let end = if cancelling {
-					SignInEnd::Abandoned
-				} else {
-					SignInEnd::Expired
+		in_scope(repository, outside, snapshot, move |scope, _| {
+			Box::pin(async move {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(());
 				};
-				self.end(&mut *scope, &operation, end).await?;
-				finish(&mut operation, end, cancelling, false);
-				return persist(&mut *scope, &operation, &before).await;
-			}
-			if let Some(harness_raw) = &open_sign_in_harness {
-				let request = scope
-					.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
-					.await?;
-				self.request = Some(request);
-			}
-			operation.result["login"] = serde_json::to_value(&self)?;
-			persist(&mut *scope, &operation, &before).await
-		}
-		.await;
-		scope.finish(outcome).await
+				let mut operation = loaded.operation;
+				if !state_matches(&operation, expected, current_cancelling, cancelling) {
+					return Ok(());
+				}
+				let before = operation.state.clone();
+				if matches!(observed.state, State::Absent) {
+					let end = if cancelling {
+						SignInEnd::Abandoned
+					} else {
+						SignInEnd::Expired
+					};
+					self.end(scope, &operation, end).await?;
+					finish(&mut operation, end, cancelling, false);
+					return persist(scope, &operation, &before).await;
+				}
+				if let Some(harness_raw) = &open_sign_in_harness {
+					let request = scope
+						.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
+						.await?;
+					self.request = Some(request);
+				}
+				operation.result["login"] = serde_json::to_value(&self)?;
+				persist(scope, &operation, &before).await
+			})
+		})
+		.await
 	}
 
 	/// The Runner that held the sign-in job is gone. Its proof about the original

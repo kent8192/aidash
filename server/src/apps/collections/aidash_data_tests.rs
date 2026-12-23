@@ -12,6 +12,7 @@ use aidash_domain::app_api::{
 };
 use aidash_domain::nodes::NodeName;
 use chrono::{Duration, Utc};
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -216,7 +217,7 @@ async fn seed_drive_file(
 	.await
 	.unwrap();
 	sqlx::query(
-		"INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3) \
+		"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ($1, $2, $3, 1) \
 		 ON CONFLICT (tenant, digest) DO NOTHING",
 	)
 	.bind(tenant)
@@ -1298,17 +1299,21 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 			"{before}"
 		);
 	}
-	auth.set_catalog(
-		tenant,
-		&NodeName::parse(&node).unwrap(),
-		&aidash_domain::registry::EntityRef {
-			id: "review-tool".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		auth.set_catalog(
+			outside,
+			tenant,
+			&NodeName::parse(&node).unwrap(),
+			&aidash_domain::registry::EntityRef {
+				id: "review-tool".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let after = env.graphql(&bob, query, json!({})).await;
@@ -1605,11 +1610,34 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let alice = env.browser_person(&auth, tenant, "alice").await;
 	let bob = env.browser_person(&auth, tenant, "bob").await;
 	let (thread, seen) = env.seed_run(tenant, &alpha, &alice).await;
-	sqlx::query("UPDATE tasks SET status = 'RUNNING', owner = 'alice' WHERE id = $1")
-		.bind(seen.task_id)
-		.execute(env.driver())
+	{
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(seen.task_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("status"), "RUNNING")
+					.value(reinhardt::query::Alias::new("owner"), "alice")
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(seen.task_id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let (_, consumer) = env.seed_run(tenant, &beta, &alice).await;
 
 	let query = "query($node: String!) { workReport(node: $node) }";
@@ -1668,12 +1696,36 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 	let question = Uuid::new_v4();
 	sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1,$2,$3,$4,'QUESTION','Which edition?',$5,now())")
 		.bind(question).bind(tenant).bind(thread).bind(seen.id).bind(question.to_string()).execute(env.driver()).await.unwrap();
-	sqlx::query("UPDATE task_executions SET pending_human_request_id = $1 WHERE id = $2")
-		.bind(question)
-		.bind(seen.id)
-		.execute(env.driver())
+	{
+		let mut tx = env
+			.federation
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(seen.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("pending_human_request_id"),
+						question,
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(seen.id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let script = script_run_token(&env, &alice, &consumer);
 	let (_, report) = graphql_token(&env, &script, query, json!({"node":alpha})).await;
 	assert!(report["errors"].is_null(), "{report}");

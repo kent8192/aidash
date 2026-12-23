@@ -13,6 +13,7 @@ use crate::apps::identity::serializers::oidc::{
 };
 use crate::apps::identity::services::dashboard_rules;
 use crate::authorization::Snapshot;
+use crate::database::lock_order::LockMode;
 use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -25,7 +26,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, Func, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::json;
@@ -143,13 +144,20 @@ impl DashboardRegistrationRequest {
 		// The identity lock serializes requests, as `submit` does. A
 		// disablement that committed since the holder was checked is seen
 		// here, before the Invitation is spent.
-		let account = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let account =
+			crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+			)
+			.await?
 			.ok_or(Error::Unauthorized)?;
 		if account.disabled_at.is_some() {
 			return Err(Error::Forbidden);
@@ -196,13 +204,21 @@ impl DashboardRegistrationRequest {
 		db.atomic(&scope, async |tx| {
 			// One identity lock serializes duplicate submissions without extending
 			// the original seven-day deadline.
-			let identities = DashboardIdentity::objects()
-				.filter(DashboardIdentity::field_id().eq(identity))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if identities.is_empty() {
+			let identities = crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?;
+			if identities.is_none() {
 				return Err(Error::Unauthorized);
 			}
 			let now = database_time(tx).await?;
@@ -320,12 +336,14 @@ impl DashboardRegistrationRequest {
 	/// approves only into its own Tenant, and only a Registration Request it may
 	/// see; it creates the subject with `groups` or re-approves
 	/// the subject that External Identity was previously mapped to.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn approve(
 		db: &Pool,
 		id: Uuid,
 		input: Approval,
 		groups: BTreeSet<String>,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		token_hash: Vec<u8>,
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<ApprovedMapping> {
@@ -339,6 +357,9 @@ impl DashboardRegistrationRequest {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			Self::approve_in(
 				tx, id, input, groups, actor, token_hash, policy, exclusive, None,
 			)
@@ -417,9 +438,9 @@ impl DashboardRegistrationRequest {
 			// the policy too.
 			None => {
 				let lock = if input.groups.is_some() || preliminary.invitation_id.is_some() {
-					LockType::Update
+					LockMode::Update
 				} else {
-					LockType::Share
+					LockMode::Share
 				};
 				lock_policy(tx, &input.tenant, lock).await?
 			}
@@ -430,22 +451,37 @@ impl DashboardRegistrationRequest {
 		{
 			return Err(Error::TenantDeleted);
 		}
-		let identity = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(preliminary.identity_id()))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let identity =
+			crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(
+					preliminary.identity_id(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(preliminary.identity_id())))
+					.to_owned(),
+			)
+			.await?
 			.ok_or(Error::Forbidden)?;
-		let mut registration = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::NotFound("registration".into()))?;
+		let mut registration = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::DashboardRegistrationRequests,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("registration".into()))?;
 		let now = database_time(tx).await?;
 		dashboard_rules::require_pending(&registration.status, registration.expires_at, now)?;
 		if identity.disabled_at.is_some() {
@@ -630,6 +666,7 @@ impl DashboardRegistrationRequest {
 		db: &Pool,
 		id: Uuid,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		idle_seconds: Option<i64>,
 	) -> Result<Registration> {
 		let scope = match actor.tenant_administrator() {
@@ -638,6 +675,9 @@ impl DashboardRegistrationRequest {
 		};
 		let (registration, identity) = db
 			.atomic(&scope, async |tx| {
+				if let Some(origin) = origin {
+					origin.require_deployment_administrator(tx, true).await?;
+				}
 				let administrator = actor.tenant_administrator();
 				let snapshot = match administrator {
 					Some(administrator) => Some(administrator.lock(tx, false).await?),
@@ -662,20 +702,36 @@ impl DashboardRegistrationRequest {
 						)
 						.await?;
 				}
-				DashboardIdentity::objects()
-					.filter(DashboardIdentity::field_id().eq(preliminary.identity_id()))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(FrameworkError::from)?;
-				let mut row = Self::objects()
-					.filter(Self::field_id().eq(id))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.pop()
-					.ok_or_else(|| Error::Conflict("registration is no longer pending".into()))?;
+				crate::database::lock_order::query_optional(
+					tx,
+					crate::database::lock_order::LockResource::DashboardIdentities,
+					vec![crate::database::lock_order::LockKey::Uuid(
+						preliminary.identity_id(),
+					)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new(DashboardIdentity::table_name()))
+						.and_where(Expr::col("id").eq(Expr::value(preliminary.identity_id())))
+						.to_owned(),
+					None,
+				)
+				.await?;
+				let mut row = crate::database::lock_order::queries::query_optional_model::<Self>(
+					tx,
+					crate::database::lock_order::LockResource::DashboardRegistrationRequests,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new(Self::table_name()))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await?
+				.ok_or_else(|| Error::Conflict("registration is no longer pending".into()))?;
 				let now = database_time(tx).await?;
 				dashboard_rules::require_pending(&row.status, row.expires_at, now)?;
 				row.status = "rejected".into();
@@ -715,10 +771,10 @@ impl DashboardRegistrationRequest {
 pub(super) async fn lock_policy(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	lock: LockType,
+	lock: LockMode,
 ) -> Result<Snapshot> {
-	let exclusive = matches!(lock, LockType::Update);
-	let (sql, values) = Query::select()
+	let exclusive = matches!(lock, LockMode::Update);
+	let query = Query::select()
 		.column(Alias::new("revision"))
 		.expr_as(
 			Expr::col(Alias::new("document")).cast_as("text"),
@@ -728,28 +784,36 @@ pub(super) async fn lock_policy(
 		.and_where(
 			Expr::col(Alias::new("tenant")).eq(reinhardt::query::Expr::value(tenant.to_owned())),
 		)
-		.lock(lock)
-		.build(PostgresQueryBuilder);
+		.to_owned();
 	let waiting = if exclusive {
 		Some(crate::database::authority_change::raise(tx, tenant).await?)
 	} else {
 		None
 	};
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(Error::from);
+	let row = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::AuthorizationBundles,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		if exclusive {
+			crate::database::lock_order::LockMode::Update
+		} else {
+			crate::database::lock_order::LockMode::Share
+		},
+		None,
+		query,
+		None,
+	)
+	.await;
 	let row = match waiting {
 		Some(waiting) => waiting.settle(tx, row).await?,
 		None => row?,
 	}
 	.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
 	Ok(Snapshot {
-		revision: row.get("revision").map_err(FrameworkError::from)?,
-		bundle: serde_json::from_str(
-			&row.get::<String>("document")
-				.map_err(FrameworkError::from)?,
-		)?,
+		revision: row.try_get("revision")?,
+		bundle: serde_json::from_str(&row.try_get::<String>("document")?)?,
 	})
 }
 
@@ -878,13 +942,19 @@ impl DashboardIdentity {
 		identity: Uuid,
 		idle_seconds: Option<i64>,
 	) -> Result<()> {
-		let Some(row) = Self::objects()
-			.filter(Self::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(db)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let Some(row) = crate::database::lock_order::queries::query_optional_model::<Self>(
+			db,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(identity)))
+				.to_owned(),
+		)
+		.await?
 		else {
 			return Ok(());
 		};
@@ -1067,12 +1137,20 @@ impl DashboardIdentity {
 			}
 			// Expiry and erasure are rechecked under the existing exclusive lock.
 			let lock_started = std::time::Instant::now();
-			Self::objects()
-				.filter(Self::field_id().eq(identity))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?;
 			tracing::debug!(
 				wait_ms = lock_started.elapsed().as_millis() as u64,
 				"dashboard identity retention lock acquired"
@@ -1096,16 +1174,30 @@ impl DashboardIdentity {
 	}
 
 	/// Performs a Deployment Administrator's Display Erasure, keeping the first erasure's trace.
-	pub(crate) async fn erase_display(db: &Pool, id: Uuid, actor: String) -> Result<IdentityView> {
+	pub(crate) async fn erase_display(
+		db: &Pool,
+		id: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
+		actor: String,
+	) -> Result<IdentityView> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let mut row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or_else(|| Error::NotFound("identity".into()))?;
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
+			let mut row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?
+			.ok_or_else(|| Error::NotFound("identity".into()))?;
 			if row.display_erased_at.is_none() {
 				row.display_erased_at = Some(database_time(tx).await?);
 				row.display_erased_by = Some(actor);
@@ -1239,6 +1331,7 @@ impl DashboardMapping {
 		id: Uuid,
 		revision: i64,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 	) -> Result<()> {
 		let tenant = match actor.tenant_administrator() {
 			Some(administrator) => administrator.tenant().to_owned(),
@@ -1256,6 +1349,9 @@ impl DashboardMapping {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			if let Some(administrator) = actor.tenant_administrator() {
 				// Each administrator holds a shared lock on its own credential, so
 				// two administrators disabling each other's Mappings would deadlock
@@ -1322,23 +1418,50 @@ impl DashboardMapping {
 	) -> Result<()> {
 		let (id, revision) = (self.id, self.revision);
 		// Execution leases always lock the credential before the mapping.
-		let credential = AuthorizationCredential::objects()
-			.filter(AuthorizationCredential::field_id().eq(self.credential_id()))
-			.select_for_update()
+		// Collect the Mapping's own credential and any member-issued credentials
+		// unlocked first so all AuthorizationCredentials lock in ascending UUID order.
+		let own_id = self.credential_id();
+		let issued_ids: Vec<Uuid> = AuthorizationCredential::objects()
+			.filter(AuthorizationCredential::field_mapping_id().eq(Some(id)))
+			.filter(AuthorizationCredential::field_revoked_at().is_null())
 			.all_with_executor(tx)
 			.await
 			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::NotFound("credential".into()))?;
-		// The credentials a member issued for itself end with this Mapping
-		// (ADR 0063); they are locked before the Mapping, like its own.
-		let issued = AuthorizationCredential::objects()
-			.filter(AuthorizationCredential::field_mapping_id().eq(Some(id)))
-			.filter(AuthorizationCredential::field_revoked_at().is_null())
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
+			.into_iter()
+			.map(|row| row.id)
+			.collect();
+		let all_cred_ids =
+			crate::database::lock_order::SortedIds::new(std::iter::once(own_id).chain(issued_ids));
+		let locked_creds =
+			crate::database::lock_order::queries::query_all_models::<AuthorizationCredential>(
+				tx,
+				crate::database::lock_order::LockResource::AuthorizationCredentials,
+				all_cred_ids
+					.iter()
+					.copied()
+					.map(crate::database::lock_order::LockKey::Uuid)
+					.collect(),
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(AuthorizationCredential::table_name()))
+					.and_where(Expr::col("id").is_in(all_cred_ids.iter().copied().map(Expr::value)))
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_owned(),
+				Some("id"),
+			)
+			.await?;
+		let mut credential = None;
+		let mut issued = Vec::new();
+		for row in locked_creds {
+			if row.id == own_id {
+				credential = Some(row);
+			} else if row.mapping_id == Some(id) && row.revoked_at.is_none() {
+				issued.push(row);
+			}
+		}
+		let credential = credential.ok_or_else(|| Error::NotFound("credential".into()))?;
 		let assignments: Vec<FieldAssignment> = vec![
 			(Self::field_enabled(), false).into(),
 			(
@@ -1416,10 +1539,14 @@ impl DashboardDeploymentAdministratorGrant {
 	pub(crate) async fn change_enabled(
 		db: &Pool,
 		identity: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			Self::change_enabled_in(tx, identity, enabled, revision).await
 		})
 		.await
@@ -1431,13 +1558,20 @@ impl DashboardDeploymentAdministratorGrant {
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
-		let identity = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let identity =
+			crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+			)
+			.await?
 			.ok_or_else(|| Error::NotFound("identity".into()))?;
 		if enabled && identity.disabled_at.is_some() {
 			return Err(Error::Forbidden);

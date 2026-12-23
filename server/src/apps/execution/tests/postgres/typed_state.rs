@@ -310,20 +310,27 @@ async fn bounded_recovery_advances_past_a_full_page_of_future_waits(
 		.await;
 	}
 	let mut holder = store.pool.fixture_driver().begin().await.unwrap();
-	let sql = Query::select()
-		.column(a("id"))
-		.from(a("task_executions"))
-		.and_where(Expr::col(a("id")).is_in(ids.into_iter().map(Expr::value)))
-		.lock(reinhardt::query::LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	assert_eq!(
-		sqlx::query(&sql)
-			.fetch_all(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
-		128
-	);
+	let mut holder = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let ids = aidash_server::database::lock_order::SortedIds::new(ids);
+	let locked = aidash_server::database::lock_order::scalar_all::<Uuid>(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		ids.iter()
+			.copied()
+			.map(aidash_server::database::lock_order::LockKey::Uuid)
+			.collect(),
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(a("id"))
+			.from(a("task_executions"))
+			.and_where(Expr::col(a("id")).is_in(ids.iter().copied().map(Expr::value)))
+			.order_by(a("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked.len(), 128);
 	let healthy = create_alone(&f, &agent, "Paging").await;
 	assert_eq!(
 		store

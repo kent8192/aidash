@@ -5,11 +5,16 @@
 //! How many Nodes a Tenant has, for the Tier's Node limit.
 use aidash_server::Result;
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
 use std::collections::BTreeMap;
 
 #[async_trait]
 pub trait NodeCount: Send + Sync {
 	async fn nodes(&self, tenant: &str) -> Result<u32>;
+
+	/// The same count in the caller's transaction, which has `tenant`'s scope
+	/// and holds its capacity lock.
+	async fn nodes_in(&self, tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<u32>;
 }
 
 /// Current live Nodes, including the default, for attachment and Tier changes.
@@ -28,6 +33,10 @@ impl NodeCount for StoredNodes {
 			)
 			.await
 	}
+
+	async fn nodes_in(&self, tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<u32> {
+		aidash_server::authorization::services::nodes::count_live(tx, tenant).await
+	}
 }
 
 /// Fixed counts for tests, one Node for a Tenant not listed.
@@ -38,5 +47,9 @@ pub struct FixedNodes(pub BTreeMap<String, u32>);
 impl NodeCount for FixedNodes {
 	async fn nodes(&self, tenant: &str) -> Result<u32> {
 		Ok(self.0.get(tenant).copied().unwrap_or(1))
+	}
+
+	async fn nodes_in(&self, _: &mut dyn TransactionExecutor, tenant: &str) -> Result<u32> {
+		self.nodes(tenant).await
 	}
 }

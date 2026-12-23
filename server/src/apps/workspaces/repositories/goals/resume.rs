@@ -4,6 +4,7 @@
 //! read ends that transaction with its error, so nothing resumes on a guess.
 
 use super::{Change, locked_execution, restart_settlement, task};
+use crate::database::lock_order::LockMode;
 use crate::{
 	Error, Result,
 	apps::{
@@ -25,7 +26,7 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -102,17 +103,19 @@ async fn binding_in(
 	task: Uuid,
 	run: Uuid,
 ) -> Result<Option<Binding>> {
-	let Some(bound) = native::query(
-		&Query::select()
+	let Some(bound) = crate::database::lock_order::late::query_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		Query::select()
 			.columns(["grant_id", "activated_at", "resume"].map(Alias::new))
 			.from(Alias::new("authorization_remote_execution"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.and_where(Expr::col("admission_id").eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
 	.await?
 	else {
 		return Ok(None);
@@ -437,7 +440,7 @@ pub(super) async fn resume_task(
 				authority_current: current,
 				budget_available: budget_open(&mut *tx, run.id).await?,
 				resources_ready: thread_takes_work(&mut *tx, run.thread_id).await?
-					&& !subnodes::safety_paused(&mut *tx, run.id, LockType::NoKeyUpdate).await?,
+					&& !subnodes::safety_paused(&mut *tx, run.id, LockMode::NoKeyUpdate).await?,
 				..check(goal_change)
 			},
 		)
@@ -586,7 +589,6 @@ pub(crate) async fn withdraw_in(
 	}
 	let mut update = Query::update();
 	update
-		.table(Alias::new("tasks"))
 		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 		.value(Alias::new("completion_key"), saved.completion_key.clone())
 		.value(Alias::new("outcome"), saved.outcome.clone())
@@ -594,7 +596,7 @@ pub(crate) async fn withdraw_in(
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("revision").eq(Expr::value(task.revision)));
 	let Some(ended) =
-		settlement_repo::terminal::restore_in(&mut *tx, settlement, &mut update).await?
+		settlement_repo::terminal::restore_in(&mut *tx, id, settlement, &mut update).await?
 	else {
 		return Err(Error::Conflict("Task changed".into()));
 	};
@@ -653,7 +655,7 @@ pub(crate) async fn resume_received_in(
 			"Execution has not settled as failed".into(),
 		));
 	}
-	if subnodes::safety_paused(&mut *tx, run.id, LockType::NoKeyUpdate).await? {
+	if subnodes::safety_paused(&mut *tx, run.id, LockMode::NoKeyUpdate).await? {
 		return Err(refused(ResumeDenied::ResourcesUnavailable));
 	}
 	if !budget_open(&mut *tx, run.id).await? {

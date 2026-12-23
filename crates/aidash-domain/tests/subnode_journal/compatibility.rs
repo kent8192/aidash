@@ -601,6 +601,116 @@ fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
 }
 
 #[test]
+fn judge_dispatch_state_blocks_natural_expiry_and_local_not_yet_skips_lease() {
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(
+		&mut state,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::ReadyToJudge,
+		},
+	));
+	let lease = |generation, action| Change::JudgeLease {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt: 1,
+		task: task(0, 1),
+		generation,
+		action,
+	};
+
+	// Local no-lease NotYet increments round without reserving a lease.
+	let local = accept(&mut state, lease(0, JudgeAction::LocalNotYet));
+	assert!(matches!(local.change, Change::JudgeLease { .. }));
+	events.push(local);
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.judge_generation, 0);
+	assert!(exec.judge_until.is_none());
+	assert_eq!(exec.judge_not_yet_attempts, 1);
+
+	// DispatchAuthorized, OutcomeUnknown, and HandoffCommitted each block Reserve past expiry.
+	events.push(accept(&mut state, lease(1, JudgeAction::Reserve)));
+	let expires = state.queues["q"].executions["0"].judge_until.unwrap();
+	assert!(matches!(
+		decide(&state, command(&state, lease(1, JudgeAction::LocalNotYet))).unwrap(),
+		Decision::Refused { .. }
+	));
+	events.push(accept(&mut state, lease(1, JudgeAction::AuthorizeDispatch)));
+	for blocked_state in [
+		JudgeDispatchState::DispatchAuthorized,
+		JudgeDispatchState::DispatchedOutcomeUnknown,
+		JudgeDispatchState::HandoffCommitted,
+	] {
+		match blocked_state {
+			JudgeDispatchState::DispatchAuthorized => {}
+			JudgeDispatchState::DispatchedOutcomeUnknown => {
+				events.push(accept(&mut state, lease(1, JudgeAction::OutcomeUnknown)));
+			}
+			JudgeDispatchState::HandoffCommitted => {
+				events.push(accept(&mut state, lease(1, JudgeAction::HandoffCommitted)));
+			}
+		}
+		assert_eq!(
+			state
+				.current_attempt("q", "0")
+				.unwrap()
+				.judge_dispatch_state,
+			Some(blocked_state)
+		);
+		let mut after_expiry = command(&state, lease(2, JudgeAction::Reserve));
+		after_expiry.at = expires + chrono::Duration::minutes(1);
+		assert!(
+			matches!(
+				decide(&state, after_expiry).unwrap(),
+				Decision::Refused { .. }
+			),
+			"natural expiry must not reopen {blocked_state:?}"
+		);
+	}
+
+	// Settling via Release clears both the lease and the dispatch marker. The
+	// handed-off generation stays spent, so the item moves to the next one.
+	events.push(accept(&mut state, lease(1, JudgeAction::Release)));
+	assert!(state.queues["q"].executions["0"].judge_until.is_none());
+	assert_eq!(
+		state
+			.current_attempt("q", "0")
+			.unwrap()
+			.judge_dispatch_state,
+		None
+	);
+	assert_eq!(state.queues["q"].executions["0"].judge_generation, 2);
+	events.push(accept(&mut state, lease(3, JudgeAction::Reserve)));
+	assert_eq!(state.queues["q"].executions["0"].judge_generation, 3);
+
+	// A lease ends even after its item went back to work.
+	events.push(accept(
+		&mut state,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::Running,
+		},
+	));
+	assert!(matches!(
+		decide(&state, command(&state, lease(3, JudgeAction::NotYet))).unwrap(),
+		Decision::Refused { .. }
+	));
+	events.push(accept(&mut state, lease(3, JudgeAction::Release)));
+	assert!(state.queues["q"].executions["0"].judge_until.is_none());
+	let replayed = fold(&events).unwrap();
+	assert_eq!(replayed.queues["q"].executions["0"].judge_generation, 3);
+	assert_eq!(
+		replayed.queues["q"].executions["0"].judge_not_yet_attempts,
+		1
+	);
+}
+
+#[test]
 fn legacy_topology_requests_and_proposals_replay_without_opening_requests() {
 	let (state, mut events) = setup(0);
 	let task_a = state.members["a"].task;
@@ -861,6 +971,11 @@ fn running_pairs(items: usize) -> (State, Vec<Event>) {
 			"ask":[], "pass":[[from,to]], "why":"review"
 		}));
 	}
+	// `c` joins both seats now, so `a` may not ask it before they return.
+	doc["threads"]
+		.as_array_mut()
+		.unwrap()
+		.retain(|thread| thread["id"] != "a-c");
 	doc["load_balancing"][0]["members"] = json!(["d", "e"]);
 	let (mut state, mut events) = start_team(doc, &["a", "c", "d", "e"]);
 	events.push(accept(&mut state, enqueue(0, items)));
@@ -914,7 +1029,8 @@ fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
 			},
 		));
 	}
-	// A newer generation, reported by one seat, takes over all four.
+	// A newer generation takes over only the seat that reported it. The others
+	// still wait for the older one.
 	let second = hold(32, 2, ProfileHoldKind::SignIn);
 	events.push(accept(&mut state, open_hold(&second, 1, "e")));
 	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
@@ -933,6 +1049,23 @@ fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
 		&mut state,
 		resolve_hold(
 			&second,
+			ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		),
+	);
+	events.push(released);
+	assert!(effects.is_empty());
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::Waiting
+		);
+	}
+	let (released, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&first,
 			ProfileHoldResolution::Released {
 				credential_generation: 1,
 			},

@@ -749,7 +749,7 @@ The set of requests that may share a provider's cached prefix. It is never wider
 _Avoid_: cache key, cache namespace
 
 **Tenant Cache Salt**:
-The first line of `system` in every request of a Run: a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
+The first line of the leading instruction block in every request of a Run (`system` on Chat routes, or the leading `developer` message on Responses routes): a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
 _Avoid_: cache key, tenant hash, prompt salt
 
 **Sticky-routing id**:
@@ -763,6 +763,10 @@ _Avoid_: cache key, salt secret, Master Key
 **Retrieval Key**:
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
+
+**Query Policy**:
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. `accepted-inputs-first@1`, newest input first and the Task seed last, is the only one, and registration writes it into every new declaration. A stored declaration that names `task-inputs@1`, or names none, is refused (ADR 0249).
+_Avoid_: retrieval order, search prompt
 
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
@@ -799,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints. Once #2133 lands, a Run sends them whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -831,7 +835,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
@@ -1588,8 +1592,8 @@ _Avoid_: finished, settling (as a Run status), pending
 What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
 _Avoid_: settlement job, settle event
 
-**Card Writer** (#1847, #1934; ADR 0222):
-Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
+**Card Writer** (#1847, #1934, #2016; ADRs 0222, 0227 and 0233):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197, 0218 and 0240):
@@ -1705,6 +1709,10 @@ _Avoid_: Task Pod reservation (CPU and memory), bytes used
 **Task Layer checkpoint** (#1577):
 A copy of a Task Layer's changes captured for a particular Stint, relative to the Space Base and any inherited version in use at capture. A verified checkpoint may predate the Task's last write.
 _Avoid_: Fold, Space Base
+
+**Checkpoint Tree** (#2101, #1903, ADR 0255):
+An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
+_Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
 
 **Runner archive** (#1710):
 The copy of a Task Layer checkpoint that the Runner keeps for each Task Pod. It is separate from the checkpoint saved in the Tenant's storage. It can outlive the Pod's replacement, so a replaced Pod's Runner archives still count as a copy location.

@@ -11,8 +11,8 @@ use aidash_application::{
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, OnConflict, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -71,15 +71,18 @@ impl Scope<'_> {
 		grant: Uuid,
 		admission: Uuid,
 	) -> NativeResult<()> {
-		let id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
+		let id: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut **self.access.tx)
 		.await?;
 		if id.is_none() {
 			return Err(crate::Error::Forbidden);
@@ -273,7 +276,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(json!(request), None)
 				}
 				Effect::Claim { revision, agent } => {
-					let claimed = store
+					let (claimed, finalization) = store
 						.claim_in(&mut self.access.tx, task, revision, owner, agent, None)
 						.await?;
 					crate::apps::knowledge::repositories::bindings::claimed(
@@ -283,6 +286,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						agent,
 					)
 					.await?;
+					store
+						.finish_claim_in(&mut self.access.tx, &claimed, finalization)
+						.await?;
 					(json!(claimed), None)
 				}
 				Effect::Transition {
@@ -752,10 +758,10 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_search(&mut self, thread: Uuid, input: &Value) -> Result<Value> {
-		super::search::thread_search(self.access, &self.runtime.store, thread, input)
-			.await
-			.map_err(Into::into)
+	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
+		Err(aidash_application::Error::Internal(
+			"remote thread_search must execute outside the command transaction (ADR 0234)".into(),
+		))
 	}
 	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
 		let result: NativeResult<Value> = async {
@@ -827,28 +833,15 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 	}
 	async fn memory_recall(
 		&mut self,
-		grant: Uuid,
-		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_query: &aidash_domain::memory::RecallQuery,
+		_reflect: bool,
 	) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			lease.lists();
-			crate::apps::knowledge::services::remote_memory::tools::recall(
-				&self.runtime.store,
-				&mut lease,
-				grant,
-				admission,
-				key,
-				query.clone(),
-				reflect,
-			)
-			.await
-		}
-		.await;
-		result.map_err(Into::into)
+		Err(aidash_application::Error::Internal(
+			"remote memory_recall must execute outside the command transaction (ADR 0234)".into(),
+		))
 	}
 	async fn memory_amend(
 		&mut self,

@@ -1,6 +1,7 @@
 //! Closing Extraction over the Run's retained and still authorized Journal.
+use super::super::memory_scope::{PhaseLease, with_phase};
 use super::{super::external_memory, *};
-use aidash_application::ports::memory::{Allowance, MemoryScope};
+use aidash_application::ports::memory::Allowance;
 use aidash_domain::{
 	Run,
 	context::{ContextEvent, HistoryEntry},
@@ -15,7 +16,7 @@ use std::{
 };
 
 use crate::apps::knowledge::services::memory_models::Models;
-use aidash_application::memory::dreaming::{PARALLELISM, Slice, run_parallel, slices};
+use aidash_application::memory::dreaming::{PARALLELISM, Slice, slices};
 use aidash_domain::memory::dreaming::Episode;
 const PAGE: u64 = 128;
 
@@ -72,24 +73,41 @@ fn eligible_terminal(state: &RunState) -> bool {
 async fn events(
 	lease: &mut Lease<'_>,
 	run: Uuid,
+	deadline: Option<&SettlementDeadline>,
 ) -> Result<(Vec<HistoryEntry>, BTreeMap<u64, DateTime<Utc>>)> {
 	let mut entries = Vec::new();
 	let mut times = BTreeMap::new();
 	let mut after = 0i64;
 	loop {
-		let rows = native::query(
-			&Query::select()
-				.columns(["seq", "event", "created_at"])
-				.from(crate::apps::execution::repositories::context_journal::EVENTS)
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("seq").gt(after))
-				.order_by("seq", Order::Asc)
-				.limit(PAGE)
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+		let mut query = Query::select();
+		query
+			.columns(["seq", "event", "created_at"])
+			.from(crate::apps::execution::repositories::context_journal::EVENTS)
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("seq").gt(after))
+			.order_by("seq", Order::Asc)
+			.limit(PAGE);
+		let guard = match deadline {
+			Some(deadline) => Some(
+				deadline
+					.begin_lock("engine_job_closing_events", lease.tx().as_mut())
+					.await?,
+			),
+			None => None,
+		};
+		let held = lock_order::late::query_all(
+			lease.tx().as_mut(),
+			LockResource::RunContextEvents,
+			vec![LockKey::All],
+			LockMode::Share,
+			query,
+			None,
 		)
-		.fetch_all(&mut **lease.tx())
-		.await?;
+		.await;
+		let rows = match guard {
+			Some(guard) => guard.settle(lease.tx().as_mut(), held).await?,
+			None => held?,
+		};
 		for row in &rows {
 			after = row.try_get("seq")?;
 			times.insert(after as u64, row.try_get("created_at")?);
@@ -102,9 +120,13 @@ async fn events(
 	Ok((entries, times))
 }
 
-pub(super) async fn eligible(lease: &mut Lease<'_>, run: &Run) -> Result<Vec<Citation>> {
+async fn eligible(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	deadline: &SettlementDeadline,
+) -> Result<Vec<Citation>> {
 	let coverage = Default::default();
-	let (entries, _) = events(lease, run.id).await?;
+	let (entries, _) = events(lease, run.id, Some(deadline)).await?;
 	let sources = external_memory::RunSources::load(lease, run).await?;
 	let entries = retain_eligible(entries, &sources);
 	Ok(closing::eligible_ranges(&entries, &coverage)
@@ -137,8 +159,177 @@ fn unchanged(record: &Run, revision: i64, bank: &Bank) -> bool {
 		&& record.home_node == bank.home
 }
 
+/// What one Closing Extraction reads from the Run before its first model call.
+struct Closing {
+	record: Run,
+	/// The Journal ranges, cut to what one model call may read.
+	parts: Vec<Slice>,
+	locators: Vec<serde_json::Value>,
+	answer: Option<serde_json::Value>,
+	times: BTreeMap<u64, DateTime<Utc>>,
+	/// Everything fits one call, and the Run used no external source.
+	single: bool,
+	replay: Option<closing::WireRequest>,
+}
+
+/// Read the Run and its eligible Journal in one transaction. `None` when there
+/// is nothing to learn from.
+async fn prepare_closing(
+	outside: &mut aidash_application::OutsideTx,
+	open: &dyn PhaseLease,
+	bank: &Bank,
+	run: Uuid,
+	revision: i64,
+	ranges: &[Citation],
+	bounds: &Bounds,
+) -> Result<Option<Closing>> {
+	with_phase(open, outside, false, move |lease, _within| {
+		Box::pin(async move {
+			let record = run_record(lease, run).await?;
+			if !unchanged(&record, revision, bank) {
+				return Err(Error::Forbidden);
+			}
+			let access = lease.require_access()?;
+			if !access.run_visible(&record).await? {
+				return Err(Error::Forbidden);
+			}
+			if ranges.is_empty() {
+				return Ok(None);
+			}
+			for range in ranges {
+				units::current(
+					lease,
+					bank.thread,
+					&[Evidence::JournalRange {
+						run_id: run,
+						from_seq: range.from_seq,
+						through_seq: range.through_seq,
+					}],
+					bounds.max_graph_visits,
+				)
+				.await?;
+			}
+			let (entries, times) = events(lease, run, None).await?;
+			let sources = external_memory::RunSources::load(lease, &record).await?;
+			let external = sources.has_external_invocation
+				|| entries.iter().any(|e| sources.is_external(&e.event));
+			let entries = retain_eligible(entries, &sources);
+			let ranges: Vec<RangeInclusive<u64>> =
+				ranges.iter().map(|r| r.from_seq..=r.through_seq).collect();
+			if closing::eligible_ranges(&entries, &Default::default()) != ranges {
+				return Err(Error::Conflict("Closing Journal changed".into()));
+			}
+			let mut locators = Vec::new();
+			let mut answer = None;
+			let selected = entries
+				.into_iter()
+				.filter(|entry| ranges.iter().any(|r| r.contains(&entry.seq)))
+				.inspect(|entry| match &entry.event {
+					ContextEvent::Tool { call, .. } => {
+						locators.push(json!({"seq":entry.seq,"tool_call_id":call.id}))
+					}
+					ContextEvent::Assistant { text, .. } => {
+						answer = Some(json!({"seq":entry.seq,"text":text}))
+					}
+					_ => {}
+				});
+			let parts = slices(selected, bounds.max_input_bytes / 2);
+			let single = parts.len() == 1 && !external;
+			let replay = if single {
+				let ids = locators
+					.iter()
+					.filter_map(|v| v["tool_call_id"].as_str())
+					.collect::<Vec<_>>();
+				super::super::closing_prefixes::load(lease, run)
+					.await?
+					.filter(|p| p.has_tool_results(&ids))
+			} else {
+				None
+			};
+			Ok(Some(Closing {
+				record,
+				parts,
+				locators,
+				answer,
+				times,
+				single,
+				replay,
+			}))
+		})
+	})
+	.await
+}
+
+/// The way to one job's models and database phases while it extracts.
+struct Extraction<'a> {
+	open: &'a dyn PhaseLease,
+	models: &'a Models,
+	bank: &'a Bank,
+	duty: &'a DutyPin,
+	run: Uuid,
+	revision: i64,
+}
+
+impl Extraction<'_> {
+	/// Check the Run, its Journal and the hints of the answers of one round, then
+	/// store `mutations` unless a later round can still set the answers aside.
+	/// Returns the mutations that are not stored yet.
+	async fn settle_round(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		mutations: Vec<Mutation>,
+		last: bool,
+	) -> Result<Vec<Mutation>> {
+		let Self {
+			open,
+			models,
+			bank,
+			duty,
+			run,
+			revision,
+		} = *self;
+		with_phase(open, outside, true, move |lease, _within| {
+			Box::pin(async move {
+				// The Run may have moved on while the models answered. The next
+				// attempt reads it again and decides whether it is still eligible.
+				if !unchanged(&run_record(lease, run).await?, revision, bank) {
+					return Err(Error::Conflict(
+						"closing Run changed during the model call".into(),
+					));
+				}
+				crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+					&mut **lease.tx(),
+					run,
+					LockMode::Share,
+				)
+				.await?;
+				super::require_hints(lease, models).await?;
+				// An answer that saw topic hints can still be set aside, until the last
+				// round has authorized them all. Units stored before would outlive it,
+				// and the next answer could not use their operation ID again.
+				let revocable = models
+					.hints_seen()
+					.is_some_and(|(_, seen)| !seen.is_empty());
+				if revocable && !last {
+					return Ok(mutations);
+				}
+				for mutation in &mutations {
+					repository::mutate_versioned(lease, mutation, &models.policy.bounds, duty)
+						.await?;
+				}
+				Ok(Vec::new())
+			})
+		})
+		.await
+		.map_err(|error| changed_during_call(models.operation, error))
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn learn(
-	scope: &mut super::super::memory_scope::Scope<'_, '_>,
+	outside: &mut aidash_application::OutsideTx,
+	open: &dyn PhaseLease,
+	models: &Models,
 	bank: &Bank,
 	duty: &DutyPin,
 	run: Uuid,
@@ -146,87 +337,59 @@ pub(super) async fn learn(
 	ranges: &[Citation],
 	hints: &[aidash_domain::memory::dreaming::TopicHint],
 ) -> Result<Episode> {
-	let record = run_record(scope.lease, run).await?;
-	if !unchanged(&record, revision, bank) {
-		return Err(Error::Forbidden);
-	}
-	let access = scope.lease.access().ok_or(Error::Forbidden)?;
-	if !access.run_visible(&record).await? {
-		return Err(Error::Forbidden);
-	}
-	if ranges.is_empty() {
+	let bounds = &models.policy.bounds;
+	let Some(Closing {
+		record,
+		parts,
+		locators,
+		answer,
+		times,
+		single,
+		replay,
+	}) = prepare_closing(outside, open, bank, run, revision, ranges, bounds).await?
+	else {
 		return Ok(Episode::default());
-	}
-	let bounds = &scope.models.policy.bounds;
-	for range in ranges {
-		units::current(
-			scope.lease,
-			bank.thread,
-			&[Evidence::JournalRange {
-				run_id: run,
-				from_seq: range.from_seq,
-				through_seq: range.through_seq,
-			}],
-			bounds.max_graph_visits,
-		)
-		.await?;
-	}
-	let (entries, times) = events(scope.lease, run).await?;
-	let sources = external_memory::RunSources::load(scope.lease, &record).await?;
-	let external =
-		sources.has_external_invocation || entries.iter().any(|e| sources.is_external(&e.event));
-	let entries = retain_eligible(entries, &sources);
-	let ranges: Vec<RangeInclusive<u64>> =
-		ranges.iter().map(|r| r.from_seq..=r.through_seq).collect();
-	if closing::eligible_ranges(&entries, &Default::default()) != ranges {
-		return Err(Error::Conflict("Closing Journal changed".into()));
-	}
-	let mut locators = Vec::new();
-	let mut answer = None;
-	let selected = entries
-		.into_iter()
-		.filter(|entry| ranges.iter().any(|r| r.contains(&entry.seq)))
-		.inspect(|entry| match &entry.event {
-			ContextEvent::Tool { call, .. } => {
-				locators.push(json!({"seq":entry.seq,"tool_call_id":call.id}))
-			}
-			ContextEvent::Assistant { text, .. } => {
-				answer = Some(json!({"seq":entry.seq,"text":text}))
-			}
-			_ => {}
-		});
-	let parts = slices(selected, bounds.max_input_bytes / 2);
-	let ids = locators
-		.iter()
-		.filter_map(|v| v["tool_call_id"].as_str())
-		.collect::<Vec<_>>();
-	let single = parts.len() == 1 && !external;
-	let replay = if single {
-		super::super::closing_prefixes::load(scope.lease, run)
-			.await?
-			.filter(|p| p.has_tool_results(&ids))
-	} else {
-		None
+	};
+	let extraction = Extraction {
+		open,
+		models,
+		bank,
+		duty,
+		run,
+		revision,
 	};
 	let mut merged = Episode::default();
 	let mut published = BTreeSet::new();
 	let mut mutations = Vec::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
+	let batches = parts.len().div_ceil(PARALLELISM);
 	for (batch, group) in parts.chunks(PARALLELISM).enumerate() {
-		let mut pending = Vec::new();
-		let mut episodes = Vec::new();
-		for offset in 0..group.len() {
-			let model = scope
-				.models
-				.slice(scope.lease, batch * PARALLELISM + offset)
-				.await?;
-			pending.push((offset, model));
-			episodes.push(Episode::default());
+		let count = group.len();
+		let prepared = with_phase(open, outside, false, move |lease, _within| {
+			Box::pin(async move {
+				let mut prepared = Vec::with_capacity(count);
+				for offset in 0..count {
+					prepared.push(models.slice(lease, batch * PARALLELISM + offset).await?);
+				}
+				Ok(prepared)
+			})
+		})
+		.await
+		.map_err(|error| {
+			if batch == 0 {
+				error
+			} else {
+				changed_during_call(models.operation, error)
+			}
+		})?;
+		let mut pending = Vec::with_capacity(count);
+		for (offset, slice) in prepared.into_iter().enumerate() {
+			pending.push((offset, slice.resolve_origins(outside).await?));
 		}
+		let mut episodes = (0..count).map(|_| Episode::default()).collect::<Vec<_>>();
 		// A continuation is another paid call. Commit this round's facts and
 		// recheck the claim before admitting it, even for a single slice.
 		for call in 0..calls {
-			scope.leave().await?;
 			let work = std::mem::take(&mut pending)
 				.into_iter()
 				.map(|(offset, model)| {
@@ -249,51 +412,53 @@ pub(super) async fn learn(
 					if !hints.is_empty() {
 						guidance["existing_topics"] = json!(hints);
 					}
+					(offset, model, part, guidance)
+				})
+				.collect::<Vec<_>>();
+			// Every call runs outside all database transactions, on a capability
+			// root of its own (ADR 0234).
+			let outcomes = crate::database::provider_io::map_isolated_roots(
+				work,
+				PARALLELISM,
+				|(offset, model, part, guidance)| {
 					let replay = replay.clone();
 					let rebuild = single.then(|| record.clone());
-					async move {
-						let result = extract(
-							&model,
-							run,
-							&part,
-							guidance,
-							replay.as_ref(),
-							rebuild.as_ref(),
-							Allowance {
-								calls: calls - call,
-							},
-						)
-						.await?;
-						Ok::<_, Error>((offset, model, result))
+					move |outside| {
+						Box::pin(async move {
+							let result = extract(
+								outside,
+								&model,
+								run,
+								&part,
+								guidance,
+								replay.as_ref(),
+								rebuild.as_ref(),
+								Allowance {
+									calls: calls - call,
+								},
+							)
+							.await?;
+							Ok::<_, Error>((offset, model, result))
+						})
 					}
-				})
-				.collect();
-			let results = run_parallel(work, |future| future)
-				.await
-				.into_iter()
-				.collect::<Result<Vec<_>>>()?;
-			scope.reenter().await?;
-			if !unchanged(&run_record(scope.lease, run).await?, revision, bank) {
-				return Err(Error::Conflict(
-					"closing Run changed during the model call".into(),
-				));
-			}
-			crate::apps::execution::models::context_journal::RunContextJournal::require_events(
-				&mut **scope.lease.tx(),
-				run,
-				LockType::Share,
+				},
 			)
-			.await?;
-			super::require_hints(scope.lease, scope.models).await?;
+			.await;
+			let mut results = Vec::with_capacity(outcomes.len());
+			for outcome in outcomes {
+				results.push(outcome.map_err(|error| Error::Internal(error.to_string()))??);
+			}
+			// The outcomes arrive as the calls end. The facts keep the Journal's order.
+			results.sort_by_key(|(offset, ..)| *offset);
 			for (offset, model, result) in results {
 				let episode = &mut episodes[offset];
 				let before = episode.facts.len();
 				episode.merge(result.facts, !result.dropped.is_empty());
 				episode.merge_meta(result.topic_slug, result.title, result.summary);
-				if scope.models.shadow_units() {
+				if models.shadow_units() {
 					let index = (batch * PARALLELISM + offset) * Answer::MAX_CALLS + call;
 					let operation = crate::semantic::native_memory::request_id(
-						scope.models.operation,
+						models.operation,
 						&format!("closing:{index}"),
 					)?;
 					let mut changes = Vec::new();
@@ -313,7 +478,7 @@ pub(super) async fn learn(
 					if !changes.is_empty() {
 						mutations.push(Mutation {
 							operation_id: operation,
-							provider: scope.models.provider.clone(),
+							provider: models.provider.clone(),
 							bank: bank.clone(),
 							changes,
 						});
@@ -327,18 +492,8 @@ pub(super) async fn learn(
 					}
 				}
 			}
-			// An answer that saw topic hints can still be set aside, until the last
-			// round has authorized them all. Units stored before would outlive it,
-			// and the next answer could not use their operation ID again.
-			let revocable = scope
-				.models
-				.hints_seen()
-				.is_some_and(|(_, seen)| !seen.is_empty());
-			if !revocable {
-				for mutation in mutations.drain(..) {
-					repository::mutate_versioned(scope.lease, &mutation, bounds, duty).await?;
-				}
-			}
+			let last = batch + 1 == batches && pending.is_empty();
+			mutations = extraction.settle_round(outside, mutations, last).await?;
 			if pending.is_empty() {
 				break;
 			}
@@ -346,9 +501,6 @@ pub(super) async fn learn(
 		for episode in episodes {
 			merged.merge_episode(episode);
 		}
-	}
-	for mutation in &mutations {
-		repository::mutate_versioned(scope.lease, mutation, bounds, duty).await?;
 	}
 	Ok(merged)
 }
@@ -366,7 +518,9 @@ fn source_times(
 		.collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract(
+	outside: &mut aidash_application::OutsideTx,
 	models: &Models,
 	run: Uuid,
 	part: &Slice,
@@ -380,6 +534,7 @@ async fn extract(
 	);
 	Ok(models
 		.closing(
+			outside,
 			json!({"guidance":guidance,"eligible_journal":part.events}),
 			replay,
 			rebuild,
@@ -408,21 +563,32 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 	};
 	let store = store.clone();
 	let id = run.id;
-	tokio::spawn(async move {
-		let _permit = permit;
-		if let Err(error) = schedule_run(&store, id).await {
-			match error {
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::CredentialForbidden(_)
-				| Error::Conflict(_) => {}
-				_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
-			}
-		}
-	});
+	let _ = crate::database::provider_io::spawn_detached_root_under(
+		store.run_drains.service_slot("engine_job_closing"),
+		move |outside| {
+			Box::pin(async move {
+				let _permit = permit;
+				if let Err(error) = schedule_run(outside, &store, id).await {
+					match error {
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::CredentialForbidden(_)
+						| Error::Conflict(_) => {}
+						_ => {
+							tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed")
+						}
+					}
+				}
+			})
+		},
+	);
 }
 
-pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
+pub(super) async fn schedule_run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+) -> Result<()> {
 	use crate::authorization::{access::Access, identity::SubjectIdentity};
 	let scope = store.run_tenancy(id).await?;
 	let Some(row) = native::query(
@@ -460,29 +626,48 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 		subject: row.try_get("root_subject")?,
 		credential_id: row.try_get("credential_id")?,
 	};
-	let mut tx = store.pool.begin(&scope).await?;
-	if let Some(credential) =
-		managed::credential(&mut tx, &identity.tenant, node.as_str(), &identity.subject).await?
-	{
+	let credential = store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			managed::credential(tx, &identity.tenant, node.as_str(), &identity.subject).await
+		})
+		.await?;
+	if let Some(credential) = credential {
 		identity.credential_id = credential;
 	}
-	tx.commit().await?;
-	let mut access = Access::begin(store, &identity).await?;
-	access.worker();
-	access.use_node(node.clone()).await?;
-	let enrollment = super::super::memory_enrollment::lock(&mut access, &node).await?;
-	memory_learning::dreaming::ensure(&mut access, store, &node, &enrollment).await?;
-	let pin = DutyPin {
-		duty: enrollment.duty.unwrap_or_default(),
-		revision: enrollment.revision,
-		stage: LearningStage::Extraction,
-	};
-	let mut lease = Lease::Scoped(Box::new(access));
-	let result = prepare(store, &mut lease, id, pin).await;
-	lease.finish(result).await
+	// The route is settled on its own. The job below takes the Thread and the
+	// Journal first, and they come before the enrollment in the lock order.
+	let pin = Access::scoped(outside, store, &identity, async |access| {
+		access.worker();
+		access.use_node(node.clone()).await?;
+		let enrollment = super::super::memory_enrollment::lock(access, &node).await?;
+		memory_learning::dreaming::ensure(access, store, &node, &enrollment).await?;
+		Ok(DutyPin {
+			duty: enrollment.duty.unwrap_or_default(),
+			revision: enrollment.revision,
+			stage: LearningStage::Extraction,
+		})
+	})
+	.await?;
+	leased_settlement::settle!("engine_job_closing_schedule", SETTLE_POLICY, |deadline| {
+		Access::scoped(outside, store, &identity, async |access| {
+			access.worker();
+			access.use_node(node.clone()).await?;
+			let mut lease = Lease::Inherited(access);
+			prepare(store, &mut lease, id, &node, pin.clone(), &deadline).await
+		})
+	})
+	.map_err(SettlementError::into_error)
 }
 
-async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) -> Result<()> {
+async fn prepare(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	id: Uuid,
+	node: &aidash_domain::nodes::NodeName,
+	duty: DutyPin,
+	deadline: &SettlementDeadline,
+) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
 	use reinhardt::query::{BinOper, types::PgBinOper};
 	let run: Run = crate::database::query_as(
@@ -497,11 +682,18 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !terminal(&run) || !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !access.run_visible(&run).await? {
 		return Err(Error::Forbidden);
 	}
-	repository::lock_thread(lease, run.thread_id, true).await?;
+	lock_thread_with_deadline(
+		lease,
+		Some(deadline),
+		"engine_job_closing_schedule",
+		run.thread_id,
+		true,
+	)
+	.await?;
 	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
 		return Ok(());
 	};
@@ -564,18 +756,24 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	if !policy.learn_from_runs {
 		return Ok(());
 	}
-	let ranges = eligible(lease, &run).await?;
+	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {
 		participant: None,
 		..binding.bank
 	};
 	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
+	// The pin was read in an earlier transaction.
+	let access = lease.require_access()?;
+	let enrollment = super::super::memory_enrollment::read_for_dispatch(access, node).await?;
+	if enrollment.revision != duty.revision || enrollment.duty.unwrap_or_default() != duty.duty {
+		return Err(Error::Conflict("memory enrollment changed".into()));
+	}
 	let episode = episodes::describe(lease, &bank, Some(id), None).await?;
 	if !episode.pending(lease, &bank, None).await? {
 		return Ok(());
 	}
-	enqueue(
+	enqueue_with_deadline(
 		lease,
 		&bank,
 		&binding.provider,
@@ -590,6 +788,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		},
 		"pending",
 		None,
+		Some(deadline),
 	)
 	.await
 }

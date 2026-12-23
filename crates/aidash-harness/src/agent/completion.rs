@@ -6,7 +6,7 @@ use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
-		evidence::{Evidence, PublishAttempt, PublishFailure},
+		evidence::{Evidence, PublishAttempt},
 		judge_input_digest,
 	},
 	model_call::Purpose,
@@ -36,6 +36,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_goal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -94,7 +95,9 @@ impl Executor<'_> {
 		if record.is_none() && last_error.is_none() {
 			for _ in 0..2 {
 				match self
-					.call_goal_judge(run, token, agent, visibility, &goal, answer, evidence)
+					.call_goal_judge(
+						outside, run, token, agent, visibility, &goal, answer, evidence,
+					)
 					.await
 				{
 					Ok((judgment, model, cost_nanocredits)) => {
@@ -124,6 +127,7 @@ impl Executor<'_> {
 					{
 						return Err(Error::Port(source));
 					}
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => last_error = Some(error),
 				}
 			}
@@ -257,6 +261,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	async fn call_goal_judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -284,6 +289,7 @@ impl Executor<'_> {
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
+				outside,
 				run,
 				token,
 				visibility,
@@ -677,7 +683,10 @@ pub(super) fn record_completion_tool(
 	}
 	let operation = match &contract.identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:"),
-		ToolIdentity::Descriptor(reference) => reference.id.strip_prefix("aidash."),
+		ToolIdentity::Descriptor(reference) => reference
+			.id
+			.strip_prefix("aidash.")
+			.filter(|name| core_operation(context, &contract.identity) == Some(*name)),
 		_ => None,
 	};
 	if operation == Some("task_outcome")
@@ -686,26 +695,17 @@ pub(super) fn record_completion_tool(
 	{
 		context.task_outcome = Some(declaration);
 	}
+	use aidash_domain::tool::receipts::{PublishCall, PublishReceipt};
+	use serde::Deserialize;
 	if operation == Some("drive_publish")
-		&& output["job_id"].is_null()
-		&& let Some(destination) = call.arguments["destination"].as_str()
-		&& let Some(error) = output.get("error").filter(|error| !error.is_null())
+		&& let Ok(call) = PublishCall::deserialize(&call.arguments)
+		&& let Ok(receipt) = PublishReceipt::deserialize(output)
+		&& let Some(failure) = receipt.immediate_failure()
 	{
-		let message = error
-			.as_str()
-			.or_else(|| error["message"].as_str())
-			.unwrap_or("Drive publication failed");
-		let code = error["code"]
-			.as_str()
-			.or_else(|| error["kind"].as_str())
-			.unwrap_or("drive_publish_failed");
 		context.publish_failures.push(PublishAttempt {
-			destination: destination.trim_matches('/').to_owned(),
+			destination: call.destination.trim_matches('/').to_owned(),
 			at: chrono::Utc::now(),
-			failure: Some(PublishFailure {
-				code: code.to_owned(),
-				message: message.chars().take(300).collect(),
-			}),
+			failure: Some(failure),
 		});
 	}
 }

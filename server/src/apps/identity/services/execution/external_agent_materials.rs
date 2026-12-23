@@ -4,7 +4,7 @@
 use super::{conductor::teams, *};
 use aidash_application::{
 	capabilities::pod::files as scratch,
-	external_agent::{ResolvedMaterial, resolve_material, scratch_material},
+	external_agent::{MaterialPlan, ResolvedMaterial, prepare_material, scratch_material},
 	ports::capabilities::{
 		execution_pod::{FileManifestRequest, ManifestFile},
 		files::FileScopePort as _,
@@ -57,7 +57,7 @@ pub(super) async fn plan(
 					expected_digest: digest,
 				};
 				let mut files = crate::bootstrap::file_scope(Some(store), access, Some(run));
-				materials.push(resolve_material(&mut files, &metadata, source).await?);
+				materials.push(known_material(&mut files, &metadata, source).await?);
 			}
 		}
 	}
@@ -86,7 +86,7 @@ pub(super) async fn plan(
 					expected_digest: entry.file.digest,
 				};
 				let mut files = crate::bootstrap::file_scope(Some(store), access, Some(run));
-				materials.push(resolve_material(&mut files, &metadata, source).await?);
+				materials.push(known_material(&mut files, &metadata, source).await?);
 			}
 			QueueItemInputValue::Media(MediaSourceRef::ThreadAttachment { filename })
 				if attached.values().any(|name| name == filename) => {}
@@ -106,23 +106,30 @@ pub(super) async fn plan(
 	Ok(Plan { materials, roots })
 }
 
-/// The Pod that lists the files of a plan with roots.
-pub(super) async fn pod(store: &Store, access: &mut Access, run: &Run) -> Result<PodContext> {
-	crate::bootstrap::file_scope(Some(store), access, Some(run))
-		.pod(&run.metadata())
-		.await?
-		.ok_or_else(|| Error::Conflict("Scratch Space is unavailable".into()))
+/// A file the database knows: resolving it asks no Runner.
+async fn known_material(
+	files: &mut dyn aidash_application::ports::capabilities::files::FileScopePort,
+	run: &crate::domain::RunMetadata,
+	source: Material,
+) -> aidash_application::Result<ResolvedMaterial> {
+	match prepare_material(files, run, source).await? {
+		MaterialPlan::Ready(material) => Ok(material),
+		MaterialPlan::Scratch { .. } => Err(aidash_application::Error::Internal(
+			"a Scratch Space file is no attachment or Drive file".into(),
+		)),
+	}
 }
 
 /// The current version of every Scratch Space file below `roots`. The caller holds
 /// no transaction. Staging refuses a file that changes after this.
 pub(super) async fn scratch_files(
+	outside: &mut aidash_application::OutsideTx,
 	pod: &PodContext,
 	roots: &[Root],
 ) -> aidash_application::Result<Vec<ResolvedMaterial>> {
 	let mut found = BTreeMap::new();
 	for root in roots {
-		list(pod, &root.path, &mut found).await?;
+		list(outside, pod, &root.path, &mut found).await?;
 		require(root, &found)?;
 	}
 	found.into_values().map(scratch_material).collect()
@@ -214,6 +221,7 @@ fn input_root(text: &str) -> Result<Option<Root>> {
 
 /// Every file at or below `root` in its current version. Nothing, if it is absent.
 async fn list(
+	outside: &mut aidash_application::OutsideTx,
 	pod: &PodContext,
 	root: &str,
 	found: &mut BTreeMap<String, ManifestFile>,
@@ -229,7 +237,7 @@ async fn list(
 		missing_ok: true,
 	};
 	loop {
-		let page = scratch::manifest_page(pod, &request).await?;
+		let page = scratch::manifest_page(outside, pod, &request).await?;
 		let next = page.files.last().map(|file| file.path.clone());
 		found.extend(page.files.into_iter().map(|file| (file.path.clone(), file)));
 		if found.len() > FILE_LIMIT {

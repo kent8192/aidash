@@ -45,10 +45,18 @@ pub(super) trait SendPhases: Send {
 	/// A file that streamed; removing it is its owner's drop.
 	type Staged: Send;
 	/// Phase 1, in one short transaction. `None` when the call was sent.
-	async fn admit(&mut self) -> Result<Option<Self::Admitted>>;
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<Self::Admitted>>;
 	fn files(&self, admitted: &Self::Admitted) -> usize;
 	/// Phase 2, with no transaction open.
-	async fn stage(&mut self, admitted: &Self::Admitted, index: usize) -> Result<Self::Staged>;
+	async fn stage(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+		index: usize,
+	) -> Result<Self::Staged>;
 	/// Phase 3, in a second short transaction.
 	async fn complete(
 		&mut self,
@@ -57,14 +65,17 @@ pub(super) trait SendPhases: Send {
 	) -> Result<()>;
 }
 
-pub(super) async fn three_phases<P: SendPhases>(phases: &mut P) -> Result<()> {
-	let Some(admitted) = phases.admit().await? else {
+pub(super) async fn three_phases<P: SendPhases>(
+	outside: &mut aidash_application::OutsideTx,
+	phases: &mut P,
+) -> Result<()> {
+	let Some(admitted) = phases.admit(outside).await? else {
 		return Ok(());
 	};
 	let mut staged = Vec::with_capacity(phases.files(&admitted));
 	for index in 0..phases.files(&admitted) {
 		// A failure drops what already streamed.
-		staged.push(phases.stage(&admitted, index).await?);
+		staged.push(phases.stage(outside, &admitted, index).await?);
 	}
 	// Completion takes the staged files; they are removed when it is done,
 	// whether it attached them or was refused.
@@ -157,48 +168,80 @@ impl SendPhases for Local<'_> {
 	type Admitted = Admitted;
 	type Staged = StagedFile;
 
-	async fn admit(&mut self) -> Result<Option<Admitted>> {
-		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
-		let prepare: Result<Option<Admitted>> = async {
-			self.writable(&mut access).await?;
-			// Older successful posts predate the receipt. The invocation
-			// journal has already checked this key's complete original input.
-			let posted = self.posted(&mut access).await?;
-			let Some(files) = aidash_application::capabilities::files::snapshot_message_files_once(
-				&mut crate::bootstrap::file_scope(Some(self.store), &mut access, Some(self.run)),
-				&self.run.metadata(),
-				self.receipt_key,
-				&self.receipt_digest,
-				posted,
-				self.paths,
-			)
-			.await?
-			else {
-				return Ok(None);
-			};
-			// An Agent describes every image it posts, so people and Agents
-			// that cannot see it can still find and understand it (#622
-			// decision 7).
-			if let Some((file, _)) = files.files.iter().find(|(file, _)| {
-				file.media_type.starts_with("image/") && !self.descriptions.contains_key(&file.path)
-			}) {
-				return Err(Error::Invalid(format!(
-					"{} is an image: give it an Image Description in image_descriptions",
-					file.path
-				)));
+	async fn admit(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<Admitted>> {
+		let worker = self.worker;
+		let this = &*self;
+		// Placing the Task Pod runs with the lease released (ADR 0255 §4).
+		let mut rounds = super::OutsideRounds::default();
+		let prepared = loop {
+			let placed = rounds.take();
+			let attempt = async {
+				let outer = worker.access.read().await;
+				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let prepare: Result<Option<(String, _)>> = async {
+					this.writable(&mut access).await?;
+					// Older successful posts predate the receipt. The invocation
+					// journal has already checked this key's complete original input.
+					let posted = this.posted(&mut access).await?;
+					let mut scope =
+						crate::bootstrap::file_scope(Some(this.store), &mut access, Some(this.run));
+					scope.outside = placed;
+					let pod = aidash_application::capabilities::files::prepare_message_files_once(
+						&mut scope,
+						&this.run.metadata(),
+						this.receipt_key,
+						&this.receipt_digest,
+						posted,
+					)
+					.await?;
+					Ok(pod.map(|pod| (access.identity.tenant.clone(), pod)))
+				}
+				.await;
+				access.finish(prepare).await
 			}
-			// The files reach the object volume before phase 3 reserves them,
-			// so refuse now what the volume or the Tenant's storage cannot
-			// hold, as reserving an object would.
-			let total = files
-				.files
-				.iter()
-				.fold(0_u64, |total, (file, _)| total.saturating_add(file.size));
-			self.store
-				.capabilities
-				.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
-			if self
+			.await;
+			if let std::ops::ControlFlow::Break(prepared) = worker
+				.settle_outside(outside, &mut rounds, this.store, this.run, None, attempt)
+				.await
+			{
+				break prepared;
+			}
+		};
+		let Some((tenant, pod)) = prepared? else {
+			return Ok(None);
+		};
+		let files = aidash_application::capabilities::files::snapshot_message_files(
+			outside, pod, this.paths,
+		)
+		.await?;
+		// An Agent describes every image it posts, so people and Agents
+		// that cannot see it can still find and understand it (#622
+		// decision 7).
+		if let Some((file, _)) = files.files.iter().find(|(file, _)| {
+			file.media_type.starts_with("image/") && !this.descriptions.contains_key(&file.path)
+		}) {
+			return Err(Error::Invalid(format!(
+				"{} is an image: give it an Image Description in image_descriptions",
+				file.path
+			)));
+		}
+		// The files reach the object volume before phase 3 reserves them,
+		// so refuse now what the volume or the Tenant's storage cannot
+		// hold, as reserving an object would.
+		let total = files
+			.files
+			.iter()
+			.fold(0_u64, |total, (file, _)| total.saturating_add(file.size));
+		this.store
+			.capabilities
+			.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
+		let outer = worker.access.read().await;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let fits = async {
+			if this
 				.store
 				.capabilities
 				.free_bytes(&mut access)
@@ -209,21 +252,24 @@ impl SendPhases for Local<'_> {
 					"STORAGE_QUOTA: the message's files exceed the Tenant's storage".into(),
 				));
 			}
-			Ok(Some(Admitted {
-				tenant: access.identity.tenant.clone(),
-				files,
-			}))
+			Ok(())
 		}
 		.await;
-		access.finish(prepare).await
+		access.finish(fits).await?;
+		Ok(Some(Admitted { tenant, files }))
 	}
 
 	fn files(&self, admitted: &Admitted) -> usize {
 		admitted.files.files.len()
 	}
 
-	async fn stage(&mut self, admitted: &Admitted, index: usize) -> Result<StagedFile> {
-		StagedFile::stream(self.store, &admitted.files, index).await
+	async fn stage(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Admitted,
+		index: usize,
+	) -> Result<StagedFile> {
+		StagedFile::stream(outside, self.store, &admitted.files, index).await
 	}
 
 	async fn complete(&mut self, admitted: &Admitted, staged: Vec<StagedFile>) -> Result<()> {
@@ -252,7 +298,7 @@ impl SendPhases for Local<'_> {
 		)
 		.await?;
 		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let checked: Result<bool> = async {
 			self.writable(&mut access).await?;
 			self.posted(&mut access).await
@@ -347,7 +393,12 @@ const STAGING: &str = ".message-staging";
 const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 impl StagedFile {
-	async fn stream(store: &Store, files: &MessageFiles, index: usize) -> Result<Self> {
+	async fn stream(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		files: &MessageFiles,
+		index: usize,
+	) -> Result<Self> {
 		use sha2::{Digest, Sha256};
 		use tokio::io::AsyncWriteExt as _;
 		let (entry, _) = files
@@ -362,7 +413,7 @@ impl StagedFile {
 		let mut hash = Sha256::new();
 		let mut offset = 0_u64;
 		while offset < entry.size {
-			let part = files.part(index, offset).await?;
+			let part = files.part(outside, index, offset).await?;
 			if part.is_empty() {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}

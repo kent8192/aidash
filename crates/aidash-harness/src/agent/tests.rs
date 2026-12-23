@@ -619,6 +619,33 @@ impl ExecutionStore for Backend {
 			.push((attempt, batch.to_vec()));
 		Ok(())
 	}
+	fn progress_writer(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		struct Writer {
+			backend: Backend,
+			run: Run,
+			token: Uuid,
+			attempt: InferenceAttemptId,
+		}
+		#[async_trait]
+		impl InferenceProgressWriter for Writer {
+			async fn append(&self, batch: &[InferenceProgress]) -> Result<()> {
+				self.backend
+					.append_inference_progress(&self.run, self.token, self.attempt, batch)
+					.await
+			}
+		}
+		Some(Arc::new(Writer {
+			backend: self.clone(),
+			run: run.clone(),
+			token,
+			attempt,
+		}))
+	}
 	async fn finish_inference(
 		&self,
 		run: &Run,
@@ -1245,6 +1272,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn response_message(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,
@@ -1267,6 +1295,9 @@ impl ExecutionHome for Backend {
 
 #[async_trait]
 impl ExecutionAuthority for Backend {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()> {
 		let _ = (kind, id);
 		self.record("authority.action");
@@ -1375,9 +1406,14 @@ impl ExecutionAuthority for Backend {
 		self.0.settlements.lock().unwrap().push(settlement);
 		Ok(true)
 	}
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		if let Some(mut scratch) = self.0.scratch {
-			return aidash_application::execution::media::selected(&mut scratch, request).await;
+			return aidash_application::execution::media::selected(outside, &mut scratch, request)
+				.await;
 		}
 		self.0
 			.media_resolver
@@ -1411,8 +1447,8 @@ impl ExecutionAuthority for Backend {
 		Ok(Some(Box::new(self.clone())))
 	}
 
-	async fn suspend(&self) -> Result<()> {
-		self.record("authority.suspend");
+	async fn release(&self) -> Result<()> {
+		self.record("authority.release");
 		Ok(())
 	}
 	async fn resume(&self) -> Result<()> {
@@ -1435,6 +1471,26 @@ impl ExecutionAuthority for Backend {
 			Ok(())
 		}
 	}
+	async fn watch_inference_refusal(
+		&self,
+		mut stop: tokio::sync::oneshot::Receiver<()>,
+	) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = Option<Error>> + Send + 'static>>>
+	{
+		let backend = self.clone();
+		let interval = std::time::Duration::from_secs(if backend.is_remote() { 10 } else { 1 });
+		Ok(Box::pin(async move {
+			loop {
+				tokio::select! {
+					biased;
+					_ = &mut stop => return None,
+					() = tokio::time::sleep(interval) => {}
+				}
+				if let Err(error) = backend.recheck_inference().await {
+					return Some(error);
+				}
+			}
+		}))
+	}
 	fn is_remote(&self) -> bool {
 		self.0.remote_home
 	}
@@ -1446,7 +1502,12 @@ impl ExecutionEnvironment for Backend {
 		Ok(self.0.external_services.clone())
 	}
 
-	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+	async fn run_start_memory(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		_task: &Task,
+	) -> Result<Option<StartMemory>> {
 		if let Some(error) = self.0.start_memory_error {
 			return Err(error());
 		}
@@ -1506,6 +1567,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn context_source(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1568,7 +1630,13 @@ impl ExecutionEnvironment for Backend {
 		}
 	}
 
-	async fn poll_operation(&self, _run: &Run, operation: &str, input: Value) -> Result<Value> {
+	async fn poll_operation(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if !matches!(operation, "shell_poll" | "document_poll") {
 			return Err(Error::Forbidden);
 		}
@@ -1579,6 +1647,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn pin_plugin_tools(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		let _ = run;
@@ -1590,6 +1659,7 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn reconnect_plugin_tools(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		resource: &str,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
@@ -1597,7 +1667,7 @@ impl ExecutionEnvironment for Backend {
 		self.record("plugins.reconnect");
 		Ok(self.0.plugin_listing.clone())
 	}
-	async fn close_plugin_sessions(&self, run: Uuid) {
+	async fn close_plugin_sessions(&self, _outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		self.0.closed_sessions.lock().unwrap().push(run);
 	}
 
@@ -1723,6 +1793,20 @@ impl ExecutionEnvironment for Backend {
 		self.0.interruption.send_replace(None);
 		Ok(interruption)
 	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let backend = self.clone();
+		Box::pin(async move {
+			backend
+				.wait_for_inference_interruption(run, included_input_seq)
+				.await
+		})
+	}
 
 	fn node_id(&self) -> &str {
 		"aidash://fixture"
@@ -1818,6 +1902,7 @@ impl ExecutionVisibility for Backend {
 impl ModelProvider for Backend {
 	async fn infer(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -1961,7 +2046,11 @@ impl ModelProvider for Backend {
 }
 #[async_trait]
 impl InferenceReservation for Backend {
-	async fn settle(self: Box<Self>, response: &ModelResponse) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_: &mut aidash_application::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()> {
 		assert_eq!(response.usage_complete, !self.0.omit_output_usage);
 		self.record("reservation.settle");
 		Ok(())
@@ -2385,14 +2474,21 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		chrono::Duration::seconds(2)
 	);
 	for expected in [4, 8, 16, 30, 30] {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			fixture.run.recovery.home_poll.delay(),
 			chrono::Duration::seconds(expected)
@@ -2420,14 +2516,21 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		.as_mut()
 		.unwrap()
 		.response = Some(json!({"answer":"Continue"}));
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(fixture.run.phase(), RunPhase::Ready);
 	assert_eq!(
 		fixture.run.recovery.home_poll.delay(),
@@ -2530,10 +2633,16 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		}
 	}
 	fixture.run = last_write(&fixture).1;
-	Executor::new(&backend)
-		.advance(&mut fixture.run, token, &mut backend.clone())
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut fixture.run, token, &mut backend.clone())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let (event, resumed) = last_write(&fixture);
 	assert_eq!(event, "execution.outage_resumed");
 	assert_eq!(resumed.phase(), RunPhase::Thinking);
@@ -2553,10 +2662,16 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		assert!(matches!(&waited.state, RunState::Waiting(wait)
 			if wait.reason() == "outage" && wait.deadline() == Some(check_at)));
 		fixture.run = waited;
-		Executor::new(&backend)
-			.advance(&mut fixture.run, token, &mut backend.clone())
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut fixture.run, token, &mut backend.clone())
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 
 	crate::recovery::recover(
@@ -2593,14 +2708,21 @@ async fn terminal_home_status_is_reconciled_without_another_provider_call(
 	// Arrange
 	fixture.backend.0.task.lock().unwrap().status = status;
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), phase);
 	assert_eq!(
@@ -2635,12 +2757,20 @@ async fn unfinished_or_failed_dependencies_prevent_claim_and_inference(
 		.unwrap()
 		.dependency_status = Some(status);
 	// Act
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	// Assert
 	assert!(
@@ -2680,14 +2810,21 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 	Arc::get_mut(&mut fixture.backend.0).unwrap().scoped = true;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	let boundary = calls
@@ -2712,11 +2849,11 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 			"authority.inference",
 			"reservation.admit",
 			"usage.dispatch",
-			"authority.suspend",
+			"authority.release",
 			"visibility.suspend",
 			"inference.start",
 			"provider.infer",
-			"authority.suspend",
+			"authority.release",
 			"visibility.resume",
 			"usage.complete",
 			"reservation.settle",
@@ -2828,7 +2965,15 @@ async fn interrupted_attempt_becomes_unknown_when_the_run_dispatches_again(mut f
 		let backend = fixture.backend.clone();
 		let mut visibility = backend.clone();
 		let executor = Executor::new(&backend);
-		let interrupted = executor.advance(&mut fixture.run, backend.0.token, &mut visibility);
+		let interrupted =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					executor
+						.advance(outside, &mut fixture.run, backend.0.token, &mut visibility)
+						.await
+				},
+			));
 		tokio::pin!(interrupted);
 		tokio::select! {
 			biased;
@@ -2888,12 +3033,20 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 	state.deny_resume = resumed;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	// Assert
 	assert!(matches!(result, Err(Error::Forbidden)));
@@ -2946,14 +3099,21 @@ async fn a_child_task_that_cannot_be_confirmed_retries_the_step_without_calling_
 	let mut errors = vec![];
 	for _ in 0..2 {
 		errors.push(
-			Executor::new(&fixture.backend)
-				.advance(
-					&mut fixture.run,
-					fixture.backend.0.token,
-					&mut fixture.backend.clone(),
-				)
-				.await
-				.unwrap_err(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&fixture.backend)
+						.advance(
+							outside,
+							&mut fixture.run,
+							fixture.backend.0.token,
+							&mut fixture.backend.clone(),
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap_err(),
 		);
 	}
 	// Assert: the failure is the typed one the recovery path retries and then
@@ -2996,14 +3156,21 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 		..Default::default()
 	}));
 	// Act
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	let calls = fixture.backend.0.calls.lock().unwrap();
@@ -3021,14 +3188,21 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory =
 		Some(json!({"fact":"initial memory"}));
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
@@ -3075,14 +3249,21 @@ async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixtur
 		omitted_count: 0,
 	}];
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
@@ -3119,12 +3300,20 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.start_memory_error = Some(error);
-	let result = Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
 		.await;
 	assert_eq!(
 		matches!(result, Err(Error::TemporaryDatabase(_))),
@@ -3145,14 +3334,21 @@ async fn run_start_memory_failure_propagates_without_recording_a_recall(
 async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixture: Fixture) {
 	// Arrange / Act: separate invocations model separate durable worker steps.
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	// Assert
 	assert_eq!(fixture.run.phase(), RunPhase::Completed);
@@ -3251,7 +3447,13 @@ impl ExecutionTool for Advertised {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let _ = (run, input, key);
 		unexpected("ExecutionTool.invoke")
 	}
@@ -3281,7 +3483,13 @@ impl ExecutionTool for SkillList {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("skill_list.invoke")
 	}
 }
@@ -3301,7 +3509,13 @@ impl ExecutionTool for RecordReader {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("renamed_reader.invoke")
 	}
 }
@@ -3321,7 +3535,13 @@ impl ExecutionTool for Observer {
 	fn replay_safe(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unexpected("renamed_observer.invoke")
 	}
 }
@@ -3463,24 +3683,34 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 	state.provider_status = Some(503);
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	assert!(
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone()
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone()
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	Arc::get_mut(&mut fixture.backend.0).unwrap().deny_source = true;
 	assert!(matches!(
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone()
-			)
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone()
+				)
+				.await
+		))
+		.await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
@@ -3488,9 +3718,20 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 
 async fn advance_sources(fixture: &mut Fixture) -> Result<()> {
 	let backend = fixture.backend.clone();
-	Executor::new(&backend)
-		.advance(&mut fixture.run, backend.0.token, &mut backend.clone())
-		.await
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					backend.0.token,
+					&mut backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
 }
 
 fn recovery_policy(summary: bool) -> aidash_domain::context::policy::ContextPolicy {
@@ -4191,7 +4432,9 @@ async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixtu
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	// The restoration is saved under the step's lease; the step then pauses
 	// for authority before the model can read the restored originals.
@@ -4226,7 +4469,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(
 		fixture.run.context.revoked_summary_dependencies,
@@ -4240,7 +4485,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
@@ -4318,7 +4565,9 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	fixture.backend.script(vec![text("Completed task")]);
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert!(fixture.backend.progress_text().is_empty());
 	assert!(!calls(&fixture).contains(&"inference.append"));
@@ -5988,7 +6237,13 @@ impl ExecutionTool for Scripted {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let _ = (run, input);
 		self.keys.lock().unwrap().push(key.to_owned());
 		*self.invocations.lock().unwrap() += 1;
@@ -7928,7 +8183,13 @@ impl ExecutionTool for RefusedEarlyRead {
 			.map_or(Ok(()), |message| Err(Error::Invalid(message.into())))
 	}
 
-	async fn invoke(&self, _: &Run, _: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Run,
+		_: Value,
+		key: &str,
+	) -> Result<Value> {
 		assert!(
 			key.is_empty(),
 			"must refuse during fitting, before journaled delivery"
@@ -8613,9 +8874,11 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 
 	assert_eq!(count(&canonical, "source.skill"), 2);
 	assert_eq!(count(&canonical, "source.memory"), 1);
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
-	drop(requests);
+	assert!(
+		canonical.backend.0.requests.lock().unwrap()[1]
+			.instructions
+			.contains("Pinned Skills: changed")
+	);
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 
 	// A second load of the same Skill bumps the revision without
@@ -9482,14 +9745,21 @@ fn cited_file_versions_are_named_by_path_and_digest_prefix() {
 #[tokio::test]
 async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fixture: Fixture) {
 	fixture.run.recovery.lease_recoveries = 2;
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let events = fixture.backend.0.emitted.lock().unwrap();
 	let recovered = events
 		.iter()
@@ -10529,7 +10799,7 @@ fn card_denial(
 			}))
 			.unwrap();
 	}
-	aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+	*aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
 		.evaluate(intent)
 		.map(|_| ())
 		.unwrap_err()

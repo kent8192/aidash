@@ -181,21 +181,47 @@ impl OperationReconciliationRepository for Repository {
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
 	}
-	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		self.call("begin")?;
-		self.0.lock().unwrap().scopes += 1;
-		Ok(Box::new(Scope {
-			repository: self.clone(),
-			pending: None,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		_: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("OperationReconciliationRepository::with_scope");
+			self.call("begin")?;
+			self.0.lock().unwrap().scopes += 1;
+			let mut scope = Scope {
+				repository: self.clone(),
+				pending: None,
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			self.call("finish")?;
+			let mut trace = self.0.lock().unwrap();
+			trace.commit = result.is_ok();
+			if result.is_ok()
+				&& let Some(operation) = &scope.pending
+			{
+				trace.operation = operation.clone();
+			}
+			result
+		})
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(&self, _outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()> {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
 		assert_eq!(snapshot.area_id, Uuid::from_u128(2));
 		self.call("withdraw")
 	}
 	async fn read_external_material(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &Snapshot,
 		_material: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
@@ -210,7 +236,13 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl RunnerTransport for Repository {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		assert_eq!(
 			self.0.lock().unwrap().scopes,
 			0,
@@ -230,10 +262,7 @@ impl RunnerTransport for Repository {
 			return Ok(trace.health.clone());
 		}
 		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
-			let mut response = json!({
-				"protocol": "aidash-external-agent-jobs/1",
-				"verified": true,
-				"sign_in": trace.health["sign_in"],
+			let mut response = json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "sign_in": trace.health["sign_in"],
 			});
 			if !trace.health["capabilities"].is_null() {
 				response["capabilities"] = trace.health["capabilities"].clone();
@@ -449,21 +478,14 @@ impl OperationReconciliationScope for Scope {
 		self.repository.0.lock().unwrap().events.push(data);
 		Ok(())
 	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.repository.call("finish")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		trace.commit = result.is_ok();
-		if result.is_ok()
-			&& let Some(operation) = &self.pending
-		{
-			trace.operation = operation.clone();
-		}
-		result
-	}
 }
 
 async fn run(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, repository, repository, Uuid::from_u128(1)).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
@@ -705,6 +727,76 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 	assert_eq!(saved.result["exchange_id"], json!(id));
 	assert_eq!(saved.result["runner_acknowledged"], false);
 	assert!(!trace.calls.iter().any(|call| call.starts_with("area:")));
+}
+
+#[rstest]
+#[case::observed(RunControl::Active, "GET", "", json!({"status":"absent"}))]
+// The Runner answers with the record that keeps a delayed request from starting.
+#[case::cancelled(RunControl::Cancelled, "POST", "/cancel",
+	json!({"operation_id":Uuid::from_u128(1),"status":"cancelled","unknown":true}))]
+#[tokio::test]
+async fn an_external_agent_job_the_runner_does_not_know_stays_uncertain(
+	repository: Repository,
+	#[case] control: RunControl,
+	#[case] method: &str,
+	#[case] action: &str,
+	#[case] observed: Value,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.run.control = control;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = observed;
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let settled = trace.saved.last().unwrap();
+	assert_eq!(settled.state, "uncertain");
+	assert_eq!(settled.result["effects_may_have_occurred"], true);
+	assert_eq!(settled.result["termination_confirmed"], false);
+	let id = Uuid::from_u128(1);
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:{method}:{JOBS_PATH}/{id}{action}"))
+	);
+	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+}
+
+/// A withdrawal cancels a job outside the reconciliation. An accepted job whose
+/// record the Runner lost may have written files, and may still do so.
+#[rstest]
+#[case::accepted(true, "uncertain", false)]
+#[case::never_accepted(false, "cancelled", true)]
+#[tokio::test]
+async fn a_withdrawal_proves_no_stop_from_a_lost_record(
+	repository: Repository,
+	#[case] accepted: bool,
+	#[case] status: &str,
+	#[case] confirmed: bool,
+) {
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health = json!({"instance":"runner"});
+		trace.observed = json!({"operation_id":id,"status":"cancelled","unknown":true});
+	}
+	let (reply, _) = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			crate::external_agent::cancel(outside, &repository, id, "digest", "runner", accepted)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(reply["status"], status);
+	assert_eq!(reply["termination_confirmed"], confirmed);
+	assert_eq!(reply["executed"], accepted);
 }
 
 #[rstest]
@@ -1096,8 +1188,14 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 	struct LosesPost(Repository, String);
 	#[async_trait]
 	impl RunnerTransport for LosesPost {
-		async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-			let answer = self.0.request(method, path, body).await?;
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
+			let answer = self.0.request(outside, method, path, body).await?;
 			if path == JOBS_PATH {
 				return Err(Error::Invalid("connection lost".into()));
 			}
@@ -1126,11 +1224,14 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 			"timeout_seconds":600,"request":{"operation":"prompt","text":"Draft deck"}}});
 	}
 	let runner = LosesPost(repository.clone(), found.into());
-	assert!(
-		drive(&repository, &runner, Uuid::from_u128(1))
-			.await
-			.is_err()
-	);
+	let pass = async || {
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| drive(outside, &repository, &runner, Uuid::from_u128(1)).await,
+		))
+		.await
+	};
+	assert!(pass().await.is_err());
 	{
 		let mut trace = repository.0.lock().unwrap();
 		assert_eq!(trace.bodies.len(), 1);
@@ -1139,9 +1240,7 @@ async fn a_lost_dispatch_is_looked_up_before_a_missing_key_ends_it(
 			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
 		)));
 	}
-	drive(&repository, &runner, Uuid::from_u128(1))
-		.await
-		.unwrap();
+	pass().await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.bodies.len(), 1, "the job is never sent again");
 	let saved = trace.saved.last().unwrap();
@@ -1315,19 +1414,32 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 	struct CancelOnHealth(Repository);
 	#[async_trait]
 	impl RunnerTransport for CancelOnHealth {
-		async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
 			if path == "/v1/health" {
 				self.0.0.lock().unwrap().operation.state = "cancelling".into();
 			}
-			self.0.request(method, path, body).await
+			self.0.request(outside, method, path, body).await
 		}
 	}
 	repository.0.lock().unwrap().operation.result = json!({"dispatch_pending":true});
-	drive(
-		&repository,
-		&CancelOnHealth(repository.clone()),
-		Uuid::from_u128(1),
-	)
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			drive(
+				outside,
+				&repository,
+				&CancelOnHealth(repository.clone()),
+				Uuid::from_u128(1),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	let trace = repository.0.lock().unwrap();

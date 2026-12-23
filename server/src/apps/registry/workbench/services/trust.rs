@@ -31,11 +31,13 @@ pub async fn provide_trust(#[inject] runtime: Federation) -> TrustInspection {
 impl TrustInspection {
 	pub(crate) async fn inspect(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 	) -> Result<Inspection> {
 		aidash_application::registry::workbench::inspection::usage::inspect(
 			&crate::bootstrap::workbench_inspection_repository(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 		)
 		.await
@@ -43,12 +45,14 @@ impl TrustInspection {
 	}
 	pub(crate) async fn permission_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 		input: PermissionInput,
 	) -> Result<PermissionContext> {
 		aidash_application::registry::workbench::permissions::inspect(
 			&crate::bootstrap::workbench_permission_repository(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 			input,
 		)
@@ -58,12 +62,14 @@ impl TrustInspection {
 
 	pub(crate) async fn report(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 		query: ReportQuery,
 	) -> Result<Response> {
 		let output = aidash_application::registry::workbench::report::assemble(
 			&crate::bootstrap::workbench_report_sources(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 			query,
 		)

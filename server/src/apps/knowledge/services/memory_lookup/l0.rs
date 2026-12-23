@@ -2,7 +2,7 @@
 //! with per-delivered-entry Read Recheck dependencies (ADR 0241 and ADR 0242).
 use super::{Reader, db, document_lookup_disabled, node_allowed, scope_allowed};
 use crate::apps::identity::{models::AuthorizationThread, services::execution};
-use crate::{Error, Result, authorization::access::Access, database::native, store::Store};
+use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::ports::execution::StartMemory;
 use aidash_domain::{
 	Run, Task,
@@ -20,17 +20,13 @@ use aidash_domain::{
 	semantic::remote::Binding as RemoteSemanticBinding,
 	tool::conductor,
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 pub(crate) async fn start_l0(store: &Store, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
-	let mut access = execution::access_for_run(store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
 	let result = start_l0_in(&mut access, run, task).await;
 	access.finish(result).await
 }
@@ -67,9 +63,7 @@ pub(crate) async fn hydrate_l0(
 	run: &Run,
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
-	let mut access = execution::access_for_run(store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let mut access = execution::required_access_for_run(store, &run.metadata(), true).await?;
 	let result = hydrate_l0_in(&mut access, run, documents).await;
 	access.finish(result).await
 }
@@ -105,15 +99,17 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let tenant = access.identity.tenant.clone();
-	let saved: Option<Value> = native::query_scalar(
-		&Query::select()
+	let saved: Option<Value> = crate::database::lock_order::late::scalar_optional(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(grant)],
+		crate::database::lock_order::LockMode::Share,
+		Query::select()
 			.column(Alias::new("semantic"))
 			.from(Alias::new("authorization_remote_grants"))
 			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	let Some(saved) = saved else {
 		return Ok(None);
@@ -132,7 +128,8 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding =
+		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
@@ -196,7 +193,8 @@ pub(crate) async fn remote_hydrate_l0(
 		return Ok(json!({"status": "disabled"}));
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
-	let binding = super::super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding =
+		super::super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	let bank = binding.write_bank().clone();
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action).await?;

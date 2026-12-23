@@ -24,6 +24,10 @@ pub mod model_calls;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
+pub mod outside_tx;
+pub use outside_tx::OutsideTx;
+pub mod task_group;
+pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;
@@ -360,6 +364,16 @@ impl Error {
 		}
 	}
 
+	/// Whether a repository refused a change with this error. It then decided so
+	/// before it asked for a commit, so nothing was stored. After any other
+	/// error the commit may have taken effect.
+	pub(crate) fn is_refusal(&self) -> bool {
+		self.is_forbidden()
+			|| matches!(
+				self,
+				Self::Conflict(_) | Self::Invalid(_) | Self::NotFound(_) | Self::Unauthorized
+			)
+	}
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
 		match self {
 			Self::ForbiddenBecause(reason) => Some(*reason),
@@ -387,6 +401,16 @@ impl Error {
 			self,
 			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
 		)
+	}
+
+	/// Why the Runner refused a request, when this is such a refusal.
+	pub fn runner_code(
+		&self,
+	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
+		match self {
+			Self::Runner(refusal) => Some(&refusal.code),
+			_ => None,
+		}
 	}
 
 	/// The text of a failure that was once `External(String)`: an outside

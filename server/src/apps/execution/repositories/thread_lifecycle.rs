@@ -1,5 +1,6 @@
 //! Native tombstones and thread locks retain the original ordered query expressions.
 use crate::apps::execution::capabilities::serializers::thread_lifecycle::DeleteThread as NativeDeleteThread;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Error as NativeError, Result as NativeResult};
 use crate::{
 	apps::execution::capabilities::services::{records, sessions},
@@ -10,8 +11,8 @@ use aidash_application::{Result, ports::capabilities::thread_lifecycle::ThreadSc
 use aidash_domain::capabilities::thread_lifecycle::DeleteThread;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait as _, IntoIden as _, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -140,58 +141,99 @@ impl ThreadScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn lock_for_deletion(&mut self, thread: Uuid) -> Result<()> {
-		// Serialization has already taken the Tenant sharing lock. Reserve
-		// the Card and then its trigger targets without waiting under it.
-		let root = crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("id")
-				.from("threads")
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.and_where(Expr::col("deleted_at").is_null())
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+		// Serialization has already taken the Tenant sharing lock. Cancelling
+		// the work below writes the Card's team, so the heads come first (ADR
+		// 0256). A caller that locked the Thread's authority is refused instead
+		// of waiting for a busy Card.
+		let cards: Vec<Uuid> = crate::database::native::query_scalar(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut **self.access.tx)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		crate::apps::execution::models::CardHead::lock_all_ordered(self.access.tx.as_mut(), cards)
+			.await?;
+		// Reserve the Card and then its trigger targets without waiting.
+		let mut root_query = Query::select();
+		root_query
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.and_where(Expr::col("deleted_at").is_null());
+		let root: Option<Uuid> = lock_order::scalar_optional(
+			self.access.tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(thread)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			root_query,
+		)
 		.await?;
 		if root.is_none() {
 			return Err(NativeError::NotFound("thread".into()).into());
 		}
-		crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("id")
-				.from("threads")
-				.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
-				.order_by("id", Order::Asc)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+		let mut nested_query = Query::select();
+		nested_query
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
+			.order_by("id", Order::Asc);
+		lock_order::locked_ids(
+			self.access.tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(thread)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			nested_query,
+			"id",
 		)
-		.scalar_all(&mut **self.access.tx)
 		.await?;
 		Ok(())
 	}
 	async fn mark_deleted(&mut self, thread: Uuid) -> Result<()> {
 		// Mark the Card first. Its trigger propagates the tombstone and its
 		// child rows stay locked while their storage cleanup is scheduled.
-		let query = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("scratch_wipe_requested"), true)
-			.value_expr(Alias::new("deleted_at"), Expr::cust("CURRENT_TIMESTAMP"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&query)
-			.execute(&mut **self.access.tx)
+		lock_order::execute_update_for_mode(
+			self.access.tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(thread)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("scratch_wipe_requested"), true)
+					.value_expr(Alias::new("deleted_at"), Expr::cust("CURRENT_TIMESTAMP"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.and_where(Expr::col("deleted_at").is_null());
+			},
+		)
+		.await?;
+		let nested_ids: Vec<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
+				.order_by("id", Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		if !nested_ids.is_empty() {
+			lock_order::execute_update_for_mode(
+				self.access.tx.as_mut(),
+				LockResource::Threads,
+				nested_ids.iter().copied().map(LockKey::Uuid).collect(),
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value(Alias::new("scratch_wipe_requested"), true)
+						.and_where(
+							Expr::col("id").is_in(nested_ids.iter().copied().map(Expr::value)),
+						);
+				},
+			)
 			.await?;
-		let nested = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("scratch_wipe_requested"), true)
-			.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&nested)
-			.execute(&mut **self.access.tx)
-			.await?;
+		}
 		Ok(())
 	}
 	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
@@ -258,22 +300,29 @@ impl ThreadScope for Scope<'_> {
 				Expr::col("thread_id").eq(Expr::value(thread)),
 			)
 			.await?;
-			for task in &tasks {
-				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
-			}
-			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
-			let runs: Vec<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("thread_id").in_subquery(card_threads(thread)))
-					.and_where(Expr::col(Alias::new("phase")).is_not_in(terminal))
-					.order_by(Alias::new("id"), Order::Asc)
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder),
+			// The Runs of every Task share one key order.
+			finalization::task_inboxes(
+				&mut **self.access.tx,
+				&tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
 			)
-			.scalar_all(&mut **self.access.tx)
+			.await?;
+			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
+			let mut runs_query = Query::select();
+			runs_query
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("thread_id").in_subquery(card_threads(thread)))
+				.and_where(Expr::col(Alias::new("phase")).is_not_in(terminal))
+				.order_by(Alias::new("id"), Order::Asc);
+			let runs: Vec<Uuid> = lock_order::locked_ids(
+				self.access.tx.as_mut(),
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(thread)],
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				runs_query,
+				"id",
+			)
 			.await?;
 			// Lock every end before the first control event takes the event
 			// lock, as a Node's cancellation does.
@@ -356,18 +405,15 @@ impl ThreadScope for Scope<'_> {
 }
 
 async fn serialize(access: &mut Access) -> NativeResult<()> {
-	{
-		let query_bind_1 = format!("core-share:{}", access.identity.tenant);
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **access.tx)
-		.await?
-	};
-	Ok(())
+	let key = format!("core-share:{}", access.identity.tenant);
+	lock_order::advisory_xact(
+		access.tx.as_mut(),
+		LockResource::AdvisoryCoreShare,
+		LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await
 }

@@ -250,33 +250,40 @@ impl Harness {
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await.unwrap();
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"scratch_space_id",
-					"title",
-					"created_by",
-					"created_at",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				IntoValue::into_value(thread_id),
-				IntoValue::into_value(tenant),
-				IntoValue::into_value(node.as_str()),
-				IntoValue::into_value(scratch_id),
-				IntoValue::into_value("Duty thread"),
-				IntoValue::into_value("alice"),
-				IntoValue::into_value(now),
-				IntoValue::into_value(0_i64),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			crate::database::lock_order::LockKey::Uuid(thread_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"scratch_space_id",
+							"title",
+							"created_by",
+							"created_at",
+							"revision",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(thread_id),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(node.as_str()),
+						reinhardt::query::Expr::value(scratch_id),
+						reinhardt::query::Expr::value("Duty thread"),
+						reinhardt::query::Expr::value("alice"),
+						reinhardt::query::Expr::value(now),
+						reinhardt::query::Expr::value(0_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("duties"))
 			.columns(

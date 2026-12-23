@@ -149,34 +149,43 @@ async fn a_tool_loop_passes_the_broker_and_reuses_its_cache_over_both_apis(
 		let mut misses = 0;
 		// Act
 		for step in 1..=5 {
-			let response = provider
-				.infer(
-					ModelRequest {
-						instructions: instructions(),
-						context: ModelContext::Native(native_context(
-							&run,
-							&json!({"task":"Who is on duty on Monday, Tuesday and Wednesday?","step":step}),
-						)),
-						tools: vec![ToolSpec {
-							name: "duty_lookup".into(),
-							description: "Who is on duty on one day".into(),
-							parameters: json!({"type":"object","properties":{"day":{"type":"string"}},
+			let response = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						provider
+							.infer(
+								outside,
+								ModelRequest {
+									instructions: instructions(),
+									context: ModelContext::Native(native_context(
+										&run,
+										&json!({"task":"Who is on duty on Monday, Tuesday and Wednesday?","step":step}),
+									)),
+									tools: vec![ToolSpec {
+										name: "duty_lookup".into(),
+										description: "Who is on duty on one day".into(),
+										parameters: json!({"type":"object","properties":{"day":{"type":"string"}},
 								"required":["day"],"additionalProperties":false}),
-						}],
-						max_output_tokens: Some(2000),
-						cache_scope: Some(CacheScope {
-							tenant: cloud.context.tenant.clone(),
-							key_version: 1,
-						}),
-						cache_breakpoints: explicit,
-						routing_run: cloud.context.run,
-						input_format,
-						..Cloud::request()
+									}],
+									max_output_tokens: Some(2000),
+									cache_scope: Some(CacheScope {
+										tenant: cloud.context.tenant.clone(),
+										key_version: 1,
+									}),
+									cache_breakpoints: explicit,
+									routing_run: cloud.context.run,
+									input_format,
+									..Cloud::request()
+								},
+								&NoProgress,
+							)
+							.await
 					},
-					&NoProgress,
-				)
-				.await
-				.unwrap_or_else(|error| panic!("{model} {wire_api:?} step {step}: {error:?}"));
+				),
+			)
+			.await
+			.unwrap_or_else(|error| panic!("{model} {wire_api:?} step {step}: {error:?}"));
 			let usage = &response.reported;
 			println!(
 				"{model} {wire_api:?} step {step}: input {:?} read {:?} write {:?} output {:?} cost {:?} calls {} earlier turns with reasoning {replayed} generation {:?}",
@@ -251,14 +260,22 @@ async fn strict_retention_refuses_a_model_without_a_strict_route(#[case] wire_ap
 	let cloud = cloud(Level::ZeroDataRetention).await;
 	let config = config(&cloud, "google/gemini-3.8-flash", wire_api);
 	let input_format = InputFormat::for_model(&config);
-	let error = provider(&cloud, config, "unused")
-		.infer(
-			ModelRequest {
-				input_format,
-				..Cloud::request()
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider(&cloud, config, "unused")
+					.infer(
+						outside,
+						ModelRequest {
+							input_format,
+							..Cloud::request()
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		)
+		))
 		.await
 		.unwrap_err();
 	assert!(

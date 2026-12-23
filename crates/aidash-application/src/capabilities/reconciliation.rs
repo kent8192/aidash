@@ -2,7 +2,9 @@
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		reconciliation::{Loaded, OperationReconciliationRepository, OperationReconciliationScope},
+		reconciliation::{
+			Loaded, OperationReconciliationRepository, OperationReconciliationScope, in_scope,
+		},
 		runner::RunnerTransport,
 	},
 };
@@ -14,6 +16,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub async fn drive(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	id: Uuid,
@@ -21,11 +24,11 @@ pub async fn drive(
 	let snapshot = repository.snapshot(id).await?;
 	let outcome = if snapshot.kind == aidash_domain::external_agent::TOOL {
 		Box::pin(crate::external_agent::reconcile(
-			repository, runner, &snapshot, id,
+			outside, repository, runner, &snapshot, id,
 		))
 		.await
 	} else {
-		Box::pin(reconcile(repository, runner, &snapshot, id)).await
+		Box::pin(reconcile(outside, repository, runner, &snapshot, id)).await
 	};
 	match outcome {
 		Err(
@@ -33,7 +36,7 @@ pub async fn drive(
 			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::NotFound(_),
-		) => repository.withdraw(&snapshot).await,
+		) => repository.withdraw(outside, &snapshot).await,
 		other => other,
 	}
 }
@@ -85,40 +88,41 @@ async fn validate_and_authorize(
 }
 
 async fn reconcile(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = repository.begin(snapshot).await?;
-	let mut plan = None;
-	let read_outcome = async {
-		let Some((loaded, _, cancelling)) =
-			validate_and_authorize(&mut *scope, id, snapshot.run_id).await?
-		else {
-			return Ok(());
-		};
-		let mut operation = loaded.operation;
-		if cancelling && operation.state == "prepared" {
-			operation.state = "cancelled".into();
-			operation.result =
-				json!({"termination_confirmed":true,"effects_may_have_occurred":false});
-			scope.set_area("active").await?;
-			return scope.persist(&operation).await;
-		}
-		plan = Some((operation, cancelling));
-		Ok(())
-	}
-	.await;
-	scope.finish(read_outcome).await?;
+	let plan = in_scope(repository, outside, snapshot, move |scope, _| {
+		Box::pin(async move {
+			let Some((loaded, _, cancelling)) =
+				validate_and_authorize(scope, id, snapshot.run_id).await?
+			else {
+				return Ok(None);
+			};
+			let mut operation = loaded.operation;
+			if cancelling && operation.state == "prepared" {
+				operation.state = "cancelled".into();
+				operation.result =
+					json!({"termination_confirmed":true,"effects_may_have_occurred":false});
+				scope.set_area("active").await?;
+				scope.persist(&operation).await?;
+				return Ok(None);
+			}
+			Ok(Some((operation, cancelling)))
+		})
+	})
+	.await?;
 	let Some((expected, cancelling)) = plan else {
 		return Ok(());
 	};
 
 	let health = if cancelling {
-		runner.request("GET", "/v1/health", None).await?
+		runner.request(outside, "GET", "/v1/health", None).await?
 	} else {
-		super::runner::verified_health(runner, &repository.health_profile()?, false).await?
+		super::runner::verified_health(outside, runner, &repository.health_profile()?, false)
+			.await?
 	};
 	let instance = health["instance"].as_str().ok_or_else(|| {
 		Error::upstream(
@@ -128,49 +132,49 @@ async fn reconcile(
 		)
 	})?;
 	// Health can stall long enough for cancellation or a different worker to win.
-	// Re-authorize the exact operation before sending any command.
-	let mut scope = repository.begin(snapshot).await?;
-	let outcome = async {
-		let Some((loaded, _, current_cancelling)) =
-			validate_and_authorize(&mut *scope, id, snapshot.run_id).await?
-		else {
-			return Ok(());
-		};
-		let area = loaded.area;
-		let mut operation = loaded.operation;
-		if !state_matches(&operation, &expected, current_cancelling, cancelling) {
-			return Ok(());
-		}
-		if operation.runner_changed(instance, cancelling) {
+	// Re-authorize the exact operation before settling it.
+	in_scope(repository, outside, snapshot, move |scope, _| {
+		Box::pin(async move {
+			let Some((loaded, _, current_cancelling)) =
+				validate_and_authorize(scope, id, snapshot.run_id).await?
+			else {
+				return Ok(());
+			};
+			let area = loaded.area;
+			let mut operation = loaded.operation;
+			if !state_matches(&operation, &expected, current_cancelling, cancelling) {
+				return Ok(());
+			}
+			if operation.runner_changed(instance, cancelling) {
+				operation.state = "uncertain".into();
+				operation.result = json!({"error":"runner journal identity changed"});
+				scope
+					.set_area(lost_area_state(&operation.kind, true))
+					.await?;
+				return scope.persist(&operation).await;
+			}
+			// Pod commands and external jobs have their own admission paths. A
+			// remaining generic row cannot be submitted or restarted.
+			if operation.state == "prepared" {
+				operation.state = "failed".into();
+				operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
+				scope.set_area("active").await?;
+				return scope.persist(&operation).await;
+			}
+			// Without a stop receipt we cannot release a previously dispatched writer.
 			operation.state = "uncertain".into();
-			operation.result = json!({"error":"runner journal identity changed"});
+			operation.result =
+				json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":false});
 			scope
 				.set_area(lost_area_state(&operation.kind, true))
 				.await?;
-			return scope.persist(&operation).await;
-		}
-		// Pod commands and external jobs have their own admission paths. A
-		// remaining generic row cannot be submitted or restarted.
-		if operation.state == "prepared" {
-			operation.state = "failed".into();
-			operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
-			scope.set_area("active").await?;
-			return scope.persist(&operation).await;
-		}
-		// Without a stop receipt we cannot release a previously dispatched writer.
-		operation.state = "uncertain".into();
-		operation.result =
-			json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":false});
-		scope
-			.set_area(lost_area_state(&operation.kind, true))
-			.await?;
-		scope.persist(&operation).await?;
-		scope
-			.event(json!({"operation_id":id,"area_id":area.id,"status":operation.state}))
-			.await
-	}
-	.await;
-	scope.finish(outcome).await
+			scope.persist(&operation).await?;
+			scope
+				.event(json!({"operation_id":id,"area_id":area.id,"status":operation.state}))
+				.await
+		})
+	})
+	.await
 }
 
 #[cfg(test)]

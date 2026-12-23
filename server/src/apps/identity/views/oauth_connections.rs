@@ -27,7 +27,12 @@ pub async fn list(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	json(service.list(actor, origin, tenant).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, origin, tenant).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/connections/{id}",
@@ -40,7 +45,12 @@ pub async fn disconnect(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	json(service.disconnect(actor, origin, tenant, id).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.disconnect(outside, actor, origin, tenant, id).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/members/{subject}/connections",
@@ -52,7 +62,12 @@ pub async fn members(
 	#[inject] actor: Actor,
 	Path((tenant, subject)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	json(service.members(actor, tenant, subject).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.members(outside, actor, tenant, subject).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/members/{subject}/connections/{id}",
@@ -68,7 +83,16 @@ pub async fn force_disconnect(
 		id,
 	}): PathStruct<MemberConnectionPath>,
 ) -> ViewResult<Response> {
-	json(service.force_disconnect(actor, tenant, subject, id).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.force_disconnect(outside, actor, tenant, subject, id)
+					.await
+			},
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/connections/probe",
@@ -81,7 +105,12 @@ pub async fn probe(
 	Path(tenant): Path<String>,
 	Query(query): Query<ProbeQuery>,
 ) -> ViewResult<Response> {
-	json(service.probe(actor, tenant, query.resource).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.probe(outside, actor, tenant, query.resource).await,
+		))
+		.await,
+	)
 }
 #[post(
 	"/api/tenants/{tenant}/connections/authorizations",
@@ -97,9 +126,14 @@ pub async fn start(
 	Json(input): Json<Start>,
 ) -> ViewResult<Response> {
 	crate::http::response(
-		service
-			.start(actor, origin, request.headers, tenant, input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.start(outside, actor, origin, request.headers, tenant, input)
+					.await
+			},
+		))
+		.await,
 	)
 }
 #[get(
@@ -112,5 +146,10 @@ pub async fn callback(
 	request: Request,
 	Query(query): Query<CallbackQuery>,
 ) -> ViewResult<Response> {
-	crate::http::response(service.callback(request.headers, query).await)
+	crate::http::response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.callback(outside, request.headers, query).await,
+		))
+		.await,
+	)
 }

@@ -17,7 +17,6 @@ fn proof_fixtures() {
 }
 fn interoperability(case: &str) {
 	let status = Command::new("python3")
-		.env("PYTHONPATH", "../..:../../browser")
 		.args([
 			"-B",
 			"tests/interop.py",

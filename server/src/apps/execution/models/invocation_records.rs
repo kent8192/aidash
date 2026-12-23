@@ -171,18 +171,26 @@ impl Invocation {
 		if calls.is_empty() {
 			return Ok(calls);
 		}
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("causes"),
-				Expr::cust_with_values(
-					"jsonb_set(causes, '{unrecorded_calls}', COALESCE(causes->'unrecorded_calls', '[]'::jsonb) || ?::jsonb, true)",
-					[Expr::value(serde_json::to_value(&calls)?)],
-				),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		let calls_json = serde_json::to_value(&calls)?;
+		crate::database::lock_order::execute_update_for_mode(
+			tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust_with_values(
+							"jsonb_set(causes, '{unrecorded_calls}', COALESCE(causes->'unrecorded_calls', '[]'::jsonb) || ?::jsonb, true)",
+							[Expr::value(calls_json)],
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
+		)
+		.await?;
 		Ok(calls)
 	}
 }

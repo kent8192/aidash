@@ -32,42 +32,49 @@ async fn receiver(store: &Store, scope: &TenancyScope, thread: &Thread, agent: &
 		.unwrap();
 	let run = Uuid::new_v4();
 	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
-	let mut tx = store.pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::insert()
-			.into_table("task_executions")
-			.columns([
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"control",
-				"pending",
-			])
-			.values_panic([
-				Expr::value(run),
-				Expr::value("acme"),
-				Expr::value(task.id),
-				Expr::value(thread.id),
-				Expr::value(thread.node.as_str()),
-				Expr::value(format!("{}/{}", store.deployment, thread.node)),
-				Expr::value(agent),
-				Expr::value("1"),
-				Expr::value("READY"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	store
+		.pool
+		.scoped(scope, async move |tx| {
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns([
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"pending",
+						])
+						.values_panic([
+							Expr::value(run),
+							Expr::value("acme"),
+							Expr::value(task.id),
+							Expr::value(thread.id),
+							Expr::value(thread.node.as_str()),
+							Expr::value(format!("{}/{}", store.deployment, thread.node)),
+							Expr::value(agent),
+							Expr::value("1"),
+							Expr::value("READY"),
+							Expr::value("ACTIVE"),
+							Expr::value(pending),
+						]);
+				},
+			)
+			.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
 	run
 }
 
@@ -181,12 +188,27 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 	let creator = receiver(&store, &scope, &thread, "collect").await;
 	let member = receiver(&store, &scope, &thread, "review").await;
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	crate::database::native::query(&format!(
-		"UPDATE task_executions SET ledger_worker_ready = true WHERE id IN ('{creator}', '{member}')"
-	))
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	{
+		use reinhardt::query::{Alias, ExprTrait as _};
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::SortedIds::new([creator, member])
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("ledger_worker_ready"), true)
+					.and_where(Expr::col("id").is_in([Expr::value(creator), Expr::value(member)]));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	tx.commit().await.unwrap();
 	let member = store.run(&scope, member).await.unwrap().metadata();
 	let mut holder = store.pool.begin(&scope).await.unwrap();
@@ -243,10 +265,17 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 	let next = receiver(&store, &scope, &thread, "next").await;
 	let ended = receiver(&store, &scope, &thread, "ended").await;
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	crate::database::native::query(&format!(
-		"UPDATE task_executions SET control = 'CANCELLED' WHERE id = '{ended}'"
-	))
-	.execute(&mut *tx)
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(ended)],
+		false,
+		|update| {
+			update
+				.value("control", "CANCELLED")
+				.and_where(Expr::col("id").eq(Expr::value(ended)));
+		},
+	)
 	.await
 	.unwrap();
 	for to in [conductor, ended] {

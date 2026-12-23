@@ -3,6 +3,7 @@ use crate::apps::execution::models::{
 	HumanRequest, Run,
 	states::{HumanRequestKind, RunControl, RunPhase},
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 use crate::{Error, Result};
 use aidash_application::capabilities::approvals::answer_for_model;
 use aidash_domain::{
@@ -11,7 +12,6 @@ use aidash_domain::{
 	run_state::{decode, encode},
 };
 use chrono::Utc;
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
@@ -55,14 +55,34 @@ pub(super) async fn transfer_questions(
 		return Ok(());
 	}
 
-	let rows = HumanRequest::objects()
-		.filter(HumanRequest::field_tenant().eq(from.tenant.clone()))
-		.filter(HumanRequest::field_run_id().eq(from_run))
-		.order_by(&["created_at", "id"])
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?;
+	let rows = {
+		let mut query = Query::select();
+		query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(HumanRequest::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(from.tenant.clone())))
+			.and_where(Expr::col("run_id").eq(Expr::value(from_run)))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Asc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+		lock_order::query_all(
+			tx,
+			LockResource::HumanRequests,
+			vec![LockKey::Uuid(from_run)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+			Some("id"),
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			Ok(serde_json::from_value::<HumanRequest>(
+				QueryRow::from_backend_row(row.into_inner()).data,
+			)?)
+		})
+		.collect::<Result<Vec<_>>>()?
+	};
 	if rows.is_empty() {
 		return Ok(());
 	}
@@ -132,17 +152,24 @@ pub(super) async fn transfer_questions(
 		}));
 		let pending = encode(&released, &recovery)?;
 		Run::worker_context(tx).await?;
-		let (sql, values) = Query::update()
-			.table(Alias::new(Run::table_name()))
-			.value_expr(Alias::new("pending"), Expr::value(pending))
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(from_run)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		lock_order::execute_update_for_mode(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(from_run)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(Alias::new("pending"), Expr::value(pending))
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(from_run)));
+			},
+		)
+		.await?;
 	}
 
 	let needs_card_lookup = transferable
@@ -179,18 +206,25 @@ pub(super) async fn transfer_questions(
 	}));
 	let pending = encode(&waiting, &to_recovery)?;
 	Run::worker_context(tx).await?;
-	let (sql, values) = Query::update()
-		.table(Alias::new(Run::table_name()))
-		.value_expr(Alias::new("phase"), Expr::value("WAITING"))
-		.value_expr(Alias::new("pending"), Expr::value(pending))
-		.value_expr(
-			Alias::new("revision"),
-			Expr::col("revision").add(Expr::value(1_i64)),
-		)
-		.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-		.and_where(Expr::col("id").eq(Expr::value(to_run)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	lock_order::execute_update_for_mode(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(to_run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("phase"), Expr::value("WAITING"))
+				.value_expr(Alias::new("pending"), Expr::value(pending))
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(to_run)));
+		},
+	)
+	.await?;
 
 	Ok(())
 }
@@ -200,18 +234,31 @@ async fn lock_runs(
 	from_run: Uuid,
 	to_run: Uuid,
 ) -> Result<Vec<Run>> {
-	let ids = if from_run == to_run {
-		vec![from_run]
-	} else {
-		vec![from_run, to_run]
-	};
-	Run::objects()
-		.filter(Run::field_id().is_in(ids))
-		.order_by(&["id"])
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(|error| Error::from(FrameworkError::from(error)))
+	let ids: SortedIds<Uuid> = [from_run, to_run].into_iter().collect();
+	let mut query = Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(Run::table_name()))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+	lock_order::query_all(
+		tx,
+		LockResource::TaskExecutions,
+		ids.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::Update,
+		None,
+		query,
+		None,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(|row| {
+		Ok(serde_json::from_value::<Run>(
+			QueryRow::from_backend_row(row.into_inner()).data,
+		)?)
+	})
+	.collect()
 }
 
 fn is_remote_run(run: &Run) -> bool {

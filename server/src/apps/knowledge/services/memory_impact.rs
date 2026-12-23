@@ -12,17 +12,19 @@ use aidash_domain::memory::impact::{
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
-pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<Impact> {
-	let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
-	let result = async {
-		scope(store, &mut lease, &input.bank, "memory.read").await?;
-		bank_provider(&mut lease, &input.bank, &input.provider).await?;
-		let policy = policy(&mut lease, &input.bank.tenant, &input.provider).await?;
-		let builtin = crate::apps::knowledge::repositories::bank_settings::is_builtin(
-			&mut lease,
-			&input.bank,
-		)
-		.await?;
+pub async fn impact(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	input: ImpactQuery,
+) -> Result<Impact> {
+	Lease::scoped(outside, store, actor, input.bank.thread, async |lease| {
+		scope(store, lease, &input.bank, "memory.read").await?;
+		bank_provider(lease, &input.bank, &input.provider).await?;
+		let policy = policy(lease, &input.bank.tenant, &input.provider).await?;
+		let builtin =
+			crate::apps::knowledge::repositories::bank_settings::is_builtin(lease, &input.bank)
+				.await?;
 		input.validate(&policy.bounds)?;
 		let limits = Limits {
 			runs_per_unit: RUNS_PER_UNIT,
@@ -34,7 +36,7 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 		for id in &input.units {
 			// A Unit of another Bank answers exactly like an unknown ID, so the
 			// view cannot probe identities outside the authorized Bank.
-			let Some(unit) = units::load(&mut lease, *id, false)
+			let Some(unit) = units::load(lease, *id, false)
 				.await?
 				.filter(|unit| unit.bank == input.bank)
 			else {
@@ -50,18 +52,18 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 			// Retention and lost support fence a read before the maintenance sweep
 			// marks the Unit stale, exactly as the Run recheck does at its next
 			// boundary.
-			let readable_revision = if unit.visible() && supported(&mut lease, &unit).await? {
+			let readable_revision = if unit.visible() && supported(lease, &unit).await? {
 				Some(unit.revision)
 			} else {
 				None
 			};
 			let (runs, runs_complete) =
-				runs(store, &mut lease, *id, readable_revision, limits, builtin).await?;
+				runs(store, lease, *id, readable_revision, limits, builtin).await?;
 			let (derived, derived_complete) =
-				derived(store, &mut lease, *id, limits.derived_visits).await?;
+				derived(store, lease, *id, limits.derived_visits).await?;
 			complete &= runs_complete && derived_complete;
 			let person_deletion = if !unit.deleted && builtin {
-				match deletion_preview(store, &mut lease, *id, limits.derived_visits).await {
+				match deletion_preview(store, lease, *id, limits.derived_visits).await {
 					Ok(impact) => Some(impact),
 					Err(Error::Conflict(_)) => {
 						complete = false;
@@ -86,9 +88,8 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 			limits,
 			observed_at: chrono::Utc::now(),
 		})
-	}
-	.await;
-	lease.finish(result).await
+	})
+	.await
 }
 
 async fn deletion_preview(

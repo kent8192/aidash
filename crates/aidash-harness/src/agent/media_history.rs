@@ -226,6 +226,7 @@ pub(super) struct Replay {
 }
 
 pub(super) async fn replay(
+	outside: &mut aidash_application::OutsideTx,
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
 	model: &ModelConfig,
@@ -303,12 +304,12 @@ pub(super) async fn replay(
 			let resolution = async {
 				let guard = guard.ok_or(Error::Forbidden)?;
 				let parts = guard
-					.model_media(MediaRequest::Replay(&reference.selection))
+					.model_media(outside, MediaRequest::Replay(&reference.selection))
 					.await?;
 				if let Some(wav) = media::replay_wav(model, &reference.selection, &parts, &admitted)
 				{
 					drop(parts);
-					return guard.model_media(MediaRequest::Replay(&wav)).await;
+					return guard.model_media(outside, MediaRequest::Replay(&wav)).await;
 				}
 				Ok(parts)
 			}
@@ -348,14 +349,34 @@ pub(super) async fn replay(
 			}
 		};
 		let cost = media::cost(&parts);
-		let image_history_ok = image_history
-			.as_mut()
-			.is_none_or(|cap| cost.images == 0 || cap.admit(cost));
-		if (cost.images > 0 || cost.bytes > 0) && (!image_history_ok || !limits.admit(cost)) {
+		// The route limit comes first: an item over both limits is evicted by the
+		// rule that covers more.
+		if (cost.images > 0 || cost.bytes > 0) && !limits.admit(cost) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
 				pending,
 			);
+			break;
+		}
+		if cost.images > 0
+			&& image_history
+				.as_mut()
+				.is_some_and(|budget| !budget.admit(cost))
+		{
+			// Amortize a genuine overflow the same way as the route limit.
+			// Never evict extra audio to make room in an image-only budget.
+			// Old pins still replace only the images beyond their limit.
+			let start = eviction_start(residents.len(), index);
+			let batch = context.cache_features().batch_image_eviction
+				&& residents[start..index]
+					.iter()
+					.all(|(item, _)| !item.reference.audio);
+			let through = if batch {
+				residents[start].0.key
+			} else {
+				anchor.key
+			};
+			replay.omit_through(through, pending);
 			break;
 		}
 		if parts.iter().all(|part| part.route_format().is_none()) {
