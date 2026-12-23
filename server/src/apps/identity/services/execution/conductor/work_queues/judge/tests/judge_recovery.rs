@@ -29,9 +29,9 @@ async fn revoked_generation_survives_blocked_cleanup(
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
-	let mut head = fed.store.pool.begin(&scope).await.unwrap();
+	let mut head = begin_apart(&fed.store, &scope).await;
 	assert!(CardHead::lock_ordered(&mut *head, card).await.unwrap());
-	let mut thread = fed.store.pool.begin(&scope).await.unwrap();
+	let mut thread = begin_apart(&fed.store, &scope).await;
 	assert!(
 		crate::database::lock_order::query_optional(
 			&mut *thread,
@@ -59,13 +59,17 @@ async fn revoked_generation_survives_blocked_cleanup(
 			head.rollback().await.unwrap();
 		})
 	});
-	let error = crate::database::sweep::bounded(settle_candidate(
-		&fed,
-		&scope,
-		&candidate,
-		Ok((Decision::Changed, None)),
-		true,
-	))
+	let error = crate::database::sweep::bounded(rooted(async |outside| {
+		settle_candidate(
+			outside,
+			&fed,
+			&scope,
+			&candidate,
+			Ok((Decision::Changed, None)),
+			true,
+		)
+		.await
+	}))
 	.await
 	.unwrap_err();
 	assert!(crate::database::sweep::busy(&error), "{error:?}");
@@ -85,14 +89,18 @@ async fn revoked_generation_survives_blocked_cleanup(
 	CardHead::lock_nowait(&mut *probe, card).await.unwrap();
 	probe.rollback().await.unwrap();
 	thread.rollback().await.unwrap();
-	let next = advance_under_lock(
-		&fed,
-		&scope,
-		card,
-		creator,
-		true,
-		&mut SettlementPass::default(),
-	)
+	let next = rooted(async |outside| {
+		advance_under_lock(
+			outside,
+			&fed,
+			&scope,
+			card,
+			creator,
+			true,
+			&mut SettlementPass::default(),
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.unwrap();
@@ -101,7 +109,10 @@ async fn revoked_generation_survives_blocked_cleanup(
 		next.exec.judge_generation,
 		candidate.exec.judge_generation + 1
 	);
-	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &fed, &scope, &candidate, true, true).await
+	})
+	.await;
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
 	let saved = super::super::super::super::journal::read(&mut *check, card)
 		.await
@@ -121,6 +132,7 @@ struct Stub(AtomicUsize);
 impl aidash_application::ports::ModelProvider for Stub {
 	async fn infer(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: ModelRequest,
 		_: &dyn aidash_application::ports::InferenceProgressSink,
 	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
@@ -196,14 +208,18 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
  END $$;
  CREATE TRIGGER refuse_first_result BEFORE INSERT ON subnode_operation_receipts FOR EACH ROW EXECUTE FUNCTION refuse_first_result();
  "#).execute(&database.owner_connection.clone().into_postgres().unwrap()).await.unwrap();
-	let snapshot = evidence::collect(&fed, &scope, &candidate, false)
-		.await
-		.unwrap();
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
 	let decision = tokio::time::timeout(
 		Duration::from_secs(10),
-		run_item_goal_judge(&fed, &scope, &candidate, &snapshot, false, &|_| {
-			Ok(stub.clone())
+		rooted(async |outside| {
+			run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+				Ok(stub.clone())
+			})
+			.await
 		}),
 	)
 	.await
@@ -211,7 +227,10 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	.unwrap();
 	assert!(matches!(decision, Decision::Verdict(_)), "{decision:?}");
 	let restarted = judge_test_federation(fed.store.clone());
-	release_unpaid_judge_lease(&restarted, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &restarted, &scope, &candidate, true, true).await
+	})
+	.await;
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	let mut state = super::super::super::super::journal::read(&mut *tx, card)
 		.await
@@ -260,8 +279,11 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	.unwrap();
 	assert_eq!(spend.iter().sum::<i64>(), 17);
 	tx.rollback().await.unwrap();
-
-	crate::apps::execution::repositories::settle::drain_all(&restarted, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &restarted, &scope, card)
+			.await
+	})
+	.await;
 	let mut after_tx = restarted.store.pool.begin(&scope).await.unwrap();
 	let after_state = super::super::super::super::journal::read(&mut *after_tx, card)
 		.await
@@ -310,7 +332,10 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
 	let restarted = judge_test_federation(fed.store.clone());
-	release_unpaid_judge_lease(&restarted, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &restarted, &scope, &candidate, true, true).await
+	})
+	.await;
 	let mut tx = restarted.store.pool.begin(&scope).await.unwrap();
 	let mut state = super::super::super::super::journal::read(&mut *tx, card)
 		.await
@@ -332,21 +357,24 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 	let mut tx = restarted.store.pool.begin(&scope).await.unwrap();
 	assert!(candidate.fence(&mut *tx, Dispatch::Started).await.is_err());
 	tx.rollback().await.unwrap();
-
 	// The item is held, and the Conductor hears of it exactly once.
 	insert_active_subnode(&restarted.store, &scope, card, creator).await;
 	for _ in 0..2 {
 		let mut pass = SettlementPass::default();
 		pass.judged.insert(second_task);
-		let next = advance_under_lock_at(
-			&restarted,
-			&scope,
-			card,
-			creator,
-			true,
-			&mut pass,
-			Utc::now() + chrono::Duration::minutes(6),
-		)
+		let next = rooted(async |outside| {
+			advance_under_lock_at(
+				outside,
+				&restarted,
+				&scope,
+				card,
+				creator,
+				true,
+				&mut pass,
+				Utc::now() + chrono::Duration::minutes(6),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert!(next.is_none());
@@ -499,9 +527,11 @@ async fn an_undispatched_hold_ends_its_reservation_through_the_card_writer(
 
 	let hold = Decision::Hold(CONTEXT_OVERFLOW_HOLD);
 	assert!(
-		hand_off_undispatched(&fed, &scope, &candidate, &hold, None)
-			.await
-			.unwrap()
+		rooted(async |outside| {
+			hand_off_undispatched(outside, &fed, &scope, &candidate, &hold, None).await
+		})
+		.await
+		.unwrap()
 	);
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	assert!(matches!(
@@ -522,7 +552,10 @@ async fn an_undispatched_hold_ends_its_reservation_through_the_card_writer(
 	);
 	tx.rollback().await.unwrap();
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let exec = first_execution(&fed.store, &scope, card).await;
 	assert_eq!(exec.phase, ItemPhase::JudgmentHold);
 	assert!(exec.judge_until.is_none());
@@ -586,7 +619,10 @@ async fn a_stale_paid_judgment_frees_its_item_for_a_new_generation(
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let exec = first_execution(&fed.store, &scope, card).await;
 	assert_eq!(exec.phase, ItemPhase::ReadyToJudge);
 	assert!(exec.judge_until.is_none());
@@ -674,15 +710,19 @@ async fn an_ending_conductor_hears_of_a_lost_outcome_later(#[future] database: D
 		set_ending(&fed.store, &scope, creator, ending).await;
 		let mut pass = SettlementPass::default();
 		pass.judged.insert(second_task);
-		advance_under_lock_at(
-			&fed,
-			&scope,
-			card,
-			creator,
-			true,
-			&mut pass,
-			Utc::now() + chrono::Duration::minutes(6),
-		)
+		rooted(async |outside| {
+			advance_under_lock_at(
+				outside,
+				&fed,
+				&scope,
+				card,
+				creator,
+				true,
+				&mut pass,
+				Utc::now() + chrono::Duration::minutes(6),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert_eq!(
@@ -717,7 +757,11 @@ async fn an_ending_conductor_leaves_the_intervention_undelivered(
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 	for ending in [true, false] {
 		set_ending(&fed.store, &scope, creator, ending).await;
-		crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+		rooted(async |outside| {
+			crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+				.await
+		})
+		.await;
 		let request = only_request(&fed.store, &scope, candidate.item_task_id)
 			.await
 			.unwrap();
@@ -825,7 +869,12 @@ async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writ
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
 	tokio::time::timeout(
 		Duration::from_secs(10),
-		drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone())),
+		rooted(async |outside| {
+			drive_settlement_with_provider(outside, &fed, &scope, card, false, None, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		}),
 	)
 	.await
 	.unwrap()
@@ -895,9 +944,14 @@ async fn normal_entry_point_retries_55p03_handoff_once_and_settles_via_card_writ
 	// Simulated restart and follow-up sweep must never invoke the provider or
 	// charge spend a second time.
 	let restarted = judge_test_federation(fed.store.clone());
-	drive_settlement_with_provider(&restarted, &scope, card, false, None, &|_| Ok(stub.clone()))
+	rooted(async |outside| {
+		drive_settlement_with_provider(outside, &restarted, &scope, card, false, None, &|_| {
+			Ok(stub.clone())
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 	let item_task = restarted.store.task(&scope, first).await.unwrap();
 	assert_eq!(item_task.status, TaskStatus::Completed);
@@ -924,13 +978,19 @@ async fn genuinely_undispatched_refusal_releases_promptly_with_pre_dispatch_proo
 
 	// While CardHead stays busy past the short retry budget, revocation proof is
 	// persisted and release is deferred without releasing a newer generation.
-	let mut holder = fed.store.pool.begin(&scope).await.unwrap();
+	let mut holder = begin_apart(&fed.store, &scope).await;
 	assert!(CardHead::lock_ordered(&mut *holder, card).await.unwrap());
-	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &fed, &scope, &candidate, true, true).await
+	})
+	.await;
 	holder.rollback().await.unwrap();
 
 	// Once the Card unlocks, the next reconciliation releases the revoked lease.
-	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &fed, &scope, &candidate, true, true).await
+	})
+	.await;
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
 	let after = super::super::super::super::journal::read(&mut *check, card)
 		.await
@@ -967,9 +1027,14 @@ async fn local_no_lease_fast_path_for_goal_none(#[future] database: DatabaseFixt
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
-	drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone()))
+	rooted(async |outside| {
+		drive_settlement_with_provider(outside, &fed, &scope, card, false, None, &|_| {
+			Ok(stub.clone())
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 
 	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
@@ -1027,9 +1092,14 @@ async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: Datab
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
-	drive_settlement_with_provider(&fed, &scope, card, false, None, &|_| Ok(stub.clone()))
+	rooted(async |outside| {
+		drive_settlement_with_provider(outside, &fed, &scope, card, false, None, &|_| {
+			Ok(stub.clone())
+		})
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 
 	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
@@ -1141,7 +1211,10 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
 	let row: (i32, bool, bool, bool) = native::query_as(
@@ -1240,15 +1313,20 @@ async fn a_failed_local_judgment_is_handed_over_again(#[future] database: Databa
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 
 	assert!(
-		hand_off_undispatched(&fed, &scope, &candidate, &hold, None)
-			.await
-			.unwrap()
+		rooted(async |outside| {
+			hand_off_undispatched(outside, &fed, &scope, &candidate, &hold, None).await
+		})
+		.await
+		.unwrap()
 	);
 	let waiting = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
 	assert!(!waiting.failed && !waiting.applied);
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let exec = first_execution(&fed.store, &scope, card).await;
 	assert_eq!(exec.phase, ItemPhase::JudgmentHold);
 	assert!(exec.judge_until.is_none());
@@ -1340,7 +1418,10 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 	assert!(!waiting.failed && !waiting.applied);
 
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	assert_eq!(
 		first_execution(&fed.store, &scope, card).await.phase,
 		ItemPhase::JudgmentHold
@@ -1417,7 +1498,10 @@ async fn a_judgment_that_keeps_failing_lets_the_next_one_pass(#[future] database
 	.await
 	.unwrap();
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	for task in [second_task, candidate.item_task_id] {
 		assert!(only_request(&fed.store, &scope, task).await.is_none());
 	}
@@ -1481,15 +1565,19 @@ async fn a_full_queue_does_not_hide_a_lost_outcome(#[future] database: DatabaseF
 	for _ in 0..2 {
 		let mut pass = SettlementPass::default();
 		pass.judged.insert(second_task);
-		let next = advance_under_lock_at(
-			&fed,
-			&scope,
-			card,
-			creator,
-			true,
-			&mut pass,
-			Utc::now() + chrono::Duration::minutes(6),
-		)
+		let next = rooted(async |outside| {
+			advance_under_lock_at(
+				outside,
+				&fed,
+				&scope,
+				card,
+				creator,
+				true,
+				&mut pass,
+				Utc::now() + chrono::Duration::minutes(6),
+			)
+			.await
+		})
 		.await
 		.unwrap();
 		assert!(next.is_none(), "the queue has no slot for another judgment");
@@ -1520,11 +1608,15 @@ async fn an_unsent_judgment_ends_its_model_call(#[future] database: DatabaseFixt
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
-	let snapshot = evidence::collect(&fed, &scope, &candidate, false)
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
+	let refused = rooted(async |outside| {
+		run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+			Err(Error::Invalid("no such provider".into()))
+		})
 		.await
-		.unwrap();
-	let refused = run_item_goal_judge(&fed, &scope, &candidate, &snapshot, false, &|_| {
-		Err(Error::Invalid("no such provider".into()))
 	})
 	.await;
 	assert!(refused.is_err());
@@ -1585,13 +1677,19 @@ async fn waiting_interventions_do_not_hide_the_ones_behind_them(
 		tx.commit().await.unwrap();
 	}
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
 	assert!(
 		!behind.routed,
 		"one turn tries a bounded number of requests"
 	);
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let behind = only_request(&fed.store, &scope, second_task).await.unwrap();
 	assert!(behind.routed);
 }
@@ -1643,7 +1741,10 @@ async fn a_closed_card_discards_its_waiting_judgment(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card).await
+	})
+	.await;
 	let request = only_request(&fed.store, &scope, candidate.item_task_id)
 		.await
 		.unwrap();
@@ -1986,12 +2087,16 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	.await
 	.unwrap();
 
-	let snapshot = evidence::collect(&fed, &scope, &candidate, false)
-		.await
-		.unwrap();
+	let snapshot =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate, false).await)
+			.await
+			.unwrap();
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
-	let err = run_item_goal_judge(&fed, &scope, &candidate, &snapshot, false, &|_| {
-		Ok(stub.clone())
+	let err = rooted(async |outside| {
+		run_item_goal_judge(outside, &fed, &scope, &candidate, &snapshot, false, &|_| {
+			Ok(stub.clone())
+		})
+		.await
 	})
 	.await
 	.unwrap_err();
@@ -2012,7 +2117,10 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	let restarted = judge_test_federation(fed.store.clone());
 
 	// Cleanup refuses to release a Started generation.
-	release_unpaid_judge_lease(&restarted, &scope, &candidate, true, true).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &restarted, &scope, &candidate, true, true).await
+	})
+	.await;
 
 	// Once the lease expires, recovery transitions p1 into a durable
 	// unknown-outcome JudgmentHold (distinct from ReadyToJudge), frees its
@@ -2020,15 +2128,19 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// lets sibling p2 advance with zero duplicate provider calls on p1.
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	let mut pass = SettlementPass::default();
-	let first_step = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card,
-		creator,
-		true,
-		&mut pass,
-		expired_now,
-	)
+	let first_step = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card,
+			creator,
+			true,
+			&mut pass,
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert!(
@@ -2098,24 +2210,40 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	inspect.finish(Ok(())).await.unwrap();
 
 	// Sibling p2 advances and settles cleanly while p1 stays held with no duplicate call/debit.
-	let sibling = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card,
-		creator,
-		true,
-		&mut pass,
-		expired_now,
-	)
+	let sibling = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card,
+			creator,
+			true,
+			&mut pass,
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.expect("sibling p2 must still advance");
 	assert_eq!(sibling.item_task_id, second_task);
-	let sibling_outcome = judge_item(&restarted, &scope, &sibling, false).await;
+	let sibling_outcome =
+		rooted(async |outside| judge_item(outside, &restarted, &scope, &sibling, false).await)
+			.await;
 	assert!(matches!(sibling_outcome, Ok((Decision::Verdict(_), _))));
-	settle_candidate(&restarted, &scope, &sibling, sibling_outcome, false)
+	rooted(async |outside| {
+		settle_candidate(
+			outside,
+			&restarted,
+			&scope,
+			&sibling,
+			sibling_outcome,
+			false,
+		)
 		.await
-		.unwrap();
+	})
+	.await
+	.unwrap();
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 
 	let attempt_id_str = judge_attempt_identity(&candidate, 0).1.to_string();
@@ -2246,15 +2374,19 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	// Re-running recovery discovers the reconciled receipt on generation 1 and settles once.
 	let mut settle_pass = SettlementPass::default();
 	settle_pass.judged.insert(second_task);
-	let replay = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card,
-		creator,
-		false,
-		&mut settle_pass,
-		expired_now,
-	)
+	let replay = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card,
+			creator,
+			false,
+			&mut settle_pass,
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.expect("reconciled generation 1 must be selected for replay");
@@ -2265,11 +2397,14 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	);
 	assert!(replay.receipt.is_some());
 
-	let outcome = judge_item(&restarted, &scope, &replay, false).await;
+	let outcome =
+		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay, false).await).await;
 	assert!(matches!(outcome, Ok((Decision::Verdict(_), _))));
-	settle_candidate(&restarted, &scope, &replay, outcome, false)
-		.await
-		.unwrap();
+	rooted(async |outside| {
+		settle_candidate(outside, &restarted, &scope, &replay, outcome, false).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(
 		stub.0.load(Ordering::SeqCst),
 		1,
@@ -2360,25 +2495,41 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	.await
 	.unwrap();
 
-	let snap_a = evidence::collect(&fed, &scope, &candidate_a, false)
-		.await
-		.unwrap();
-	let snap_b = evidence::collect(&fed, &scope, &candidate_b, false)
-		.await
-		.unwrap();
+	let snap_a =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_a, false).await)
+			.await
+			.unwrap();
+	let snap_b =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_b, false).await)
+			.await
+			.unwrap();
 	let stub_a = Arc::new(Stub(AtomicUsize::new(0)));
 	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_a, &snap_a, false, &|_| {
-			Ok(stub_a.clone())
-		})
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_a,
+			&snap_a,
+			false,
+			&|_| { Ok(stub_a.clone()) }
+		)
+		.await)
 		.await
 		.is_err()
 	);
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_b, &snap_b, false, &|_| {
-			Ok(stub_b.clone())
-		})
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_b,
+			&snap_b,
+			false,
+			&|_| { Ok(stub_b.clone()) }
+		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -2395,7 +2546,8 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	let restarted = judge_test_federation(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card_a,
@@ -2404,12 +2556,14 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 			&mut SettlementPass::default(),
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
 	);
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card_b,
@@ -2418,6 +2572,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 			&mut SettlementPass::default(),
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
@@ -2542,15 +2697,19 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 
 	// Settle card_a: replays once with zero provider resends.
 	let mut pass_a = SettlementPass::default();
-	let replay_a = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card_a,
-		creator_a,
-		false,
-		&mut pass_a,
-		expired_now,
-	)
+	let replay_a = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			false,
+			&mut pass_a,
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.expect("reconciled card_a generation must replay");
@@ -2560,16 +2719,21 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 		candidate_a.exec.judge_generation
 	);
 	assert!(replay_a.receipt.is_some());
-	let outcome_a = judge_item(&restarted, &scope, &replay_a, false).await;
+	let outcome_a =
+		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
+			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	settle_candidate(&restarted, &scope, &replay_a, outcome_a, false)
-		.await
-		.unwrap();
+	rooted(async |outside| {
+		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
+	})
+	.await
+	.unwrap();
 	assert_eq!(stub_a.0.load(Ordering::SeqCst), 1);
 
 	// Verify card_b remains untouched in its unknown-outcome JudgmentHold with zero resends.
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card_b,
@@ -2578,6 +2742,7 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 			&mut SettlementPass::default(),
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
@@ -2641,7 +2806,8 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	let mut pass = SettlementPass::default();
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card,
@@ -2650,6 +2816,7 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 			&mut pass,
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
@@ -2692,15 +2859,19 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 
 	let mut next_pass = SettlementPass::default();
 	next_pass.judged.insert(second_task);
-	let fresh = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card,
-		creator,
-		true,
-		&mut next_pass,
-		expired_now,
-	)
+	let fresh = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card,
+			creator,
+			true,
+			&mut next_pass,
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.expect("explicitly authorized fresh attempt must reserve next generation");
@@ -2724,6 +2895,7 @@ struct ParseRetryStub(AtomicUsize);
 impl aidash_application::ports::ModelProvider for ParseRetryStub {
 	async fn infer(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: ModelRequest,
 		_: &dyn aidash_application::ports::InferenceProgressSink,
 	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
@@ -2799,18 +2971,27 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	.await
 	.unwrap();
 
-	let snap_a = evidence::collect(&fed, &scope, &candidate_a, false)
-		.await
-		.unwrap();
-	let snap_b = evidence::collect(&fed, &scope, &candidate_b, false)
-		.await
-		.unwrap();
+	let snap_a =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_a, false).await)
+			.await
+			.unwrap();
+	let snap_b =
+		rooted(async |outside| evidence::collect(outside, &fed, &scope, &candidate_b, false).await)
+			.await
+			.unwrap();
 	let stub_a = Arc::new(ParseRetryStub(AtomicUsize::new(0)));
 	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_a, &snap_a, false, &|_| {
-			Ok(stub_a.clone())
-		})
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_a,
+			&snap_a,
+			false,
+			&|_| { Ok(stub_a.clone()) }
+		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -2820,9 +3001,16 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 		"card_a must have executed attempt 0 (unreadable) and parse-retry attempt 1"
 	);
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_b, &snap_b, false, &|_| {
-			Ok(stub_b.clone())
-		})
+		rooted(async |outside| run_item_goal_judge(
+			outside,
+			&fed,
+			&scope,
+			&candidate_b,
+			&snap_b,
+			false,
+			&|_| { Ok(stub_b.clone()) }
+		)
+		.await)
 		.await
 		.is_err()
 	);
@@ -2852,7 +3040,8 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let restarted = judge_test_federation(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card_a,
@@ -2861,12 +3050,14 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 			&mut SettlementPass::default(),
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
 	);
 	assert!(
-		advance_under_lock_at(
+		rooted(async |outside| advance_under_lock_at(
+			outside,
 			&restarted,
 			&scope,
 			card_b,
@@ -2875,6 +3066,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 			&mut SettlementPass::default(),
 			expired_now,
 		)
+		.await)
 		.await
 		.unwrap()
 		.is_none()
@@ -3005,23 +3197,31 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	assert_eq!(resolved["resolved"], json!(true));
 	assert_eq!(resolved["attempt_id"], json!(attempt_1_id));
 
-	let replay_a = advance_under_lock_at(
-		&restarted,
-		&scope,
-		card_a,
-		creator_a,
-		false,
-		&mut SettlementPass::default(),
-		expired_now,
-	)
+	let replay_a = rooted(async |outside| {
+		advance_under_lock_at(
+			outside,
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			false,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+	})
 	.await
 	.unwrap()
 	.expect("reconciled parse-retry generation must replay");
-	let outcome_a = judge_item(&restarted, &scope, &replay_a, false).await;
+	let outcome_a =
+		rooted(async |outside| judge_item(outside, &restarted, &scope, &replay_a, false).await)
+			.await;
 	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
-	settle_candidate(&restarted, &scope, &replay_a, outcome_a, false)
-		.await
-		.unwrap();
+	rooted(async |outside| {
+		settle_candidate(outside, &restarted, &scope, &replay_a, outcome_a, false).await
+	})
+	.await
+	.unwrap();
 
 	assert_eq!(
 		stub_a.0.load(Ordering::SeqCst),

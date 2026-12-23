@@ -63,7 +63,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		.and_where(Expr::col(("c", "node")).eq(Expr::value(node.as_str())))
 		.and_where(Expr::col(("c", "enabled")))
 		.to_owned();
-	let row = if !access.inherited_lease && gateway_locks::deployment(&access.tx) {
+	let row = if !access.lease_holds_locks() && gateway_locks::deployment(&access.tx) {
 		let keys = vec![LockKey::Text(format!(
 			"{}:{}@{}",
 			node.as_str(),
@@ -82,7 +82,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 		)
 		.await?
 	} else {
-		if !access.inherited_lease
+		if !access.lease_holds_locks()
 			&& !lock_order::gateway_found_late(
 				&mut **access.tx,
 				GatewayLock::CatalogApproval {
@@ -110,7 +110,7 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 }
 async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 	let node = access.catalog_node().await?;
-	let mut documents: Vec<Value> = if access.inherited_lease {
+	let mut documents: Vec<Value> = if access.lease_holds_locks() {
 		let query = Query::select()
 			.column((Alias::new("r"), Alias::new("metadata")))
 			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
@@ -217,6 +217,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.order_by((Alias::new("c"), Alias::new("entry_id")), Order::Asc)
 			.order_by((Alias::new("c"), Alias::new("entry_version")), Order::Asc)
 			.to_owned();
+
 		let keys = vec![LockKey::Text(format!("{}:*", node.as_str()))];
 		let behavior = lock_order::late(&mut access.tx, LockResource::AuthorizationCatalog, &keys);
 		lock_order::query_all(
@@ -328,6 +329,9 @@ impl CatalogScope for NativeCatalog<'_> {
 	}
 	fn inherited_lease(&self) -> bool {
 		self.0.inherited_lease
+	}
+	fn lease_holds_locks(&self) -> bool {
+		self.0.lease_holds_locks()
 	}
 	fn approved(&self, reference: &EntityRef) -> bool {
 		self.0

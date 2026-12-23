@@ -396,38 +396,48 @@ impl Reservation {
 		keep_alive(&self.confirmed, || self.renew(), operation).await
 	}
 
-	/// Whether the lease is known to have been extended.
+	/// Whether the lease is known to have been extended. The renewal has a root of
+	/// its own, because the copy it runs beside may hold the caller's.
 	async fn renew(&self) -> Result<bool> {
-		let renewed = leased_settlement::retry_settlement(
-			"capability_transfer_renew",
-			SETTLE_POLICY,
-			|_| async move {
-				let scope = TenancyScope::tenant(&self.tenant)?;
-				let mut tx = self.pool.begin(&scope).await?;
-				// A stalled stream must stop renewing once purge is due.
-				crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-					tx.as_mut(),
-					&self.tenant,
-					false,
-				)
-				.await?;
-				let renewed = native::query(
-					&Query::update()
-						.table(TABLE)
-						.value_expr("lease_until", deadline_expr())
-						.and_where(self.owns())
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?
-				.rows_affected();
-				if renewed != 1 {
-					return Err(changed());
+		let renewed =
+			leased_settlement::retry_settlement("capability_transfer_renew", SETTLE_POLICY, |_| {
+				let pool = self.pool.clone();
+				let tenant = self.tenant.clone();
+				let extend = Query::update()
+					.table(TABLE)
+					.value_expr("lease_until", deadline_expr())
+					.and_where(self.owns())
+					.to_string(PostgresQueryBuilder);
+				async move {
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							let scope = TenancyScope::tenant(&tenant)?;
+							pool.scoped_with(outside, &scope, async |tx| {
+								// A stalled stream must stop renewing once purge is due.
+								crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+									tx.as_mut(),
+									&tenant,
+									false,
+								)
+								.await?;
+								let renewed = native::query(&extend)
+									.execute(&mut **tx)
+									.await?
+									.rows_affected();
+								if renewed != 1 {
+									return Err(changed());
+								}
+								Ok(())
+							})
+							.await
+						})
+					})
+					.await
+					.map_err(|error| Error::Internal(error.to_string()))?
+					.value
 				}
-				tx.commit().await
-			},
-		)
-		.await;
+			})
+			.await;
 		match renewed {
 			Ok(()) => Ok(true),
 			// A busy row or a lost reply costs one beat. The lease outlives several,

@@ -16,13 +16,15 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{Result, ports::semantic::*};
 use aidash_domain::semantic::indexing::{IndexingEntry, IndexingPlan, IndexingSpec};
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+#[cfg(test)]
+mod origin_tests;
 
 /// Finding the entries that are due for indexing reads every Tenant's entries.
 const INDEXING: TenancyScope = TenancyScope::Deployment(DeploymentScopeReason::SemanticIndexing);
@@ -38,14 +40,14 @@ struct Visibility {
 }
 #[async_trait]
 impl SemanticVisibility for Visibility {}
-struct Session {
+struct Session<'a, 'scope> {
 	replacement: Option<super::paid::Replacement>,
 	store: Store,
-	lease: Lease<'static>,
+	lease: &'a mut Lease<'scope>,
 	entry: Option<Entry>,
 }
-struct Cleanup {
-	transaction: Box<dyn TransactionExecutor>,
+struct Cleanup<'a> {
+	transaction: &'a mut Transaction,
 }
 
 /// A Built-in Memory Unit's embedding with its memory role. The memory
@@ -54,26 +56,38 @@ struct Cleanup {
 struct UnitEmbedding {
 	store: Store,
 	replacement: Option<super::paid::Replacement>,
-	models: crate::semantic::services::memory_models::Models,
+	entry: Uuid,
+	models: crate::semantic::services::memory_models::PreparedModels,
 	role: aidash_domain::registry::EntityRef,
 	text: String,
 	allowance: aidash_application::ports::memory::Allowance,
 }
 #[async_trait]
 impl embedding::PendingEmbedding for UnitEmbedding {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+	async fn embed(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<f32>> {
 		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			replacement,
-			mut models,
+			entry,
+			models,
 			role,
 			text,
 			allowance,
 		} = *self;
+		let mut models = models.resolve_origins(outside).await?;
+		models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
+		// A switch replays a saved vector without asking the models, so refuse
+		// a revoked origin before it can replay one or record an attempt.
+		if replacement.is_some() {
+			models.require_origins(outside, None).await?;
+		}
 		super::paid::run_index(&store, replacement, |dispatch| async move {
 			models.embedding_dispatch = dispatch;
-			let produced = models.embed(&role, &text, allowance).await?;
+			let produced = models.embed(outside, &role, &text, allowance).await?;
 			Ok(produced.output)
 		})
 		.await
@@ -81,26 +95,45 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 }
 
 /// A Unit embedded with its Thread's index embedding. The Tenant's budget
-/// admitted it before the call; the unpriced call is recorded after it,
-/// independently of vector publication.
+/// admits it before the call reserves anything; the unpriced call is recorded
+/// after it, independently of vector publication.
 struct ChargedEmbedding {
+	store: Store,
+	tenant: String,
+	thread: Uuid,
 	call: service::EmbeddingCall,
-	charge: Option<(
-		Store,
-		TenancyScope,
-		crate::apps::identity::repositories::budgets::Charge,
-	)>,
+	/// A switch files the unpriced call itself before dispatch.
+	switching: bool,
 }
 #[async_trait]
 impl embedding::PendingEmbedding for ChargedEmbedding {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
-		let Self { call, charge } = *self;
-		let vector = embedding::PendingEmbedding::embed(Box::new(call)).await?;
-		if let Some((store, scope, charge)) = charge {
-			use crate::apps::identity::repositories::budgets;
+	async fn embed(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<f32>> {
+		use crate::apps::identity::repositories::budgets;
+		let Self {
+			store,
+			tenant,
+			thread,
+			call,
+			switching,
+		} = *self;
+		let scope = TenancyScope::tenant(&tenant)?;
+		let charge = store
+			.control_pool
+			.atomic_with(outside, &scope, async |tx| {
+				let charge = budgets::thread_charge(tx, &tenant, thread).await?;
+				let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
+				budgets::admit(gate)?;
+				Ok(charge)
+			})
+			.await?;
+		let vector = embedding::PendingEmbedding::embed(Box::new(call), outside).await?;
+		if !switching {
 			store
 				.control_pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					budgets::record_charge(tx, &charge, None, chrono::Utc::now()).await
 				})
 				.await?;
@@ -122,24 +155,25 @@ fn snapshot(entry: &Entry) -> IndexingEntry {
 }
 #[async_trait]
 impl SemanticIndexingRepository for NativeIndexing {
-	async fn maintenance(&self) -> Result<()> {
+	async fn maintenance(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		super::receiver_caches::sweep(&self.store).await?;
 		if let Some(directory) = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
-			&& crate::semantic::services::memory_recovery::prune_expired(
+			&& let Err(error) = crate::semantic::services::memory_recovery::prune_expired(
+				outside,
 				&self.store,
 				std::path::Path::new(&directory),
 			)
 			.await
-			.is_err()
 		{
+			outside.continue_after(error)?;
 			// Remote body expiry has an independent Job. A missing local disk
 			// must not prevent unrelated semantic cleanup in this sweep.
 			tracing::warn!("local memory archive pruning unavailable");
 		}
-		super::retention::sweep(&self.store).await?;
-		super::purge::sweep(&self.store).await?;
-		super::engine_jobs::sweep(&self.store).await?;
-		super::memory_decay::sweep(&self.store).await?;
+		super::retention::sweep(outside, &self.store).await?;
+		super::purge::sweep(outside, &self.store).await?;
+		super::engine_jobs::sweep(outside, &self.store).await?;
+		super::memory_decay::sweep(outside, &self.store).await?;
 		Ok(())
 	}
 	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
@@ -183,83 +217,120 @@ impl SemanticIndexingRepository for NativeIndexing {
 		.fetch_optional(store.pool.in_scope(&INDEXING))
 		.await?)
 	}
-	async fn restore(
-		&self,
+	fn with_restore<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
 		thread: Uuid,
-		authority: &Value,
-	) -> Result<Box<dyn SemanticIndexingSession>> {
-		Ok(Box::new(Session {
-			replacement: None,
-			store: self.store.clone(),
-			lease: Lease::restore(&self.store, authority.clone(), thread).await?,
-			entry: None,
-		}))
+		authority: &'o Value,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticIndexingSession,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		let store = self.store.clone();
+		Box::pin(async move {
+			Lease::scoped_restore_boxed(
+				outside,
+				&self.store,
+				authority.clone(),
+				thread,
+				false,
+				move |lease, _within| {
+					Box::pin(async move {
+						let mut session = Session {
+							replacement: None,
+							store,
+							lease,
+							entry: None,
+						};
+						work(&mut session, std::marker::PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
-	async fn revoke(&self, thread: Uuid, id: Uuid, authority: &Value) -> Result<()> {
+	async fn revoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		thread: Uuid,
+		id: Uuid,
+		authority: &Value,
+	) -> Result<()> {
 		let store = &self.store;
-		let result: crate::Result<()> = async {
-			let mut tx = store.pool.begin(&MAINTENANCE).await?;
-			service::index(&mut tx, thread, false).await?;
-			let entry: Option<Entry> = {
-				let query_bind_1 = id;
-				let query_bind_2 = authority;
-				crate::database::native::query_as(
-					&Query::update()
-						.table(Alias::new("semantic_entries"))
-						.value_expr(Alias::new("state"), Expr::cust("'REVOKED'"))
-						.value_expr(
-							Alias::new("last_error"),
-							Expr::cust("'indexing credential or policy revoked'"),
-						)
-						.value_expr(
-							Alias::new("next_attempt"),
-							Expr::cust("CLOCK_TIMESTAMP() + INTERVAL '30 SECONDS'"),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND authority = ? AND NOT deleted)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.returning_all()
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut *tx)
-				.await?
-			};
-			if let Some(entry) = entry {
-				{
+		store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				service::index(tx, thread, false).await?;
+				let entry: Option<Entry> = {
 					let query_bind_1 = id;
-					crate::database::native::query(
+					let query_bind_2 = authority;
+					crate::database::native::query_as(
 						&Query::update()
-							.table(Alias::new("semantic_points"))
-							.value_expr(Alias::new("retired"), Expr::cust("TRUE"))
-							.value_expr(Alias::new("next_attempt"), Expr::cust("CLOCK_TIMESTAMP()"))
+							.table(Alias::new("semantic_entries"))
+							.value_expr(Alias::new("state"), Expr::cust("'REVOKED'"))
+							.value_expr(
+								Alias::new("last_error"),
+								Expr::cust("'indexing credential or policy revoked'"),
+							)
+							.value_expr(
+								Alias::new("next_attempt"),
+								Expr::cust("CLOCK_TIMESTAMP() + INTERVAL '30 SECONDS'"),
+							)
 							.and_where(SimpleExpr::CustomWithExpr(
-								"(entry_id = ? AND NOT retired)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
+								"(id = ? AND authority = ? AND NOT deleted)".to_owned(),
+								vec![
+									Expr::value(query_bind_1.to_owned()).into(),
+									Expr::value(query_bind_2.to_owned()).into(),
+								],
 							))
+							.returning_all()
 							.to_string(PostgresQueryBuilder),
 					)
-					.execute(&mut *tx)
+					.fetch_optional(&mut **tx)
 					.await?
 				};
-				service::history(
-					&mut tx,
-					thread,
-					Some(id),
-					entry.revision,
-					"REVOKED",
-					"indexing authority unavailable",
-				)
-				.await?;
-			}
-			tx.commit().await?;
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+				if let Some(entry) = entry {
+					{
+						let query_bind_1 = id;
+						crate::database::native::query(
+							&Query::update()
+								.table(Alias::new("semantic_points"))
+								.value_expr(Alias::new("retired"), Expr::cust("TRUE"))
+								.value_expr(
+									Alias::new("next_attempt"),
+									Expr::cust("CLOCK_TIMESTAMP()"),
+								)
+								.and_where(SimpleExpr::CustomWithExpr(
+									"(entry_id = ? AND NOT retired)".to_owned(),
+									vec![Expr::value(query_bind_1.to_owned()).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?
+					};
+					service::history(
+						tx,
+						thread,
+						Some(id),
+						entry.revision,
+						"REVOKED",
+						"indexing authority unavailable",
+					)
+					.await?;
+				}
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
 	}
 	async fn cleanup_due(&self) -> Result<CleanupBatch> {
 		self.store
@@ -273,20 +344,36 @@ impl SemanticIndexingRepository for NativeIndexing {
 			.await
 			.map_err(Into::into)
 	}
-	async fn begin_cleanup(&self) -> Result<Box<dyn SemanticCleanupSession>> {
-		Ok(Box::new(Cleanup {
-			transaction: self
-				.store
+	fn with_cleanup<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticCleanupSession,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.store
 				.pool
-				.begin(&MAINTENANCE)
-				.await?
-				.into_executor()
-				.await?,
-		}))
+				.scoped_boxed(outside, &MAINTENANCE, move |transaction, _within| {
+					Box::pin(async move {
+						let mut session = Cleanup { transaction };
+						work(&mut session, std::marker::PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl SemanticIndexingSession for Session {
+impl SemanticIndexingSession for Session<'_, '_> {
 	fn durable(&mut self) {
 		self.lease.durable();
 	}
@@ -300,7 +387,7 @@ impl SemanticIndexingSession for Session {
 		// Fence maintenance before source/settings reads: its thread writer
 		// would otherwise block the independent reservation's foreign-key lock
 		// while waiting for those reads to finish.
-		super::native_memory::lock_thread(&mut self.lease, thread, false).await?;
+		super::native_memory::lock_thread(&mut *self.lease, thread, false).await?;
 		let index = service::index(self.lease.tx(), thread, false).await?;
 		Ok(IndexingPlan {
 			collection: index.collection,
@@ -310,17 +397,18 @@ impl SemanticIndexingSession for Session {
 		})
 	}
 	async fn lock_entry(&mut self, id: Uuid) -> Result<Option<IndexingEntry>> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		let mut query = Query::select();
 		query
 			.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-			.from(Alias::new("semantic_entries"))
-			// Repeat `due`'s eligibility under the row lock: a rebuild
-			// may exclude a queued image after it was selected.
-			.and_where(SimpleExpr::CustomWithExpr(
-				"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
-				vec![Expr::value(id).into()],
-			));
+					.from(Alias::new("semantic_entries"))
+					// Repeat `due`'s eligibility under the row lock: a rebuild
+					// may exclude a queued image after it was selected.
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND next_attempt <= CLOCK_TIMESTAMP())".to_owned(),
+						vec![Expr::value(id).into()],
+					))
+					;
 		let entry: Option<Entry> = crate::database::lock_order::queries::query_optional_as(
 			lease.tx().as_mut(),
 			crate::database::lock_order::LockResource::SemanticEntries,
@@ -335,7 +423,7 @@ impl SemanticIndexingSession for Session {
 		Ok(output)
 	}
 	async fn authority(&mut self, id: Uuid) -> Result<Value> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		Ok({
 			let query_bind_1 = id;
 			crate::database::native::query_scalar(
@@ -371,7 +459,7 @@ impl SemanticIndexingSession for Session {
 		if !matches!(source, Source::AttachmentImage { .. }) {
 			return Ok(None);
 		}
-		super::attachment_images::read(&self.store, &mut self.lease, thread, source, max_bytes)
+		super::attachment_images::read(&self.store, &mut *self.lease, thread, source, max_bytes)
 			.await
 			.map_err(Into::into)
 	}
@@ -384,7 +472,7 @@ impl SemanticIndexingSession for Session {
 	) -> Result<Box<dyn embedding::PendingEmbedding>> {
 		let call = service::prepare_embedding_input(
 			&self.store,
-			&mut self.lease,
+			&mut *self.lease,
 			thread,
 			config,
 			image.input(),
@@ -412,7 +500,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn set_revoked(&mut self, id: Uuid, reason: &str) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
 			let query_bind_2 = reason;
@@ -443,7 +531,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn retire_points(&mut self, id: Uuid) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
 			crate::database::native::query(
@@ -463,7 +551,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn defer(&mut self, id: Uuid) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
 			crate::database::native::query(
@@ -485,7 +573,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn record_digest(&mut self, point: Uuid, digest: &str) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		let digest = digest.to_owned();
 		{
 			let query_bind_1 = point;
@@ -512,7 +600,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn ready(&mut self, id: Uuid) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
 			crate::database::native::query(
@@ -538,7 +626,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn failed(&mut self, id: Uuid, attempts: i32, delay: f64) -> Result<()> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		{
 			let query_bind_1 = id;
 			let query_bind_2 = attempts;
@@ -580,7 +668,7 @@ impl SemanticIndexingSession for Session {
 		Ok(())
 	}
 	async fn point(&mut self, id: Uuid) -> Result<Option<(Option<String>, bool)>> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		let entry_point = id;
 		Ok({
 			let query_bind_1 = entry_point;
@@ -601,7 +689,7 @@ impl SemanticIndexingSession for Session {
 		})
 	}
 	async fn rotate(&mut self, id: Uuid, point: Uuid) -> Result<IndexingEntry> {
-		let lease = &mut self.lease;
+		let lease = &mut *self.lease;
 		let entry: Entry = {
 			let query_bind_1 = id;
 			let query_bind_2 = point;
@@ -671,7 +759,7 @@ impl SemanticIndexingSession for Session {
 			let bank: aidash_domain::memory::Bank =
 				serde_json::from_value(row.metadata["bank"].clone())?;
 			let policy =
-				crate::semantic::native_memory::policy(&mut self.lease, &bank.tenant, &provider)
+				crate::semantic::native_memory::policy(&mut *self.lease, &bank.tenant, &provider)
 					.await?;
 			if policy.thread_index_embedding {
 				// Built-in Memory has no embedding role of its own: its Units
@@ -680,10 +768,10 @@ impl SemanticIndexingSession for Session {
 				// saved authority (#1123). Only a Unit still visible at the
 				// projected revision is sent; a withdrawn or revoked one was
 				// already marked by its projection.
-				let origin = super::unit_origins::load(&mut self.lease, entry)
+				let origin = super::unit_origins::load(&mut *self.lease, entry)
 					.await?
 					.ok_or(Error::Forbidden)?;
-				let current = super::units::load(&mut self.lease, entry, false)
+				let current = super::units::load(&mut *self.lease, entry, false)
 					.await?
 					.ok_or(Error::Forbidden)?;
 				if Some(origin.revision) != row.metadata["unit_revision"].as_i64()
@@ -693,23 +781,10 @@ impl SemanticIndexingSession for Session {
 				{
 					return Err(Error::Forbidden.into());
 				}
-				use crate::apps::identity::repositories::budgets;
-				let scope = TenancyScope::tenant(&bank.tenant)?;
-				let charge = self
-					.store
-					.control_pool
-					.atomic(&scope, async |tx| {
-						let charge = budgets::thread_charge(tx, &bank.tenant, thread).await?;
-						let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
-						budgets::admit(gate)?;
-						Ok(charge)
-					})
-					.await?;
-				// A switch already filed the unpriced call before dispatch.
 				let switching = self.replacement.is_some();
 				let call = service::prepare_embedding_input(
 					&self.store,
-					&mut self.lease,
+					&mut *self.lease,
 					thread,
 					config,
 					aidash_domain::semantic::EmbeddingInput::Text(text),
@@ -718,8 +793,11 @@ impl SemanticIndexingSession for Session {
 				)
 				.await?;
 				return Ok(Box::new(ChargedEmbedding {
+					store: self.store.clone(),
+					tenant: bank.tenant,
+					thread,
 					call,
-					charge: (!switching).then(|| (self.store.clone(), scope, charge)),
+					switching,
 				}));
 			}
 			let role = policy
@@ -728,7 +806,7 @@ impl SemanticIndexingSession for Session {
 				.ok_or(Error::SemanticUnavailable)?;
 			let pinned: EmbeddingConfig = serde_json::from_value(
 				crate::semantic::native_memory::definition(
-					&mut self.lease,
+					&mut *self.lease,
 					&bank.tenant,
 					role,
 					"embedding",
@@ -745,31 +823,27 @@ impl SemanticIndexingSession for Session {
 			let key = serde_json::to_string(
 				&serde_json::json!({"kind":"memory-index","unit":entry,"unit_revision":row.metadata["unit_revision"],"point":row.point_id,"index_revision":row.index_revision,"provider":provider,"text_digest":aidash_domain::semantic::indexing::content_digest(text)}),
 			)?;
-			let origin = super::unit_origins::load(&mut self.lease, entry)
+			let origin = super::unit_origins::load(&mut *self.lease, entry)
 				.await?
 				.ok_or(Error::Forbidden)?;
 			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
 				return Err(Error::Forbidden.into());
 			}
-			let mut models =
-				crate::semantic::services::memory_models::Models::resolve_index_origin(
-					&self.store,
-					&mut self.lease,
-					provider,
-					bank,
-					policy.clone(),
-					crate::semantic::native_memory::request_id(entry, &key)?,
-					aidash_domain::semantic::indexing::content_digest(&key),
-					&origin.runs,
-				)
-				.await?;
-			models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
-			if self.replacement.is_some() {
-				models.require_origins(None).await?;
-			}
+			let models = crate::semantic::services::memory_models::Models::resolve_index_origin(
+				&self.store,
+				&mut *self.lease,
+				provider,
+				bank,
+				policy.clone(),
+				crate::semantic::native_memory::request_id(entry, &key)?,
+				aidash_domain::semantic::indexing::content_digest(&key),
+				&origin.runs,
+			)
+			.await?;
 			return Ok(Box::new(UnitEmbedding {
 				store: self.store.clone(),
 				replacement: self.replacement.take(),
+				entry,
 				models,
 				role: role.clone(),
 				text: text.to_owned(),
@@ -781,7 +855,7 @@ impl SemanticIndexingSession for Session {
 
 		let call = service::prepare_embedding_input(
 			&self.store,
-			&mut self.lease,
+			&mut *self.lease,
 			thread,
 			config,
 			aidash_domain::semantic::EmbeddingInput::Text(text),
@@ -819,13 +893,14 @@ impl SemanticIndexingSession for Session {
 		let mut query = Query::select();
 		query
 			.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-			.from(Alias::new("semantic_entries"))
-			// `lock_entry`'s eligibility, except that the claim, not the
-			// clock, says the entry is still this indexer's.
-			.and_where(SimpleExpr::CustomWithExpr(
-				"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND (EXTRACT(EPOCH FROM next_attempt) * 1000000)::bigint = ?)".to_owned(),
-				vec![Expr::value(id).into(), Expr::value(claimed).into()],
-			));
+				.from(Alias::new("semantic_entries"))
+				// `lock_entry`'s eligibility, except that the claim, not the
+				// clock, says the entry is still this indexer's.
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ? AND NOT deleted AND state <> 'UNSUPPORTED' AND COALESCE(last_error, '') <> 'awaiting_owner_run' AND (EXTRACT(EPOCH FROM next_attempt) * 1000000)::bigint = ?)".to_owned(),
+					vec![Expr::value(id).into(), Expr::value(claimed).into()],
+				))
+				;
 		let entry: Option<Entry> = crate::database::lock_order::queries::query_optional_as(
 			self.lease.tx().as_mut(),
 			crate::database::lock_order::LockResource::SemanticEntries,
@@ -839,21 +914,9 @@ impl SemanticIndexingSession for Session {
 		self.entry = entry;
 		Ok(output)
 	}
-	async fn leave(&mut self) -> Result<()> {
-		self.lease.leave().await.map_err(Into::into)
-	}
-	async fn reenter(&mut self) -> Result<()> {
-		self.lease.rejoin(&self.store).await.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<bool> {
-		self.lease
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
-	}
 }
 #[async_trait]
-impl SemanticCleanupSession for Cleanup {
+impl SemanticCleanupSession for Cleanup<'_> {
 	async fn lock_point(
 		&mut self,
 		id: Uuid,
@@ -879,10 +942,6 @@ impl SemanticCleanupSession for Cleanup {
 		SemanticCollection::record_cleanup(self.transaction.as_mut(), collection, failure)
 			.await
 			.map_err(Into::into)
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await.map_err(Error::from)?;
-		Ok(())
 	}
 }
 
@@ -1101,65 +1160,74 @@ impl SwitchSource {
 /// uncheckable Ready input cannot silently become a pending replacement.
 pub(super) async fn reembed(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	claim: &SwitchClaim,
 	source: &SwitchSource,
 	spec: &IndexingSpec,
 ) -> crate::Result<String> {
 	let entry = &source.entry;
 	let thread = entry.thread_id;
-	let mut session = Session {
-		replacement: None,
-		store: store.clone(),
-		lease: Lease::restore(store, source.authority.clone(), thread).await?,
-		entry: Some(entry.clone()),
-	};
-	session.durable();
-	let prepared: crate::Result<_> = async {
-		source.require_current(session.lease.tx(), claim).await?;
-		source.authorize(&mut session.lease).await?;
-		let input: Source = serde_json::from_value(entry.source.clone())?;
-		let (call, digest) = if input.is_image() {
-			let Some(IndexImageRead::Image(image)) =
-				session.image(thread, &input, spec.max_image_bytes).await?
-			else {
-				return Err(Error::Forbidden);
-			};
-			let digest = image.digest();
-			session.replacement = Some(super::paid::Replacement::claimed(
-				claim,
-				entry,
-				&source.authority,
-				&digest,
-			));
-			let call = session
-				.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
-				.await?;
-			(call, digest)
-		} else {
-			let text = session
-				.source(thread, &input)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
-			let digest = aidash_domain::semantic::indexing::content_digest(&text);
-			session.replacement = Some(super::paid::Replacement::claimed(
-				claim,
-				entry,
-				&source.authority,
-				&digest,
-			));
-			let call = session
-				.prepare_embed(thread, &spec.embedding, &text, entry.id)
-				.await?;
-			(call, digest)
-		};
-		Ok((call, digest))
-	}
-	.await;
-	let (call, digest) = session.lease.finish(prepared).await?;
-	// The call runs after the source lease committed (ADR 0224). Its receipt
+	let (call, digest) = Lease::scoped_restore_boxed(
+		outside,
+		store,
+		source.authority.clone(),
+		thread,
+		false,
+		move |lease, _within| {
+			Box::pin(async move {
+				let mut session = Session {
+					replacement: None,
+					store: store.clone(),
+					lease,
+					entry: Some(entry.clone()),
+				};
+				session.durable();
+				source.require_current(session.lease.tx(), claim).await?;
+				source.authorize(session.lease).await?;
+				let input: Source = serde_json::from_value(entry.source.clone())?;
+				let (call, digest) = if input.is_image() {
+					let Some(IndexImageRead::Image(image)) =
+						session.image(thread, &input, spec.max_image_bytes).await?
+					else {
+						return Err(Error::Forbidden);
+					};
+					let digest = image.digest();
+					session.replacement = Some(super::paid::Replacement::claimed(
+						claim,
+						entry,
+						&source.authority,
+						&digest,
+					));
+					let call = session
+						.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
+						.await?;
+					(call, digest)
+				} else {
+					let text = session
+						.source(thread, &input)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
+					let digest = aidash_domain::semantic::indexing::content_digest(&text);
+					session.replacement = Some(super::paid::Replacement::claimed(
+						claim,
+						entry,
+						&source.authority,
+						&digest,
+					));
+					let call = session
+						.prepare_embed(thread, &spec.embedding, &text, entry.id)
+						.await?;
+					(call, digest)
+				};
+				Ok((call, digest))
+			})
+		},
+	)
+	.await?;
+	// The call runs after the source lease committed (ADR 0234). Its receipt
 	// is private until activation checks the source again under its own locks.
-	let data = embedding::PendingEmbedding::embed(call).await?;
+	let data = embedding::PendingEmbedding::embed(call, outside).await?;
 	if data.len() != spec.embedding.dimensions {
 		return Err(Error::Invalid(
 			"replacement embedding dimension mismatch".into(),

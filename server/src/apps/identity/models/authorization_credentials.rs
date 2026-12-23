@@ -41,7 +41,7 @@ use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor};
+use reinhardt::db::orm::{Model, OrmExecutor};
 
 impl AuthorizationCredential {
 	pub(crate) fn contract(self) -> Credential {
@@ -61,8 +61,8 @@ impl AuthorizationCredential {
 
 	/// One page of the Tenant's exportable credentials, or only those issued
 	/// through `issued_through`.
-	pub(crate) async fn visible_page<E: OrmExecutor + TransactionExecutor>(
-		db: &mut E,
+	pub(crate) async fn visible_page(
+		db: &mut dyn TransactionExecutor,
 		tenant: &str,
 		issued_through: Option<Uuid>,
 		offset: u64,
@@ -84,8 +84,9 @@ impl AuthorizationCredential {
 			.order_by(&["-created_at", "id"])
 			.limit(200)
 			.offset(offset as usize)
-			.all_with_db(db)
-			.await?
+			.all_with_executor(db)
+			.await
+			.map_err(FrameworkError::from)?
 			.into_iter()
 			.map(Self::contract)
 			.collect())
@@ -171,7 +172,7 @@ impl AuthorizationCredential {
 
 	/// Idempotently revokes an exportable credential in the caller's transaction.
 	pub(crate) async fn revoke_in(
-		tx: &mut AtomicTransaction,
+		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
 		id: Uuid,
 	) -> Result<Credential> {
@@ -195,7 +196,10 @@ impl AuthorizationCredential {
 		.ok_or_else(|| Error::NotFound("credential".into()))?;
 		if row.revoked_at.is_none() {
 			row.revoked_at = Some(Utc::now());
-			Self::objects().update_with_conn(tx, &row).await?;
+			Self::objects()
+				.save_with_executor(tx, &row)
+				.await
+				.map_err(FrameworkError::from)?;
 		}
 		Ok(row.contract())
 	}

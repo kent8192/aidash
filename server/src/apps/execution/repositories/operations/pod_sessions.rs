@@ -140,6 +140,7 @@ pub(super) async fn python_targets(store: &Store) -> Result<Vec<Uuid>> {
 /// Try the idempotent Runner stop only after the terminal phase is durable.
 /// An unconfirmed stop leaves the targets intact for the next pass or process.
 pub(super) async fn stop_if_ended(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	run: Uuid,
@@ -162,69 +163,72 @@ pub(super) async fn stop_if_ended(
 	}
 	let runner = crate::bootstrap::operation_runner(store)?;
 	runner
-		.stop_sessions(space, &run.to_string())
+		.stop_sessions(outside, space, &run.to_string())
 		.await
 		.map_err(Error::from)?;
 
-	let mut tx = store.pool.begin(&scope).await?;
-	crate::database::lock_order::execute_update_for_mode(
-		&mut *tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(run)],
-		crate::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value_expr(
-					Alias::new("stdio_session"),
-					Expr::value(Option::<Value>::None),
-				)
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(
-					Expr::col("stdio_session")
-						.binary(
-							BinOper::PgOperator(PgBinOper::JsonGetAsText),
-							Expr::value("space"),
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("stdio_session"),
+							Expr::value(Option::<Value>::None),
 						)
-						.eq(space.to_owned()),
-				);
-		},
-	)
-	.await?;
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("core_operations"))
-			.value_expr(
-				Alias::new("result"),
-				Expr::col("result").binary(
-					BinOper::PgOperator(PgBinOper::Concatenate),
-					Expr::value(json!({"sessions_stopped": true})),
-				),
+						.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+						.and_where(Expr::col("id").eq(Expr::value(run)))
+						.and_where(
+							Expr::col("stdio_session")
+								.binary(
+									BinOper::PgOperator(PgBinOper::JsonGetAsText),
+									Expr::value("space"),
+								)
+								.eq(space.to_owned()),
+						);
+				},
 			)
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("kind").eq(PYTHON))
-			.and_where(
-				Expr::col("input")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("runtime"),
+			.await?;
+			crate::database::native::query(
+				&Query::update()
+					.table(Alias::new("core_operations"))
+					.value_expr(
+						Alias::new("result"),
+						Expr::col("result").binary(
+							BinOper::PgOperator(PgBinOper::Concatenate),
+							Expr::value(json!({"sessions_stopped": true})),
+						),
 					)
-					.eq("pod"),
-			)
-			.and_where(
-				Expr::col("input")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("scratch_space_id"),
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("kind").eq(PYTHON))
+					.and_where(
+						Expr::col("input")
+							.binary(
+								BinOper::PgOperator(PgBinOper::JsonGetAsText),
+								Expr::value("runtime"),
+							)
+							.eq("pod"),
 					)
-					.eq(space.to_owned()),
+					.and_where(
+						Expr::col("input")
+							.binary(
+								BinOper::PgOperator(PgBinOper::JsonGetAsText),
+								Expr::value("scratch_space_id"),
+							)
+							.eq(space.to_owned()),
+					)
+					.to_string(PostgresQueryBuilder),
 			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	tx.commit().await?;
-	Ok(())
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 }

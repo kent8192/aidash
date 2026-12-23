@@ -370,10 +370,16 @@ impl Batching {
 		};
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
-		f.store = aidash_server::semantic::services::memory_recovery::initialize(
-			&f.store,
-			root.path().join("recovery"),
-		)
+		f.store = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				aidash_server::semantic::services::memory_recovery::initialize(
+					outside,
+					&f.store,
+					root.path().join("recovery"),
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap();
 		let app = common::application(f.clone()).await;
@@ -4021,13 +4027,13 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			"operation_id":Uuid::now_v7(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}
 		})).await;
 		assert_eq!(status, 200, "{configured}");
-		aidash_server::semantic::service::configure(&b.f.store, &actor, thread, serde_json::from_value(json!({
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside, &b.f.store, &actor, thread, serde_json::from_value(json!({
 			"expected_revision":0,"spec":{
 				"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", b.provider.url),"model":"fixture","model_version":"1","dimensions":3},
 				"vector":{"provider":"postgres","endpoint":"local"},"enabled":true,"auto_context":false,
 				"max_sources":64,"max_results":4,"max_result_tokens":8192,"max_input_bytes":16384
 			}
-		})).unwrap()).await.unwrap();
+		})).unwrap()).await)).await.unwrap();
 		let extraction = json!({
 			"facts":[{"text":text,"kind":"world","learning":learning,"occurred":null,"entities":[],"evidence":[0]}],
 			"causal":[]

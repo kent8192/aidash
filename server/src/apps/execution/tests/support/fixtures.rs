@@ -256,6 +256,8 @@ pub use application::{
 	application_with, application_with_event_streams, application_with_settings,
 	direct_application, native_application, streaming_http_client,
 };
+#[path = "duty_tools.rs"]
+pub mod duty_tools;
 #[path = "peer.rs"]
 mod peer;
 #[path = "federation.rs"]
@@ -1179,20 +1181,24 @@ async fn bootstrap_environment(
 		pool: f.store.pool.clone(),
 	};
 	let approve = async |id: &str| {
-		authorization
-			.set_catalog(
-				"acme",
-				&tenant_roots::fixture_node_name("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&tenant_roots::fixture_node_name("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	};
 	// The model fixture is a Keyless endpoint on loopback (ADR 0036). An
 	// unreachable fixture address stays permitted so it keeps failing to connect.
@@ -1502,17 +1508,21 @@ pub async fn fixture_topology(f: &Federation, agent: &EntityRef) -> EntityRef {
 		.register(&tenant, serde_json::from_value(entry).unwrap())
 		.await
 		.unwrap();
-	Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&tenant_roots::fixture_node_name("acme"),
-		&reference,
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&tenant_roots::fixture_node_name("acme"),
+			&reference,
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	reference

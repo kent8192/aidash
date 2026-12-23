@@ -880,30 +880,48 @@ pub async fn onward(
 
 /// The Home's side of [`hand_on`]. Every step takes its own short transaction,
 /// because handing on talks to the target Node.
-#[async_trait::async_trait]
 pub trait HandOnRepository: Send + Sync {
-	type Scope: HandOnScope;
-	/// A transaction of the Home as the chain's root person, deciding for every
-	/// subject of `chain`.
-	async fn begin(&self, chain: &[String]) -> Result<Self::Scope>;
+	/// Runs `work` inside a transaction of the Home as the chain's root person,
+	/// deciding for every subject of `chain`.
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		chain: &'o [String],
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HandOnScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Prepares, or reuses, and activates this Home's Remote Grant of the child
 	/// for exactly `chain`.
-	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation>;
+	fn delegate<'o>(
+		&'o self,
+		chain: Vec<String>,
+		onward: &'o Onward,
+	) -> futures_util::future::BoxFuture<'o, Result<Delegation>>;
 	/// Saves `result` as the answer to a repeat of the asking grant's command.
-	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()>;
+	fn save_replay<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		grant: Uuid,
+		replay: &'o OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 
-/// One transaction of [`HandOnRepository::begin`].
+/// One transaction of [`HandOnRepository::with_scope`].
 #[async_trait::async_trait]
-pub trait HandOnScope: Send + Sized {
+pub trait HandOnScope: Send {
 	/// Whether `grant` still lives by the Home's one liveness rule.
 	async fn live(&mut self, grant: Uuid) -> Result<bool>;
 	async fn task_read(&mut self, id: Uuid) -> Result<aidash_domain::Task>;
 	async fn task_resource(&mut self, task: &aidash_domain::Task) -> Result<Resource>;
 	fn node_resource(&self, node: &str) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
-	/// Commits, or records the refusal and rolls back.
-	async fn finish(self, result: Result<()>) -> Result<()>;
 }
 
 /// Hands the child that [`onward`] checked on to its Node through a Remote
@@ -916,6 +934,7 @@ pub trait HandOnScope: Send + Sized {
 /// consent. The answer is saved for a repeat of the command.
 pub async fn hand_on<R: HandOnRepository>(
 	repository: &R,
+	outside: &mut crate::OutsideTx,
 	root: &str,
 	grant: Uuid,
 	chain: Vec<String>,
@@ -924,31 +943,35 @@ pub async fn hand_on<R: HandOnRepository>(
 	if chain.len() < 2 || chain.first().map(String::as_str) != Some(root) {
 		return Err(Error::Forbidden);
 	}
-	let mut scope = repository.begin(&chain).await?;
-	let checked = async {
-		if !scope.live(grant).await? {
-			return Err(Error::Forbidden);
-		}
-		let child = scope.task_read(onward.child).await?;
-		let resource = scope.task_resource(&child).await?;
-		scope.require(&resource, "task.delegate").await?;
-		let node = scope.node_resource(&onward.node);
-		scope.require(&node, "federation.execute").await
-	}
-	.await;
-	match checked {
-		Ok(()) => scope.finish(Ok(())).await?,
-		Err(error) => {
-			scope.finish(Err(error)).await?;
-			return Err(Error::Internal("hand-on scope accepted a refusal".into()));
-		}
-	}
+	let child_id = onward.child;
+	let node_name = onward.node.clone();
+	repository
+		.with_scope(
+			outside,
+			&chain,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					if !scope.live(grant).await? {
+						return Err(Error::Forbidden);
+					}
+					let child = scope.task_read(child_id).await?;
+					let resource = scope.task_resource(&child).await?;
+					scope.require(&resource, "task.delegate").await?;
+					let node = scope.node_resource(&node_name);
+					scope.require(&node, "federation.execute").await
+				})
+			}),
+		)
+		.await?;
 	let delegation = repository.delegate(chain, &onward).await?;
 	let result = serde_json::to_value(delegation)?;
 	// The child is handed on whether or not the answer is saved, so a failed
 	// save does not turn it into a refusal. Only a repeat of this command after
 	// the target claimed the child would then be refused, as before replays.
-	if let Err(error) = repository.save_replay(grant, &onward.replay, &result).await {
+	if let Err(error) = repository
+		.save_replay(outside, grant, &onward.replay, &result)
+		.await
+	{
 		tracing::warn!(%error, grant = %grant, child = %onward.child, "onward delegation replay not saved");
 	}
 	Ok(result)

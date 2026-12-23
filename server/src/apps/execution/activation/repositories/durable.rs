@@ -20,6 +20,9 @@ use sha2::{Digest, Sha256};
 
 use uuid::Uuid;
 
+/// Activation bookkeeping reaches the Runs of every Tenant.
+const CLAIM: TenancyScope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+
 fn a(name: &str) -> Alias {
 	Alias::new(name)
 }
@@ -122,6 +125,7 @@ pub(super) async fn record_claim(
 }
 
 pub(super) async fn quarantine(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	payload: &[u8],
 	reason: &'static str,
@@ -140,12 +144,12 @@ pub(super) async fn quarantine(
 		)
 		.on_conflict(OnConflict::column(a("digest")).do_nothing().to_owned())
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
+		.await?;
 	metrics::counter!("aidash_activation_quarantined_total", "reason" => reason).increment(1);
 	Ok(())
 }
@@ -184,8 +188,13 @@ fn reconcile_candidates_query(after: RecoveryCursor) -> reinhardt::query::Select
 }
 
 /// Adds the missing obligation of one Run, unless the Run is busy or has one by now.
-async fn reconcile_run(store: &Store, id: Uuid, revision: i64, tenant: String) -> Result<u64> {
-	let mut tx = sweep::bounded(claim(store)).await?;
+async fn reconcile_run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+	revision: i64,
+	tenant: String,
+) -> Result<u64> {
 	let existing = Query::select()
 		.expr(Expr::value(1_i64))
 		.from_as(a("run_activations"), a("a"))
@@ -198,19 +207,6 @@ async fn reconcile_run(store: &Store, id: Uuid, revision: i64, tenant: String) -
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::exists(existing).not())
 		.to_owned();
-	let locked: Option<Uuid> = crate::database::lock_order::scalar_optional(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::TaskExecutions,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::KeyShare,
-		Some(crate::database::lock_order::NonBlocking::SkipLocked),
-		single,
-	)
-	.await?;
-	if locked.is_none() {
-		tx.rollback().await?;
-		return Ok(0);
-	}
 	let (sql, values) = Query::insert()
 		.into_table(a("run_activations"))
 		.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
@@ -221,26 +217,42 @@ async fn reconcile_run(store: &Store, id: Uuid, revision: i64, tenant: String) -
 			tenant.into(),
 		])
 		.build(PostgresQueryBuilder);
-	let inserted = tx
-		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected;
-	tx.commit().await?;
-	Ok(inserted)
+	sweep::bounded(store.pool.scoped_with(outside, &CLAIM, async |tx| {
+		let locked: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::KeyShare,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			single,
+		)
+		.await?;
+		if locked.is_none() {
+			return Ok(0);
+		}
+		Ok(tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected)
+	}))
+	.await
 }
 
 /// Repairs one page of Runs that have no obligation. The page's end, not the
 /// number of inserted rows, says whether more Runs are left: a busy Run is
 /// skipped and stays with ordinary recovery.
-pub(super) async fn reconcile(store: &Store, after: RecoveryCursor) -> Result<ReconcilePage> {
+pub(super) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	after: RecoveryCursor,
+) -> Result<ReconcilePage> {
 	// Phase 1: discover missing obligations in a READ ONLY snapshot so idle or
 	// future-waiting Runs never hold bulk `KEY SHARE` locks (ADR 0257).
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
 	let (sql, values) = reconcile_candidates_query(after).build(PostgresQueryBuilder);
-	let rows = ro.fetch_all(&sql, convert_values(values)).await;
-	let _ = ro.rollback().await;
-	let rows = rows?;
+	let rows = sweep::bounded(store.pool.read_only_with(outside, &CLAIM, async |ro| {
+		ro.fetch_all(&sql, convert_values(values)).await
+	}))
+	.await?;
 	let full = rows.len() as u64 == aidash_application::activation::RECONCILE_BATCH_SIZE;
 	let mut page = ReconcilePage {
 		inserted: 0,
@@ -254,7 +266,7 @@ pub(super) async fn reconcile(store: &Store, after: RecoveryCursor) -> Result<Re
 		let tenant: String = row.get("tenant").map_err(FrameworkError::from)?;
 		let updated_at: chrono::DateTime<chrono::Utc> =
 			row.get("updated_at").map_err(FrameworkError::from)?;
-		let inserted = reconcile_run(store, id, revision, tenant).await;
+		let inserted = reconcile_run(outside, store, id, revision, tenant).await;
 		sweep::record("activation_reconcile", id, &inserted);
 		match inserted {
 			Ok(inserted) => page.inserted += inserted,
@@ -305,7 +317,7 @@ fn row_run() -> reinhardt::query::SelectStatement {
 /// publishing one: the Run is gone, has ended, or a later row carries a newer
 /// transition. `task_executions` is read, never locked, so the Run-then-obligation
 /// lock order of `claim()` cannot deadlock with this statement (#1203).
-async fn settle_due(store: &Store) -> Result<()> {
+async fn settle_due(outside: &mut aidash_application::OutsideTx, store: &Store) -> Result<()> {
 	let terminal = {
 		let mut query = row_run();
 		query.and_where(Expr::col((a("r"), a("phase"))).is_in([
@@ -351,31 +363,34 @@ async fn settle_due(store: &Store) -> Result<()> {
 		)
 		.order_by(a("generation"), Order::Asc)
 		.limit(SETTLE_BATCH);
-	let mut tx = claim(store).await?;
-	let generations: Vec<i64> = crate::database::lock_order::scalar_all(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::RunActivations,
-		vec![crate::database::lock_order::LockKey::All],
-		crate::database::lock_order::LockMode::Update,
-		Some(crate::database::lock_order::NonBlocking::SkipLocked),
-		candidates,
-	)
-	.await?;
-	let settled = if generations.is_empty() {
-		0
-	} else {
-		let (sql, values) = Query::update()
-			.table(a("run_activations"))
-			.value(a("state"), "settled")
-			.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
-			.value_expr(a("disposition"), disposition)
-			.and_where(Expr::col("generation").is_in(generations))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-	};
-	tx.commit().await?;
+	let settled = store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::RunActivations,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				candidates,
+			)
+			.await?;
+			if generations.is_empty() {
+				return Ok(0);
+			}
+			let (sql, values) = Query::update()
+				.table(a("run_activations"))
+				.value(a("state"), "settled")
+				.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
+				.value_expr(a("disposition"), disposition)
+				.and_where(Expr::col("generation").is_in(generations))
+				.build(PostgresQueryBuilder);
+			Ok(tx
+				.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected)
+		})
+		.await?;
 	if settled > 0 {
 		metrics::counter!("aidash_activation_settled_before_publish_total").increment(settled);
 	}
@@ -393,6 +408,7 @@ fn claimed_refresh_query() -> reinhardt::query::SelectStatement {
 }
 
 pub(super) async fn publish_batch(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	token: Uuid,
 	position: Option<StreamPosition>,
@@ -436,36 +452,38 @@ pub(super) async fn publish_batch(
 			Expr::col((a("r"), a("lease_owner"))).equals((a("run_activations"), a("lease_token"))),
 		)
 		.to_owned();
-	{
-		let mut tx = claim(store).await?;
-		let generations: Vec<i64> = crate::database::lock_order::scalar_all(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::RunActivations,
-			vec![crate::database::lock_order::LockKey::All],
-			crate::database::lock_order::LockMode::Update,
-			Some(crate::database::lock_order::NonBlocking::SkipLocked),
-			claimed_refresh_query(),
-		)
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::RunActivations,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				claimed_refresh_query(),
+			)
+			.await?;
+			if !generations.is_empty() {
+				let (sql, values) = Query::update()
+					.table(a("run_activations"))
+					.value_expr(a("state"), state)
+					.value_expr(a("due_at"), SimpleExpr::SubQuery(None, Box::new(deadline)))
+					.value_expr(
+						a("publication_epoch"),
+						Expr::col("publication_epoch").add(Expr::value(1_i64)),
+					)
+					.value_expr(a("published_at"), no_time())
+					.value(a("published_seq"), None::<i64>)
+					.value_expr(a("published_stream"), no_time())
+					.and_where(Expr::col("generation").is_in(generations))
+					.build(PostgresQueryBuilder);
+				tx.execute(&sql, convert_values(values)).await?;
+			}
+			Ok(())
+		})
 		.await?;
-		if !generations.is_empty() {
-			let (sql, values) = Query::update()
-				.table(a("run_activations"))
-				.value_expr(a("state"), state)
-				.value_expr(a("due_at"), SimpleExpr::SubQuery(None, Box::new(deadline)))
-				.value_expr(
-					a("publication_epoch"),
-					Expr::col("publication_epoch").add(Expr::value(1_i64)),
-				)
-				.value_expr(a("published_at"), no_time())
-				.value(a("published_seq"), None::<i64>)
-				.value_expr(a("published_stream"), no_time())
-				.and_where(Expr::col("generation").is_in(generations))
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await?;
-		}
-		tx.commit().await?;
-	};
-	settle_due(store).await?;
+	settle_due(outside, store).await?;
 	// A due row gets a message only while it has none in the stream: it was never
 	// published in its current epoch, or the stream no longer holds its message.
 	let mut needs_message = Condition::any().add(
@@ -514,20 +532,21 @@ pub(super) async fn publish_batch(
 		.order_by(a("generation"), Order::Asc)
 		.limit(64)
 		.to_owned();
-	{
-		let mut tx = claim(store).await?;
-		let generations: Vec<i64> = crate::database::lock_order::scalar_all(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::RunActivations,
-			vec![crate::database::lock_order::LockKey::All],
-			crate::database::lock_order::LockMode::Update,
-			Some(crate::database::lock_order::NonBlocking::SkipLocked),
-			candidates,
-		)
-		.await?;
-		let result = if generations.is_empty() {
-			Vec::new()
-		} else {
+	store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::RunActivations,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				candidates,
+			)
+			.await?;
+			if generations.is_empty() {
+				return Ok(Vec::new());
+			}
 			let (sql, values) = Query::update()
 				.table(a("run_activations"))
 				.value(a("state"), "pending")
@@ -549,19 +568,18 @@ pub(super) async fn publish_batch(
 				.and_where(Expr::col("generation").is_in(generations))
 				.returning_all()
 				.build(PostgresQueryBuilder);
-			tx.fetch_all(&sql, convert_values(values)).await?
-		};
-		tx.commit().await?;
-		result
-	}
-	.into_iter()
-	.map(|row| obligation(QueryRow::from_backend_row(row).data))
-	.collect()
+			Ok(tx.fetch_all(&sql, convert_values(values)).await?)
+		})
+		.await?
+		.into_iter()
+		.map(|row| obligation(QueryRow::from_backend_row(row).data))
+		.collect()
 }
 
 /// Records the row's live message. The row stays out of publication until it is
 /// claimed, deferred, or its message is gone from the stream (#1203).
 pub(super) async fn published(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	row: &Obligation,
 	token: Uuid,
@@ -588,49 +606,40 @@ pub(super) async fn published(
 		.and_where(Expr::col("publication_epoch").eq(Expr::value(row.publication_epoch)))
 		.and_where(Expr::col("publish_token").eq(Expr::value(token)))
 		.build(PostgresQueryBuilder);
-	{
-		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
-	Ok(())
-}
-
-/// Activation bookkeeping reaches the Runs of every Tenant.
-async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 	store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::ActivationClaim,
-		))
-		.await?
-		.into_executor()
-		.await
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.execute(&sql, convert_values(values)).await?)
+		})
+		.await?;
+	Ok(())
 }
 
 /// Phase 1 `READ ONLY` discovery pass (ADR 0257): opens a read-only snapshot,
 /// discovers due `(run_id, revision)` refs (or earliest future wake instant), and
 /// closes the read-only transaction before returning.
 pub(super) async fn discover_batch(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	seconds: i32,
 	cursor: &mut aidash_application::ports::activation::RecoveryCursor,
 ) -> Result<aidash_application::ports::activation::DiscoveryBatch> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
 	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
-	let result = {
+	let after = *cursor;
+	let batch = sweep::bounded(store.pool.read_only_with(outside, &CLAIM, async |ro| {
 		let mut discovery = super::scheduling::Discovery {
-			tx: &mut ro,
+			tx: ro,
 			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 			holds_recoveries,
 		};
-		aidash_application::activation::discover(&mut discovery, store.deployment.as_str(), *cursor)
-			.await
-	};
-	let _ = ro.rollback().await;
-	let batch = result?;
+		Ok(aidash_application::activation::discover(
+			&mut discovery,
+			store.deployment.as_str(),
+			after,
+		)
+		.await?)
+	}))
+	.await?;
 	if batch.false_positives > 0 {
 		metrics::counter!("aidash_activation_discovery_false_positives_total")
 			.increment(batch.false_positives);
@@ -650,6 +659,7 @@ enum Tried {
 /// attempt, including the claim record and the commit, belongs to the candidate,
 /// so a busy row anywhere in it ends this attempt and not the pass.
 async fn try_candidate(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	candidate: CandidateRef,
 	token: Uuid,
@@ -657,8 +667,8 @@ async fn try_candidate(
 	record: bool,
 ) -> Result<Tried> {
 	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
-	let mut tx = sweep::bounded(claim(store)).await?;
-	let attempt = async {
+	let mut skipped = false;
+	let tried = sweep::bounded(store.pool.scoped_with(outside, &CLAIM, async |tx| {
 		let attempt = aidash_application::activation::claim_discovered(
 			&mut crate::bootstrap::activation_scheduling_scope(tx.as_mut(), holds_recoveries),
 			candidate,
@@ -667,8 +677,14 @@ async fn try_candidate(
 			store.deployment.as_str(),
 		)
 		.await?;
-		let ClaimAttempt::Claimed(run) = attempt else {
-			return Ok((matches!(attempt, ClaimAttempt::Repaired), Tried::UsedUp));
+		let run = match attempt {
+			ClaimAttempt::Claimed(run) => run,
+			ClaimAttempt::Repaired => return Ok(Tried::UsedUp),
+			// Ends the transaction with a rollback; the caller sees `UsedUp`.
+			ClaimAttempt::Skipped => {
+				skipped = true;
+				return Err(Error::Conflict("the candidate is not claimable".into()));
+			}
 		};
 		let activation = if record {
 			let id = request_native(tx.as_mut(), run.id).await?;
@@ -677,29 +693,19 @@ async fn try_candidate(
 		} else {
 			None
 		};
-		Result::Ok((true, Tried::Claimed(run, activation)))
-	}
+		Ok(Tried::Claimed(run, activation))
+	}))
 	.await;
-	match attempt {
-		Ok((true, tried)) => {
-			tx.commit().await?;
-			Ok(tried)
-		}
-		Ok((false, tried)) => {
-			tx.rollback().await?;
-			Ok(tried)
-		}
-		Err(error) => {
-			// The refusal is the answer; a failed rollback only closes the connection.
-			let _ = tx.rollback().await;
-			Err(error)
-		}
+	if skipped && outside.is_usable() {
+		return Ok(Tried::UsedUp);
 	}
+	tried
 }
 
 /// Claims the first free candidate of a page. `used` counts the candidates it
 /// tried, a claimed one included.
 async fn claim_first(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	candidates: &[CandidateRef],
 	stage: &'static str,
@@ -709,7 +715,7 @@ async fn claim_first(
 	used: &mut usize,
 ) -> Result<Option<(Box<Run>, Option<Uuid>)>> {
 	for (index, candidate) in candidates.iter().enumerate() {
-		let tried = try_candidate(store, *candidate, token, seconds, record).await;
+		let tried = try_candidate(outside, store, *candidate, token, seconds, record).await;
 		sweep::record(stage, candidate.id, &tried);
 		*used = index + 1;
 		match tried {
@@ -753,6 +759,7 @@ pub(crate) enum RecoveryPass {
 /// busy or had changed, it looks ahead as far as discovery does on a page with
 /// nothing due. `record` also writes the claim's activation obligation.
 pub(crate) async fn recovery_pass(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	token: Uuid,
 	seconds: i32,
@@ -765,9 +772,10 @@ pub(crate) async fn recovery_pass(
 		// slots that read the same position try the same page in the same order.
 		let start = *store.recovery_cursors.execution.lock().await;
 		let mut next = start;
-		let batch = discover_batch(store, seconds, &mut next).await?;
+		let batch = discover_batch(outside, store, seconds, &mut next).await?;
 		let mut used = 0;
 		let claimed = claim_first(
+			outside,
 			store,
 			&batch.candidates,
 			"activation_recovery",
@@ -806,10 +814,14 @@ pub(crate) async fn recovery_pass(
 	}
 }
 
-pub(super) async fn recover_outcome(store: &Store, seconds: i32) -> Result<RecoveryOutcome> {
+pub(super) async fn recover_outcome(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	seconds: i32,
+) -> Result<RecoveryOutcome> {
 	let _pass = sweep::Pass::start("activation_recovery");
 	let token = Uuid::new_v4();
-	match recovery_pass(store, token, seconds, true).await {
+	match recovery_pass(outside, store, token, seconds, true).await {
 		Ok(RecoveryPass::Claimed(run, activation)) => {
 			metrics::counter!("aidash_activation_claims_total", "source" => "recovery")
 				.increment(1);
@@ -849,26 +861,26 @@ pub(super) async fn recover_outcome(store: &Store, seconds: i32) -> Result<Recov
 /// Phase 1 reads one unlocked PK-ordered page in a `READ ONLY` transaction; Phase 2
 /// claims any overlooked due Run through the normal single-candidate boundary. The
 /// walk is complete only when the cursor has passed the last `WAITING` Run.
-pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<AuditPass> {
+pub(super) async fn audit_waiting(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	seconds: i32,
+) -> Result<AuditPass> {
 	let _pass = sweep::Pass::start("activation_waiting_audit");
 	let start = *store.recovery_cursors.waiting_audit.lock().await;
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-	let result = async {
-		let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
+	let result = sweep::bounded(store.pool.read_only_with(outside, &CLAIM, async |ro| {
 		let mut discovery = super::scheduling::Discovery {
-			tx: &mut ro,
+			tx: ro,
 			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 			holds_recoveries: store.recovery_cursors.outage.holds_recoveries(seconds),
 		};
-		let page = aidash_application::activation::audit_waiting(
+		Ok(aidash_application::activation::audit_waiting(
 			&mut discovery,
 			store.deployment.as_str(),
 			start,
 		)
-		.await;
-		let _ = ro.rollback().await;
-		Result::Ok(page?)
-	}
+		.await?)
+	}))
 	.await;
 	let batch = match result {
 		Ok(batch) => batch,
@@ -885,6 +897,7 @@ pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<AuditPa
 	let token = Uuid::new_v4();
 	let mut used = 0;
 	let claimed = claim_first(
+		outside,
 		store,
 		&batch.candidates,
 		"activation_waiting_audit",
@@ -927,7 +940,10 @@ pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<AuditPa
 	})
 }
 
-pub(super) async fn observe(store: &Store) -> Result<()> {
+pub(super) async fn observe(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let (sql, values) = Query::select()
 		.expr_as(
 			Func::count(Expr::col(reinhardt::query::ColumnRef::Asterisk).into()),
@@ -950,12 +966,12 @@ pub(super) async fn observe(store: &Store) -> Result<()> {
 		.and_where(Expr::col("state").ne(Expr::value("settled")))
 		.and_where(Expr::col("due_at").lte(Expr::current_timestamp()))
 		.build(PostgresQueryBuilder);
-	let row = {
-		let mut tx = claim(store).await?;
-		let result = tx.fetch_one(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		result
-	};
+	let row = store
+		.pool
+		.scoped_with(outside, &CLAIM, async |tx| {
+			Ok(tx.fetch_one(&sql, convert_values(values)).await?)
+		})
+		.await?;
 	let pending: i64 = row.get("pending").map_err(FrameworkError::from)?;
 	let age: f64 = row.get("age").map_err(FrameworkError::from)?;
 	metrics::gauge!("aidash_activation_due_obligations").set(pending as f64);

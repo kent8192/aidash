@@ -120,6 +120,22 @@ impl State {
 	}
 }
 
+#[derive(Clone)]
+pub(crate) struct OperationScope(Option<Arc<Operation>>);
+
+impl OperationScope {
+	pub(crate) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+		match self.0 {
+			Some(operation) => OPERATION.scope(operation, work).await,
+			None => work.await,
+		}
+	}
+}
+
+pub(crate) fn capture_operation() -> OperationScope {
+	OperationScope(OPERATION.try_with(Arc::clone).ok())
+}
+
 impl FairShare {
 	pub(super) fn new(size: usize) -> Self {
 		Self {

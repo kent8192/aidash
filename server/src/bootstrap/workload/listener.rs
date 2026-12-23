@@ -40,6 +40,7 @@ pub(super) async fn serve(
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	let mut retry = None;
 	loop {
+		// allow-same-task-mux: top-level workload mTLS listener racing certificate renewal tick and TCP accept; no DB tx, provider, or Runner work
 		tokio::select! {
 			biased;
 			_ = tick.tick() => {

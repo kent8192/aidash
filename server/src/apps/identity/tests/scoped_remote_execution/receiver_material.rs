@@ -73,17 +73,21 @@ async fn approve(p: &Pair, reference: &EntityRef, revision: i64, enabled: bool) 
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.b.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			reference,
-			revision,
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				reference,
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 }
 
 async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {

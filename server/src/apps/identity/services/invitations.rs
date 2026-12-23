@@ -75,7 +75,7 @@ impl Issuer {
 					return Err(Error::NotFound("tenant".into()));
 				}
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-				if action == INVITATION_CREATE {
+				if matches!(action, INVITATION_CREATE | INVITATION_REVOKE) {
 					origin.require_deployment_administrator(tx, true).await?;
 				}
 				Ok(snapshot)

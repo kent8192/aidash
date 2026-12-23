@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested remote execution test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
@@ -894,12 +895,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		assert!(read.get("selection").is_none(), "{read}");
 	};
 	let before = p.peers.attachment_fetches.load(Ordering::Acquire);
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&ctx,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);
@@ -910,12 +916,17 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	);
 	let mut without_observation = ctx.clone();
 	without_observation.run.context.history.clear();
-	let read = aidash_server::tool::builtins()["workspace_read"]
-		.invoke(
-			&without_observation,
-			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
-			"text-only-no-observation",
-		)
+	let read =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::tool::builtins()["workspace_read"]
+				.invoke(
+					outside,
+					&without_observation,
+					json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
+					"text-only-no-observation",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	described(&read);
@@ -1673,16 +1684,22 @@ async fn native_remote_fixture(
 					},
 				})
 				.collect();
-			memory::mutate(
-				&a.store,
-				&actor,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: provider.clone(),
-					bank: bank.clone(),
-					changes,
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					memory::mutate(
+						outside,
+						&a.store,
+						&actor,
+						Mutation {
+							operation_id: Uuid::now_v7(),
+							provider: provider.clone(),
+							bank: bank.clone(),
+							changes,
+						},
+					)
+					.await
 				},
-			)
+			))
 			.await
 			.unwrap();
 		}
@@ -1694,7 +1711,7 @@ async fn native_remote_fixture(
 		.authenticate(&common::tenant_token(&a.store, "acme").await)
 		.await
 		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
+		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 			&a.store,
 			&actor,
 			thread,
@@ -1702,8 +1719,7 @@ async fn native_remote_fixture(
 			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
 		}})).unwrap(),
-		)
-		.await;
+		).await)).await;
 		assert!(configured.is_ok(), "{configured:?}");
 	}
 	if !large_journal {
@@ -1790,7 +1806,7 @@ async fn configure_semantic(
 	.authenticate(&common::tenant_token(&a.store, "acme").await)
 	.await
 	.unwrap();
-	let configured = aidash_server::semantic::service::configure(
+	let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&a.store,
 		&actor,
 		thread,
@@ -1798,8 +1814,7 @@ async fn configure_semantic(
 		"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 		"enabled":true,"auto_context":!native,"max_sources":100,"max_results":10,"max_result_tokens":if native {32768} else {4096},"max_input_bytes":32768
 	}})).unwrap(),
-	)
-	.await;
+	).await)).await;
 	assert!(configured.is_ok(), "{configured:?}");
 
 	let mut first = Uuid::nil();
@@ -3794,17 +3809,21 @@ async fn remote_grant_reports_the_receivers_missing_catalog_approval(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&reference,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":reference,"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	let reason = body.to_string();
@@ -3863,17 +3882,21 @@ async fn a_withdrawal_on_the_executing_node_stops_a_foreign_runs_actions(
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&reference,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	// An operation acting for it is stopped; a person's resume does not control such a Run.
 	assert_eq!(blocked(false).await, Some(reference));
 	assert_eq!(blocked(true).await, None);
@@ -3914,20 +3937,24 @@ async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
 	may_act()
 		.await
 		.expect("a healthy foreign Run acts through its admission");
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&EntityRef {
-				id: "research".into(),
-				version: "1.0.0".into(),
-			},
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&EntityRef {
+					id: "research".into(),
+					version: "1.0.0".into(),
+				},
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		matches!(may_act().await, Err(aidash_server::Error::Forbidden)),
 		"a withdrawal on the executing Node stops a foreign Run's actions"
@@ -4167,17 +4194,21 @@ async fn review_receiver_missing_dependency_catalog_is_classified_and_audited(
 		id: "model".into(),
 		version: "1.0.0".into(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&model,
-			1,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&model,
+				1,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/tasks/{}/remote-grants", p.task), json!({"id":Uuid::new_v4(),"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":3600,"semantic":{"mode":"disabled"}})).await;
 	assert_eq!(status, 403, "{body}");
 	assert!(body.to_string().contains("Catalog Approval"), "{body}");
@@ -4993,20 +5024,26 @@ async fn a_changed_execution_boundary_stops_before_inference(
 			.unwrap();
 		}
 		"disabled_agent" => {
-			aidash_server::authorization::Authorization {
-				pool: p.b.store.pool.clone(),
-			}
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&aidash_server::registry::EntityRef {
-					id: "research".into(),
-					version: "1.0.0".into(),
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::authorization::Authorization {
+						pool: p.b.store.pool.clone(),
+					}
+					.set_catalog(
+						outside,
+						"acme",
+						&aidash_domain::nodes::NodeName::derived("acme"),
+						&aidash_server::registry::EntityRef {
+							id: "research".into(),
+							version: "1.0.0".into(),
+						},
+						1,
+						false,
+						"deployment_administrator",
+					)
+					.await
 				},
-				1,
-				false,
-				"deployment_administrator",
-			)
+			))
 			.await
 			.unwrap();
 		}
@@ -9785,10 +9822,16 @@ fn scoped_runtime(
 		f.store.deployment = node.clone();
 		f.config.endpoint = format!("http://{}", listener.await.local_addr().unwrap());
 		if native {
-			f.store = aidash_server::semantic::services::memory_recovery::initialize(
-				&f.store,
-				directory.path().to_owned(),
-			)
+			f.store = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::semantic::services::memory_recovery::initialize(
+						outside,
+						&f.store,
+						directory.path().to_owned(),
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap();
 		}
@@ -11331,11 +11374,17 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			.execute(p.b.store.pool.fixture_driver())
 			.await
 			.unwrap();
-			let error = aidash_server::apps::identity::services::node_purge::run_step(
-				&p.b.store,
-				&deletion,
-				aidash_domain::nodes::deletion::PurgeStep::FIRST,
-			)
+			let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::apps::identity::services::node_purge::run_step(
+						outside,
+						&p.b.store,
+						&deletion,
+						aidash_domain::nodes::deletion::PurgeStep::FIRST,
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap_err();
 			assert!(
@@ -11379,11 +11428,17 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 			sqlx::query("UPDATE node_registrations SET source_keys=$3 WHERE tenant='acme' AND node=$1 AND source_node=$2")
                 .bind(receiver.node.as_str()).bind(node_of(&p.a)).bind(serde_json::to_string(&conflicting).unwrap())
                 .execute(p.b.store.pool.fixture_driver()).await.unwrap();
-			let error = aidash_server::apps::identity::services::node_purge::run_step(
-				&p.b.store,
-				&deletion,
-				aidash_domain::nodes::deletion::PurgeStep::FIRST,
-			)
+			let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::apps::identity::services::node_purge::run_step(
+						outside,
+						&p.b.store,
+						&deletion,
+						aidash_domain::nodes::deletion::PurgeStep::FIRST,
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap_err();
 			assert!(
@@ -11396,9 +11451,14 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
                 .execute(p.b.store.pool.fixture_driver()).await.unwrap();
 		}
 
-		aidash_server::apps::identity::services::node_purge::purge_node(&p.b.store, deletion)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::apps::identity::services::node_purge::purge_node(
+				outside, &p.b.store, deletion,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 		sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND restored_at IS NULL")
 			.bind(receiver.node.as_str()).execute(p.b.store.pool.fixture_driver()).await.unwrap();
 		aidash_server::apps::identity::services::node_purge::erase_audit(&p.b.store, 365)
@@ -12191,11 +12251,17 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		));
 		let corrupt: Value = sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2")
 			.bind(receiver.node.as_str()).bind(source.to_string()).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
-		let error = aidash_server::apps::identity::services::node_purge::run_step(
-			&f.store,
-			&deletion,
-			aidash_domain::nodes::deletion::PurgeStep::FIRST,
-		)
+		let error = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				aidash_server::apps::identity::services::node_purge::run_step(
+					outside,
+					&f.store,
+					&deletion,
+					aidash_domain::nodes::deletion::PurgeStep::FIRST,
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap_err();
 		assert!(
@@ -12225,9 +12291,12 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		let restored:Value=sqlx::query_scalar("SELECT to_jsonb(n) FROM node_registrations n WHERE tenant='acme' AND node=$1 AND source_node=$2").bind(receiver.node.as_str()).bind(source.to_string()).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 		assert_eq!(restored, before);
 	}
-	aidash_server::apps::identity::services::node_purge::purge_node(&f.store, deletion)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::identity::services::node_purge::purge_node(outside, &f.store, deletion)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(!file_path.exists());
 	let remaining: i64 = sqlx::query_scalar(
 		"SELECT count(*) FROM authorization_remote_admissions WHERE tenant='acme' AND id=$1",

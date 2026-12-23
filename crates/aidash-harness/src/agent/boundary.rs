@@ -98,6 +98,13 @@ impl Outcome {
 	}
 }
 
+/// Whether a stored result is a Journal Query receipt, whose acknowledgement is still to be sent.
+pub(super) fn is_journal_query(stored: &Value) -> bool {
+	Recorded::read(stored)
+		.and_then(Recorded::data)
+		.is_some_and(|data| data["contract"] == "aidash.journal.query/1")
+}
+
 /// The stored and model-facing form of `result`. A tool result is display text: a NUL in
 /// provider or shell output must never reach `jsonb` (#1373).
 pub(super) fn sealed(result: AgentResult, waiting: bool, waited: Duration) -> Result<Value> {

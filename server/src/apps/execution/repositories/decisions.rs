@@ -357,10 +357,14 @@ impl<'a> RunDecisionJournal<'a> {
 		format!("{}/runs/{}", self.store.deployment, self.run.id)
 	}
 
-	/// A transaction in the Run's Tenant (#263).
-	async fn begin(&self) -> Result<native::Transaction> {
+	/// Run `work` in a transaction in the Run's Tenant (#263, ADR 0234).
+	async fn scoped<T>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl for<'t> AsyncFnOnce(&'t mut native::Transaction) -> Result<T>,
+	) -> Result<T> {
 		let scope = self.store.run_tenancy(self.run.id).await?;
-		self.store.pool.begin(&scope).await
+		self.store.pool.scoped_with(outside, &scope, work).await
 	}
 
 	fn check_boundary(&self, boundary: &Boundary) -> Result<()> {
@@ -419,151 +423,161 @@ impl<'a> RunDecisionJournal<'a> {
 
 	async fn recover_attempts(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		decision: Uuid,
 		boundary: &Boundary,
 	) -> Result<Vec<RecoveredAttempt>> {
 		self.check_boundary(boundary)?;
-		let mut tx = self.begin().await?;
-		fence(&mut tx, boundary).await?;
-		let attempts = attempts_of(&mut tx, self.run.id, decision)
-			.await?
-			.iter()
-			.map(recovered)
-			.collect::<Result<Vec<_>>>()?;
-		tx.commit().await?;
-		Ok(attempts)
+		self.scoped(outside, async |tx| {
+			fence(tx, boundary).await?;
+			attempts_of(tx, self.run.id, decision)
+				.await?
+				.iter()
+				.map(recovered)
+				.collect::<Result<Vec<_>>>()
+		})
+		.await
 	}
 
-	async fn reserve_attempt(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		self.check_record(record)?;
-		let mut tx = self.begin().await?;
-		fence(&mut tx, &record.boundary).await?;
-		let decision_attempts = attempts_of(&mut tx, self.run.id, record.decision).await?;
-		let requested: BTreeSet<_> = record.questions.iter().collect();
-		for row in &decision_attempts {
-			let prior = recovered(row)?;
-			if prior.permit.record.attempt == record.attempt {
-				// A charged attempt is recovered, never charged or dispatched again.
-				if !same_charge(&prior.permit.record, record) {
+		self.scoped(outside, async |tx| {
+			fence(tx, &record.boundary).await?;
+			let decision_attempts = attempts_of(tx, self.run.id, record.decision).await?;
+			let requested: BTreeSet<_> = record.questions.iter().collect();
+			for row in &decision_attempts {
+				let prior = recovered(row)?;
+				if prior.permit.record.attempt == record.attempt {
+					// A charged attempt is recovered, never charged or dispatched again.
+					if !same_charge(&prior.permit.record, record) {
+						return Err(Error::Conflict(
+							"Decision Attempt changed its charged inputs".into(),
+						));
+					}
+					return Ok(Reservation::Recovered(prior));
+				}
+				// Another batch of the same decision must share its inputs, or no single
+				// evidence snapshot could name both charges.
+				if !same_decision(&prior.permit.record, record) {
 					return Err(Error::Conflict(
-						"Decision Attempt changed its charged inputs".into(),
+						"Decision Attempt differs from its decision's charged inputs".into(),
 					));
 				}
-				tx.commit().await?;
-				return Ok(Reservation::Recovered(prior));
+				if prior
+					.permit
+					.record
+					.questions
+					.iter()
+					.any(|question| requested.contains(question))
+				{
+					return Err(Error::Conflict(
+						"Decision Attempt overlaps another charged plan".into(),
+					));
+				}
 			}
-			// Another batch of the same decision must share its inputs, or no single
-			// evidence snapshot could name both charges.
-			if !same_decision(&prior.permit.record, record) {
-				return Err(Error::Conflict(
-					"Decision Attempt differs from its decision's charged inputs".into(),
-				));
+			let decider = serde_json::to_value(&record.decider)?;
+			let consumed: i64 = native::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("COUNT(*)"))
+					.from(Alias::new(ATTEMPTS))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(decider = CAST(? AS jsonb))".to_owned(),
+						vec![Expr::value(decider.to_string()).into()],
+					))
+					.and_where(counted_attempt()?)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			let consumed = u64::try_from(consumed)
+				.map_err(|_| Error::Invalid("negative decision call count".into()))?;
+			// The stricter of the admitted and current limits applies, and a current
+			// policy that names another pin is an error rather than a silent switch.
+			// A Decider the current policy no longer allows, or whose call limit is
+			// spent, pauses the Run with its own reason.
+			let Some(current) = self.current.current(tx, &self.run).await? else {
+				return Err(Error::Context(Failure::DeciderUnapproved));
+			};
+			if self.allowance.remaining(&current, consumed)? == 0 {
+				return Err(Error::Context(Failure::DeciderCallsExhausted));
 			}
-			if prior
-				.permit
-				.record
-				.questions
-				.iter()
-				.any(|question| requested.contains(question))
-			{
-				return Err(Error::Conflict(
-					"Decision Attempt overlaps another charged plan".into(),
-				));
-			}
-		}
-		let decider = serde_json::to_value(&record.decider)?;
-		let consumed: i64 = native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new(ATTEMPTS))
-				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(decider = CAST(? AS jsonb))".to_owned(),
-					vec![Expr::value(decider.to_string()).into()],
-				))
-				.and_where(counted_attempt()?)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await?;
-		let consumed = u64::try_from(consumed)
-			.map_err(|_| Error::Invalid("negative decision call count".into()))?;
-		// The stricter of the admitted and current limits applies, and a current
-		// policy that names another pin is an error rather than a silent switch.
-		// A Decider the current policy no longer allows, or whose call limit is
-		// spent, pauses the Run with its own reason.
-		let Some(current) = self.current.current(&mut tx, &self.run).await? else {
-			return Err(Error::Context(Failure::DeciderUnapproved));
-		};
-		if self.allowance.remaining(&current, consumed)? == 0 {
-			return Err(Error::Context(Failure::DeciderCallsExhausted));
-		}
-		let owner_receipts = BTreeMap::from([(self.owner(), Uuid::new_v4())]);
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new(ATTEMPTS))
-				.columns(
-					ATTEMPT_COLUMNS[..21]
-						.iter()
-						.copied()
-						.chain(["tenant"])
-						.map(Alias::new),
-				)
-				.values_expr(vec![
-					Expr::value(record.attempt).into(),
-					Expr::value(record.decision).into(),
-					Expr::value(record.boundary.run).into(),
-					Expr::value(record.boundary.node.as_str()).into(),
-					Expr::value(record.boundary.step).into(),
-					Expr::value(
-						i32::try_from(record.boundary.cycle)
-							.map_err(|_| Error::Invalid("decision cycle overflow".into()))?,
+			let owner_receipts = BTreeMap::from([(self.owner(), Uuid::new_v4())]);
+			native::query(
+				&Query::insert()
+					.into_table(Alias::new(ATTEMPTS))
+					.columns(
+						ATTEMPT_COLUMNS[..21]
+							.iter()
+							.copied()
+							.chain(["tenant"])
+							.map(Alias::new),
 					)
-					.into(),
-					Expr::value(
-						i32::try_from(record.boundary.retry)
-							.map_err(|_| Error::Invalid("decision retry overflow".into()))?,
-					)
-					.into(),
-					Expr::value(record.boundary.input_revision).into(),
-					Expr::value(record.boundary.input_digest.as_str()).into(),
-					Expr::value(record.boundary.worker).into(),
-					Expr::value(record.boundary.run_revision).into(),
-					Expr::value(decider).into(),
-					Expr::value(serde_json::to_value(&record.binding_restrictions)?).into(),
-					Expr::value(
-						i32::try_from(record.route)
-							.map_err(|_| Error::Invalid("Decider Route overflow".into()))?,
-					)
-					.into(),
-					Expr::value(record.request_digest.as_str()).into(),
-					Expr::value(record.state_digest.as_str()).into(),
-					Expr::value(serde_json::to_value(&record.questions)?).into(),
-					Expr::value(record.question_digest.as_str()).into(),
-					Expr::value(label(&record.mode)?).into(),
-					Expr::value(serde_json::to_value(&owner_receipts)?).into(),
-					Expr::value(PENDING).into(),
-					crate::database::scope::tenant_of("task_executions", "id", record.boundary.run),
-				])
-				.expect("one value per column")
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		// The scans above can outlast the lease that `fence` saw, and no
-		// successor can claim the Run while this transaction holds its row.
-		lease_held_now(&mut tx, &record.boundary).await?;
-		tx.commit().await?;
-		Ok(Reservation::Fresh(DispatchPermit {
-			record: record.clone(),
-			owner_receipts,
-		}))
+					.values_expr(vec![
+						Expr::value(record.attempt).into(),
+						Expr::value(record.decision).into(),
+						Expr::value(record.boundary.run).into(),
+						Expr::value(record.boundary.node.as_str()).into(),
+						Expr::value(record.boundary.step).into(),
+						Expr::value(
+							i32::try_from(record.boundary.cycle)
+								.map_err(|_| Error::Invalid("decision cycle overflow".into()))?,
+						)
+						.into(),
+						Expr::value(
+							i32::try_from(record.boundary.retry)
+								.map_err(|_| Error::Invalid("decision retry overflow".into()))?,
+						)
+						.into(),
+						Expr::value(record.boundary.input_revision).into(),
+						Expr::value(record.boundary.input_digest.as_str()).into(),
+						Expr::value(record.boundary.worker).into(),
+						Expr::value(record.boundary.run_revision).into(),
+						Expr::value(decider).into(),
+						Expr::value(serde_json::to_value(&record.binding_restrictions)?).into(),
+						Expr::value(
+							i32::try_from(record.route)
+								.map_err(|_| Error::Invalid("Decider Route overflow".into()))?,
+						)
+						.into(),
+						Expr::value(record.request_digest.as_str()).into(),
+						Expr::value(record.state_digest.as_str()).into(),
+						Expr::value(serde_json::to_value(&record.questions)?).into(),
+						Expr::value(record.question_digest.as_str()).into(),
+						Expr::value(label(&record.mode)?).into(),
+						Expr::value(serde_json::to_value(&owner_receipts)?).into(),
+						Expr::value(PENDING).into(),
+						crate::database::scope::tenant_of(
+							"task_executions",
+							"id",
+							record.boundary.run,
+						),
+					])
+					.expect("one value per column")
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			// The scans above can outlast the lease that `fence` saw, and no
+			// successor can claim the Run while this transaction holds its row.
+			lease_held_now(tx, &record.boundary).await?;
+			Ok(Reservation::Fresh(DispatchPermit {
+				record: record.clone(),
+				owner_receipts,
+			}))
+		})
+		.await
 	}
 
 	/// Records the physical result of a charged attempt. The lease is not
 	/// required: a result that arrives after the lease moved is still a fact.
 	async fn finish(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -594,62 +608,62 @@ impl<'a> RunDecisionJournal<'a> {
 		}
 		let answers = answers.map(serde_json::to_value).transpose()?;
 		let status = status_label(status)?;
-		let mut tx = self.begin().await?;
-		let mut saved_query = Query::select();
-		saved_query
-			.columns(ATTEMPT_COLUMNS.map(Alias::new))
-			.from(Alias::new(ATTEMPTS))
-			.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
-			.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)));
-		let saved = crate::database::lock_order::query_optional(
-			tx.as_mut(),
-			crate::database::lock_order::LockResource::DecisionAttempts,
-			vec![crate::database::lock_order::LockKey::Uuid(record.attempt)],
-			crate::database::lock_order::LockMode::Update,
-			None,
-			saved_query,
-			None,
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("Decision Attempt was never charged".into()))?;
-		let (charged, saved_status, saved_answers) = stored_record(&saved)?;
-		// Only the exact permit the attempt was charged with may record its result,
-		// so the answers above were checked against the stored questions.
-		if charged != *permit {
-			return Err(Error::Conflict(
-				"Decision Attempt permit differs from its charge".into(),
-			));
-		}
-		if saved_status != PENDING {
-			if saved_status != status
-				|| saved_answers != answers
-				|| recovered(&saved)?.provider_report != *provider_report
-			{
+		self.scoped(outside, async |tx| {
+			let mut saved_query = Query::select();
+			saved_query
+				.columns(ATTEMPT_COLUMNS.map(Alias::new))
+				.from(Alias::new(ATTEMPTS))
+				.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)));
+			let saved = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::DecisionAttempts,
+				vec![crate::database::lock_order::LockKey::Uuid(record.attempt)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				saved_query,
+				None,
+			)
+			.await?
+			.ok_or_else(|| Error::NotFound("Decision Attempt was never charged".into()))?;
+			let (charged, saved_status, saved_answers) = stored_record(&saved)?;
+			// Only the exact permit the attempt was charged with may record its result,
+			// so the answers above were checked against the stored questions.
+			if charged != *permit {
 				return Err(Error::Conflict(
-					"Decision Attempt already finished differently".into(),
+					"Decision Attempt permit differs from its charge".into(),
 				));
 			}
-			tx.commit().await?;
-			return Ok(());
-		}
-		native::query(
-			&Query::update()
-				.table(Alias::new(ATTEMPTS))
-				.value(Alias::new("status"), status.as_str())
-				.value(Alias::new("answers"), answers)
-				.value(
-					Alias::new("provider_report"),
-					serde_json::to_value(provider_report)?,
-				)
-				.value_expr(Alias::new("finished_at"), Expr::current_timestamp())
-				.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
-				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+			if saved_status != PENDING {
+				if saved_status != status
+					|| saved_answers != answers
+					|| recovered(&saved)?.provider_report != *provider_report
+				{
+					return Err(Error::Conflict(
+						"Decision Attempt already finished differently".into(),
+					));
+				}
+				return Ok(());
+			}
+			native::query(
+				&Query::update()
+					.table(Alias::new(ATTEMPTS))
+					.value(Alias::new("status"), status.as_str())
+					.value(Alias::new("answers"), answers)
+					.value(
+						Alias::new("provider_report"),
+						serde_json::to_value(provider_report)?,
+					)
+					.value_expr(Alias::new("finished_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 	}
 
 	/// The attempts an approval decision's evidence names must be those its
@@ -769,7 +783,11 @@ impl<'a> RunDecisionJournal<'a> {
 	/// approval, the Decider, the Route and the state, so judging again after a
 	/// crash, under another worker, reproduces it: evidence already recorded under
 	/// that identity is kept, whatever worker judged it.
-	async fn commit_approval_evidence(&self, evidence: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval_evidence(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()> {
 		self.check_boundary(&evidence.boundary)?;
 		if evidence.decider != self.allowance.decider {
 			return Err(Error::Invalid(
@@ -790,56 +808,57 @@ impl<'a> RunDecisionJournal<'a> {
 				"approval evidence differs from its decision identity".into(),
 			));
 		}
-		let mut tx = self.begin().await?;
-		fence(&mut tx, &evidence.boundary).await?;
-		let recorded: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new(EVIDENCE))
-				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-				.and_where(Expr::col("decision_id").eq(Expr::value(evidence.id)))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if recorded.is_some() {
-			tx.commit().await?;
-			return Ok(());
-		}
-		self.check_approval_attempts(&mut tx, evidence).await?;
-		// The checks above can outlast the lease that `fence` saw.
-		lease_held_now(&mut tx, &evidence.boundary).await?;
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new(EVIDENCE))
-				.columns(
-					[
-						"id",
-						"decision_id",
-						"run_id",
-						"outcome",
-						"reason",
-						"evidence",
-						"tenant",
-					]
-					.map(Alias::new),
-				)
-				.values_expr(vec![
-					Expr::value(Uuid::new_v4()).into(),
-					Expr::value(evidence.id).into(),
-					Expr::value(self.run.id).into(),
-					Expr::value(label(&evidence.outcome())?).into(),
-					Expr::value(evidence.reason()).into(),
-					Expr::value(serde_json::to_value(evidence)?).into(),
-					crate::database::scope::tenant_of("task_executions", "id", self.run.id),
-				])
-				.expect("one value per column")
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await
+		self.scoped(outside, async |tx| {
+			fence(tx, &evidence.boundary).await?;
+			let recorded: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new(EVIDENCE))
+					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+					.and_where(Expr::col("decision_id").eq(Expr::value(evidence.id)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			if recorded.is_some() {
+				return Ok(());
+			}
+			self.check_approval_attempts(tx, evidence).await?;
+			// The checks above can outlast the lease that `fence` saw.
+			lease_held_now(tx, &evidence.boundary).await?;
+			native::query(
+				&Query::insert()
+					.into_table(Alias::new(EVIDENCE))
+					.columns(
+						[
+							"id",
+							"decision_id",
+							"run_id",
+							"outcome",
+							"reason",
+							"evidence",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.values_expr(vec![
+						Expr::value(Uuid::new_v4()).into(),
+						Expr::value(evidence.id).into(),
+						Expr::value(self.run.id).into(),
+						Expr::value(label(&evidence.outcome())?).into(),
+						Expr::value(evidence.reason()).into(),
+						Expr::value(serde_json::to_value(evidence)?).into(),
+						crate::database::scope::tenant_of("task_executions", "id", self.run.id),
+					])
+					.expect("one value per column")
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 	}
 }
 
@@ -847,37 +866,54 @@ impl<'a> RunDecisionJournal<'a> {
 impl DecisionJournal for RunDecisionJournal<'_> {
 	async fn recover(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		decision: Uuid,
 		boundary: &Boundary,
 	) -> aidash_application::Result<Vec<RecoveredAttempt>> {
-		Ok(self.recover_attempts(decision, boundary).await?)
+		Ok(self.recover_attempts(outside, decision, boundary).await?)
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> aidash_application::Result<Reservation> {
-		Ok(self.reserve_attempt(record).await?)
+	async fn reserve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		record: &DispatchRecord,
+	) -> aidash_application::Result<Reservation> {
+		Ok(self.reserve_attempt(outside, record).await?)
 	}
 	async fn finish_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
 	) -> aidash_application::Result<()> {
 		Ok(self
-			.finish(permit, answers, status, &AttemptProviderReport::Unknown)
+			.finish(
+				outside,
+				permit,
+				answers,
+				status,
+				&AttemptProviderReport::Unknown,
+			)
 			.await?)
 	}
 	async fn finish_reported_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
 		provider_report: &AttemptProviderReport,
 	) -> aidash_application::Result<()> {
 		Ok(self
-			.finish(permit, answers, status, provider_report)
+			.finish(outside, permit, answers, status, provider_report)
 			.await?)
 	}
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> aidash_application::Result<()> {
-		Ok(self.commit_approval_evidence(evidence).await?)
+	async fn commit_approval(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> aidash_application::Result<()> {
+		Ok(self.commit_approval_evidence(outside, evidence).await?)
 	}
 }
 

@@ -11,7 +11,10 @@ use crate::{
 		repositories::placement,
 		tests::native_database::{DatabaseFixture, database},
 	},
-	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		run_owner, run_root,
+	},
 	store::Store,
 };
 use aidash_application::{
@@ -30,6 +33,19 @@ use aidash_domain::{
 use chrono::Duration;
 use rstest::rstest;
 use serde_json::{Value, json};
+
+async fn audit_waiting(
+	store: &Store,
+	seconds: i32,
+) -> crate::Result<aidash_application::ports::activation::AuditPass> {
+	run_owner(run_root(async |outside| {
+		crate::apps::execution::activation::repositories::durable::audit_waiting(
+			outside, store, seconds,
+		)
+		.await
+	}))
+	.await
+}
 
 async fn setup_store(db: &DatabaseFixture) -> (Store, Uuid, Uuid, Uuid, String) {
 	db.tenant("acme").await;
@@ -1683,7 +1699,6 @@ async fn lose_wake(store: &Store, thread: Uuid, run: Uuid) {
 #[rstest]
 #[tokio::test]
 async fn an_audit_moves_past_the_run_it_claims(#[future] database: DatabaseFixture) {
-	use crate::apps::execution::activation::repositories::durable::audit_waiting;
 	let db = database.await;
 	let (store, space, _thread, _task, node) = setup_store(&db).await;
 	let mut runs = Vec::new();
@@ -1798,19 +1813,13 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 	assert_eq!(batch.next_wake_at, batch.deadlines.earliest());
 
 	// First audit pass scans page 1 (128 rows) and advances the independent cursor.
-	let first =
-		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
-			.await
-			.unwrap();
+	let first = audit_waiting(&store, 30).await.unwrap();
 	assert!(first.claimed.is_none());
 	assert!(!first.complete, "a page is left, so the walk goes on");
 	assert!(store.recovery_cursors.waiting_audit.lock().await.is_some());
 
 	// Second audit pass reaches page 2, discovers the omitted row, claims it, and wraps cursor.
-	let second =
-		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
-			.await
-			.unwrap();
+	let second = audit_waiting(&store, 30).await.unwrap();
 	assert!(second.complete);
 	let (claimed, _) = second
 		.claimed

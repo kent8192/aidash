@@ -1559,7 +1559,9 @@ async fn a_revocation_waits_for_work_the_run_is_committing(#[future] database: D
 	authority.hold(&mut committing).await.unwrap();
 
 	let (store, run) = (rig.store.clone(), leased.run);
-	let mut revoking = tokio::spawn(async move { mark_revoked(&store, "acme", run).await });
+	let mut revoking = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| mark_revoked(outside, &store, "acme", run).await,
+	)));
 	assert!(
 		tokio::time::timeout(std::time::Duration::from_millis(500), &mut revoking)
 			.await

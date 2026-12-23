@@ -61,7 +61,7 @@ impl Queue {
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
 		let calls = self.rig.runner.lock().unwrap().calls.clone();
-		let mut placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
+		let mut placement = Box::pin(self.use_pod(tool, async || {}));
 
 		let mut dispatch = self.complete().await;
 		let writer = pid(&mut dispatch).await;
@@ -78,7 +78,7 @@ impl Queue {
 			let start = std::time::Instant::now();
 			let mut watch = self.space_wait(writer);
 			let outcome = tokio::select! {
-				result = &mut placement => Some(result.map_err(Error::from)),
+				result = &mut placement => Some(result),
 				child = watch.join_next() => {
 					let child = child.expect("one watch runs").unwrap();
 					assert_ne!(child, parent);
@@ -91,16 +91,9 @@ impl Queue {
 
 			// Unwind from the application edge. No deadlock detector can
 			// break this cycle, and the observer never cancels a backend.
+			// Dropping the call rolls back the authority it still holds.
 			drop(placement);
-			result = match outcome {
-				Some(result) => Some(tool.finish(result).await),
-				None => {
-					if tool.tx.is_active() {
-						tool.rollback_attempt().await.unwrap();
-					}
-					None
-				}
-			};
+			result = outcome;
 			lock.await.expect("the Tool's parent still blocks dispatch");
 			eprintln!(
 				"dispatch={writer} acquired Subnode after parent release, elapsed={:?}",
@@ -191,7 +184,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			// the receipt. It must not repopulate the invalidated reading.
 			let (trigger, refresh) = oneshot::channel();
 			rig.runner.lock().unwrap().refresh = Some(trigger);
-			let mut stale = std::pin::pin!(task_pods::cluster::refresh(&rig.store));
+			let mut stale = std::pin::pin!(refresh_capacity(&rig.store));
 			let reply = tokio::select! {
 				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
 				reply = refresh => reply.unwrap(),
@@ -229,7 +222,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			// request across the entire protected attempt and dispatch.
 			let (trigger, refresh) = oneshot::channel();
 			rig.runner.lock().unwrap().refresh = Some(trigger);
-			let mut poll = std::pin::pin!(task_pods::cluster::largest_free_bytes(&rig.store));
+			let mut poll = std::pin::pin!(read_capacity(&rig.store));
 			let reply = tokio::select! {
 				early = &mut poll => panic!("reused pre-release capacity: {early:?}"),
 				reply = refresh => reply.expect("missing detached capacity request"),
@@ -247,12 +240,11 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 		let calls = rig.runner.lock().unwrap().calls.clone();
 		let mut expected = existing;
 		for _ in 0..2 {
-			let mut tool = queue.tool().await;
-			let pod = pods::tool_context(&rig.store, &mut tool, &queue.reader)
+			let pod = queue
+				.use_pod(queue.tool().await, async || {})
 				.await
 				.unwrap()
 				.unwrap();
-			tool.finish(Ok(())).await.unwrap();
 			let fence = pod.runtime.execution_fence().unwrap();
 			assert_eq!(fence.task_id, task);
 			assert_eq!(*expected.get_or_insert(fence), fence);
@@ -383,15 +375,12 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 impl Queue {
 	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
 		if kind == "cluster" {
-			assert_eq!(task_pods::cluster::refresh(&self.rig.store).await, Some(0));
+			assert_eq!(refresh_capacity(&self.rig.store).await, Some(0));
 		}
 		let before = self.rig.runner.lock().unwrap().calls.clone();
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
-		let result = pods::tool_context(&self.rig.store, &mut tool, &self.reader)
-			.await
-			.map_err(Error::from);
-		let result = tool.finish(result).await;
+		let result = self.use_pod(tool, async || {}).await;
 		assert!(
 			matches!(result, Err(Error::TaskPodCapacityPending(_))),
 			"expected a confirmed shortage, got {:?}",
@@ -534,10 +523,7 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(
 				reply = refresh => reply.unwrap(),
 			};
 			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
-			assert_eq!(
-				task_pods::cluster::refresh(&rig.store).await,
-				Some(64 << 30)
-			);
+			assert_eq!(refresh_capacity(&rig.store).await, Some(64 << 30));
 			reply.send(0).unwrap();
 		} else {
 			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
@@ -557,12 +543,11 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(
 				.iter()
 				.any(|route| route.contains("/layer/"))
 		);
-		let mut tool = queue.tool().await;
-		let pod = pods::tool_context(&rig.store, &mut tool, &queue.reader)
+		let pod = queue
+			.use_pod(queue.tool().await, async || {})
 			.await
 			.unwrap()
 			.unwrap();
-		tool.finish(Ok(())).await.unwrap();
 		assert_eq!(
 			queue.fence(queue.reader.task_id).await,
 			pod.runtime.execution_fence()

@@ -43,6 +43,9 @@ pub struct Pool {
 	backend: Arc<super::limits::Bounded>,
 	driver: sqlx::PgPool,
 	fair: Option<Arc<super::fair_share::FairShare>>,
+	// One permit per connection, shared by every clone. Only a Cross-Cell plan
+	// takes them, so that it never waits for a connection it did not reserve.
+	cross_cell: Arc<tokio::sync::Semaphore>,
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
@@ -57,12 +60,10 @@ impl From<sqlx::PgPool> for Pool {
 }
 impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
-		let fair = fair.then(|| {
-			Arc::new(super::fair_share::FairShare::new(
-				driver.options().get_max_connections() as usize,
-			))
-		});
+		let size = driver.options().get_max_connections() as usize;
+		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
 		Self {
+			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
 				driver.clone(),
 				name,
@@ -168,6 +169,11 @@ impl Pool {
 			max: self.driver.options().get_max_connections(),
 		}
 	}
+	/// What a Cross-Cell plan reserves this pool's connections with. Two clones
+	/// of one pool return the same semaphore.
+	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+		&self.cross_cell
+	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
 	/// [`super::scope::test_fixture_driver`].
@@ -230,6 +236,38 @@ impl Pool {
 		scope: &'a TenancyScope,
 	) -> impl Future<Output = Result<ReadOnlyTx>> + use<'a> {
 		self.open_read_only(scope, Location::caller())
+	}
+	/// Capability-bound read in a `READ ONLY` snapshot for ADR 0234 callers. It
+	/// writes nothing, so it always ends with a rollback.
+	#[track_caller]
+	pub(crate) fn read_only_with<'a, T: 'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut ReadOnlyTx) -> Result<T> + 'a,
+	) -> impl Future<Output = Result<T>> + 'a {
+		let site = Location::caller();
+		async move {
+			with_disposal_fence(outside, "Pool::read_only_with", async || {
+				let mut tx = match self.open_read_only(scope, site).await {
+					Ok(tx) => tx,
+					Err(error) => {
+						let disposed = !is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let value = borrowed(async { work(&mut tx).await }).await;
+				let disposed = match tx.rollback().await {
+					Ok(()) => true,
+					Err(error) => {
+						tracing::warn!(%error, "ending a read-only operation failed");
+						false
+					}
+				};
+				(value, disposed)
+			})
+			.await
+		}
 	}
 	async fn open_read_only(
 		&self,
@@ -302,6 +340,57 @@ impl Pool {
 			self.clone(),
 			Some(scope.clone()),
 		))
+	}
+	/// Capability-bound version of [`Self::scoped`] for callers whose future
+	/// must be `Send` across a higher-ranked callback borrowing outer state.
+	pub fn scoped_boxed<'o, T: Send + 'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> FnOnce(
+			&'t mut Transaction,
+			aidash_application::outside_tx::Within<'t, 'o>,
+		) -> futures_util::future::BoxFuture<'t, Result<T>>
+		+ Send
+		+ 'o,
+	) -> futures_util::future::BoxFuture<'o, Result<T>> {
+		let scope = scope.clone();
+		let operation: futures_util::future::BoxFuture<'o, (Result<T>, bool)> =
+			Box::pin(async move {
+				self.operation(&scope, || async {
+					let mut tx = match self.begin(&scope).await {
+						Ok(tx) => tx,
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+					let value = match borrowed(work(&mut tx, std::marker::PhantomData)).await {
+						Ok(value) => value,
+						Err(cause) => {
+							let disposed = match tx.rollback().await {
+								Ok(()) => true,
+								Err(error) => {
+									tracing::warn!(%error, "rolling back a failed operation failed");
+									false
+								}
+							};
+							return (Err(cause), disposed);
+						}
+					};
+					match tx.commit().await {
+						Ok(()) => (Ok(value), true),
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							(Err(error), disposed)
+						}
+					}
+				})
+				.await
+			});
+		Box::pin(async move {
+			with_disposal_fence(outside, "Pool::scoped_boxed", async move || operation.await).await
+		})
 	}
 	/// Capability-bound version of [`Self::scoped`] for ADR 0234 callers.
 	#[track_caller]
@@ -412,21 +501,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic(async |tx| {
-					borrowed(async {
-						let name = super::contention::application_name(None);
-						super::scope::enter(tx, scope, Some(&name)).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// Like [`Self::atomic`], acquiring write intent before the first read.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
@@ -435,21 +527,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic_write(async |tx| {
-					borrowed(async {
-						let name = super::contention::application_name(None);
-						super::scope::enter(tx, scope, Some(&name)).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic_write(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// An executor that runs each statement in its own transaction opened in
 	/// `scope`, for a single statement that needs no surrounding transaction.
@@ -547,10 +642,6 @@ impl Transaction {
 		)
 		.into())
 	}
-	/// Whether this transaction was lent by an owner, which alone ends it.
-	pub(crate) fn is_lent(&self) -> bool {
-		self.borrowed.is_some()
-	}
 	pub(crate) fn lend(&mut self) -> Self {
 		let token = Arc::new(());
 		let executor = self.executor.take().expect("active transaction");
@@ -620,10 +711,26 @@ impl Transaction {
 		&self.pool
 	}
 	pub async fn commit(self) -> Result<()> {
-		self.into_owner()?.finish().await
+		let ended = self.into_owner()?.finish().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	pub async fn rollback(self) -> Result<()> {
-		Ok(self.into_owner()?.rollback().await?)
+		let ended = self.into_owner()?.rollback().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		Ok(ended?)
+	}
+	/// Roll back after `cause` and wait for it, so that a transaction whose
+	/// setup failed is disposed of before its caller goes on. The returned error
+	/// says when the rollback could not be confirmed.
+	pub(crate) async fn abandon(self, cause: Error) -> Error {
+		match self.rollback().await {
+			Ok(()) => cause,
+			Err(rollback_error) => {
+				tracing::warn!(%rollback_error, "rolling back a failed setup failed");
+				super::limits::unconfirmed_rollback_with(cause, rollback_error).into()
+			}
+		}
 	}
 	pub(crate) fn observe_memory(&mut self, unit: &aidash_domain::memory::Unit) -> Result<()> {
 		self.pool.require_memory_serving()?;
@@ -881,7 +988,7 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 	}
 }
 
-async fn with_disposal_fence<T>(
+pub(crate) async fn with_disposal_fence<T>(
 	outside: &mut OutsideTx,
 	operation: &'static str,
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
@@ -899,7 +1006,8 @@ async fn with_disposal_fence<T>(
 				remaining
 					.lock()
 					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.is_some()
+					.as_ref()
+					.is_some_and(|fence| !fence.is_sibling())
 			},
 			async || super::disposal::scope(slot, work).await,
 		)
@@ -935,7 +1043,7 @@ pub(super) fn is_unconfirmed_disposal_framework(
 	})
 }
 
-pub(super) fn is_unconfirmed_disposal(error: &Error) -> bool {
+pub(crate) fn is_unconfirmed_disposal(error: &Error) -> bool {
 	if error.has_database_code("event_rollback_unconfirmed")
 		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
 	{

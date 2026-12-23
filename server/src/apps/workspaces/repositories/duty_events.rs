@@ -329,6 +329,22 @@ pub(crate) async fn lock_webhook(
 	.transpose()
 }
 
+/// The published secret version of a webhook, or `None` without that webhook.
+pub(crate) async fn webhook_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+) -> Result<Option<Option<String>>> {
+	Ok(DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_id().eq(trigger))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| row.webhook_secret_version))
+}
+
 pub(crate) async fn publish_webhook_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -440,15 +456,20 @@ pub(crate) async fn delete_trigger(
 /// The Tenant and Thread of a trigger named only by its id, as a webhook
 /// names it, read across Tenants.
 pub(crate) async fn locate(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &Pool,
 	trigger: Uuid,
 ) -> Result<Option<(String, DutyTrigger, Option<String>)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DutyTicks);
-	let rows = DutyTriggerRecord::objects()
-		.filter(DutyTriggerRecord::field_id().eq(trigger))
-		.all_with_executor(&mut *pool.begin(&scope).await?)
-		.await
-		.map_err(framework)?;
+	let rows = pool
+		.scoped_with(outside, &scope, async |tx| {
+			DutyTriggerRecord::objects()
+				.filter(DutyTriggerRecord::field_id().eq(trigger))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(framework)
+		})
+		.await?;
 	rows.into_iter()
 		.next()
 		.map(|row| {
@@ -1787,17 +1808,24 @@ pub(crate) async fn update_event(
 }
 
 /// Reads one recorded event of `tenant` by id.
-pub(crate) async fn event_by_id(pool: &Pool, tenant: &str, id: Uuid) -> Result<Option<DutyEvent>> {
+pub(crate) async fn event_by_id(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<DutyEvent>> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = pool.begin(&scope).await?;
-	let row = DutyEventRecord::objects()
-		.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyEventRecord::field_id().eq(id))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop();
-	tx.commit().await?;
+	let row = pool
+		.scoped_with(outside, &scope, async |tx| {
+			Ok(DutyEventRecord::objects()
+				.filter(DutyEventRecord::field_tenant().eq(tenant.to_owned()))
+				.filter(DutyEventRecord::field_id().eq(id))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(framework)?
+				.pop())
+		})
+		.await?;
 	row.map(event_of).transpose()
 }
 
@@ -2415,58 +2443,69 @@ pub(crate) async fn fanout_observation(
 }
 
 /// Remove ended waits from delivery and stop only a Duty created for plan observations.
-pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
+pub(crate) async fn finish_plan_observations(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+) -> Result<()> {
 	use crate::apps::workspaces::models::duty_plan_waits::DutyPlanWait;
 
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
-	let mut tx = pool.begin(&scope).await?;
-	let active = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("tasks"))
-		.and_where(Expr::col("status").is_not_in(["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]))
-		.to_owned();
-	native::query(
-		&Query::update()
-			.table(Alias::new("duty_plan_waits"))
-			.value(Alias::new("released_at"), Utc::now())
-			.and_where(Expr::col("released_at").is_null())
-			.and_where(Expr::col("event_id").is_null())
-			.and_where(Expr::col("root_task_id").not_in_subquery(active))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	let rows = native::query(
-		&Query::select()
-			.distinct()
-			.columns(["tenant", "duty_id"].map(Alias::new))
-			.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
-			.and_where(Expr::col("observation_only").eq(true))
-			.and_where(
-				Expr::exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
-						.and_where(
-							Expr::col(("pending", "duty_id")).equals(("candidate", "duty_id")),
-						)
-						.and_where(Expr::col(("pending", "event_id")).is_null())
-						.and_where(Expr::col(("pending", "released_at")).is_null())
-						.to_owned(),
-				)
-				.not(),
+	let rows = pool
+		.scoped_with(outside, &scope, async |tx| {
+			let active = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("status").is_not_in([
+					"COMPLETED",
+					"FAILED",
+					"CANCELLED",
+					"ABANDONED",
+				]))
+				.to_owned();
+			native::query(
+				&Query::update()
+					.table(Alias::new("duty_plan_waits"))
+					.value(Alias::new("released_at"), Utc::now())
+					.and_where(Expr::col("released_at").is_null())
+					.and_where(Expr::col("event_id").is_null())
+					.and_where(Expr::col("root_task_id").not_in_subquery(active))
+					.to_string(PostgresQueryBuilder),
 			)
-			.limit(100)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
-	tx.commit().await?;
+			.execute(&mut **tx)
+			.await?;
+			native::query(
+				&Query::select()
+					.distinct()
+					.columns(["tenant", "duty_id"].map(Alias::new))
+					.from_as(Alias::new("duty_plan_waits"), Alias::new("candidate"))
+					.and_where(Expr::col("observation_only").eq(true))
+					.and_where(
+						Expr::exists(
+							Query::select()
+								.expr(Expr::value(1))
+								.from_as(Alias::new("duty_plan_waits"), Alias::new("pending"))
+								.and_where(
+									Expr::col(("pending", "duty_id"))
+										.equals(("candidate", "duty_id")),
+								)
+								.and_where(Expr::col(("pending", "event_id")).is_null())
+								.and_where(Expr::col(("pending", "released_at")).is_null())
+								.to_owned(),
+						)
+						.not(),
+					)
+					.limit(100)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **tx)
+			.await
+		})
+		.await?;
 	for row in rows {
 		let tenant: String = row.try_get("tenant")?;
 		let duty_id: Uuid = row.try_get("duty_id")?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		pool.atomic(&scope, async |tx| {
+		pool.atomic_with(outside, &scope, async |tx| {
 			let duty = super::duties::load(tx, &tenant, duty_id, true).await?;
 			let waits = DutyPlanWait::objects()
 				.filter(DutyPlanWait::field_duty_id().eq(duty_id))

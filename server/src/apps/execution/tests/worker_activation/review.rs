@@ -204,7 +204,16 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	);
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let slot = f.store.run_drains.service_slot("activation");
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		}),
+	));
 	let reached = tokio::time::timeout(Duration::from_secs(5), held).await;
 	if reached.is_err() {
 		let obligations: Vec<Value> = sqlx::query_scalar(
@@ -779,20 +788,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.unwrap()
 			.failure_delivery()
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let harness = aidash_server::harness::Harness {
@@ -838,20 +851,24 @@ async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_
 			.control,
 		aidash_server::domain::RunControl::Paused
 	);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		2,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			2,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, resumed) = common::request(

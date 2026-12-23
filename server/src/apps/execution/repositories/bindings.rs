@@ -272,10 +272,17 @@ impl ExecutionTool for ProviderTool {
 		}
 		Ok(())
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.validate_input(&input)?;
 		self.tool
 			.invoke(
+				outside,
 				&ToolContext {
 					home: self.home.clone(),
 					store: self.store.clone(),

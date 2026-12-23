@@ -679,7 +679,10 @@ pub(crate) async fn scores(
 }
 
 /// One persisted job per Bank; each invocation commits one ID-ordered page.
-pub(crate) async fn sweep(store: &Store) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	let rows = native::query(
 		&Query::select()
 			.column(("memory_banks", "id"))
@@ -704,10 +707,15 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	.await?;
 	let mut processed = 0;
 	for row in rows {
-		let mut lease =
-			Lease::deployment(store, DeploymentScopeReason::SemanticMaintenance).await?;
-		let result = page(&mut lease, row.try_get("id")?, Utc::now()).await;
-		match lease.finish(result).await {
+		let bank_id: Uuid = row.try_get("id")?;
+		let result = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::SemanticMaintenance,
+			async |lease| page(lease, bank_id, Utc::now()).await,
+		)
+		.await;
+		match result {
 			Ok(n) => processed += n,
 			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 			Err(e) => return Err(e),

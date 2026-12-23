@@ -204,6 +204,7 @@ impl DecisionProvider for RouteDecisionProvider {
 	}
 	async fn prepare(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		attempt: Uuid,
@@ -239,7 +240,7 @@ impl DecisionProvider for RouteDecisionProvider {
 		// credential never charges an attempt that sends no request. The check
 		// neither mints a token nor reads Key Material.
 		self.access
-			.check(&scope, Provider::Openrouter.base_url(), &source)
+			.check(outside, &scope, Provider::Openrouter.base_url(), &source)
 			.await?;
 		Ok(Box::new(RouteDispatch {
 			client: self.client.clone(),
@@ -273,28 +274,37 @@ struct RouteDispatch {
 impl PreparedDispatch for RouteDispatch {
 	async fn dispatch(
 		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
-		self.reported().await.result
+		self.reported(outside).await.result
 	}
-	async fn dispatch_reported(self: Box<Self>) -> ReportedDispatch {
-		self.reported().await
+	async fn dispatch_reported(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> ReportedDispatch {
+		self.reported(outside).await
 	}
 }
 impl RouteDispatch {
-	async fn reported(self: Box<Self>) -> ReportedDispatch {
+	async fn reported(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> ReportedDispatch {
 		let mut provider_report = AttemptProviderReport::Unknown;
 		let result = async {
 			// The call credential is obtained immediately before I/O: a broker
 			// Capability Token lives 60 s, and reserving the attempt may wait on
 			// remote owners. A failure here, after the check, leaves the reserved
 			// attempt charged, as for compaction.
-			let scope = crate::data_protection::context(self.access.as_ref(), &self.scope).await?;
+			let scope =
+				crate::data_protection::context(outside, self.access.as_ref(), &self.scope).await?;
 			let clients = crate::keyless::Clients::new(
 				self.client.clone(),
 				std::time::Duration::from_secs(30),
 				std::time::Duration::from_secs(3),
 			)?;
 			let routes = crate::data_protection::zdr_routes(
+				outside,
 				self.access.as_ref(),
 				&scope,
 				&clients,
@@ -356,7 +366,12 @@ impl RouteDispatch {
 			}
 			let access = self
 				.access
-				.resolve(&scope, Provider::Openrouter.base_url(), &self.source)
+				.resolve(
+					outside,
+					&scope,
+					Provider::Openrouter.base_url(),
+					&self.source,
+				)
 				.await
 				.map_err(|_| {
 					Error::upstream(
@@ -373,55 +388,60 @@ impl RouteDispatch {
 			if !access.bearer.expose_secret().is_empty() {
 				request = request.bearer_auth(access.bearer.expose_secret());
 			}
-			let mut response = request.send().await.map_err(|_| {
-				Error::upstream(
-					Service::ModelProvider,
-					"call decision provider",
-					"decision provider transport failed",
-				)
-			})?;
-			let status = response.status().as_u16();
-			// Read bounded, safe metadata on unsuccessful responses too. The original
-			// HTTP failure class still wins over a malformed/oversized error body.
-			let mut response_failure = if matches!(status, 400 | 401 | 402 | 403 | 413) {
-				Some(DispatchError::Refused(status))
-			} else if !response.status().is_success() {
-				Some(DispatchError::ProviderFailure(Error::ProviderRejected {
-					status,
-					reason: "decision provider refused the request".into(),
-				}))
-			} else {
-				None
-			};
-			// Bound the Node's transport buffer, including ignored provider metadata.
-			// Current large valid responses still fit; the limit is checked before
-			// appending each chunk and no response body is retained in evidence.
-			const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-			if response
-				.content_length()
-				.is_some_and(|bytes| bytes > MAX_RESPONSE_BYTES as u64)
-			{
-				return Err(response_failure
-					.take()
-					.unwrap_or(DispatchError::InvalidAnswers));
-			}
-			let mut body = Vec::new();
-			while let Some(chunk) = response.chunk().await.map_err(|_| {
-				response_failure.take().unwrap_or_else(|| {
-					DispatchError::ProviderFailure(Error::upstream(
-						Service::ModelProvider,
-						"call decision provider",
-						"decision response unavailable",
-					))
+			let (body, response_failure) = outside
+				.exclusive(async || {
+					let mut response = request.send().await.map_err(|_| {
+						DispatchError::ProviderFailure(Error::upstream(
+							Service::ModelProvider,
+							"call decision provider",
+							"decision provider transport failed",
+						))
+					})?;
+					let status = response.status().as_u16();
+					// Read bounded, safe metadata on unsuccessful responses too. The original
+					// HTTP failure class still wins over a malformed/oversized error body.
+					let mut response_failure = if matches!(status, 400 | 401 | 402 | 403 | 413) {
+						Some(DispatchError::Refused(status))
+					} else if !response.status().is_success() {
+						Some(DispatchError::ProviderFailure(Error::ProviderRejected {
+							status,
+							reason: "decision provider refused the request".into(),
+						}))
+					} else {
+						None
+					};
+					// Bound the Node's transport buffer, including ignored provider metadata.
+					// Current large valid responses still fit; the limit is checked before
+					// appending each chunk and no response body is retained in evidence.
+					const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+					if response
+						.content_length()
+						.is_some_and(|bytes| bytes > MAX_RESPONSE_BYTES as u64)
+					{
+						return Err(response_failure
+							.take()
+							.unwrap_or(DispatchError::InvalidAnswers));
+					}
+					let mut body = Vec::new();
+					while let Some(chunk) = response.chunk().await.map_err(|_| {
+						response_failure.take().unwrap_or_else(|| {
+							DispatchError::ProviderFailure(Error::upstream(
+								Service::ModelProvider,
+								"call decision provider",
+								"decision response unavailable",
+							))
+						})
+					})? {
+						if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+							return Err(response_failure
+								.take()
+								.unwrap_or(DispatchError::InvalidAnswers));
+						}
+						body.extend_from_slice(&chunk);
+					}
+					Ok::<_, DispatchError>((body, response_failure))
 				})
-			})? {
-				if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-					return Err(response_failure
-						.take()
-						.unwrap_or(DispatchError::InvalidAnswers));
-				}
-				body.extend_from_slice(&chunk);
-			}
+				.await?;
 			provider_report = reported_facts(&self.route, &body);
 			if let Some(failure) = response_failure {
 				return Err(failure);

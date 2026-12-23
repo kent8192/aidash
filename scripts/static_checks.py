@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|agent-results|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|agent-results|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
@@ -930,7 +930,7 @@ BORROW = re.compile(
     r"(?:TransactionExecutor|Transaction|AccessTransaction|AtomicTransaction|NativeAccess|Access|Lease)\b"
 )
 INDEPENDENT = re.compile(
-    r"\b(begin_under_lease|begin_audit|begin_in_cell|atomic_in_cell|serializable_in_cell|in_other_cell|commit_read_membership)\s*\("
+    r"\b(begin_under_lease|begin_audit|begin_in_cell|serializable_in_cell|in_other_cell|commit_read_membership)\s*\("
 )
 # One protocol per owner. Keep independently committed audit and lease
 # checkouts out of arbitrary application repositories.
@@ -939,23 +939,17 @@ PROTOCOLS = {
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
         "commit_read_membership": {"begin_audit"},
-        "complete": {"begin_audit"},
+        "complete_disposing": {"begin_audit"},
     },
     "identity/repositories/visibility/journals.rs": {
         "record_sources": {"commit_read_membership"},
         "record_registry_reads": {"commit_read_membership"},
     },
     "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "identity/services/peer/reads.rs": {"track_discovery": {"commit_read_membership"}},
+    "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
-    "identity/services/credential_cells.rs": {
-        "on_owner": {"atomic_in_cell"},
-        "lock_maximum_placement": {"begin_in_cell"},
-        "prepare_maximum": {"begin_in_cell"},
-        "issuer": {"begin_in_cell"},
-        "remote_credential": {"atomic_in_cell"},
-        "page": {"atomic_in_cell"},
-    },
-    "identity/models/tenant_administration/credentials.rs": {"revoke_credential": {"atomic_in_cell"}},
+    "marketplace/services/management.rs": {"record_denial": {"begin_audit"}},
     "identity/services/node_purge/copy.rs": {"check": {"serializable_in_cell", "begin_in_cell"}},
     "identity/services/node_purge/copy/shared.rs": {"refresh": {"serializable_in_cell"}},
     "execution/repositories/egress/attachment.rs": {"authorize": {"begin_in_cell"}},
@@ -2173,13 +2167,397 @@ OUTSIDE_TX_REEXPORTS = {
     "crates/aidash-application/src/lib.rs": 1,
 }
 OUTSIDE_TX_WITH_ROOT_SITES = {
-    ("crates/aidash-application/src/task_group.rs", "run_child_body"): 1,
+    ("crates/aidash-application/src/task_group.rs", "lend_root"): 1,
     ("server/src/database/provider_io.rs", "run_root"): 1,
+    ("enterprise/crates/aidash-broker/src/lib.rs", "broker_root"): 1,
 }
 OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
-OUTSIDE_TX_RUN_ROOT_SITES = {}
+OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/execution/capabilities/services/network.rs", "run"): 1,
+    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
+    ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
+    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
+    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
+    ("server/src/apps/execution/repositories/settle.rs", "start"): 1,
+    ("server/src/apps/execution/repositories/settle.rs", "sweep"): 1,
+    ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "archive"): 1,
+    ("server/src/apps/execution/repositories/task_pods/wipe.rs", "wipe_thread"): 1,
+    ("server/src/apps/execution/services/worker.rs", "run"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "step_once"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "run_worker_until"): 1,
+    ("server/src/apps/identity/services/execution.rs", "live_preview_start"): 1,
+    ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
+    ("server/src/apps/identity/services/remote/semantic.rs", "search"): 1,
+    ("server/src/apps/knowledge/services/native_memory.rs", "operate"): 1,
+    ("server/src/apps/knowledge/services/service.rs", "search"): 1,
+    ("server/src/apps/knowledge/services/worker.rs", "run"): 1,
+    ("server/src/apps/knowledge/services/worker.rs", "sweep"): 1,
+    ("server/src/apps/registry/services/knowledge.rs", "create"): 1,
+    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 1,
+    ("server/src/apps/registry/workbench/services/test.rs", "start"): 2,
+    ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
+    ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
+    ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
+    ("server/src/bootstrap.rs", "start"): 6,
+    ("server/src/bootstrap.rs", "spawn_activation_service"): 1,
+    ("server/src/bootstrap.rs", "spawn_activation_workers"): 1,
+    ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
+    ("server/src/apps/identity/services/execution.rs", "use_recheck_blocks"): 1,
+    ("server/src/apps/identity/services/execution.rs", "retained_after_read"): 1,
+    ("server/src/apps/identity/services/execution.rs", "claim"): 1,
+    ("server/src/apps/identity/services/execution.rs", "delegate_with_model"): 1,
+    ("server/src/apps/identity/services/execution.rs", "suspension_paused"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_reread"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "reconcile"): 1,
+    ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "evaluation_pass_at"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
+    ("server/src/apps/identity/services/plan_connections.rs", "start"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "allocations"): 1,
+    ("server/src/apps/execution/repositories/journal_query.rs", "reap"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "retire_ended_background"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "stop_refused"): 1,
+    ("server/src/apps/execution/repositories/task_pods/observations.rs", "poll"): 1,
+    ("server/src/apps/execution/repositories/task_pods/wait_release/placement.rs", "maintain"): 1,
+    ("server/src/apps/execution/services/metrics.rs", "sample_runner"): 1,
+    ("server/src/apps/federation/remote/services/home_files.rs", "deliver"): 1,
+    ("server/src/apps/identity/repositories/remote_commands/connections.rs", "execute"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "task_plan_call"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "team_call"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "team_stop"): 1,
+    ("server/src/apps/registry/services/agent_plugin_import.rs", "list_tools"): 1,
+    ("server/src/apps/workspaces/repositories/scratch.rs", "execute_thread_wipe"): 1,
+    ("server/src/apps/workspaces/services/scratch.rs", "allocation"): 1,
+    ("enterprise/server/src/billing/service.rs", "change_tier"): 1,
+    ("enterprise/server/src/billing/service.rs", "consent"): 1,
+    ("enterprise/server/src/billing/service.rs", "reconcile_tier_changes"): 1,
+    ("server/src/apps/drives/index.rs", "rebuild_pending"): 1,
+    ("server/src/apps/drives/views.rs", "browse_inner"): 1,
+    ("server/src/apps/drives/views.rs", "download"): 1,
+    ("server/src/apps/drives/views.rs", "mutation"): 1,
+    ("server/src/apps/drives/views.rs", "upload"): 1,
+    ("server/src/apps/marketplace/services/duty_templates.rs", "draft"): 1,
+    ("server/src/apps/marketplace/services/duty_templates.rs", "install"): 1,
+    ("server/src/apps/marketplace/services/duty_templates.rs", "publish"): 1,
+    ("server/src/apps/marketplace/services/duty_templates.rs", "update"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "activate"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "administration"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "approve_set"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "browse"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "change_audience"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "configure"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "detail"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "install"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "installation"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "list_installations"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "publication_access"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "publish"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "read_consent"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "recall"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "secret_readiness"): 1,
+    ("server/src/apps/marketplace/services/management.rs", "sources"): 1,
+    ("server/src/apps/registry/services/agent_plugin_import.rs", "import"): 1,
+    ("server/src/apps/registry/services/knowledge.rs", "cancel_document"): 1,
+    ("server/src/apps/registry/services/knowledge.rs", "documents"): 1,
+    ("server/src/apps/registry/services/knowledge.rs", "retry_document"): 1,
+    ("server/src/apps/registry/services/management.rs", "import_playbook"): 1,
+    ("server/src/apps/registry/services/management.rs", "mcp_tool_hint"): 1,
+    ("server/src/apps/registry/services/management.rs", "registry_create"): 1,
+    ("server/src/apps/registry/services/management.rs", "registry_versions"): 1,
+    ("server/src/apps/registry/services/management.rs", "secret_readiness"): 1,
+    ("server/src/apps/registry/services/management.rs", "skill_import"): 1,
+    ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
+    ("server/src/apps/execution/capabilities/services/operations.rs", "read_recheck_maintenance"): 1,
+    ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
+    ("server/src/apps/knowledge/services/memory_recovery.rs", "execute"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "configure"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "delete"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "entries"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "history"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "index"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "put"): 1,
+    ("server/src/apps/knowledge/views/entries.rs", "reindex"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "assign"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "assignment"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "impact"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "learning"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "mutate"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "units"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
+    ("server/src/apps/knowledge/views/provenance.rs", "run_receipt"): 1,
+    ("server/src/apps/registry/workbench/views/audit.rs", "audit"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "archive"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "create"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "duplicate"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "get"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "list"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "register"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "save"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "share"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "shares"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "transfer"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "validate"): 1,
+    ("server/src/apps/registry/workbench/views/drafts.rs", "versions"): 1,
+    ("server/src/apps/registry/workbench/views/incident.rs", "create"): 1,
+    ("server/src/apps/registry/workbench/views/incident.rs", "events"): 1,
+    ("server/src/apps/registry/workbench/views/incident.rs", "get"): 1,
+    ("server/src/apps/registry/workbench/views/incident.rs", "list"): 1,
+    ("server/src/apps/registry/workbench/views/incident.rs", "update"): 1,
+    ("server/src/apps/registry/workbench/views/profile.rs", "list"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "answer_approval"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "get_limits"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "sessions"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "set_limits"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "stop"): 1,
+    ("server/src/apps/registry/workbench/views/test.rs", "tenant_limits"): 1,
+    ("server/src/apps/registry/workbench/views/trust.rs", "inspect"): 1,
+    ("server/src/apps/registry/workbench/views/trust.rs", "permission_context"): 1,
+    ("server/src/apps/registry/workbench/views/trust.rs", "report"): 1,
+    ("server/src/apps/workspaces/repositories/scratch.rs", "wipe_pending_thread"): 1,
+    ("server/src/apps/workspaces/repositories/topology_test_fixtures.rs", "with_tx"): 1,
+    ("server/src/apps/workspaces/services/channels.rs", "attach_upload"): 1,
+    ("server/src/apps/workspaces/services/channels.rs", "describe"): 1,
+    ("server/src/apps/workspaces/services/channels.rs", "download"): 1,
+    ("server/src/apps/workspaces/services/channels.rs", "history"): 1,
+    ("server/src/apps/workspaces/services/channels.rs", "post_message"): 1,
+    ("server/src/apps/workspaces/services/duties.rs", "execute"): 1,
+    ("server/src/apps/workspaces/services/duties.rs", "pass"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "deliver"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "execute"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "lift_send_hold"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "queue_breaker"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "queue_limit"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "queue_pilot"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "thread_correct"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "save_playbook_draft"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "save_topology"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "set_thread_visibility"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "topology_history"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "topology_request"): 1,
+    ("server/src/apps/workspaces/services/scratch.rs", "execute"): 2,
+    ("server/src/apps/workspaces/services/scratch.rs", "reset_system"): 1,
+    ("server/src/bootstrap.rs", "initialize_as"): 2,
+    ("enterprise/server/src/billing/views.rs", "administrator_consent"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "process"): 3,
+    ("server/src/apps/execution/services/management.rs", "events"): 1,
+    ("server/src/apps/execution/services/management.rs", "human_answer"): 1,
+    ("server/src/apps/execution/services/management.rs", "run_message"): 1,
+    ("server/src/apps/execution/services/management.rs", "setting_answer"): 1,
+    ("server/src/apps/execution/services/management.rs", "state"): 1,
+    ("server/src/apps/execution/views/management.rs", "run_control"): 1,
+    ("server/src/apps/execution/views/management.rs", "run_subnodes"): 1,
+    ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
+    ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
+    ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "stage_queue_correction"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "start_conducted_handoff"): 1,
+    ("server/src/apps/identity/services/policies.rs", "create_request"): 1,
+    ("server/src/apps/identity/services/secret_store_recovery.rs", "execute"): 1,
+    ("server/src/apps/identity/views/approval_preferences.rs", "decider"): 1,
+    ("server/src/apps/identity/views/approval_preferences.rs", "set_thread_mode"): 1,
+    ("server/src/apps/identity/views/approval_preferences.rs", "thread_mode"): 1,
+    ("server/src/apps/identity/views/desktop.rs", "consent"): 1,
+    ("server/src/apps/identity/views/desktop.rs", "exchange"): 1,
+    ("server/src/apps/identity/views/desktop.rs", "refresh"): 1,
+    ("server/src/apps/identity/views/desktop.rs", "revoke"): 1,
+    ("server/src/apps/identity/views/desktop.rs", "start"): 1,
+    ("server/src/apps/identity/views/execution_settings.rs", "configurator_thread"): 1,
+    ("server/src/apps/identity/views/mcp_oauth.rs", "authorize"): 1,
+    ("server/src/apps/identity/views/mcp_oauth.rs", "consent"): 1,
+    ("server/src/apps/identity/views/mcp_oauth.rs", "revoke"): 1,
+    ("server/src/apps/identity/views/mcp_oauth.rs", "token"): 1,
+    ("server/src/apps/identity/views/node_registrations.rs", "answer_tool_ask"): 1,
+    ("server/src/apps/identity/views/nodes.rs", "list"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "ceiling"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "delete_ceiling"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "delete_record"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "get_record"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "list"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "put_ceiling"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "put_collection"): 1,
+    ("server/src/apps/identity/views/oauth_clients.rs", "put_record"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "callback"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "disconnect"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "force_disconnect"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "list"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "members"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "probe"): 1,
+    ("server/src/apps/identity/views/oauth_connections.rs", "start"): 1,
+    ("server/src/apps/identity/views/org_chart.rs", "chart"): 1,
+    ("server/src/apps/identity/views/org_chart.rs", "stop_flow"): 1,
+    ("server/src/apps/identity/views/policies.rs", "approve_catalog"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_impact"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_mail_preference"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_requests_mine"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_requests_pending"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_requests_pending_count"): 1,
+    ("server/src/apps/identity/views/policies.rs", "catalog_review"): 1,
+    ("server/src/apps/identity/views/policies.rs", "create_catalog_request"): 1,
+    ("server/src/apps/identity/views/policies.rs", "decline_catalog_request"): 1,
+    ("server/src/apps/identity/views/policies.rs", "evaluate"): 1,
+    ("server/src/apps/identity/views/policies.rs", "replace"): 1,
+    ("server/src/apps/identity/views/policies.rs", "set_catalog"): 1,
+    ("server/src/apps/identity/views/policies.rs", "set_catalog_mail_preference"): 1,
+    ("server/src/apps/identity/views/policies.rs", "submit_catalog_review"): 1,
+    ("server/src/apps/identity/views/policies.rs", "withdraw_catalog_request"): 1,
+    ("server/src/apps/identity/views/provider_authorizations.rs", "callback"): 1,
+    ("server/src/apps/identity/views/provider_authorizations.rs", "start"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "delete_record"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "get_binding"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "get_record"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "list"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "list_bindings"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "revoke"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "supply"): 1,
+    ("server/src/apps/identity/views/provider_credentials.rs", "update_binding"): 1,
+    ("server/src/apps/identity/views/remote_commands.rs", "delivery_prepare"): 1,
+    ("server/src/apps/identity/views/site_signins.rs", "administer"): 1,
+    ("server/src/apps/identity/views/site_signins.rs", "delete_mine"): 1,
+    ("server/src/apps/identity/views/site_signins.rs", "mine"): 1,
+    ("server/src/apps/identity/views/state_management.rs", "control"): 1,
+    ("server/src/apps/identity/views/state_management.rs", "get"): 1,
+    ("server/src/apps/identity/views/tenant_secrets.rs", "delete_record"): 1,
+    ("server/src/apps/identity/views/tenant_secrets.rs", "get_record"): 1,
+    ("server/src/apps/identity/views/tenant_secrets.rs", "list"): 1,
+    ("server/src/apps/identity/views/tenant_secrets.rs", "put_record"): 1,
+    ("server/src/apps/identity/views/tenants.rs", "relabel"): 1,
+    ("server/src/apps/registry/services/management.rs", "registry_get"): 1,
+    ("server/src/apps/registry/services/management.rs", "registry_list"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "task_abandon"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "task_create"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "task_goal"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "task_list"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "thread_create"): 2,
+    ("server/src/apps/workspaces/services/management.rs", "thread_get"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "thread_update"): 1,
+    ("server/src/apps/workspaces/services/management.rs", "topology"): 1,
+    ("server/src/apps/workspaces/sse/services/connection.rs", "frame"): 1,
+    ("server/src/apps/workspaces/sse/services/connection.rs", "read"): 1,
+    ("server/src/apps/workspaces/sse/services/inference.rs", "visible"): 1,
+    ("server/src/apps/workspaces/sse/services/inference.rs", "visible_on_open"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "list"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "outages"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "remove_tenant"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "set_deployment"): 1,
+    ("server/src/apps/execution/capabilities/views/capacity.rs", "set_tenant"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "handover_ticket"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_preview"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_preview_stop"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "live_ticket"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "preview_limits"): 1,
+    ("server/src/apps/execution/capabilities/views/live_previews.rs", "set_preview_limits"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "apply_patch"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "approval_decide"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "approval_list"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "approval_revoke"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "area_for_run"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "areas"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "command_output_download"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "configure_agent"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "file_read"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "file_search"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "grant_revoke"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "operation_history"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "outbound_get"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "outbound_history"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "python"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "python_cancel"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "python_poll"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_create"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_download"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_inspect"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_list"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_revocation"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "reference_revoke"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "session"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "shell"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "shell_cancel"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "shell_poll"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "skill_import"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "skill_list"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "skill_load"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "skill_read"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "steer"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "thread_delete"): 1,
+    ("server/src/apps/execution/capabilities/views/management.rs", "thread_run"): 1,
+    ("server/src/apps/execution/capabilities/views/previews.rs", "remote_inspect"): 1,
+    ("server/src/apps/execution/capabilities/views/previews.rs", "remote_ticket"): 1,
+    ("server/src/apps/execution/generation/repositories/provisioning.rs", "reconcile_foreign"): 1,
+    ("server/src/apps/execution/generation/repositories/provisioning.rs", "reconcile_retirements"): 1,
+    ("server/src/apps/execution/generation/services/provision.rs", "reconcile"): 1,
+    ("server/src/apps/execution/generation/views/foreign.rs", "cancel"): 1,
+    ("server/src/apps/execution/generation/views/foreign.rs", "request"): 1,
+    ("server/src/apps/execution/generation/views/peer.rs", "cancel_generation"): 1,
+    ("server/src/apps/execution/generation/views/peer.rs", "describe_generation"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "assign"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "control"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "history"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "policies"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "requests"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "set_policy"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "spec"): 1,
+    ("server/src/apps/execution/generation/views/requests.rs", "usage"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "admit"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "admit_agent_call"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "check_active"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "external_agent_gateway_active"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "finish"): 1,
+    ("server/src/apps/execution/repositories/egress.rs", "record_and_recheck"): 1,
+    ("server/src/apps/execution/repositories/egress/attachment.rs", "authorize"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_generation"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_task"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "check"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "maintain_read_recheck_targets"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "serve_again"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "stop_unconfirmed"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "targets"): 1,
+    ("server/src/apps/execution/repositories/operations/read_recheck.rs", "withhold"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "exchange"): 1,
+    ("server/src/apps/execution/repositories/previews.rs", "live"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "admit_connection"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "charge"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "check_active"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "debit"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "initialize"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "notify_many_hosts"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "record"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "record_refusals"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "refund_usage"): 1,
+    ("server/src/apps/execution/repositories/scope_egress.rs", "report_forwarded"): 1,
+    ("server/src/apps/execution/repositories/scope_egress/authority.rs", "authenticate"): 1,
+    ("server/src/apps/execution/repositories/scope_egress/authority.rs", "current"): 1,
+    ("server/src/apps/execution/repositories/task_pods/storage/reconcile.rs", "tick"): 1,
+    ("server/src/apps/execution/services/execution_pod_command.rs", "try_place"): 2,
+    ("server/src/apps/execution/services/metrics.rs", "sample_outages"): 1,
+    ("server/src/apps/execution/views/external_agent_history.rs", "get"): 1,
+    ("server/src/apps/execution/views/external_agent_history.rs", "list"): 1,
+    ("server/src/apps/execution/views/external_agent_history.rs", "put"): 1,
+    ("server/src/apps/execution/views/external_agent_sign_in.rs", "callback"): 1,
+    ("server/src/apps/execution/views/external_agent_sign_in.rs", "challenge"): 1,
+    ("server/src/apps/execution/views/management.rs", "human_requests"): 1,
+    ("server/src/apps/execution/views/management.rs", "task_runs"): 1,
+    ("server/src/apps/execution/views/management.rs", "thread_runs"): 1,
+    ("server/src/apps/federation/remote/services/local.rs", "dispatch"): 2,
+    ("server/src/apps/identity/repositories/peer_admission.rs", "cancel_admission"): 1,
+    ("server/src/apps/identity/repositories/peer_admission.rs", "control"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_apply_decision"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_prepare"): 1,
+    ("server/src/apps/workspaces/views/management.rs", "thread_list"): 1,
+}
 OUTSIDE_TX_HINT_TOKENS = (
     "with_root",
     "run_root",
@@ -2466,7 +2844,8 @@ TASK_TYPE_ALIAS_RE = re.compile(
 TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
 # Every mention but its definition: a call may carry type arguments, or the
 # function may be passed on as a value.
-TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\b")
+_TASK_INDEPENDENT_NAME_RE = r"try_spawn_(?:independent|detached)(?:_root)?"
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\b" + _TASK_INDEPENDENT_NAME_RE + r"\b")
 # Names that only a pool or a connection has: they open a transaction whatever
 # the receiver is called. The bare `begin` is also the name of ports, progress
 # reports and uploads, so it needs a receiver known to be a pool.
@@ -2833,7 +3212,9 @@ def _task_isolation_import_hits(wo):
         use_spans.append(statement.span())
         for path, local in _expand_use_tree(statement.group(2)):
             item = path[-1]
-            if item == "try_spawn_independent_root" and (statement.group(1) or local != item):
+            if re.fullmatch(_TASK_INDEPENDENT_NAME_RE, item) and (
+                statement.group(1) or local != item
+            ):
                 hits.append(("independent-root", statement.start(), f"use {item} as {local}"))
             if path[0] == "tokio" and re.fullmatch(_TASK_SPAWN_NAME_RE, item):
                 spawns.add(local)
@@ -3058,6 +3439,491 @@ def check_task_isolation(root, allowlist=None):
             )
     return errors
 
+
+DRIVE_INDEX_SINGLE_SEND_DEF = "crates/aidash-application/src/outside_tx/drive_index.rs"
+DRIVE_INDEX_SINGLE_SEND_ALLOWED = {
+    "server/src/database/provider_io.rs": 1,
+}
+DRIVE_PERSONAL_INDEX_SEND_DEF = "server/src/database/provider_io.rs"
+DRIVE_PERSONAL_INDEX_SEND_ALLOWED = {
+    "server/src/apps/drives/index.rs": 1,
+}
+DRIVE_INDEX_SINGLE_SEND_CALL = re.compile(r"\bwith_single_send\b")
+DRIVE_PERSONAL_INDEX_SEND_CALL = re.compile(r"\bwith_drive_personal_index_send\b")
+
+
+def check_drive_index_single_send_sole_callers(root):
+    """ADR 0234 / #1908: restrict the single-use Drive index exception token to its sole path."""
+    errors = []
+    seen_single = {}
+    seen_wrapper = {}
+    for scan_rel in _outside_tx_scan_roots(root):
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            parts = path.relative_to(root).parts
+            if "tests" in parts[:-1] or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+                continue
+            raw = path.read_text()
+            if "with_single_send" not in raw and "with_drive_personal_index_send" not in raw:
+                continue
+            _, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            if rel != DRIVE_INDEX_SINGLE_SEND_DEF:
+                count = len(DRIVE_INDEX_SINGLE_SEND_CALL.findall(without_strings))
+                if count:
+                    if rel not in DRIVE_INDEX_SINGLE_SEND_ALLOWED:
+                        errors.append(
+                            f"{rel}: with_single_send is restricted to {next(iter(DRIVE_INDEX_SINGLE_SEND_ALLOWED))} (#1908, ADR 0234)"
+                        )
+                    else:
+                        seen_single[rel] = seen_single.get(rel, 0) + count
+            if rel != DRIVE_PERSONAL_INDEX_SEND_DEF:
+                count = len(DRIVE_PERSONAL_INDEX_SEND_CALL.findall(without_strings))
+                if count:
+                    if rel not in DRIVE_PERSONAL_INDEX_SEND_ALLOWED:
+                        errors.append(
+                            f"{rel}: with_drive_personal_index_send is restricted to {next(iter(DRIVE_PERSONAL_INDEX_SEND_ALLOWED))} (#1908, ADR 0234)"
+                        )
+                    else:
+                        seen_wrapper[rel] = seen_wrapper.get(rel, 0) + count
+    for rel, allowed in DRIVE_INDEX_SINGLE_SEND_ALLOWED.items():
+        found = seen_single.get(rel, 0)
+        if found != allowed:
+            errors.append(
+                f"{rel}: expected {allowed} non-test with_single_send call(s), found {found} (#1908, ADR 0234)"
+            )
+    for rel, allowed in DRIVE_PERSONAL_INDEX_SEND_ALLOWED.items():
+        found = seen_wrapper.get(rel, 0)
+        if found != allowed:
+            errors.append(
+                f"{rel}: expected {allowed} non-test with_drive_personal_index_send call(s), found {found} (#1908, ADR 0234)"
+            )
+    return errors
+
+
+ACCESS_FILE = "server/src/apps/identity/services/access.rs"
+ACCESS_SUSPEND_CALL = re.compile(
+    r"\b(?:Access|NativeAccess)\s*::\s*suspend\b"
+    r"|\b(?:access|outer|lease|guard|scope|repository)\s*\.\s*suspend\s*\("
+)
+ACCESS_SUSPENDED_ERROR = "authorization transaction is suspended"
+ACCESS_TRANSACTION_STRUCT = re.compile(r"\bstruct\s+AccessTransaction\b")
+ACCESS_TRANSACTION_OPTIONAL = re.compile(
+    r"\btransaction\s*:\s*(?:(?:::\s*)?(?:std|core)\s*::\s*option\s*::\s*)?Option\s*<"
+)
+NO_SUSPEND_PORT_FILES = (
+    "crates/aidash-application/src/ports/authorization/tools.rs",
+    "crates/aidash-application/src/ports/semantic/run_context.rs",
+    "crates/aidash-application/src/ports/execution/admission.rs",
+)
+EXECUTION_PORT_FILE = "crates/aidash-application/src/ports/execution.rs"
+EXECUTION_AUTHORITY_TRAIT = re.compile(r"\btrait\s+ExecutionAuthority\b")
+FN_SUSPEND_DEF = re.compile(r"\bfn\s+suspend\s*[(<]")
+
+
+def _braced_block(text, pattern):
+    match = pattern.search(text)
+    if match is None:
+        return None
+    brace = text.find("{", match.end())
+    semi = text.find(";", match.end())
+    if brace == -1 or (semi != -1 and semi < brace):
+        return None
+    depth = 0
+    for idx in range(brace, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (brace, idx + 1)
+    return None
+
+
+def check_no_access_suspend(root):
+    """ADR 0234 / #2015: forbid reintroducing Access::suspend or optional AccessTransaction."""
+    errors = []
+    access_path = root / ACCESS_FILE
+    if access_path.is_file():
+        with_strings, without_strings = _strip_test_items(*_scan_rust_lex(access_path.read_text()))
+        for match in FN_SUSPEND_DEF.finditer(without_strings):
+            line = without_strings.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{ACCESS_FILE}:{line}: fn suspend must not return to access.rs (#2015, ADR 0234)"
+            )
+        block = _braced_block(without_strings, ACCESS_TRANSACTION_STRUCT)
+        if block is not None:
+            start, end = block
+            for match in ACCESS_TRANSACTION_OPTIONAL.finditer(without_strings, start, end):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{ACCESS_FILE}:{line}: AccessTransaction.transaction must be non-optional (#2015, ADR 0234)"
+                )
+        idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
+        if idx != -1:
+            line = with_strings.count("\n", 0, idx) + 1
+            errors.append(
+                f"{ACCESS_FILE}:{line}: suspended Access error must not return (#2015, ADR 0234)"
+            )
+
+    for rel in NO_SUSPEND_PORT_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        _, without_strings = _strip_test_items(*_scan_rust_lex(path.read_text()))
+        for match in FN_SUSPEND_DEF.finditer(without_strings):
+            line = without_strings.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: port trait must not declare fn suspend (#2015, ADR 0234)"
+            )
+
+    exec_port = root / EXECUTION_PORT_FILE
+    if exec_port.is_file():
+        _, without_strings = _strip_test_items(*_scan_rust_lex(exec_port.read_text()))
+        block = _braced_block(without_strings, EXECUTION_AUTHORITY_TRAIT)
+        if block is not None:
+            start, end = block
+            for match in FN_SUSPEND_DEF.finditer(without_strings, start, end):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{EXECUTION_PORT_FILE}:{line}: ExecutionAuthority must use release, not suspend (#2015, ADR 0234)"
+                )
+
+    for scan_rel in _outside_tx_scan_roots(root):
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel):
+                continue
+            raw = path.read_text()
+            if "suspend" not in raw:
+                continue
+            with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            for match in ACCESS_SUSPEND_CALL.finditer(without_strings):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or AuthoritySlot::release (#2015, ADR 0234)"
+                )
+            idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
+            if idx != -1 and rel != ACCESS_FILE:
+                line = with_strings.count("\n", 0, idx) + 1
+                errors.append(
+                    f"{rel}:{line}: suspended Access error must not return (#2015, ADR 0234)"
+                )
+
+    return errors
+
+
+TIMEOUT_CALL = re.compile(r"\btimeout(?:_at)?\s*\(")
+OUTSIDE_ARGUMENT = re.compile(r"\b\w*outside\b")
+# A closure or future that opens a root of its own drops that root with it.
+OWN_ROOT_CALL = re.compile(r"\b(?:run_owner|run_root|with_owner)\s*\(")
+
+
+def check_outside_deadlines(root):
+    """A dropped future poisons the OutsideTx it borrowed (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "timeout" not in raw or "outside" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for match in TIMEOUT_CALL.finditer(clean):
+            depth, end = 0, match.end() - 1
+            for end in range(match.end() - 1, len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            arguments = clean[match.end() : end]
+            if OUTSIDE_ARGUMENT.search(arguments) and not OWN_ROOT_CALL.search(arguments):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
+DA_MUTATING_ROUTE_CHECKS = {
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::approve"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::reject"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenant_administration::disable_mapping"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenant_administration.rs",
+        "impl TenantAdministrations::administrator",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::relabel"): (
+        "rejects-da",
+        "server/src/apps/identity/services/tenants.rs",
+        "impl Tenants::relabel",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::purge"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::nodes::purge"): (
+        "checks-da",
+        "server/src/apps/identity/services/nodes.rs",
+        "impl Nodes::change",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::invitations::issue"): (
+        "checks-da",
+        "server/src/apps/identity/services/invitations.rs",
+        "impl Issuer::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::invitations::revoke"): (
+        "checks-da",
+        "server/src/apps/identity/services/invitations.rs",
+        "impl Issuer::authorize",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::state_management::control"): (
+        "checks-da",
+        "server/src/apps/identity/services/execution/safety_stop.rs",
+        "stop",
+    ),
+    ("server/src/apps/identity/urls.rs", "policies::replace"): (
+        "checks-da",
+        "server/src/apps/identity/services/policies.rs",
+        "impl PolicyAdministration::replace",
+    ),
+    ("server/src/apps/identity/urls.rs", "policies::evaluate"): (
+        "checks-da",
+        "server/src/apps/identity/services/policies.rs",
+        "impl PolicyAdministration::evaluate",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_restore_identity"): (
+        "checks-da",
+        "server/src/apps/identity/services/oidc.rs",
+        "impl DashboardSessions::admin_restore_identity",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_erase_display"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardIdentity::erase_display",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_approve"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardRegistrationRequest::approve",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_reject"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardRegistrationRequest::reject",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::deployment_administrator_grant"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardDeploymentAdministratorGrant::change_enabled",
+    ),
+    ("server/src/apps/identity/urls.rs", "sessions::admin_disable_mapping"): (
+        "checks-da",
+        "server/src/apps/identity/models/dashboard_administration.rs",
+        "impl DashboardMapping::disable",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::set_deployment"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "set",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::set_tenant"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "set",
+    ),
+    ("server/src/apps/execution/capabilities/urls.rs", "super::views::capacity::remove_tenant"): (
+        "checks-da",
+        "server/src/apps/execution/repositories/capacity_limits.rs",
+        "remove",
+    ),
+    ("server/src/apps/marketplace/urls.rs", "management::recall"): (
+        "checks-da",
+        "server/src/apps/marketplace/services/storage.rs",
+        "with_deployment_administrator",
+    ),
+}
+
+DA_PUBLIC_MUTATING_ROUTE_CHECKS = {
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::create"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenants.rs",
+        "impl Tenants::create",
+    ),
+    ("server/src/apps/identity/urls.rs", "super::views::tenants::restore"): (
+        "checks-da",
+        "server/src/apps/identity/services/tenant_deletions.rs",
+        "impl Steward::authorize",
+    ),
+}
+
+_DA_ENDPOINT_RE = re.compile(
+    r"\.endpoint\(\s*([a-zA-Z0-9_:]+)\s*\)\s*"
+    r"\.with_route_middleware\(\s*AccessBoundary::(deployment_administrator|administered)\s*\(",
+    re.DOTALL,
+)
+_HTTP_ROUTE_ATTR_RE = re.compile(
+    r"#\[(?:[a-zA-Z0-9_]+::)*(get|head|options|post|put|patch|delete)\s*\(",
+    re.DOTALL,
+)
+_DA_CHECK_CALL_RE = re.compile(
+    r"\.\s*(?:require|prove)_deployment_administrator\s*\("
+)
+
+
+def _resolve_endpoint_method(root, router_rel, endpoint):
+    fn_name = endpoint.rsplit("::", 1)[-1]
+    mod_parts = endpoint.split("::")[:-1]
+    router_path = root / router_rel
+    base = router_path.parent
+    candidates = []
+    if not mod_parts:
+        candidates.append(router_path)
+    elif mod_parts[0] == "super":
+        candidates.append(base / ("/".join(mod_parts[1:]) + ".rs"))
+    else:
+        candidates.append(base / "views" / ("/".join(mod_parts) + ".rs"))
+        candidates.append(base / ("/".join(mod_parts) + ".rs"))
+    fn_re = re.compile(
+        rf"(?:pub(?:\([^)]*\))?\s+)?async\s+fn\s+{re.escape(fn_name)}\b"
+    )
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text()
+        fm = fn_re.search(text)
+        if not fm:
+            continue
+        window = text[max(0, fm.start() - 500) : fm.start()]
+        attrs = list(_HTTP_ROUTE_ATTR_RE.finditer(window))
+        if attrs:
+            return attrs[-1].group(1).upper()
+    return None
+
+
+def _function_body_text(root, rel, site):
+    path = root / rel
+    if not path.is_file():
+        return None
+    ws, wo = _strip_test_items(*_scan_rust_lex(path.read_text()))
+    for label, start, end in _item_scope_spans(wo):
+        if label == site or label.endswith(f"::{site}"):
+            return wo[start:end]
+    return None
+
+
+LENT_LEASE = re.compile(r"\b(?:lend_lease|LentLease\s*::\s*new)\s*\(")
+LENT_LEASE_FILES = {
+    "server/src/database/provider_io.rs",
+    "server/src/apps/identity/services/execution.rs",
+}
+
+
+def check_lent_lease(root):
+    """Only the worker's authority lends its lease to children (ADR 0010, ADR 0234).
+
+    A lent lease lets children start while their parent holds a transaction, so
+    anywhere else it would switch the open-transaction check off.
+    """
+    errors = []
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
+        if rel in LENT_LEASE_FILES or is_test_rs(rel):
+            continue
+        source = path.read_text()
+        if "lend_lease" not in source and "LentLease" not in source:
+            continue
+        _, cleaned = _strip_test_items(*_scan_rust_lex(source))
+        for match in LENT_LEASE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: only the worker's authority lends its lease; "
+                "start children with no transaction open (ADR 0234)"
+            )
+    return errors
+
+
+def check_da_revocation(root, route_checks=None, public_checks=None):
+    """Ensure every mutating DA/administered route checks DA revocation inside its tx (ADR 0234)."""
+    errors = []
+    if route_checks is None:
+        route_checks = DA_MUTATING_ROUTE_CHECKS
+    if public_checks is None:
+        public_checks = DA_PUBLIC_MUTATING_ROUTE_CHECKS
+    seen = set()
+    scan_dirs = [root / "server/src", root / "enterprise/server/src"]
+    for scan_dir in scan_dirs:
+        if not scan_dir.is_dir():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel):
+                continue
+            raw = path.read_text()
+            if "AccessBoundary::" not in raw:
+                continue
+            _, wo = _strip_test_items(*_scan_rust_lex(raw))
+            for m in _DA_ENDPOINT_RE.finditer(wo):
+                endpoint, boundary = m.group(1), m.group(2)
+                method = _resolve_endpoint_method(root, rel, endpoint)
+                if method is None:
+                    errors.append(
+                        f"{rel}: cannot resolve HTTP method for {boundary} endpoint {endpoint} (ADR 0234)"
+                    )
+                    continue
+                if method in {"GET", "HEAD", "OPTIONS"}:
+                    continue
+                key = (rel, endpoint)
+                seen.add(key)
+                if key not in route_checks:
+                    errors.append(
+                        f"{rel}: mutating {boundary} route {method} {endpoint} has no entry in DA_MUTATING_ROUTE_CHECKS (ADR 0234)"
+                    )
+    for key in sorted(set(route_checks) - seen):
+        errors.append(
+            f"scripts/static_checks.py: stale DA_MUTATING_ROUTE_CHECKS entry {key!r} (ADR 0234)"
+        )
+    for key, (mode, target_rel, site) in sorted({**route_checks, **public_checks}.items()):
+        body = _function_body_text(root, target_rel, site)
+        if body is None:
+            errors.append(
+                f"{target_rel}: DA revocation target {site} for {key!r} not found (ADR 0234)"
+            )
+            continue
+        if mode == "checks-da":
+            if not _DA_CHECK_CALL_RE.search(body):
+                errors.append(
+                    f"{target_rel}: {site} for {key!r} no longer calls require_deployment_administrator/prove_deployment_administrator (ADR 0234)"
+                )
+        elif mode == "rejects-da":
+            rejects_non_subject = (
+                "Actor::Subject(" in body or "DeploymentAdministrator" in body
+            )
+            if not rejects_non_subject or "Forbidden" not in body:
+                errors.append(
+                    f"{target_rel}: {site} for {key!r} no longer rejects DeploymentAdministrator with Forbidden (ADR 0234)"
+                )
+        else:
+            errors.append(f"scripts/static_checks.py: unknown DA check mode {mode!r} for {key!r}")
+    return errors
 
 
 BLOCKING_IO_ALLOWLIST_FILE = "scripts/blocking_io_allowlist.json"
@@ -3597,16 +4463,14 @@ TRANSIENT_CALLERS = {
     "server/src/apps/execution/repositories/worker.rs": 1,
     "server/src/apps/identity/repositories/secret_store.rs": 1,
     "server/src/apps/identity/services/execution/conductor.rs": 1,
-    "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
     # Both sweeps only choose the log level: queue evaluation and External
     # Agent profile wakes retry on the next tick (#2076).
     "server/src/apps/identity/services/execution/conductor/work_queues.rs": 2,
-    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 1,
     "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
     "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
     "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
     "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
-    "server/src/apps/knowledge/repositories/memory_reads.rs": 1,
     "server/src/apps/knowledge/repositories/purge.rs": 1,
     "server/src/apps/workspaces/services/duty_scripts.rs": 2,
     "server/src/bootstrap/migrations.rs": 1,
@@ -3727,6 +4591,17 @@ LOCK_ORDER_ALLOWLIST = {
     "server/src/database/disposal.rs try_exclusive_gate_lock pg_try_advisory_xact_lock": 1,
     "server/src/database/native/tests/outside_tx.rs lock_label LockType::Update": 1,
     "server/src/database/native/tests/outside_tx.rs cancelled_atomic_and_in_scope_operations_poison_the_root LockType::Update": 1,
+    # Tests that probe or hold one lock on a connection of their own, to show what a rollback, an
+    # external call or another writer keeps locked. They never wait for a second lock.
+    "server/src/apps/execution/tests/tool_batch_drain.rs a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back LockType::Update": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs invoke LockType::Update": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs resume_visibility LockType::Update": 2,
+    "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held pg_try_advisory_xact_lock": 1,
+    "server/src/apps/identity/services/tenant_purge/tests.rs nothing_is_held FORUPDATE": 1,
+    "server/src/apps/identity/tests/plan_connections/serialization.rs oidc_http_refresh_runs_with_no_open_database_transaction FORUPDATE": 2,
+    "server/src/apps/identity/tests/provider_credentials.rs a_deadline_waits_for_the_credential_read_and_keeps_its_owner pg_advisory_xact_lock": 1,
+    "server/src/apps/identity/tests/secret_readiness.rs agent_readiness_reports_every_status_and_repair pg_advisory_xact_lock": 1,
+    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs fence_inputs UPDATEtask_executions": 1,
     # String assertions / pg_stat_activity LIKE patterns in tests.
     "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
     "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
@@ -3780,7 +4655,7 @@ RUNTIME_TABLE_ALLOWLIST = {
     "server/src/apps/identity/services/node_purge.rs": 1,
     "server/src/apps/knowledge/repositories/deletion_marks.rs": 3,
     "server/src/apps/knowledge/repositories/memory_lookup.rs": 2,
-    "server/src/apps/knowledge/repositories/paid/admission.rs": 2,
+    "server/src/apps/knowledge/repositories/paid/admission.rs": 5,
     "server/src/apps/marketplace/repositories/storage.rs": 2,
     "server/src/apps/registry/services/keyless_provider_backfill.rs": 2,
     "server/src/apps/uploads/maintenance.rs": 1,
@@ -4196,7 +5071,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2916
+FORBIDDEN_BASELINE = 2913
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -4883,6 +5758,8 @@ def check_registry_policies(root):
     ]
     return errors
 CHECKS = {
+    "da-revocation": check_da_revocation,
+    "lent-lease": check_lent_lease,
     "lock-order": check_lock_order,
     "runtime-table-dml": check_runtime_tables,
     "purge-settlement-exclusion": check_purge_settlement_exclusion,
@@ -4899,6 +5776,9 @@ CHECKS = {
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "outside-deadlines": check_outside_deadlines,
+    "no-access-suspend": check_no_access_suspend,
+    "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,

@@ -36,7 +36,13 @@ impl ExecutionTool for Fake {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unreachable!("planning never dispatches")
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {

@@ -431,7 +431,11 @@ fn by_tree<T>(
 
 /// Read the planned files from the Runner and the object store. The caller
 /// holds no transaction.
-pub(super) async fn fetch_files(f: &Federation, targets: Vec<FileTarget>) -> Result<FetchedFiles> {
+pub(super) async fn fetch_files(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	targets: Vec<FileTarget>,
+) -> Result<FetchedFiles> {
 	crate::database::provider_io::require_no_transaction("judge file evidence");
 	let mut fetched = FetchedFiles::default();
 	let mut saved = Vec::new();
@@ -440,7 +444,7 @@ pub(super) async fn fetch_files(f: &Federation, targets: Vec<FileTarget>) -> Res
 			FileTarget::Pod(target) => {
 				let key = ManifestKey::new(&target.binding, &target.rel);
 				if let std::collections::btree_map::Entry::Vacant(entry) = fetched.pods.entry(key) {
-					entry.insert(inspect_live_pod(f, *target).await?);
+					entry.insert(inspect_live_pod(outside, f, *target).await?);
 				}
 			}
 			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
@@ -528,7 +532,11 @@ async fn inspect_work_file(
 	}
 }
 
-async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<StorageProbe> {
+async fn inspect_live_pod(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	target: LivePodTarget,
+) -> Result<StorageProbe> {
 	let LivePodTarget {
 		tenant,
 		binding,
@@ -551,16 +559,19 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 		Err(error) => return Err(error),
 	};
 	let manifest = match runner
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: space_id.to_string(),
-			root: rel.to_owned(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: Some(2),
-			after: None,
-			missing_ok: true,
-		})
+		.file_manifest(
+			outside,
+			&FileManifestRequest {
+				scratch_space_id: space_id.to_string(),
+				root: rel.to_owned(),
+				ignore_files: Vec::new(),
+				exclude: Vec::new(),
+				include: Vec::new(),
+				max_files: Some(2),
+				after: None,
+				missing_ok: true,
+			},
+		)
 		.await
 	{
 		Ok(result) => result,

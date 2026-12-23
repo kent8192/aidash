@@ -22,7 +22,12 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Query(query): Query<ProfileQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, query).await,
+		))
+		.await,
+	)
 }
 
 #[get(

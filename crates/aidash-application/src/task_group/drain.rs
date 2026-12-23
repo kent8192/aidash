@@ -29,7 +29,8 @@ pub enum CancelPolicy {
 /// that deliver [`CancelSignal`] to the child closure.
 #[derive(Debug, Clone, Default)]
 pub enum CleanupOwner {
-	/// Abort on parent drop with no external drain handle.
+	/// Abort on parent drop. The child shares the parent's disposal hold, so a
+	/// supervisor that drains the parent waits for the child as well.
 	#[default]
 	None,
 	/// Register with `supervisor` and hard-abort on cancellation; the barrier
@@ -69,6 +70,8 @@ impl DrainedGeneration {
 pub enum DrainError {
 	#[error("supervisor generation {generation} is draining and refuses new children")]
 	Draining { generation: u64 },
+	#[error("the service is draining and refuses new background tasks")]
+	ServiceDraining,
 	#[error("drain fence supervisor mismatch: expected {expected}, got {actual}")]
 	SupervisorMismatch { expected: u64, actual: u64 },
 	#[error("drain fence generation mismatch: expected {expected}, got {actual}")]
@@ -241,17 +244,6 @@ pub(super) async fn with_active_context<F: std::future::Future>(
 	}
 }
 
-/// Run `work` on the current task with `supervisor` as the owner its isolated
-/// children register with. For work that must stay on its caller's task: the
-/// caller drains `supervisor` once `work` ended, so no child outlives it, not
-/// even one that `work` registered with a supervisor of its own.
-pub async fn under_drain_supervisor<F: std::future::Future>(
-	supervisor: DrainSupervisor,
-	work: F,
-) -> F::Output {
-	with_active_context(Some(supervisor), None, work).await
-}
-
 /// Returns `true` when the current task runs under a [`DrainSupervisor`] lease.
 pub fn has_disposal_hold() -> bool {
 	ACTIVE_HOLD.try_with(|_| ()).is_ok()
@@ -268,6 +260,294 @@ pub fn current_disposal_hold() -> Option<DisposalHold> {
 /// creating throwaway local supervisors (ADR 0234, #1967, #1992).
 pub fn current_drain_supervisor() -> Option<DrainSupervisor> {
 	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok()
+}
+
+/// Monotonic committed-claim state for one Run.
+pub struct RunSlot {
+	supervisor: DrainSupervisor,
+	claimed_revision: Option<i64>,
+	claimed_token: Option<uuid::Uuid>,
+	claimed_at: tokio::time::Instant,
+}
+
+/// How long an idle Run keeps its slot. Its highest claimed revision stays in
+/// [`Runs::retired`] after that.
+const IDLE_SLOT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The slots of the Runs this process executes, and what must outlive them.
+#[derive(Default)]
+struct Runs {
+	slots: HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<RunSlot>>>,
+	/// The highest revision claimed for each Run without a slot. An older claim
+	/// stays refused however late it arrives, so an entry leaves only for a new
+	/// slot of its Run; it is a few bytes for each Run executed since the
+	/// process started.
+	retired: HashMap<uuid::Uuid, i64>,
+}
+
+impl RunSlot {
+	fn new(claimed_revision: Option<i64>) -> Self {
+		Self {
+			supervisor: DrainSupervisor::new(1),
+			claimed_revision,
+			claimed_token: None,
+			claimed_at: tokio::time::Instant::now(),
+		}
+	}
+}
+
+/// Proof that `(claim_revision, claim_token)` won monotonic admission on a Run.
+/// Carried from the outer claim boundary (`Harness::advance_leased` /
+/// `failure_once`) straight into `keepalive` so `keepalive` never re-drains or
+/// supersedes a newer live generation (ADR 0234, #1967).
+#[derive(Clone)]
+pub struct AdmittedRun {
+	slot: Arc<tokio::sync::Mutex<RunSlot>>,
+	supervisor: DrainSupervisor,
+	claim_revision: i64,
+	claim_token: uuid::Uuid,
+}
+
+impl AdmittedRun {
+	pub fn supervisor(&self) -> &DrainSupervisor {
+		&self.supervisor
+	}
+
+	pub fn claim_revision(&self) -> i64 {
+		self.claim_revision
+	}
+
+	pub fn claim_token(&self) -> uuid::Uuid {
+		self.claim_token
+	}
+
+	/// Drain and advance this slot only if it still holds this admitted
+	/// supervisor instance, leaving `claimed_revision` and `claimed_token`
+	/// intact so a delayed older claim can never overtake it later.
+	pub async fn drain_if_current(&self) {
+		let mut guard = self.slot.lock().await;
+		if guard.supervisor.same_instance(&self.supervisor) {
+			let drained = guard.supervisor.abort_and_drain().await;
+			let next = guard
+				.supervisor
+				.next_generation(drained)
+				.expect("run slot advances once after draining");
+			guard.supervisor = next;
+		}
+	}
+}
+
+/// Per-Run, per-service, and per-slot registry of surviving [`DrainSupervisor`]
+/// slots shared across execution generations within a process (ADR 0234, #1967).
+pub struct RunDrains {
+	runs: Mutex<Runs>,
+	services: Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
+	slots: Mutex<HashMap<usize, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
+	worker: std::sync::LazyLock<Arc<tokio::sync::Mutex<DrainSupervisor>>>,
+}
+
+impl Default for RunDrains {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl RunDrains {
+	pub fn new() -> Self {
+		Self {
+			runs: Mutex::default(),
+			services: Mutex::new(HashMap::new()),
+			slots: Mutex::new(HashMap::new()),
+			worker: std::sync::LazyLock::new(|| {
+				Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1)))
+			}),
+		}
+	}
+
+	fn run_slot(&self, run: uuid::Uuid) -> Arc<tokio::sync::Mutex<RunSlot>> {
+		let mut runs = self
+			.runs
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let Runs { slots, retired } = &mut *runs;
+		slots.retain(|id, slot| {
+			if *id == run || Arc::strong_count(slot) > 1 {
+				return true;
+			}
+			let Ok(state) = slot.try_lock() else {
+				return true;
+			};
+			if state.supervisor.is_draining()
+				|| state.supervisor.active_count() > 0
+				|| state.claimed_at.elapsed() < IDLE_SLOT
+			{
+				return true;
+			}
+			if let Some(revision) = state.claimed_revision {
+				retired.insert(*id, revision);
+			}
+			false
+		});
+		slots
+			.entry(run)
+			.or_insert_with(|| {
+				Arc::new(tokio::sync::Mutex::new(RunSlot::new(retired.remove(&run))))
+			})
+			.clone()
+	}
+
+	/// Atomically admit `(claim_revision, claim_token)` for `run` only if
+	/// `claim_revision` strictly advances past the last admitted claim. A stale
+	/// or duplicate entrant returns `None` immediately without sealing or
+	/// aborting the live supervisor. A genuinely newer claim waits for the
+	/// prior generation's physical database disposal before returning.
+	pub async fn try_claim_run(
+		&self,
+		run: uuid::Uuid,
+		claim_revision: i64,
+		claim_token: uuid::Uuid,
+	) -> Option<AdmittedRun> {
+		let slot = self.run_slot(run);
+		let mut guard = slot.lock().await;
+		if guard
+			.claimed_revision
+			.is_some_and(|current| claim_revision <= current)
+		{
+			return None;
+		}
+		let drained = guard.supervisor.abort_and_drain().await;
+		let next = guard
+			.supervisor
+			.next_generation(drained)
+			.expect("run slot advances once after draining");
+		guard.supervisor = next.clone();
+		guard.claimed_revision = Some(claim_revision);
+		guard.claimed_token = Some(claim_token);
+		guard.claimed_at = tokio::time::Instant::now();
+		Some(AdmittedRun {
+			slot: Arc::clone(&slot),
+			supervisor: next,
+			claim_revision,
+			claim_token,
+		})
+	}
+
+	/// Snapshot the current supervisor registered for `run`, without modifying
+	/// or draining the slot (used by tests to inspect active counts).
+	pub async fn current_run_supervisor(&self, run: uuid::Uuid) -> Option<DrainSupervisor> {
+		let slot = self
+			.runs
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.slots
+			.get(&run)
+			.cloned()?;
+		let guard = slot.lock().await;
+		Some(guard.supervisor.clone())
+	}
+
+	/// Surviving supervisor slot for a named process-level background service
+	/// (for example `"activation"` or `"terminal_delivery"`).
+	pub fn service_slot(&self, name: &'static str) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
+		let mut map = self
+			.services
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		map.entry(name)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1))))
+			.clone()
+	}
+
+	/// Surviving supervisor slot isolated to one activation worker slot so
+	/// aborting or replacing one slot never aborts its siblings.
+	pub fn worker_slot_for(&self, slot: usize) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
+		let mut map = self
+			.slots
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		map.entry(slot)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1))))
+			.clone()
+	}
+
+	/// Surviving supervisor slot for worker-level background loops.
+	pub fn worker_slot(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
+		Arc::clone(&self.worker)
+	}
+
+	/// Drain and advance every currently tracked service, activation slot,
+	/// worker, and Run supervisor so runtime shutdown waits for physical
+	/// database disposal across all surviving owners. Preserves each Run
+	/// slot's monotonic `claimed_revision` / `claimed_token`.
+	pub async fn drain_all(&self) {
+		let mut plain = Vec::new();
+		plain.extend(
+			self.services
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.values()
+				.cloned(),
+		);
+		plain.extend(
+			self.slots
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.values()
+				.cloned(),
+		);
+		plain.push(self.worker_slot());
+		let runs: Vec<_> = self
+			.runs
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.slots
+			.values()
+			.cloned()
+			.collect();
+		for slot in plain {
+			let _ = Self::drain_and_advance(&slot).await;
+		}
+		for slot in runs {
+			let mut guard = slot.lock().await;
+			let drained = guard.supervisor.abort_and_drain().await;
+			let next = guard
+				.supervisor
+				.next_generation(drained)
+				.expect("run slot advances once after draining");
+			guard.supervisor = next;
+		}
+	}
+
+	/// Abort and drain the slot's current generation until every child and
+	/// in-flight physical disposal completes, then advance to the next open
+	/// generation.
+	pub async fn drain_and_advance(
+		slot: &Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	) -> DrainSupervisor {
+		let mut guard = slot.lock().await;
+		let drained = guard.abort_and_drain().await;
+		let next = guard
+			.next_generation(drained)
+			.expect("drain slot advances once after draining");
+		*guard = next.clone();
+		next
+	}
+
+	/// Drain and advance `slot` only if it still holds `expected`, preventing
+	/// a late exit from a prior generation from sealing its successor.
+	pub async fn drain_if_current(
+		slot: &Arc<tokio::sync::Mutex<DrainSupervisor>>,
+		expected: &DrainSupervisor,
+	) {
+		let mut guard = slot.lock().await;
+		if guard.same_instance(expected) {
+			let drained = guard.abort_and_drain().await;
+			let next = guard
+				.next_generation(drained)
+				.expect("drain slot advances once after draining");
+			*guard = next;
+		}
+	}
 }
 
 /// Surviving cleanup owner that outlives a cancelled parent future.

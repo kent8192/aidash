@@ -142,6 +142,37 @@ pub struct PlanConnectionHost {
 	pub created_at: DateTime<Utc>,
 }
 
+/// Durable cross-worker OIDC refresh claim for one Plan Connection (#2015,
+/// ADR 0007, ADR 0234). Stored separately from [`PlanConnection`] so metadata
+/// updates can never reset the monotonic fencing generation or clear an
+/// `uncertain` outcome marker.
+#[model(app_label = "identity", table_name = "plan_connection_refresh_claims")]
+#[derive(Serialize, Deserialize)]
+pub struct PlanConnectionRefreshClaim {
+	#[field(primary_key = true)]
+	pub plan_connection_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub subject: String,
+	#[field(field_type = "text")]
+	pub provider: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+	#[field(null = true)]
+	pub lease_until: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub base_revision: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub intent_version: Option<String>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+
 /// Bounds pending rows so an authenticated caller cannot grow the table.
 const MAX_PENDING: usize = 10_000;
 /// Distinct from every other advisory lock namespace in the server.

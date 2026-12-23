@@ -708,20 +708,24 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	authority
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "reference-image-test".into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authority
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&aidash_server::registry::EntityRef {
+					id: "reference-image-test".into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let image = upload(
 		&execution.subject,
 		"chart.png",

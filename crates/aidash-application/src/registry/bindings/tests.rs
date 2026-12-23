@@ -1568,7 +1568,13 @@ impl ExecutionTool for Echo {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		input: Value,
+		_: &str,
+	) -> Result<Value> {
 		self.invocations.fetch_add(1, Ordering::SeqCst);
 		Ok(input)
 	}
@@ -1670,7 +1676,7 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 		format!("sha256:{}?", "a".repeat(63)),
 	] {
 		input[field] = json!(malformed);
-		let result = tools[operation].invoke(&run, input.clone(), "bad").await;
+		let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "bad").await;
 		let Err(Error::Invalid(code)) = result else {
 			panic!("expected a correctable digest refusal, got {result:?}");
 		};
@@ -1682,12 +1688,37 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 	input[field] = json!(aidash_domain::registry::rules::digest(
 		&json!({"skill": "PDF"})
 	));
-	let answer = tools[operation]
-		.invoke(&run, input.clone(), "corrected")
+	let answer = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "corrected")
 		.await
 		.unwrap();
 	assert_eq!(answer, input);
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
+}
+
+async fn dispatch_tool(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	admitted: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.dispatch(outside, run, admitted, key).await,
+	))
+	.await
+}
+
+async fn invoke_tool(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.invoke(outside, run, input, key).await,
+	))
+	.await
 }
 
 #[rstest::rstest]
@@ -1738,7 +1769,7 @@ async fn pinned_workspace_tool_validates_its_declared_arguments(
 	let implementations = crate::tools::builtins();
 	crate::tools::validate_arguments(&implementations[operation].schema, &input).unwrap();
 
-	let result = tools[operation].invoke(&run, input.clone(), "call").await;
+	let result = invoke_tool(tools[operation].as_ref(), &run, input.clone(), "call").await;
 
 	if let Some(argument) = rejected {
 		let Err(Error::Invalid(message)) = result else {
@@ -1771,22 +1802,36 @@ async fn saved_dispatch_enforces_narrowing_and_rechecks_revocation_and_provider_
 	assert_eq!(read.specification().name, "workspace_read");
 	assert_eq!(read.specification().parameters, json!({"type":"object"}));
 	let input = json!({"kind":"task","id":run.task_id});
-	let output = read.invoke(&run, input.clone(), "one").await.unwrap();
+	let output = invoke_tool(read.as_ref(), &run, input.clone(), "one")
+		.await
+		.unwrap();
 	assert_eq!(output["max_chars"], 128);
 	assert!(
-		read.invoke(&run, json!({"max_chars":129}), "two")
+		invoke_tool(read.as_ref(), &run, json!({"max_chars":129}), "two")
 			.await
 			.is_err()
 	);
 	live.authorized.store(false, Ordering::SeqCst);
-	assert!(read.invoke(&run, input.clone(), "three").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &run, input.clone(), "three")
+			.await
+			.is_err()
+	);
 	live.authorized.store(true, Ordering::SeqCst);
 	live.available.store(false, Ordering::SeqCst);
-	assert!(read.invoke(&run, input.clone(), "four").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &run, input.clone(), "four")
+			.await
+			.is_err()
+	);
 	live.available.store(true, Ordering::SeqCst);
 	let mut other = run.clone();
 	other.id = uuid::Uuid::new_v4();
-	assert!(read.invoke(&other, input, "five").await.is_err());
+	assert!(
+		invoke_tool(read.as_ref(), &other, input, "five")
+			.await
+			.is_err()
+	);
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
@@ -2281,7 +2326,13 @@ impl ExecutionTool for SharedReader {
 			output: OutputKind::Text,
 		})
 	}
-	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		input: Value,
+		_: &str,
+	) -> Result<Value> {
 		Ok(input)
 	}
 }
@@ -2345,7 +2396,7 @@ async fn file_read_tool(run: &Run) -> (ToolContract, Option<ConcurrentCall>) {
 	let tools = resolver.tools(run).await.unwrap();
 	let read = &tools["file_read"];
 	let input = json!({"file_id":uuid::Uuid::new_v4()});
-	read.invoke(run, input.clone(), "pinned-read")
+	invoke_tool(read.as_ref(), run, input.clone(), "pinned-read")
 		.await
 		.unwrap();
 	(read.contract(), read.concurrent_call(&input))
@@ -2398,10 +2449,14 @@ async fn pinned_drive_reader_distinguishes_read_and_search_scope(#[case] drive: 
 		let input = json!({"drive":{"node":"books","path":"volume.pdf"},"scope":null});
 		crate::tools::check_call_arguments("file_read", &read.parameters, &input).unwrap();
 		assert_eq!(
-			tools["file_read"]
-				.invoke(&run, input.clone(), "read-drive")
-				.await
-				.unwrap(),
+			invoke_tool(
+				tools["file_read"].as_ref(),
+				&run,
+				input.clone(),
+				"read-drive"
+			)
+			.await
+			.unwrap(),
 			input
 		);
 	}
@@ -3034,7 +3089,7 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	let input = read.admit(&run, json!({"query":"project"})).await.unwrap();
 	live.authorized.store(false, Ordering::SeqCst);
 	assert!(matches!(
-		read.dispatch(&run, input, "loaded").await,
+		dispatch_tool(&**read, &run, input, "loaded").await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
@@ -3086,7 +3141,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 		.unwrap();
 	live.disable_lookup.store(true, Ordering::SeqCst);
 	assert!(matches!(
-		read.dispatch(&run, input, "lookup").await,
+		dispatch_tool(&**read, &run, input, "lookup").await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);

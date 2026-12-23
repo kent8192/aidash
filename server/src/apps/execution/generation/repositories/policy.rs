@@ -23,23 +23,14 @@ pub(crate) struct NativePolicies {
 	pub actor: Actor,
 	pub principal: Principal,
 }
-struct Session {
+struct Session<'a> {
 	configured: bool,
 	node: String,
-	access: Box<Access>,
+	access: &'a mut Access,
 }
-impl Session {
+impl Session<'_> {
 	fn tx(&mut self) -> &mut crate::database::native::Transaction {
 		&mut self.access.tx
-	}
-	async fn finish<T: Send>(
-		self,
-		result: aidash_application::Result<T>,
-	) -> aidash_application::Result<T> {
-		self.access
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
 	}
 }
 #[async_trait]
@@ -67,32 +58,57 @@ impl GenerationPolicies for NativePolicies {
 
 		Ok(ids)
 	}
-	async fn begin(
-		&self,
-		scope: &TenancyScope,
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		scope: &'o TenancyScope,
 		exclusive: bool,
-	) -> aidash_application::Result<Box<dyn PolicySession>> {
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PolicySession,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
 		// Generation Policies are Tenant settings: only a Subject manages them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Box::pin(async { Err(aidash_application::Error::Forbidden) });
 		};
-		if identity.tenancy()? != *scope {
-			return Err(aidash_application::Error::Forbidden);
+		match identity.tenancy() {
+			Ok(actual) if actual == *scope => {}
+			Ok(_) => return Box::pin(async { Err(aidash_application::Error::Forbidden) }),
+			Err(error) => return Box::pin(async move { Err(error.into()) }),
 		}
-		let access = Box::new(if exclusive {
-			Access::begin_change(&self.store, identity, &["generation.manage"]).await
-		} else {
-			Access::begin(&self.store, identity).await
-		}?);
-		Ok(Box::new(Session {
-			configured: self.store.provider_credentials.is_some(),
-			access,
-			node: self.store.deployment.to_string(),
-		}))
+		let store = &self.store;
+		let configured = store.provider_credentials.is_some();
+		let node = store.deployment.to_string();
+		let fut = Access::scoped_boxed_change(
+			outside,
+			store,
+			identity,
+			exclusive.then_some(["generation.manage"].as_slice()),
+			move |access, _within| {
+				Box::pin(async move {
+					let mut session = Session {
+						configured,
+						node,
+						access,
+					};
+					work(&mut session, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 }
 #[async_trait]
-impl PolicySession for Session {
+impl PolicySession for Session<'_> {
 	async fn bindings(
 		&mut self,
 		entry: &aidash_domain::registry::Entry,
@@ -405,18 +421,6 @@ impl PolicySession for Session {
 		load(self.tx(), tenant, id, exclusive)
 			.await
 			.map_err(Into::into)
-	}
-	async fn finish_update(
-		self: Box<Self>,
-		result: aidash_application::Result<Policy>,
-	) -> aidash_application::Result<Policy> {
-		(*self).finish(result).await
-	}
-	async fn finish_list(
-		self: Box<Self>,
-		result: aidash_application::Result<Vec<Policy>>,
-	) -> aidash_application::Result<Vec<Policy>> {
-		(*self).finish(result).await
 	}
 }
 

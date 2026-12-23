@@ -342,6 +342,7 @@ impl DashboardRegistrationRequest {
 		input: Approval,
 		groups: BTreeSet<String>,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		token_hash: Vec<u8>,
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Result<ApprovedMapping> {
@@ -355,6 +356,9 @@ impl DashboardRegistrationRequest {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			Self::approve_in(
 				tx, id, input, groups, actor, token_hash, policy, exclusive, None,
 			)
@@ -661,6 +665,7 @@ impl DashboardRegistrationRequest {
 		db: &Pool,
 		id: Uuid,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		idle_seconds: Option<i64>,
 	) -> Result<Registration> {
 		let scope = match actor.tenant_administrator() {
@@ -669,6 +674,9 @@ impl DashboardRegistrationRequest {
 		};
 		let (registration, identity) = db
 			.atomic(&scope, async |tx| {
+				if let Some(origin) = origin {
+					origin.require_deployment_administrator(tx, true).await?;
+				}
 				let administrator = actor.tenant_administrator();
 				let snapshot = match administrator {
 					Some(administrator) => Some(administrator.lock(tx, false).await?),
@@ -1165,8 +1173,16 @@ impl DashboardIdentity {
 	}
 
 	/// Performs a Deployment Administrator's Display Erasure, keeping the first erasure's trace.
-	pub(crate) async fn erase_display(db: &Pool, id: Uuid, actor: String) -> Result<IdentityView> {
+	pub(crate) async fn erase_display(
+		db: &Pool,
+		id: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
+		actor: String,
+	) -> Result<IdentityView> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			let mut row = crate::database::lock_order::queries::query_optional_model::<Self>(
 				tx,
 				crate::database::lock_order::LockResource::DashboardIdentities,
@@ -1314,6 +1330,7 @@ impl DashboardMapping {
 		id: Uuid,
 		revision: i64,
 		actor: &AdministrationActor,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 	) -> Result<()> {
 		let tenant = match actor.tenant_administrator() {
 			Some(administrator) => administrator.tenant().to_owned(),
@@ -1331,6 +1348,9 @@ impl DashboardMapping {
 			None => true,
 		};
 		db.atomic(&scope, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			if let Some(administrator) = actor.tenant_administrator() {
 				// Each administrator holds a shared lock on its own credential, so
 				// two administrators disabling each other's Mappings would deadlock
@@ -1518,10 +1538,14 @@ impl DashboardDeploymentAdministratorGrant {
 	pub(crate) async fn change_enabled(
 		db: &Pool,
 		identity: Uuid,
+		origin: Option<&crate::dashboard_auth::BrowserOrigin>,
 		enabled: bool,
 		revision: i64,
 	) -> Result<DeploymentAdministratorGrant> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
+			if let Some(origin) = origin {
+				origin.require_deployment_administrator(tx, true).await?;
+			}
 			Self::change_enabled_in(tx, identity, enabled, revision).await
 		})
 		.await

@@ -1645,9 +1645,11 @@ async fn delete_restore_and_purge_phase(
 	.await
 	.unwrap();
 	for deletion in node_purge::claim(&env.federation.store).await.unwrap() {
-		node_purge::purge_node(&env.federation.store, deletion)
-			.await
-			.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &env.federation.store, deletion).await
+		}))
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		env.count(&format!(

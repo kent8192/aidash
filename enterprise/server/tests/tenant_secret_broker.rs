@@ -699,14 +699,23 @@ async fn an_http_tool_call_carries_the_value_only_between_the_broker_and_upstrea
 	let h = Harness::new().await;
 	let metadata = h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let result = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({"query":"w7"}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(
+						outside,
+						&tool,
+						json!({"query":"w7"}),
+						"call-key",
+						Some(&call),
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	let result = &result[aidash_domain::agent_result::OUTSIDE_BODY];
@@ -759,14 +768,23 @@ async fn an_mcp_streamable_http_session_passes_through_the_broker_with_its_sessi
 	let call = h
 		.call_secret(MCP_ENDPOINT, &["POST", "GET", "DELETE"])
 		.await;
-	let result = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&mcp_tool(MCP_ENDPOINT),
-			json!({"query":"mcp"}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = mcp_tool(MCP_ENDPOINT);
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(
+						outside,
+						&tool,
+						json!({"query":"mcp"}),
+						"call-key",
+						Some(&call),
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(result["content"][0]["text"], "through the real broker");
@@ -1315,14 +1333,17 @@ async fn an_unavailable_version_maps_to_the_repairable_secret_unavailable_error(
 	let resource = format!("projects/1234/secrets/aidash-test-tsec-{}", metadata.id);
 	h.store.disable_version(&resource, "1");
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -1372,14 +1393,17 @@ async fn a_broker_outage_is_an_deployment_administrator_fault_and_never_falls_ba
 	h.broker_server.abort();
 	let _ = (&mut h.broker_server).await;
 
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -1399,14 +1423,17 @@ async fn a_secret_store_outage_is_broker_unavailable_not_a_direct_read() {
 	h.put_secret("tenant-a", "search", &[HTTP_HOST]).await;
 	h.store.store_unavailable.store(true, Ordering::SeqCst);
 	let call = h.call_secret(HTTP_ENDPOINT, &["POST"]).await;
-	let error = h
-		.tools(&["https://upstream.test"])
-		.invoke(
-			&http_tool(HTTP_ENDPOINT),
-			json!({}),
-			"call-key",
-			Some(&call),
-		)
+	let tools = h.tools(&["https://upstream.test"]);
+	let tool = http_tool(HTTP_ENDPOINT);
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				tools
+					.invoke(outside, &tool, json!({}), "call-key", Some(&call))
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(

@@ -295,20 +295,24 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.register(&tenant, serde_json::from_value(entry).unwrap())
 			.await
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
@@ -2005,7 +2009,15 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	});
 	assert_eq!(original_send.input, expected_input);
 	worker.stop().await;
-	world.f.store.plugin_sessions.close(world.run.id).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		world
+			.f
+			.store
+			.plugin_sessions
+			.close(outside, world.run.id)
+			.await;
+	}))
+	.await;
 	let consumed_at = expire_worker_lease_and_admitted_approval(&world, tool_approval).await;
 
 	if modern_sampling {

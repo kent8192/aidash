@@ -151,7 +151,17 @@ mod destinations {
 				secret_owner: Default::default(),
 				scopes: None,
 			};
-			let result = transport.invoke(&config, json!({}), "key", None).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						transport
+							.invoke(outside, &config, json!({}), "key", None)
+							.await
+					},
+				),
+			)
+			.await;
 			if retry {
 				assert!(
 					matches!(result, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(60)),
@@ -172,30 +182,67 @@ mod destinations {
 			}
 		}
 		let config = mcp(format!("{base}/200"));
-		let unreadable = transport.invoke(&config, json!({}), "key", None).await;
+		let unreadable =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &config, json!({}), "key", None)
+						.await
+				},
+			))
+			.await;
 		assert!(matches!(unreadable, Err(Error::Upstream(_))));
-		let oversized_result = transport
-			.invoke(&mcp(format!("{base}/201")), json!({}), "key", None)
+		let oversized_result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/201")), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
 			oversized_result,
 			json!({"message":"The call succeeded but its result could not be read."})
 		);
-		let wrong_id = transport
-			.invoke(&mcp(format!("{base}/203")), json!({}), "key", None)
+		let wrong_id =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/203")), json!({}), "key", None)
+						.await
+				},
+			))
 			.await;
 		assert!(matches!(wrong_id, Err(Error::Upstream(_))));
 		let intermediate = tokio::time::timeout(
 			Duration::from_secs(3),
-			transport.invoke(&mcp(format!("{base}/205")), json!({}), "key", None),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/205")), json!({}), "key", None)
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap();
 		assert!(matches!(intermediate, Err(Error::Upstream(_))));
 		let final_event = tokio::time::timeout(
 			Duration::from_secs(3),
-			transport.invoke(&mcp(format!("{base}/206")), json!({}), "key", None),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/206")), json!({}), "key", None)
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap()
@@ -206,14 +253,28 @@ mod destinations {
 		);
 		let wrong_event = tokio::time::timeout(
 			Duration::from_secs(3),
-			transport.invoke(&mcp(format!("{base}/207")), json!({}), "key", None),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/207")), json!({}), "key", None)
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap();
 		assert!(matches!(wrong_event, Err(Error::Upstream(_))));
 		let control_event = tokio::time::timeout(
 			Duration::from_secs(3),
-			transport.invoke(&mcp(format!("{base}/208")), json!({}), "key", None),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/208")), json!({}), "key", None)
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap();
@@ -221,7 +282,22 @@ mod destinations {
 		for status in [209, 210] {
 			let interrupted = tokio::time::timeout(
 				Duration::from_secs(10),
-				transport.invoke(&mcp(format!("{base}/{status}")), json!({}), "key", None),
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| {
+							transport
+								.invoke(
+									outside,
+									&mcp(format!("{base}/{status}")),
+									json!({}),
+									"key",
+									None,
+								)
+								.await
+						},
+					),
+				),
 			)
 			.await
 			.unwrap();
@@ -230,8 +306,15 @@ mod destinations {
 				"status {status}"
 			);
 		}
-		let rejected = transport
-			.invoke(&mcp(format!("{base}/600")), json!({}), "key", None)
+		let rejected =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &mcp(format!("{base}/600")), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
@@ -279,8 +362,15 @@ mod destinations {
 			secret: None,
 			secret_owner: Default::default(),
 		};
-		let error = transport
-			.invoke(&rate, json!({}), "key", None)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &rate, json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(
@@ -294,7 +384,13 @@ mod destinations {
 			secret_owner: Default::default(),
 		};
 		assert!(matches!(
-			transport.invoke(&timeout, json!({}), "key", None).await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| transport
+					.invoke(outside, &timeout, json!({}), "key", None)
+					.await
+			))
+			.await,
 			Err(Error::ToolNotDelivered { .. })
 		));
 		let idempotent = ToolConfig::Http {
@@ -304,15 +400,29 @@ mod destinations {
 			secret: None,
 			secret_owner: Default::default(),
 		};
-		let error = transport
-			.invoke(&idempotent, json!({}), "key", None)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &idempotent, json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(matches!(error, Error::ToolNotDelivered { .. }));
 		server.abort();
 		let _ = server.await;
-		let error = transport
-			.invoke(&http(base), json!({}), "key", None)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					transport
+						.invoke(outside, &http(base), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(matches!(error, Error::ToolNotDelivered { .. }));
@@ -321,13 +431,21 @@ mod destinations {
 	#[tokio::test]
 	async fn refused_http_destination_is_a_failed_call() {
 		let (listener, port) = serve().await;
-		let result = tools(&[])
-			.invoke(
-				&http(format!("http://127.0.0.1:{port}/")),
-				json!({}),
-				"key",
-				None,
-			)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[])
+						.invoke(
+							outside,
+							&http(format!("http://127.0.0.1:{port}/")),
+							json!({}),
+							"key",
+							None,
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(result["error"]["kind"], "outbound_policy");
@@ -356,8 +474,15 @@ mod destinations {
 			secret: None,
 			secret_owner: Default::default(),
 		};
-		let result = tools(&[&endpoint])
-			.invoke(&config, json!({}), "key", None)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &config, json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(result["error"]["status"], 500);
@@ -415,21 +540,36 @@ mod destinations {
 			.unwrap()
 		});
 		let endpoint = format!("http://127.0.0.1:{port}");
-		let result = tools(&[&endpoint])
-			.invoke(&http(endpoint.clone()), json!({}), "key", None)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &http(endpoint.clone()), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
 			result,
 			json!({"message":"The call succeeded but its result could not be read."})
 		);
-		let oversized = tools(&[&endpoint])
-			.invoke(
-				&http(format!("{endpoint}/oversized")),
-				json!({}),
-				"key",
-				None,
-			)
+		let oversized =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(
+							outside,
+							&http(format!("{endpoint}/oversized")),
+							json!({}),
+							"key",
+							None,
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(oversized, result);
@@ -461,16 +601,36 @@ mod destinations {
 			.unwrap()
 		});
 		let endpoint = format!("http://127.0.0.1:{port}");
-		let result = tools(&[&endpoint])
-			.invoke(&http(endpoint.clone()), json!({}), "key", None)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(outside, &http(endpoint.clone()), json!({}), "key", None)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
 			result,
 			json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}})
 		);
-		let truncated = tools(&[&endpoint])
-			.invoke(&http(format!("{endpoint}/long")), json!({}), "key", None)
+		let truncated =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools(&[&endpoint])
+						.invoke(
+							outside,
+							&http(format!("{endpoint}/long")),
+							json!({}),
+							"key",
+							None,
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
@@ -562,14 +722,37 @@ mod destinations {
 		let input = json!({"topic": "tools"});
 
 		assert_eq!(
-			tools
-				.invoke(&http(format!("{base}/echo")), input.clone(), "key-1", None)
-				.await
-				.unwrap(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools
+					.invoke(
+						outside,
+						&http(format!("{base}/echo")),
+						input.clone(),
+						"key-1",
+						None
+					)
+					.await
+			))
+			.await
+			.unwrap(),
 			input
 		);
-		let result = tools
-			.invoke(&mcp(format!("{base}/mcp")), input.clone(), "key-2", None)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(
+							outside,
+							&mcp(format!("{base}/mcp")),
+							input.clone(),
+							"key-2",
+							None,
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(result["content"][0]["text"], input.to_string());
@@ -606,7 +789,16 @@ mod destinations {
 			mcp(format!("http://public.example:{port}/mcp")),
 		] {
 			refused.push(
-				tools.invoke(&config, json!({}), "key", None).await.unwrap()["error"]["kind"]
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| {
+							tools.invoke(outside, &config, json!({}), "key", None).await
+						},
+					),
+				)
+				.await
+				.unwrap()["error"]["kind"]
 					== "outbound_policy",
 			);
 		}
@@ -615,20 +807,28 @@ mod destinations {
 			tools.clients.clone(),
 		)
 		.scoped("fixture");
-		let listed = sessions
-			.list(
-				uuid::Uuid::new_v4(),
-				&PluginServer {
-					plugin: "legacy".to_owned().try_into().unwrap(),
-					digest: "sha256:fixture".into(),
-					server: "public".to_owned().try_into().unwrap(),
+		let listed =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					sessions
+						.list(
+							outside,
+							uuid::Uuid::new_v4(),
+							&PluginServer {
+								plugin: "legacy".to_owned().try_into().unwrap(),
+								digest: "sha256:fixture".into(),
+								server: "public".to_owned().try_into().unwrap(),
+							},
+							&RemoteServer {
+								url: format!("http://public.example:{port}/mcp").parse().unwrap(),
+								headers: vec![],
+							},
+							None,
+						)
+						.await
 				},
-				&RemoteServer {
-					url: format!("http://public.example:{port}/mcp").parse().unwrap(),
-					headers: vec![],
-				},
-				None,
-			)
+			))
 			.await;
 		server.abort();
 		assert_eq!(refused, [true, true]);
@@ -644,7 +844,16 @@ mod destinations {
 			mcp(format!("http://127.0.0.1:{port}/mcp")),
 		] {
 			assert_eq!(
-				tools.invoke(&config, json!({}), "key", None).await.unwrap()["error"]["kind"],
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| tools
+							.invoke(outside, &config, json!({}), "key", None)
+							.await
+					)
+				)
+				.await
+				.unwrap()["error"]["kind"],
 				"outbound_policy"
 			);
 		}
@@ -656,15 +865,20 @@ mod destinations {
 		let (listener, port) = serve().await;
 		let tools = tools(&[&format!("http://127.0.0.1:{}", port.wrapping_add(1))]);
 		assert_eq!(
-			tools
-				.invoke(
-					&http(format!("http://127.0.0.1:{port}/echo")),
-					json!({}),
-					"key",
-					None,
-				)
-				.await
-				.unwrap()["error"]["kind"],
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| tools
+					.invoke(
+						outside,
+						&http(format!("http://127.0.0.1:{port}/echo")),
+						json!({}),
+						"key",
+						None,
+					)
+					.await
+			))
+			.await
+			.unwrap()["error"]["kind"],
 			"outbound_policy"
 		);
 		never_accepts(&listener).await;
@@ -679,7 +893,16 @@ mod destinations {
 			mcp(format!("https://localhost:{port}/mcp")),
 		] {
 			assert_eq!(
-				tools.invoke(&config, json!({}), "key", None).await.unwrap()["error"]["kind"],
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| tools
+							.invoke(outside, &config, json!({}), "key", None)
+							.await
+					)
+				)
+				.await
+				.unwrap()["error"]["kind"],
 				"outbound_policy"
 			);
 		}
@@ -692,13 +915,39 @@ mod destinations {
 		let server = tokio::spawn(async move { axum::serve(listener, fixture()).await.unwrap() });
 		let base = format!("http://127.0.0.1:{port}");
 		let tools = tools(&[&base]);
-		let http_result = tools
-			.invoke(&http(format!("{base}/moved")), json!({}), "key", None)
+		let http_result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(
+							outside,
+							&http(format!("{base}/moved")),
+							json!({}),
+							"key",
+							None,
+						)
+						.await
+				},
+			))
 			.await;
 		assert!(matches!(http_result, Err(Error::Upstream(_))));
 		// Initialization failed before the MCP tools/call was sent.
-		let mcp_result = tools
-			.invoke(&mcp(format!("{base}/moved")), json!({}), "key", None)
+		let mcp_result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(
+							outside,
+							&mcp(format!("{base}/moved")),
+							json!({}),
+							"key",
+							None,
+						)
+						.await
+				},
+			))
 			.await;
 		assert!(matches!(mcp_result, Err(Error::ToolNotDelivered { .. })));
 		server.abort();
@@ -712,7 +961,15 @@ mod destinations {
 		let tools = tools(&[&base]);
 		for config in [http(format!("{base}/echo")), mcp(format!("{base}/mcp"))] {
 			assert!(matches!(
-				tools.invoke(&config, json!({}), "key", None).await,
+				aidash_application::OutsideTx::with_owner(
+					aidash_application::OutsideTx::with_root(
+						|_| {},
+						async |outside| tools
+							.invoke(outside, &config, json!({}), "key", None)
+							.await
+					)
+				)
+				.await,
 				Err(Error::ToolNotDelivered { .. })
 			));
 		}
@@ -769,12 +1026,24 @@ async fn an_http_tool_sends_its_tenant_secret_as_the_bearer_credential_and_nothi
 		value: SecretString::from("tenant-secret-value".to_owned()),
 		attach: aidash_capability::tenant_secret::Attach::Bearer,
 	};
-	let with = tools
-		.invoke(&config, json!({}), "key", Some(&secret))
+	let with = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tools
+				.invoke(outside, &config, json!({}), "key", Some(&secret))
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(with["authorization"], "Bearer tenant-secret-value");
+	let without =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools.invoke(outside, &config, json!({}), "key", None).await,
+		))
 		.await
 		.unwrap();
-	assert_eq!(with["authorization"], "Bearer tenant-secret-value");
-	let without = tools.invoke(&config, json!({}), "key", None).await.unwrap();
 	assert_eq!(without["authorization"], Value::Null);
 	server.abort();
 	let _ = server.await;
@@ -791,7 +1060,13 @@ async fn an_http_tool_names_aidash_as_its_user_agent() {
 		secret: None,
 		secret_owner: Default::default(),
 	};
-	let result = tools.invoke(&config, json!({}), "key", None).await.unwrap();
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools.invoke(outside, &config, json!({}), "key", None).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(result[OUTSIDE_BODY]["user_agent"], crate::USER_AGENT);
 	server.abort();
 	let _ = server.await;
@@ -836,13 +1111,21 @@ async fn an_mcp_tool_authenticates_its_handshake_and_call_with_the_tenant_secret
 		scopes: None,
 		secret_owner: Default::default(),
 	};
-	let result = tools
-		.invoke(
-			&config,
-			json!({"query":"fixture"}),
-			"call-key",
-			Some(&value_secret("tenant-mcp-canary-296")),
-		)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tools
+					.invoke(
+						outside,
+						&config,
+						json!({"query":"fixture"}),
+						"call-key",
+						Some(&value_secret("tenant-mcp-canary-296")),
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(result["content"][0]["text"], "authenticated result");
@@ -1207,13 +1490,21 @@ mod brokered {
 			secret_owner: Default::default(),
 		};
 		let (secret, calls) = brokered(&format!("{base}/v1/forward"), "echo");
-		let result = tools
-			.invoke(
-				&config,
-				json!({"query":"fixture"}),
-				"call-key",
-				Some(&secret),
-			)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(
+							outside,
+							&config,
+							json!({"query":"fixture"}),
+							"call-key",
+							Some(&secret),
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		let result = &result[OUTSIDE_BODY];
@@ -1251,15 +1542,24 @@ mod brokered {
 				secret_owner: Default::default(),
 			};
 			let secret = brokered(&format!("{base}/v1/forward"), "echo").0;
-			let result = tools
-				.invoke(
-					&config,
-					json!({}),
-					"call-key",
-					brokered_call.then_some(&secret),
-				)
-				.await
-				.unwrap();
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tools
+							.invoke(
+								outside,
+								&config,
+								json!({}),
+								"call-key",
+								brokered_call.then_some(&secret),
+							)
+							.await
+					},
+				),
+			)
+			.await
+			.unwrap();
 			assert_eq!(result["error"]["kind"], "http_status");
 			assert_eq!(result["error"]["status"], 418);
 			assert!(result["error"]["body"].as_str().unwrap().contains("echo"));
@@ -1290,9 +1590,17 @@ mod brokered {
 				secret_owner: Default::default(),
 			};
 			let (secret, _) = brokered(&format!("{base}/v1/forward"), "echo");
-			let result = tools
-				.invoke(&config, json!({}), "call-key", Some(&secret))
-				.await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tools
+							.invoke(outside, &config, json!({}), "call-key", Some(&secret))
+							.await
+					},
+				),
+			)
+			.await;
 			match code {
 				"secret_unavailable" | "secret_destination_refused" => {
 					assert!(
@@ -1344,8 +1652,15 @@ mod brokered {
 			secret_owner: Default::default(),
 		};
 		let (secret, _) = brokered(&base, "echo");
-		let result = tools
-			.invoke(&config, json!({}), "call-key", Some(&secret))
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(outside, &config, json!({}), "call-key", Some(&secret))
+						.await
+				},
+			))
 			.await;
 		assert!(
 			matches!(result, Err(Error::BrokerUnavailable { correlation: None })),
@@ -1436,13 +1751,21 @@ mod brokered {
 			secret_owner: Default::default(),
 		};
 		let (secret, _) = brokered(&format!("{base}/v1/forward"), "mcp");
-		let result = tools
-			.invoke(
-				&config,
-				json!({"query":"fixture"}),
-				"call-key",
-				Some(&secret),
-			)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(
+							outside,
+							&config,
+							json!({"query":"fixture"}),
+							"call-key",
+							Some(&secret),
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(result["content"][0]["text"], "through the broker");
@@ -1468,8 +1791,15 @@ mod brokered {
 			secret_owner: Default::default(),
 		};
 		let (secret, _) = brokered(&format!("{base}/v1/forward"), "mcp");
-		let result = tools
-			.invoke(&config, json!({}), "call-key", Some(&secret))
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools
+						.invoke(outside, &config, json!({}), "call-key", Some(&secret))
+						.await
+				},
+			))
 			.await;
 		assert!(
 			matches!(

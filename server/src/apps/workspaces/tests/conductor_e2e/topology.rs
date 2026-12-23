@@ -2264,20 +2264,24 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		.await;
 	assert_eq!(status, 201, "{sibling}");
 	let bn = NodeAddress::parse(sibling["address"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&bn.node,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&bn.node,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	for (peer, app, node) in [

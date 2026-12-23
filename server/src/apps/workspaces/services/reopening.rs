@@ -136,9 +136,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	)
 	.await?;
 	for index in 0..=2 {
-		let mut access = execution::access_for_run(&f.store, &m, true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let mut access = execution::required_access_for_run(&f.store, &m, true).await?;
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}
@@ -328,9 +326,14 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			None,
 		)
 		.await;
-		let response = tokio::time::timeout(
-			timeout,
-			observation.infer(&f.store,&scope,&mut receipt,provider.as_ref(),request),
+		let store = &f.store;
+		let response = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				outside.deadline(timeout).run(
+					observation.infer(outside, store, &scope, &mut receipt, provider.as_ref(), request),
+				)
+				.await
+			}),
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)
@@ -353,43 +356,50 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 				reason: "The Conductor could not read a continuation judgment.".to_owned(),
 			})
 		});
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&f.store.control_pool,
-			&scope,
-			async |tx| {
-				if model_calls::finish_auxiliary(&mut **tx, &receipt, &response).await? {
-					if let Some(verdict) = &judgment {
-						f.store
-							.event_in_executor(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&f.store.control_pool,
+					&scope,
+					async |tx| {
+						if model_calls::finish_auxiliary(&mut **tx, &receipt, &response).await? {
+							if let Some(verdict) = &judgment {
+								f.store
+									.event_in_executor(
+										&mut **tx,
+										Some(thread),
+										"thread.reopen_judged",
+										json!({"message_id": id, "judgment": verdict}),
+									)
+									.await?;
+							}
+							budgets::record_spend(
 								&mut **tx,
-								Some(thread),
-								"thread.reopen_judged",
-								json!({"message_id": id, "judgment": verdict}),
+								run.id,
+								observed.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
+								Utc::now(),
 							)
 							.await?;
+						}
+						crate::apps::execution::models::InferenceUsage::record_subnode_spend(
+							&f.store,
+							&mut **tx,
+							run.id,
+							receipt.id,
+							&aidash_application::model_calls::usage(&response),
+						)
+						.await
 					}
-					budgets::record_spend(
-						&mut **tx,
-						run.id,
-						observed.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
-						Utc::now(),
-					)
-					.await?;
-				}
-				crate::apps::execution::models::InferenceUsage::record_subnode_spend(
-					&f.store,
-					&mut **tx,
-					run.id,
-					receipt.id,
-					&aidash_application::model_calls::usage(&response),
 				)
-				.await
-			}
-		)
+				.await?;
+				if let (Some(attribution), Some(observed)) = (attribution, observed) {
+					attribution.settle(outside, observed).await?;
+				}
+				Ok::<(), crate::Error>(())
+			},
+		))
 		.await?;
-		if let (Some(attribution), Some(observed)) = (attribution, observed) {
-			attribution.settle(observed).await?;
-		}
 	}
 	Ok(())
 }

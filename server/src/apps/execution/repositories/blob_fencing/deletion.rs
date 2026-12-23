@@ -211,6 +211,32 @@ pub(crate) async fn mark_unreferenced(
 	Ok(Collection::Marked(marked))
 }
 
+/// Up to `limit` markers of one Tenant, whoever committed them.
+pub(crate) async fn pending(tx: &mut Transaction, tenant: &str, limit: u64) -> Result<Vec<Marked>> {
+	let rows: Vec<(String, i64, i64)> = native::query_as(
+		&Query::select()
+			.columns(["digest", "deletion_generation", "storage_generation"].map(Alias::new))
+			.from(Alias::new("core_blob_deletions"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.order_by(Alias::new("digest"), Order::Asc)
+			.limit(limit)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "deletion_generation", "storage_generation"])
+	.fetch_all(&mut **tx)
+	.await?;
+	rows.into_iter()
+		.map(|(digest, deletion, generation)| {
+			Ok(Marked {
+				tenant: tenant.to_owned(),
+				digest: digest.parse().map_err(|_| integrity())?,
+				deletion,
+				generation: StorageGeneration::from_column(generation)?,
+			})
+		})
+		.collect()
+}
+
 /// Step 2 with the caller's lent token.
 pub(crate) async fn delete_marked(
 	blobs: &dyn BlobStore,

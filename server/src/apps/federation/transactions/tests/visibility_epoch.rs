@@ -1,6 +1,9 @@
 //! Visibility Epochs and Step Admission (ADR 0153).
 use crate::endpoint::{EndpointFixture, endpoint};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{
+	task_group::{ExpectedVisibilityEpoch, scope_expected_epoch},
+	tenancy::TenancyScope,
+};
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -149,7 +152,9 @@ async fn an_autocommit_statement_under_a_unit_is_checked(#[future] endpoint: End
 	let app = endpoint.await;
 	in_task(async move {
 		let store = &app.runtime.store;
-		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let expected = ExpectedVisibilityEpoch(unit.commit_epoch());
+		let child_store = store.clone();
 		commit_atomic_transaction(&app).await;
 		// Act
 		let refused = store
@@ -157,9 +162,23 @@ async fn an_autocommit_statement_under_a_unit_is_checked(#[future] endpoint: End
 			.connection()
 			.fetch_one("SELECT 1 AS one", vec![])
 			.await;
+		// A child task has no unit of its own, only the epoch its parent expects.
+		let (child, stale) = tokio::spawn(scope_expected_epoch(expected, async move {
+			child_store
+				.pool
+				.connection()
+				.fetch_one("SELECT 1 AS one", vec![])
+				.await
+				.err()
+		}))
+		.await
+		.unwrap();
 		// Assert
 		let error = Error::from(refused.expect_err("the statement ran unchecked"));
 		assert!(matches!(error, Error::StaleInference), "{error:?}");
+		let error = Error::from(child.expect("the child's statement ran unchecked"));
+		assert!(matches!(error, Error::StaleInference), "{error:?}");
+		assert!(stale, "the parent must learn that its child was refused");
 	})
 	.await;
 }

@@ -1,12 +1,14 @@
 //! Journal transactions preserve database-time fences and reservation history independently of HTTP.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::remote::{
 	Operation, Receipt, SourceRead,
 	journal::{Attempt, Record},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait JournalScope: Send {
@@ -55,16 +57,59 @@ pub trait JournalScope: Send {
 	async fn resume_records(&mut self, grant: Uuid, admission: Uuid) -> Result<Vec<Record>>;
 	async fn resume_record(&mut self, record: &Record) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 #[async_trait]
 pub trait JournalRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	async fn bound(&self, id: Uuid) -> Result<Record>;
 	/// Forget the READY receipt stored under `fence`. A receipt that a newer
 	/// attempt stored since is kept.
 	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()>;
 	/// Complete `attempt` with a receipt whose provider work is already paid.
 	/// An adapter whose store can refuse for a moment repeats this same save.
-	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()>;
+	async fn save(
+		&self,
+		outside: &mut OutsideTx,
+		attempt: &Attempt,
+		receipt: &Receipt,
+		corpus_digest: &str,
+	) -> Result<()>;
+}
+
+pub async fn with_journal<'o, T: Send + 'static>(
+	repository: &'o dyn JournalRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn JournalScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("journal scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("journal scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("journal scope lost its value".into()))
 }

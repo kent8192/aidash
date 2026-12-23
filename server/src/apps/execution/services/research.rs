@@ -126,9 +126,15 @@ impl Tool for ResearchTool {
 	fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
 	}
-	async fn invoke(&self, _context: &ToolContext, input: Value, _key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		_context: &ToolContext,
+		input: Value,
+		_key: &str,
+	) -> Result<Value> {
 		let pages = providers().pages(&self.provider)?;
-		aidash_application::research::read(pages.as_ref(), &input)
+		aidash_application::research::read(outside, pages.as_ref(), &input)
 			.await
 			.map_err(Into::into)
 	}

@@ -510,7 +510,7 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 		assert!(error.has_database_code(crate::database::fair_share::POOL_BUSY_CODE));
 	}
 	owners.pop().unwrap().rollback().await.unwrap();
-	pool.atomic_in_cell(&TEST_FIXTURE, async |_tx| {
+	crate::database::native::in_other_cell(pool.atomic(&TEST_FIXTURE, async |_tx| {
 		let error = pool
 			.begin(&TEST_FIXTURE)
 			.await
@@ -518,7 +518,7 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 			.expect("nested checkout");
 		assert!(error.has_database_code("nested_transaction"), "{error:?}");
 		Ok(())
-	})
+	}))
 	.await
 	.unwrap();
 	for owner in owners {

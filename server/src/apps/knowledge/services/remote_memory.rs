@@ -1,10 +1,6 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
 use super::{memory_models::Models, native_memory as memory};
-use crate::apps::knowledge::repositories::{
-	access::Lease,
-	memory_scope::{Phases, Scope},
-	native_memory as repository,
-};
+use crate::apps::knowledge::repositories::{access::Lease, native_memory as repository};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, federation::Federation, store::Store};
 use aidash_domain::{
@@ -420,13 +416,13 @@ pub(crate) async fn stamp(
 	))
 }
 
-/// Recall for a remote Run leaves the database for its embeddings and its
-/// reranker, and delivers each bank against the snapshot it read (ADR
-/// 0224). A bank that changed in between conflicts; the recall then runs
-/// again from new snapshots.
+/// Recall for a remote Run runs Read/Call/Write phases outside any database
+/// transaction across embeddings and reranking (ADR 0234). A bank that changed
+/// in between conflicts; the recall then runs again from new snapshots.
 pub(crate) async fn retrieve(
 	runtime: &Federation,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &memory::SavedLease,
 	receiver: &str,
 	binding: &NativeBinding,
 	operation: &Operation,
@@ -435,30 +431,36 @@ pub(crate) async fn retrieve(
 ) -> Result<NativeContext> {
 	let mut attempt = 1;
 	loop {
-		match retrieve_once(runtime, lease, receiver, binding, operation, cycle, budget).await {
-			Err(Error::Conflict(_))
-				if !lease.is_away() && attempt < memory::MEMORY_READ_ATTEMPTS =>
-			{
-				attempt += 1
-			}
+		match retrieve_once(
+			runtime, outside, saved, receiver, binding, operation, cycle, budget,
+		)
+		.await
+		{
+			Err(Error::Conflict(_)) if attempt < memory::MEMORY_READ_ATTEMPTS => attempt += 1,
 			result => return result,
 		}
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn retrieve_once(
 	runtime: &Federation,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &memory::SavedLease,
 	receiver: &str,
 	binding: &NativeBinding,
 	operation: &Operation,
 	cycle: i32,
 	budget: usize,
 ) -> Result<NativeContext> {
-	stamp(&runtime.store, lease, binding).await?;
+	let thread = binding.participant.bank.thread;
+	saved
+		.scoped(outside, &runtime.store, thread, async |lease| {
+			stamp(&runtime.store, lease, binding).await
+		})
+		.await?;
 	let mut context = NativeContext { banks: vec![] };
 	for declared in &binding.banks {
-		let policy = memory::policy(lease, &declared.bank.tenant, &declared.provider.entry).await?;
 		let placeholder = NativeRecall {
 			bank: declared.bank.clone(),
 			provider: declared.provider.entry.clone(),
@@ -475,37 +477,59 @@ async fn retrieve_once(
 		let available = (budget - overhead).min(declared.max_context_tokens);
 		let recall = if available == 0 {
 			Recall::NoSpace
-		} else if repository::bank_id(lease, &declared.bank, false)
-			.await?
-			.is_none()
-		{
-			Recall::Empty
 		} else {
-			let query = RecallQuery {
-				text: aidash_domain::semantic::remote::bounded_query(
-					&operation.query,
-					policy.bounds.max_input_bytes,
-				)
-				.0,
-				time: None,
-				kinds: vec![],
-				max_tokens: available,
+			let prepared = saved
+				.scoped(outside, &runtime.store, thread, async |lease| {
+					let policy =
+						memory::policy(lease, &declared.bank.tenant, &declared.provider.entry)
+							.await?;
+					if repository::bank_id(lease, &declared.bank, false)
+						.await?
+						.is_none()
+					{
+						return Ok(None);
+					}
+					let query = RecallQuery {
+						text: aidash_domain::semantic::remote::bounded_query(
+							&operation.query,
+							policy.bounds.max_input_bytes,
+						)
+						.0,
+						time: None,
+						kinds: vec![],
+						max_tokens: available,
+					};
+					let digest = aidash_domain::registry::rules::digest(
+						&json!({"operation":operation,"bank":declared.bank,"provider":declared.provider,"query":query}),
+					);
+					let id = memory::request_id(operation.id, &digest)?;
+					let models = Models::resolve(
+						&runtime.store,
+						lease,
+						declared.provider.entry.clone(),
+						declared.bank.clone(),
+						policy.clone(),
+						id,
+						digest,
+						None,
+					)
+					.await?;
+					Ok(Some((policy, query, models)))
+				})
+				.await?;
+			let Some((policy, query, models)) = prepared else {
+				context.banks.push(NativeRecall {
+					recall: Recall::Empty,
+					..placeholder
+				});
+				if serde_json::to_vec(&context)?.len() > budget {
+					return Err(Error::RemoteSemantic(
+						aidash_domain::semantic::Failure::ContextBudget,
+					));
+				}
+				continue;
 			};
-			let digest = aidash_domain::registry::rules::digest(
-				&json!({"operation":operation,"bank":declared.bank,"provider":declared.provider,"query":query}),
-			);
-			let id = memory::request_id(operation.id, &digest)?;
-			let mut models = Models::resolve(
-				&runtime.store,
-				lease,
-				declared.provider.entry.clone(),
-				declared.bank.clone(),
-				policy.clone(),
-				id,
-				digest,
-				None,
-			)
-			.await?;
+			let mut models = models.resolve_origins(outside).await?;
 			// A resume keeps the remote operation ID but opens a new journal
 			// cycle, which renews this Home's memory retry ledger (ADR 0057).
 			models.cycle = cycle;
@@ -522,6 +546,7 @@ async fn retrieve_once(
 			};
 			let rejoin = memory::Rejoin {
 				store: &runtime.store,
+				saved,
 				bank: &declared.bank,
 				provider: &declared.provider.entry,
 				permission: "memory.read",
@@ -529,15 +554,18 @@ async fn retrieve_once(
 				sources: &[],
 				policy: &policy,
 			};
-			let mut scope = Scope {
+			let mut delivered = Vec::new();
+			let mut phases = crate::apps::knowledge::repositories::memory_scope::NativePhases {
 				store: &runtime.store,
-				lease,
 				models: &models,
-				delivered: &mut Vec::new(),
+				open: &rejoin,
+				delivered: &mut delivered,
 				start_keyword_scores: None,
-				phases: Some(Phases::reading(&rejoin)),
+				reopened: false,
 			};
-			engine.recall(&mut scope, &declared.bank, &query).await?
+			engine
+				.recall(outside, &mut phases, &declared.bank, &query)
+				.await?
 		};
 		context.banks.push(NativeRecall {
 			recall,

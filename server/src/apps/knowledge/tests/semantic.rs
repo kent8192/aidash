@@ -1058,16 +1058,20 @@ async fn configure(
 	.await
 	.unwrap();
 	serde_json::to_value(
-		semantic::service::configure(
-			&f.store,
-			&actor,
-			thread,
-			ConfigureIndex {
-				expected_revision: revision,
-				acknowledge_memory_embeddings: false,
-				spec: spec.clone(),
-			},
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			semantic::service::configure(
+				outside,
+				&f.store,
+				&actor,
+				thread,
+				ConfigureIndex {
+					expected_revision: revision,
+					acknowledge_memory_embeddings: false,
+					spec: spec.clone(),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap(),
 	)

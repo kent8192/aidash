@@ -13,11 +13,13 @@ use uuid::Uuid;
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 
-pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
+pub(super) async fn page(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<Vec<Uuid>> {
 	let epoch = DateTime::<Utc>::UNIX_EPOCH;
-	leased_settlement::retry_settlement("engine_job_discovery", super::SETTLE_POLICY, |deadline| {
-		async move {
-			let mut tx = store.pool.begin(&MAINTENANCE).await?;
+	leased_settlement::settle!("engine_job_discovery", super::SETTLE_POLICY, |deadline| {
+		store.pool.scoped_with(outside, &MAINTENANCE, async |tx| {
 			native::query(
 				&Query::insert()
 					.into_table(Alias::new("memory_learning_discovery"))
@@ -40,7 +42,7 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 					)
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *tx)
+			.execute(&mut **tx)
 			.await?;
 			let mut cursor_query = Query::select();
 			cursor_query
@@ -113,7 +115,7 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 					.limit(32)
 					.to_string(PostgresQueryBuilder),
 			)
-			.fetch_all(&mut *tx)
+			.fetch_all(&mut **tx)
 			.await?;
 			let mut update = Query::update();
 			update
@@ -133,14 +135,12 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 					.value(Alias::new("cycle_before"), Utc::now());
 			}
 			native::query(&update.to_string(PostgresQueryBuilder))
-				.execute(&mut *tx)
+				.execute(&mut **tx)
 				.await?;
 			// Advance before processing. A process cut retries these identities next cycle;
 			// it cannot make a failed earliest page an indefinite head-of-line block.
-			tx.commit().await?;
 			rows.into_iter().map(|row| row.try_get("id")).collect()
-		}
+		})
 	})
-	.await
 	.map_err(SettlementError::into_error)
 }

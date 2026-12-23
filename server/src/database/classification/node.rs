@@ -98,7 +98,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"drives" => Node("node"),
 		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_layer_stint_ends" | "execution_task_layer_commands" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
 		"drive_csv_keys" | "drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
-		"drive_job_blobs" => Link("job_id", DriveJob),
+		"drive_job_blobs" | "drive_job_staging" => Link("job_id", DriveJob),
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
 		"drive_passages" | "drive_index_files" | "embedding_attempts" => Shared,
 		"drive_index_builds" | "drive_index_inputs" | "drive_index_parts" => Shared,
@@ -299,8 +299,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_revisions"
 		| "credential_store_keys"
 		| "credential_store_resources"
+		| "retired_secret_names"
 		| "credential_store_versions"
 		| "dashboard_identities"
+		| "identity_restorations"
 		| "dashboard_login_transactions"
 		| "dashboard_logout_tokens"
 		| "dashboard_mappings"
@@ -324,6 +326,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "plan_authorizations"
 		| "plan_connection_hosts"
 		| "plan_connections"
+		| "plan_connection_refresh_claims"
 		| "oauth_clients"
 		| "oauth_dynamic_clients"
 		| "connection_scope_ceilings"

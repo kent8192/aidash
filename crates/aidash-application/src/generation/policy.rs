@@ -28,6 +28,7 @@ fn actor(principal: &Principal) -> &str {
 }
 
 pub async fn set(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationPolicies,
 	tenant: &str,
 	id: &str,
@@ -37,46 +38,51 @@ pub async fn set(
 ) -> Result<Policy> {
 	same_tenant(repository.principal(), tenant)?;
 	let actor = actor(repository.principal()).to_owned();
-	let mut scope = repository
-		.begin(&TenancyScope::tenant(tenant)?, true)
-		.await?;
-	let result = async {
-		if !scope.decide(id, "generation.manage").await? {
-			return Err(Error::Forbidden);
-		}
-		write_in(
-			scope.as_mut(),
-			tenant,
-			id,
-			expected,
-			spec,
-			&actor,
-			validation,
-		)
-		.await
-	}
-	.await;
-	scope.finish_update(result).await
+	let scope = TenancyScope::tenant(tenant)?;
+	crate::ports::generation::policy::in_scope(
+		repository,
+		outside,
+		&scope,
+		true,
+		move |session, _| {
+			Box::pin(async move {
+				if !session.decide(id, "generation.manage").await? {
+					return Err(Error::Forbidden);
+				}
+				write_in(session, tenant, id, expected, spec, &actor, validation).await
+			})
+		},
+	)
+	.await
 }
 
-pub async fn list(repository: &dyn GenerationPolicies, tenant: &str) -> Result<Vec<Policy>> {
+pub async fn list(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn GenerationPolicies,
+	tenant: &str,
+) -> Result<Vec<Policy>> {
 	// Discover IDs before opening the authority read transaction.
 	let ids = repository.ids(tenant).await?;
 	same_tenant(repository.principal(), tenant)?;
-	let mut scope = repository
-		.begin(&TenancyScope::tenant(tenant)?, false)
-		.await?;
-	let result = async {
-		let mut result = vec![];
-		for id in ids {
-			if scope.decide(&id, "generation.read").await? {
-				result.push(scope.load(tenant, &id, false).await?);
-			}
-		}
-		Ok(result)
-	}
-	.await;
-	scope.finish_list(result).await
+	let scope = TenancyScope::tenant(tenant)?;
+	crate::ports::generation::policy::in_scope(
+		repository,
+		outside,
+		&scope,
+		false,
+		move |session, _| {
+			Box::pin(async move {
+				let mut result = vec![];
+				for id in ids {
+					if session.decide(&id, "generation.read").await? {
+						result.push(session.load(tenant, &id, false).await?);
+					}
+				}
+				Ok(result)
+			})
+		},
+	)
+	.await
 }
 
 pub fn validate(

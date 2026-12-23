@@ -211,10 +211,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	timeout(WATCHDOG, async {
 		let mut tool = queue.tool().await;
 		let parent = pid(&mut tool).await;
-		let result = pods::tool_context(&rig.store, &mut tool, &queue.reader)
-			.await
-			.map_err(Error::from);
-		let Err(error) = tool.finish(result).await else {
+		let Err(error) = queue.use_pod(tool, async || {}).await else {
 			panic!("placement skipped a mandatory {row:?} row")
 		};
 		queue.assert_placement_contention(error);
@@ -254,11 +251,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				None
 			);
 		}
-		let mut retry = queue.tool().await;
-		let result = pods::tool_context(&rig.store, &mut retry, &queue.reader)
-			.await
-			.map_err(Error::from);
-		let result = retry.finish(result).await;
+		let result = queue.use_pod(queue.tool().await, async || {}).await;
 		let expected_wait = match row {
 			Required::Checkpoint | Required::SourceLayer => Some("checkpoint"),
 			Required::Eviction => Some("evicted"),
@@ -283,11 +276,11 @@ async fn busy_placement_row_releases_the_whole_attempt(
 					.unwrap();
 				// The Item starts from the copy's Checkpoint Tree.
 				settle_trees(&rig.store).await;
-				let mut next = queue.tool().await;
-				let result = pods::tool_context(&rig.store, &mut next, &queue.reader)
+				let context = queue
+					.use_pod(queue.tool().await, async || {})
 					.await
-					.map_err(Error::from);
-				let context = next.finish(result).await.unwrap().unwrap();
+					.unwrap()
+					.unwrap();
 				assert_eq!(context.runtime.execution_fence().unwrap().task_id, task);
 				assert_eq!(queue.capacity_wait().await, None);
 				let runner = rig.runner.lock().unwrap();
@@ -367,7 +360,13 @@ impl Queue {
 			let Error::OutsideTransaction(work) = error else {
 				return error;
 			};
-			match work.into_work().run(store).await {
+			let work = work.into_work();
+			let done =
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| work.run(outside, store).await,
+				))
+				.await;
+			match done {
 				Ok(done) => placed = Some(done),
 				Err(error) => return error,
 			}

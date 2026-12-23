@@ -223,6 +223,7 @@ impl Executor<'_> {
 
 	pub(super) async fn connection_answer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		waiting: &mut WaitingState,
 		request: Uuid,
@@ -250,12 +251,12 @@ impl Executor<'_> {
 				})
 			}) {
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
 			let pinned = self
 				.environment
-				.reconnect_plugin_tools(run, &pending.resource)
+				.reconnect_plugin_tools(outside, run, &pending.resource)
 				.await;
 			let resumed = visibility.resume().await;
 			if let Some(guard) = guard {

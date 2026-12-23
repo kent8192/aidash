@@ -510,7 +510,13 @@ async fn read_saved(rig: &Rig, layer: &TaskLayer, path: &str) -> crate::Result<s
 			.map_err(crate::Error::from);
 		match access.finish(result).await {
 			Err(crate::Error::OutsideTransaction(work)) if drawn.is_none() => {
-				drawn = Some(work.into_work().run(&rig.store).await?);
+				let work = work.into_work();
+				drawn = Some(
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						work.run(outside, &rig.store).await
+					}))
+					.await?,
+				);
 			}
 			answered => {
 				return answered.map(|source| match source {

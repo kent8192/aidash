@@ -475,8 +475,15 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 403, "{body}");
 	assert_eq!(d.deletions(&tenant, "restored_at IS NULL").await, 1);
 
+	let allows = format!(
+		"SELECT count(*) FROM authorization_decisions WHERE tenant = '{tenant}' AND action = '{}' AND (decision->>'allowed')::boolean",
+		aidash_domain::identity::tenancy::TENANT_DELETE
+	);
+	let before = d.count(&allows).await;
 	let (status, body) = d.restore(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
+	// The check before the external retirement leaves no decision of its own.
+	assert_eq!(d.count(&allows).await, before + 1);
 	assert_eq!(
 		d.deletions(&tenant, "restored_by_kind = 'tenant_administrator'")
 			.await,

@@ -32,45 +32,49 @@ async fn receiver(store: &Store, scope: &TenancyScope, thread: &Thread, agent: &
 		.unwrap();
 	let run = Uuid::new_v4();
 	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
-	let mut tx = store.pool.begin(scope).await.unwrap();
-	crate::database::lock_order::execute_fresh_row(
-		&mut *tx,
-		crate::database::lock_order::LockResource::TaskExecutions,
-		crate::database::lock_order::LockKey::Uuid(run),
-		None,
-		|insert| {
-			insert
-				.columns([
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"pending",
-				])
-				.values_panic([
-					Expr::value(run),
-					Expr::value("acme"),
-					Expr::value(task.id),
-					Expr::value(thread.id),
-					Expr::value(thread.node.as_str()),
-					Expr::value(format!("{}/{}", store.deployment, thread.node)),
-					Expr::value(agent),
-					Expr::value("1"),
-					Expr::value("READY"),
-					Expr::value("ACTIVE"),
-					Expr::value(pending),
-				]);
-		},
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	store
+		.pool
+		.scoped(scope, async move |tx| {
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns([
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"pending",
+						])
+						.values_panic([
+							Expr::value(run),
+							Expr::value("acme"),
+							Expr::value(task.id),
+							Expr::value(thread.id),
+							Expr::value(thread.node.as_str()),
+							Expr::value(format!("{}/{}", store.deployment, thread.node)),
+							Expr::value(agent),
+							Expr::value("1"),
+							Expr::value("READY"),
+							Expr::value("ACTIVE"),
+							Expr::value(pending),
+						]);
+				},
+			)
+			.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
 	run
 }
 

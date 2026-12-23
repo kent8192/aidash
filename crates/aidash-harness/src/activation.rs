@@ -1,11 +1,12 @@
 //! Supervised activation publication, finite worker pulls and database recovery.
 use aidash_application::{
-	Result,
+	OutsideTx, Result, TaskGroup,
 	activation::{self, Publication},
 	ports::activation::*,
 };
 use std::{
 	path::PathBuf,
+	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -277,24 +278,32 @@ impl Runtime {
 		})
 	}
 	/// A separate supervised task: connection/setup deadlines cannot hold worker slots.
-	pub async fn run(self: Arc<Self>, mut stopping: watch::Receiver<bool>) -> Result<()> {
+	pub async fn run(
+		self: Arc<Self>,
+		outside: &mut OutsideTx,
+		mut stopping: watch::Receiver<bool>,
+	) -> Result<()> {
 		let mut backoff = Duration::from_millis(500);
 		let mut state = "recovering";
 		self.mode(state);
 		while !*stopping.borrow() {
-			let setup = async {
-				let mut after = None;
-				loop {
-					after = self.repository.reconcile(after).await?.next;
-					if after.is_none() {
-						break;
+			let repository = self.repository.clone();
+			let connector = self.connector.clone();
+			let Some(result) = race_with_stop(outside, &mut stopping, move |child| {
+				Box::pin(async move {
+					let mut after = None;
+					loop {
+						after = repository.reconcile(child, after).await?.next;
+						if after.is_none() {
+							break;
+						}
 					}
-				}
-				self.connector.connect().await
-			};
-			let result = tokio::select! {
-				result = setup => result,
-				_ = stopped(&mut stopping) => break,
+					connector.connect().await
+				})
+			})
+			.await
+			else {
+				break;
 			};
 			match result {
 				Ok(mut broker) => {
@@ -316,14 +325,13 @@ impl Runtime {
 					let mut position_read = Instant::now();
 					let mut status_after = Instant::now();
 					let mut publish_backoff = Duration::from_millis(500);
-					let mut ticks = tokio::time::interval(Duration::from_millis(250));
-					ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+					let mut next_tick = Instant::now() + Duration::from_millis(250);
 					loop {
-						tokio::select! {
-							biased;
-							_ = stopped(&mut stopping) => break,
-							_ = ticks.tick() => {}
+						let wait = next_tick.saturating_duration_since(Instant::now());
+						if wait_stopped(&mut stopping, wait).await {
+							break;
 						}
+						next_tick = Instant::now() + Duration::from_millis(250);
 						if self.failed.load(Ordering::Acquire)
 							|| broker.disconnected()
 							|| !broker.connected()
@@ -370,8 +378,9 @@ impl Runtime {
 							continue;
 						}
 						match activation::publish(
-							self.repository.as_ref(),
-							broker.as_ref(),
+							outside,
+							Arc::clone(&self.repository),
+							Arc::clone(&broker),
 							position,
 						)
 						.await
@@ -387,7 +396,9 @@ impl Runtime {
 									self.progress.store(true, Ordering::Release);
 								}
 								if observation.elapsed() >= Duration::from_secs(1) {
-									let _ = self.repository.observe().await;
+									if let Err(error) = self.repository.observe(outside).await {
+										outside.continue_after(error)?;
+									}
 									observation = Instant::now();
 								}
 								// Subscription readiness is distinct from observed delivery.
@@ -400,6 +411,7 @@ impl Runtime {
 							Err(aidash_application::Error::TransactionPending) => {}
 							Err(error) => {
 								tracing::warn!(%error, "activation publication failed; durable obligations retained");
+								outside.continue_after(error)?;
 								break;
 							}
 						}
@@ -420,7 +432,9 @@ impl Runtime {
 			// Jitter is included in the five-second cap.
 			let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % 101;
 			let delay = (backoff + Duration::from_millis(jitter)).min(Duration::from_secs(5));
-			tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = stopped(&mut stopping) => break }
+			if wait_stopped(&mut stopping, delay).await {
+				break;
+			}
 			backoff = (backoff * 2).min(Duration::from_millis(4900));
 		}
 		self.broker.send_replace(None);
@@ -448,6 +462,7 @@ impl Runtime {
 	/// admission permit (ADR 0257 §3).
 	pub async fn worker(
 		self: Arc<Self>,
+		outside: &mut OutsideTx,
 		repository: Arc<dyn ActivationRepository>,
 		mut stopping: watch::Receiver<bool>,
 	) -> Result<()> {
@@ -476,19 +491,23 @@ impl Runtime {
 				// Step Admission (ADR 0153): wait, holding nothing, until a step
 				// this slot may claim or recover can get every connection it needs.
 				// The permit is dropped before any idle sleep (ADR 0257 §3).
-				let admitted = tokio::select! {
-					admitted = repository.admit_step() => match admitted {
-						Ok(permit) => permit,
-						Err(error) => {
-							tracing::warn!(%error, "step admission failed");
-							tokio::select! {
-								_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-								_ = stopped(&mut stopping) => break,
-							}
-							continue;
+				let admission = repository.clone();
+				let Some(admitted) = race_with_stop(outside, &mut stopping, move |_child| {
+					Box::pin(async move { admission.admit_step().await })
+				})
+				.await
+				else {
+					break;
+				};
+				let admitted = match admitted {
+					Ok(permit) => permit,
+					Err(error) => {
+						tracing::warn!(%error, "step admission failed");
+						if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+							break;
 						}
-					},
-					_ = stopped(&mut stopping) => break,
+						continue;
+					}
 				};
 				if audit_first && let Some(audit_guard) = self.try_start_audit() {
 					audited_last = true;
@@ -499,7 +518,7 @@ impl Runtime {
 					let result = async {
 						let visibility = repository.visibility().await?;
 						let started = Instant::now();
-						let page = repository.audit_waiting().await?;
+						let page = repository.audit_waiting(outside).await?;
 						let elapsed = started.elapsed();
 						next_page = if page.complete {
 							activation::SAFETY_NET_AUDIT_INTERVAL
@@ -516,7 +535,7 @@ impl Runtime {
 					if let Some((visibility, run, token, elapsed)) = claimed {
 						if let Err(error) = crate::execution::timings::with_lease(
 							elapsed,
-							visibility.advance(run, token),
+							visibility.advance(outside, run, token),
 						)
 						.await
 						{
@@ -530,6 +549,7 @@ impl Runtime {
 					}
 					if let Err(error) = result {
 						tracing::warn!(%error, "activation safety-net audit deferred");
+						outside.continue_after(error)?;
 					}
 					drop(admitted);
 					if *stopping.borrow() {
@@ -543,7 +563,7 @@ impl Runtime {
 						let visibility = repository.visibility().await?;
 						metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
 						let started = Instant::now();
-						let outcome = repository.recover_outcome().await?;
+						let outcome = repository.recover_outcome(outside).await?;
 						let elapsed = started.elapsed();
 						metrics::gauge!("aidash_activation_last_recovery_timestamp_seconds")
 							.set(chrono::Utc::now().timestamp() as f64);
@@ -578,7 +598,7 @@ impl Runtime {
 						guard.finish_claimed();
 						if let Err(error) = crate::execution::timings::with_lease(
 							elapsed,
-							visibility.advance(run, token),
+							visibility.advance(outside, run, token),
 						)
 						.await
 						{
@@ -606,7 +626,8 @@ impl Runtime {
 						});
 						guard.finish_idle_with(delay);
 						if let Err(error) = result {
-							tracing::warn!(%error, "activation recovery deferred");
+							tracing::warn!(%error,"activation recovery deferred");
+							outside.continue_after(error)?;
 						} else if startup {
 							startup = false;
 							tracing::info!(
@@ -638,11 +659,8 @@ impl Runtime {
 					continue;
 				}
 				let sleep = recovery_remaining.min(audit_remaining);
-				tokio::select! {
-					_ = &mut notified => {},
-					_ = tokio::time::sleep(sleep) => {},
-					_ = broker_rx.changed() => {},
-					_ = stopped(&mut stopping) => break,
+				if wait_for_wake(notified, &mut broker_rx, &mut stopping, sleep).await {
+					break;
 				}
 				continue;
 			};
@@ -652,9 +670,8 @@ impl Runtime {
 				.as_ref()
 				.is_some_and(|path| path.exists())
 			{
-				tokio::select! {
-					_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-					_ = stopped(&mut stopping) => break,
+				if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+					break;
 				}
 				continue;
 			}
@@ -695,32 +712,38 @@ impl Runtime {
 						.as_ref()
 						.is_some_and(|p| p.exists())
 					{
-						tokio::select! {
-							_ = tokio::time::sleep(Duration::from_millis(25)) => {},
-							_ = stopped(&mut stopping) => return Ok(()),
+						if wait_stopped(&mut stopping, Duration::from_millis(25)).await {
+							return Ok(());
 						}
 					}
 					if *stopping.borrow() || broker.disconnected() {
 						continue;
 					}
-					let admitted = tokio::select! {
-						admitted = repository.admit_step() => match admitted {
-							Ok(permit) => permit,
-							Err(error) => {
-								tracing::warn!(%error, "step admission failed");
-								let _ = tokio::time::timeout(Duration::from_secs(1), message.defer()).await;
-								tokio::select! {
-									_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-									_ = stopped(&mut stopping) => break,
-								}
-								continue;
+					let admission = repository.clone();
+					let Some(admitted) = race_with_stop(outside, &mut stopping, move |_child| {
+						Box::pin(async move { admission.admit_step().await })
+					})
+					.await
+					else {
+						break;
+					};
+					let admitted = match admitted {
+						Ok(permit) => permit,
+						Err(error) => {
+							tracing::warn!(%error, "step admission failed");
+							let _ =
+								tokio::time::timeout(Duration::from_secs(1), message.defer()).await;
+							if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+								break;
 							}
-						},
-						_ = stopped(&mut stopping) => break,
+							continue;
+						}
 					};
 					stage = "receive";
 					attempted = true;
-					let received = self.receive(repository.as_ref(), message.as_ref()).await;
+					let received = self
+						.receive(outside, repository.as_ref(), message.as_ref())
+						.await;
 					drop(admitted);
 					received
 				}
@@ -737,25 +760,24 @@ impl Runtime {
 						let wait = recovery_remaining
 							.min(audit_remaining)
 							.min(Duration::from_millis(25));
-						tokio::select! {
-							_ = &mut notified => {},
-							_ = tokio::time::sleep(wait) => {},
-							_ = broker_rx.changed() => {},
-							_ = stopped(&mut stopping) => break,
+						if wait_for_wake(notified, &mut broker_rx, &mut stopping, wait).await {
+							break;
 						}
 					}
 					Ok(())
 				}
 				Err(error) => Err(error),
 			};
+			if !outside.is_usable() {
+				return result;
+			}
 			match result {
 				Err(aidash_application::Error::ActivationObligationBusy) => {
 					// receive() already deferred the message. The repository
 					// groups these refusals by obligation, independently of Runs.
 					contention = Contention::default();
-					tokio::select! {
-						_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-						_ = stopped(&mut stopping) => break,
+					if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+						break;
 					}
 				}
 				Err(aidash_application::Error::RunLockContended) => {
@@ -767,22 +789,20 @@ impl Runtime {
 							"activation delivery continues to encounter busy Runs"
 						);
 					}
-					tokio::select! {
-						_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-						_ = stopped(&mut stopping) => break,
+					if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+						break;
 					}
 				}
 				Err(error) => {
 					contention = Contention::default();
 					metrics::counter!("aidash_activation_delivery_deferred_total", "stage" => stage).increment(1);
 					if !error.is_external() || self.first_failure(&broker) {
-						tracing::warn!(%error, stage, "activation delivery deferred");
+						tracing::warn!(%error, stage,"activation delivery deferred");
 					} else {
 						tracing::debug!(%error, stage, "activation delivery deferred on failed or retired connection");
 					}
-					tokio::select! {
-						_ = tokio::time::sleep(Duration::from_millis(100)) => {},
-						_ = stopped(&mut stopping) => break,
+					if wait_stopped(&mut stopping, Duration::from_millis(100)).await {
+						break;
 					}
 				}
 				Ok(()) if attempted => contention.clear(),
@@ -793,12 +813,13 @@ impl Runtime {
 	}
 	async fn receive(
 		&self,
+		outside: &mut OutsideTx,
 		repository: &dyn ActivationRepository,
 		message: &dyn ActivationDelivery,
 	) -> Result<()> {
 		let started = Instant::now();
 		let mut elapsed = Duration::ZERO;
-		let disposition = activation::receive(repository, message, || {
+		let disposition = activation::receive(outside, repository, message, || {
 			elapsed = started.elapsed();
 			self.progress.store(true, Ordering::Release)
 		})
@@ -816,7 +837,11 @@ impl Runtime {
 			{
 				tokio::time::sleep(Duration::from_millis(25)).await;
 			}
-			crate::execution::timings::with_lease(elapsed, visibility.advance(*run, token)).await?;
+			crate::execution::timings::with_lease(
+				elapsed,
+				visibility.advance(outside, *run, token),
+			)
+			.await?;
 		}
 		Ok(())
 	}
@@ -894,6 +919,79 @@ async fn stopped(receiver: &mut watch::Receiver<bool>) {
 			return;
 		}
 	}
+}
+
+async fn wait_stopped(receiver: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+	if *receiver.borrow_and_update() {
+		return true;
+	}
+	if duration.is_zero() {
+		return false;
+	}
+	tokio::time::timeout(duration, stopped(receiver))
+		.await
+		.is_ok()
+}
+
+/// Wait for a wake, a changed broker connection or `limit`, whichever is first.
+/// `true` once the worker has to stop.
+async fn wait_for_wake<Broker>(
+	notified: Pin<&mut tokio::sync::futures::Notified<'_>>,
+	broker: &mut watch::Receiver<Broker>,
+	stopping: &mut watch::Receiver<bool>,
+	limit: Duration,
+) -> bool {
+	tokio::select! {
+		_ = stopped(stopping) => true,
+		_ = notified => false,
+		_ = broker.changed() => false,
+		_ = tokio::time::sleep(limit) => false,
+	}
+}
+
+async fn race_with_stop<T>(
+	outside: &mut OutsideTx,
+	stopping: &mut watch::Receiver<bool>,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Option<T>
+where
+	T: Send + 'static,
+{
+	if *stopping.borrow_and_update() {
+		return None;
+	}
+	let mut stop = stopping.clone();
+	let mut group = TaskGroup::new();
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.expect("activation race_with_stop requires a registered DrainSupervisor");
+	use aidash_application::task_group::ChildContext;
+	if group
+		.try_spawn_root_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			move |child| Box::pin(async move { Some(work(child).await) }),
+		)
+		.is_err()
+		|| group
+			.try_spawn_with_context(
+				outside,
+				ChildContext::new().abort_under(supervisor),
+				async move {
+					stopped(&mut stop).await;
+					None
+				},
+			)
+			.is_err()
+	{
+		group.abort_and_join().await;
+		return None;
+	}
+	group
+		.join_first_unless_draining()
+		.await
+		.and_then(|output| output.value)
 }
 #[cfg(test)]
 mod tests;

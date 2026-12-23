@@ -1,7 +1,7 @@
 use super::proto::{
 	CreateDesktopSessionRequest, RestoreIdentityRequest, RevokeAllSessionsRequest,
 	ValidateInteractiveRequest, ValidateOriginRequest, ValidityResponse,
-	authentication_validity_client::AuthenticationValidityClient,
+	WithdrawRestorationRequest, authentication_validity_client::AuthenticationValidityClient,
 	session_revocation_client::SessionRevocationClient,
 	source_lifecycle_client::SourceLifecycleClient,
 };
@@ -103,11 +103,19 @@ impl Client {
 		}
 		Uuid::parse_str(&response.product_session_id).map_err(|_| Error::Forbidden)
 	}
-	pub async fn restore_identity(&self, source: Uuid, audit_reason: String) -> Result<()> {
+	/// Enables a source again. `restoration` names this call, so that
+	/// [`Self::withdraw_restoration`] can undo or prevent exactly it.
+	pub async fn restore_identity(
+		&self,
+		source: Uuid,
+		restoration: Uuid,
+		audit_reason: String,
+	) -> Result<()> {
 		let result = SourceLifecycleClient::new(self.channel.clone())
 			.restore_identity(RestoreIdentityRequest {
 				external_identity_id: source.to_string(),
 				audit_reason,
+				restoration_id: restoration.to_string(),
 			})
 			.await
 			.map_err(rpc_error)?
@@ -116,6 +124,28 @@ impl Client {
 			Ok(())
 		} else {
 			Err(Error::Forbidden)
+		}
+	}
+	/// Disables a source again if `restoration` is what enabled it.
+	pub async fn withdraw_restoration(
+		&self,
+		source: Uuid,
+		restoration: Uuid,
+		audit_reason: String,
+	) -> Result<()> {
+		let result = SourceLifecycleClient::new(self.channel.clone())
+			.withdraw_restoration(WithdrawRestorationRequest {
+				external_identity_id: source.to_string(),
+				restoration_id: restoration.to_string(),
+				audit_reason,
+			})
+			.await
+			.map_err(rpc_error)?
+			.into_inner();
+		if result.completed {
+			Ok(())
+		} else {
+			Err(Error::IdentityStatusUnavailable)
 		}
 	}
 	/// Explicit cross-product logout is distinct from a product-local cookie

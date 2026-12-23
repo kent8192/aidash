@@ -2034,9 +2034,12 @@ async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: Da
 
 	for archived in [false, true] {
 		if archived {
-			crate::apps::workspaces::services::thread_retention::sweep(&env.store)
-				.await
-				.unwrap();
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				crate::apps::workspaces::services::thread_retention::sweep(outside, &env.store)
+					.await
+			}))
+			.await
+			.unwrap();
 		}
 		let report = report_matching_board(&env, &env.alice).await;
 		assert_eq!(report.kanban_columns.ended, 1);

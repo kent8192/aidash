@@ -850,14 +850,18 @@ impl ConsumerReader for Scripted<'_> {
 }
 
 async fn waive(card: &PilotCard, epoch: u64) -> Result<WorkQueueSummary> {
-	decide_as_person(
-		&card.federation,
-		Actor::Subject(card.env.alice.clone()),
-		card.thread,
-		QUEUE,
-		epoch,
-		&Decision::parse("waive", "The person read the page").unwrap(),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		decide_as_person(
+			outside,
+			&card.federation,
+			Actor::Subject(card.env.alice.clone()),
+			card.thread,
+			QUEUE,
+			epoch,
+			&Decision::parse("waive", "The person read the page").unwrap(),
+		)
+		.await
+	}))
 	.await
 }
 
@@ -2148,14 +2152,18 @@ fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
 				.await,
 			1
 		);
-		decide_as_person(
-			&card.federation,
-			Actor::Subject(card.env.alice.clone()),
-			card.thread,
-			QUEUE,
-			epoch,
-			&Decision::parse("retry", "The scanner is repaired").unwrap(),
-		)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			decide_as_person(
+				outside,
+				&card.federation,
+				Actor::Subject(card.env.alice.clone()),
+				card.thread,
+				QUEUE,
+				epoch,
+				&Decision::parse("retry", "The scanner is repaired").unwrap(),
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 		let gate = card.gate().await;

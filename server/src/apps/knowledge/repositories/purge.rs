@@ -94,7 +94,10 @@ pub(crate) async fn history(
 	Ok(())
 }
 
-pub(crate) async fn sweep(store: &Store) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	let rows = native::query(
 		&Query::select()
 			.columns(["unit_id", "bank_id", "attempts"].map(Alias::new))
@@ -115,122 +118,127 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		let attempts: i32 = row.try_get("attempts")?;
 		let mut max_retries = None;
 		let bank: uuid::Uuid = row.try_get("bank_id")?;
-		let mut lease =
-			Lease::deployment(store, DeploymentScopeReason::SemanticMaintenance).await?;
-		let result = async {
-			let thread: uuid::Uuid = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("thread_id"))
-					.from(Alias::new("memory_banks"))
-					.and_where(Expr::col("id").eq(Expr::value(bank)))
-					.and_where(crate::database::scope::in_deployment(
-						"home",
-						store.deployment.as_str(),
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **lease.tx())
-			.await?
-			.ok_or(Error::Forbidden)?;
-			repository::lock_thread(&mut lease, thread, true).await?;
-			// The bank settings (2650) and the bank (2660), then every Unit and
-			// gate this purge writes (2800 to 2865), then its job (2980).
-			repository::claim_bank_by_id(&mut lease, bank).await?;
-			let settings = super::bank_settings::get_by_id(&mut lease, bank)
+		let result = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::SemanticMaintenance,
+			async |lease| {
+				let thread: uuid::Uuid = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("memory_banks"))
+						.and_where(Expr::col("id").eq(Expr::value(bank)))
+						.and_where(crate::database::scope::in_deployment(
+							"home",
+							store.deployment.as_str(),
+						))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **lease.tx())
 				.await?
 				.ok_or(Error::Forbidden)?;
-			let unit = units::load(&mut lease, id, true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			// A person's deletion copied the quote into marks and notices.
-			let copies = super::deletion_marks::hold_copies(&mut lease, id).await?;
-			let mut job_query = Query::select();
-			job_query
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_purge_jobs"))
-				.and_where(Expr::col("unit_id").eq(Expr::value(id)));
-			let job = crate::database::lock_order::query_one(
-				lease.tx().as_mut(),
-				crate::database::lock_order::LockResource::MemoryPurgeJobs,
-				vec![crate::database::lock_order::LockKey::Uuid(id)],
-				crate::database::lock_order::LockMode::Update,
-				None,
-				job_query,
-			)
-			.await?;
-			if job.try_get::<String>("state")? != "pending"
-				|| job.try_get::<i32>("attempts")? != attempts
-			{
-				return Ok(false);
-			}
-			if !unit.deleted || job.try_get::<i64>("revision")? != unit.revision {
-				return Err(Error::Conflict("purge deletion fence changed".into()));
-			}
-			let policy = crate::semantic::native_memory::policy(
-				&mut lease,
-				&unit.bank.tenant,
-				&settings.provider,
-			)
-			.await?;
-			max_retries = Some(policy.bounds.max_retries);
-			super::deletion_marks::redact(&mut lease, id, copies).await?;
-			native::query(
-				&Query::delete()
-					.from_table(Alias::new("memory_unit_retention"))
-					.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
-			let affected_banks =
-				dependencies::erase(&mut lease, &unit, bank, &policy.bounds).await?;
-			// A model result can quote several units. Clearing the bank's result
-			// bodies avoids claiming substring matching proves complete erasure.
-			let operations = Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("memory_model_operations"))
-				.and_where(Expr::col("bank_id").is_in(affected_banks.into_iter().map(Expr::value)))
-				.to_owned();
-			native::query(
-				&Query::update()
-					.table(Alias::new("memory_model_attempts"))
-					.value_expr(Alias::new("output"), Expr::value(None::<serde_json::Value>))
-					.value_expr(Alias::new("state"), Expr::value("purged"))
-					.and_where(Expr::col("operation_id").in_subquery(operations))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
-			// Existing cleanup rows enumerate every physical vector generation.
-			let points = Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("semantic_points"))
-				.and_where(Expr::col("entry_id").eq(Expr::value(id)))
-				.to_owned();
-			native::query(
-				&Query::delete()
-					.from_table(Alias::new("semantic_vectors"))
-					.and_where(Expr::col("id").in_subquery(points))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
-			native::query(
-				&Query::update()
-					.table(Alias::new("memory_purge_jobs"))
-					.value_expr(Alias::new("state"), Expr::value("purged"))
-					.value(Alias::new("attempts"), attempts.saturating_add(1))
-					.value(Alias::new("last_error"), None::<String>)
-					.value_expr(Alias::new("updated_at"), Expr::value(Utc::now()))
-					.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
-			Ok(true)
-		}
+				repository::lock_thread(lease, thread, true).await?;
+				// The bank settings (2650) and the bank (2660), then every Unit and
+				// gate this purge writes (2800 to 2865), then its job (2980).
+				repository::claim_bank_by_id(lease, bank).await?;
+				let settings = super::bank_settings::get_by_id(lease, bank)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let unit = units::load(lease, id, true)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				// A person's deletion copied the quote into marks and notices.
+				let copies = super::deletion_marks::hold_copies(lease, id).await?;
+				let mut job_query = Query::select();
+				job_query
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("memory_purge_jobs"))
+					.and_where(Expr::col("unit_id").eq(Expr::value(id)));
+				let job = crate::database::lock_order::query_one(
+					lease.tx().as_mut(),
+					crate::database::lock_order::LockResource::MemoryPurgeJobs,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					job_query,
+				)
+				.await?;
+				if job.try_get::<String>("state")? != "pending"
+					|| job.try_get::<i32>("attempts")? != attempts
+				{
+					return Ok(false);
+				}
+				if !unit.deleted || job.try_get::<i64>("revision")? != unit.revision {
+					return Err(Error::Conflict("purge deletion fence changed".into()));
+				}
+				let policy = crate::semantic::native_memory::policy(
+					lease,
+					&unit.bank.tenant,
+					&settings.provider,
+				)
+				.await?;
+				max_retries = Some(policy.bounds.max_retries);
+				super::deletion_marks::redact(lease, id, copies).await?;
+				native::query(
+					&Query::delete()
+						.from_table(Alias::new("memory_unit_retention"))
+						.and_where(Expr::col("unit_id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **lease.tx())
+				.await?;
+				let affected_banks =
+					dependencies::erase(lease, &unit, bank, &policy.bounds).await?;
+				// A model result can quote several units. Clearing the bank's result
+				// bodies avoids claiming substring matching proves complete erasure.
+				let operations = Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_model_operations"))
+					.and_where(
+						Expr::col("bank_id").is_in(affected_banks.into_iter().map(Expr::value)),
+					)
+					.to_owned();
+				native::query(
+					&Query::update()
+						.table(Alias::new("memory_model_attempts"))
+						.value_expr(Alias::new("output"), Expr::value(None::<serde_json::Value>))
+						.value_expr(Alias::new("state"), Expr::value("purged"))
+						.and_where(Expr::col("operation_id").in_subquery(operations))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **lease.tx())
+				.await?;
+				// Existing cleanup rows enumerate every physical vector generation.
+				let points = Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("semantic_points"))
+					.and_where(Expr::col("entry_id").eq(Expr::value(id)))
+					.to_owned();
+				native::query(
+					&Query::delete()
+						.from_table(Alias::new("semantic_vectors"))
+						.and_where(Expr::col("id").in_subquery(points))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **lease.tx())
+				.await?;
+				native::query(
+					&Query::update()
+						.table(Alias::new("memory_purge_jobs"))
+						.value_expr(Alias::new("state"), Expr::value("purged"))
+						.value(Alias::new("attempts"), attempts.saturating_add(1))
+						.value(Alias::new("last_error"), None::<String>)
+						.value_expr(Alias::new("updated_at"), Expr::value(Utc::now()))
+						.and_where(Expr::col("unit_id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **lease.tx())
+				.await?;
+				Ok(true)
+			},
+		)
 		.await;
-		match lease.finish(result).await {
+		match result {
 			Ok(true) => completed += 1,
 			Ok(false) => {}
 			Err(error) => {
@@ -253,26 +261,31 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 				} else {
 					"failed"
 				};
-				let mut tx = store.pool.begin(&MAINTENANCE).await?;
-				native::query(
-					&Query::update()
-						.table(Alias::new("memory_purge_jobs"))
-						.value(Alias::new("attempts"), attempt)
-						.value(Alias::new("state"), state)
-						.value(Alias::new("last_error"), code)
-						.value(Alias::new("updated_at"), Utc::now())
-						.value(
-							Alias::new("next_attempt"),
-							Utc::now() + Duration::seconds(30),
+				outside.continue_after(error)?;
+				store
+					.pool
+					.scoped_with(outside, &MAINTENANCE, async |tx| {
+						native::query(
+							&Query::update()
+								.table(Alias::new("memory_purge_jobs"))
+								.value(Alias::new("attempts"), attempt)
+								.value(Alias::new("state"), state)
+								.value(Alias::new("last_error"), code)
+								.value(Alias::new("updated_at"), Utc::now())
+								.value(
+									Alias::new("next_attempt"),
+									Utc::now() + Duration::seconds(30),
+								)
+								.and_where(Expr::col("unit_id").eq(Expr::value(id)))
+								.and_where(Expr::col("state").eq("pending"))
+								.and_where(Expr::col("attempts").eq(attempts))
+								.to_string(PostgresQueryBuilder),
 						)
-						.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-						.and_where(Expr::col("state").eq("pending"))
-						.and_where(Expr::col("attempts").eq(attempts))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?;
-				tx.commit().await?;
+						.execute(&mut **tx)
+						.await?;
+						Ok(())
+					})
+					.await?;
 			}
 		}
 	}

@@ -25,7 +25,7 @@ use uuid::Uuid;
 /// Check for a replay under the same lock for every upload path. A
 /// cross-Cell claim may already be visible while the Node is committing.
 pub(crate) async fn lock_attachment_key(
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	uploader: &str,
 	key: Uuid,
@@ -55,9 +55,9 @@ pub(crate) async fn lock_attachment_key(
 	Ok(existing.is_some())
 }
 
-pub(crate) struct NativeChannels<'a> {
+pub(crate) struct NativeChannels<'a, 'l> {
 	pub(crate) store: &'a Store,
-	pub(crate) lease: &'a mut Lease,
+	pub(crate) lease: &'a mut Lease<'l>,
 	pub(crate) federation: Option<&'a crate::federation::Federation>,
 	pub(crate) run_id: Option<Uuid>,
 	pub(crate) remote_post: Option<crate::store::RemotePost<'a>>,
@@ -126,7 +126,7 @@ impl crate::database::Record for HistoryRecord {
 	}
 }
 #[async_trait]
-impl AttachmentObjects for NativeChannels<'_> {
+impl AttachmentObjects for NativeChannels<'_, '_> {
 	async fn put_object(&mut self, bytes: &[u8], sha256: &str) -> Result<Uuid> {
 		let (id, actual) = self
 			.store
@@ -144,7 +144,7 @@ impl AttachmentObjects for NativeChannels<'_> {
 			.map_err(Into::into)
 	}
 }
-impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_> {
+impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_, '_> {
 	fn begin_row(&mut self) {
 		self.lease.access_mut().begin_row();
 	}
@@ -156,7 +156,7 @@ impl aidash_application::ports::authorization::visibility::RowOutcome for Native
 	}
 }
 #[async_trait]
-impl ChannelScope for NativeChannels<'_> {
+impl ChannelScope for NativeChannels<'_, '_> {
 	fn sender(&self) -> String {
 		self.agent.clone().unwrap_or_else(|| self.lease.sender())
 	}
@@ -770,7 +770,7 @@ impl ChannelScope for NativeChannels<'_> {
 
 /// The most recently started Root Task with an execution in this Thread.
 pub(crate) async fn root_execution(
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 ) -> crate::Result<Option<(aidash_domain::Run, aidash_domain::Task)>> {
 	root_execution_in(lease.access_mut(), thread).await

@@ -1030,20 +1030,24 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name =
 		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: scenario.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&sibling_name,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: scenario.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&sibling_name,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, registered) = common::post(
@@ -1762,9 +1766,11 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(scenario.card().await["can_write"], false);
 	let before = scenario.requests.lock().unwrap().len();
 	let (status, msg) = common::post(
@@ -4443,7 +4449,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		.run(&TEST_FIXTURE, member)
 		.await
 		.unwrap();
-	let duty = aidash_server::apps::workspaces::services::duties::agent_tool(
+	let duty = common::duty_tools::agent_tool(
 		&scenario.runtime,
 		&worker,
 		"receipt-duty",
@@ -4915,9 +4921,15 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(&scenario.runtime.store)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(
+			outside,
+			&scenario.runtime.store,
+		)
 		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 	let mut tx = scenario
 		.runtime
 		.store

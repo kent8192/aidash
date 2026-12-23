@@ -563,7 +563,7 @@ impl Access {
 			subject: self.identity.subject.clone(),
 			subjects: self.subjects.clone(),
 			credential: self.identity.credential_id,
-			epoch: self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch()),
+			epoch: self.tx.lock_epoch(),
 			runs: BTreeMap::new(),
 			tasks: BTreeMap::new(),
 			messages: BTreeMap::new(),
@@ -589,7 +589,7 @@ impl Access {
 
 	pub(crate) fn plan_sources(&mut self) -> Option<&mut PlanSources> {
 		let rows = self.read_lookups.plan.as_ref()?;
-		if rows.epoch != self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch())
+		if rows.epoch != self.tx.lock_epoch()
 			|| rows.tenant != self.identity.tenant
 			|| rows.deployment != self.node_id
 			|| rows.node != self.node
@@ -609,7 +609,7 @@ impl Access {
 	fn current_state_rows(&mut self) -> Option<&StateRows> {
 		self.read_lookups.state.as_ref()?;
 		let authority = self.authority_context();
-		let epoch = self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch());
+		let epoch = self.tx.lock_epoch();
 		if self
 			.read_lookups
 			.state
@@ -785,7 +785,7 @@ impl Access {
 	pub(crate) fn begin_state_registry_preload(&mut self) {
 		self.read_lookups.state = Some(StateRows {
 			authority: self.authority_context(),
-			epoch: self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch()),
+			epoch: self.tx.lock_epoch(),
 			tasks: BTreeMap::new(),
 			source_tasks: Loaded::default(),
 			source_messages: Loaded::default(),
@@ -1689,7 +1689,7 @@ impl Access {
 		}
 		let mut rows = StateRows {
 			authority: self.authority_context(),
-			epoch: self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch()),
+			epoch: self.tx.lock_epoch(),
 			tasks: BTreeMap::new(),
 			source_tasks: Loaded::default(),
 			source_messages: Loaded::default(),
@@ -1808,7 +1808,7 @@ impl Access {
 	}
 
 	fn walk_sources(&mut self) -> &mut WalkSources {
-		let epoch = self.tx.transaction.as_ref().map_or(0, |tx| tx.lock_epoch());
+		let epoch = self.tx.lock_epoch();
 		let rows = &mut self.read_lookups.sources;
 		if rows.epoch != epoch || rows.tenant != self.identity.tenant {
 			*rows = WalkSources {

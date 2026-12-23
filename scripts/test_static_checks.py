@@ -2074,6 +2074,12 @@ class OutsideTxRootsTests(unittest.TestCase):
             "    OutsideTx::with_root(require_closed, work).await\n"
             "}\n",
         )
+        tree.write(
+            "enterprise/crates/aidash-broker/src/lib.rs",
+            "pub(crate) async fn broker_root<T>(work: T) {\n"
+            "    aidash_application::OutsideTx::with_root(no_database, work).await\n"
+            "}\n",
+        )
         tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
         return tree
 
@@ -2091,7 +2097,10 @@ class OutsideTxRootsTests(unittest.TestCase):
             "use crate::database::run_root;\n"
             "async fn check() { run_root(async |_| {}).await; }\n",
         )
-        self.assertEqual(static_checks.check_outside_tx_roots(tree.root), [])
+        self.assertEqual(
+            static_checks.check_outside_tx_roots(tree.root, run_root_sites={}),
+            [],
+        )
 
     def test_second_loan_inside_transaction_closure_is_rejected(self):
         tree = self.base_tree()
@@ -2233,6 +2242,9 @@ class TaskIsolationTests(unittest.TestCase):
             "  let _ = pool.begin_serializable(&scope).await;\n"
             "  let _ = pool.connection().begin().await;\n"
             "  let _ = Access::begin().await;\n"
+            "  task_group::try_spawn_detached_root(check, &supervisor, work);\n"
+            "  try_spawn_independent(CleanupOwner::None, None, work);\n"
+            "  try_spawn_detached(&supervisor, work);\n"
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist={})
@@ -2262,6 +2274,9 @@ class TaskIsolationTests(unittest.TestCase):
             "forbidden raw-spawn (jobs.spawn()",
             "enterprise/server/src/bad_root_and_tx.rs:3: forbidden outside-tx-root",
             "enterprise/server/src/bad_root_and_tx.rs:4: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:9: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:10: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:11: forbidden independent-root",
             "forbidden tx-owner (pool.begin()",
             "forbidden tx-owner (pool.begin_serializable()",
             "forbidden tx-owner (.connection().begin()",
@@ -2596,6 +2611,219 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
         self.assertIn("server/src/e.rs: missing site", joined)
 
+
+class DriveIndexSingleSendTests(unittest.TestCase):
+    def test_accepts_sole_approved_callers_and_ignores_comments(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn with_drive_personal_index_send() { drive_index::with_single_send(work).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "// with_single_send should not count in comments\n"
+            "pub async fn send() { with_drive_personal_index_send(&access, work).await }\n",
+        )
+        self.assertEqual(static_checks.check_drive_index_single_send_sole_callers(tree.root), [])
+
+    def test_rejects_extra_or_foreign_callers(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn a() { with_single_send(w).await }\n"
+            "pub async fn b() { with_single_send(w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "pub async fn send() { with_drive_personal_index_send(&a, w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/other.rs",
+            "pub async fn leak() { with_single_send(w).await; with_drive_personal_index_send(&a, w).await }\n",
+        )
+        errors = static_checks.check_drive_index_single_send_sole_callers(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("server/src/apps/other.rs: with_single_send is restricted", joined)
+        self.assertIn("server/src/apps/other.rs: with_drive_personal_index_send is restricted", joined)
+        self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
+
+
+class OutsideDeadlineTests(unittest.TestCase):
+    def test_rejects_an_outer_timeout_around_the_callers_transaction_token(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/knowledge/services/models.rs",
+            "async fn a() { timeout(limit, provider.embed(outside, text)).await; }\n"
+            "async fn b() { tokio::time::timeout(limit, call(&mut child_outside)).await; }\n"
+            "async fn c() { outside.deadline(limit).run(provider.embed(outside, text)).await; }\n"
+            "async fn d() { timeout(limit, run_owner(run_root(async |outside| work(outside).await))).await; }\n"
+            "async fn e() { timeout(limit, client.send()).await; let outside = 1; }\n"
+            "#[cfg(test)]\nmod tests { async fn f() { timeout(limit, work(outside)).await; } }\n",
+        )
+        errors = static_checks.check_outside_deadlines(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/knowledge/services/models.rs:1",
+            "server/src/apps/knowledge/services/models.rs:2",
+        ])
+
+
+class NoAccessSuspendTests(unittest.TestCase):
+    def test_allows_non_access_suspend_comments_and_tests(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Transaction }\n"
+            "// fn suspend(&mut self) is removed\n"
+            "#[cfg(test)]\nmod tests { fn suspend() {} }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn release(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn replace_remote_authority(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-harness/src/agent.rs",
+            "async fn run() { visibility.suspend().await; run.suspend(x); accounts.suspend(a).await; }\n",
+        )
+        self.assertEqual(static_checks.check_no_access_suspend(tree.root), [])
+
+    def test_rejects_reintroduced_access_suspend_and_optional_tx(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Option<Transaction> }\n"
+            "impl Access { pub async fn suspend(&mut self) {} }\n"
+            "fn err() { let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/semantic/run_context.rs",
+            "pub trait RunSemanticRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution/admission.rs",
+            "pub trait InferenceAdmissionRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn suspend(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/other.rs",
+            "async fn f() { Access::suspend(x); NativeAccess::suspend(x); guard.suspend().await; outer.suspend().await; let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        errors = static_checks.check_no_access_suspend(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("fn suspend must not return to access.rs", joined)
+        self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+        self.assertIn("access.rs:3: suspended Access error must not return", joined)
+        self.assertIn("tools.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("run_context.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("admission.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("execution.rs:1: ExecutionAuthority must use release, not suspend", joined)
+        self.assertNotIn("execution.rs:2:", joined)
+        self.assertIn("Access::suspend", joined)
+        self.assertIn("NativeAccess::suspend", joined)
+        self.assertIn("guard.suspend(", joined)
+        self.assertIn("outer.suspend(", joined)
+        self.assertIn("other.rs:1: suspended Access error must not return", joined)
+
+    def test_rejects_qualified_option_and_generic_suspend(self):
+        for option in ("std::option::Option", "::core::option::Option"):
+            tree = Tree()
+            tree.write(
+                "server/src/apps/identity/services/access.rs",
+                f"pub struct AccessTransaction {{ transaction: {option}<Transaction> }}\n"
+                "impl Access { fn suspend<'a>(&'a mut self) {} }\n",
+            )
+            joined = "\n".join(static_checks.check_no_access_suspend(tree.root))
+            self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+            self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
+
+
+class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_only_the_worker_authority_lends_its_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
+        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        self.assertEqual(static_checks.check_lent_lease(tree.root), [])
+        tree.write("server/src/apps/demo/service.rs", lend)
+        errors = static_checks.check_lent_lease(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("server/src/apps/demo/service.rs:1:"))
+
+    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/demo/urls.rs",
+            "pub fn url_patterns() -> UnifiedRouter {\n"
+            "  UnifiedRouter::new().server(|server| {\n"
+            "    server\n"
+            "      .endpoint(super::views::demo::read)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::write)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::missing)\n"
+            "      .with_route_middleware(AccessBoundary::administered())\n"
+            "  })\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/demo/views/demo.rs",
+            '#[get("/api/demo")]\npub async fn read() {}\n'
+            '#[put("/api/demo")]\npub async fn write() {}\n'
+            '#[post("/api/demo")]\npub async fn missing() {}\n',
+        )
+        tree.write(
+            "server/src/apps/demo/service.rs",
+            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
+            "  origin.prove_deployment_administrator(tx, true).await?;\n"
+            "}\n"
+            "pub async fn unchecked() {}\n",
+        )
+        route_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "checked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=route_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
+        self.assertNotIn("demo::read", joined)
+        self.assertNotIn("demo::write", joined)
+
+        broken_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
+                "rejects-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=broken_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
+        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
 
 
 SNAPSHOT_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"

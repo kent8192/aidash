@@ -12,13 +12,36 @@ impl ReferenceRepository for Receipts {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		unreachable!()
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
@@ -31,9 +54,23 @@ impl ReferenceRepository for Receipts {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}
-	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<Value>,
+	) -> Result<Value> {
 		Ok(json!({"acknowledged":true}))
 	}
+}
+
+async fn sweep_once(repository: &dyn ReferenceRepository) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, repository, &mut Cursor::default()).await,
+	))
+	.await
 }
 
 /// #728: this row stopped the process, and again after each restart.
@@ -52,7 +89,7 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 		acknowledged: Mutex::default(),
 	};
 	// Act
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	sweep_once(&repository).await.unwrap();
 	// Assert
 	assert_eq!(*repository.acknowledged.lock().unwrap(), [readable]);
 }
@@ -98,13 +135,36 @@ impl ReferenceRepository for Harvesting {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		unreachable!()
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
@@ -121,7 +181,13 @@ impl ReferenceRepository for Harvesting {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		self.calls
 			.lock()
 			.unwrap()
@@ -162,7 +228,7 @@ async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknow
 	// Arrange
 	let repository = Harvesting::new(false);
 	// Act
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	sweep_once(&repository).await.unwrap();
 	// Assert
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
@@ -178,11 +244,11 @@ async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknow
 async fn a_lost_reply_to_the_refreshed_acknowledgement_clears_at_the_next_sweep() {
 	// Arrange
 	let repository = Harvesting::new(true);
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	sweep_once(&repository).await.unwrap();
 	assert!(repository.acknowledged.lock().unwrap().is_empty());
 	repository.calls.lock().unwrap().clear();
 	// Act: the process restarted, and the Reference still holds the old proof.
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	sweep_once(&repository).await.unwrap();
 	// Assert: the same operation's acknowledged receipt clears it, with no
 	// further harvest or acknowledgement.
 	assert_eq!(

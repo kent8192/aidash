@@ -453,7 +453,13 @@ async fn concurrent_claim_replays_the_committed_attachment_once(
 	// request unpolled until the second has committed the claim.
 	resume.send(()).unwrap();
 	done.await.unwrap();
-	let winner = upload.attach().await.unwrap();
+	// The first request still holds this task's OutsideTx root, so the second
+	// request runs on a task of its own, as another HTTP request does.
+	let second = {
+		let (channels, thread, input) = (upload.channels.clone(), upload.thread, upload.input());
+		tokio::spawn(async move { channels.attach_upload(thread, input).await })
+	};
+	let winner = second.await.unwrap().unwrap();
 	assert_eq!(request.await.unwrap().id, winner.id);
 	upload.assert_published(&db, winner.id).await;
 }
@@ -641,34 +647,60 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 	let db = database.await;
 	let upload = Box::pin(Upload::new(&db, PNG)).await;
 	let input = upload.input();
-	let open = || upload.channels.open(upload.thread, "message.create", true);
-	let (runtime, mut read, guard) = open().await.unwrap();
-	let step = attachments::from_upload(
-		&runtime.store,
-		&mut read,
-		None,
-		upload.thread,
-		&input,
-		guard.original_home,
-	)
-	.await
-	.unwrap();
-	let attachments::UploadStep::Decoding(job) = step else {
-		panic!("eligible PNG was adopted inside the read");
-	};
-	let decoded = job.measure(read).await.unwrap();
-	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
-	let (runtime, mut adoption, _guard) = open().await.unwrap();
-	let attachment = decoded
-		.attach(&runtime.store, &mut adoption, upload.thread, &input)
-		.await
-		.unwrap();
-	assert_eq!(attachment.filename, "private.png");
-	let error = try_policy_lock(&db).await.unwrap_err();
-	assert!(error.has_database_code("55P03"), "{error:?}");
-	upload.assert_unpublished(&db).await;
-	// Simulate a later failure in the protected action after object adoption.
-	let aborted = adoption.finish::<()>(Err(Error::Forbidden)).await;
+	let (upload_ref, db_ref, input_ref) = (&upload, &db, &input);
+	let aborted = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let job = upload_ref
+				.channels
+				.with_open(
+					outside,
+					upload_ref.thread,
+					"message.create",
+					true,
+					async |runtime, lease, guard| {
+						let step = attachments::from_upload(
+							&runtime.store,
+							lease,
+							None,
+							upload_ref.thread,
+							input_ref,
+							guard.original_home,
+						)
+						.await?;
+						let attachments::UploadStep::Decoding(job) = step else {
+							panic!("eligible PNG was adopted inside the read");
+						};
+						Ok(job)
+					},
+				)
+				.await
+				.unwrap();
+			let decoded = job.measure().await.unwrap();
+			assert_eq!(try_policy_lock(db_ref).await.unwrap(), 1);
+			upload_ref
+				.channels
+				.with_open(
+					outside,
+					upload_ref.thread,
+					"message.create",
+					true,
+					async |runtime, lease, _guard| {
+						let attachment = decoded
+							.attach(&runtime.store, lease, upload_ref.thread, input_ref)
+							.await?;
+						assert_eq!(attachment.filename, "private.png");
+						let error = try_policy_lock(db_ref).await.unwrap_err();
+						assert!(error.has_database_code("55P03"), "{error:?}");
+						upload_ref.assert_unpublished(db_ref).await;
+						// Simulate a later failure in the protected action after
+						// object adoption.
+						Err::<(), _>(Error::Forbidden)
+					},
+				)
+				.await
+		},
+	))
+	.await;
 	assert!(matches!(aborted, Err(Error::Forbidden)));
 	upload.assert_unpublished(&db).await;
 	let fresh = upload.attach().await.unwrap();

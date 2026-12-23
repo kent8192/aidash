@@ -378,6 +378,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0330_checkpoint_trees_state"),
 	("execution", "0331_activation_wake_schedule"),
 	("execution", "0332_card_judge_requests"),
+	("execution", "0333_drive_job_staging"),
+	("execution", "0334_drive_job_staging_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -675,6 +677,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0330_checkpoint_trees_state"),
 	("execution", "0331_activation_wake_schedule"),
 	("execution", "0332_card_judge_requests"),
+	("execution", "0333_drive_job_staging"),
+	("execution", "0334_drive_job_staging_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -756,6 +760,11 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0184_merge_decisions_and_inputs"),
 	("identity", "0185_cache_placement"),
 	("identity", "0186_remote_execution_resume"),
+	("identity", "0187_plan_refresh_claims"),
+	("identity", "0188_plan_refresh_claims_state"),
+	("identity", "0189_oauth_client_changes"),
+	("identity", "0190_retired_secret_resources"),
+	("identity", "0191_identity_restorations"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1000,6 +1009,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0330_checkpoint_trees_state"),
 	("execution", "0331_activation_wake_schedule"),
 	("execution", "0332_card_judge_requests"),
+	("execution", "0333_drive_job_staging"),
+	("execution", "0334_drive_job_staging_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1209,8 +1220,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0135_extraction_claims"]);
-	assert_eq!(head("identity"), ["0186_remote_execution_resume"]);
-	assert_eq!(head("execution"), ["0332_card_judge_requests"]);
+	assert_eq!(head("identity"), ["0191_identity_restorations"]);
+	assert_eq!(head("execution"), ["0334_drive_job_staging_state"]);
 	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
 	assert_eq!(head("workspaces"), ["0155_deliverable_lineage_taint"]);
 	assert_eq!(
@@ -1228,7 +1239,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		192
+		194
 	);
 	let tables = migrations
 		.iter()
@@ -1524,10 +1535,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	aidash_server::database::native::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
 		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
-            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}))
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
 	// Normal Tenant policy writes record their audit revision at home.
 	let record = Query::insert()
 		.into_table("authorization_revisions")
@@ -1543,10 +1551,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.to_string(PostgresQueryBuilder);
 	tx.execute(&record, vec![]).await.unwrap();
 	aidash_server::database::native::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
-		.bind(&node)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		.bind(&node).execute(&mut *tx).await.unwrap();
 	let register = Query::insert()
 		.into_table(Alias::new("cell_directory_cells"))
 		.columns([Alias::new("name")])
@@ -1555,11 +1560,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	tx.execute(&register, vec![]).await.unwrap();
 	let space = Uuid::new_v4();
 	aidash_server::database::native::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
-		.bind(space)
-		.bind(&node)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
 	let thread = Uuid::new_v4();
 	// A separate Thread has no terminal Run for the composer to resume.
 	let chat = Uuid::new_v4();
@@ -1693,10 +1694,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	.await
 	.unwrap();
 	aidash_server::database::native::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
-		.bind(thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+		.bind(thread).execute(&mut *tx).await.unwrap();
 	// Cross the page boundary with identical first and second PK components.
 	let mut queues = Query::insert();
 	queues
@@ -2712,14 +2710,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0333_policy_probe")
+		.get_migration("execution", "0335_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0332_card_judge_requests".to_owned()
+			"0334_drive_job_staging_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2996,6 +2994,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3607,7 +3607,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		192
+		194
 	);
 }
 
@@ -5865,6 +5865,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9727,6 +9729,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10023,6 +10027,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10327,6 +10333,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -11119,6 +11127,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11321,6 +11331,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -11555,6 +11567,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -11734,6 +11748,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12037,6 +12053,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 
@@ -12243,6 +12261,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -12987,6 +13007,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0330_checkpoint_trees_state"),
 			("execution", "0331_activation_wake_schedule"),
 			("execution", "0332_card_judge_requests"),
+			("execution", "0333_drive_job_staging"),
+			("execution", "0334_drive_job_staging_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -15752,60 +15774,54 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	let mut sorted_rows = rows.to_vec();
 	sorted_rows.sort_by_key(|(id, _, _, _)| *id);
 	for (id, control, phase, error) in sorted_rows {
-		aidash_server::database::lock_order::execute_fresh_row(
-			&mut *seed,
+		aidash_server::database::lock_order::execute_fresh_row(&mut *seed,
 			aidash_server::database::lock_order::LockResource::TaskExecutions,
-			aidash_server::database::lock_order::LockKey::Uuid(id),
+			aidash_server::database::lock_order::LockKey::Uuid(id)
+			,
 			None,
 			|insert| {
 				insert
 					.columns(
-						[
-							"id",
-							"tenant",
-							"task_id",
-							"thread_id",
-							"node",
-							"home_node",
-							"agent_id",
-							"agent_version",
-							"phase",
-							"control",
-							"control_source",
-							"context",
-							"pending",
-							"error",
-						]
-						.map(Alias::new),
-					)
-					.values_panic::<_, reinhardt::query::Value>([
-						id.into(),
-						"acme".into(),
-						Uuid::new_v4().into(),
-						Uuid::new_v4().into(),
-						"acme".into(),
-						"aidash://migration/acme".into(),
-						"agent".into(),
-						"1".into(),
-						phase.into(),
-						control.into(),
-						"tenant".into(),
-						json!([]).into(),
-						if phase == "WAITING" && control == "ACTIVE" {
-							json!({"state_version":1,"data":{"reason":"failure_delivery","target":"FAILED","wake_at":"2030-01-01T00:00:00Z","last_delivery_error":null},"recovery":{}})
-						} else {
-							json!({})
-						}
-						.into(),
-						reinhardt::query::Value::String(
-							error.map(|text| Box::new(text.to_owned())),
-						)
-						.into(),
-					]);
-			},
-		)
-		.await
-		.unwrap();
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"error",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				"acme".into(),
+				Uuid::new_v4().into(),
+				Uuid::new_v4().into(),
+				"acme".into(),
+				"aidash://migration/acme".into(),
+				"agent".into(),
+				"1".into(),
+				phase.into(),
+				control.into(),
+				"tenant".into(),
+				json!([]).into(),
+				if phase == "WAITING" && control == "ACTIVE" {
+					json!({"state_version":1,"data":{"reason":"failure_delivery","target":"FAILED","wake_at":"2030-01-01T00:00:00Z","last_delivery_error":null},"recovery":{}})
+				} else {json!({})}.into(),
+				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned())),
+						).into(),
+			])
+			;
+		},
+		).await.unwrap();
 	}
 	for (run, tool, safe) in [
 		(rows[9].0, "submit", false),
@@ -16796,6 +16812,7 @@ async fn lineage_reversal_refuses_while_corrections_of_closed_threads_or_taints_
 			Some(events) => {
 				sqlx::query(events).execute(&pool).await.unwrap();
 			}
+
 			None => {
 				let mut tx = aidash_server::database::native::Pool::from(pool.clone())
 					.begin(&aidash_application::tenancy::TEST_FIXTURE)

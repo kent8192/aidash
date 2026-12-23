@@ -93,6 +93,7 @@ impl ToolOperations for Operations {
 
 	async fn journal_query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		code: &str,
 		target_run: Option<Uuid>,
 		range: Option<(u64, u64)>,
@@ -100,6 +101,7 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		super::journal_query::execute(
 			&self.0.store,
+			outside,
 			&self.0.run,
 			&self.0.scope,
 			code,
@@ -168,13 +170,28 @@ impl ToolOperations for Operations {
 		crate::bootstrap::build::offering() != aidash_domain::offering::Offering::Cloud
 	}
 
-	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
-		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
-			.await
-			.map_err(Into::into)
+	async fn book_trigger(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		trigger: Uuid,
+	) -> Result<Value> {
+		crate::apps::workspaces::services::duty_events::book(
+			outside,
+			&self.0.store,
+			&self.0.run,
+			trigger,
+		)
+		.await
+		.map_err(Into::into)
 	}
 
-	async fn duty(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+	async fn duty(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if operation == "duty_notify" {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
@@ -188,6 +205,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_emit" {
 			return crate::apps::workspaces::services::duty_events::emit(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				key,
@@ -198,6 +216,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_cancel" {
 			return crate::apps::workspaces::services::duty_events::cancel(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				input,
@@ -206,6 +225,7 @@ impl ToolOperations for Operations {
 			.map_err(Into::into);
 		}
 		crate::apps::workspaces::services::duties::agent_tool(
+			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,
@@ -216,7 +236,13 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
-	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
+	async fn conduct(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let home = &self.0.home;
 		if !home.local() {
 			match op {
@@ -241,7 +267,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.or(home.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
-			.conduct(&home.federation, &self.0.run, op, input, key)
+			.conduct_from_tool(outside, &home.federation, &self.0.run, op, input, key)
 			.await
 			.map_err(operation_error)
 	}
@@ -408,13 +434,14 @@ impl ToolOperations for Operations {
 	}
 	async fn deliverable_note(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let scope = self.0.home.tenancy().await?;
 		self.0
 			.store
-			.record_outside_version(&scope, &self.0.run, key, input)
+			.record_outside_version(outside, &scope, &self.0.run, key, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -423,6 +450,7 @@ impl ToolOperations for Operations {
 	}
 	async fn message_with_files(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		content: &str,
 		files: &[String],
@@ -441,6 +469,7 @@ impl ToolOperations for Operations {
 				.ok_or(aidash_application::Error::Forbidden)?;
 			return authority
 				.message_files_to_home(
+					outside,
 					&self.0.store,
 					&self.0.run,
 					&self.0.home,
@@ -462,6 +491,7 @@ impl ToolOperations for Operations {
 		// itself when full; nothing is advertised.
 		authority
 			.message_with_files(
+				outside,
 				&self.0.store,
 				&self.0.run,
 				key,
@@ -521,7 +551,11 @@ impl ToolOperations for Operations {
 			}}),
 		)
 	}
-	async fn attachment_copy(&self, input: Value) -> Result<Value> {
+	async fn attachment_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		input: Value,
+	) -> Result<Value> {
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The receiving Node's readers cannot inherit the Home's authority.
 			return Ok(aidash_application::scratch::copy_would_disclose());
@@ -533,7 +567,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
+			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
 				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => error.into(),
@@ -560,7 +594,11 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_search(&self, input: Value) -> Result<Value> {
+	async fn thread_search(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		input: Value,
+	) -> Result<Value> {
 		let ctx = &self.0;
 		let local;
 		let (authority, run) = if ctx.run.is_local(ctx.store.deployment.as_str()) {
@@ -593,7 +631,7 @@ impl ToolOperations for Operations {
 				.map_err(Into::into);
 		};
 		authority
-			.thread_search(&ctx.store, run, input)
+			.thread_search(outside, &ctx.store, run, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -653,12 +691,31 @@ impl ToolOperations for Operations {
 				.await
 				.map_err(Into::into)
 		} else if ctx.home.local() {
-			let mut lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
-			let result = crate::semantic::native_memory::run_mutate(
-				&ctx.store, &mut lease, &ctx.run, key, changes,
-			)
-			.await;
-			lease.finish(result).await.map_err(Into::into)
+			let store = ctx.store.clone();
+			let scope = ctx.scope.clone();
+			let run = ctx.run.clone();
+			let key = key.to_owned();
+			let changes = changes.to_vec();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::semantic::service::Lease::scoped_within(
+						outside,
+						&store,
+						&scope,
+						async |lease| {
+							crate::semantic::native_memory::run_mutate(
+								&store, lease, &run, &key, &changes,
+							)
+							.await
+						},
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value.map_err(Into::into)
 		} else {
 			Err(aidash_application::Error::Forbidden)
 		}
@@ -688,6 +745,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_recall(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		query: &aidash_domain::memory::RecallQuery,
 		reflect: bool,
@@ -703,23 +761,30 @@ impl ToolOperations for Operations {
 		}
 		if let Some(authority) = &ctx.home.authority {
 			let (outcome, left_out) = authority
-				.memory_recall(&ctx.store, &ctx.run, key, query.clone(), reflect)
+				.memory_recall(outside, &ctx.store, &ctx.run, key, query.clone(), reflect)
 				.await?;
 			let mut result = json!(outcome);
 			aidash_domain::unconfirmed::attach(&mut result, left_out);
 			return Ok(result);
 		}
-		let mut lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
-		let result = crate::semantic::native_memory::run_recall(
+		let saved = crate::semantic::service::Lease::scoped_within(
+			outside,
 			&ctx.store,
-			&mut lease,
+			&ctx.scope,
+			async |lease| crate::semantic::native_memory::SavedLease::from_scoped(lease),
+		)
+		.await?;
+		let outcome = crate::semantic::native_memory::run_recall(
+			&ctx.store,
+			outside,
+			&saved,
 			&ctx.run,
 			key,
 			query.clone(),
 			reflect,
 		)
-		.await;
-		Ok(json!(lease.finish(result).await?))
+		.await?;
+		Ok(json!(outcome))
 	}
 	async fn ask_participant(
 		&self,
@@ -756,6 +821,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		query: &aidash_domain::memory::SourceQuery,
 		mode: aidash_application::memory::SourceQueryMode,
@@ -767,7 +833,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let (mut result, left_out) = authority
-			.memory_query(&ctx.store, &ctx.run, key, query.clone(), mode)
+			.memory_query(outside, &ctx.store, &ctx.run, key, query.clone(), mode)
 			.await?;
 		aidash_domain::unconfirmed::attach(&mut result, left_out);
 		Ok(result)

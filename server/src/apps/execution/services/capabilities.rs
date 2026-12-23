@@ -18,7 +18,13 @@ pub trait Tool: Send + Sync {
 	fn specification(&self) -> ToolSpec;
 	fn contract(&self) -> aidash_domain::tool::ToolContract;
 	fn replay_safe(&self) -> bool;
-	async fn invoke(&self, context: &ToolContext, input: Value, key: &str) -> Result<Value>;
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value>;
 	/// See `ExecutionTool::agent_result`.
 	fn agent_result(
 		&self,
@@ -65,14 +71,20 @@ impl Tool for PluginTool {
 	fn replay_safe(&self) -> bool {
 		self.application().replay_safe()
 	}
-	async fn invoke(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		let context = aidash_application::tools::ToolContext {
 			operations: &operations,
 			run: &ctx.run,
 		};
 		self.application()
-			.invoke(&context, &self.transport, input, key)
+			.invoke(outside, &context, &self.transport, input, key)
 			.await
 			.map_err(Into::into)
 	}
@@ -98,10 +110,18 @@ impl Tool for Builtin {
 	fn replay_safe(&self) -> bool {
 		self.0.replay_safe()
 	}
-	async fn invoke(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		outside.assert_current_task("Builtin::invoke");
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		self.0
 			.invoke(
+				outside,
 				&aidash_application::tools::ToolContext {
 					operations: &operations,
 					run: &ctx.run,

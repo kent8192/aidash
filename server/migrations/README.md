@@ -1740,3 +1740,25 @@ the Tenant-scoped foreign keys, the CHECK and uniqueness constraints, the
 partial indexes, the default of `created_at` and row level security. Before
 reversing, stop the judges and let the Card Writer apply every waiting request:
 the reverse migration drops the table with the requests it still holds.
+
+`execution/0333_drive_job_staging` and its state-only companion
+`execution/0334_drive_job_staging_state` let a Drive job upload without an open
+transaction (ADR 0234, #2015). `drive_jobs.owner_token` fences the claim of one
+worker, and `drive_job_staging` holds one leased row per job and digest from
+before the upload until the publication. `core_blob_uploads` accepts the
+purpose `drive_job`, whose `owner_id` is the job. Raw SQL is used only for the
+forced Tenant row policy.
+
+`identity/0187_plan_refresh_claims` and its state-only companion
+`identity/0188_plan_refresh_claims_state` add
+`plan_connection_refresh_claims`, one row per Plan Connection that leases a
+token refresh, a disconnect or a retirement to one worker while it talks to the
+provider outside a transaction (ADR 0007, ADR 0234).
+`identity/0189_oauth_client_changes` reserves an OAuth Client for one change
+while its secret is written, and `identity/0190_retired_secret_resources` keeps
+the name of a deleted Secret Store resource: `credential_store_resources` for the
+PostgreSQL Store, and the Deployment-wide `retired_secret_names`, which outlives
+a Tenant's purge, for a Store outside the database.
+`identity/0191_identity_restorations` records a restoration of an External
+Identity before the common authentication service is asked for it, so that one
+whose administrator lost the grant meanwhile is withdrawn (ADR 0234).

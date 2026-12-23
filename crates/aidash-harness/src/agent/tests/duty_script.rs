@@ -187,11 +187,17 @@ impl ExecutionTool for PythonTool {
 	fn replay_safe(&self) -> bool {
 		self.inner.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let input: PythonInput =
 			serde_json::from_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
 		self.codes.lock().unwrap().push(input.code);
-		self.inner.invoke(run, Value::Null, key).await
+		self.inner.invoke(outside, run, Value::Null, key).await
 	}
 }
 

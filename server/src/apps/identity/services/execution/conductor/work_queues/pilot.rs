@@ -1448,6 +1448,7 @@ pub(crate) async fn decide_as_conductor(
 /// access to the Card is read again in the transaction that records it, and the
 /// Conductor hears of it.
 pub(crate) async fn decide_as_person(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	actor: Actor,
 	root_thread_id: Uuid,
@@ -1455,14 +1456,14 @@ pub(crate) async fn decide_as_person(
 	expected_epoch: u64,
 	decision: &Decision,
 ) -> Result<WorkQueueSummary> {
-	batch::retry!(async {
-		let mut lease = crate::apps::workspaces::access::Lease::begin(
+	batch::retry!(outside; async {
+		crate::apps::workspaces::access::Lease::scoped(
+			outside,
 			&f.store,
 			actor.clone(),
 			root_thread_id,
 			"message.create",
-		)
-		.await?;
+			async |lease| {
 		batch::begin(&mut **lease.access_mut().tx).await?;
 		let result = native::borrowed(async {
 			let access = lease.access_mut();
@@ -1513,8 +1514,10 @@ pub(crate) async fn decide_as_person(
 			Ok(summary)
 		})
 		.await;
-		let result = batch::finish(&mut **lease.access_mut().tx, result).await;
-		lease.finish(result).await
+		batch::finish(&mut **lease.access_mut().tx, result).await
+			},
+		)
+		.await
 	})
 	.await
 }

@@ -3,6 +3,7 @@ use crate::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCredential, DashboardSession,
 };
 use crate::apps::identity::services::{credential_cells, subject_credential_command::Host};
+use crate::database::cells::{CellRole, CrossCellPlan, CrossCellPrepared};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::credentials;
@@ -67,28 +68,9 @@ pub(crate) async fn require_live_subject(
 	snapshot: &Snapshot,
 	subject: &str,
 ) -> Result<()> {
-	require_live_subject_on(Some(tx), snapshot, subject).await
-}
-
-/// Variant for a lease that may be suspended. A plain user needs no database
-/// read, while a Node-backed subject is rejected instead of dereferencing a
-/// suspended authorization transaction.
-pub(crate) async fn require_live_subject_on(
-	tx: Option<&mut dyn TransactionExecutor>,
-	snapshot: &Snapshot,
-	subject: &str,
-) -> Result<()> {
-	let mut tx = tx;
 	for node in subject_nodes(snapshot, subject)? {
-		let transaction = tx
-			.as_deref_mut()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-		crate::apps::identity::repositories::nodes::require_live(
-			transaction,
-			&snapshot.bundle.tenant,
-			node,
-		)
-		.await?;
+		crate::apps::identity::repositories::nodes::require_live(tx, &snapshot.bundle.tenant, node)
+			.await?;
 	}
 	Ok(())
 }
@@ -136,9 +118,14 @@ impl Authorization {
 		// The token names its Tenant, so presenting it never reads across
 		// Tenants (ADR 0047).
 		let token = credentials::subject_token(&name);
+		let scope = TenancyScope::Tenant(name);
+		let mut cells = match host {
+			Some(host) => self.open_owner(host, &scope, tenant, subject).await?,
+			None => CrossCellPrepared::empty(),
+		};
 		let credential = self
 			.pool
-			.atomic(&TenancyScope::Tenant(name), async |tx| {
+			.atomic(&scope, async |tx| {
 				let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 				if !enabled(&snapshot, subject) {
 					return Err(Error::Invalid(
@@ -171,16 +158,30 @@ impl Authorization {
 					credentials::validate_tenant_lifetime(lifetime, maximum)?;
 				}
 				issuance
-					.on_owner(
-						&host.layout,
-						tx,
-						&snapshot,
-						credential_cells::Connection::Host(host),
-					)
+					.on_owner(&host.layout, tx, &snapshot, &mut cells)
 					.await
 			})
 			.await?;
 		Ok(IssuedCredential { credential, token })
+	}
+
+	/// Open the Cell that owns `subject` before the home policy is locked.
+	async fn open_owner(
+		&self,
+		host: &Host<'_>,
+		scope: &TenancyScope,
+		tenant: &str,
+		subject: &str,
+	) -> Result<CrossCellPrepared> {
+		if host.layout.nodes.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let policy = self.snapshot(tenant).await?;
+		let mut plan = CrossCellPlan::at_home(&host.layout.home, &self.pool);
+		if let Some(cell) = credential_cells::owner_away(&host.layout, &policy, subject) {
+			plan = plan.with(cell, CellRole::NodeOwner, &host.connect(cell).await?);
+		}
+		plan.open(scope).await
 	}
 
 	pub async fn credentials(&self, tenant: &str) -> Result<Vec<Credential>> {
@@ -245,6 +246,15 @@ impl Actor {
 			Self::DeploymentAdministrator => Ok(TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::DeploymentAdministration,
 			)),
+		}
+	}
+
+	/// The Subject behind the actor, who must belong to `tenant`. A Deployment
+	/// Administrator is in no Tenant.
+	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
+		match self {
+			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
+			_ => Err(Error::Forbidden),
 		}
 	}
 }
@@ -422,16 +432,20 @@ impl SubjectIdentity {
 		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
 		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
-			let current =
-				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;
-			if current.revision != local.revision {
-				return Err(Error::Unavailable("Node policy is catching up".into()));
+			match AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await {
+				Ok(current) if current.revision != local.revision => {
+					Err(Error::Unavailable("Node policy is catching up".into()))
+				}
+				Ok(current) => self.lock_holder(tx, current, policy.as_ref()).await,
+				Err(error) => Err(error),
 			}
-			self.lock_holder(tx, current, policy.as_ref()).await?
 		} else {
-			self.lock_with_mode(&mut authority, false).await?
+			self.lock_with_mode(&mut authority, false).await
 		};
-		Ok((snapshot, Some(authority)))
+		match snapshot {
+			Ok(snapshot) => Ok((snapshot, Some(authority))),
+			Err(error) => Err(authority.abandon(error).await),
+		}
 	}
 
 	/// Locks this subject's credential and session under an already-held policy.

@@ -16,13 +16,34 @@ pub(crate) async fn prepare(
 	remote_journal::run_settlement(
 		"remote_journal_prepare",
 		remote_journal::SETTLE_POLICY,
-		|deadline| async move {
-			let repository = crate::bootstrap::semantic_journal_repository(store, scope.clone())
-				.with_deadline(deadline);
-			aidash_application::semantic::remote_journal::prepare(&repository, operation, binding)
-				.await
-				.map(Into::into)
-				.map_err(Into::into)
+		|deadline| {
+			let store = store.clone();
+			let scope = scope.clone();
+			let operation = operation.clone();
+			let binding = binding.clone();
+			async move {
+				let output =
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							let repository =
+								crate::bootstrap::semantic_journal_repository(&store, scope)
+									.with_deadline(deadline);
+							aidash_application::semantic::remote_journal::prepare(
+								&repository,
+								outside,
+								&operation,
+								&binding,
+							)
+							.await
+							.map(Into::into)
+							.map_err(crate::Error::from)
+						})
+					})
+					.await
+					.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+				output.apply_refusal_note();
+				output.value
+			}
 		},
 	)
 	.await

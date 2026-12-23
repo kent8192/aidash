@@ -81,11 +81,14 @@ pub(crate) async fn list(
 	actor: Actor,
 	task: Uuid,
 ) -> Result<Vec<RemoteExecutionStatus>> {
-	aidash_application::authorization::home::list(
-		&crate::bootstrap::home_execution_repository(&f, actor),
-		task,
-	)
+	let repository = std::sync::Arc::new(crate::bootstrap::home_execution_repository(&f, actor));
+	crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			aidash_application::authorization::home::list(child, repository, task).await
+		})
+	})
 	.await
+	.map_err(|_| crate::Error::Unavailable("remote status lookup draining".into()))?
 	.map(|r| r.into_iter().map(Into::into).collect())
 	.map_err(Into::into)
 }
