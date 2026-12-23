@@ -52,19 +52,3 @@ pub(crate) fn locked_rows(
 		.from_subquery(rows, Alias::new("locked_rows"))
 		.to_string(PostgresQueryBuilder)
 }
-
-pub(crate) async fn select(
-	tx: &mut Transaction,
-	mut query: reinhardt::query::SelectStatement,
-	mode: reinhardt::query::LockType,
-	function: &'static str,
-	args: Vec<SimpleExpr>,
-) -> Result<reinhardt::query::SelectStatement> {
-	if deployment(tx) {
-		query.lock(mode);
-	} else if !found(tx, function, args).await? {
-		// A later insert cannot replace the row that the lock statement missed.
-		query.and_where(Expr::value(false));
-	}
-	Ok(query)
-}

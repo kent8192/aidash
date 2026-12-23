@@ -20,9 +20,18 @@ async fn queued_events(
 	let pool = database.pool().await;
 	let mut events = Vec::new();
 	for sequence in 1..=count {
+		let id = pool
+			.atomic(&scope, async |tx| {
+				event_records::record(tx, None, "fixture", json!({"sequence":sequence}), None).await
+			})
+			.await
+			.unwrap();
 		events.push(
 			pool.atomic(&scope, async |tx| {
-				event_records::create(tx, None, "fixture", json!({"sequence":sequence})).await
+				Ok(Event::objects()
+					.filter(Event::field_id().eq(id))
+					.get_with_db(tx)
+					.await?)
 			})
 			.await
 			.unwrap(),
@@ -67,12 +76,25 @@ async fn a_locked_event_does_not_stall_the_next_publisher(#[future] queued_event
 	let locked_id = fixture.events[0].id;
 	connection
 		.atomic(async |tx| {
-			Event::objects()
-				.filter(Event::field_id().eq(locked_id))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.unwrap();
+			aidash_server::database::lock_order::query_all(
+				tx,
+				aidash_server::database::lock_order::LockResource::Events,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					locked_id,
+				)],
+				aidash_server::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Event::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(locked_id)))
+					.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+					.to_owned(),
+				None,
+				None,
+			)
+			.await
+			.unwrap();
 			// Act
 			let claimed = tokio::time::timeout(Timeout::from_secs(3), Event::claim_outbox(&pool))
 				.await

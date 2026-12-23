@@ -28,6 +28,15 @@ pub struct OAuthClient {
 	pub updated_at: DateTime<Utc>,
 	#[field]
 	pub revision: i64,
+	/// The change that writes this client's secret now, and until when it has
+	/// the client for itself.
+	#[field(null = true)]
+	pub change_id: Option<Uuid>,
+	#[field(null = true)]
+	pub change_until: Option<DateTime<Utc>>,
+	/// Whether the client is being deleted; no other change may start.
+	#[field(default = false)]
+	pub retiring: bool,
 }
 #[model(app_label = "identity", table_name = "connection_scope_ceilings")]
 #[derive(Serialize, Deserialize)]

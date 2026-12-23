@@ -61,21 +61,41 @@ struct LocalResponses {
 }
 #[async_trait]
 impl ProviderAccess for LocalResponses {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
-		let mut access = self.admitted.resolve(context, endpoint, source).await?;
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
+		let mut access = self
+			.admitted
+			.resolve(outside, context, endpoint, source)
+			.await?;
 		assert_eq!(access.endpoint, Provider::Chatgpt.base_url());
 		access.endpoint.clone_from(&self.endpoint);
 		Ok(access)
 	}
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()> {
-		self.admitted.check(context, endpoint, source).await
+	async fn check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()> {
+		self.admitted
+			.check(outside, context, endpoint, source)
+			.await
 	}
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
-		self.admitted.plan_rejected(context, disposition).await
+		self.admitted
+			.plan_rejected(outside, context, disposition)
+			.await
 	}
 }
 
@@ -105,7 +125,7 @@ fn projected_request(run: &aidash_domain::Run) -> ModelRequest {
 			description: "Read a file".into(),
 			parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
 		}],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_scope: Some(aidash_domain::projection::CacheScope {
 			tenant: "alpha".into(),
 			key_version: 1,
@@ -210,12 +230,19 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	);
 	assert_eq!(grant.task_id(), run.task_id);
 	assert_eq!(grant.thread_id(), run.thread_id);
-	let pin = pinned(
-		&fixture.f.store.control_pool,
-		"alpha",
-		run.id,
-		Provider::Chatgpt,
-	)
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&fixture.f.store.control_pool,
+				"alpha",
+				run.id,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(
@@ -274,10 +301,18 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 			..Default::default()
 		},
 		cache_salt: fixture.f.store.cache_salt.clone(),
+		media_opener: None,
 	};
 	let progress = Progress::default();
-	let response = provider
-		.infer(projected_request(&run), &progress)
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, projected_request(&run), &progress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -318,7 +353,12 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	fixture
 		.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	drop(leased);
@@ -328,8 +368,15 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	assert!(journal.contains("journey-call-a") && journal.contains("journey-call-b"));
 	assert!(!journal.contains("journey-opaque-reasoning"));
 	let next_request = projected_request(&resumed);
-	let response = provider
-		.infer(next_request.clone(), &progress)
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, next_request.clone(), &progress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(response.text, "Both files inspected.");
@@ -402,7 +449,11 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	.await;
 	assert_eq!(disconnected.status(), 200, "{}", json_body(&disconnected));
 	assert!(matches!(
-		provider.infer(next_request, &progress).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, next_request, &progress).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert_eq!(
@@ -637,7 +688,12 @@ async fn a_plan_run_separates_previous_input_reuse_from_all_input_hits(
 	);
 	assert!(run.context.cache_features().rendering);
 	store
-		.save_run(&TEST_FIXTURE, &run, owner, "execution.fixture")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			owner,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	store
@@ -792,7 +848,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	);
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.wait_detail().unwrap_or_default().to_owned();
 	assert!(error.contains("usage limit"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
 	worker.worker_once().await.unwrap();

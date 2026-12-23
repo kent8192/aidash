@@ -45,6 +45,10 @@ pub(crate) fn format_cursor(cursor: InspectionCursor) -> String {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct RunDetails {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<aidash_domain::intervention::Summary>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention_detail: Option<String>,
 	/// A memory deletion notice reached the Run's Context Journal.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub memory_notice_received: Option<bool>,

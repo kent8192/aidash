@@ -228,11 +228,7 @@ pub async fn delete_tenant_rows(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.build(PostgresQueryBuilder);
 	// Unbounded until #744 splits it into batches.
-	Ok(
-		super::limits::execute_unlimited(tx, &sql, convert_values(values))
-			.await?
-			.rows_affected,
-	)
+	super::lock_order::execute_table_dml(tx, table, &sql, values).await
 }
 
 /// Clears the `unlinks` columns of the rows `tenant` owns, so the tables they
@@ -249,7 +245,7 @@ pub async fn unlink(
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col(Alias::new(*column)).is_not_null())
 			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		super::lock_order::execute_table_dml(tx, table, &sql, values).await?;
 	}
 	Ok(())
 }

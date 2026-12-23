@@ -549,3 +549,54 @@ test("Tenant Administrator controls adaptive storage settings within Deployment 
     .click();
   await expect(reloadedPanel.getByRole("status")).toHaveText("Saved.");
 });
+
+test("a repeat charge decision names the pending switch and attempt", async ({
+  page,
+}) => {
+  await setup(page, ["tenant.update"]);
+  const active = { id: "original", version: "1.0.0" };
+  const pending = { id: "replacement", version: "1.0.0" };
+  const attempt = "298fd6b8-8e63-40b4-8c8b-c631ad6dc241";
+  const writes: unknown[] = [];
+  await page.route("**/api/tenants/alpha/embedding-settings", (route) => {
+    if (route.request().method() === "PUT")
+      writes.push(route.request().postDataJSON());
+    return route.fulfill({
+      json: {
+        settings: {
+          active,
+          pending: writes.length ? null : pending,
+          revision: writes.length ? 8 : 7,
+        },
+        embeddings: [active, pending],
+        estimate: null,
+        retry: writes.length
+          ? null
+          : {
+              attempt,
+              source: "thread",
+              ordinal: 0,
+              target: "replacement@1.0.0",
+              cost_micros: null,
+            },
+      },
+    });
+  });
+  await page.goto("/trust?view=authorization");
+  const notice = page.getByRole("region", {
+    name: "Model switch paused at revision 7",
+  });
+  await expect(notice).toContainText("replacement@1.0.0");
+  await expect(notice).toContainText("cost is unknown");
+  expect(writes).toEqual([]);
+  await notice.getByRole("button", { name: "Cancel this switch" }).click();
+  await expect(notice).toHaveCount(0);
+  expect(writes).toEqual([
+    {
+      embedding: pending,
+      expected_revision: 7,
+      retry: { attempt, decision: "decline" },
+    },
+  ]);
+  await expect(panel(page, "Embedding model")).toContainText("original@1.0.0");
+});

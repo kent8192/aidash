@@ -2,6 +2,7 @@
 //! (decision 5 of #310). The facts never carry a value, a Fingerprint or the
 //! last four characters, and they read only the caller's Tenant.
 use super::access::Access;
+use crate::apps::identity::repositories::tenant_secrets::active_in;
 use crate::{Result, store::Store};
 use aidash_application::tenant_secrets::readiness::{self, Availability, Fact, Target};
 use aidash_domain::identity::tenant_administration::{COLLECTION, SECRET_MANAGE};
@@ -36,16 +37,20 @@ fn availability(store: &Store) -> Availability {
 	}
 }
 
-/// The facts for `targets`, using only this Tenant's active Tenant Secrets.
+/// The facts for `targets`, using only this Tenant's active Tenant Secrets. They
+/// are read in the caller's transaction, so no second connection is taken (ADR 0219).
 pub(crate) async fn facts(
 	store: &Store,
-	tenant: &str,
+	access: &mut Access,
 	can_manage: bool,
 	targets: Vec<Target>,
 ) -> Result<Vec<Fact>> {
 	let availability = availability(store);
 	let secrets = match (availability, &store.tenant_secrets) {
-		(Availability::Available, Some(service)) => service.active(tenant).await?,
+		(Availability::Available, Some(_)) => {
+			let tenant = access.identity.tenant.clone();
+			active_in(access.tx.as_mut(), &tenant).await?
+		}
 		_ => Vec::new(),
 	};
 	Ok(readiness::facts(

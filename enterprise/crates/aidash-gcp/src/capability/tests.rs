@@ -329,7 +329,7 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 			provider_tools: vec![],
 			model: "anthropic/claude-fixture".into(),
 			operations: vec![Operation::Chat],
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			cache_breakpoints: requested,
 			call: None,
 			hosts: vec![],
@@ -349,7 +349,13 @@ async fn issuer_copies_the_cache_breakpoint_request_into_the_signed_claims(
 	)
 	.unwrap();
 	// Act
-	let access = issuer.mint(&context, &credential).await.unwrap();
+	let access =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| issuer.mint(outside, &context, &credential).await,
+		))
+		.await
+		.unwrap();
 	// Assert
 	let mut keys = aidash_capability::PublicKeys::default();
 	keys.insert(KID.into(), signer.public_key());

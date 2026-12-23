@@ -16,6 +16,12 @@ after 30 minutes with no foreground command or Live preview viewer.
   deadline even if the Runner goes away. The Runner backs it up 60 seconds
   after the deadline. Processes left by foreground commands have no time
   limit and do not hold the Pod.
+- **A stop names what it ends.** A foreground command shares its supervisor
+  with the processes it leaves running. The time limit and the end of waiting
+  commands stop only the command. The supervisor decides whether it still
+  runs, so such a stop never reaches what it left. A stop requested for the
+  command itself, a Run cancellation and an authority revocation also end what
+  it left, and the Runner records that before it acts.
 - **Run cancellation stops its Background processes.** Normal Run completion
   permits them to run to their limit. Authority revocation still stops them.
   The Runner records the stop reason for the seven-day process listing.

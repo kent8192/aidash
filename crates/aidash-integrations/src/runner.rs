@@ -3,7 +3,13 @@
 pub mod fixture;
 mod tls;
 use aidash_application::upstream::Service;
-use aidash_application::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_application::{
+	Error, Result,
+	ports::capabilities::{
+		execution_pod::{ExecutionPodErrorCode, RunnerCall, RunnerRefusal},
+		runner::RunnerTransport,
+	},
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -20,21 +26,28 @@ pub struct RunnerHttp {
 	pub tls: RunnerTls,
 }
 const MAX_RUNNER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+fn request_timeout(path: &str) -> Duration {
+	Duration::from_secs(if path.starts_with("/v2/pods/") {
+		1900
+	} else if path.starts_with("/v2/") {
+		30
+	} else if matches!(path, "/v3/task-pool/reconcile" | "/v3/task-pods/expand") {
+		60
+	} else {
+		10
+	})
+}
 impl RunnerHttp {
 	async fn raw_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&Value>,
+		trace: Option<&crate::telemetry::TraceParent>,
 	) -> Result<(reqwest::StatusCode, Value)> {
 		let client = self.tls.client(&self.endpoint).await?;
-		let timeout = Duration::from_secs(if path.starts_with("/v2/pods/") {
-			1900
-		} else if path.starts_with("/v2/") {
-			30
-		} else {
-			10
-		});
+		let timeout = request_timeout(path);
 		let method = reqwest::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid runner method".into()))?;
 		let mut request = client
@@ -43,51 +56,108 @@ impl RunnerHttp {
 				format!("{}{path}", self.endpoint.trim_end_matches('/')),
 			)
 			.timeout(timeout);
+		if let Some(trace) = trace {
+			request = request.header("traceparent", &trace.header);
+		}
 		if let Some(body) = body {
 			request = request.json(body);
 		}
-		let response = request.send().await.map_err(crate::http_error)?;
-		let status = response.status();
-		let value: Value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
-		Ok((status, value))
+		outside
+			.exclusive(async || {
+				let response = request.send().await.map_err(crate::http_error)?;
+				let status = response.status();
+				let value: Value =
+					crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+				Ok((status, value))
+			})
+			.await
 	}
 }
+/// Whether `operation_not_found` on this route is an observation the caller
+/// settles, rather than an error of the call.
+fn observes_a_job(method: &str, path: &str) -> bool {
+	let Some(job) = ["/v2/document-jobs/", "/v3/external-agent-jobs/"]
+		.iter()
+		.find_map(|jobs| path.strip_prefix(jobs))
+	else {
+		return false;
+	};
+	match method {
+		"GET" => !job.contains('/'),
+		"POST" => job
+			.split_once('/')
+			.is_some_and(|(_, action)| action == "cancel"),
+		_ => false,
+	}
+}
+/// The typed error of a refusal. Only its code decides what it means: a reply
+/// without one comes from another version or from a proxy, and is never taken
+/// for lost work (#2197).
+fn refusal(
+	path: &str,
+	status: u16,
+	value: &Value,
+	trace: Option<crate::telemetry::TraceParent>,
+) -> Error {
+	let Some(code) = value["code"].as_str() else {
+		return Error::upstream(
+			Service::Runner,
+			"call Runner",
+			format!("runner {status}: the reply has no refusal code"),
+		);
+	};
+	Error::Runner(Box::new(RunnerRefusal {
+		code: code.into(),
+		message: value["message"].as_str().unwrap_or_default().into(),
+		call: Some(Box::new(RunnerCall {
+			route: path.into(),
+			status,
+			detail: value.get("detail").filter(|d| !d.is_null()).cloned(),
+			trace_id: trace.map(|trace| trace.trace_id),
+			..RunnerCall::default()
+		})),
+	}))
+}
+
 #[async_trait]
 impl RunnerTransport for RunnerHttp {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-		let (status, value) = self.raw_request(method, path, body).await?;
-		if status == reqwest::StatusCode::NOT_FOUND
-			&& (path.starts_with("/v1/operations/")
-				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
+		// Reject retired paths even when the peer still serves the old API.
+		if path.starts_with("/v1/")
+			&& matches!(
+				path.split(['/', '?']).nth(2),
+				Some("operations" | "sessions")
+			) {
+			return Err(Error::Forbidden);
+		}
+		let trace = crate::telemetry::traceparent();
+		let (status, value) = self
+			.raw_request(outside, method, path, body, trace.as_ref())
+			.await?;
+		if status.is_success() {
+			return Ok(value);
+		}
+		let refused = refusal(path, status.as_u16(), &value, trace);
+		if refused.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound)
+			&& observes_a_job(method, path)
 		{
 			return Ok(json!({"status":"absent"}));
 		}
-		if status == reqwest::StatusCode::CONFLICT
-			&& method == "POST"
-			&& path.starts_with("/v3/external-agent-jobs/")
-			&& path.contains("/inputs/")
-			&& value["error"] == "FILE_CHANGED"
-		{
-			return Err(Error::Conflict("FILE_CHANGED".into()));
-		}
-		if !status.is_success() {
-			return Err(Error::upstream(
-				Service::Runner,
-				"call Runner",
-				format!("runner {}: {}", status.as_u16(), value["error"]),
-			));
-		}
-		Ok(value)
+		Err(refused)
 	}
 }
 mod execution_pod;
+pub use aidash_runner_protocol::task::{
+	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
+};
+pub use execution_pod::SnapshotStream;
 
-/// A replaced Pod whose Runner archives may still hold a Task Layer's Stints (#1710).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PriorPod {
-	pub pod_id: uuid::Uuid,
-	pub pod_generation: i64,
-}
 mod space_base_staging;
 #[cfg(test)]
 mod tests;
