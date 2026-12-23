@@ -196,7 +196,7 @@ pub(super) async fn saved_layer(
 			inherit::Stowed::Failed(error) => return Err(error.into()),
 			inherit::Stowed::Unsaved => Source::Recovered(Box::new(layer.clone())),
 		}
-	} else if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+	} else if let Some(id) = whole(layer) {
 		Source::Version(stint::version(access.tx.native_mut(), id).await?)
 	} else {
 		Source::Recovered(Box::new(layer.clone()))
@@ -381,6 +381,15 @@ impl Read {
 					.begin(&TenancyScope::tenant(tenant)?)
 					.await?;
 				let version = inspection::readable(&mut *tx, &layer).await?;
+				let tree = match &version {
+					Some(version)
+						if Some(version.id) == layer.retained_version_id
+							&& fold::final_children::archived(&layer) =>
+					{
+						Some(SavedTree::archived(&mut tx, &layer, version.clone()).await?)
+					}
+					_ => None,
+				};
 				tx.commit().await?;
 				let version = version.ok_or_else(|| {
 					Error::NotFound(format!(
@@ -388,7 +397,10 @@ impl Read {
 						layer.task_id
 					))
 				})?;
-				files_of(store, tenant, &version).await?
+				match tree {
+					Some(tree) => (tree.names(), tree.draw(store).await?.0),
+					None => files_of(store, tenant, &version).await?,
+				}
 			}
 			Source::Recovered(layer) => {
 				let mut tx = store
@@ -799,25 +811,63 @@ pub(crate) struct SavedTree {
 	patch: Option<SpaceBaseVersion>,
 	/// What the Layer inherited beside it.
 	inherited: Option<SpaceBaseVersion>,
+	/// What the Layer's Fold left out, laid over all of it.
+	archive: Option<SpaceBaseVersion>,
 }
 
 /// Names a [`SavedTree`]. Recorded versions never change, so equal keys
 /// show equal files.
-pub(crate) type SavedTreeKey = (Uuid, Option<Uuid>, Option<Uuid>);
+pub(crate) type SavedTreeKey = (Uuid, [Option<Uuid>; 3]);
+
+/// The one recorded version that holds `layer`'s kept files. A retained
+/// archive is none: it holds only what the Fold left out.
+fn whole(layer: &TaskLayer) -> Option<Uuid> {
+	layer.result_version_id.or(layer
+		.retained_version_id
+		.filter(|_| !fold::final_children::archived(layer)))
+}
 
 impl SavedTree {
 	/// A folded or retained result, else the Layer's base with its saved
-	/// patch.
+	/// patch and what its Fold left out.
 	async fn of(tx: &mut crate::database::native::Transaction, layer: &TaskLayer) -> Result<Self> {
-		if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+		if let Some(id) = whole(layer) {
 			return Ok(Self {
 				tenant: layer.tenant.clone(),
 				named: id,
 				base: stint::version(tx, id).await?,
 				patch: None,
 				inherited: None,
+				archive: None,
 			});
 		}
+		match layer.retained_version_id {
+			Some(id) => {
+				let archive = stint::version(tx, id).await?;
+				Self::archived(tx, layer, archive).await
+			}
+			None => Self::composed(tx, layer).await,
+		}
+	}
+
+	/// The tree `archive`, `layer`'s retained version, was kept for.
+	async fn archived(
+		tx: &mut crate::database::native::Transaction,
+		layer: &TaskLayer,
+		archive: SpaceBaseVersion,
+	) -> Result<Self> {
+		Ok(Self {
+			named: archive.id,
+			archive: Some(archive),
+			..Self::composed(tx, layer).await?
+		})
+	}
+
+	/// The Layer's base with its saved patch.
+	async fn composed(
+		tx: &mut crate::database::native::Transaction,
+		layer: &TaskLayer,
+	) -> Result<Self> {
 		let patch = match layer.patch_version_id {
 			Some(id) => Some(stint::version(tx, id).await?),
 			None => None,
@@ -834,25 +884,31 @@ impl SavedTree {
 			base: stint::version(tx, layer.base_version_id).await?,
 			patch,
 			inherited,
+			archive: None,
 		})
 	}
 
 	/// What names the files [`SavedTree::draw`] gives.
 	fn names(&self) -> Named {
-		match &self.patch {
-			None => Named::version(self.named),
-			Some(patch) => Named {
-				version: None,
-				composed_of: Some(json!({"base": self.base.id, "patch": patch.id})),
-			},
+		let patch = self.patch.as_ref().map(|patch| patch.id);
+		let composed_of = match (&self.archive, patch) {
+			(None, None) => return Named::version(self.named),
+			(None, Some(patch)) => json!({"base": self.base.id, "patch": patch}),
+			(Some(archive), patch) => {
+				json!({"base": self.base.id, "patch": patch, "retained": archive.id})
+			}
+		};
+		Named {
+			version: None,
+			composed_of: Some(composed_of),
 		}
 	}
 
 	pub(crate) fn key(&self) -> SavedTreeKey {
 		(
 			self.base.id,
-			self.patch.as_ref().map(|v| v.id),
-			self.inherited.as_ref().map(|v| v.id),
+			[&self.patch, &self.inherited, &self.archive]
+				.map(|version| version.as_ref().map(|v| v.id)),
 		)
 	}
 
@@ -861,7 +917,13 @@ impl SavedTree {
 	async fn draw(&self, store: &Store) -> Result<(fold::Files, BTreeSet<String>)> {
 		let draft = publication::Draft::new(store, &self.tenant).await?;
 		let base = draft.files(&self.base).await?;
-		fold::recovered_work(&draft, base, self.patch.as_ref(), self.inherited.as_ref()).await
+		let (mut files, special) =
+			fold::recovered_work(&draft, base, self.patch.as_ref(), self.inherited.as_ref())
+				.await?;
+		if let Some(archive) = &self.archive {
+			fold::final_children::restore(&draft, archive, &mut files).await?;
+		}
+		Ok((files, special))
 	}
 
 	/// The digest of each of `paths` that is a regular file here; `None` when

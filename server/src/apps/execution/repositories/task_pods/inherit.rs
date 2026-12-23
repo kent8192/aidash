@@ -143,10 +143,12 @@ pub(super) enum Lower {
 		tree: Box<ReadyTree>,
 		patch: Option<LayerPatch>,
 	},
-	/// A released Layer's base with its saved patch over it.
+	/// A released Layer's base with its saved patch and then its retained
+	/// archive over it.
 	Recovered {
 		base: SpaceBaseVersion,
-		patch: SpaceBaseVersion,
+		patch: Option<SpaceBaseVersion>,
+		archive: Option<SpaceBaseVersion>,
 	},
 	/// A recorded version placement can use as it is.
 	Stored(SpaceBaseVersion),
@@ -407,8 +409,9 @@ async fn adopt(
 
 /// The last verified tree of a Layer without a readable volume: its folded
 /// result, a retained result, or its base with the latest observed patch
-/// applied. `None` when it never wrote anything verifiable. Runs under the
-/// Space lock; laying the patch over the base is a [`Preparation`].
+/// and what its Fold left out applied. `None` when it never wrote anything
+/// verifiable. Runs under the Space lock; laying the patch and the archive
+/// over the base is a [`Preparation`].
 pub(super) async fn recovered(
 	locked: &mut Locked<'_>,
 	tenant: &str,
@@ -416,18 +419,30 @@ pub(super) async fn recovered(
 	layer: &TaskLayer,
 ) -> Result<std::result::Result<Option<SpaceBaseVersion>, PlacementWait>> {
 	let tx = locked.tx();
-	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+	let archived = fold::final_children::archived(layer);
+	if let Some(id) = layer
+		.result_version_id
+		.or(layer.retained_version_id.filter(|_| !archived))
+	{
 		return Ok(Ok(Some(stint::version(tx, id).await?)));
 	}
 	let base = stint::version(tx, layer.base_version_id).await?;
-	let Some(patch) = layer.patch_version_id else {
+	let patch = match layer.patch_version_id {
+		Some(id) => Some(stint::version(tx, id).await?),
+		None => None,
+	};
+	let archive = match layer.retained_version_id {
+		Some(id) => Some(stint::version(tx, id).await?),
+		None => None,
+	};
+	if patch.is_none() && archive.is_none() {
 		return Ok(Ok(
 			(base.digest != bases::empty_digest().to_string()).then_some(base)
 		));
-	};
-	let patch = stint::version(tx, patch).await?;
-	// The base and the patch own every file the new version names, and the
-	// caller holds the Layer that keeps both.
+	}
+	let id = |version: &Option<SpaceBaseVersion>| version.as_ref().map(|v| v.id);
+	// The base, the patch and the archive own every file the new version
+	// names, and the caller holds the Layer that keeps them.
 	let work = locked
 		.prepared()
 		.and_then(|prepared| match (&prepared.lower, &prepared.adoption) {
@@ -435,16 +450,23 @@ pub(super) async fn recovered(
 				Lower::Recovered {
 					base: from,
 					patch: laid,
+					archive: over,
 				},
 				Adoption::Patched { work, .. },
-			) if from.id == base.id && laid.id == patch.id => Some(work.clone()),
+			) if from.id == base.id && id(laid) == id(&patch) && id(over) == id(&archive) => {
+				Some(work.clone())
+			}
 			_ => None,
 		});
 	let Some(work) = work else {
 		return Ok(Err(PlacementWait::Prepare(Preparation::new(
 			tenant,
 			space,
-			Lower::Recovered { base, patch },
+			Lower::Recovered {
+				base,
+				patch,
+				archive,
+			},
 		))));
 	};
 	locked.promote_prepared().await?;
@@ -456,8 +478,8 @@ pub(super) async fn recovered(
 /// A ready tree refuses a member no restore can recreate, as a live hand-off
 /// does, and when the source's uninstalled patch applies (its upper wrote
 /// nothing under `work/`), the patch lies over the tree. A released Layer's
-/// patch lies over its base. Completed children lie over whichever lower
-/// results. The new blobs all this adds are staged together.
+/// patch and retained archive lie over its base. Completed children lie over
+/// whichever lower results. The new blobs all this adds are staged together.
 pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<Prepared> {
 	crate::database::provider_io::require_no_transaction("Task Layer placement preparation");
 	let tenant = preparation.tenant.as_str();
@@ -477,9 +499,18 @@ pub(crate) async fn prepare(store: &Store, preparation: &Preparation) -> Result<
 			let adoption = prepare_tree(&mut draft, tree, patch.as_ref(), &mut pins).await?;
 			(adoption, tree.effective_work.clone())
 		}
-		Lower::Recovered { base, patch } => {
+		Lower::Recovered {
+			base,
+			patch,
+			archive,
+		} => {
 			let mut files = draft.files(base).await?;
-			fold::apply_patch(&draft, patch, &mut files).await?;
+			if let Some(patch) = patch {
+				fold::apply_patch(&draft, patch, &mut files).await?;
+			}
+			if let Some(archive) = archive {
+				fold::final_children::restore(&draft, archive, &mut files).await?;
+			}
 			let work = draft.version(files)?;
 			(Adoption::Patched { work, layout: None }, base.clone())
 		}

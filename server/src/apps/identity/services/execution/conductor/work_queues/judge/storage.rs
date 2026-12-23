@@ -1051,8 +1051,8 @@ mod tests {
 
 	#[test]
 	fn participants_that_share_a_saved_tree_each_get_their_files() {
-		let shared = (Uuid::new_v4(), None, None);
-		let other = (shared.0, Some(Uuid::new_v4()), None);
+		let shared = (Uuid::new_v4(), [None; 3]);
+		let other = (shared.0, [Some(Uuid::new_v4()), None, None]);
 		let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
 		let trees = by_tree([
 			(shared, "shared", paths(&["a.txt"])),
@@ -1113,8 +1113,8 @@ mod tests {
 	#[test]
 	fn judgment_uses_only_the_saved_tree_it_prefetched() {
 		let digest = Digest::from_bytes(Sha256::digest(b"kept").into());
-		let tree = (Uuid::new_v4(), Some(Uuid::new_v4()), None);
-		let gone = (Uuid::new_v4(), None, None);
+		let tree = (Uuid::new_v4(), [Some(Uuid::new_v4()), None, None]);
+		let gone = (Uuid::new_v4(), [None; 3]);
 		let mut files = FetchedFiles::default();
 		files.saved.insert(
 			tree,
