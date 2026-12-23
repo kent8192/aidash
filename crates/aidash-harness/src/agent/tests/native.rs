@@ -1502,6 +1502,7 @@ async fn message_summarized_preserves_history_prefix_when_cache_rendering_is_pin
 	fixture.run.context.native_revision = revision;
 	fixture.run.context.cache_pin = features.map(|features| Pin {
 		features,
+		task_state: false,
 		salt_version: 1,
 	});
 	fixture.run.context.run_message_summary = "Summary of inputs through 185.".into();

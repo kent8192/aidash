@@ -1219,22 +1219,22 @@ mod tests {
 
 		offloaded_probe = probe("tenant-a", 1, Some(first.snapshot));
 		offloaded_probe.strict = true;
-		let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			observe(
-				&offloaded_probe,
-				&second_req,
-				&body("aidash.context.offloaded-result/1", "Summary through 186."),
-			)
-		}));
-		let message = panic
-			.expect_err("strict probe must reject in-place history offload")
-			.downcast_ref::<String>()
-			.cloned()
-			.unwrap_or_default();
-		assert_eq!(
-			message,
-			"pinned Native prefix contract violated in Some(History)"
-		);
+		let changed = body("aidash.context.offloaded-result/1", "Summary through 186.");
+		let result = encode_fixture(&offloaded_probe, &second_req, &changed);
+		if cfg!(debug_assertions) {
+			let error = result.unwrap_err();
+			assert!(error.provider_dispatch_blocked());
+			let crate::Error::Port(source) = error else {
+				panic!("expected a dispatch refusal")
+			};
+			let failure = source
+				.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+				.unwrap();
+			assert_eq!(failure.0, Some(Section::History));
+		} else {
+			assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+		}
+		assert!(offloaded_probe.take().unwrap().evidence.violation);
 	}
 
 	#[rstest]
