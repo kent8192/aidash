@@ -479,7 +479,11 @@ async fn check_provenance_source(
 			.as_str()
 			.or_else(|| meta["node"].as_str());
 		match target_scope {
-			MemoryScope::Tenant if scope_kind != "tenant" => exceeds = true,
+			MemoryScope::Tenant => {
+				if scope_kind != "tenant" {
+					exceeds = true;
+				}
+			}
 			MemoryScope::Node(target_node) => match scope_kind.as_str() {
 				"tenant" => {}
 				"node" if origin_node == Some(target_node.as_str()) => {}

@@ -118,10 +118,6 @@ pub struct RecordedVerdict {
 	pub targets: BTreeSet<String>,
 }
 
-const fn default_parse_attempts() -> u8 {
-	1
-}
-
 /// Six-state observation of physical settlement durability (ADR 0238).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -133,9 +129,11 @@ pub enum SettlementObservation {
 	/// An unparseable JSON reply was confirmed and settled.
 	/// `parse_attempts` counts malformed replies observed for this logical
 	/// judgment including this one, independent of prior provider failures.
+	/// Legacy records omit this field (`0`), which reconciles conservatively
+	/// as `attempt_index + 1` so no extra retry is invented.
 	MalformedResponse {
 		attempt_index: u8,
-		#[serde(default = "default_parse_attempts")]
+		#[serde(default)]
 		parse_attempts: u8,
 		detail: String,
 	},
@@ -209,19 +207,31 @@ pub fn reconcile_settlement(
 			attempt_index,
 			parse_attempts,
 			detail,
-		} => match (*parse_attempts < max_parse_attempts)
-			.then(|| attempt_index.checked_add(1))
-			.flatten()
-		{
-			Some(next_attempt_index) => SettlementDirective::RetryParse {
-				next_attempt_index,
-				detail: detail.clone(),
-			},
-			None => SettlementDirective::FailJudgment {
-				attempt_index: *attempt_index,
-				reason: format!("Malformed judge response exhausted parse retries: {detail}"),
-			},
-		},
+		} => {
+			let physical_attempts = attempt_index.saturating_add(1);
+			// Omitted (`0`) or out-of-range parse counts fall back
+			// conservatively to `physical_attempts` so legacy or invalid
+			// payloads never gain an extra retry.
+			let effective_parse_attempts =
+				if *parse_attempts == 0 || *parse_attempts > physical_attempts {
+					physical_attempts
+				} else {
+					*parse_attempts
+				};
+			match (effective_parse_attempts < max_parse_attempts)
+				.then(|| attempt_index.checked_add(1))
+				.flatten()
+			{
+				Some(next_attempt_index) => SettlementDirective::RetryParse {
+					next_attempt_index,
+					detail: detail.clone(),
+				},
+				None => SettlementDirective::FailJudgment {
+					attempt_index: *attempt_index,
+					reason: format!("Malformed judge response exhausted parse retries: {detail}"),
+				},
+			}
+		}
 		SettlementObservation::VerdictRecorded(verdict) => {
 			SettlementDirective::RecheckRecorded(verdict.clone())
 		}

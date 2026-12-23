@@ -227,14 +227,26 @@ pub fn run(args: &[&str]) -> Result<()> {
 
 fn storage_probe() -> Result<serde_json::Value> {
 	use std::io::Write;
-	let path = format!(".aidash-storage-probe-{}", std::process::id());
+	use std::time::{SystemTime, UNIX_EPOCH};
+	let nonce = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map(|d| d.as_nanos())
+		.unwrap_or(0);
+	let path = format!(".aidash-storage-probe-{}-{nonce}", std::process::id());
 	let payload = b"aidash-storage-probe";
-	let mut file = fs::File::create(&path)?;
-	file.write_all(payload)?;
-	file.sync_all()?;
-	drop(file);
-	let observed = fs::read(&path)?;
+	let mut file = fs::OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&path)?;
+	let check = (|| -> Result<()> {
+		file.write_all(payload)?;
+		file.sync_all()?;
+		drop(file);
+		let observed = fs::read(&path)?;
+		ensure!(observed == payload, "storage probe read-back mismatch");
+		Ok(())
+	})();
 	let _ = fs::remove_file(&path);
-	ensure!(observed == payload, "storage probe read-back mismatch");
-	Ok(json!({"storage_verified": true}))
+	check?;
+	Ok(json!({"storage_verified": true, "bytes_verified": payload.len()}))
 }

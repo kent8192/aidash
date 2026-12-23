@@ -561,6 +561,90 @@ impl Controller {
 		let _ = self.observe_provider(pod_uid, index.instance).await;
 	}
 
+	/// Retire an isolated Pod cleanly, reconciling its allocation receipt and
+	/// clearing the `aidash.dev/allocation-receipt` finalizer before waiting
+	/// for Pod disappearance. Works even during startup recovery (before the
+	/// background allocation monitor starts) and even if a prior process
+	/// crashed between `kube.create` and `register_isolated_allocation`.
+	pub(crate) async fn retire_isolated_pod(
+		&self,
+		pod: &k8s_openapi::api::core::v1::Pod,
+	) -> anyhow::Result<()> {
+		use anyhow::Context;
+		let name = pod
+			.metadata
+			.name
+			.as_deref()
+			.context("missing isolated pod name")?;
+		let uid = pod
+			.metadata
+			.uid
+			.as_deref()
+			.context("missing isolated pod UID")?;
+		let has_receipt_finalizer = pod
+			.metadata
+			.finalizers
+			.as_ref()
+			.is_some_and(|list| list.iter().any(|f| f == "aidash.dev/allocation-receipt"));
+		if has_receipt_finalizer && let Ok(pod_uid) = Uuid::parse_str(uid) {
+			if !self.allocation_path(pod_uid).try_exists()?
+				&& let Some(op_str) = name.strip_prefix("operation-")
+				&& let Ok(operation_id) = Uuid::parse_str(op_str)
+			{
+				let annotations = pod.metadata.annotations.as_ref();
+				let area_id = annotations
+					.and_then(|a| a.get("aidash/area"))
+					.map(String::as_str)
+					.unwrap_or(op_str);
+				let wire_digest = annotations
+					.and_then(|a| a.get("aidash/digest"))
+					.map(String::as_str)
+					.unwrap_or("");
+				let epoch = annotations
+					.and_then(|a| a.get("aidash/epoch"))
+					.and_then(|s| s.parse::<u64>().ok())
+					.unwrap_or(1);
+				let tenant = annotations
+					.and_then(|a| a.get("aidash/tenant"))
+					.map(String::as_str)
+					.unwrap_or("");
+				self.register_isolated_allocation(
+					pod_uid,
+					name,
+					operation_id,
+					tenant,
+					area_id,
+					epoch,
+					wire_digest,
+					pod.metadata.resource_version.as_deref(),
+				)
+				.await?;
+			}
+			self.mark_allocation_cleanup_ready(pod_uid).await?;
+			let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+			loop {
+				self.observe_allocation_once(pod_uid).await;
+				let path = self.allocation_path(pod_uid);
+				let released = path.try_exists().unwrap_or(false)
+					&& read(&path).is_ok_and(|rec| rec["released"] == true);
+				if released {
+					break;
+				}
+				if self.kube.get(name).await?.is_none() {
+					return Ok(());
+				}
+				if tokio::time::Instant::now() >= deadline {
+					anyhow::bail!(
+						"isolated pod {name} ({uid}) allocation receipt finalizer did not clear in time"
+					);
+				}
+				tokio::time::sleep(Duration::from_millis(200)).await;
+			}
+		}
+		self.kube.delete(name, uid, Duration::from_secs(70)).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn observe_allocations(&self) {
 		let Ok(index) = self.index() else { return };
 		let ids = {

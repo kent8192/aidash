@@ -449,7 +449,7 @@ pub(crate) async fn execute(
 					evidence,
 				} => {
 					let col_id =
-						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
+						resolve_collection_id_for_admin(f, &identity, &node, &collection).await?;
 					let record = service::restore_record(
 						f, &identity, &node, col_id, id, evidence, &call_ctx,
 					)

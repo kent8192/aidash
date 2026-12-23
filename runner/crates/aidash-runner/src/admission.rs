@@ -135,6 +135,7 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			"aidash/area": origin.area_id,
 			"aidash/digest": origin.wire_digest,
 			"aidash/epoch": origin.epoch.to_string(),
+			"aidash/tenant": origin.tenant,
 		});
 	}
 	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,
@@ -274,13 +275,23 @@ impl Controller {
 			.map_err(|_| anyhow::anyhow!("duplicate proof"))
 	}
 	pub(crate) async fn ephemeral(&self, id: Uuid, profile: Profile) -> Result<V> {
+		let record_filename = match &profile {
+			Profile::Admission => None,
+			Profile::Document { .. } => Some(format!("document-{id}.json")),
+			Profile::Query { .. } => Some(format!("query-{id}.json")),
+		};
 		let is_cancelled = || async {
-			if matches!(profile, Profile::Admission) {
+			let Some(filename) = record_filename.as_deref() else {
 				return false;
-			}
+			};
 			let _guard = self.isolated_lock.lock().await;
-			let path = self.root.join("isolated").join(format!("{id}.json"));
-			crate::journal::read(&path).is_ok_and(|rec| rec["cancel"] == true)
+			let path = self.root.join("isolated").join(filename);
+			match crate::journal::read(&path) {
+				Ok(rec) => rec["cancel"] == true,
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+				// Fail closed if the journal record cannot be read.
+				Err(_) => true,
+			}
 		};
 		if is_cancelled().await {
 			anyhow::bail!("isolated operation cancelled before pod creation");
@@ -296,9 +307,8 @@ impl Controller {
 			.insert("aidash-instance".into(), instance.to_string());
 		let name = format!("operation-{id}");
 		let created = self.kube.create(&pod).await?;
-		let uid = created.metadata.uid.context("pod uid")?;
+		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let parsed_uid = Uuid::parse_str(&uid).ok();
-		let has_allocation = profile.allocation().is_some();
 		if let (Some(origin), Some(pod_uid)) = (profile.allocation(), parsed_uid) {
 			self.register_isolated_allocation(
 				pod_uid,
@@ -333,15 +343,7 @@ impl Controller {
 			}
 			.await
 		};
-		if has_allocation && let Some(pod_uid) = parsed_uid {
-			let _ = self.mark_allocation_cleanup_ready(pod_uid).await;
-		}
-		self.kube
-			.delete(&name, &uid, Duration::from_secs(70))
-			.await?;
-		if has_allocation && let Some(pod_uid) = parsed_uid {
-			self.observe_allocation_once(pod_uid).await;
-		}
+		self.retire_isolated_pod(&created).await?;
 		result
 	}
 	async fn run_profile(&self, id: Uuid, pod: &Pod, name: &str, profile: Profile) -> Result<V> {

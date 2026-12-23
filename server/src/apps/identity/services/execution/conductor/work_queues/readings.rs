@@ -26,6 +26,7 @@ fn canonical_source(source: &EvidenceSource) -> Option<MediaSourceRef> {
 	match source {
 		EvidenceSource::Bound(target) => Some(target.clone()),
 		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw),
+		EvidenceSource::Input => None,
 	}
 }
 
@@ -197,6 +198,30 @@ pub(super) fn submit(
 				"View the assigned page image before submitting its transcription.".into(),
 			)
 		})?;
+	// Refuse a conflicting page image version before committing so peers cannot
+	// deadlock in WaitingForPeers with irreconcilable committed digests.
+	if let Some(existing) = prog.readings.iter().rev().find(|r| {
+		r.participant != who
+			&& r.image.origin.source_ref() == target
+			&& r.image.page == page
+			&& exec
+				.participants
+				.get(r.participant.as_str())
+				.and_then(ItemParticipant::source)
+				.as_ref() == Some(&r.origin)
+	}) && (
+		&existing.image.origin,
+		existing.image.source_digest.as_str(),
+		existing.image.page_image.as_str(),
+	) != (
+		&image.origin,
+		image.source_digest.as_str(),
+		image.page_image.as_str(),
+	) {
+		return Err(Error::Conflict(
+			"Assigned page image changed between independent readers; reload the latest version before resubmitting.".into(),
+		));
+	}
 	prog.readings.push(FirstReading {
 		origin,
 		participant: who.into(),
@@ -250,12 +275,7 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	.execute(&mut **access.tx)
 	.await?;
 	// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
-	crate::apps::execution::models::InputRecord::request_wake(
-		&mut **access.tx,
-		run_id,
-		"independent_reading_released",
-	)
-	.await?;
+	RunInput::request_wake(&mut **access.tx, run_id, "independent_reading_released").await?;
 	Ok(())
 }
 

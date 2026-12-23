@@ -6569,7 +6569,9 @@ async fn wake_for_context_retry(
 		)
 		.order_by("id", reinhardt::query::Order::Asc);
 	if !already_woken_cards.is_empty() {
-		query.and_where(Expr::col("thread_id").is_not_in(already_woken_cards.iter().copied()));
+		query.and_where(
+			Expr::col("thread_id").is_not_in(already_woken_cards.iter().copied().map(Expr::value)),
+		);
 	}
 	let recipients: Vec<Uuid> =
 		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))

@@ -954,7 +954,7 @@ impl Controller {
 						.iter()
 						.any(|d| d.as_str() == Some(base_digest.as_str()))
 				});
-		let compatible = !update_pending || digest_allowed || ready;
+		let compatible = !update_pending || digest_allowed;
 
 		let mut live_processes = Vec::new();
 		let cmd_dir = journal.join("execution-v2");

@@ -534,12 +534,13 @@ impl Controller {
 			.instance;
 		let selector = format!("aidash-isolated=true,aidash-instance={instance}");
 		for pod in self.kube.list(&selector).await? {
-			let name = pod.metadata.name.context("missing isolated pod name")?;
+			let name = pod
+				.metadata
+				.name
+				.as_deref()
+				.context("missing isolated pod name")?;
 			anyhow::ensure!(name.starts_with("operation-"), "unexpected isolated pod");
-			let uid = pod.metadata.uid.context("missing isolated pod UID")?;
-			self.kube
-				.delete(&name, &uid, Duration::from_secs(70))
-				.await?;
+			self.retire_isolated_pod(&pod).await?;
 		}
 		let root = self.isolated_root();
 		if root.try_exists()? {
@@ -554,6 +555,11 @@ impl Controller {
 					continue;
 				}
 				let mut record = read(&path)?;
+				let had_worker_active = record["worker_active"] == true;
+				if had_worker_active {
+					// No worker task from a previous Runner process is alive after restart.
+					record["worker_active"] = json!(false);
+				}
 				if matches!(
 					record["status"].as_str(),
 					Some("verifying" | "running" | "cancelling")
@@ -593,6 +599,8 @@ impl Controller {
 					} else {
 						record["termination_confirmed"] = json!(false);
 					}
+					save(&path, &record)?;
+				} else if had_worker_active {
 					save(&path, &record)?;
 				}
 			}
@@ -637,12 +645,7 @@ impl Controller {
 					return Err(unavailable());
 				}
 			}
-			self.kube
-				.delete(
-					&name,
-					&pod.metadata.uid.ok_or_else(unavailable)?,
-					Duration::from_secs(70),
-				)
+			self.retire_isolated_pod(&pod)
 				.await
 				.map_err(|_| unavailable())?;
 		}
@@ -1184,6 +1187,12 @@ impl Controller {
 				if let Some(op) = active_op {
 					let qpath = root.join(format!("query-{op}.json"));
 					if let Ok(mut q) = read(&qpath) {
+						if q["worker_active"] == true {
+							q["status"] = json!("cancelling");
+							q["termination_confirmed"] = json!(false);
+							persist(&qpath, &q)?;
+							return json_reply(json!({"termination_confirmed": false}));
+						}
 						q["termination_confirmed"] = json!(true);
 						if matches!(
 							q["status"].as_str(),
@@ -1314,6 +1323,11 @@ impl Controller {
 						self.retire_isolated(op).await?;
 						let _guard = self.isolated_lock.lock().await;
 						let mut record = read(&path).map_err(|_| unavailable())?;
+						if record["status"] == "cancelled"
+							&& record["termination_confirmed"] == true
+						{
+							return json_reply(receipt(&record)?);
+						}
 						// Do not confirm termination while an in-flight worker can still
 						// call kube.create(&pod); the worker clears worker_active once
 						// ephemeral() settles and retires any Pod it created.

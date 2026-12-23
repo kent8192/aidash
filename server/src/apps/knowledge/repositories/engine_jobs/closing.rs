@@ -293,16 +293,35 @@ pub(super) async fn learn(
 								.transpose()?,
 						);
 						if let Some((unit_id, revision, prev)) = published.get_mut(&key) {
-							if prev == content {
+							let mut combined = prev.clone();
+							if combined.mental_model.is_none() {
+								combined.mental_model = content.mental_model.clone();
+							}
+							for entity in &content.entities {
+								if !combined.entities.contains(entity) {
+									combined.entities.push(entity.clone());
+								}
+							}
+							for evidence in &content.evidence {
+								if !combined.evidence.contains(evidence) {
+									combined.evidence.push(evidence.clone());
+								}
+							}
+							for link in &content.links {
+								if !combined.links.contains(link) {
+									combined.links.push(link.clone());
+								}
+							}
+							if *prev == combined {
 								continue;
 							}
 							changes.push(Change::Correct {
 								id: *unit_id,
 								expected_revision: *revision,
-								content: content.clone(),
+								content: combined.clone(),
 							});
 							*revision += 1;
-							*prev = content.clone();
+							*prev = combined;
 						} else {
 							let id = crate::semantic::native_memory::request_id(
 								operation,

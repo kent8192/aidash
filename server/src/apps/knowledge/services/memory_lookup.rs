@@ -159,14 +159,7 @@ pub(crate) async fn visible(
 		};
 		if !allowed
 			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
-			|| !db::authorized(
-				&mut **access.tx,
-				&tenant,
-				&access.subjects,
-				&scope,
-				&sources,
-			)
-			.await?
+			|| !db::authorized(&mut access.tx, &tenant, &access.subjects, &scope, &sources).await?
 		{
 			return Ok(false);
 		}
@@ -273,9 +266,8 @@ pub(crate) async fn execute(
 	} else {
 		(Utc::now(), None)
 	};
-	let tx = &mut **access.tx;
 	let docs = db::candidates(
-		tx,
+		&mut **access.tx,
 		&tenant,
 		&scope,
 		&request,
@@ -299,11 +291,12 @@ pub(crate) async fn execute(
 			Lookup::Read(p) => p.revision.unwrap_or(doc.revision),
 			_ => doc.revision,
 		};
-		let sources = db::provenance(tx, &tenant, doc.id, revision).await?;
-		if !db::authorized(tx, &tenant, &access.subjects, &scope, &sources).await? {
+		let sources = db::provenance(&mut **access.tx, &tenant, doc.id, revision).await?;
+		if !db::authorized(&mut access.tx, &tenant, &access.subjects, &scope, &sources).await? {
 			last = Some(doc.id);
 			continue;
 		}
+		let tx = &mut **access.tx;
 		match &request {
 			Lookup::Read(p) => {
 				let body = db::body(tx, &tenant, doc, revision).await?;

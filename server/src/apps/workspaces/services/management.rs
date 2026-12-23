@@ -601,7 +601,7 @@ impl CollaborationManagement {
 						.await?
 					}
 				};
-				super::super::repositories::topology_history::work_queues::filter_current_queues_for_card(
+				super::super::repositories::topology_history::filter_current_queues_for_card(
 					access,
 					id,
 					std::slice::from_mut(&mut summary),

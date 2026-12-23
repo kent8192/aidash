@@ -34,7 +34,15 @@ pub enum HoldCause {
 	MissingRecoveryOwner,
 	CapabilityMismatch,
 	ContextOverflow,
-	SettlementAmbiguous { attempt_index: u8 },
+	SettlementAmbiguous {
+		attempt_index: u8,
+	},
+	/// Settlement remained in-flight when authority was revoked: auto-resend
+	/// stays forbidden while awaiting billing settlement, and any late verdict
+	/// for this key is invalidated rather than adopted (ADR 0238 §2).
+	SettlementAmbiguousRevoked {
+		attempt_index: u8,
+	},
 	JudgeFailureLimitReached,
 }
 
@@ -432,6 +440,36 @@ impl GoalJudgmentMachine {
 				{
 					handle_awaiting_settlement(policy, key, budget, event, state)
 				}
+				// Authority revocation during an ambiguous settlement keeps
+				// auto-resend forbidden, but permanently records revocation so
+				// a late verdict for this attempt can only reconcile billing
+				// and invalidate, never be adopted (ADR 0238 §2).
+				JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+					UnverifiableCause::AuthorityRevoked,
+				)) => enter_hold(
+					key.clone(),
+					HoldCause::SettlementAmbiguousRevoked {
+						attempt_index: *attempt_index,
+					},
+					None,
+					Some(*attempt_index),
+				),
+				_ => noop(state),
+			},
+			JudgmentState::Hold {
+				key,
+				cause: HoldCause::SettlementAmbiguousRevoked { attempt_index },
+				..
+			} => match &event {
+				JudgmentEvent::SettlementObserved(_, observation)
+					if observation.attempt_index() == Some(*attempt_index)
+						&& !matches!(
+							observation,
+							SettlementObservation::InFlightUnknown { .. }
+						) =>
+				{
+					invalidate(key.clone(), None)
+				}
 				_ => noop(state),
 			},
 			JudgmentState::AwaitingHuman {
@@ -478,15 +516,21 @@ impl GoalJudgmentMachine {
 				// Authority revocation while already in a recoverable Hold
 				// discards any preserved verdict so later Reevaluate cannot
 				// recheck or adopt a pre-revocation verdict (ADR 0238 §2).
-				// Ambiguous settlement preserves its distinct no-resend hold.
 				JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-					UnverifiableReason::AuthorityRevoked,
-				)) if !matches!(cause, HoldCause::SettlementAmbiguous { .. }) => enter_hold(
-					key.clone(),
-					HoldCause::AuthorityRevoked,
-					None,
-					*expected_attempt,
-				),
+					UnverifiableCause::AuthorityRevoked,
+				)) if !matches!(
+					cause,
+					HoldCause::SettlementAmbiguous { .. }
+						| HoldCause::SettlementAmbiguousRevoked { .. }
+				) =>
+				{
+					enter_hold(
+						key.clone(),
+						HoldCause::AuthorityRevoked,
+						None,
+						*expected_attempt,
+					)
+				}
 				_ => noop(state),
 			},
 			JudgmentState::AwaitingHuman { .. }
@@ -545,7 +589,8 @@ fn handle_reevaluate(
 				..
 			} => recheck(current, verdict.clone()),
 			JudgmentState::Hold {
-				cause: HoldCause::SettlementAmbiguous { .. },
+				cause:
+					HoldCause::SettlementAmbiguous { .. } | HoldCause::SettlementAmbiguousRevoked { .. },
 				..
 			} => JudgmentTransition {
 				state: state.clone(),

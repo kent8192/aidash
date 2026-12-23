@@ -7,7 +7,7 @@ use aidash_domain::{
 	memory::dreaming::{DEFAULT_DAILY_CALLS, deferral},
 };
 use reinhardt::query::{
-	ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -285,7 +285,7 @@ pub(super) async fn configure(
 				Alias::new("metadata"),
 				Expr::cust("jsonb_set(metadata, '{rebuild}', 'true'::jsonb, true)"),
 			)
-			.and_where(Expr::col("tenant").eq(access.tenant.as_str()))
+			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 			.and_where(Expr::col("scope_kind").eq("node"))
 			.and_where(Expr::col("revoked").eq(false))
 			.and_where(Expr::col("doc_kind").eq("topic"))

@@ -2268,7 +2268,8 @@ pub async fn graphql(
 		call_context,
 		request_locale,
 	};
-	let is_mutation = gql_request.query.trim_start().starts_with("mutation");
+	let is_mutation =
+		graphql_operation_is_mutation(&gql_request.query, gql_request.operation_name.as_deref());
 	let response = SCHEMA.execute(gql_request.data(gql_ctx)).await;
 	let encoded = match serde_json::to_vec(&response) {
 		Ok(bytes) => bytes,
@@ -2302,4 +2303,26 @@ pub async fn graphql(
 	Ok(Response::ok()
 		.with_body(encoded)
 		.with_header("Content-Type", "application/json"))
+}
+
+fn graphql_operation_is_mutation(query: &str, operation_name: Option<&str>) -> bool {
+	use async_graphql::parser::types::{DocumentOperations, OperationType};
+	let Ok(doc) = async_graphql::parser::parse_query(query) else {
+		return false;
+	};
+	match doc.operations {
+		DocumentOperations::Single(op) => op.node.ty == OperationType::Mutation,
+		DocumentOperations::Multiple(ops) => {
+			if let Some(name) = operation_name {
+				ops.get(name)
+					.is_some_and(|op| op.node.ty == OperationType::Mutation)
+			} else if ops.len() == 1 {
+				ops.values()
+					.next()
+					.is_some_and(|op| op.node.ty == OperationType::Mutation)
+			} else {
+				false
+			}
+		}
+	}
 }

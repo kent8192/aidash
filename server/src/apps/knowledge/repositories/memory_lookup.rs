@@ -254,14 +254,14 @@ pub(crate) async fn provenance(
 }
 
 pub(crate) async fn authorized(
-	tx: &mut Tx,
+	tx: &mut native::Transaction,
 	tenant: &str,
 	subjects: &[String],
 	scope: &MemoryScope,
 	sources: &[ProvenanceRef],
 ) -> Result<bool> {
 	if !sources.is_empty() && tx.pool().memory_recovery().is_some() {
-		let refs: super::memory_documents::phase2::Sources = sources.iter().cloned().collect();
+		let refs: aidash_domain::memory::synthesis::Sources = sources.iter().cloned().collect();
 		if subjects.is_empty() {
 			if !super::memory_documents::phase2::admit(tx, tenant, &refs, None, true).await? {
 				return Ok(false);
@@ -295,7 +295,7 @@ pub(crate) async fn authorized(
 				.lock(LockType::Share)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_optional(&mut *tx)
+		.fetch_optional(&mut **tx)
 		.await?;
 		let Some(row) = row else { return Ok(false) };
 		let kind = row.try_get::<Option<String>>("revocation_kind")?;
@@ -328,7 +328,7 @@ pub(crate) async fn authorized(
 				q.and_where(Expr::col("scope_kind").eq("tenant"));
 			}
 			if native::query(&q.lock(LockType::Share).to_string(PostgresQueryBuilder))
-				.fetch_optional(&mut *tx)
+				.fetch_optional(&mut **tx)
 				.await?
 				.is_none()
 			{
@@ -343,7 +343,7 @@ pub(crate) async fn authorized(
 				.and_where(Expr::col("source_id").eq(Expr::value(source.source_id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut *tx)
+		.fetch_all(&mut **tx)
 		.await?;
 		for fence in fences {
 			match fence.try_get::<String>("revocation_kind")?.as_str() {

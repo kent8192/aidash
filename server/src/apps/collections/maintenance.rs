@@ -179,14 +179,21 @@ async fn purge_expired_collections(
 		let node: String = row.get("node").map_err(framework)?;
 		expired.push((id, node));
 	}
-	// Remove outgoing rules on all selected expired collections first so cyclic
+	// Remove unique-value rows before rules (collection_unique_values.rule_id
+	// references collection_rules with NO ACTION FK), and remove outgoing rules
+	// on all selected expired collections before deleting collections so cyclic
 	// references among expired collections do not violate FK constraints.
+	for (col_id, node) in &expired {
+		delete_where_collection(&mut *tx, "collection_unique_values", tenant, node, *col_id)
+			.await?;
+	}
 	for (col_id, node) in &expired {
 		delete_where_collection(&mut *tx, "collection_rules", tenant, node, *col_id).await?;
 	}
 	for (col_id, node) in expired {
-		// Also clear any incoming rules from other already-expired collections
-		// not in this batch (all live incoming rules were excluded above).
+		// Also clear any incoming unique values and rules from other
+		// already-expired collections not in this batch (all live incoming
+		// rules were excluded above).
 		let (del_in_sql, del_in_vals) = Query::delete()
 			.from_table(Alias::new("collection_rules"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
@@ -196,8 +203,6 @@ async fn purge_expired_collections(
 		tx.execute(&del_in_sql, convert_values(del_in_vals))
 			.await
 			.map_err(framework)?;
-		delete_where_collection(&mut *tx, "collection_unique_values", tenant, &node, col_id)
-			.await?;
 		delete_where_collection(
 			&mut *tx,
 			"collection_record_versions",

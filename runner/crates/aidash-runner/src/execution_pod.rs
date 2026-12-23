@@ -648,7 +648,7 @@ impl Controller {
 		let docker = state["docker_enabled"] == true;
 		let accepted = now();
 		let time_limited = req.background && kind == "shell";
-		let deadline = time_limited.then_some(accepted + timeout);
+		let deadline = time_limited.then_some(accepted + f64::from(timeout));
 		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":accepted,"running_at":accepted,"time_limited":time_limited,"deadline":deadline,"notify_on_exit":req.notify_on_exit,"persistent_stop":true,"helper_protocol":"2.1.0","command_slots":slots});
 		if let Some(d) = client_digest {
 			r["client_digest"] = json!(d)
@@ -1004,7 +1004,18 @@ impl Controller {
 				.await
 				.map_err(|_| fail("volume_unprovisionable"))?
 		};
-		if serde_json::to_value(&volume.metadata.labels).map_err(|_| bad())?
+		let mut actual_labels = volume.metadata.labels.clone().unwrap_or_default();
+		// Allow legacy layer PVCs created before incarnation labels were moved
+		// off PVC metadata, while still requiring exact match on all current
+		// ownership/layer/space labels (`aidash.run/task-layer`, `aidash.run/scratch-space`).
+		for legacy_key in [
+			"aidash.run/pod",
+			"aidash.run/pod-generation",
+			"aidash.run/task-generation",
+		] {
+			actual_labels.remove(legacy_key);
+		}
+		if serde_json::to_value(&actual_labels).map_err(|_| bad())?
 			!= settings["claim"]["metadata"]["labels"]
 		{
 			return Err(fail("unconfirmed_layer_volume"));

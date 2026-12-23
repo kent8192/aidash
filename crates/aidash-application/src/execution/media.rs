@@ -604,8 +604,9 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
+				let remaining = RAW_MEDIA_MEMORY_BYTES.saturating_sub(raw_bytes) as u64;
 				let (digest, bytes) = scope
-					.scratch_snapshot(&selection.scratch_path, u64::MAX)
+					.scratch_snapshot(&selection.scratch_path, remaining)
 					.await?;
 				// A complete new version is distinct from a change during the read.
 				if digest != selection.expected_digest {
@@ -626,6 +627,12 @@ pub async fn selected(
 			}
 			ModelMedia::DriveFile(selection) => {
 				let (path, part) = scope.drive_file(selection).await?;
+				raw_bytes = raw_bytes.saturating_add(part.memory_bytes());
+				if raw_bytes > RAW_MEDIA_MEMORY_BYTES {
+					return Err(Error::Invalid(
+						"selected raw-byte media exceeds the worker fallback memory limit".into(),
+					));
+				}
 				parts.push(ContentPart::Text(format!("Selected Drive file: {path}")));
 				parts.push(part);
 				continue;
@@ -725,10 +732,16 @@ pub fn cost(parts: &[ContentPart]) -> MediaLimits {
 }
 
 pub fn check_limits(model: &ModelConfig, parts: &[ContentPart]) -> Result<()> {
-	let mut limits = limits(model);
-	if !limits.admit(cost(parts)) {
+	let limits = limits(model);
+	let batch = cost(parts);
+	if batch.images > limits.images {
 		return Err(Error::Invalid(
 			"run media batch exceeds the model's image count limit".into(),
+		));
+	}
+	if batch.bytes > limits.bytes {
+		return Err(Error::Invalid(
+			"run media batch exceeds the worker raw-byte fallback memory limit".into(),
 		));
 	}
 	Ok(())

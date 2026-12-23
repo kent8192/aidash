@@ -628,15 +628,10 @@ pub(crate) async fn protected(
 			.get(&run.id)
 			.map(|s| s.protection)
 			.unwrap_or_else(|| {
-				// Preserve pre-0317 Budget Hard Limit stops that have no
-				// run_interventions row yet (ADR 0227 §4).
-				let is_legacy_budget = run.recovery.egress_budget_paused
-					|| run.causes.current_wait.as_ref().is_some_and(|wait| {
-						wait.detail
-							.as_deref()
-							.is_some_and(|d| d.contains("Budget Hard Limit"))
-					});
-				if is_legacy_budget {
+				// Preserve pre-0317 typed Budget Hard Limit stops that have no
+				// run_interventions row yet (ADR 0227 §4). Never inspect display
+				// prose (ADR 0226).
+				if run.recovery.egress_budget_paused {
 					Protection::Budget
 				} else {
 					Protection::None

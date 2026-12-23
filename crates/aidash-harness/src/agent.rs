@@ -4674,8 +4674,13 @@ impl<'a> Executor<'a> {
 					)));
 					tool_step!(*call, async {
 						validate_selected_media(new_parts, &model)?;
-						if let Some(formats) = combined_formats.as_deref() {
-							model.require_media_types(formats)?;
+						if let Some(formats) = combined_formats.as_deref()
+							&& !model.has_current_media_route(formats.iter().map(String::as_str))
+						{
+							return Err(aidash_domain::Error::Invalid(format!(
+								"recipient model {} has no current media route for every selected format",
+								model.model_id
+							)));
 						}
 						if let Some(cap) = model.max_images_per_request {
 							let tool_state = run.state.tool()?;

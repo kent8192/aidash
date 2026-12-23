@@ -2092,12 +2092,12 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 		),
 		(
 			JudgmentPolicy::work_queue_item(),
-			item_key(Uuid::from_u128(902), 1, 1, 1, 1, "v1"),
+			queue_key(Uuid::from_u128(902), 1, 1, 1, 1, "v1"),
 		),
 	] {
-		let mut budget = match policy.max_total_not_yet {
-			6 => NotYetBudget::standalone(GoalRevision(1)),
-			_ => NotYetBudget::work_queue_item(GoalRevision(1)),
+		let mut budget = match policy.mode {
+			JudgmentMode::Standalone => NotYetBudget::standalone(GoalRevision(1)),
+			JudgmentMode::WorkQueueItem => NotYetBudget::work_queue_item(GoalRevision(1)),
 		};
 		let start = GoalJudgmentMachine::start(key.clone());
 		let checking = GoalJudgmentMachine::transition(
@@ -2118,7 +2118,7 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 		);
 		assert!(matches!(
 			rechecking.state,
-			JudgmentState::RecheckingEvidence { .. }
+			JudgmentState::VerdictReady { .. }
 		));
 		// Enter a recoverable Hold while preserving the Met verdict.
 		let held = GoalJudgmentMachine::transition(
@@ -2126,7 +2126,7 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 			&rechecking.state,
 			&mut budget,
 			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-				UnverifiableReason::LayerUnsaved,
+				UnverifiableCause::LayerUnsaved,
 			)),
 		);
 		assert!(matches!(
@@ -2143,7 +2143,7 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 			&held.state,
 			&mut budget,
 			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-				UnverifiableReason::AuthorityRevoked,
+				UnverifiableCause::AuthorityRevoked,
 			)),
 		);
 		assert!(matches!(
@@ -2160,7 +2160,9 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 			policy,
 			&revoked.state,
 			&mut budget,
-			JudgmentEvent::Reevaluate { key: key.clone() },
+			JudgmentEvent::Reevaluate {
+				new_key: key.clone(),
+			},
 		);
 		assert!(matches!(
 			reevaluated.state,
@@ -2169,7 +2171,14 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 				..
 			}
 		));
-		assert_eq!(reevaluated.decision, JudgmentDecision::NoOp);
+		assert_eq!(
+			reevaluated.decision,
+			JudgmentDecision::InvalidateVerdict {
+				retain_cost: true,
+				consume_round: false,
+				new_validity: None,
+			}
+		);
 		// A fresh response epoch may start a new judgment.
 		let fresh_key = LogicalJudgmentKey {
 			response_epoch: key.response_epoch + 1,
@@ -2180,49 +2189,87 @@ fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for
 			&revoked.state,
 			&mut budget,
 			JudgmentEvent::Reevaluate {
-				key: fresh_key.clone(),
+				new_key: fresh_key.clone(),
 			},
 		);
 		assert!(matches!(
 			fresh.state,
 			JudgmentState::PendingEvidence { ref key, .. } if *key == fresh_key
 		));
-	}
 
-	// Ambiguous settlement keeps its distinct no-resend Hold even if authority is revoked.
-	let key = standalone_key(Uuid::from_u128(903), 1, 1, "v1");
-	let mut budget = NotYetBudget::standalone(GoalRevision(1));
-	let checking = GoalJudgmentMachine::transition(
-		JudgmentPolicy::standalone(),
-		&GoalJudgmentMachine::start(key.clone()),
-		&mut budget,
-		ready_evidence("v1", "p1"),
-	);
-	let ambiguous = GoalJudgmentMachine::transition(
-		JudgmentPolicy::standalone(),
-		&checking.state,
-		&mut budget,
-		JudgmentEvent::SettlementObserved(
-			key.clone(),
-			SettlementObservation::InFlightUnknown { attempt_index: 0 },
-		),
-	);
-	let after_revoke = GoalJudgmentMachine::transition(
-		JudgmentPolicy::standalone(),
-		&ambiguous.state,
-		&mut budget,
-		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
-			UnverifiableReason::AuthorityRevoked,
-		)),
-	);
-	assert!(matches!(
-		after_revoke.state,
-		JudgmentState::Hold {
-			cause: HoldCause::SettlementAmbiguous { attempt_index: 0 },
-			preserved_verdict: None,
-			..
-		}
-	));
+		// Ambiguous settlement keeps auto-resend forbidden when authority is
+		// revoked, and invalidates any late verdict for that attempt instead of
+		// adopting it.
+		let mut amb_budget = match policy.mode {
+			JudgmentMode::Standalone => NotYetBudget::standalone(GoalRevision(1)),
+			JudgmentMode::WorkQueueItem => NotYetBudget::work_queue_item(GoalRevision(1)),
+		};
+		let amb_checking = GoalJudgmentMachine::transition(
+			policy,
+			&GoalJudgmentMachine::start(key.clone()),
+			&mut amb_budget,
+			ready_evidence("v1", "p1"),
+		);
+		let ambiguous = GoalJudgmentMachine::transition(
+			policy,
+			&amb_checking.state,
+			&mut amb_budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::InFlightUnknown { attempt_index: 0 },
+			),
+		);
+		let after_revoke = GoalJudgmentMachine::transition(
+			policy,
+			&ambiguous.state,
+			&mut amb_budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableCause::AuthorityRevoked,
+			)),
+		);
+		assert!(matches!(
+			after_revoke.state,
+			JudgmentState::Hold {
+				cause: HoldCause::SettlementAmbiguousRevoked { attempt_index: 0 },
+				preserved_verdict: None,
+				..
+			}
+		));
+		let recheck_same = GoalJudgmentMachine::transition(
+			policy,
+			&after_revoke.state,
+			&mut amb_budget,
+			JudgmentEvent::Reevaluate {
+				new_key: key.clone(),
+			},
+		);
+		assert_eq!(recheck_same.decision, JudgmentDecision::CheckSettlement);
+		let late_met = recorded(Verdict::Met, "passed", &key, 0);
+		let settled_late = GoalJudgmentMachine::transition(
+			policy,
+			&after_revoke.state,
+			&mut amb_budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::VerdictRecorded(late_met),
+			),
+		);
+		assert!(matches!(
+			settled_late.state,
+			JudgmentState::Invalidated {
+				retain_cost: true,
+				..
+			}
+		));
+		assert_eq!(
+			settled_late.decision,
+			JudgmentDecision::InvalidateVerdict {
+				retain_cost: true,
+				consume_round: false,
+				new_validity: None,
+			}
+		);
+	}
 }
 
 #[test]
