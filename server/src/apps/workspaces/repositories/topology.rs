@@ -167,6 +167,8 @@ pub(crate) struct CardTopology {
 	/// names when it changes one (ADR 0193).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub queue_limits: Vec<super::queue_limits::Limit>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub cleared_queue_revisions: BTreeMap<String, i64>,
 	/// The Tenant rounds ceiling for bounded and unbounded Back Passes.
 	#[serde(default)]
 	pub rounds_cap: u32,
@@ -724,6 +726,7 @@ async fn read_inner(
 		can_lift_send_hold: false,
 		work_queues: vec![],
 		queue_limits: vec![],
+		cleared_queue_revisions: Default::default(),
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 		task_plan: None,
 		unconfirmed: false,
@@ -741,10 +744,9 @@ async fn read_inner(
 		&access.identity.tenant,
 	)
 	.await?;
-	card.queue_limits = super::queue_limits::all(&mut **access.tx, id)
-		.await?
-		.into_values()
-		.collect();
+	let (limits, cleared) = super::queue_limits::all(&mut **access.tx, id).await?;
+	card.queue_limits = limits.into_values().collect();
+	card.cleared_queue_revisions = cleared;
 	let task = super::conducted::latest_root(access, id)
 		.await?
 		.ok_or_else(missing)?;

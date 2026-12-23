@@ -1542,6 +1542,8 @@ mod nodes;
 mod registrations;
 #[path = "tenant_authority.rs"]
 mod tenant_authority;
+#[path = "tenancy/time_zones.rs"]
+mod time_zones;
 
 #[rstest::rstest]
 #[tokio::test]

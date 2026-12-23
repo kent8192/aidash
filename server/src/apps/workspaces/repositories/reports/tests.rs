@@ -349,6 +349,7 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 				links: BTreeMap::new(),
 				limits: BTreeMap::new(),
 				bindings: BTreeMap::new(),
+				confirmed_inputs: vec![],
 			},
 		)),
 	)
@@ -1459,6 +1460,7 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 						links: BTreeMap::new(),
 						limits: BTreeMap::new(),
 						bindings: BTreeMap::new(),
+						confirmed_inputs: vec![],
 					},
 				)),
 			},
@@ -1948,6 +1950,7 @@ async fn a_sleeping_run_waits_on_the_system(#[future] database: DatabaseFixture)
 		cadence: OutageCadence::Service,
 		cause: None,
 		asked: None,
+		outage_id: None,
 		resume: resume.clone(),
 	}));
 	let timer = RunState::Waiting(Box::new(WaitingState::Timer { wake_at, resume }));

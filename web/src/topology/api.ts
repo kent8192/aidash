@@ -272,6 +272,7 @@ export type Snapshot = {
   can_lift_send_hold?: boolean;
   work_queues?: WorkQueueSummary[];
   queue_limits?: QueueLimit[];
+  cleared_queue_revisions?: Record<string, number>;
   /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0193).
   rounds_cap?: number;
   can_write?: boolean;
@@ -282,8 +283,8 @@ export type Snapshot = {
   work_pieces?: WorkPiece[];
   migration_mode?: MigrationMode;
 };
-const base = (id: string) =>
-  "/api/threads/" + encodeURIComponent(id) + "/topology";
+const threadPath = (id: string) => "/api/threads/" + encodeURIComponent(id);
+const base = (id: string) => threadPath(id) + "/topology";
 export const readTopology = (id: string, signal?: AbortSignal) =>
   apiFetch<Snapshot>(base(id), { signal });
 export const liftSendHold = (id: string, hold: string) =>

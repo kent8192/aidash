@@ -1,6 +1,8 @@
 //! Drive-specific passages. The manifest and current authority own visibility.
 use super::repository as db;
-use crate::apps::execution::capabilities::services::extraction::StagedText;
+use crate::apps::execution::{
+	capabilities::services::extraction::StagedText, repositories::stored_files::StoredBlob,
+};
 use crate::apps::knowledge::repositories::paid;
 pub(super) mod consent;
 mod staging;
@@ -35,7 +37,6 @@ use std::{
 		atomic::{AtomicBool, Ordering},
 	},
 };
-use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const CONFIRM_MICROS: u64 = 10_000_000;
@@ -1350,7 +1351,7 @@ async fn stream(
 			let mut text = text.lock().await;
 			let mut offset = 0;
 			loop {
-				let part = text.read_part(offset).await?;
+				let part = text.read_part(outside, offset).await?;
 				if part.is_empty() {
 					break;
 				}
@@ -1361,10 +1362,10 @@ async fn stream(
 		}
 		TextSource::Blob { digest, size } => {
 			use aidash_application::capabilities::extraction::OriginalSource as _;
-			let mut source = extraction::BlobSource::new(store, tenant, digest, *size).await?;
+			let mut source = extraction::BlobSource::new(store, tenant, digest, *size);
 			let mut offset = 0;
 			while offset < *size {
-				let part = source.read_part(offset).await?;
+				let part = source.read_part(outside, offset).await?;
 				if part.is_empty() {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
@@ -1480,8 +1481,7 @@ async fn prepare(
 	}
 	if document(&file.media_type, &file.path) {
 		use crate::apps::execution::capabilities::services::extraction;
-		let mut source =
-			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
+		let mut source = extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64);
 		let held = extraction::extract_held(store, outside, tenant, &mut source).await?;
 		let state = held.extracted.summary.state.clone();
 		let result = async {
@@ -1512,22 +1512,17 @@ async fn prepare(
 				"an image over {MAX_IMAGE_BYTES} bytes is not indexed: it is sent to the embedding model whole"
 			)));
 		}
-		let digest = file
-			.digest
-			.parse()
-			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		let blobs = store.capabilities.blob_store().await?;
-		let mut reader = blobs
-			.get(tenant, digest, None)
+		let size =
+			u64::try_from(file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let bytes = StoredBlob::new(tenant, &file.digest, size)
+			.read(store, outside, 0..size)
 			.await?
 			.ok_or_else(|| Error::NotFound("Drive content missing".into()))?;
-		let mut bytes = Vec::new();
-		reader.read_to_end(&mut bytes).await?;
 		return Ok(Body::Image(bytes));
 	}
 	// Only UTF-8 text is embedded; another encoding would turn into
 	// replacement characters, so its file says it is not indexed instead.
-	if !utf8_text(store, tenant, file).await? {
+	if !utf8_text(store, outside, tenant, file).await? {
 		return Ok(Body::Skip(
 			"it is not UTF-8 text, so its passages could not be read".into(),
 		));
@@ -1539,7 +1534,12 @@ async fn prepare(
 }
 
 /// Whether a Drive text file is UTF-8 without NUL, read in parts.
-async fn utf8_text(store: &Store, tenant: &str, file: &aidash_domain::drive::File) -> Result<bool> {
+async fn utf8_text(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	file: &aidash_domain::drive::File,
+) -> Result<bool> {
 	use aidash_application::capabilities::extraction::OriginalSource as _;
 	use aidash_domain::capabilities::references::lifecycle::{Readability, ReadabilityCheck};
 	let mut source = crate::apps::execution::capabilities::services::extraction::BlobSource::new(
@@ -1547,12 +1547,11 @@ async fn utf8_text(store: &Store, tenant: &str, file: &aidash_domain::drive::Fil
 		tenant,
 		&file.digest,
 		file.size as u64,
-	)
-	.await?;
+	);
 	let mut check = ReadabilityCheck::default();
 	let mut offset = 0;
 	while offset < file.size as u64 {
-		let part = source.read_part(offset).await?;
+		let part = source.read_part(outside, offset).await?;
 		if part.is_empty() {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -1903,7 +1902,7 @@ pub(crate) async fn memory_text(
 	let too_large = || Error::Invalid("memory Drive source exceeds its byte bound".into());
 	let size = u64::try_from(file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	let bytes = if document(&file.media_type, &file.path) {
-		let mut source = extraction::BlobSource::new(store, tenant, &file.digest, size).await?;
+		let mut source = extraction::BlobSource::new(store, tenant, &file.digest, size);
 		let held = extraction::extract_held(store, outside, tenant, &mut source).await?;
 		let result = async {
 			let Some(size) = held.text_bytes() else {
@@ -1926,22 +1925,10 @@ pub(crate) async fn memory_text(
 		if size > limit as u64 {
 			return Err(too_large());
 		}
-		let digest = file
-			.digest
-			.parse()
-			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		let reader = store
-			.capabilities
-			.blob_store()
-			.await?
-			.get(tenant, digest, None)
+		let bytes = StoredBlob::new(tenant, &file.digest, size)
+			.read(store, outside, 0..size)
 			.await?
 			.ok_or_else(|| Error::Conflict("memory Drive bytes were removed".into()))?;
-		let mut bytes = Vec::new();
-		reader
-			.take(size.saturating_add(1))
-			.read_to_end(&mut bytes)
-			.await?;
 		if bytes.len() as u64 != size
 			|| aidash_domain::semantic::indexing::content_digest_bytes(&bytes) != file.digest
 		{

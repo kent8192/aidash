@@ -60,6 +60,7 @@ pub(crate) async fn stop_tasks(
 	run_stops::stop_runs(
 		tx,
 		tenant,
+		// orm-query-exception: another statement embeds it as a subquery
 		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("tasks"))

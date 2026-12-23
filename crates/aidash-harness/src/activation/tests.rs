@@ -638,6 +638,7 @@ impl WakeState {
 			run_revision: run.revision,
 			state: "pending".into(),
 			publication_epoch: 1,
+			reason: "handoff".into(),
 		};
 		Arc::new(Self {
 			run,

@@ -83,7 +83,6 @@ async fn interruption_store(
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),
-		scratch_upload_pool: pool.clone().into(),
 		scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 		control_pool: pool.into(),
 		process_recovery_pool: None,

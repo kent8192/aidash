@@ -7,7 +7,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0156_duty_script_tools", "workspaces")
-		.add_dependency("workspaces", "0155_deliverable_lineage_taint")
+		.add_dependency("workspaces", "0156_queue_limit_tombstones")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

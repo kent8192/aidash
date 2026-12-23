@@ -2,13 +2,22 @@
 use super::contracts::*;
 use crate::{
 	Result,
-	apps::execution::repositories::operations::pods::{OutsideDone, OutsideWork},
+	apps::execution::repositories::{
+		operations::pods::{OutsideDone, OutsideWork},
+		stored_files::StoredReader,
+	},
 	authorization::access::Access,
 	domain::Run,
 	registry::AgentConfig,
 	store::Store,
 };
-use aidash_application::{OutsideTx, capabilities::files as application};
+use aidash_application::{
+	OutsideTx,
+	capabilities::files::{
+		self as application,
+		stored::{StoredAnswer, StoredQuery},
+	},
+};
 use serde_json::Value;
 pub(crate) async fn settings(access: &mut Access, run: &Run) -> Result<AgentConfig> {
 	application::settings(
@@ -32,12 +41,19 @@ pub(crate) enum Outside {
 	Page(Box<super::extraction::DrawPage>),
 	/// Place the Run's Task Pod or read a saved tree (ADR 0255 §4).
 	Scratch(Box<OutsideWork>),
+	/// Read stored files of the Run's Tenant.
+	Stored {
+		tenant: String,
+		query: Box<StoredQuery>,
+	},
 }
 
 /// What [`Outside`] drew, for the call made again.
 pub(crate) enum Drawn {
 	Page(Box<super::extraction::DrawnPage>),
 	Scratch(OutsideDone),
+	/// The answer, and the key of the query it is for.
+	Stored(String, StoredAnswer),
 }
 
 impl Outside {
@@ -46,6 +62,18 @@ impl Outside {
 		match self {
 			Self::Page(plan) => Ok(Drawn::Page(plan.execute(store, outside).await?)),
 			Self::Scratch(work) => Ok(Drawn::Scratch(work.run(outside, store).await?)),
+			Self::Stored { tenant, query } => {
+				let limited = query
+					.time_limit()
+					.map(|(limit, late)| (outside.deadline(limit), late));
+				let mut files = StoredReader::new(store, outside, &tenant);
+				let work = query.run(&mut files);
+				let answer = match limited {
+					Some((deadline, late)) => deadline.run(work).await.map_err(|_| late)??,
+					None => work.await?,
+				};
+				Ok(Drawn::Stored(query.key(), answer))
+			}
 		}
 	}
 }
@@ -59,16 +87,21 @@ pub(crate) async fn invoke(
 	key: &str,
 	drawn: Option<Drawn>,
 ) -> Result<Invocation> {
+	let tenant = access.identity.tenant.clone();
 	let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
 	match drawn {
 		Some(Drawn::Page(page)) => scope.drawn = Some(page),
 		Some(Drawn::Scratch(done)) => scope.outside = Some(done),
+		Some(Drawn::Stored(key, answer)) => scope.stored = Some((key, answer)),
 		None => {}
 	}
 	match application::invoke(&mut scope, &run.metadata(), name, input, key).await {
 		Ok(application::Invocation::DrawPage) => Ok(Invocation::Outside(Outside::Page(
 			scope.draw.ok_or(crate::Error::Forbidden)?,
 		))),
+		Ok(application::Invocation::Read(query)) => {
+			Ok(Invocation::Outside(Outside::Stored { tenant, query }))
+		}
 		Ok(application::Invocation::Complete(output)) => {
 			Ok(Invocation::Complete(Box::new(envelope(output)?)))
 		}

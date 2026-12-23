@@ -25,7 +25,7 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 #[async_trait]
-pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
+pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope + Sized {
 	/// The address of the Home Node that issued the grant, known once the
 	/// task's Thread has been read in this scope.
 	fn home_address(&self) -> String;
@@ -94,6 +94,8 @@ pub trait GrantScope: HomeScope + SourceAuthorityScope + SourcePeerScope {
 	async fn revocation_grant(&mut self, task: Uuid, id: Uuid) -> Result<Option<Grant>>;
 	async fn revoke_locked(&mut self, id: Uuid) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
+	/// Rejected effects retain durable denial audit behavior; cancellation drops the physical transaction.
+	async fn finish(self, result: Result<()>) -> Result<()>;
 }
 #[async_trait]
 pub trait GrantRepository: Send + Sync {

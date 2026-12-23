@@ -2,7 +2,10 @@
 //! upload endpoint (tus 1.0, ADR 0168) and are published here; downloads read
 //! the stored bytes in ranges.
 use super::repository::{self as db, Drive, Grant, Provenance, Publication};
-use crate::{Error, Result, authorization::access::Access, store::Store};
+use crate::{
+	Error, Result, apps::execution::repositories::stored_files::StoredBlob,
+	authorization::access::Access, store::Store,
+};
 use aidash_application::{drive::Change, ports::blob_store::BlobReader};
 use aidash_domain::drive::{self, BaseVersion, PublishBase};
 use schemars::JsonSchema;
@@ -27,7 +30,6 @@ pub struct UploadSpec {
 /// entry names the verified blob. Publishing the same upload again answers
 /// with its original publication after checking the same input and current grant.
 pub(super) async fn publish(
-	store: &Store,
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -37,7 +39,7 @@ pub(super) async fn publish(
 	if !grant.authority().writes(&spec.path) {
 		return Err(Error::Forbidden);
 	}
-	let file = crate::apps::uploads::service::uploaded(store, access, spec.upload_id).await?;
+	let file = crate::apps::uploads::service::uploaded(access, spec.upload_id).await?;
 	let path = spec.path;
 	let claim = json!({
 		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index
@@ -94,22 +96,19 @@ pub(super) async fn publish(
 	Ok(result)
 }
 
+/// Stream a file whose read the caller authorized in a transaction that has
+/// ended.
 pub(crate) async fn open(
 	store: &Store,
-	grant: &Grant,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
 	entry: &db::Entry,
 	range: Option<std::ops::Range<u64>>,
 ) -> Result<BlobReader> {
-	let digest = entry
-		.file
-		.digest
-		.parse()
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	store
-		.capabilities
-		.blob_store()
-		.await?
-		.get(&grant.tenant, digest, range)
+	let size =
+		u64::try_from(entry.file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	StoredBlob::new(tenant, &entry.file.digest, size)
+		.reader(store, outside, range)
 		.await?
 		.ok_or_else(|| Error::NotFound("Drive file bytes not found".into()))
 }

@@ -3,16 +3,18 @@
 use super::{keyed_id, node_of, refuse_inline};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
+use crate::apps::execution::generation::models::GenerationRequest;
 use crate::apps::execution::repositories::tools::script::{
 	completion::{AGENT_COMPLETED, answer},
 	settlement::stop_tasks,
 };
 use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
 use crate::apps::registry::services::script_calls::run_metadata;
+use crate::apps::workspaces::models::Task as TaskRecord;
 use crate::authorization::{
 	access::Access, catalog, execution::delegate_in, identity::SubjectIdentity,
 };
-use crate::database::{TASK_COLUMNS, native};
+use crate::database::native;
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::generation::assignment::{
@@ -29,6 +31,7 @@ use aidash_domain::registry::{EntityRef, rules::digest};
 use aidash_domain::{Message, Task, TaskStatus};
 use async_graphql::{ID, InputObject, Json, SimpleObject};
 use chrono::Utc;
+use reinhardt::db::orm::{DatabaseField as _, Model as _};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -447,28 +450,25 @@ async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
 	f.store
 		.pool
 		.scoped(&TenancyScope::tenant(&call.tenant)?, async |tx| {
-			let row = native::query(
-				&Query::select()
-					.columns(["status", "outcome_reason"].map(Alias::new))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
-					.and_where(Expr::col("id").eq(Expr::value(call.task_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **tx)
-			.await?
-			.ok_or_else(|| Error::NotFound(format!("the Agent's Task {}", call.task_id)))?;
-			let status: String = row.try_get("status")?;
-			let task: TaskStatus = serde_json::from_value(Value::String(status.clone()))?;
-			if task == TaskStatus::Completed {
+			let task = TaskRecord::objects()
+				.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))
+				.filter(TaskRecord::field_id().eq(call.task_id))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.map(Task::from)
+				.ok_or_else(|| Error::NotFound(format!("the Agent's Task {}", call.task_id)))?;
+			if task.status == TaskStatus::Completed {
 				return Ok(Progress::Answered);
 			}
-			if task.is_terminal() {
-				let reason: Option<String> = row.try_get("outcome_reason")?;
+			if task.status.is_terminal() {
+				let status = serde_json::to_value(task.status)?;
 				return Ok(Progress::Ended(format!(
 					"ended as {}{}",
-					status.to_ascii_lowercase(),
-					reason.map_or_else(String::new, |reason| format!(": {reason}"))
+					status.as_str().unwrap_or_default().to_ascii_lowercase(),
+					task.outcome_reason
+						.map_or_else(String::new, |reason| format!(": {reason}"))
 				)));
 			}
 			if script_tools::agent_call(&mut **tx, &call.tenant, call.task_id)
@@ -491,18 +491,18 @@ async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
 			if started.is_some() {
 				return Ok(Progress::Working);
 			}
-			let generation: Option<String> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("status"))
-					.from(Alias::new("generation_requests"))
-					.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
-					.and_where(Expr::col("local_task_id").eq(Expr::value(call.task_id)))
-					.order_by(Alias::new("created_at"), Order::Desc)
-					.limit(1)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
+			let generation = GenerationRequest::objects()
+				.filter(GenerationRequest::field_tenant().eq(call.tenant.clone()))
+				.filter(GenerationRequest::field_local_task_id().eq(call.task_id))
+				.order_by(&["-created_at"])
+				.limit(1)
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.map(|request| request.status.encode_database())
+				.transpose()
+				.map_err(|error| Error::Internal(error.to_string()))?;
 			Ok(match generation {
 				Some(status) if generation_ended(&status) => Progress::Ended(format!(
 					"got no Agent: its generation is {}",
@@ -522,16 +522,15 @@ async fn answered(
 ) -> Result<ScriptAgentResultObject> {
 	let mut access = open_app_access(&f.store, identity).await?;
 	let result = async {
-		let task: Task = crate::database::query_as(
-			&Query::select()
-				.columns(TASK_COLUMNS.iter().copied().map(Alias::new))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
-				.and_where(Expr::col("id").eq(Expr::value(call.task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut **access.tx)
-		.await?;
+		let task = TaskRecord::objects()
+			.filter(TaskRecord::field_tenant().eq(call.tenant.clone()))
+			.filter(TaskRecord::field_id().eq(call.task_id))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.map(Task::from)
+			.ok_or_else(|| Error::NotFound(format!("the Agent's Task {}", call.task_id)))?;
 		if !access.allowed(task.thread_id, "thread.read").await?
 			|| !access.task_visible(&task).await?
 		{

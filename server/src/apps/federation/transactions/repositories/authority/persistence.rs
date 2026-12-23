@@ -214,27 +214,44 @@ pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
 	let origin_subject = input.origin.subject.clone();
 	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 		Box::pin(async move {
-			let setup = Box::pin(async move {
-				let mut access = match admitted.acting {
-					// A coordinator reserves, prepares and finishes as its Node. The subject
-					// is the one the submission's preflight bound, which its Tenant mapped.
-					Acting::Node => {
-						crate::apps::identity::services::peer::mapped_access(
-							&control_runtime,
-							&admitted.receiver.node,
-							&admitted.sender.to_string(),
-							&origin_subject,
-						)
-						.await?
-					}
-					_ => crate::authorization::peer::access(&control_runtime, &admitted).await?,
-				};
-				control(&mut access.tx).await?;
-				Ok(Some(access))
-			});
-			Access::scoped_boxed(outside, setup, move |access, _within| work(access))
-				.await
-				.map(|value| value.expect("mapped access always opens"))
+			match admitted.acting {
+				// A coordinator reserves, prepares and finishes as its Node. The subject
+				// is the one the submission's preflight bound, which its Tenant mapped.
+				Acting::Node => {
+					let receiver = admitted.receiver.node.clone();
+					let sender = admitted.sender.to_string();
+					crate::apps::identity::services::peer::with_mapped_access(
+						outside,
+						&control_runtime,
+						&receiver,
+						&sender,
+						&origin_subject,
+						false,
+						move |access, _within| {
+							Box::pin(async move {
+								control(&mut access.tx).await?;
+								work(access).await
+							})
+						},
+					)
+					.await
+				}
+				_ => {
+					crate::authorization::peer::with_access(
+						outside,
+						&control_runtime,
+						&admitted,
+						false,
+						move |access, _within| {
+							Box::pin(async move {
+								control(&mut access.tx).await?;
+								work(access).await
+							})
+						},
+					)
+					.await
+				}
+			}
 		})
 	})
 	.await

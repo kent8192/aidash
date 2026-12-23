@@ -60,6 +60,14 @@ pub(crate) async fn record(
 	if exists_unlocked(lease, run, from, through).await?.is_some() {
 		return Ok(());
 	}
+	// The journal precedes its events in the lock order. An erased one admits
+	// nothing any more.
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		LockMode::Share,
+	)
+	.await?;
 	let start =
 		i64::try_from(from).map_err(|_| Error::Invalid("Journal sequence overflow".into()))?;
 	let end =
