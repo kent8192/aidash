@@ -841,6 +841,24 @@ impl Row {
 		})
 		.map_err(Error::from)
 	}
+	/// Decode the whole row as an ORM model. `QueryRow` turns bytes into base64
+	/// text, which a model's `Vec<u8>` does not read, so give it the bytes.
+	pub(crate) fn into_model<T: DeserializeOwned>(self) -> Result<T> {
+		let bytes: Vec<_> = self
+			.0
+			.data
+			.iter()
+			.filter_map(|(name, value)| match value {
+				QueryValue::Bytes(bytes) => Some((name.clone(), serde_json::json!(bytes))),
+				_ => None,
+			})
+			.collect();
+		let mut data = QueryRow::from_backend_row(self.0).data;
+		for (name, value) in bytes {
+			data[name] = value;
+		}
+		Ok(serde_json::from_value(data)?)
+	}
 	fn only_column(&self) -> Result<&str> {
 		if self.0.data.len() != 1 {
 			return Err(Error::Invalid(

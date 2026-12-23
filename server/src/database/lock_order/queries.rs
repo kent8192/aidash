@@ -1294,14 +1294,7 @@ where
 		record_column,
 	)
 	.await?;
-	rows.into_iter()
-		.map(|row| {
-			serde_json::from_value(
-				reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-			)
-			.map_err(Into::into)
-		})
-		.collect()
+	rows.into_iter().map(native::Row::into_model).collect()
 }
 
 /// Execute a locked `SELECT` decoding at most one row as a Reinhardt ORM model via `QueryRow`.
@@ -1317,13 +1310,7 @@ where
 	T: serde::de::DeserializeOwned,
 {
 	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
-	row.map(|row| {
-		serde_json::from_value(
-			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-		)
-		.map_err(Into::into)
-	})
-	.transpose()
+	row.map(native::Row::into_model).transpose()
 }
 
 /// Execute a locked `SELECT` decoding at most one row via `native::Decode`.
