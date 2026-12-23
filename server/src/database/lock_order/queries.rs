@@ -90,6 +90,8 @@ pub(crate) enum GatewayLock {
 	ExternalInvocation(String),
 	Tenant(String),
 	Sharing(String),
+	SourceThread(Uuid),
+	Requester(Uuid),
 	JournalRange {
 		run: Uuid,
 		from: i64,
@@ -262,6 +264,11 @@ impl GatewayLock {
 					LockMode::Share,
 				)]
 			}
+			Self::SourceThread(id) => vec![entry(Threads, LockKey::Uuid(*id), LockMode::Share)],
+			Self::Requester(id) => vec![
+				entry(Threads, LockKey::Uuid(*id), LockMode::Share),
+				entry(AuthorizationThreads, LockKey::Uuid(*id), LockMode::Share),
+			],
 			Self::JournalRange { run, from, through } => vec![entry(
 				RunContextEvents,
 				LockKey::Range(*run, *from, *through),
@@ -426,6 +433,14 @@ impl GatewayLock {
 			),
 			Self::Tenant(_) => ("public.aidash_lock_tenant()", vec![]),
 			Self::Sharing(_) => ("public.aidash_lock_sharing()", vec![]),
+			Self::SourceThread(id) => (
+				"public.aidash_lock_source_thread(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::Requester(id) => (
+				"public.aidash_lock_requester(?)",
+				vec![Expr::value(*id).into()],
+			),
 			Self::JournalRange { run, from, through } => (
 				"public.aidash_lock_journal_range(?, ?, ?)",
 				vec![
@@ -1527,25 +1542,6 @@ pub async fn execute_insert_for_mode(
 	build(&mut insert);
 	let sql = insert.to_string(PostgresQueryBuilder);
 	execute_dml(tx, resource, keys, mode, &sql, record_if_affected).await
-}
-
-/// Build and execute a tracked `INSERT` whose target table is fixed to `resource`.
-pub(crate) async fn execute_insert_for(
-	tx: &mut dyn TransactionExecutor,
-	resource: LockResource,
-	keys: Vec<LockKey>,
-	record_if_affected: bool,
-	build: impl FnOnce(&mut InsertStatement),
-) -> Result<u64> {
-	execute_insert_for_mode(
-		tx,
-		resource,
-		keys,
-		LockMode::Update,
-		record_if_affected,
-		build,
-	)
-	.await
 }
 
 /// Build and execute a tracked `INSERT ... RETURNING` returning at most one row.

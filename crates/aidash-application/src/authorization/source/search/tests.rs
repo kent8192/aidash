@@ -865,10 +865,13 @@ impl NativeFixture {
 }
 
 #[rstest]
-#[case("attempt")]
-#[case("commit")]
+#[case("attempt", |e: &Error| matches!(e, Error::RemoteSemantic(Failure::Unavailable)))]
+#[case("commit", |e: &Error| matches!(e, Error::Internal(_)))]
 #[tokio::test]
-async fn finalization_failures_roll_back_the_receipt(#[case] fault: &'static str) {
+async fn finalization_failures_roll_back_the_receipt(
+	#[case] fault: &'static str,
+	#[case] expected: fn(&Error) -> bool,
+) {
 	let mut native = NativeFixture::new();
 	native.fault = fault;
 	let mut op = operation();
@@ -882,10 +885,7 @@ async fn finalization_failures_roll_back_the_receipt(#[case] fault: &'static str
 		record.binding = json!({"operation":op,"semantic":native.binding});
 	}
 	let result = run_search(&repo, "aidash://receiver", op).await;
-	assert!(
-		matches!(result, Err(Error::RemoteSemantic(Failure::Unavailable))),
-		"{result:?}"
-	);
+	assert!(result.as_ref().is_err_and(expected), "{result:?}");
 	let record = repo.journal.record.lock().unwrap();
 	assert!(record.receipt.is_none());
 	assert_eq!(record.state, "WAITING");

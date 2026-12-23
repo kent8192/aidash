@@ -5,6 +5,7 @@ use aidash_domain::{
 		Entry,
 		bindings::{QualifiedRef, SKILL_ASSET_READ, builtin_agents},
 	},
+	tool::preinstalled::MemoryGroup,
 };
 use serde_json::json;
 
@@ -20,7 +21,12 @@ const PROFILES: [Profile; IDS.len()] = [
 	Profile {
 		name: "General assistant",
 		instructions: "Clarify the request when needed. Answer or organize the work, using available files and history for evidence. Report the result and any open decisions.",
-		tools: &["thread_search", "deliverable_note", "connection_request"],
+		tools: &[
+			"thread_search",
+			"memory_lookup",
+			"deliverable_note",
+			"connection_request",
+		],
 	},
 	Profile {
 		name: "Researcher",
@@ -76,6 +82,8 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 			let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
 				.default_tools()
 				.into_iter()
+				// Every Agent gets Built-in Memory unless it gives it up.
+				.chain(MemoryGroup::ALL.map(MemoryGroup::name))
 				.filter(|op| {
 					!matches!(
 						*op,

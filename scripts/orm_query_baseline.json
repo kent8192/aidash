@@ -442,10 +442,6 @@
     "b4ce30b6f57db8f2": 1,
     "d93033a7ba601d85": 1
   },
-  "server/src/apps/execution/repositories/task_evidence.rs": {
-    "32e023b1a8d8f5b3": 1,
-    "d84000789df48c00": 1
-  },
   "server/src/apps/execution/repositories/task_pods.rs": {
     "4e6ca2523205a3f4": 1,
     "56a5d85300211357": 1,

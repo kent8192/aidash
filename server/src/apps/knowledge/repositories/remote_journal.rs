@@ -22,7 +22,7 @@ where
 }
 
 use aidash_application::{
-	Error, OutsideTx, Result,
+	OutsideTx, Result,
 	outside_tx::Within,
 	ports::semantic::remote_journal::{JournalRepository, JournalScope},
 };

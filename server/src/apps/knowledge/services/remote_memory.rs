@@ -9,7 +9,7 @@ use aidash_domain::{
 	semantic::remote::{NativeBank, NativeBinding, NativeOrigin, NativeRequest, Provider},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use uuid::Uuid;

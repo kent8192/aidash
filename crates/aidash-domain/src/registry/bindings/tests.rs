@@ -1001,7 +1001,7 @@ fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 }
 
 #[test]
-fn the_conductor_keeps_document_lookup_without_the_legacy_recall_tools() {
+fn only_a_current_name_takes_document_lookup_away() {
 	use crate::tool::conductor;
 	let conductor = QualifiedRef {
 		registry_deployment: "aidash://node-a".into(),
@@ -1009,10 +1009,8 @@ fn the_conductor_keeps_document_lookup_without_the_legacy_recall_tools() {
 		version: conductor::VERSION.into(),
 	};
 	let member = QualifiedRef::builtin("aidash://node-a", "agent");
-	let legacy = ["memory_mutate", "memory_recall", "memory_reflect"];
 	for (removed, conductor_loses, member_loses) in [
-		(&legacy[..], false, true),
-		(&["memory_mutate"][..], false, false),
+		(&["memory_edit"][..], false, false),
 		(&["memory_lookup"][..], true, true),
 		(&["aidash.memory_lookup"][..], true, true),
 	] {

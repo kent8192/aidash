@@ -1,4 +1,5 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
+mod requester;
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Bank, SharingScope};
@@ -6,6 +7,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+pub(crate) use requester::may_read;
 use uuid::Uuid;
 
 pub(crate) async fn get(

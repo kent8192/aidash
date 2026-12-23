@@ -38,6 +38,14 @@ impl MemoryGroup {
 		}
 	}
 
+	/// The name that `remove_default` uses for the whole group.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Lookup => "memory_lookup",
+			Self::Edit => "memory_edit",
+		}
+	}
+
 	pub fn operations(self) -> &'static [&'static str] {
 		match self {
 			Self::Lookup => MEMORY_LOOKUP,

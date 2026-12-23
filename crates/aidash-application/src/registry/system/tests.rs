@@ -149,7 +149,7 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 	let changed: Vec<_> = expected
 		.iter()
 		.filter(|(reference, digest)| actual.get(*reference) != Some(*digest))
-		.map(|(reference, _)| reference)
+		.map(|(reference, _)| (reference, actual.get(reference)))
 		.collect();
 	assert!(changed.is_empty(), "{changed:?}");
 	for entry in pinned_declarations(&validation, NODE).unwrap() {

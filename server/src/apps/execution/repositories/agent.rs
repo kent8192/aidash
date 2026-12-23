@@ -2444,7 +2444,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		} else if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
 			let store = self.federation.store.clone();
 			let scope = self.run_store.scope.clone();
-			let run = run.clone();
 			let semantic = semantic.clone();
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
@@ -2991,7 +2990,6 @@ impl Environment<'_> {
 		inputs: &[(InputRead, String)],
 		budget: usize,
 		entry: &Entry,
-		key: Option<&aidash_domain::context::sources::RetrievalKey>,
 		degrade_on_outage: bool,
 	) -> SemanticContextRead {
 		let mut thread_retrieved = false;
@@ -3012,7 +3010,6 @@ impl Environment<'_> {
 						task,
 						inputs,
 						budget,
-						key,
 						degrade_on_outage,
 					)
 					.await;

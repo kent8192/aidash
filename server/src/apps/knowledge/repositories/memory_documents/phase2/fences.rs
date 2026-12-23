@@ -627,6 +627,14 @@ pub(crate) async fn delete_inputs(
 				.add(Expr::cust_with_values(read, [Expr::value(json!([id]))])),
 		)
 	});
+	// Nobody can open a deleted Thread, so a source that needs it would stay
+	// hidden. Withdrawing it rebuilds the documents from what is left.
+	let affected = ids.iter().filter(|_| !drive).fold(affected, |any, id| {
+		any.add(Expr::cust_with_values(
+			"metadata->'restricted_threads' @> ?",
+			[Expr::value(json!([id]))],
+		))
+	});
 	let mut q = Query::select();
 	q.column("id")
 		.from("memory_sources")

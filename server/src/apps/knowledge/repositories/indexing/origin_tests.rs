@@ -3,46 +3,19 @@ use super::*;
 use crate::{
 	apps::{
 		execution::test_database::{DatabaseFixture, database},
-		identity::{repositories::budgets::Charge, services::embedding_settings_command},
 		knowledge::repositories::{
-			fixture::{
-				administrator, bounds, builtin_memory, completed_run, reference, setup,
-				setup_endpoint,
-			},
+			fixture::{administrator, bounds, completed_run, reference, setup},
 			native_memory::bank_id,
-			paid::Replacement,
 		},
 	},
-	authorization::{Authorization, identity::Actor},
-	database::{
-		native::Pool,
-		provider_io::{nested, open, run_owner, run_root},
-	},
-	error::CredentialReason,
-	semantic::{
-		self,
-		services::{
-			memory_learning::{AuthorizedDuty, DutyPin, LearningStage},
-			memory_models::{Models, PreparedModels},
-			native_memory::definition,
-		},
-	},
+	authorization::identity::Actor,
+	database::provider_io::{open, run_owner, run_root},
+	semantic::services::native_memory::definition,
 };
-use aidash_application::{OutsideTx, ports::memory::Allowance, tenancy::TEST_FIXTURE};
-use aidash_domain::{
-	memory::{Bank, Bounds, Policy, ProviderConfig, RoleModel, enrollment::Payer},
-	registry::bindings::memory_defaults,
-};
-use reinhardt::test::{fixtures::server::test_server_guard, stub::StubRouter};
+use aidash_application::{OutsideTx, tenancy::TEST_FIXTURE};
+use aidash_domain::memory::{Bank, Bounds};
 use rstest::rstest;
 use serde_json::json;
-use std::{
-	sync::{
-		Arc,
-		atomic::{AtomicUsize, Ordering},
-	},
-	time::Duration,
-};
 
 const TENANT: &str = "acme";
 

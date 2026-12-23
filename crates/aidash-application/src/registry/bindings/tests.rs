@@ -767,7 +767,6 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 	let tools = resolver.tools(&run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
-	assert!(tools.contains_key("memory_amend"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
 	assert!(tools.contains_key("agent_discover"));
 	assert!(tools.contains_key("task_delegate"));

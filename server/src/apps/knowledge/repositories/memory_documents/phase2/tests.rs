@@ -1740,13 +1740,26 @@ async fn deleting_an_input_withdraws_what_an_edit_wrote_after_reading_it(
 	let (file, thread) = (Uuid::new_v4(), Uuid::new_v4());
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	let mut written = vec![];
-	for (path, drive, metadata) in [
+	let other = Uuid::new_v4();
+	for (path, kind, drive, metadata) in [
 		(
 			"topics/file.md",
+			"memory_edit",
 			true,
 			json!({"drive_entries":[Uuid::new_v4(), file]}),
 		),
-		("topics/thread.md", false, json!({"read_threads":[thread]})),
+		(
+			"topics/thread.md",
+			"memory_edit",
+			false,
+			json!({"read_threads":[thread]}),
+		),
+		(
+			"topics/learned.md",
+			"run",
+			false,
+			json!({"thread_id":Uuid::new_v4(),"restricted_threads":[Uuid::new_v4(), other]}),
+		),
 	] {
 		let reference = source(&mut tx).await.unwrap();
 		let mut row = Source::objects()
@@ -1756,7 +1769,7 @@ async fn deleting_an_input_withdraws_what_an_edit_wrote_after_reading_it(
 			.unwrap()
 			.pop()
 			.unwrap();
-		row.source_kind = "memory_edit".into();
+		row.source_kind = kind.into();
 		row.metadata = metadata.into();
 		Source::objects()
 			.save_with_executor(&mut *tx, &row)
@@ -1775,16 +1788,20 @@ async fn deleting_an_input_withdraws_what_an_edit_wrote_after_reading_it(
 		record(&mut tx, &doc, None, &[reference].into())
 			.await
 			.unwrap();
-		written.push((path, drive, doc.id));
+		let input = match path {
+			"topics/file.md" => file,
+			"topics/thread.md" => thread,
+			_ => other,
+		};
+		written.push((path, drive, input, doc.id));
 	}
 	for unrelated in [true, false] {
 		delete_inputs(&mut tx, TENANT, &[Uuid::new_v4()], unrelated)
 			.await
 			.unwrap();
 	}
-	for (path, drive, id) in written {
+	for (path, drive, input, id) in written {
 		assert!(active(&mut tx, &job(scope.clone(), path)).await.is_ok());
-		let input = if drive { file } else { thread };
 		delete_inputs(&mut tx, TENANT, &[input], drive)
 			.await
 			.unwrap();

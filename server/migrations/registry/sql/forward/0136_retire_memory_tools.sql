@@ -2,7 +2,8 @@
 -- function in FROM and no ordered aggregate, which keep the order of Bindings.
 -- An Agent that removed a legacy tool keeps that choice for its successor
 -- (ADR 0241): recall and reflect become Memory Lookup, mutate becomes Memory
--- Edit. A Binding to a legacy tool goes, because nothing can run it.
+-- Edit. A Binding to a legacy tool goes, because nothing can run it. The Conductor removed
+-- the legacy tools and still reads the shared scopes, so there the names just go.
 SET LOCAL aidash.scope = 'deployment';
 
 CREATE FUNCTION pg_temp.aidash_retire_memory_tools(entry jsonb) RETURNS jsonb
@@ -17,6 +18,8 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
           WHEN 'memory_mutate' THEN '"memory_edit"'::jsonb
           ELSE item END AS name, ordinal
         FROM jsonb_array_elements(entry #> '{config,remove_default}') WITH ORDINALITY AS removals(item, ordinal)
+        WHERE entry->>'id' IS DISTINCT FROM 'aidash.conductor'
+         OR item #>> '{}' NOT IN ('memory_recall', 'memory_reflect', 'memory_mutate')
        ) AS renamed GROUP BY name
       ) AS kept
      )) ELSE '{}'::jsonb END

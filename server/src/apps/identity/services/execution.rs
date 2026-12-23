@@ -5564,7 +5564,6 @@ impl Guard {
 		task: &Task,
 		inputs: &[(crate::semantic::remote::InputRead, String)],
 		budget: usize,
-		key: Option<&aidash_domain::context::sources::RetrievalKey>,
 		degrade_on_outage: bool,
 	) -> aidash_application::ports::execution::SemanticContextRead {
 		let mut thread_retrieved = false;

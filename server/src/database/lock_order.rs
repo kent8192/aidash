@@ -9,7 +9,7 @@ use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
 	GatewayLock, execute_built_row_update, execute_checked_insert_for,
-	execute_fresh_row_returning_optional, execute_insert_for, execute_insert_returning_optional,
+	execute_fresh_row_returning_optional, execute_insert_returning_optional,
 	execute_ordered_update, execute_ordered_update_ids, execute_row_update, execute_table_dml,
 	execute_update_returning_optional, gateway_found, gateway_found_late, gateway_rows,
 	lock_event_keys, locked_ids, query_all_models, query_optional_columns,

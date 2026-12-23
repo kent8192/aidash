@@ -1,6 +1,6 @@
 //! Transactional evidence gates for ADR 0243. A positive result does not
 //! waive extraction, grace, Tenant retention or verified archive requirements.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{Result, database::native, store::Store};
 use aidash_domain::{
 	RunControl, RunPhase,
 	context::lifecycle::{ExtractionOutcome, JournalState},
