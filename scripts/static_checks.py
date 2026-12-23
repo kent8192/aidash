@@ -1241,6 +1241,8 @@ PROTOCOLS = {
     "identity/services/access/auxiliary.rs": {"commit_batch": {"begin_audit"}},
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
+        "scoped_on_under_lease": {"begin_under_lease"},
+        "scoped_subject_under_lease": {"begin_under_lease"},
         "commit_read_membership": {"begin_audit"},
         "record_registry_reads": {"commit_read_membership"},
         "write_alone": {"begin_audit"},
@@ -2577,7 +2579,16 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/services/management.rs", "secret_readiness"): 1,
     ("server/src/apps/registry/services/management.rs", "skill_import"): 1,
     ("server/src/apps/registry/services/management.rs", "source_revocations"): 1,
+    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "inspect"): 1,
+    ("server/src/apps/execution/capabilities/services/federation_previews.rs", "issue"): 1,
     ("server/src/apps/execution/capabilities/services/operations.rs", "read_recheck_maintenance"): 1,
+    ("server/src/apps/execution/generation/services/foreign.rs", "prepare_at"): 1,
+    ("server/src/apps/identity/services/peer.rs", "discover_for"): 1,
+    ("server/src/apps/identity/services/peer.rs", "task_models_for"): 1,
+    ("server/src/apps/identity/services/peer.rs", "tools_discover_for"): 1,
+    ("server/src/apps/identity/services/peer/dependencies.rs", "verify"): 1,
+    ("server/src/apps/identity/services/peer/execution.rs", "inspect"): 1,
+    ("server/src/apps/identity/services/peer/reads.rs", "verify"): 1,
     ("server/src/apps/execution/services/management.rs", "run_media_message"): 1,
     ("server/src/apps/knowledge/services/memory_recovery.rs", "execute"): 1,
     ("server/src/apps/knowledge/views/entries.rs", "cleanup"): 1,
@@ -2638,7 +2649,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/workspaces/services/duty_events.rs", "deliver"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "execute"): 1,
     ("server/src/apps/workspaces/services/duty_events.rs", "receive"): 1,
-    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 1,
+    ("server/src/apps/workspaces/services/duty_events.rs", "receive_from_node"): 2,
     ("server/src/apps/workspaces/services/management.rs", "kanban"): 1,
     ("server/src/apps/workspaces/services/management.rs", "lift_send_hold"): 1,
     ("server/src/apps/workspaces/services/management.rs", "queue_breaker"): 1,
@@ -5386,7 +5397,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2909
+FORBIDDEN_BASELINE = 2907
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

@@ -45,17 +45,16 @@ async fn bind_if_unbound(
 	provider: Provider,
 	id: Uuid,
 ) -> Result<bool> {
-	let mut scope = service.repository.begin(tenant).await?;
-	let binding: Option<Binding> = scope
-		.bindings()
+	let binding: Option<Binding> = service
+		.repository
+		.bindings(tenant)
 		.await?
 		.into_iter()
 		.find(|b| b.provider == provider);
 	let usable = match binding.as_ref().and_then(|b| b.provider_credential_id) {
-		Some(bound) => scope.get(bound).await?.state == State::Active,
+		Some(bound) => service.repository.get(tenant, bound).await?.state == State::Active,
 		None => false,
 	};
-	scope.commit().await?;
 	if usable {
 		return Ok(binding.and_then(|b| b.provider_credential_id) == Some(id));
 	}
@@ -130,16 +129,12 @@ async fn store_key(
 		.await?;
 	let bound = match target {
 		Target::Connect { id } => bind_if_unbound(service, tenant, provider, id).await?,
-		Target::Reconnect { id, .. } => {
-			let mut scope = service.repository.begin(tenant).await?;
-			let bound = scope
-				.bindings()
-				.await?
-				.iter()
-				.any(|b| b.provider == provider && b.provider_credential_id == Some(id));
-			scope.commit().await?;
-			bound
-		}
+		Target::Reconnect { id, .. } => service
+			.repository
+			.bindings(tenant)
+			.await?
+			.iter()
+			.any(|b| b.provider == provider && b.provider_credential_id == Some(id)),
 	};
 	Ok(Stored { validated, bound })
 }

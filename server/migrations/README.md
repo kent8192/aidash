@@ -1777,3 +1777,9 @@ zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled
 A person's zone is recorded by their next sign-in in a browser; an absent Tenant
 default reads as UTC until the Tenant's creator records a zone in it or a Tenant
 Administrator sets one. Reversing it drops both columns and the zones in them.
+
+`identity/0192_site_signin_claims` through `0199_provider_credential_claims_state`
+run after `identity/0200_time_zones`, which reached the release branch first (#2015).
+They add the claim tables that reserve a Saved Site Sign-in, an OAuth Connection, a
+Tenant Secret or a Provider Credential for one worker while it talks to the Secret
+Store or the provider outside a transaction (ADR 0234).

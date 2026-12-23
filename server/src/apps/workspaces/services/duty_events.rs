@@ -41,12 +41,6 @@ enum WebhookSecrets<'a> {
 	Managed(&'a dyn app::ManagedWebhookSecrets),
 }
 
-struct StagedSecret {
-	trigger: Uuid,
-	version: String,
-	previous: Option<String>,
-}
-
 fn webhook_store(f: &Federation) -> Result<WebhookSecrets<'_>> {
 	use aidash_domain::offering::Offering;
 	let secrets = match f.store.offering {
@@ -66,33 +60,203 @@ fn webhook_store(f: &Federation) -> Result<WebhookSecrets<'_>> {
 	})
 }
 
-async fn replace_secret(
+fn generate_webhook_secret() -> Result<String> {
+	let mut bytes = [0; 32];
+	getrandom::fill(&mut bytes).map_err(|error| Error::Unavailable(error.to_string()))?;
+	Ok(hex(&bytes))
+}
+
+async fn create_managed_webhook(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
+	identity: &SubjectIdentity,
+	store: &dyn app::ManagedWebhookSecrets,
+	id: Uuid,
+	input: CreateTrigger,
+) -> Result<Value> {
+	let tenant = identity.tenant.clone();
+	let trigger_id = Uuid::now_v7();
+	// TX 1: authorize and validate before calling the external Secret Store.
+	Access::scoped(outside, &f.store, identity, async |access| {
+		let now = Utc::now();
+		let mut scope = Adapter {
+			access,
+			store: &f.store,
+			scratch_policy: &f.config.scratch_policy,
+			now,
+		};
+		let _ = crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
+			.await?;
+		let _duty = app::editable(&mut scope, id).await?;
+		Ok(())
+	})
+	.await?;
+	let secret = generate_webhook_secret()?;
+	let value = secret.clone().into();
+	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	// TX 2: re-check authorization and publish the staged secret version.
+	let committed = Access::scoped(outside, &f.store, identity, async |access| {
+		let now = Utc::now();
+		let subject = access.identity.subject.clone();
+		let mut scope = Adapter {
+			access,
+			store: &f.store,
+			scratch_policy: &f.config.scratch_policy,
+			now,
+		};
+		let setup =
+			crate::authorization::execution::conductor::plan::DutySetup::lock(scope.access, id)
+				.await?;
+		let duty = app::editable(&mut scope, id).await?;
+		let trigger = DutyTrigger {
+			id: trigger_id,
+			duty_id: duty.id,
+			kind: input.kind,
+			while_busy: input.while_busy,
+			allow_own_events: input.allow_own_events,
+			created_at: now,
+			created_by: subject,
+		};
+		repository::insert_trigger(&mut *scope.access.tx, &tenant, duty.thread_id, &trigger)
+			.await?;
+		if let Some(setup) = setup {
+			setup.register(scope.access, duty.id, trigger.id).await?;
+		}
+		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
+			.await?;
+		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+		Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
+	})
+	.await;
+	let cleanup = if committed.is_ok() {
+		store
+			.retire_older(&tenant, trigger_id, &version, None)
+			.await
+	} else if outside.is_usable() {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		let published = f
+			.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				repository::webhook_version(tx.as_mut(), &tenant, trigger_id).await
+			})
+			.await;
+		match published {
+			// Refused with its trigger: nothing will name this secret.
+			Ok(None) => store.delete(&tenant, trigger_id).await,
+			Ok(Some(published)) if published.as_ref() != Some(&version) => {
+				store.destroy(&tenant, trigger_id, &version).await
+			}
+			Ok(Some(_)) => Ok(()),
+			Err(error) => Err(error.into()),
+		}
+	} else {
+		// The change may have committed, so the version may be in use.
+		// The next replacement disables it if it is not.
+		Ok(())
+	};
+	if cleanup.is_err() {
+		tracing::warn!(%tenant, trigger = %trigger_id, "an unused Duty webhook signing version remains");
+	}
+	committed
+}
+
+async fn replace_managed_webhook_secret(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	identity: &SubjectIdentity,
+	store: &dyn app::ManagedWebhookSecrets,
+	id: Uuid,
+	trigger_id: Uuid,
+) -> Result<Value> {
+	let tenant = identity.tenant.clone();
+	// TX 1: authorize and capture the current version before external I/O.
+	let expected_previous = Access::scoped(outside, &f.store, identity, async |access| {
+		let now = Utc::now();
+		let mut scope = Adapter {
+			access,
+			store: &f.store,
+			scratch_policy: &f.config.scratch_policy,
+			now,
+		};
+		let duty = app::editable(&mut scope, id).await?;
+		let (_, previous) =
+			repository::lock_webhook(&mut *scope.access.tx, &tenant, duty.id, trigger_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
+		Ok(previous)
+	})
+	.await?;
+	let secret = generate_webhook_secret()?;
+	let value = secret.clone().into();
+	let version = store.add_version(&tenant, trigger_id, &value).await?;
+	// TX 2: re-check authorization and fence against concurrent rotation.
+	let committed = Access::scoped(outside, &f.store, identity, async |access| {
+		let now = Utc::now();
+		let mut scope = Adapter {
+			access,
+			store: &f.store,
+			scratch_policy: &f.config.scratch_policy,
+			now,
+		};
+		let duty = app::editable(&mut scope, id).await?;
+		let (trigger, previous) =
+			repository::lock_webhook(&mut *scope.access.tx, &tenant, duty.id, trigger_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
+		if previous != expected_previous {
+			return Err(Error::Conflict("webhook secret changed".into()));
+		}
+		let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
+		repository::publish_webhook_version(&mut *scope.access.tx, &tenant, trigger.id, &version)
+			.await?;
+		Ok((
+			serde_json::to_value(view(f, trigger, Some(secret), &node))?,
+			previous,
+		))
+	})
+	.await;
+	let cleanup = match &committed {
+		Ok((_, previous)) => {
+			store
+				.retire_older(&tenant, trigger_id, &version, previous.as_deref())
+				.await
+		}
+		Err(_) if outside.is_usable() => {
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let published = f
+				.store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					repository::webhook_version(tx.as_mut(), &tenant, trigger_id).await
+				})
+				.await;
+			match published {
+				Ok(None) => store.delete(&tenant, trigger_id).await,
+				Ok(Some(published)) if published.as_ref() != Some(&version) => {
+					store.destroy(&tenant, trigger_id, &version).await
+				}
+				Ok(Some(_)) => Ok(()),
+				Err(error) => Err(error.into()),
+			}
+		}
+		Err(_) => Ok(()),
+	};
+	if cleanup.is_err() {
+		tracing::warn!(%tenant, trigger = %trigger_id, "an unused Duty webhook signing version remains");
+	}
+	committed.map(|(value, _)| value)
+}
+
+async fn replace_postgres_secret(
+	store: &crate::apps::identity::repositories::secret_store::PostgresStore,
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	trigger: Uuid,
-	previous: Option<String>,
-	staged: &mut Option<StagedSecret>,
 ) -> Result<String> {
-	let store = webhook_store(f)?;
-	let mut bytes = [0; 32];
-	getrandom::fill(&mut bytes).map_err(|error| Error::Unavailable(error.to_string()))?;
-	let secret = hex(&bytes);
+	let secret = generate_webhook_secret()?;
 	let value = secret.clone().into();
-	match store {
-		WebhookSecrets::Postgres(store) => {
-			store.replace_webhook(tx, tenant, trigger, &value).await?
-		}
-		WebhookSecrets::Managed(store) => {
-			let version = store.add_version(tenant, trigger, &value).await?;
-			let staged = staged.insert(StagedSecret {
-				trigger,
-				version,
-				previous,
-			});
-			repository::publish_webhook_version(tx, tenant, trigger, &staged.version).await?;
-		}
-	}
+	store.replace_webhook(tx, tenant, trigger, &value).await?;
 	Ok(secret)
 }
 
@@ -158,10 +322,32 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
-			let mut staged = None;
+			let op = match op {
+				Operation::Create(id, mut input) => {
+					input.normalize();
+					input.validate()?;
+					if matches!(input.kind, TriggerKind::Webhook)
+						&& let WebhookSecrets::Managed(store) = webhook_store(f)?
+					{
+						return create_managed_webhook(outside, f, &identity, store, id, input)
+							.await;
+					}
+					Operation::Create(id, input)
+				}
+				Operation::ReplaceSecret(id, trigger) => {
+					if let WebhookSecrets::Managed(store) = webhook_store(f)? {
+						return replace_managed_webhook_secret(
+							outside, f, &identity, store, id, trigger,
+						)
+						.await;
+					}
+					Operation::ReplaceSecret(id, trigger)
+				}
+				other => other,
+			};
 			let mut redeliver: Option<(Uuid, DutyEvent)> = None;
 			let tenant = identity.tenant.clone();
-			let committed = Access::scoped(outside, &f.store, &identity, async |access| {
+			let value = Access::scoped(outside, &f.store, &identity, async |access| {
 				let now = Utc::now();
 				let subject = access.identity.subject.clone();
 				let mut scope = Adapter {
@@ -171,9 +357,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					now,
 				};
 				match op {
-					Operation::Create(id, mut input) => {
-						input.normalize();
-						input.validate()?;
+					Operation::Create(id, input) => {
 						let kind = input.kind;
 						let setup = if matches!(kind, TriggerKind::Webhook) {
 							crate::authorization::execution::conductor::plan::DutySetup::lock(
@@ -219,17 +403,20 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						}
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
 						let secret = if matches!(trigger.kind, TriggerKind::Webhook) {
-							Some(
-								replace_secret(
-									f,
-									&mut *scope.access.tx,
-									&tenant,
-									trigger.id,
-									None,
-									&mut staged,
-								)
-								.await?,
-							)
+							match webhook_store(f)? {
+								WebhookSecrets::Postgres(store) => Some(
+									replace_postgres_secret(
+										store,
+										&mut *scope.access.tx,
+										&tenant,
+										trigger.id,
+									)
+									.await?,
+								),
+								WebhookSecrets::Managed(_) => {
+									unreachable!("managed webhook creation handled outside tx")
+								}
+							}
 						} else {
 							None
 						};
@@ -251,7 +438,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					}
 					Operation::ReplaceSecret(id, trigger) => {
 						let duty = app::editable(&mut scope, id).await?;
-						let (trigger, previous) = repository::lock_webhook(
+						let (trigger, _previous) = repository::lock_webhook(
 							&mut *scope.access.tx,
 							&tenant,
 							duty.id,
@@ -260,15 +447,20 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						.await?
 						.ok_or_else(|| Error::NotFound("webhook not found".into()))?;
 						let node = duty_node(f, &mut *scope.access.tx, &tenant, &duty).await?;
-						let secret = replace_secret(
-							f,
-							&mut *scope.access.tx,
-							&tenant,
-							trigger.id,
-							previous,
-							&mut staged,
-						)
-						.await?;
+						let secret = match webhook_store(f)? {
+							WebhookSecrets::Postgres(store) => {
+								replace_postgres_secret(
+									store,
+									&mut *scope.access.tx,
+									&tenant,
+									trigger.id,
+								)
+								.await?
+							}
+							WebhookSecrets::Managed(_) => {
+								unreachable!("managed webhook rotation handled outside tx")
+							}
+						};
 						Ok(serde_json::to_value(view(f, trigger, Some(secret), &node))?)
 					}
 					Operation::Delete(id, trigger) => {
@@ -392,48 +584,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					}
 				}
 			})
-			.await;
-			if let (
-				Some(StagedSecret {
-					trigger,
-					version,
-					previous,
-				}),
-				Some(store),
-			) = (staged, &f.store.managed_webhook_secrets)
-			{
-				let cleanup = if committed.is_ok() {
-					store
-						.retire_older(&tenant, trigger, &version, previous.as_deref())
-						.await
-				} else if outside.is_usable() {
-					let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
-					let published = f
-						.store
-						.pool
-						.scoped_with(outside, &scope, async |tx| {
-							repository::webhook_version(tx.as_mut(), &tenant, trigger).await
-						})
-						.await;
-					match published {
-						// Refused with its trigger: nothing will name this secret.
-						Ok(None) => store.delete(&tenant, trigger).await,
-						Ok(Some(published)) if published.as_ref() != Some(&version) => {
-							store.destroy(&tenant, trigger, &version).await
-						}
-						Ok(Some(_)) => Ok(()),
-						Err(error) => Err(error.into()),
-					}
-				} else {
-					// The change may have committed, so the version may be in use.
-					// The next replacement disables it if it is not.
-					Ok(())
-				};
-				if cleanup.is_err() {
-					tracing::warn!(%tenant, %trigger, "an unused Duty webhook signing version remains");
-				}
-			}
-			let value = committed?;
+			.await?;
 			if let Some((duty_id, mut replay)) = redeliver {
 				if let Err(error) = process_duty(outside, f, &tenant, duty_id, Utc::now()).await {
 					tracing::warn!(
@@ -624,26 +775,39 @@ pub(crate) async fn receive_from_node(
 		if !matches!(admitted.acting, Acting::SameTenant { .. }) {
 			return Err(not_found());
 		}
-		let mut access = crate::authorization::peer::access(f, &admitted).await?;
-		let readable = async {
-			let mut scope = Adapter {
-				access: &mut access,
-				store: &f.store,
-				scratch_policy: &f.config.scratch_policy,
-				now: Utc::now(),
-			};
-			match app::detail(&mut scope, trigger.duty_id).await {
-				Ok(_) => Ok(true),
-				Err(
-					aidash_application::Error::NotFound(_)
-					| aidash_application::Error::Forbidden
-					| aidash_application::Error::ForbiddenBecause(_),
-				) => Ok(false),
-				Err(error) => Err(error.into()),
-			}
-		}
-		.await;
-		if !access.finish(readable).await? {
+		let duty_id = trigger.duty_id;
+		let readable = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::authorization::peer::with_access(
+					outside,
+					f,
+					&admitted,
+					false,
+					move |access, _within| {
+						Box::pin(async move {
+							let mut scope = Adapter {
+								access,
+								store: &f.store,
+								scratch_policy: &f.config.scratch_policy,
+								now: Utc::now(),
+							};
+							match app::detail(&mut scope, duty_id).await {
+								Ok(_) => Ok(true),
+								Err(
+									aidash_application::Error::NotFound(_)
+									| aidash_application::Error::Forbidden
+									| aidash_application::Error::ForbiddenBecause(_),
+								) => Ok(false),
+								Err(error) => Err(error.into()),
+							}
+						})
+					},
+				)
+				.await
+			}),
+		)
+		.await?;
+		if !readable {
 			return Err(not_found());
 		}
 	}
