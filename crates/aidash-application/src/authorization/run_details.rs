@@ -215,6 +215,8 @@ pub async fn inspect_in(
 		run.context = None;
 		run.state = None;
 		run.state_error = None;
+		run.recovery = None;
+		run.metadata.causes.erase();
 	}
 	let invocations = if erased {
 		vec![]
