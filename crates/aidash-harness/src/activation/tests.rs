@@ -218,25 +218,7 @@ async fn a_blocked_connector_cannot_hold_worker_slots_or_prevent_drain(repositor
 			.await
 		}
 	});
-	tasks.spawn({
-		let repository = Arc::new(repository.clone());
-		let slot = drains.worker_slot_for(0);
-		async move {
-			OutsideTx::with_owner(OutsideTx::with_root(
-				|_| {},
-				async move |outside| {
-					aidash_application::task_group::run_under_drain_slot(
-						outside,
-						&slot,
-						move |child| Box::pin(runtime.worker(child, repository, stopping)),
-					)
-					.await
-					.unwrap_or(Ok(()))
-				},
-			))
-			.await
-		}
-	});
+	tasks.spawn(worker_slot(runtime, Arc::new(repository.clone()), stopping));
 	// Act: shutdown arrives during the owned step, which must finish first.
 	tokio::time::timeout(Duration::from_secs(1), repository.0.connecting.notified())
 		.await
@@ -300,27 +282,8 @@ async fn finite_pulls_expire_before_the_same_slot_returns_to_recovery(repository
 		.broker
 		.send_replace(Some(Arc::new(Transport(repository.0.clone()))));
 	let (stop, stopping) = watch::channel(false);
-	let drains = aidash_application::task_group::RunDrains::new();
-	let slot = drains.worker_slot_for(0);
 	let mut tasks = JoinSet::new();
-	tasks.spawn({
-		let repository = Arc::new(repository.clone());
-		async move {
-			OutsideTx::with_owner(OutsideTx::with_root(
-				|_| {},
-				async move |outside| {
-					aidash_application::task_group::run_under_drain_slot(
-						outside,
-						&slot,
-						move |child| Box::pin(runtime.worker(child, repository, stopping)),
-					)
-					.await
-					.unwrap_or(Ok(()))
-				},
-			))
-			.await
-		}
-	});
+	tasks.spawn(worker_slot(runtime, Arc::new(repository.clone()), stopping));
 	// Act: cross the recovery deadline twice without speculative prefetch.
 	for _ in 0..12 {
 		tokio::task::yield_now().await;
@@ -449,17 +412,22 @@ fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
 	assert!(runtime.first_failure(&replacement));
 }
 
-/// One worker slot with a transaction capability of its own.
+/// One worker slot on its own root, as the server runs it.
 fn worker_slot(
-	runtime: &Arc<Runtime>,
-	repository: &Repository,
+	runtime: Arc<Runtime>,
+	repository: Arc<dyn ActivationRepository>,
 	stopping: watch::Receiver<bool>,
 ) -> impl Future<Output = Result<()>> + Send + 'static {
-	let runtime = runtime.clone();
-	let repository = Arc::new(repository.clone());
+	let slot = aidash_application::task_group::RunDrains::new().worker_slot_for(0);
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
-		async move |outside| runtime.worker(outside, repository, stopping).await,
+		async move |outside| {
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.worker(child, repository, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
+		},
 	))
 }
 
@@ -491,7 +459,11 @@ async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repos
 	let (stop, stopping) = watch::channel(false);
 	let mut tasks = JoinSet::new();
 	for _ in 0..4 {
-		tasks.spawn(worker_slot(&runtime, &repository, stopping.clone()));
+		tasks.spawn(worker_slot(
+			runtime.clone(),
+			Arc::new(repository.clone()),
+			stopping.clone(),
+		));
 	}
 
 	// Act: let all 4 slots run for 900ms (within one fallback cadence).
@@ -553,7 +525,11 @@ async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 	);
 	let (stop, stopping) = watch::channel(false);
 	let mut tasks = JoinSet::new();
-	tasks.spawn(worker_slot(&runtime, &repository, stopping));
+	tasks.spawn(worker_slot(
+		runtime.clone(),
+		Arc::new(repository.clone()),
+		stopping,
+	));
 
 	// Act: let the first 1s scan finish, then advance 500ms (< cadence).
 	for _ in 0..15 {
@@ -583,16 +559,16 @@ async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel
 		let runtime = runtime.clone();
 
 		async move {
-			let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+			let guard = runtime.try_start_recovery().unwrap();
 			assert!(recover_once(&runtime).await.unwrap().is_none());
-			guard.finish_idle();
+			guard.finish_idle(Duration::ZERO);
 		}
 	});
 	barrier.wait().await;
 	for _ in 0..2 {
 		let slot = runtime.clone();
 		assert!(
-			tokio::spawn(async move { slot.try_start_recovery(Duration::ZERO).is_none() })
+			tokio::spawn(async move { slot.try_start_recovery().is_none() })
 				.await
 				.unwrap()
 		);
@@ -606,7 +582,7 @@ async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel
 		barrier.wait().await;
 		owner.await.unwrap();
 	}
-	let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+	let guard = runtime.try_start_recovery().unwrap();
 	assert!(recover_once(&runtime).await.unwrap().is_some());
 	guard.finish_claimed();
 }
@@ -1151,7 +1127,7 @@ async fn notify_recovery_prevents_lost_wakeup_mid_scan_and_while_sleeping() {
 	let mut tasks = JoinSet::new();
 	tasks.spawn(worker_slot(runtime.clone(), Arc::new(repo), stopping));
 
-	// Notify arrives mid-scan before finish_idle_with(60s): wake_epoch prevents sleeping 60s.
+	// Notify arrives mid-scan before finish_idle(60s): wake_epoch prevents sleeping 60s.
 	barrier.wait().await;
 	runtime.notify_recovery();
 	barrier.wait().await;
@@ -1277,19 +1253,6 @@ async fn safety_net_audit_runs_every_60s_and_advances_recovered_run() {
 	while let Some(result) = tasks.join_next().await {
 		result.unwrap().unwrap();
 	}
-}
-
-/// One worker slot on its own root, as the server runs it.
-async fn worker_slot(
-	runtime: Arc<Runtime>,
-	repository: Arc<WakeRepo>,
-	stopping: watch::Receiver<bool>,
-) -> Result<()> {
-	OutsideTx::with_owner(OutsideTx::with_root(
-		|_| {},
-		async |outside| runtime.worker(outside, repository, stopping).await,
-	))
-	.await
 }
 
 fn idle_runtime(state: &Arc<WakeState>) -> Arc<Runtime> {

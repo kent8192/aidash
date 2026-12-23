@@ -882,10 +882,11 @@ async fn observe_endpoint(
 			continue;
 		}
 		if due.is_empty() {
-			if conn.is_some() && OBSERVER_BUDGET.has_waiters() {
-				if let Some(old_conn) = conn.take() {
-					close_observer_conn(old_conn).await;
-				}
+			if conn.is_some()
+				&& OBSERVER_BUDGET.has_waiters()
+				&& let Some(old_conn) = conn.take()
+			{
+				close_observer_conn(old_conn).await;
 			}
 			let wait = next_earliest
 				.map(|at| at.saturating_duration_since(now))
@@ -1041,10 +1042,11 @@ async fn observe_endpoint(
 						}
 					}
 				}
-				if conn.is_some() && OBSERVER_BUDGET.has_waiters() {
-					if let Some(old_conn) = conn.take() {
-						close_observer_conn(old_conn).await;
-					}
+				if conn.is_some()
+					&& OBSERVER_BUDGET.has_waiters()
+					&& let Some(old_conn) = conn.take()
+				{
+					close_observer_conn(old_conn).await;
 				}
 				// Enforce a hard per-endpoint query-rate ceiling across bursts
 				// without holding a permit if we already yielded above.
@@ -1121,7 +1123,8 @@ impl Drop for OwnerGuard {
 			let mut map = lock_in_flight();
 			let keys: Vec<StorageKey> = map
 				.iter()
-				.filter_map(|(key, entry)| (entry.owner_id == Some(self.0)).then(|| key.clone()))
+				.filter(|(_, entry)| entry.owner_id == Some(self.0))
+				.map(|(key, _)| key.clone())
 				.collect();
 			for key in keys {
 				if let Some(entry) = map.get_mut(&key) {
@@ -1521,7 +1524,7 @@ fn _assert_scope_send<F: Future + Send>(future: F) -> impl Future<Output = F::Ou
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::duplicate_mod)]
 #[path = "../apps/execution/tests/support/workload_pki.rs"]
 mod test_pki;
 

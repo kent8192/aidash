@@ -18,6 +18,7 @@ pub(super) struct Call<'a> {
 }
 
 impl Executor<'_> {
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn infer_auxiliary<T: Send>(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -99,6 +100,8 @@ impl Executor<'_> {
 				guard.release().await?;
 			}
 			visibility.suspend().await?;
+			// Lives only from the race to its match, so its size costs nothing.
+			#[allow(clippy::large_enum_variant)]
 			enum AuxiliaryRace {
 				Interrupted(Result<InferenceInterruption>),
 				Revoked,
@@ -142,7 +145,7 @@ impl Executor<'_> {
 				}) {
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let (recheck, refusal) = InferenceRecheck::start(outside, guard).await?;
+			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			if let Some(refusal) = refusal
 				&& let Err(error) =
 					group.try_spawn_with_context(outside, independent_child_context(), async move {

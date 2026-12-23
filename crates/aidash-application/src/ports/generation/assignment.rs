@@ -6,7 +6,7 @@ use aidash_domain::{
 	federation::Delegation,
 	generation::{
 		policy::{Allowances, Policy},
-		requests::{Assignment, Request},
+		requests::Request,
 	},
 	policy::{PolicyBundle, Resource},
 	registry::{EntityRef, Entry, Search},
@@ -97,19 +97,22 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	}
 	async fn delegate(&mut self, task_id: Uuid, agent: &EntityRef) -> Result<Delegation>;
 }
+/// Work that borrows one [`GenerationAssignmentScope`] and leaves the transaction with its scope.
+pub type GenerationAssignmentScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationAssignmentScope,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationAssignments: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationAssignmentScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationAssignmentScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	fn notify(&self);
 }

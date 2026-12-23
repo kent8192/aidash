@@ -3284,7 +3284,7 @@ impl Store {
 		)
 		.await?
 		{
-			Some((denial, _)) => Err(Error::ConductorWaitDenied(Box::new(denial))),
+			Some((denial, _)) => Err(Error::ConductorWaitDenied(denial)),
 			None => Ok(()),
 		}
 	}
@@ -4881,7 +4881,7 @@ impl Store {
 					requests::conductor_wait(self, &mut *tx, run, true, Some(wait), &tasks).await?
 				{
 					tx.commit().await?;
-					return Ok(GatedSave::Denied(Box::new(denial)));
+					return Ok(GatedSave::Denied(denial));
 				}
 			}
 			WaitGate::Participant { request } => {
@@ -4959,7 +4959,7 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		let denial = requests::conductor_wait(self, &mut *tx, run, false, None, &[]).await?;
 		tx.commit().await?;
-		Ok(denial.map(|(denial, _)| Box::new(denial)))
+		Ok(denial.map(|(denial, _)| denial))
 	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are
 	/// appended in the caller's transaction, so the journal never trails it.
@@ -6065,7 +6065,7 @@ tx.as_mut(),
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			None,
 			held,
-			vec![],
+			None,
 		)
 		.await?;
 		if let Some(held) = held {
@@ -6435,7 +6435,7 @@ tx.as_mut(),
 							crate::database::lock_order::execute_update_for_mode(
 								tx.as_mut(),
 								crate::database::lock_order::LockResource::TaskExecutions,
-								vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+								vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
 								crate::database::lock_order::LockMode::NoKeyUpdate,
 								true,
 								|update| {
@@ -8191,6 +8191,7 @@ tx.as_mut(),
 		Ok(id.is_some())
 	}
 	/// Borrow the caller's native transaction for both targeted and recovery claims.
+	#[cfg(test)]
 	pub(crate) async fn lease_run_in(
 		tx: &mut dyn TransactionExecutor,
 		worker: Uuid,

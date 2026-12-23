@@ -3,7 +3,7 @@ mod control;
 use crate::{
 	Controller, Failure, Reply, bad,
 	journal::{read, save},
-	kube_transport::{Exec, Outcome},
+	kube_transport::{Exec, Execution, Outcome},
 	refusal::unwritten,
 	unavailable,
 };
@@ -401,9 +401,8 @@ impl Controller {
 	fn persist(&self, r: &Value) -> Reply<()> {
 		save(&self.command_file(field(r, "operation_id")?)?, r).map_err(unwritten)
 	}
-	async fn helper(&self, pod: &str, args: &[&str]) -> Reply<Value> {
-		let result = self
-			.kube
+	async fn helper_exec(&self, pod: &str, args: &[&str]) -> Execution {
+		self.kube
 			.exec(Exec {
 				pod: pod.into(),
 				container: "execution".into(),
@@ -415,7 +414,10 @@ impl Controller {
 				cap: 1024 * 1024,
 				deadline: Duration::from_secs(15),
 			})
-			.await;
+			.await
+	}
+	async fn helper(&self, pod: &str, args: &[&str]) -> Reply<Value> {
+		let result = self.helper_exec(pod, args).await;
 		if !matches!(result.outcome,Outcome::Remote(s) if s.status.as_deref()==Some("Success"))
 			|| result.stdout.truncated
 		{
@@ -526,6 +528,14 @@ impl Controller {
 			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
 			return Ok(Look::Recorded(lost));
 		}
+		// A command shares its supervisor with the process it left running, and that
+		// process has no time limit. So an expired command is stopped only when it
+		// has no result yet.
+		if reason == Some("timed_out")
+			&& let Proof::Ended(receipt) = self.saved(&record, &pod).await?
+		{
+			return Ok(Look::Ended { record, receipt });
+		}
 		let mut asked = true;
 		if let Some(reason) = reason {
 			record = self
@@ -550,6 +560,23 @@ impl Controller {
 			Proof::Unconfirmed => Ok(Look::Unconfirmed(record)),
 			Proof::Missing if asked => Ok(Look::Recorded(record)),
 			Proof::Missing => Err(fail("stop_failed")),
+		}
+	}
+	/// The result an operation has saved. Without an answer nobody knows whether
+	/// there is one, so that is an error.
+	async fn saved(&self, record: &Value, pod: &str) -> Reply<Proof> {
+		let id = field(record, "operation_id")?;
+		let result = self.helper_exec(pod, &["result", id]).await;
+		let Outcome::Remote(status) = result.outcome else {
+			return Err(unavailable());
+		};
+		match (status.status.as_deref(), status.reason.as_deref()) {
+			(Some("Success"), _) if !result.stdout.truncated => {
+				Ok(serde_json::from_slice(&result.stdout.data)
+					.map_or(Proof::Missing, |result| proof(record, result)))
+			}
+			(Some("Failure"), Some("NonZeroExitCode")) => Ok(Proof::Missing),
+			_ => Err(unavailable()),
 		}
 	}
 	/// Stop the interpreter of a session, until a receipt proves that it ended.

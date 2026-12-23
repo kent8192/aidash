@@ -69,6 +69,16 @@ pub trait SemanticRetrievalSession:
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
 }
 
+/// Work that borrows one [`SemanticRetrievalSession`] and leaves the transaction with its scope.
+pub type SemanticRetrievalSessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn SemanticRetrievalSession,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 /// Runs short-lived Read or Verify retrieval sessions inside closure-scoped
 /// transactions, ensuring no database transaction spans the query embedding
 /// call (ADR 0234).
@@ -76,14 +86,7 @@ pub trait SemanticRetrievalPhases: Send {
 	fn with_phase<'o>(
 		&'o mut self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn SemanticRetrievalSession,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: SemanticRetrievalSessionWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

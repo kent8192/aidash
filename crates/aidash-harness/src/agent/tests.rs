@@ -4444,7 +4444,9 @@ async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixtu
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	// The restoration is saved under the step's lease; the step then pauses
 	// for authority before the model can read the restored originals.
@@ -4479,7 +4481,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert_eq!(
 		fixture.run.context.revoked_summary_dependencies,
@@ -4493,7 +4497,9 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
@@ -4571,7 +4577,9 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	fixture.backend.script(vec![text("Completed task")]);
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert!(fixture.backend.progress_text().is_empty());
 	assert!(!calls(&fixture).contains(&"inference.append"));
@@ -8878,9 +8886,11 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 
 	assert_eq!(count(&canonical, "source.skill"), 2);
 	assert_eq!(count(&canonical, "source.memory"), 1);
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
-	drop(requests);
+	assert!(
+		canonical.backend.0.requests.lock().unwrap()[1]
+			.instructions
+			.contains("Pinned Skills: changed")
+	);
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 
 	// A second load of the same Skill bumps the revision without
@@ -10801,7 +10811,7 @@ fn card_denial(
 			}))
 			.unwrap();
 	}
-	aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
+	*aidash_domain::conductor_wait::CardWaitSnapshot::new(&ledger, Default::default())
 		.evaluate(intent)
 		.map(|_| ())
 		.unwrap_err()

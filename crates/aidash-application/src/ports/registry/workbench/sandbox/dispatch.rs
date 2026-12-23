@@ -39,18 +39,18 @@ pub trait RealDispatchScope: SandboxScope {
 		))
 	}
 }
+/// Work that borrows one [`RealDispatchScope`] and leaves the transaction with its scope.
+pub type RealDispatchScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn RealDispatchScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RealDispatchRepository: Send + Sync {
 	fn with_real<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn RealDispatchScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: RealDispatchScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

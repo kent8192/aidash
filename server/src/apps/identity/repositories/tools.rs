@@ -248,14 +248,13 @@ impl AgentToolScope for Scope<'_> {
 				// binding answers with `request_reply` (ADR 0240 §8).
 				if let Some(tools) = routed.as_mut()
 					&& tools.contains(&"topology_request")
-					&& self
-						.access
+					&& access
 						.conductor_requests
 						.load(std::sync::atomic::Ordering::Relaxed)
 				{
 					use crate::authorization::execution::conductor::requests;
-					let card = requests::card_of_team(&mut **self.access.tx, root).await?;
-					if requests::conductor_run(&mut **self.access.tx, card)
+					let card = requests::card_of_team(&mut **access.tx, root).await?;
+					if requests::conductor_run(&mut **access.tx, card)
 						.await?
 						.is_some_and(|conductor| requests::binds_requests(&conductor))
 					{

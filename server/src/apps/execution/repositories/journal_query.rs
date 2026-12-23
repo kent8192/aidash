@@ -84,6 +84,7 @@ async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
 		true,
 	)
 	.await
+	.map_err(Into::into)
 }
 
 async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
@@ -274,6 +275,7 @@ fn call_error(code: &str, message: &str) -> Value {
 
 /// Run one cell. When the Runner lost the session, a new one takes its place and
 /// the call answers `SESSION_RESET`, as for any other lost kernel (#2189).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
@@ -299,6 +301,7 @@ pub(crate) async fn execute(
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
@@ -632,6 +635,7 @@ async fn discard_operation(
 			Ok(true)
 		})
 		.await
+		.map_err(Into::into)
 }
 
 async fn finish_discard(
@@ -852,7 +856,7 @@ async fn recover(
 	let expected = store
 		.pool
 		.scoped_with(outside, &MAINTENANCE, async |tx| {
-			cleanup_record(tx, id, run, terminal).await
+			Ok(cleanup_record(tx, id, run, terminal).await?)
 		})
 		.await?;
 	let Some(expected) = expected else {
@@ -899,6 +903,7 @@ async fn recover(
 			Ok(())
 		})
 		.await
+		.map_err(Into::into)
 }
 
 #[cfg(test)]

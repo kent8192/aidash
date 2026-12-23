@@ -432,3 +432,54 @@ async fn a_restarted_runner_keeps_the_pod_of_an_ended_interpreter() {
 	ends_as(&rig, &session, "stopped").await;
 	assert!(cluster.pod(&pod).is_some());
 }
+
+/// A command can end, and leave a process running, while its Runner is down. The
+/// stop of the command would end that process too, because both share one
+/// supervisor.
+#[tokio::test]
+async fn an_expired_command_is_stopped_only_when_it_has_no_saved_result() {
+	for completed in [true, false] {
+		let mut rig = Rig::new().await;
+		rig.running().await;
+		let submit = accepted(&rig.server, &request("command_submit")).await;
+		let id = submit["operation_id"].as_str().unwrap().to_owned();
+		std::mem::replace(
+			&mut rig.server,
+			Server::start(&Cluster::default(), tempfile::tempdir().unwrap().path()).await,
+		)
+		.shutdown()
+		.await;
+		// The next Runner starts long after the time limit of the command.
+		let mut record = command_record(rig.root.path(), &id);
+		record["accepted_at"] = json!(0);
+		fs::write(command(rig.root.path(), &id), record.to_string()).unwrap();
+		let cluster = rig.cluster.clone();
+		let stops = || {
+			let commands = cluster.commands.lock().unwrap();
+			let stop = |c: &&Vec<String>| c.get(1).is_some_and(|s| s == "stop");
+			commands.iter().filter(stop).count()
+		};
+		if completed {
+			*cluster.leaves_processes.lock().unwrap() = Some(id.clone());
+			cluster.finish(&id);
+			*cluster.fail_result_for.lock().unwrap() = Some(id.clone());
+		}
+		rig.server = Server::start(&cluster, rig.root.path()).await;
+		if completed {
+			// Without an answer nobody knows whether the command still runs.
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			assert_eq!(command_record(rig.root.path(), &id)["status"], "running");
+			assert_eq!(stops(), 0);
+			*cluster.fail_result_for.lock().unwrap() = None;
+			let ended = ends_as(&rig, &id, "completed").await;
+			let left = format!("{id}.left");
+			assert_eq!(ended["left_running"], left);
+			assert_eq!(command_record(rig.root.path(), &left)["status"], "running");
+			assert_eq!(stops(), 0);
+		} else {
+			let ended = ends_as(&rig, &id, "stopped").await;
+			assert_eq!(ended["stop_reason"], "timed_out");
+			assert_eq!(stops(), 1);
+		}
+	}
+}

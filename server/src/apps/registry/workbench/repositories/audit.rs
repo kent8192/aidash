@@ -55,7 +55,7 @@ impl AuditRepository for Repository<'_> {
 		let pool = &self.runtime.store.pool;
 		let actor = self.actor.clone();
 		Box::pin(async move {
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope { tx, actor };

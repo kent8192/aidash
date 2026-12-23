@@ -360,13 +360,13 @@ impl GenerationActivationScope for Activation<'_> {
 	}
 	async fn visible_row(&mut self, job: &Request) -> aidash_application::Result<bool> {
 		aidash_application::generation::visibility::visible_row(
-			&mut crate::bootstrap::generation_visibility_scope(&mut self.access),
+			&mut crate::bootstrap::generation_visibility_scope(self.access),
 			job,
 		)
 		.await
 	}
 	async fn require_request(&mut self, job: &Request) -> aidash_application::Result<()> {
-		let resource = crate::generation::resource(&self.access, &job.policy_id);
+		let resource = crate::generation::resource(self.access, &job.policy_id);
 		self.access
 			.require(&resource, "generation.request")
 			.await

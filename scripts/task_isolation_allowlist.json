@@ -1460,14 +1460,6 @@
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl NativeAccess::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "PR 8d kept primitive: NativeAccess::begin stays live until PR 8e migrates execution/ and PR 8f seals it (ADR 0234)."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
       "site": "impl NativeAccess::scoped_boxed_ordinary",
       "kind": "tx-owner",
       "count": 1,

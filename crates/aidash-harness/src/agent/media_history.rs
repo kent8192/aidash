@@ -349,10 +349,28 @@ pub(super) async fn replay(
 			}
 		};
 		let cost = media::cost(&parts);
-		let image_history_ok = image_history
-			.as_mut()
-			.is_none_or(|cap| cost.images == 0 || cap.admit(cost));
-		if (cost.images > 0 || cost.bytes > 0) && (!image_history_ok || !limits.admit(cost)) {
+		if cost.images > 0
+			&& image_history
+				.as_mut()
+				.is_some_and(|budget| !budget.admit(cost))
+		{
+			// Amortize a genuine overflow the same way as the route limit.
+			// Never evict extra audio to make room in an image-only budget.
+			// Old pins still replace only the images beyond their limit.
+			let start = eviction_start(residents.len(), index);
+			let batch = context.cache_features().batch_image_eviction
+				&& residents[start..index]
+					.iter()
+					.all(|(item, _)| !item.reference.audio);
+			let through = if batch {
+				residents[start].0.key
+			} else {
+				anchor.key
+			};
+			replay.omit_through(through, pending);
+			break;
+		}
+		if (cost.images > 0 || cost.bytes > 0) && !limits.admit(cost) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
 				pending,

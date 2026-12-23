@@ -796,7 +796,7 @@ async fn enqueue_judge_request_in_tx(
 			.and_where(Expr::col("judge_generation").eq(Expr::value(judge_generation)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(tx)
+	.fetch_optional(&mut *tx)
 	.await?;
 	if let Some(row) = existing {
 		if row.try_get::<bool>("given_up")? {
@@ -833,7 +833,7 @@ async fn enqueue_judge_request_in_tx(
 		}
 		let same = row.try_get::<String>("logical_judgment_id")? == logical_id;
 		if same || row.try_get::<bool>("pending")? {
-			return Ok(row.try_get("id")?);
+			return row.try_get("id");
 		}
 	}
 	Err(Error::Conflict(
@@ -2269,7 +2269,7 @@ async fn mirror_dispatch_authorized(
 					Err(Error::NotFound(_)) => return Ok(()),
 					Err(err) => return Err(err),
 				};
-				Ok(super::with_pass_access(
+				super::with_pass_access(
 					outside,
 					&f.store,
 					&creator_run,
@@ -2317,8 +2317,8 @@ async fn mirror_dispatch_authorized(
 						batch::finish(&mut **access.tx, result).await
 					},
 				)
-				.await?
-				.unwrap_or(()))
+				.await?;
+				Ok(())
 			})
 			.await
 		}

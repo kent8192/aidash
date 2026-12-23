@@ -296,7 +296,7 @@ async fn scan(
 		subject,
 		credential_id,
 	};
-	let discovered = Access::scoped(outside, store, &identity, async |access| {
+	let mut discovered = Access::scoped(outside, store, &identity, async |access| {
 		access.worker();
 		access.use_node(node.clone()).await?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(

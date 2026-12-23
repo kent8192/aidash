@@ -1242,7 +1242,8 @@ PROTOCOLS = {
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
         "commit_read_membership": {"begin_audit"},
-        "complete_disposing": {"begin_audit"},
+        "record_registry_reads": {"commit_read_membership"},
+        "write_alone": {"begin_audit"},
     },
     "identity/repositories/visibility/journals.rs": {
         "record_sources": {"commit_read_membership"},
@@ -1440,6 +1441,8 @@ def _conductor_production_sources(root):
         return
     for path in sorted(base.rglob("*.rs")):
         rel = path.relative_to(base).as_posix()
+        if "tests" in path.relative_to(base).parts[:-1]:
+            continue
         cleaned = _strip_cfg_test_items(_strip_comments(path.read_text()))
         yield rel, cleaned
 
@@ -1597,7 +1600,8 @@ RUNNER_OUTSIDE_LOCKS_PORT_TRAITS = (
 )
 RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
 RUNNER_CLIENT_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp)\b")
-RUNNER_PARAM_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp|Snapshot)\b")
+# A judge's evidence snapshot contains data only.
+RUNNER_PARAM_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp|(?<!\bevidence::)Snapshot)\b")
 # Policy snapshots contain data only. Resolve their common imports so a
 # policy helper under a transaction is not mistaken for a Layer archive read.
 POLICY_SNAPSHOT = re.compile(
@@ -2635,7 +2639,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/registry/workbench/views/trust.rs", "permission_context"): 1,
     ("server/src/apps/registry/workbench/views/trust.rs", "report"): 1,
     ("server/src/apps/workspaces/repositories/scratch.rs", "wipe_pending_thread"): 1,
-    ("server/src/apps/workspaces/repositories/topology_test_fixtures.rs", "with_tx"): 1,
     ("server/src/apps/workspaces/services/channels.rs", "attach_upload"): 1,
     ("server/src/apps/workspaces/services/channels.rs", "describe"): 1,
     ("server/src/apps/workspaces/services/channels.rs", "download"): 1,
@@ -5385,7 +5388,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2913
+FORBIDDEN_BASELINE = 2909
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

@@ -786,7 +786,8 @@ impl crate::store::Store {
 		})
 		.await
 		.map_err(|_| Error::Conflict("node is draining".into()))?
-		.value
+		.value?;
+		Ok(())
 	}
 
 	/// After a stale response rolls back, close its attempt as discarded under

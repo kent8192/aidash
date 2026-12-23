@@ -818,7 +818,12 @@ impl KubeTransport for Cluster {
 				result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 				result
 			} else {
-				json!({"status":"running"})
+				// The helper found no saved result.
+				let mut missing = failed();
+				if let Outcome::Remote(status) = &mut missing.outcome {
+					status.reason = Some("NonZeroExitCode".into());
+				}
+				return missing;
 			}
 		} else if cmd.contains("lines=[json.loads") {
 			let hold = self.hold_journal.lock().unwrap().clone();

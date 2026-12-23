@@ -329,6 +329,7 @@ struct Candidate {
 	csv_key: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ScanOutcome {
 	Done,
 	Conflicts {

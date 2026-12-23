@@ -1043,7 +1043,7 @@ pub(crate) async fn recheck_attachment_space(
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
 	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
-	let owner = egress_credentials::lookup_in(&mut *access.tx, &token.0)
+	let owner = egress_credentials::lookup_in(&mut access.tx, &token.0)
 		.await
 		.map_err(|error| match error {
 			NativeError::Unauthorized => Error::Forbidden,
@@ -1336,7 +1336,7 @@ impl PodOperationRepository for Repository<'_> {
 			.store
 			.pool
 			.scoped_with(outside, &scope, async |tx| {
-				if run_revoked(tx, &operation.tenant, operation.run_id).await? {
+				if run_revoked(&mut **tx, &operation.tenant, operation.run_id).await? {
 					return Err(NativeError::Forbidden);
 				}
 				let task = crate::database::native::query_scalar::<Uuid>(

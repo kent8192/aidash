@@ -1851,15 +1851,18 @@ async fn abandon_request(
 	.await
 }
 
+/// The Tenant and thread of a Card a sweep visits.
+type WaitingCard = (String, Uuid);
+
 /// Merge and cap cross-Card sweep candidates strictly ordered by `(tenant, card_id)`
 /// so cards past `limit` are visited fairly on subsequent turns instead of
 /// starving behind an unordered `LIMIT` (ADR 0233 §3).
 fn paginate_waiting_cards(
-	candidates: BTreeSet<(String, Uuid)>,
+	candidates: BTreeSet<WaitingCard>,
 	limit: usize,
-) -> (Vec<(String, Uuid)>, Option<(String, Uuid)>) {
+) -> (Vec<WaitingCard>, Option<WaitingCard>) {
 	let total = candidates.len();
-	let page: Vec<(String, Uuid)> = candidates.into_iter().take(limit).collect();
+	let page: Vec<WaitingCard> = candidates.into_iter().take(limit).collect();
 	let next_cursor = if total > limit {
 		page.last().cloned()
 	} else {
