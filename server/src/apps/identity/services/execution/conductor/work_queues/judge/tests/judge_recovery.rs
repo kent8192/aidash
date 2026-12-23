@@ -1075,15 +1075,15 @@ async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: Datab
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Produce missing.txt")).await;
-	let queue = saved.runtime.queues.get_mut("pages").unwrap();
-	queue.update_progress("p1", |prog| {
-		prog.evidence_requirements
-			.push(aidash_domain::topology::EvidenceRequirement::File {
-				path: "missing.txt".into(),
-				participant: None,
-			});
-	});
+	} = judge_pair_requiring(
+		&database,
+		Some("Produce missing.txt"),
+		vec![aidash_domain::topology::EvidenceRequirement::File {
+			path: "missing.txt".into(),
+			participant: None,
+		}],
+	)
+	.await;
 	persist_state_in_tx(&mut **access.tx, card, &mut saved)
 		.await
 		.unwrap();
@@ -1197,7 +1197,7 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 					Expr::value(receipt_key.clone()),
 					Expr::value(receipt_identity),
 					Expr::value("crash_or_contention_recovery"),
-					Expr::value(candidate.exec.revision),
+					Expr::value(candidate.revision()),
 					Expr::value(candidate.exec.phase.as_str()),
 					Expr::value(0_i32),
 					Expr::value(candidate.goal.clone()),
@@ -1940,6 +1940,7 @@ async fn seed_sibling_card_ready_for_judgment(
 						("reviewer".into(), binding.clone()),
 						("collector".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				},
 			)),
 			"topo-1".into(),
@@ -3275,8 +3276,21 @@ struct ReaderLayer {
 }
 
 impl ReaderLayer {
-	/// Bind a reader to `p1`, require its `out.txt`, and store that file as
-	/// what its Layer keeps. The candidate holds a lease.
+	/// `p1` of this team owes the reader's `out.txt`.
+	async fn team(database: &DatabaseFixture) -> JudgePair {
+		judge_pair_requiring(
+			database,
+			Some("Verify output."),
+			vec![aidash_domain::topology::EvidenceRequirement::File {
+				path: "/work/out.txt".into(),
+				participant: None,
+			}],
+		)
+		.await
+	}
+
+	/// Bind a reader to `p1` and store the `out.txt` it owes as what its
+	/// Layer keeps. The candidate holds a lease.
 	async fn bind(
 		fed: &Federation,
 		scope: &TenancyScope,
@@ -3287,18 +3301,6 @@ impl ReaderLayer {
 	) -> Self {
 		use crate::apps::execution::repositories::task_pods::version_fixtures as fixtures;
 
-		saved
-			.runtime
-			.queues
-			.get_mut("pages")
-			.unwrap()
-			.update_progress("p1", |prog| {
-				prog.evidence_requirements =
-					vec![aidash_domain::topology::EvidenceRequirement::File {
-						path: "/work/out.txt".into(),
-						participant: None,
-					}];
-			});
 		let candidate = bind_live_reader_participant(fed, scope, card, creator, first, saved).await;
 		let blobs = tempfile::tempdir().unwrap();
 		let mut store = fed.store.clone();
@@ -3390,7 +3392,7 @@ async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: Data
 		access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Verify output.")).await;
+	} = ReaderLayer::team(&database).await;
 	access.finish(Ok(())).await.unwrap();
 	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
 	let candidate = &layer.candidate;
@@ -3467,7 +3469,7 @@ async fn an_item_is_judged_once_its_files_are_saved(#[future] database: Database
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Verify output.")).await;
+	} = ReaderLayer::team(&database).await;
 	seed_creator_stint(&mut access, creator).await;
 	access.finish(Ok(())).await.unwrap();
 	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;

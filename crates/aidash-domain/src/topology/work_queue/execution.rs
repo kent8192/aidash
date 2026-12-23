@@ -3,7 +3,8 @@ use super::QueueEvent;
 use crate::{
 	role_prompts::Pinned as RolePrompt,
 	topology::{
-		Topology,
+		EvidenceRequirement, Topology,
+		journal::ParticipantBinding,
 		team::{PieceContent, Work},
 	},
 };
@@ -208,6 +209,38 @@ pub struct RoutedReply {
 	pub text: String,
 }
 
+/// What one attempt runs with for as long as it lasts (ADR 0260). A later
+/// Topology revision, member replacement or Playbook edit reaches the item only
+/// when it starts a new attempt. The confirmed plan inputs are not repeated
+/// here, since `AppliedTopology` keeps them unchanged after the start.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PinnedRevision {
+	/// Attempt numbers are reused after a capacity return and reset by a
+	/// Breaker Hold resume, so only the Item Task names an attempt.
+	pub item_task_id: Uuid,
+	pub revision: u64,
+	/// Without `load_balancing[*].source`, which can hold sibling inputs.
+	pub document: Topology,
+	/// The queue members' resolved Agents, models and allowances.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub bindings: BTreeMap<String, ParticipantBinding>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub playbook_instructions: BTreeMap<String, String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub evidence_requirements: Vec<EvidenceRequirement>,
+}
+
+/// Whether an item has an attempt. An unstarted item follows the latest
+/// revision. A started one keeps its pin through judgment holds, corrections,
+/// retries, recovery and completion, whatever its queue status says.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ItemAttempt {
+	#[default]
+	Unstarted,
+	Started(Box<PinnedRevision>),
+}
+
 /// A text another Run wrote that a Migration carries to a seat's successor.
 /// It stays apart from the host's own notice, so the successor receives it as
 /// a message of its producer and access is rechecked along it (ADR 0221).
@@ -230,11 +263,10 @@ pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submitter_task: Option<Uuid>,
 	pub item_id: String,
-	pub revision: i64,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub document: Option<Topology>,
-	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-	pub playbook_instructions: BTreeMap<String, String>,
+	/// Private, so that only the Journal pins a revision: at `ItemDispatched`,
+	/// and at the `ItemMigrated` that starts a successor attempt.
+	#[serde(default)]
+	attempt: ItemAttempt,
 	#[serde(default)]
 	pub entries: BTreeSet<String>,
 	#[serde(default)]
@@ -269,8 +301,6 @@ pub struct ItemExecution {
 	pub carried_attempts: BTreeMap<String, u32>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
-	#[serde(default)]
-	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
 	#[serde(default)]
 	pub output_sources: BTreeMap<String, ItemSource>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -381,9 +411,37 @@ impl ItemExecution {
 					.any(|p| p.status == ItemParticipantStatus::RetryPending))
 	}
 
+	/// What the current attempt runs with, or `None` while the item is unstarted.
+	pub fn pinned(&self) -> Option<&PinnedRevision> {
+		match &self.attempt {
+			ItemAttempt::Unstarted => None,
+			ItemAttempt::Started(pin) => Some(pin),
+		}
+	}
+
+	/// The document the current attempt runs with.
+	pub fn pinned_document(&self) -> Option<&Topology> {
+		self.pinned().map(|pin| &pin.document)
+	}
+
+	/// The evidence the current attempt has to produce. An unstarted item has
+	/// produced nothing yet, so it owes none.
+	pub fn evidence_requirements(&self) -> &[EvidenceRequirement] {
+		self.pinned()
+			.map_or(&[], |pin| pin.evidence_requirements.as_slice())
+	}
+
+	pub(in crate::topology) fn start_attempt(&mut self, pin: PinnedRevision) {
+		self.attempt = ItemAttempt::Started(Box::new(pin));
+	}
+
+	/// The attempt ended and the item waits for a fresh Item Task.
+	pub(in crate::topology) fn unstart(&mut self) {
+		self.attempt = ItemAttempt::Unstarted;
+	}
+
 	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
-		self.document
-			.as_ref()?
+		self.pinned_document()?
 			.load_balancing
 			.iter()
 			.find(|q| q.queue == queue)?
@@ -423,14 +481,12 @@ impl ItemExecution {
 					}))
 	}
 
-	pub fn new(item_id: impl Into<String>, revision: i64, entries: BTreeSet<String>) -> Self {
+	pub fn new(item_id: impl Into<String>, entries: BTreeSet<String>) -> Self {
 		Self {
 			deliveries: BTreeMap::new(),
 			submitter_task: None,
 			item_id: item_id.into(),
-			revision,
-			document: None,
-			playbook_instructions: BTreeMap::new(),
+			attempt: ItemAttempt::Unstarted,
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
 			delivered_files: BTreeMap::new(),
@@ -443,7 +499,6 @@ impl ItemExecution {
 			initial_work: None,
 			participants: BTreeMap::new(),
 			participant_outputs: BTreeMap::new(),
-			evidence_requirements: Default::default(),
 			output_sources: Default::default(),
 			routed_replies: Default::default(),
 			participant_start: Default::default(),
@@ -525,11 +580,9 @@ impl ItemExecution {
 	/// starts over, but the previous Participants stay recorded, so each
 	/// replacement Task continues from its predecessor's Task Layer. So does
 	/// what a Migration learned about lost outcomes (ADR 0213).
-	pub fn retry(&mut self, revision: i64) {
-		let previous = std::mem::replace(
-			self,
-			Self::new(self.item_id.clone(), revision, self.entries.clone()),
-		);
+	pub fn retry(&mut self) {
+		let previous =
+			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
 		self.participants = previous.participants;
 		self.submitter_task = previous.submitter_task;
 		self.source_link = previous.source_link;
@@ -620,7 +673,7 @@ mod tests {
 	#[test]
 	fn a_replacement_run_receives_every_exchange_its_predecessor_received() {
 		let (delivered, waiting) = (Uuid::new_v4(), Uuid::new_v4());
-		let mut exec = ItemExecution::new("i1", 1, BTreeSet::from(["ocr".to_owned()]));
+		let mut exec = ItemExecution::new("i1", BTreeSet::from(["ocr".to_owned()]));
 		exec.delivered_files
 			.insert("ocr".into(), vec![exchange(delivered)]);
 		exec.files.insert("ocr".into(), vec![exchange(waiting)]);

@@ -1501,6 +1501,10 @@ _Avoid_: output prefix, `/work/queues/`
 The state of a Work Queue whose first items failed one after another. Pending items wait and failed items keep their Task Layers. A resume retries the held items first; the Conductor may resume a queue twice, and a person decides after that. A failure before the first success is not final until a success, the queue running dry or a close, because a hold may still retry it.
 _Avoid_: circuit broken, tripped queue, cancelled queue
 
+**Authority Hold** (ADR 0260):
+The state of a Work Queue paused because an Entry Point lost authority to read a confirmed Task Dependency input. Pending items wait untouched while running items remain governed by the Read Recheck, and the queue resumes only when an explicit resume re-verifies authority or a Topology update replaces the Entry Point's Agent or satisfies admission re-verification.
+_Avoid_: Breaker Hold, revoked queue, cancelled queue
+
 **Participant Task** (ADR 0209):
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task
@@ -1569,8 +1573,8 @@ _Avoid_: Run count, Pod count
 A cycle of waits in which each party needs another in the cycle to make progress and none can proceed. It is distinct from both a valid wait backed by an external resolver and a non-cyclic wait with a missing progress owner, and can span items, shared Participants, Task Dependencies, and Conductor waits.
 _Avoid_: slow response, Back Pass, capacity wait, external approval wait
 
-**Entry Point** (from stage 1):
-A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
+**Entry Point** (from stage 1, amended by ADR 0260):
+A Participant of a Subnode that receives starting work from the Conductor or a Work Queue's declared source. Persistent and Node Entry Points receive work together on handoff, while a queued Entry Point receives starting work and confirmed Task Dependency inputs on each Work Queue Item dispatched to that seat.
 _Avoid_: leader, entrypoint
 
 **Exit Point** (from stage 1):

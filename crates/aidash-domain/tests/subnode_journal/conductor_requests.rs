@@ -757,11 +757,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 	let seat_run = Uuid::from_u128(0xd1);
 	events.push(accept(&mut state, bind_seat("d", seat_task, seat_run)));
 	// The item produced an output and holds an open Ask.
-	let mut exec = ItemExecution::new(
-		"0",
-		state.revision as i64,
-		state.queues["q"].state.items["0"].entries.clone(),
-	);
+	let mut exec = ItemExecution::new("0", state.queues["q"].state.items["0"].entries.clone());
 	exec.participant_outputs
 		.insert("d".into(), "Draft of page 1".into());
 	exec.open_requests.push(OpenRequest {
@@ -779,7 +775,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 		&mut state,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
-			queues: QueueDeltas::Progress(BTreeMap::from([(
+			queues: BTreeMap::from([(
 				"q".into(),
 				QueueProgress {
 					executions: BTreeMap::from([(
@@ -788,7 +784,7 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 					)]),
 					..Default::default()
 				},
-			)])),
+			)]),
 			work: None,
 			draining: None,
 		})),
@@ -801,6 +797,14 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 	);
 	assert_eq!(refusal, None);
 	events.push(event);
+	// The running item keeps the revision it started on.
+	let applied = state.topology.as_deref().unwrap().clone();
+	events.push(accept(
+		&mut state,
+		Change::TopologyApplied(Box::new(applied)),
+	));
+	let pin = state.queues["q"].executions["0"].pinned().unwrap();
+	assert_eq!((pin.item_task_id, pin.revision), (task(0, 1), revision));
 	let successor = Uuid::from_u128(0x5ec);
 
 	// Only the host migrates, and only under the Conductor Request contract.
@@ -869,6 +873,8 @@ fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
 
 	// What the item produced stays with it; only the seats are rebound.
 	let exec = &state.queues["q"].executions["0"];
+	let pin = exec.pinned().unwrap();
+	assert_eq!((pin.item_task_id, pin.revision), (successor, revision + 1));
 	assert!(exec.participants.is_empty());
 	assert_eq!(exec.carried_attempts["d"], 1);
 	assert_eq!(exec.participant_outputs["d"], "Draft of page 1");
