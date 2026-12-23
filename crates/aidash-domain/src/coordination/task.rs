@@ -19,6 +19,8 @@ pub enum TaskRefusal {
 	/// An earlier attempt of the same call left a Task under another origin.
 	OriginDiffers,
 	DelegationTargetNotMember,
+	/// Inside a Subnode, only existing members take its Tasks.
+	NoMemberMatches,
 	DelegatedUnderOtherAuthority,
 	/// The target Node acted, or may have, and a later step failed. `task` is the Task the
 	/// call was delegating, where the tool knows it.
@@ -44,13 +46,18 @@ impl Explain for TaskRefusal {
 			Self::OriginDiffers => Explanation::new(
 				agent_code!("task_origin_differs"),
 				statement!(
-					"A Task from an earlier attempt of this call has another origin, so it cannot be reused. A new task_create call makes a new Task."
+					"A Task from an earlier attempt of this call has another origin, so it cannot be reused. A new call makes a new Task."
 				),
 				SameCall::FailsAgain,
 			),
 			Self::DelegationTargetNotMember => Explanation::new(
 				agent_code!("delegation_target_not_member"),
 				statement!("The delegation target is not a member of this Subnode."),
+				SameCall::FailsAgain,
+			),
+			Self::NoMemberMatches => Explanation::new(
+				agent_code!("no_subnode_member_matches"),
+				statement!("No Subnode member matches this Task."),
 				SameCall::FailsAgain,
 			),
 			Self::DelegatedUnderOtherAuthority => Explanation::new(

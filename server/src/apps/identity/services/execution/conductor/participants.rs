@@ -195,6 +195,7 @@ pub(super) async fn check(
 							| Error::ForbiddenBecause(_)
 							| Error::TaskModel(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }
@@ -209,6 +210,7 @@ pub(super) async fn check(
 							Error::Forbidden
 							| Error::ForbiddenBecause(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)
 							| Error::RemoteExecutionRefused(_)
 							| Error::NodeUnreachable { .. }

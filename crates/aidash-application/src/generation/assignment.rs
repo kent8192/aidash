@@ -238,7 +238,9 @@ pub async fn assign_in_drafted(
 	// Subnode's allowance and joins it as a member; until then its Tasks go to
 	// existing members only, so the allowance cannot be escaped.
 	if members.is_some() {
-		return Err(Error::Refused("no Subnode member matches this task".into()));
+		return Err(Error::ToolRefused(
+			aidash_domain::coordination::task::TaskRefusal::NoMemberMatches.refused(),
+		));
 	}
 	create_in_drafted(scope, &task, policy, reason, None, validation, draft).await
 }

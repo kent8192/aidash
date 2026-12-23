@@ -55,7 +55,8 @@ pub async fn resolve(
 				Error::Forbidden
 				| Error::ForbiddenBecause(_)
 				| Error::AuthorityRefused(_)
-				| Error::Refused(_),
+				| Error::Refused(_)
+				| Error::ToolRefused(_),
 			) => continue,
 			Err(error) => return Err(error),
 		};

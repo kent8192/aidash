@@ -6,6 +6,7 @@ use crate::apps::execution::models::{
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 use crate::{Error, Result};
 use aidash_application::capabilities::approvals::answer_for_model;
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
 	ReadyState, ResumeState, RunState, WaitingState,
 	context::{Context, ContextEvent},
@@ -114,8 +115,8 @@ pub(super) async fn transfer_questions(
 	// A Run has a single durable Human wait. Do not retarget rows if
 	// their answers would have no consumer on the new Run.
 	let [question] = transferable.as_slice() else {
-		return Err(Error::Refused(
-			"Resolve simultaneous human questions before handing work over.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::SimultaneousQuestions.refused(),
 		));
 	};
 	let (to_state, mut to_recovery) = decode(domain_phase(&to.phase), to.pending.0.clone())?;
@@ -123,8 +124,8 @@ pub(super) async fn transfer_questions(
 		|| to.lease_owner.is_some()
 		|| !can_adopt_human_wait(to.step, &to_state, &to_recovery)
 	{
-		return Err(Error::Refused(
-			"Wait for a successor that can receive the human answer.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::NoSuccessorForAnswer.refused(),
 		));
 	}
 	let request_id = question.id;

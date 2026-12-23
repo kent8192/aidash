@@ -46,6 +46,8 @@ pub enum TeamToolRefusal {
 		revision: u64,
 		words: String,
 	},
+	SimultaneousQuestions,
+	NoSuccessorForAnswer,
 	Rejected {
 		words: String,
 	},
@@ -201,6 +203,18 @@ impl Explain for TeamToolRefusal {
 				),
 				FailsAgain,
 				words,
+			),
+			Self::SimultaneousQuestions => plain(
+				agent_code!("handoff_simultaneous_questions"),
+				statement!(
+					"More than one human question is pending, so the work is not handed over until they are resolved."
+				),
+				MaySucceed,
+			),
+			Self::NoSuccessorForAnswer => plain(
+				agent_code!("handoff_no_successor_for_answer"),
+				statement!("No successor can receive the pending human answer yet."),
+				MaySucceed,
 			),
 			Self::Rejected { words } => quoting(
 				agent_code!("team_action_refused"),
@@ -377,6 +391,16 @@ mod tests {
 		TeamToolRefusal::TeamHasEndedMember { thread: Uuid::nil(), revision: 1, words: "w".into() },
 		"team_has_ended_member",
 		"The team placed directly on Thread 00000000-0000-0000-0000-000000000000 has an ended member, quoted here. Its current document is revision 1; applying it again lets work be handed over. Task Plan entries are separate and start with task_plan_apply."
+	)]
+	#[case::simultaneous_questions(
+		TeamToolRefusal::SimultaneousQuestions,
+		"handoff_simultaneous_questions",
+		"More than one human question is pending, so the work is not handed over until they are resolved."
+	)]
+	#[case::no_successor_for_answer(
+		TeamToolRefusal::NoSuccessorForAnswer,
+		"handoff_no_successor_for_answer",
+		"No successor can receive the pending human answer yet."
 	)]
 	#[case::rejected(
 		TeamToolRefusal::Rejected { words: "w".into() },

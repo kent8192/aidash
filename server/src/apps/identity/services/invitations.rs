@@ -688,6 +688,7 @@ fn approval_refusal(error: &Error) -> bool {
 			| Error::ForbiddenBecause(_)
 			| Error::Unprocessable(_)
 			| Error::Refused(_)
+			| Error::ToolRefused(_)
 			| Error::TenantDeleted
 			| Error::NodeLimitReached
 			| Error::PolicyBusy { .. }

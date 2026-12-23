@@ -423,9 +423,11 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 					{
-						return Err(NativeError::Refused(
-							"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-								.into(),
+						return Err(NativeError::ToolRefused(
+							aidash_domain::coordination::Refusal::Subnode(
+								aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+							)
+							.refused(),
 						));
 					}
 					approvals::prepare(

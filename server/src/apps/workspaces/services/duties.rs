@@ -1543,6 +1543,7 @@ fn classify(error: &Error) -> Option<Miss> {
 		| Error::Invalid(_)
 		| Error::Unprocessable(_)
 		| Error::Refused(_)
+		| Error::ToolRefused(_)
 		| Error::AuthorityRefused(_)
 		| Error::RemoteExecutionRefused(_)
 		| Error::ResumeBlocked(_)

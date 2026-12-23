@@ -3921,9 +3921,11 @@ impl WorkerAuthority {
 			.await?
 			{
 				// The Home's person answers only the creating Run's own requests (ADR 0110).
-				return Err(Error::Refused(
-					"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-						.into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+					)
+					.refused(),
 				));
 			}
 			crate::apps::execution::repositories::subnodes::require_writable(
@@ -3978,9 +3980,11 @@ impl WorkerAuthority {
 			.await?
 			{
 				// The Home's person answers only the creating Run's own requests (ADR 0110).
-				return Err(Error::Refused(
-					"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-						.into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+					)
+					.refused(),
 				));
 			}
 			crate::apps::execution::repositories::subnodes::require_writable(
@@ -4509,8 +4513,11 @@ impl WorkerAuthority {
 			)
 			.await?;
 			if !snapshot.agent_plugins.is_empty() {
-				return Err(Error::Refused(
-					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::PluginToolsNotConstrainable,
+					)
+					.refused(),
 				));
 			}
 			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
@@ -4629,8 +4636,11 @@ impl WorkerAuthority {
 			)
 			.await?;
 			if !snapshot.agent_plugins.is_empty() {
-				return Err(Error::Refused(
-					"Agent Plugin tools cannot be constrained by a Subnode allowance".into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::PluginToolsNotConstrainable,
+					)
+					.refused(),
 				));
 			}
 			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
@@ -4645,8 +4655,13 @@ impl WorkerAuthority {
 			// have narrowed since the Subnode was created.
 			check_member_lists(lease, creator.id, &snapshot, &config).await?;
 			let required = binding_authority(&snapshot, &config)?;
-			aidash_domain::subnodes::member_fits(&required, &subnode.allowance)
-				.map_err(|error| Error::Refused(error.to_string()))?;
+			aidash_domain::subnodes::member_fits(&required, &subnode.allowance).map_err(
+				|error| {
+					Error::ToolRefused(
+						aidash_domain::coordination::Refusal::Subnode(error).refused(),
+					)
+				},
+			)?;
 			candidate_authority = Some(required);
 		}
 		let message_limit = if matches!(command, Command::Message { .. }) {

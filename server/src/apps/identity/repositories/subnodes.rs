@@ -101,10 +101,14 @@ pub(crate) fn check_member_bindings(
 					.is_ok_and(|intersection| intersection == binding.narrow)
 		});
 		if !covered {
-			return Err(aidash_application::Error::Refused(format!(
-				"member Binding {} exceeds creator restrictions",
-				binding.identity.resource_id()
-			)));
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::MemberBindingExceedsCreator(
+						binding.identity.resource_id().to_string(),
+					),
+				)
+				.refused(),
+			));
 		}
 	}
 	Ok(())
@@ -139,10 +143,14 @@ pub(crate) async fn check_member_lists(
 			&binding.definition.config,
 		)
 		.ok_or_else(|| {
-			crate::Error::Refused(format!(
-				"member Binding {} cannot be checked against the Federation tool lists",
-				binding.identity.resource_id()
-			))
+			crate::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::MemberBindingUnlistable(
+						binding.identity.resource_id().to_string(),
+					),
+				)
+				.refused(),
+			)
 		})?;
 		keys.insert(key);
 	}
@@ -244,8 +252,11 @@ impl CreateScope for Creation<'_> {
 		let control: String = row.get("control").ok_or(crate::Error::Forbidden)?;
 		if matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
 		{
-			return Err(aidash_application::Error::Refused(
-				"creating Run has ended".into(),
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::Refusal::Subnode(
+					aidash_domain::subnodes::Refusal::CreatorRunEnded,
+				)
+				.refused(),
 			));
 		}
 		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
@@ -1356,8 +1367,8 @@ impl Management<'_> {
 		{
 			// The call caused this, as for `task_create`: the model hears it instead of the Run
 			// failing, and a new call creates a new task.
-			return Err(aidash_application::Error::Refused(
-				"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling subnode_task again creates a new task".into(),
+			return Err(aidash_application::Error::ToolRefused(
+				aidash_domain::coordination::task::TaskRefusal::OriginDiffers.refused(),
 			));
 		}
 		let resource = scope.task_resource(&task).await?;
@@ -1374,8 +1385,9 @@ impl Management<'_> {
 				));
 			}
 			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
-				return Err(aidash_application::Error::Refused(
-					"the task was already delegated under a different authority".into(),
+				return Err(aidash_application::Error::ToolRefused(
+					aidash_domain::coordination::task::TaskRefusal::DelegatedUnderOtherAuthority
+						.refused(),
 				));
 			}
 		} else if let Some(seat) = external_seat {

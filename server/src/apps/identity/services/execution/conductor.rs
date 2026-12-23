@@ -531,7 +531,8 @@ async fn check(
 							| Error::Forbidden
 							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
-							| Error::Refused(_),
+							| Error::Refused(_)
+							| Error::ToolRefused(_),
 						) => None,
 						Err(e) => return Err(e),
 					}
@@ -590,7 +591,8 @@ async fn check(
 							| Error::Forbidden
 							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
-							| Error::Refused(_),
+							| Error::Refused(_)
+							| Error::ToolRefused(_),
 						) => {
 							issue(
 								Rule::Models,
@@ -619,6 +621,7 @@ async fn check(
 							| Error::Forbidden
 							| Error::ForbiddenBecause(_)
 							| Error::Refused(_)
+							| Error::ToolRefused(_)
 							| Error::NotFound(_)
 							| Error::AuthorityRefused(_) => issue(
 								Rule::Models,
@@ -718,7 +721,8 @@ async fn check(
 							| Error::Forbidden
 							| Error::ForbiddenBecause(_)
 							| Error::AuthorityRefused(_)
-							| Error::Refused(_),
+							| Error::Refused(_)
+							| Error::ToolRefused(_),
 						) => None,
 						Err(error) => return Err(error),
 					}

@@ -179,6 +179,16 @@ pub enum Refusal {
 	MemberToolOutsideFederationLists(String),
 	#[error("Subnode has ended")]
 	Ended,
+	#[error("a Subnode member of a Run started by a Remote Grant cannot ask a person")]
+	RemoteMemberCannotAskPerson,
+	#[error("Agent Plugin tools cannot be constrained by a Subnode allowance")]
+	PluginToolsNotConstrainable,
+	#[error("member Binding exceeds creator restrictions: {0}")]
+	MemberBindingExceedsCreator(String),
+	#[error("member Binding cannot be checked against the Federation tool lists: {0}")]
+	MemberBindingUnlistable(String),
+	#[error("creating Run has ended")]
+	CreatorRunEnded,
 }
 
 impl Explain for Refusal {
@@ -249,6 +259,35 @@ impl Explain for Refusal {
 			Self::Ended => plain(
 				agent_code!("subnode_ended"),
 				statement!("The Subnode has ended."),
+				SameCall::FailsAgain,
+			),
+			Self::RemoteMemberCannotAskPerson => plain(
+				agent_code!("subnode_remote_member_cannot_ask_person"),
+				statement!(
+					"A Subnode member of a Run started by a Remote Grant cannot ask a person."
+				),
+				SameCall::FailsAgain,
+			),
+			Self::PluginToolsNotConstrainable => plain(
+				agent_code!("subnode_plugin_tools_not_constrainable"),
+				statement!("Agent Plugin tools cannot be constrained by a Subnode allowance."),
+				SameCall::FailsAgain,
+			),
+			Self::MemberBindingExceedsCreator(binding) => item(
+				agent_code!("subnode_member_binding_exceeds_creator"),
+				statement!("The member Binding named here exceeds the creator's restrictions."),
+				binding,
+			),
+			Self::MemberBindingUnlistable(binding) => item(
+				agent_code!("subnode_member_binding_unlistable"),
+				statement!(
+					"The member Binding named here cannot be checked against the Federation tool lists."
+				),
+				binding,
+			),
+			Self::CreatorRunEnded => plain(
+				agent_code!("subnode_creator_run_ended"),
+				statement!("The creating Run has ended."),
 				SameCall::FailsAgain,
 			),
 		}

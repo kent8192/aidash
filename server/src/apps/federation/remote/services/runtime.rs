@@ -831,25 +831,25 @@ impl Home {
 			Ok::<_, Error>((grant, sender, handoff))
 		}
 		.await;
-		let (grant, sender, handoff) = preflight.map_err(|error| {
-			if op == aidash_domain::identity::commands::connections::CALL
-				&& !matches!(
-					error,
-					Error::Forbidden
-						| Error::ForbiddenBecause(_)
-						| Error::TenantDeleted
-						| Error::Unauthorized
-						| Error::AuthorityRefused(_)
-						| Error::Refused(_)
-				) {
-				Error::ToolNotDelivered {
-					message: "remote execution authority unavailable".into(),
-					retry_after: None,
+		let (grant, sender, handoff) =
+			preflight.map_err(|error| {
+				if op == aidash_domain::identity::commands::connections::CALL
+					&& !matches!(
+						error,
+						Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::TenantDeleted
+							| Error::Unauthorized | Error::AuthorityRefused(_)
+							| Error::Refused(_) | Error::ToolRefused(_)
+					) {
+					Error::ToolNotDelivered {
+						message: "remote execution authority unavailable".into(),
+						retry_after: None,
+					}
+				} else {
+					error
 				}
-			} else {
-				error
-			}
-		})?;
+			})?;
 		let mut command =
 			json!({"grant_id":grant,"admission_id":self.run.id,"operation":op,"data":data});
 		if let Some(route) = handoff
