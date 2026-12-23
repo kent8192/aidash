@@ -343,6 +343,13 @@ pub enum PodFault {
 		actual: String,
 		expected: String,
 	},
+	// The Live preview.
+	PreviewUnavailable,
+	PreviewCommandEmpty,
+	PreviewPortPrivileged,
+	PreviewPortNotAllowed {
+		port: u16,
+	},
 	// The Task Pod and the Scratch Space volume.
 	TaskPodPlacementChanged,
 	TaskPodStopped,
@@ -955,6 +962,39 @@ impl PodFault {
 				)
 				.quoting(QuoteAuthor::Node, &words)
 			}
+			Self::PreviewUnavailable => Row::new(
+				Conflict,
+				"PREVIEW_UNAVAILABLE",
+				agent_code!("preview_unavailable"),
+				statement!("This Deployment serves no Live previews."),
+				FailsAgain,
+			),
+			Self::PreviewCommandEmpty => Row::new(
+				Invalid,
+				"live preview command is empty",
+				agent_code!("preview_command_empty"),
+				statement!("command is empty."),
+				FailsAgain,
+			),
+			Self::PreviewPortPrivileged => Row::new(
+				Invalid,
+				"a Live preview must declare a non-privileged port",
+				agent_code!("preview_port_privileged"),
+				statement!("port is a privileged port, which a Live preview cannot declare."),
+				FailsAgain,
+			),
+			Self::PreviewPortNotAllowed { port } => Row::new(
+				Conflict,
+				format!(
+					"PREVIEW_PORT_NOT_ALLOWED: this Deployment admits Live previews on port {port}"
+				),
+				agent_code!("preview_port_not_allowed"),
+				statement!(
+					"This Deployment admits Live previews on one port only, which is quoted."
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, &port.to_string()),
 			Self::TaskPodPlacementChanged => Row::new(
 				Invalid,
 				"TASK_POD_PLACEMENT_CHANGED: the Task Pod was replaced while this call was sent, and the call did not run. Send the same call again.",

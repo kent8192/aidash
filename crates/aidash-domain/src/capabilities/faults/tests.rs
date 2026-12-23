@@ -436,6 +436,38 @@ fn words() -> String {
 	FAILS
 )]
 #[case(
+	PodFault::PreviewUnavailable,
+	FaultKind::Conflict,
+	"preview_unavailable",
+	"PREVIEW_UNAVAILABLE",
+	"This Deployment serves no Live previews.",
+	FAILS
+)]
+#[case(
+	PodFault::PreviewCommandEmpty,
+	FaultKind::Invalid,
+	"preview_command_empty",
+	"live preview command is empty",
+	"command is empty.",
+	FAILS
+)]
+#[case(
+	PodFault::PreviewPortPrivileged,
+	FaultKind::Invalid,
+	"preview_port_privileged",
+	"a Live preview must declare a non-privileged port",
+	"port is a privileged port, which a Live preview cannot declare.",
+	FAILS
+)]
+#[case(
+	PodFault::PreviewPortNotAllowed { port: 3000 },
+	FaultKind::Conflict,
+	"preview_port_not_allowed",
+	"PREVIEW_PORT_NOT_ALLOWED: this Deployment admits Live previews on port 3000",
+	"This Deployment admits Live previews on one port only, which is quoted.",
+	FAILS
+)]
+#[case(
 	PodFault::TaskPodPlacementChanged,
 	FaultKind::Invalid,
 	"task_pod_placement_changed",

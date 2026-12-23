@@ -3692,15 +3692,20 @@ impl WorkerAuthority {
 		input: aidash_application::preview::live::Start,
 	) -> Result<Value> {
 		use crate::apps::execution::repositories::live_previews as previews;
-		use aidash_domain::preview::live::StopReason;
+		use aidash_domain::agent_result::PART_COMMITTED;
+		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
+		use aidash_domain::preview::live::{StopReason, admit_start};
 		let domain = store.preview_domain.clone();
 		if let Some(port) = store.preview_pod_port
 			&& input.port != port
 		{
-			return Err(Error::Conflict(format!(
-				"PREVIEW_PORT_NOT_ALLOWED: this Deployment admits Live previews on port {port}"
-			)));
+			return Err(PodFault::PreviewPortNotAllowed { port }.into());
 		}
+		// Refused before the running preview is replaced, so nothing has run.
+		if domain.is_none() {
+			return Err(PodFault::PreviewUnavailable.into());
+		}
+		admit_start(&input.command, input.port)?;
 		// Starting another replaces the Run's Live preview before a new row exists.
 		let previous = {
 			let outer = self.access.read().await;
@@ -3708,8 +3713,11 @@ impl WorkerAuthority {
 			let result = previews::status(store, &mut access, run, domain.clone()).await;
 			access.finish(result).await?
 		};
+		let replaces = previous
+			.as_ref()
+			.is_some_and(|previous| !previous.state.is_stopped());
 		if let Some(previous) = previous
-			&& !previous.state.is_stopped()
+			&& replaces
 		{
 			let replaced = {
 				let outer = self.access.read().await;
@@ -3790,7 +3798,9 @@ impl WorkerAuthority {
 					)
 					.await?
 					.ok_or_else(|| {
-						Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
+						Error::from(PodFault::RuntimeUnavailable {
+							gap: RuntimeGap::NoIsolatedRunner,
+						})
 					})?;
 					let directory = pods::working_directory(&mut access, &metadata).await?;
 					Ok((pod, directory))
@@ -3840,7 +3850,17 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
-		let (pod, working_directory) = accepted?;
+		let (pod, working_directory) = match accepted {
+			// The running preview is already stopped, so this cannot say that nothing ran.
+			Err(Error::ToolRefused(refusal)) if replaces => {
+				return Ok(json!({
+					"status": "refused",
+					PART_COMMITTED: true,
+					"refusal": refusal,
+				}));
+			}
+			accepted => accepted?,
+		};
 		let dispatched = match aidash_application::capabilities::pod::previews::start(
 			outside,
 			&pod,
