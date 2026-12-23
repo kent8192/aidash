@@ -17,9 +17,12 @@ impl Tool for WebRequest {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		// A response of any HTTP status is what was asked for; only a receipt that names a
+		// refusal says the request went wrong.
+		aidash_domain::tool::ReceiptRefusal::result(&receipt)
+			.unwrap_or(aidash_domain::agent_result::AgentResult::Done { data: receipt })
 	}
 	fn contract(&self) -> ToolContract {
 		aidash_domain::tool::builtin_contract(WEB_REQUEST_OPERATION).expect("Web request contract")

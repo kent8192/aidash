@@ -146,6 +146,11 @@ fn words() -> String {
 	"The Run's output area changed during the request, so the response was not kept. The request was sent."
 )]
 #[case(
+	OutsideRefusal::WebResponseNotKept { words: words() },
+	"web_request_response_not_kept",
+	"The response was not kept; the reason is quoted here. The request was sent."
+)]
+#[case(
 	OutsideRefusal::OutboundUrlRefused,
 	"outbound_url_refused",
 	"Outbound access takes an HTTPS URL without credentials on port 443. Nothing was sent."

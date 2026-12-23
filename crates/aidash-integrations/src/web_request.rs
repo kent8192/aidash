@@ -1,5 +1,6 @@
 //! Credential-free Web requests with destination admission on every hop.
 use crate::{Error, Result, keyless::PublicDns, research::admit_public_http_url};
+use aidash_domain::tool::outside::OutsideRefusal;
 use reqwest::{Client, Method, Response, StatusCode, Url, header};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 
@@ -46,8 +47,15 @@ impl WebResponse<'_> {
 	}
 }
 
+fn refused(refusal: OutsideRefusal) -> Error {
+	refusal.error().into()
+}
+
 /// The caller streams the final body under the Run's storage and usage policy
 /// while holding `&mut OutsideTx` exclusively through [`WebResponse`].
+///
+/// A redirect refusal is met after at least one request was sent, so the caller turns it into
+/// a receipt; an invalid method or URL is met before.
 pub async fn send<'a, F>(
 	outside: &'a mut aidash_application::OutsideTx,
 	method: &str,
@@ -60,8 +68,8 @@ where
 {
 	outside.assert_current_task("web_request::send");
 	let mut method = Method::from_bytes(method.as_bytes())
-		.map_err(|_| Error::Invalid("invalid Web request method".into()))?;
-	let mut url = Url::parse(url).map_err(|_| Error::Invalid("invalid Web request URL".into()))?;
+		.map_err(|_| refused(OutsideRefusal::WebMethodInvalid))?;
+	let mut url = Url::parse(url).map_err(|_| refused(OutsideRefusal::WebUrlInvalid))?;
 	let mut body = body;
 	let client = Client::builder()
 		.no_proxy()
@@ -77,7 +85,7 @@ where
 		admit_public_http_url(&url, false).map_err(|_| Error::Forbidden)?;
 		url.set_fragment(None);
 		if !visited.insert((method.as_str().to_owned(), url.as_str().to_owned())) {
-			return Err(Error::Invalid("Web request redirect loop".into()));
+			return Err(refused(OutsideRefusal::WebRedirectLoop));
 		}
 		let mut request = client.request(method.clone(), url.clone());
 		if let Some(body) = &body {
@@ -112,15 +120,13 @@ where
 			});
 		};
 		if visited.len() > MAX_REDIRECTS {
-			return Err(Error::Invalid(
-				"Web request followed too many redirects".into(),
-			));
+			return Err(refused(OutsideRefusal::WebTooManyRedirects));
 		}
 		let next = location
 			.to_str()
 			.ok()
 			.and_then(|location| url.join(location).ok())
-			.ok_or_else(|| Error::Invalid("invalid Web request redirect".into()))?;
+			.ok_or_else(|| refused(OutsideRefusal::WebRedirectInvalid))?;
 		// RFC 9110 permits rewriting POST on 301/302 and defines 303 as
 		// retrieval. Preserve all other methods and their bodies.
 		if (status == StatusCode::SEE_OTHER && method != Method::HEAD)

@@ -22,7 +22,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
-use aidash_domain::tool::outside::{OutsideRefusal, external_agent::Admission};
+use aidash_domain::tool::outside::{Ended, OutsideRefusal, external_agent::Admission};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -2041,7 +2041,14 @@ impl WorkerAuthority {
 			return Err(Error::Forbidden);
 		}
 		let arguments: aidash_application::web_request::Input =
-			serde_json::from_value(input.clone())?;
+			serde_json::from_value(input.clone()).map_err(|error| {
+				Error::from(
+					OutsideRefusal::Arguments {
+						words: error.to_string(),
+					}
+					.error(),
+				)
+			})?;
 		let mut outer = self.access.write().await;
 		let tenant = outer.identity().tenant.clone();
 		outer.release().await?;
@@ -2092,7 +2099,10 @@ impl WorkerAuthority {
 		drop(outer);
 		let tenant_name = tenant.as_str();
 		let run_id = run.id;
-		let mut response = aidash_integrations::web_request::send(
+		let sent = Ended::sent(
+			web_request_effect(&arguments.method) == aidash_domain::tool::ToolEffect::ReadOnly,
+		);
+		let response = aidash_integrations::web_request::send(
 			outside,
 			&arguments.method,
 			&arguments.url,
@@ -2102,7 +2112,23 @@ impl WorkerAuthority {
 					.err_into()
 			},
 		)
-		.await?;
+		.await;
+		let mut response = match response {
+			Ok(response) => response,
+			Err(aidash_application::Error::ToolRefused(refusal))
+				if matches!(
+					OutsideRefusal::named(&refusal),
+					Some(
+						OutsideRefusal::WebRedirectLoop
+							| OutsideRefusal::WebTooManyRedirects
+							| OutsideRefusal::WebRedirectInvalid
+					)
+				) =>
+			{
+				return web_request_receipt(Error::ToolRefused(refusal), sent);
+			}
+			Err(error) => return Err(error.into()),
+		};
 		let status = response.status().as_u16();
 		let final_origin = response.url().origin().ascii_serialization();
 		let media_type = response
@@ -2135,9 +2161,7 @@ impl WorkerAuthority {
 				if let Some(free) = free_bytes
 					&& bytes > free
 				{
-					return Err(Error::Conflict(
-						"Web request response exceeds the Tenant's remaining storage".into(),
-					));
+					return Err(OutsideRefusal::WebStorageExceeded.error().into());
 				}
 				body.write_all(&chunk).await?;
 			}
@@ -2148,7 +2172,9 @@ impl WorkerAuthority {
 		if bytes > charged {
 			post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes).await?;
 		}
-		download?;
+		if let Err(error) = download {
+			return web_request_receipt(error, sent);
+		}
 		drop(slot);
 		body.rewind().await?;
 		let preview_bytes = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
@@ -2167,7 +2193,7 @@ impl WorkerAuthority {
 		let published = async {
 			let current = Self::admit_web_request(store, &mut access, run, input).await?;
 			if current.id != area.id {
-				return Err(Error::Conflict("Web request output area changed".into()));
+				return Err(OutsideRefusal::WebOutputAreaChanged.error().into());
 			}
 			let mut pending = store
 				.capabilities
@@ -2189,7 +2215,10 @@ impl WorkerAuthority {
 			)
 		}
 		.await;
-		access.finish(published).await
+		match access.finish(published).await {
+			Err(error) => web_request_receipt(error, sent),
+			published => published,
+		}
 	}
 
 	pub(crate) async fn external_agent_findings(
@@ -6467,6 +6496,28 @@ impl WorkerAuthority {
 	}
 }
 
+/// What a Web request answers for a failure met after it was sent. An `Invalid`, `Json` or
+/// `ToolRefused` error says that nothing ran, so the cause leaves as a receipt instead.
+/// Egress and admission codes keep their error (#2199).
+fn web_request_receipt(error: Error, ended: Ended) -> Result<Value> {
+	let refusal = match &error {
+		Error::ToolRefused(refusal) => OutsideRefusal::named(refusal).cloned(),
+		Error::Invalid(words) | Error::Conflict(words) => {
+			Some(OutsideRefusal::WebResponseNotKept {
+				words: words.clone(),
+			})
+		}
+		Error::Json(cause) => Some(OutsideRefusal::WebResponseNotKept {
+			words: cause.to_string(),
+		}),
+		_ => None,
+	};
+	match refusal {
+		Some(refusal) => Ok(refusal.receipt(ended)),
+		None => Err(error),
+	}
+}
+
 fn preview_utf8_prefix(preview: Vec<u8>, truncated: bool) -> Option<String> {
 	match String::from_utf8(preview) {
 		Ok(text) => Some(text),
@@ -6495,5 +6546,17 @@ mod preview_tests {
 		assert_eq!(preview_utf8_prefix(bytes[..9].to_vec(), false), None);
 		// Invalid UTF-8 in the middle of the body stays binary (`None`).
 		assert_eq!(preview_utf8_prefix(vec![0xff, 0xfe, b'a'], true), None);
+	}
+
+	#[test]
+	fn a_failure_after_the_send_leaves_as_a_receipt() {
+		use super::{Ended, Error, web_request_receipt};
+		let receipt = web_request_receipt(
+			Error::Conflict("the area was closed".into()),
+			Ended::Uncertain,
+		)
+		.unwrap();
+		assert_eq!(receipt["status"], "uncertain");
+		assert!(web_request_receipt(Error::Forbidden, Ended::Uncertain).is_err());
 	}
 }

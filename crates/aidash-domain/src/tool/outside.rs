@@ -86,6 +86,10 @@ pub enum OutsideRefusal {
 	WebRedirectInvalid,
 	WebStorageExceeded,
 	WebOutputAreaChanged,
+	/// The response arrived but keeping it failed for a cause another layer names in words.
+	WebResponseNotKept {
+		words: String,
+	},
 	OutboundUrlRefused,
 	OutboundOriginDenied,
 	ExternalAgent(external_agent::Admission),
@@ -417,6 +421,17 @@ impl Explain for OutsideRefusal {
 					"The Run's output area changed during the request, so the response was not kept. The request was sent."
 				),
 				Unknown,
+			),
+			Self::WebResponseNotKept { words } => quoting(
+				Explanation::new(
+					agent_code!("web_request_response_not_kept"),
+					statement!(
+						"The response was not kept; the reason is quoted here. The request was sent."
+					),
+					Unknown,
+				),
+				QuoteAuthor::Node,
+				words,
 			),
 			Self::OutboundUrlRefused => Explanation::new(
 				agent_code!("outbound_url_refused"),
