@@ -167,6 +167,19 @@ impl ExecutionVisibility for NoVisibility {
 	}
 }
 
+/// One step of the Run from its own task root.
+async fn advance(backend: &HarnessBackend, run: &mut Run, token: Uuid) -> Result<()> {
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(backend)
+				.advance(outside, run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+}
+
 #[async_trait]
 impl BindingResolver for HarnessBackend {
 	async fn tools(&self, _: &Run) -> Result<Tools> {
@@ -1113,10 +1126,7 @@ fn twenty_pages() -> (Run, HarnessBackend) {
 async fn twenty_page_images_reach_provider_before_any_size_decision() {
 	let (mut run, backend) = twenty_pages();
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	let requests = backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	assert_eq!(media_history::accepted_page_images(&requests[0]).len(), 20);
@@ -1151,10 +1161,7 @@ async fn rejected_media_shrinks_across_worker_restarts_and_stays_omitted(
 			}));
 	}
 	for _ in 0..10 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		if !matches!(run.state, RunState::Thinking(_)) {
 			break;
 		}
@@ -1184,10 +1191,7 @@ async fn rejected_media_shrinks_across_worker_restarts_and_stays_omitted(
 	assert_eq!(run.context.accepted_page_images.len(), kept);
 	assert_eq!(run.context.media_replay.omitted.len(), 20 - kept);
 	run.state = RunState::Thinking(ThinkingState::default());
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	let requests = backend.0.requests.lock().unwrap();
 	assert_eq!(
 		media_history::accepted_page_images(requests.last().unwrap()).len(),
@@ -1216,10 +1220,7 @@ async fn context_uses_only_the_optional_provider_count(#[case] input: Option<u64
 			},
 			..Default::default()
 		}));
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.usage.unwrap().input_tokens, input);
 	assert_eq!(run.context.input_anchor.map(|a| a.tokens), input);
 	assert_eq!(run.context.accepted_page_images.len(), 20);
@@ -1243,16 +1244,11 @@ async fn only_a_rejected_mandatory_request_can_pause_after_a_singleton_is_omitte
 			}));
 	}
 	for _ in 0..2 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
 	}
 	for _ in 0..2 {
-		let answer = Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await;
+		let answer = advance(&backend, &mut run, token).await;
 		assert!(
 			matches!(
 				answer,
@@ -1324,20 +1320,14 @@ async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_reject
 		}));
 	let token = run.lease_owner.unwrap();
 	for _ in 0..2 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 	}
 	assert_eq!(run.context.media_inferred_seq, 1);
 	assert_eq!(run.observed_input_seq, 1);
 	assert!(run.context.media_replay.omitted.is_empty());
 	assert!(run.state.tool().unwrap().deferred_human_media);
 	for _ in 0..5 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		if run.context.media_inferred_seq == 2 {
 			break;
 		}
@@ -1393,19 +1383,13 @@ async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
 		.push_back(Err(Error::ContextOverflow));
 	let token = run.lease_owner.unwrap();
 	for _ in 0..2 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 	}
 	assert_eq!(run.context.media_inferred_seq, 1);
 	assert_eq!(run.observed_input_seq, 1);
 	assert!(run.state.tool().unwrap().deferred_human_media);
 	for _ in 0..5 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		if run.observed_input_seq == 2 {
 			break;
 		}
@@ -1440,16 +1424,10 @@ async fn new_input_resets_recovery_and_keeps_the_full_pending_selection() {
 		.lock()
 		.unwrap()
 		.push_back(Err(Error::ContextOverflow));
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.recovery.rejected.len(), 1);
 	add_message(&backend, 1);
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(run.context.accepted_page_images.len(), 20);
 	assert_eq!(run.observed_input_seq, 1);
 	assert!(run.context.recovery.is_initial());
@@ -1463,10 +1441,7 @@ async fn prior_media_is_reduced_before_the_current_selection() {
 	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(older.clone())]);
 	let token = run.lease_owner.unwrap();
 	push_page_read(&mut run.context, &older);
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	push_page_read(&mut run.context, &first);
 	push_page_read(&mut run.context, &second);
 	run.state = RunState::Thinking(ThinkingState {
@@ -1486,10 +1461,7 @@ async fn prior_media_is_reduced_before_the_current_selection() {
 			reason: "payload too large".into(),
 		}));
 	for _ in 0..2 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 	}
 	let requests = backend.0.requests.lock().unwrap();
 	assert_eq!(media_history::accepted_page_images(&requests[1]).len(), 3);
@@ -1517,10 +1489,7 @@ async fn pinned_retry_budget_survives_restart_and_never_adds_an_extra_attempt(
 			.lock()
 			.unwrap()
 			.push_back(Err(Error::ContextOverflow));
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
 		let requests = backend.0.requests.lock().unwrap();
 		assert_eq!(
@@ -1534,10 +1503,7 @@ async fn pinned_retry_budget_survives_restart_and_never_adds_an_extra_attempt(
 		context::recovery::Failure::ContextRetryExhausted
 	};
 	for _ in 0..2 {
-		let error = Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap_err();
+		let error = advance(&backend, &mut run, token).await.unwrap_err();
 		assert!(
 			matches!(error, Error::Context(reason) if reason == failure),
 			"{error:?}"
@@ -1559,10 +1525,7 @@ async fn broker_body_refusal_delivers_only_the_accepted_prefix_without_summary()
 		.lock()
 		.unwrap()
 		.push_back(Err(Error::BrokerRequestBodyTooLarge));
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 	assert_eq!(
 		run.context.recovery.rejected[0].rejection_class(),
@@ -1574,10 +1537,7 @@ async fn broker_body_refusal_delivers_only_the_accepted_prefix_without_summary()
 			class: "broker_request_body_too_large".into()
 		}
 	);
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	advance(&backend, &mut run, token).await.unwrap();
 	assert_eq!(backend.0.requests.lock().unwrap().len(), 2);
 	assert_eq!(run.context.accepted_page_images.len(), 1);
 	assert_eq!(run.context.accepted_page_images[0].page, 1);
@@ -1608,9 +1568,7 @@ async fn incomplete_generation_bills_the_attempt_without_adopting_media_or_calls
 				..Default::default()
 			}),
 		)));
-	let result = Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await;
+	let result = advance(&backend, &mut run, token).await;
 	assert!(
 		matches!(result,Err(Error::Context(r)) if r==reason),
 		"{result:?}"
@@ -1641,10 +1599,7 @@ async fn singleton_guard_survives_acceptance_and_another_anchor_but_permits_chan
 		.unwrap()
 		.push_back(Err(Error::ContextOverflow));
 	for _ in 0..2 {
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 	}
 	assert!(run.context.recovery.is_initial());
 	assert!(run.context.accepted_page_images.is_empty());
@@ -1656,10 +1611,7 @@ async fn singleton_guard_survives_acceptance_and_another_anchor_but_permits_chan
 			selected_media: vec![ModelMedia::PageImage(image.clone())],
 			..Default::default()
 		});
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 		let requests = backend.0.requests.lock().unwrap();
 		let request = requests.last().unwrap();
 		assert_eq!(
@@ -1812,10 +1764,7 @@ async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
 	while matches!(run.state, RunState::ToolCall(_)) {
 		steps += 1;
 		assert!(steps <= 25, "tool execution did not converge");
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		advance(&backend, &mut run, token).await.unwrap();
 	}
 	let batch_sizes = backend.0.model_media_batch_sizes.lock().unwrap().clone();
 	// Tool-time selection MUST resolve only the newly selected item on each

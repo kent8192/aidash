@@ -1210,7 +1210,7 @@ async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
 	let repo = Repository::new();
 	repo.cached("different candidates");
 	*repo.journal.superseded_by.lock().unwrap() = Some(cached_receipt(&digest(&json!([]))));
-	let receipt = search(&repo, "aidash://receiver", operation())
+	let receipt = run_search(&repo, "aidash://receiver", operation())
 		.await
 		.unwrap();
 	assert_eq!(receipt.candidate_digest, digest(&json!([])));

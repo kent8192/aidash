@@ -1657,10 +1657,16 @@ mod tests {
 			})));
 			let backend = TestBackend::new(&run, tools);
 			let token = run.lease_owner.unwrap();
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
 			assert!(!run.recovery.team_wait, "{output}");
 			assert_eq!(work_return.calls.lock().unwrap().len(), 1);

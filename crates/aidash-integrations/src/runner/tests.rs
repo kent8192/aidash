@@ -230,34 +230,50 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 #[tokio::test]
 async fn v2_and_v3_rejections_are_read_from_their_message() {
 	let (_server, client, _keys) = fixture().await;
-	let absent = json!({"status":"absent"});
-	assert_eq!(
-		client
-			.request("GET", "/v2/document-jobs/one", None)
-			.await
-			.unwrap(),
-		absent
-	);
-	assert_eq!(
-		client
-			.request("POST", "/v2/document-jobs/one/cancel", Some(&json!({})))
-			.await
-			.unwrap(),
-		absent
-	);
-	// Acknowledging a missing job is an error, not an absence.
-	assert!(matches!(
-		client
-			.request("POST", "/v2/document-jobs/one/ack", Some(&json!({})))
-			.await,
-		Err(Error::Upstream(_))
-	));
-	assert!(matches!(
-		client
-			.request("POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
-			.await,
-		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
-	));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let absent = json!({"status":"absent"});
+			assert_eq!(
+				client
+					.request(outside, "GET", "/v2/document-jobs/one", None)
+					.await
+					.unwrap(),
+				absent
+			);
+			assert_eq!(
+				client
+					.request(
+						outside,
+						"POST",
+						"/v2/document-jobs/one/cancel",
+						Some(&json!({}))
+					)
+					.await
+					.unwrap(),
+				absent
+			);
+			// Acknowledging a missing job is an error, not an absence.
+			assert!(matches!(
+				client
+					.request(
+						outside,
+						"POST",
+						"/v2/document-jobs/one/ack",
+						Some(&json!({}))
+					)
+					.await,
+				Err(Error::Upstream(_))
+			));
+			assert!(matches!(
+				client
+					.request(outside, "POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
+					.await,
+				Err(Error::Conflict(code)) if code == "FILE_CHANGED"
+			));
+		},
+	))
+	.await;
 }
 #[rstest]
 #[case::bad_request(400)]
@@ -855,40 +871,56 @@ async fn snapshot_stream_releases_outside_tx_on_early_drop_and_cancels_response(
 #[tokio::test]
 async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 	let (_server, client, keys) = fixture().await;
-	for method in ["GET", "POST"] {
-		for path in [
-			"/v1/operations",
-			"/v1/operations/id/start",
-			"/v1/operations/id/inputs/file?offset=0",
-			"/v1/sessions",
-			"/v1/sessions/id/query",
-			"/v1/sessions/id/stop",
-			"/v1/operations/id/ack",
-			"/v1/operations/id/cancel",
-			"/v1/operations/id",
-		] {
-			assert!(matches!(
-				client.request(method, path, None).await,
-				Err(Error::Forbidden)
-			));
-		}
-	}
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for method in ["GET", "POST"] {
+				for path in [
+					"/v1/operations",
+					"/v1/operations/id/start",
+					"/v1/operations/id/inputs/file?offset=0",
+					"/v1/sessions",
+					"/v1/sessions/id/query",
+					"/v1/sessions/id/stop",
+					"/v1/operations/id/ack",
+					"/v1/operations/id/cancel",
+					"/v1/operations/id",
+				] {
+					assert!(matches!(
+						client.request(outside, method, path, None).await,
+						Err(Error::Forbidden)
+					));
+				}
+			}
+		},
+	))
+	.await;
 	assert!(keys.peers().is_empty());
 }
 
 #[tokio::test]
 async fn permanent_control_routes_remain_available() {
 	let (_server, client, keys) = fixture().await;
-	for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
-		let value = client.request("GET", route, None).await.unwrap();
-		assert_eq!(value["route"], route);
-	}
-	let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
-	let proof = json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
-	assert_eq!(
-		client.request("POST", path, Some(&proof)).await.unwrap(),
-		proof
-	);
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
+				let value = client.request(outside, "GET", route, None).await.unwrap();
+				assert_eq!(value["route"], route);
+			}
+			let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
+			let proof =
+				json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
+			assert_eq!(
+				client
+					.request(outside, "POST", path, Some(&proof))
+					.await
+					.unwrap(),
+				proof
+			);
+		},
+	))
+	.await;
 	assert_eq!(keys.peers().len(), 4);
 }
 

@@ -3249,14 +3249,21 @@ async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixtur
 		omitted_count: 0,
 	}];
 	for _ in 0..3 {
-		Executor::new(&fixture.backend)
-			.advance(
-				&mut fixture.run,
-				fixture.backend.0.token,
-				&mut fixture.backend.clone(),
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&fixture.backend)
+					.advance(
+						outside,
+						&mut fixture.run,
+						fixture.backend.0.token,
+						&mut fixture.backend.clone(),
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 	}
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(

@@ -223,8 +223,16 @@ impl FileScopePort for Scope {
 		let Some(target) = task else {
 			return Ok(ScratchSource::Own);
 		};
+		// The Server reads with the Run's transaction released and answers the
+		// repeated call from that; this fake reads at once from its own root.
+		let pod = self.pod.as_ref().unwrap();
+		let value = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| query.run(outside, pod).await,
+		))
+		.await?;
 		Ok(ScratchSource::Elsewhere {
-			value: query.run(self.pod.as_ref().unwrap()).await?,
+			value,
 			read: json!({"source":"task_layer","task":target,"live":true}),
 			unfolded: Vec::new(),
 		})

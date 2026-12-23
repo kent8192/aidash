@@ -262,6 +262,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			.unwrap(),
 			tenant: Some("acme".into()),
 			offloaded: Vec::new(),
+			receipt_due: false,
 		};
 		let mut holder =
 			crate::database::scope::begin_fixture_deployment(f.store.pool.fixture_driver())

@@ -1207,6 +1207,8 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 				}),
 				playbooks: interaction::StartPlaybooks::Design,
 				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
 			},
 		))
 		.await
@@ -1423,9 +1425,8 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(Uuid::nil()),
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 
@@ -1784,9 +1785,8 @@ async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(Uuid::nil()),
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 
@@ -2210,6 +2210,8 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 				}),
 				playbooks: interaction::StartPlaybooks::Design,
 				scratch_space_id: None,
+				correction: None,
+				share_intended: false,
 			},
 		))
 		.await

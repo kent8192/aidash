@@ -622,7 +622,7 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 		// A lost commit reply makes the search save the same receipt again.
 		for _ in 0..2 {
 			repository
-				.save(&attempt, &receipt, "fixture")
+				.save(outside, &attempt, &receipt, "fixture")
 					.await
 					.unwrap();
 			}

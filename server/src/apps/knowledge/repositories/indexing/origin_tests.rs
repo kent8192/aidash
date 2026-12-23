@@ -205,6 +205,7 @@ impl Origin {
 							.unwrap();
 						let duty = Uuid::now_v7();
 						let authorized = AuthorizedDuty {
+							allowance: None,
 							external_scopes: vec![],
 							pin: DutyPin {
 								duty,
