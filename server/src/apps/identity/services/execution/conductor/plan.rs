@@ -1173,6 +1173,22 @@ async fn view_state(
 			}
 		}
 	}
+	// Say why an entry's work ended. Only entries the reader's projection kept
+	// are enriched.
+	for (id, entry) in &state.plan.entries {
+		if matches!(
+			entry.execution,
+			Execution::Failed | Execution::Stopped | Execution::Stopping
+		) && let Some(subnode) = state.subnodes.get(id)
+			&& let Some(reason) = &teams[subnode].state.stopped
+			&& let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(id))
+		{
+			entry["execution_reason"] = json!(reason);
+		}
+	}
 	if silent_node.is_some() {
 		projection.unconfirmed = true;
 	}

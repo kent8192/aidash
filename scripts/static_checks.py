@@ -5197,6 +5197,7 @@ RUN_LIFECYCLE_EVENTS = (
     "execution.semantic_degraded",
     "execution.plugin_tools_pinned",
     "execution.sources_observed",
+    "execution.memory_recall_pinned",
     "execution.semantic_recovered",
     "execution.skill_rendering_pinned",
     "execution.mcp_checkpoint",
