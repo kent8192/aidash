@@ -1075,7 +1075,8 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		self.conduct_inner(outside, f, run, op, input, key).await
+		self.conduct_inner(outside, f, run, op, input, key, &mut false)
+			.await
 	}
 
 	pub(crate) async fn conduct_from_tool(
@@ -1087,9 +1088,28 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		self.conduct_inner(outside, f, run, op, input, key).await
+		let mut committed = false;
+		let result = self
+			.conduct_inner(outside, f, run, op, input, key, &mut committed)
+			.await;
+		match result {
+			// An `Invalid`, `Refused`, `NotFound` or `Json` tells the Agent that nothing ran,
+			// which is untrue once the team action is committed.
+			Err(
+				error @ (Error::Invalid(_)
+				| Error::Refused(_)
+				| Error::NotFound(_)
+				| Error::Json(_)),
+			) if committed => Ok(aidash_domain::coordination::Refusal::FollowUpRefused {
+				words: error.to_string(),
+			}
+			.after_kept_part()),
+			result => result,
+		}
 	}
 
+	/// `committed` is set once the call's own transaction has kept its action.
+	#[allow(clippy::too_many_arguments)]
 	async fn conduct_inner(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1098,6 +1118,7 @@ impl WorkerAuthority {
 		op: &str,
 		input: Value,
 		key: &str,
+		committed: &mut bool,
 	) -> Result<Value> {
 		let participant = aidash_domain::topology::team::TOOLS.contains(&op)
 			&& !(op == "queue_wave_read" && run.agent_id == aidash_domain::tool::conductor::ID)
@@ -1202,6 +1223,11 @@ impl WorkerAuthority {
 			access.finish(result).await
 		})
 		.await;
+		*committed = result.is_ok()
+			&& !matches!(
+				op,
+				"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
+			);
 		if let Some(coordination) = coordination {
 			drop(slot);
 			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
@@ -1236,6 +1262,11 @@ impl WorkerAuthority {
 			}
 			other => other?,
 		};
+		// A receipt replayed after a conflict was committed too.
+		*committed = !matches!(
+			op,
+			"queue_delivery_read" | "queue_wave_read" | "topology_check" | "task_plan_read"
+		);
 		let dispatches: Vec<Value> = serde_json::from_value(
 			output
 				.as_object_mut()
@@ -1823,7 +1854,14 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		.as_str()
 		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
 	let key = format!("breaker-resume:{key}");
-	let refused = |reason: String| Ok(json!({"status":"refused","reason":reason}));
+	let refused = |reason: String| {
+		let refusal = aidash_domain::coordination::Refusal::QueueResumeRefused {
+			words: reason.clone(),
+		};
+		let mut output = refusal.receipt("refused");
+		output["reason"] = json!(reason);
+		Ok(output)
+	};
 	let mut state = match queue_team(access, run, queue, &key).await {
 		Ok(state) => state,
 		Err(Error::Conflict(reason)) => return refused(reason),

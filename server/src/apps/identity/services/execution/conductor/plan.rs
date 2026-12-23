@@ -1810,7 +1810,14 @@ pub(crate) async fn propose(
 		&serde_json::to_string(&change)?,
 	) {
 		Ok(decoded) => decoded,
-		Err(violations) => return Ok(json!({"status":"refused","violations":violations})),
+		Err(violations) => {
+			let refusal = aidash_domain::coordination::Refusal::PlanChangeUnreadable {
+				words: serde_json::to_string(&violations)?,
+			};
+			let mut output = refusal.receipt("refused");
+			output["violations"] = json!(violations);
+			return Ok(output);
+		}
 	};
 	if change.revision != state.plan.revision {
 		return Err(Error::Conflict("The Task Plan revision changed.".into()));
@@ -1823,12 +1830,13 @@ pub(crate) async fn propose(
 	if let Some(current) = reviewing
 		&& conflict == ProposalConflict::Refuse
 	{
-		return Ok(json!({
-			"status":"refused",
-			"code":"proposal_under_review",
-			"reviewing":current,
-			"reason":format!("Proposal {current} is already under review. Resubmit once the Conductor decides it."),
-		}));
+		let mut output =
+			aidash_domain::coordination::Refusal::ProposalUnderReview { proposal: current }
+				.receipt("refused");
+		output["code"] = json!("proposal_under_review");
+		output["reviewing"] = json!(current);
+		output["reason"] = json!(format!("Proposal {current} is already under review."));
+		return Ok(output);
 	}
 	let status = if reviewing.is_some() {
 		ProposalStatus::Draft

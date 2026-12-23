@@ -202,13 +202,9 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	panic!("tool result not recorded: {:?}", p.run().await);
 }
 
+/// `result` is what the stored `not_found` error quotes.
 fn assert_unavailable(result: &Value, message: &str) {
-	assert_eq!(result["status"], "blocked", "{result}");
-	assert_eq!(
-		result["error"],
-		json!({"code":"NOT_FOUND","message":message,"retryable":false}),
-		"{result}"
-	);
+	assert_eq!(result, &json!({"error": message}), "{result}");
 }
 
 #[rstest::rstest]

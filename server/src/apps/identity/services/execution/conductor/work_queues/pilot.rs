@@ -1439,7 +1439,14 @@ pub(crate) async fn decide_as_conductor(
 	{
 		Ok(summary) => Ok(json!({"status":"recorded","queue":summary})),
 		// The Conductor reads why, as for a Breaker Hold it may not resume.
-		Err(Error::Conflict(reason)) => Ok(json!({"status":"refused","reason":reason})),
+		Err(Error::Conflict(reason)) => {
+			let refusal = aidash_domain::coordination::Refusal::PilotDecisionRefused {
+				words: reason.clone(),
+			};
+			let mut output = refusal.receipt("refused");
+			output["reason"] = json!(reason);
+			Ok(output)
+		}
 		Err(error) => Err(error),
 	}
 }

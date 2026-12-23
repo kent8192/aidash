@@ -74,26 +74,42 @@ impl OutsideRounds {
 
 /// What a core tool that the Run's own authority or the Run's state refuses answers: the
 /// operation, blocked, with the error as an Agent reads it. Anything else is the call's failure.
+/// For a check made before the tool's own work; see [`blocked_in_work`] for the rest.
 fn blocked(key: &str, error: Error) -> Result<Value> {
-	match error {
-		error @ (Error::Invalid(_)
-		| Error::Conflict(_)
-		| Error::NotFound(_)
-		| Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::ScratchAccessDenied(_)) => {
-			let status = match &error {
-				Error::Invalid(_) => 400,
-				Error::Conflict(_) => 409,
-				Error::NotFound(_) => 404,
-				_ => 403,
-			};
-			Ok(
-				json!({"operation_id":key,"status":"blocked","error":crate::capabilities::errors::CapabilityError::message(status,&error.to_string())}),
-			)
-		}
-		error => Err(error),
+	use aidash_domain::coordination::{BlockedCause, Refusal};
+	let (status, cause) = match &error {
+		Error::Invalid(_) => (400, BlockedCause::Invalid),
+		Error::Conflict(_) => (409, BlockedCause::Conflict),
+		Error::NotFound(_) => (404, BlockedCause::NotFound),
+		Error::Forbidden => (403, BlockedCause::Forbidden { reason: None }),
+		Error::ForbiddenBecause(reason) => (
+			403,
+			BlockedCause::Forbidden {
+				reason: Some(*reason),
+			},
+		),
+		Error::ScratchAccessDenied(_) => (403, BlockedCause::ScratchAccessDenied),
+		_ => return Err(error),
+	};
+	let words = error.to_string();
+	let mut receipt = Refusal::Blocked {
+		cause,
+		words: words.clone(),
 	}
+	.receipt("blocked");
+	receipt["operation_id"] = json!(key);
+	receipt["error"] = json!(crate::capabilities::errors::CapabilityError::message(
+		status, &words
+	));
+	Ok(receipt)
+}
+
+/// [`blocked`] for an error that may follow part of the tool's work, so that the Agent is not
+/// told that nothing ran.
+fn blocked_in_work(key: &str, error: Error) -> Result<Value> {
+	let mut receipt = blocked(key, error)?;
+	receipt[aidash_domain::coordination::MAY_HAVE_RUN] = json!(true);
+	Ok(receipt)
 }
 
 /// Give the Run's own lease back after a tool released it, on every path: an early refusal of
@@ -1903,12 +1919,12 @@ impl WorkerAuthority {
 				.await
 			{
 				Ok(result) => Ok(result),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked(
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked_in_work(
 					key,
 					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
 						.into(),
 				),
-				Err(error) => blocked(key, error),
+				Err(error) => blocked_in_work(key, error),
 			};
 		}
 		let outer = self.access.read().await;
@@ -1974,7 +1990,7 @@ impl WorkerAuthority {
 					Err(Error::Conflict("FILE_CHANGED".into()))
 				}
 				.await;
-				result.or_else(|error| blocked(key, error))
+				result.or_else(|error| blocked_in_work(key, error))
 			}
 			Ok(Invocation::Complete(result)) => Ok(json!(result)),
 			Ok(Invocation::Pod(_)) => Err(Error::Conflict(
@@ -3256,7 +3272,7 @@ impl WorkerAuthority {
 				Error::Forbidden | Error::ForbiddenBecause(_) => {
 					Ok(crate::apps::drives::tools::refused(key, name))
 				}
-				error => blocked(key, error),
+				error => blocked_in_work(key, error),
 			})
 		})
 	}

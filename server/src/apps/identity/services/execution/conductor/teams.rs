@@ -10,6 +10,7 @@ use aidash_domain::topology::journal::{
 use aidash_domain::{
 	HandoffOutcome, Task, TeamActionOutcome, ToolContinuation, ToolOutcome, WorkReturnOutcome,
 	agent_result::PART_COMMITTED,
+	coordination,
 	federation::execution::node_handoff::ConfirmedInput,
 	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
 	tool::ReceiptRefusal,
@@ -3767,8 +3768,13 @@ async fn participate_inner(
 					),
 				)
 				.await?;
+				let refusal =
+					ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+						words: notice.clone(),
+						notified: true,
+					});
 				let result = json!({"status":"refused","code":"circular_wait","reason":notice,
-					PART_COMMITTED:true});
+					"refusal":refusal,PART_COMMITTED:true});
 				SubnodeOperationReceipt::save(
 					&mut **access.tx,
 					&access.identity.tenant,
@@ -3945,8 +3951,12 @@ async fn participate_inner(
 				),
 			)
 			.await?;
+			let refusal = ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+				words: notice.clone(),
+				notified: true,
+			});
 			output = json!({"status":"refused","code":"circular_wait","reason":notice,
-				PART_COMMITTED:true});
+				"refusal":refusal,PART_COMMITTED:true});
 		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,

@@ -81,6 +81,7 @@ use aidash_domain::{
 		},
 	},
 };
+use aidash_domain::{coordination, tool::ReceiptRefusal};
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
@@ -1631,10 +1632,15 @@ pub(crate) async fn enqueue(
 	if let Err(cycle) =
 		deadlock::check_proposed_enqueue(state, &preview, caller, queue_name, &preview_ids)
 	{
+		let reason = format!("Enqueuing into {queue_name:?} would create a circular wait: {cycle}");
+		let refusal = ReceiptRefusal::Coordination(coordination::Refusal::EnqueueCircularWait {
+			words: reason.clone(),
+		});
 		return Ok(json!({
 			"status": "refused",
 			"code": "circular_wait",
-			"reason": format!("Enqueuing into {queue_name:?} would create a circular wait: {cycle}"),
+			"reason": reason,
+			"refusal": refusal,
 		}));
 	}
 
@@ -4682,10 +4688,16 @@ async fn participate_in_item_inner(
 				let notice = format!(
 					"The ask from {who} to {to} on {written} in {queue_name}/{item_id} would deadlock: {cycle}"
 				);
+				let refusal =
+					ReceiptRefusal::Coordination(coordination::Refusal::AskCircularWait {
+						words: notice.clone(),
+						notified: false,
+					});
 				return Ok(json!({
 					"status": "refused",
 					"code": "circular_wait",
 					"reason": notice,
+					"refusal": refusal,
 				}));
 			}
 
