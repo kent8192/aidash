@@ -13,6 +13,7 @@ use aidash_domain::app_api::AidashDataKind;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	TableRef,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,9 +203,8 @@ impl Position {
 			)
 			.expr_as(collection("name"), Alias::new("collection"))
 			.from_as(Alias::new("collections"), Alias::new("c"))
-			.inner_join_as(
-				Alias::new("collection_record_versions"),
-				Alias::new("v"),
+			.inner_join(
+				TableRef::table_alias(Alias::new("collection_record_versions"), Alias::new("v")),
 				version("collection_id")
 					.eq(collection("id"))
 					.and(version("tenant").eq(collection("tenant")))
@@ -285,9 +285,8 @@ fn duty_edits(stream: &AppEventStream, nodes: &[String]) -> String {
 			Alias::new("stamp"),
 		)
 		.from_as(Alias::new("duties"), Alias::new("d"))
-		.inner_join_as(
-			Alias::new("threads"),
-			Alias::new("t"),
+		.inner_join(
+			TableRef::table_alias(Alias::new("threads"), Alias::new("t")),
 			thread("id")
 				.eq(duty("thread_id"))
 				.and(thread("tenant").eq(duty("tenant"))),
