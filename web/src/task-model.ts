@@ -109,7 +109,7 @@ export function modelDefinitionConfig(
     reasoning_effort: string | null;
     context_window: number;
     compaction_threshold?: CompactionThreshold;
-    provider_max_output_tokens: number;
+    provider_max_output_tokens?: number;
     modalities: unknown;
     media_routes: unknown;
     cost: unknown;
@@ -130,7 +130,9 @@ export function modelDefinitionConfig(
     ...(source === "openrouter"
       ? {
           provider_credential: "openrouter",
-          ...(wireApi === "responses" ? { wire_api: "responses" } : {}),
+          // Empty is the server default. An explicit choice is stored even
+          // when it equals today's default, so a new default cannot change it.
+          ...(wireApi ? { wire_api: wireApi } : {}),
           ...(cacheMode ? { cache_mode: cacheMode } : {}),
         }
       : {}),

@@ -3,15 +3,12 @@
 use crate::apps::execution::{
 	capabilities::models::CoreOperations,
 	models::{
-		context_journal::RunContextEvent,
+		context_journal::{RunContextEvent, RunContextJournal},
 		task_pods::{TaskLayer, TaskPod},
 	},
 	repositories::task_pods::{
 		self,
-		view::{
-			SavedCopyClassification, SavedCopyPlan, TaskLayerFileLookup, classify_saved_copy,
-			read_saved_copy_files, task_layer_file_stat,
-		},
+		view::{SavedTree, SavedTreeKey, TaskLayerFileLookup, TreeRequest, Unserved, saved_tree},
 	},
 };
 use crate::apps::identity::services::execution::conductor::Federation;
@@ -23,12 +20,13 @@ use aidash_application::ports::capabilities::execution_pod::{
 };
 use aidash_domain::{
 	Run,
+	capabilities::Digest,
 	context::ContextEvent,
 	registry::{
 		bindings::BindingSnapshot,
 		rules::{digest as canonical_digest, validate_path},
 	},
-	scratch::lifecycle::LayerState,
+	scratch::lifecycle::{LayerState, PodState},
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
@@ -37,7 +35,7 @@ use reinhardt::query::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Outcome of verifying a `File` or `ReadBack` requirement against `/work`.
@@ -51,7 +49,8 @@ pub(super) enum Check {
 	Unread,
 	/// Host could not verify rights, locality, Task Layer, or Runner state right now.
 	Unavailable,
-	/// A live pod's state or generation changed since manifests were fetched outside locks.
+	/// The placement or saved tree changed since its files were read outside locks, or a
+	/// checkpoint is still settling. A later evaluation can read the files.
 	Stale,
 }
 
@@ -69,6 +68,7 @@ enum StorageProbe {
 	Missing,
 	Unavailable,
 	Stale,
+	/// The Runner could not answer now. It says nothing about the file.
 	Retryable(String),
 }
 
@@ -78,66 +78,18 @@ pub(super) struct LivePodTarget {
 	rel: String,
 }
 
-pub(super) struct SavedCopyTarget {
-	plan: SavedCopyPlan,
-	rel: String,
-}
-
-#[derive(Default)]
-pub(super) struct StorageTargets {
-	live_pods: Vec<LivePodTarget>,
-	saved_copies: Vec<SavedCopyTarget>,
-}
-
-impl StorageTargets {
-	pub(super) fn extend(&mut self, other: Self) {
-		self.live_pods.extend(other.live_pods);
-		self.saved_copies.extend(other.saved_copies);
-	}
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct SavedCopyGroupKey {
-	tenant: String,
-	space: Uuid,
-	layer: Uuid,
-	task: Uuid,
-	task_generation: i64,
-	checkpoint_digest: String,
-	base_version_id: Uuid,
-	patch_version_id: Option<Uuid>,
-	inherited_version_id: Option<Uuid>,
-}
-
-impl SavedCopyGroupKey {
-	fn new(plan: &SavedCopyPlan) -> Self {
-		Self {
-			tenant: plan.tenant.clone(),
-			space: plan.scratch_space_id,
-			layer: plan.layer_id,
-			task: plan.task_id,
-			task_generation: plan.task_generation,
-			checkpoint_digest: plan.checkpoint_digest.to_string(),
-			base_version_id: plan.base_version_id,
-			patch_version_id: plan.patch_version_id,
-			inherited_version_id: plan.inherited_version_id,
-		}
-	}
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct SavedCopyKey {
-	group: SavedCopyGroupKey,
-	path: String,
-}
-
-impl SavedCopyKey {
-	fn new(plan: &SavedCopyPlan, path: &str) -> Self {
-		Self {
-			group: SavedCopyGroupKey::new(plan),
-			path: path.to_owned(),
-		}
-	}
+/// A read of one Task's files, planned under the judge's authority and made
+/// with no transaction open.
+pub(super) enum FileTarget {
+	/// The Runner answers for a live Pod.
+	Pod(Box<LivePodTarget>),
+	/// The stored tree of a Layer no Pod serves.
+	Saved {
+		tree: Box<SavedTree>,
+		paths: BTreeSet<String>,
+	},
+	/// The tree of a saved copy that has to be built before it can be read.
+	Request(TreeRequest),
 }
 
 // This is read-only evidence, never a Task Layer transition. A new placement
@@ -167,33 +119,50 @@ impl ManifestKey {
 	}
 }
 
+/// The files read outside the judge's transaction.
 #[derive(Default)]
-pub(super) struct LivePodManifests {
-	entries: BTreeMap<ManifestKey, StorageProbe>,
-	saved_copies: BTreeMap<SavedCopyKey, StorageProbe>,
+pub(super) struct FetchedFiles {
+	pods: BTreeMap<ManifestKey, StorageProbe>,
+	/// The digest of each path read from a saved tree, `None` when the tree
+	/// has no such file. The whole tree is `None` when it is not readable.
+	saved: BTreeMap<SavedTreeKey, Option<BTreeMap<String, Option<Digest>>>>,
 }
 
-impl LivePodManifests {
+/// What a saved tree holds at a path.
+#[derive(Debug, PartialEq, Eq)]
+enum SavedFile {
+	Found(Digest),
+	Missing,
+	Unavailable,
+	/// The tree or the path was not read.
+	Stale,
+}
+
+impl FetchedFiles {
 	/// A missing answer for the current placement invalidates this judgment.
 	/// It says nothing about whether the file exists on the new Pod.
-	fn probe(
+	fn pod(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		path: &str,
 	) -> StorageProbe {
-		self.entries
+		self.pods
 			.get(&ManifestKey::new(binding, path))
 			.cloned()
 			.unwrap_or(StorageProbe::Stale)
 	}
 
-	/// A missing answer for the current saved checkpoint plan invalidates this
-	/// judgment so the caller prefetches the updated snapshot outside locks.
-	fn probe_saved_copy(&self, plan: &SavedCopyPlan, path: &str) -> StorageProbe {
-		self.saved_copies
-			.get(&SavedCopyKey::new(plan, path))
-			.cloned()
-			.unwrap_or(StorageProbe::Stale)
+	/// The same for a saved tree: only the tree the Layer shows now counts.
+	fn saved(&self, tree: &SavedTreeKey, path: &str) -> SavedFile {
+		match self.saved.get(tree) {
+			None => SavedFile::Stale,
+			Some(None) => SavedFile::Unavailable,
+			Some(Some(files)) => match files.get(path) {
+				None => SavedFile::Stale,
+				Some(None) => SavedFile::Missing,
+				Some(Some(digest)) => SavedFile::Found(*digest),
+			},
+		}
 	}
 }
 
@@ -224,7 +193,7 @@ pub(super) async fn check(
 	run: &Run,
 	path: &str,
 	participant_read: bool,
-	manifests: &LivePodManifests,
+	files: &FetchedFiles,
 ) -> Result<Check> {
 	let Some(rel) = normalize_work_path(path) else {
 		return Ok(Check::Missing);
@@ -232,18 +201,17 @@ pub(super) async fn check(
 	let Some(space_id) = verify_access(f, access, run).await? else {
 		return Ok(Check::Unavailable);
 	};
-	let file = match inspect_work_file(f, access, run, space_id, &rel, manifests).await? {
+	let file = match inspect_work_file(f, access, run, space_id, &rel, files).await? {
 		StorageProbe::Found(file) => file,
 		StorageProbe::Missing => return Ok(Check::Missing),
 		StorageProbe::Unavailable => return Ok(Check::Unavailable),
 		StorageProbe::Stale => return Ok(Check::Stale),
 		StorageProbe::Retryable(message) => {
-			return Err(aidash_application::Error::upstream(
+			return Err(Error::upstream(
 				aidash_application::upstream::Service::Runner,
 				"file_manifest",
 				message,
-			)
-			.into());
+			));
 		}
 	};
 	if !participant_read {
@@ -394,147 +362,145 @@ async fn load_pod_and_layer(
 	Ok((pod, layer))
 }
 
-fn is_saved_copy_candidate(layer: &TaskLayer) -> bool {
-	layer.has_volume
+/// Whether nothing may read `layer`'s files any more.
+fn withdrawn(layer: &TaskLayer) -> bool {
+	layer.discarded || layer.discarded_at.is_some() || layer.thread_deleted
+}
+
+/// Whether `pod` is stopping on a volume whose final copy is still to come.
+/// Until then its processes may write, and no saved copy is the newest one.
+fn draining(pod: Option<&TaskPod>, layer: &TaskLayer) -> bool {
+	pod.is_some_and(|pod| pod.state == PodState::Draining.as_str())
+		&& layer.has_volume
 		&& !layer.lost
-		&& !layer.fold_pending
+		&& layer.state != LayerState::Unsaved.as_str()
 		&& layer.result_version_id.is_none()
 		&& layer.retained_version_id.is_none()
-		&& layer.last_stint_id.is_some()
-		&& layer.state != LayerState::Unsaved.as_str()
-		&& layer.state != LayerState::Released.as_str()
-		&& layer.state != LayerState::Recovering.as_str()
 }
 
-fn map_layer_lookup(lookup: TaskLayerFileLookup) -> StorageProbe {
-	match lookup {
-		TaskLayerFileLookup::Found {
-			version,
-			sha256,
-			size,
-		} => StorageProbe::Found(VerifiedFile {
-			version,
-			sha256,
-			size,
-			source: "task_layer",
-		}),
-		TaskLayerFileLookup::Missing => StorageProbe::Missing,
-		TaskLayerFileLookup::Pending => StorageProbe::Stale,
-		TaskLayerFileLookup::Unavailable => StorageProbe::Unavailable,
-	}
-}
-
-pub(super) async fn plan_storage_targets(
+/// Name the files a judgment reads, using the database alone.
+pub(super) async fn plan_files(
 	f: &Federation,
 	access: &mut Access,
 	run: &Run,
 	paths: &[String],
-) -> Result<StorageTargets> {
-	let mut targets = StorageTargets::default();
+) -> Result<Vec<FileTarget>> {
+	let paths: BTreeSet<String> = paths
+		.iter()
+		.filter_map(|raw| normalize_work_path(raw))
+		.collect();
 	if paths.is_empty() {
-		return Ok(targets);
+		return Ok(Vec::new());
 	}
 	let Some(space_id) = verify_access(f, access, run).await? else {
-		return Ok(targets);
+		return Ok(Vec::new());
 	};
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
-	if layer
-		.as_ref()
-		.is_some_and(|l| l.discarded || l.discarded_at.is_some() || l.thread_deleted)
-	{
-		return Ok(targets);
+	if layer.as_ref().is_some_and(withdrawn) {
+		return Ok(Vec::new());
 	}
-	let mut seen = std::collections::BTreeSet::new();
-	if pod
+	if !pod
 		.as_ref()
 		.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning"))
 	{
-		if f.store.capabilities.0.runner.is_none() {
-			return Ok(targets);
-		}
-		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
-			Ok(binding) => binding,
-			Err(
-				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
-			) => return Ok(targets),
-			Err(error) => return Err(error),
+		let Some(layer) = layer else {
+			return Ok(Vec::new());
 		};
-		for raw in paths {
-			if let Some(rel) = normalize_work_path(raw)
-				&& seen.insert(rel.clone())
-			{
-				targets.live_pods.push(LivePodTarget {
-					tenant: tenant.clone(),
-					binding: binding.clone(),
-					rel,
-				});
-			}
+		if draining(pod.as_ref(), &layer) {
+			return Ok(Vec::new());
 		}
-		return Ok(targets);
+		return Ok(match saved_tree(access.tx.native_mut(), &layer).await? {
+			Ok(tree) => vec![FileTarget::Saved {
+				tree: Box::new(tree),
+				paths,
+			}],
+			Err(Unserved::Pending(Some(request))) => vec![FileTarget::Request(request)],
+			Err(Unserved::Pending(None) | Unserved::Answer(_)) => Vec::new(),
+		});
 	}
-	if pod.as_ref().is_some_and(|p| p.state == "draining") {
-		return Ok(targets);
+	if f.store.capabilities.0.runner.is_none() {
+		return Ok(Vec::new());
 	}
-	let Some(layer) = layer.as_ref().filter(|l| is_saved_copy_candidate(l)) else {
-		return Ok(targets);
+	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
+		Ok(binding) => binding,
+		Err(
+			Error::NotFound(_)
+			| Error::Conflict(_)
+			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unavailable(_),
+		) => {
+			return Ok(Vec::new());
+		}
+		Err(error) => return Err(error),
 	};
-	let SavedCopyClassification::Ready(plan) =
-		classify_saved_copy(access.tx.native_mut(), layer).await?
-	else {
-		return Ok(targets);
-	};
-	for raw in paths {
-		if let Some(rel) = normalize_work_path(raw)
-			&& seen.insert(rel.clone())
-		{
-			targets.saved_copies.push(SavedCopyTarget {
-				plan: plan.clone(),
+	Ok(paths
+		.into_iter()
+		.map(|rel| {
+			FileTarget::Pod(Box::new(LivePodTarget {
+				tenant: tenant.clone(),
+				binding: binding.clone(),
 				rel,
-			});
-		}
-	}
-	Ok(targets)
+			}))
+		})
+		.collect())
 }
 
-pub(super) async fn fetch_storage_manifests(
+/// The paths to read from each saved tree. Participants of one item can share
+/// a tree and each ask for other files of it.
+fn by_tree<T>(
+	targets: impl IntoIterator<Item = (SavedTreeKey, T, BTreeSet<String>)>,
+) -> BTreeMap<SavedTreeKey, (T, BTreeSet<String>)> {
+	let mut trees = BTreeMap::new();
+	for (key, tree, paths) in targets {
+		trees
+			.entry(key)
+			.or_insert_with(|| (tree, BTreeSet::new()))
+			.1
+			.extend(paths);
+	}
+	trees
+}
+
+/// Read the planned files from the Runner and the object store. The caller
+/// holds no transaction.
+pub(super) async fn fetch_files(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
-	targets: StorageTargets,
-) -> Result<LivePodManifests> {
-	let mut manifests = LivePodManifests::default();
-	for target in targets.live_pods {
-		let key = ManifestKey::new(&target.binding, &target.rel);
-		if let std::collections::btree_map::Entry::Vacant(entry) = manifests.entries.entry(key) {
-			entry.insert(inspect_live_pod(f, target).await?);
+	targets: Vec<FileTarget>,
+) -> Result<FetchedFiles> {
+	crate::database::provider_io::require_no_transaction("judge file evidence");
+	let mut fetched = FetchedFiles::default();
+	let mut saved = Vec::new();
+	for target in targets {
+		match target {
+			FileTarget::Pod(target) => {
+				let key = ManifestKey::new(&target.binding, &target.rel);
+				if let std::collections::btree_map::Entry::Vacant(entry) = fetched.pods.entry(key) {
+					entry.insert(inspect_live_pod(outside, f, *target).await?);
+				}
+			}
+			FileTarget::Saved { tree, paths } => saved.push((tree.key(), tree, paths)),
+			FileTarget::Request(request) => request.ask(&f.store).await?,
 		}
 	}
-	let mut grouped: BTreeMap<SavedCopyGroupKey, (SavedCopyPlan, Vec<String>)> = BTreeMap::new();
-	for target in targets.saved_copies {
-		let group_key = SavedCopyGroupKey::new(&target.plan);
-		let (_, rels) = grouped
-			.entry(group_key)
-			.or_insert_with(|| (target.plan, Vec::new()));
-		if !rels.contains(&target.rel) {
-			rels.push(target.rel);
-		}
+	for (key, (tree, paths)) in by_tree(saved) {
+		let found = tree.digests(&f.store, &paths).await?;
+		fetched.saved.insert(
+			key,
+			found.map(|found| {
+				paths
+					.into_iter()
+					.map(|path| {
+						let digest = found.get(&path).copied();
+						(path, digest)
+					})
+					.collect()
+			}),
+		);
 	}
-	for (group_key, (plan, rels)) in grouped {
-		let results = read_saved_copy_files(&f.store, &plan, &rels).await?;
-		for rel in rels {
-			let lookup = results
-				.get(&rel)
-				.cloned()
-				.unwrap_or(TaskLayerFileLookup::Unavailable);
-			manifests.saved_copies.insert(
-				SavedCopyKey {
-					group: group_key.clone(),
-					path: rel,
-				},
-				map_layer_lookup(lookup),
-			);
-		}
-	}
-	Ok(manifests)
+	Ok(fetched)
 }
 
 async fn inspect_work_file(
@@ -543,7 +509,7 @@ async fn inspect_work_file(
 	run: &Run,
 	space_id: Uuid,
 	rel: &str,
-	manifests: &LivePodManifests,
+	files: &FetchedFiles,
 ) -> Result<StorageProbe> {
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
@@ -551,10 +517,7 @@ async fn inspect_work_file(
 	if pod.is_none() && layer.is_none() {
 		return Ok(StorageProbe::Missing);
 	}
-	if layer
-		.as_ref()
-		.is_some_and(|l| l.discarded || l.discarded_at.is_some() || l.thread_deleted)
-	{
+	if layer.as_ref().is_some_and(withdrawn) {
 		return Ok(StorageProbe::Unavailable);
 	}
 	if let Some(pod) = pod.as_ref()
@@ -565,43 +528,55 @@ async fn inspect_work_file(
 		}
 		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 			Ok(binding) => binding,
+			// The Pod or its Layer has just been replaced or is being saved.
 			Err(Error::NotFound(_)) => return Ok(StorageProbe::Stale),
-			Err(Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
-				return Ok(StorageProbe::Unavailable);
-			}
+			Err(
+				Error::Conflict(_)
+				| Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unavailable(_),
+			) => return Ok(StorageProbe::Unavailable),
 			Err(error) => return Err(error),
 		};
-		return Ok(manifests.probe(&binding, rel));
+		return Ok(files.pod(&binding, rel));
 	}
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
 	};
-	if pod.as_ref().is_some_and(|p| p.state == "draining")
-		&& layer.has_volume
-		&& !layer.lost
-		&& layer.state != LayerState::Unsaved.as_str()
-		&& layer.state != LayerState::Released.as_str()
-		&& layer.state != LayerState::Recovering.as_str()
-		&& layer.result_version_id.is_none()
-		&& layer.retained_version_id.is_none()
-	{
+	if draining(pod.as_ref(), layer) {
 		return Ok(StorageProbe::Stale);
 	}
-	if is_saved_copy_candidate(layer) {
-		return Ok(
-			match classify_saved_copy(access.tx.native_mut(), layer).await? {
-				SavedCopyClassification::Ready(plan) => manifests.probe_saved_copy(&plan, rel),
-				SavedCopyClassification::Pending => StorageProbe::Stale,
-				SavedCopyClassification::Unavailable => StorageProbe::Unavailable,
-			},
-		);
+	let lookup = match saved_tree(access.tx.native_mut(), layer).await? {
+		Err(Unserved::Answer(answer)) => answer,
+		Err(Unserved::Pending(_)) => return Ok(StorageProbe::Stale),
+		Ok(tree) => match files.saved(&tree.key(), rel) {
+			SavedFile::Found(digest) => tree.stat(&mut **access.tx, digest).await?,
+			SavedFile::Missing => TaskLayerFileLookup::Missing,
+			SavedFile::Unavailable => TaskLayerFileLookup::Unavailable,
+			SavedFile::Stale => return Ok(StorageProbe::Stale),
+		},
+	};
+	match lookup {
+		TaskLayerFileLookup::Found {
+			version,
+			sha256,
+			size,
+		} => Ok(StorageProbe::Found(VerifiedFile {
+			version,
+			sha256,
+			size,
+			source: "task_layer",
+		})),
+		TaskLayerFileLookup::Missing => Ok(StorageProbe::Missing),
+		TaskLayerFileLookup::Unavailable => Ok(StorageProbe::Unavailable),
 	}
-	Ok(map_layer_lookup(
-		task_layer_file_stat(&f.store, access.tx.native_mut(), &tenant, layer, rel).await?,
-	))
 }
 
-async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<StorageProbe> {
+async fn inspect_live_pod(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	target: LivePodTarget,
+) -> Result<StorageProbe> {
 	let LivePodTarget {
 		tenant,
 		binding,
@@ -617,22 +592,26 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 			Error::NotFound(_)
 			| Error::Conflict(_)
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_)
 			| Error::Invalid(_),
 		) => return Ok(StorageProbe::Unavailable),
 		Err(error) => return Err(error),
 	};
 	let manifest = match runner
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: space_id.to_string(),
-			root: rel.to_owned(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: Some(2),
-			after: None,
-			missing_ok: true,
-		})
+		.file_manifest(
+			outside,
+			&FileManifestRequest {
+				scratch_space_id: space_id.to_string(),
+				root: rel.to_owned(),
+				ignore_files: Vec::new(),
+				exclude: Vec::new(),
+				include: Vec::new(),
+				max_files: Some(2),
+				after: None,
+				missing_ok: true,
+			},
+		)
 		.await
 	{
 		Ok(result) => result,
@@ -653,54 +632,44 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 }
 
 fn classify_manifest_error(error: &ExecutionPodError) -> StorageProbe {
-	match error {
-		ExecutionPodError::Remote {
-			code: ExecutionPodErrorCode::FileNotFound | ExecutionPodErrorCode::InvalidPath,
-			..
-		} => StorageProbe::Missing,
-		ExecutionPodError::Remote {
-			code:
-				ExecutionPodErrorCode::StaleGeneration
-				| ExecutionPodErrorCode::PodUnavailable
-				| ExecutionPodErrorCode::PodUpdating
-				| ExecutionPodErrorCode::PodInterrupted
-				| ExecutionPodErrorCode::TerminationUnconfirmed
-				| ExecutionPodErrorCode::Timeout
-				| ExecutionPodErrorCode::Interrupted
-				| ExecutionPodErrorCode::QueueFull,
-			..
-		} => StorageProbe::Stale,
-		ExecutionPodError::Remote {
-			code: ExecutionPodErrorCode::RunnerUnavailable,
-			message,
-			..
-		} => StorageProbe::Retryable(format!("runner_unavailable: {message}")),
+	use ExecutionPodErrorCode as Code;
+	let (code, message, call) = match error {
+		ExecutionPodError::Transport(error) => return StorageProbe::Retryable(error.to_string()),
 		ExecutionPodError::Remote {
 			code,
 			message,
 			call,
-		} if call.as_ref().is_some_and(|c| c.status == 503)
-			&& !matches!(
-				code,
-				ExecutionPodErrorCode::ImageMissing
-					| ExecutionPodErrorCode::ImageUnauthorized
-					| ExecutionPodErrorCode::ImagePull
-					| ExecutionPodErrorCode::CrashLoop
-					| ExecutionPodErrorCode::Unschedulable
-					| ExecutionPodErrorCode::NodeLost
-					| ExecutionPodErrorCode::NodeCacheFull
-					| ExecutionPodErrorCode::ChangeLogUnavailable
-					| ExecutionPodErrorCode::StartupTimeout
-					| ExecutionPodErrorCode::VolumeAttachFailed
-					| ExecutionPodErrorCode::VolumeMountFailed
-					| ExecutionPodErrorCode::AdmissionUnverified
-					| ExecutionPodErrorCode::StartupFailed
-			) =>
-		{
+		} => (code, message, call),
+	};
+	match code {
+		Code::FileNotFound | Code::InvalidPath => StorageProbe::Missing,
+		// This Pod no longer serves the Layer. Its successor or copy will.
+		Code::StaleGeneration
+		| Code::PodUnavailable
+		| Code::PodUpdating
+		| Code::PodInterrupted
+		| Code::TerminationUnconfirmed => StorageProbe::Stale,
+		Code::QueueFull | Code::Timeout | Code::Interrupted | Code::RunnerUnavailable => {
 			StorageProbe::Retryable(format!("{code}: {message}"))
 		}
-		ExecutionPodError::Remote { .. } => StorageProbe::Unavailable,
-		ExecutionPodError::Transport(error) => StorageProbe::Retryable(error.to_string()),
+		// These also answer 503, but do not pass by themselves.
+		Code::ImageMissing
+		| Code::ImageUnauthorized
+		| Code::ImagePull
+		| Code::CrashLoop
+		| Code::Unschedulable
+		| Code::NodeLost
+		| Code::NodeCacheFull
+		| Code::ChangeLogUnavailable
+		| Code::StartupTimeout
+		| Code::StartupFailed
+		| Code::VolumeAttachFailed
+		| Code::VolumeMountFailed
+		| Code::AdmissionUnverified => StorageProbe::Unavailable,
+		_ if call.as_ref().is_some_and(|call| call.status == 503) => {
+			StorageProbe::Retryable(format!("{code}: {message}"))
+		}
+		_ => StorageProbe::Unavailable,
 	}
 }
 
@@ -708,6 +677,19 @@ async fn load_journal_entries(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Option<Vec<JournalRecord>>> {
+	// A retained projection cannot replace expired execution evidence.
+	match RunContextJournal::require_events(
+		&mut **access.tx,
+		run.id,
+		crate::database::lock_order::LockMode::Share,
+	)
+	.await
+	{
+		Err(Error::JournalExpired) => return Ok(None),
+		other => {
+			other?;
+		}
+	}
 	let tenant = access.identity.tenant.clone();
 	let err = reinhardt::core::exception::Error::from;
 	let rows = RunContextEvent::objects()
@@ -1140,6 +1122,21 @@ mod tests {
 	}
 
 	#[test]
+	fn participants_that_share_a_saved_tree_each_get_their_files() {
+		let shared = (Uuid::new_v4(), [None; 5]);
+		let other = (shared.0, [Some(Uuid::new_v4()), None, None, None, None]);
+		let paths = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+		let trees = by_tree([
+			(shared, "shared", paths(&["a.txt"])),
+			(other, "patched", paths(&["a.txt"])),
+			(shared, "shared again", paths(&["a.txt", "b.txt"])),
+		]);
+		assert_eq!(trees.len(), 2, "each tree is read once");
+		assert_eq!(trees[&shared], ("shared", paths(&["a.txt", "b.txt"])));
+		assert_eq!(trees[&other], ("patched", paths(&["a.txt"])));
+	}
+
+	#[test]
 	fn judgment_rechecks_the_placement_before_using_prefetched_file_evidence() {
 		use aidash_application::scratch::space_base::TaskPlacement;
 		use aidash_domain::scratch::execution_pod::ExecutionFence;
@@ -1160,15 +1157,15 @@ mod tests {
 			inherited: None,
 			manifest_bytes: 0,
 		};
-		let mut manifests = LivePodManifests::default();
+		let mut files = FetchedFiles::default();
 		let path = "shared/answer.txt";
 		let file = StorageProbe::Found(sample_file(5));
-		manifests
-			.entries
+		files
+			.pods
 			.insert(ManifestKey::new(&original, path), file.clone());
-		assert_eq!(manifests.probe(&original, path), file);
+		assert_eq!(files.pod(&original, path), file);
 		assert_eq!(
-			manifests.probe(&original, "shared/other.txt"),
+			files.pod(&original, "shared/other.txt"),
 			StorageProbe::Stale
 		);
 		for change in [
@@ -1181,8 +1178,36 @@ mod tests {
 		] {
 			let mut current = original.clone();
 			change(&mut current);
-			assert_eq!(manifests.probe(&current, path), StorageProbe::Stale);
+			assert_eq!(files.pod(&current, path), StorageProbe::Stale);
 		}
+	}
+
+	#[test]
+	fn judgment_uses_only_the_saved_tree_it_prefetched() {
+		let digest = Digest::from_bytes(Sha256::digest(b"kept").into());
+		let tree = (
+			Uuid::new_v4(),
+			[Some(Uuid::new_v4()), None, None, None, None],
+		);
+		let gone = (Uuid::new_v4(), [None; 5]);
+		let mut files = FetchedFiles::default();
+		files.saved.insert(
+			tree,
+			Some(BTreeMap::from([
+				("kept.txt".to_owned(), Some(digest)),
+				("absent.txt".to_owned(), None),
+			])),
+		);
+		files.saved.insert(gone, None);
+
+		assert_eq!(files.saved(&tree, "kept.txt"), SavedFile::Found(digest));
+		assert_eq!(files.saved(&tree, "absent.txt"), SavedFile::Missing);
+		assert_eq!(files.saved(&tree, "unread.txt"), SavedFile::Stale);
+		assert_eq!(files.saved(&gone, "kept.txt"), SavedFile::Unavailable);
+		assert_eq!(
+			files.saved(&(tree.0, [None; 5]), "kept.txt"),
+			SavedFile::Stale
+		);
 	}
 
 	fn tool_record(seq: u64, name: &str, arguments: Value, result: Value) -> JournalRecord {
@@ -1658,9 +1683,6 @@ mod tests {
 			(ExecutionPodErrorCode::PodUpdating, 503, None),
 			(ExecutionPodErrorCode::PodInterrupted, 409, None),
 			(ExecutionPodErrorCode::TerminationUnconfirmed, 409, None),
-			(ExecutionPodErrorCode::Timeout, 409, None),
-			(ExecutionPodErrorCode::Interrupted, 409, None),
-			(ExecutionPodErrorCode::QueueFull, 503, None),
 		] {
 			assert_eq!(
 				classify_manifest_error(&remote(code.clone(), status, detail)),
@@ -1670,6 +1692,9 @@ mod tests {
 		}
 
 		for (code, status) in [
+			(ExecutionPodErrorCode::Timeout, 409),
+			(ExecutionPodErrorCode::Interrupted, 409),
+			(ExecutionPodErrorCode::QueueFull, 503),
 			(ExecutionPodErrorCode::RunnerUnavailable, 503),
 			(ExecutionPodErrorCode::Unknown("transient_503".into()), 503),
 		] {

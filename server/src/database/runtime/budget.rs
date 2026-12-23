@@ -3,11 +3,16 @@ use crate::{Error, Result};
 
 const BUDGET_ENV: &str = "AIDASH_DATABASE_CONNECTION_BUDGET";
 const REPLICAS_ENV: &str = "AIDASH_DATABASE_CONNECTION_REPLICAS";
-// Twelve connections leave two Control, eight Work and two Recovery slots.
+// Twelve connections leave two Control, seven Work, two Recovery slots and the
+// observer's connection.
 const MINIMUM: u32 = 12;
+/// The dedicated connection that proves an unanswered disposal ended
+/// (`super::super::disposal`, ADR 0234). It is outside the pools, which may all
+/// be in use exactly when it is needed. A process has one database endpoint.
+const OBSERVER: u32 = 1;
 // Local/Compose keep the former process maximum: main and control (16 each),
 // restoration (4), scratch upload (5), and three worker/recovery pools (8 each).
-const LOCAL_BUDGET: u32 = 16 + 16 + 4 + 5 + 3 * 8;
+const LOCAL_BUDGET: u32 = 16 + 16 + 4 + 5 + 3 * 8 + OBSERVER;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Budget {
@@ -49,7 +54,7 @@ impl Budget {
 		let recovery = (total * 15).div_ceil(100);
 		// The rest serves Tenant data, including requests, uploads and worker
 		// steps, which are admitted against it (ADR 0153).
-		let work = total - control - recovery;
+		let work = total - control - recovery - OBSERVER;
 		Ok(Self {
 			control,
 			work,
@@ -59,7 +64,7 @@ impl Budget {
 	}
 
 	pub(super) fn planned_connections(&self) -> u64 {
-		u64::from(self.control + self.work + self.recovery) * u64::from(self.replicas)
+		u64::from(self.control + self.work + self.recovery + OBSERVER) * u64::from(self.replicas)
 	}
 }
 
@@ -70,7 +75,7 @@ mod tests {
 	#[test]
 	fn pool_split_spends_the_budget_once_per_replica() {
 		assert_eq!(
-			Budget::split(65, 4).unwrap(),
+			Budget::split(66, 4).unwrap(),
 			Budget {
 				control: 8,
 				work: 47,
@@ -79,7 +84,7 @@ mod tests {
 			},
 		);
 		let minimum = Budget::split(12, 3).unwrap();
-		assert_eq!((minimum.control, minimum.work, minimum.recovery), (2, 8, 2));
+		assert_eq!((minimum.control, minimum.work, minimum.recovery), (2, 7, 2));
 		assert_eq!(minimum.planned_connections(), 36);
 		assert!(Budget::split(11, 3).is_err());
 	}

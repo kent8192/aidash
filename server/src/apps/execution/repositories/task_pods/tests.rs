@@ -1,4 +1,5 @@
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::scratch::space_base::SpaceBaseRepository;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, PodEndReason};
@@ -62,6 +63,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
+	ensure_base(&store, "acme", space).await;
 	{
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let below_minimum = ExecutionPodSettings {
@@ -272,6 +274,132 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 				.unwrap()
 				.is_some()
 		);
+		tx.rollback().await.unwrap();
+	}
+	// Base-update window survives republish/restart in observations::ingest,
+	// drains at the original deadline, stays Draining on unproven stop, and
+	// replaces only after confirmed termination (#1818 / ADR 0235).
+	{
+		use aidash_application::ports::capabilities::execution_pod::task::{
+			BaseObservation, LiveProcess,
+		};
+		use aidash_domain::scratch::base_update::BaseUpdate;
+		use aidash_domain::scratch::lifecycle::Command;
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let now = Utc::now();
+		let first = now.timestamp() - 3600;
+		let pod_uid = Uuid::new_v4();
+		let mut report = pod_report(
+			&resumed,
+			2,
+			ObservationKind::PodStarted {
+				uid: pod_uid.to_string(),
+				node: "n1".into(),
+				ready: true,
+				claim_uid: "c1".into(),
+			},
+		);
+		report.observation.observed_at = now;
+		report.base = Some(BaseObservation {
+			pod_uid,
+			base_digest: format!("sha256:{}", "a".repeat(64)),
+			compatible: true,
+			update_pending: true,
+			immediate_update_requested: false,
+			first_update_detected_at: Some(first),
+			compatibility_status: Some("compatible".into()),
+			update_deadline: Some(first + 86400),
+			live_processes: vec![LiveProcess {
+				operation_id: Uuid::new_v4(),
+				background: true,
+				deadline: Some(now.timestamp() + 100),
+			}],
+		});
+		ingest(&mut tx, &resumed, &report).await;
+		let pod_row = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(resumed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let persisted: BaseUpdate =
+			serde_json::from_value(pod_row.base_update.clone().unwrap().0).unwrap();
+		assert!(!persisted.replace);
+		assert_eq!(persisted.update_deadline, first + 86400);
+		assert_eq!(pod_row.state, "running");
+		assert_eq!(
+			pod_row.stop_at,
+			DateTime::<Utc>::from_timestamp(first + 86400, 0)
+		);
+
+		// Simulate republish + Runner restart (no cached first_update_detected_at):
+		// the server keeps the original 24-hour deadline.
+		let base = report.base.as_mut().unwrap();
+		base.base_digest = format!("sha256:{}", "b".repeat(64));
+		base.first_update_detected_at = None;
+		base.update_deadline = None;
+		ingest(&mut tx, &resumed, &report).await;
+		let replayed = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(resumed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let replayed_update: BaseUpdate =
+			serde_json::from_value(replayed.base_update.clone().unwrap().0).unwrap();
+		assert_eq!(replayed_update.update_deadline, first + 86400);
+		assert!(!replayed_update.replace);
+
+		// Reaching the original deadline via Tick drains the Pod and queues StopPod;
+		// without confirmed termination it remains Draining and cannot be replaced.
+		let deadline_at = DateTime::<Utc>::from_timestamp(first + 86400, 0).unwrap();
+		let tick_applied = lifecycle::apply(&mut tx, resumed.layer_id, &Event::Tick, deadline_at)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(tick_applied.rows.pod.as_ref().unwrap().state, "draining");
+		assert!(tick_applied.step.commands.contains(&Command::StopPod {
+			pod_generation: NonZeroU64::new(2).unwrap(),
+		}));
+		let place_while_draining = lifecycle::apply(
+			&mut tx,
+			resumed.layer_id,
+			&Event::Place {
+				pod_id: resumed.fence.pod_id,
+			},
+			deadline_at,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(place_while_draining.step.ignored.is_some());
+
+		// Confirmed termination completes the stop and allows generation 3 replacement.
+		let stopped = pod_report(
+			&resumed,
+			2,
+			ObservationKind::TerminationConfirmed {
+				uid: pod_uid.to_string(),
+			},
+		);
+		ingest(&mut tx, &resumed, &stopped).await;
+		let replaced = lifecycle::apply(
+			&mut tx,
+			resumed.layer_id,
+			&Event::Place {
+				pod_id: resumed.fence.pod_id,
+			},
+			deadline_at,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		let new_pod = replaced.rows.pod.as_ref().unwrap();
+		assert_eq!(new_pod.generation, 3);
+		assert_eq!(new_pod.state, "provisioning");
+		assert_eq!(new_pod.stop_at, None);
 		tx.rollback().await.unwrap();
 	}
 	// Apply snapshot facts as the poll does.
@@ -527,31 +655,16 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		expected
 	);
 
-	let file = b"pinned file";
-	let hash = Digest::from_bytes(sha2::Sha256::digest(file).into());
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	bases::store_content(
-		&store,
-		&mut tx,
-		"acme",
-		hash,
-		file.len() as u64,
-		Box::pin(std::io::Cursor::new(file)),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let hash = fixtures::store_blobs(&store, "acme", [b"pinned file".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), hash)].into()).unwrap();
 	let next_digest = store
 		.publish("acme", space, Some(expected), &next)
 		.await
 		.unwrap();
 	// A detached child result pins content without advancing the Space Base.
-	let private = SpaceBaseManifest::new([("child/file".to_owned(), hash)].into()).unwrap();
+	let private = [("child/file".to_owned(), hash)].into();
+	let detached = fixtures::store_version(&store, "acme", space, private, false).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let detached = bases::version(&store, &mut tx, "acme", space, &private, false)
-		.await
-		.unwrap();
 	assert!(!detached.is_current);
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(resumed.layer_id))
@@ -567,7 +680,11 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.unwrap();
 	bases::collect_versions(&mut *tx, space).await.unwrap();
 	assert_eq!(
-		base(&store, &mut tx, "acme", space).await.unwrap().digest,
+		bases::current_version(&mut *tx, space)
+			.await
+			.unwrap()
+			.unwrap()
+			.digest,
 		next_digest.to_string()
 	);
 	assert_eq!(
@@ -659,6 +776,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(Some("warm-uid".into()))
@@ -805,6 +923,7 @@ async fn hand_over_moves_a_live_pod_and_its_layer_to_the_new_task(
 		tenant_id: Some("acme".into()),
 	};
 	let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old, &settings)
 		.await
@@ -917,33 +1036,17 @@ async fn hand_over_clears_completed_participant_result_before_reopening(
 		docker_enabled: false,
 		tenant_id: Some("acme".into()),
 	};
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(&store, &mut tx, "acme", space, old.id, &settings)
 		.await
 		.unwrap()
 		.unwrap();
-	let bytes = b"first completion";
-	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-	bases::store_content(
-		&store,
-		&mut tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes)),
-	)
-	.await
-	.unwrap();
-	let result_version = bases::version(
-		&store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new([("out.txt".into(), digest)].into()).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
+	tx.commit().await.unwrap();
+	let digest = fixtures::store_blobs(&store, "acme", [b"first completion".to_vec()]).await[0];
+	let result = [("out.txt".to_owned(), digest)].into();
+	let result_version = fixtures::store_version(&store, "acme", space, result, false).await;
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(placed.layer_id))
 		.all_with_executor(&mut *tx)
@@ -1189,8 +1292,9 @@ async fn stow(
 }
 
 mod adaptive_storage;
+pub(super) mod counting;
 mod final_completion;
-mod machines;
+pub(super) mod machines;
 mod ported_lease_isolation;
 mod ported_missing_volumes;
 mod ported_unsaved_layers;
@@ -1203,6 +1307,57 @@ mod sweeps;
 mod stint_rebase;
 mod wait_release;
 mod wipe;
+
+/// Run the Materializer until no command is due, and the Folds its trees
+/// unblock, as their workers would.
+pub(super) async fn settle_trees(store: &Store) {
+	let (_stop, stopping) = tokio::sync::watch::channel(false);
+	let timing = materialize::Timing {
+		busy_retry: std::time::Duration::ZERO,
+		quota_retry: std::time::Duration::ZERO,
+		..materialize::Timing::PRODUCTION
+	};
+	for _ in 0..16 {
+		if !materialize::once(store, timing, &stopping).await.unwrap() {
+			return events::folds(store).await.unwrap();
+		}
+	}
+	panic!("the Materializer kept finding work");
+}
+
+/// Place `task` as production placement does (ADR 0255 §4): each attempt
+/// in a transaction of its own, rolled back when it asks for a tree to be
+/// prepared, which runs between attempts with no transaction open.
+pub(super) async fn place_inheriting(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let mut attempts = inherit::Attempts::default();
+	loop {
+		let prepared = attempts.prepared();
+		let may_prepare = attempts.may_prepare();
+		let attempt = async {
+			let mut tx = store.control_pool.begin(scope).await?;
+			match try_place(store, &mut tx, "acme", space, task, settings, prepared).await? {
+				Err(PlacementWait::Prepare(preparation)) if may_prepare => {
+					tx.rollback().await?;
+					Ok(inherit::Attempt::Prepare(preparation))
+				}
+				result => {
+					tx.commit().await?;
+					Ok(inherit::Attempt::Done(result))
+				}
+			}
+		}
+		.await;
+		if let std::ops::ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+			return outcome;
+		}
+	}
+}
 
 /// A Pod row with a reservation the budget and the backoff read (#1503).
 fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) -> TaskPod {
@@ -1225,6 +1380,7 @@ fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) 
 		.reservation_cpu_millis(Some(start_cpu_millis))
 		.reservation_memory_bytes(Some(start_memory_bytes))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(None)
@@ -1408,6 +1564,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let first = place(&store, &mut tx, "acme", space, task.id, &settings)
 		.await
@@ -1443,6 +1600,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.reservation_cpu_millis(Some(500))
 		.reservation_memory_bytes(Some(1 << 30))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(Some("warm-uid".into()))
@@ -1533,6 +1691,7 @@ async fn capacity_wait_with_live_preserves_evicted_and_retires_queue_item(
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let _holder_pod = place(&store, &mut tx, "acme", space, holder.id, &settings)
 		.await
@@ -1673,6 +1832,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		tenant_id: Some("acme".into()),
 	};
 
+	ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	work_queue_signals::mark_work_queue_item(&mut tx, "acme", worker.id)
 		.await
@@ -1778,570 +1938,72 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 	tx.rollback().await.unwrap();
 }
 
+/// A queue counts all responses of its External Agent seats, each Operation once
+/// however many states it passes, and the longest back-off outlasts newer ones.
 #[rstest::rstest]
 #[tokio::test]
-async fn task_layer_file_stat_defers_checkpoint_pending_and_holds_unreadable_layers(
+async fn acp_signals_count_each_operation_once_and_keep_the_longest_back_off(
 	#[future] database: DatabaseFixture,
 ) {
-	use aidash_domain::capabilities::Digest;
-	use sha2::{Digest as _, Sha256};
-
-	let database = database.await;
-	database.tenant("acme").await;
-	let pool = database.connection.clone().into_postgres().unwrap();
-	let mut store = Store::from_pool(
-		pool,
-		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
-	)
-	.await
-	.unwrap();
-	let blobs = tempfile::tempdir().unwrap();
-	let blob_store = std::sync::Arc::new(
-		aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-	);
-	store.capabilities = store
-		.capabilities
-		.clone()
-		.with_blob_store(blob_store.clone());
-	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
-	let thread = store
-		.create_thread(&scope, "alice", "Task layer stat regression")
-		.await
-		.unwrap();
-	let space = thread.scratch_space_id;
-	let worker = final_completion::running(&store, &scope, thread.id, None).await;
-	let settings = ExecutionPodSettings {
-		fallback_images: Vec::new(),
-		command_slots: 8,
-		scratch_space_id: space.to_string(),
-		image: format!("host/image@sha256:{}", "a".repeat(64)),
-		cpu: 1,
-		cpu_millis: None,
-		task_capacity: None,
-		task_reservation: Default::default(),
-		memory_bytes: 2 << 30,
-		capacity_bytes: 40 << 30,
-		docker_enabled: false,
-		tenant_id: Some("acme".into()),
+	use crate::apps::execution::repositories::work_queue_signals::{
+		AcpSignalKind, mark_work_queue_item, queue_signals, record_acp_signal,
 	};
-
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let placed = place(&store, &mut tx, "acme", space, worker.id, &settings)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(placed.layer_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
-
-	let body = b"transcribed page";
-	let digest = Digest::from_bytes(Sha256::digest(body).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		digest,
-		body.len() as u64,
-		Box::pin(std::io::Cursor::new(body.to_vec())),
-	)
-	.await
-	.unwrap();
-	let mut files = std::collections::BTreeMap::new();
-	files.insert("queues/pages/p1/part.md".to_owned(), digest);
-	let manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(files).unwrap();
-	let version = bases::version_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		space,
-		&manifest,
-		false,
-	)
-	.await
-	.unwrap();
-
-	// Fresh volume with no stint and no versions is genuinely Missing.
-	layer.has_volume = true;
-	layer.last_stint_id = None;
-	layer.result_version_id = None;
-	layer.retained_version_id = None;
-	layer.patch_version_id = None;
-	layer.inherited_version_id = None;
-	layer.discarded = false;
-	layer.discarded_at = None;
-	layer.lost = false;
-	layer.thread_deleted = false;
-	layer.fold_pending = false;
-	layer.state = LayerState::Active.as_str().to_owned();
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Missing
-	);
-
-	// Broken stopped active layer: has volume and last_stint_id, but no
-	// checkpoint row, command, or stint-end event -> Unavailable (never livelock Pending).
-	let broken_stint_id = Uuid::new_v4();
-	layer.last_stint_id = Some(broken_stint_id);
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-
-	// Checkpoint pending: real pending checkpoint row defers in Active and Saving.
-	let (stint_id, run_id, node): (Uuid, Uuid, String) = {
-		use reinhardt::query::{
-			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		};
-		let node: String = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("node"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(thread.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await
-		.unwrap();
-		let home = format!("aidash://test/{node}");
-		let run_id = Uuid::new_v4();
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"pending",
-				]
-				.map(Alias::new),
+	let db = database.await;
+	let rig = machines::Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let run = ported_wait_release::insert_waiting_run(&rig, task).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	mark_work_queue_item(&mut tx, "acme", task).await.unwrap();
+	let since = Utc::now() - chrono::Duration::minutes(1);
+	for _ in 0..65 {
+		let operation = Uuid::new_v4();
+		for _ in 0..2 {
+			record_acp_signal(
+				&mut tx,
+				"acme",
+				run,
+				operation,
+				AcpSignalKind::Response,
+				None,
 			)
-			.values_panic([
-				Expr::value(run_id),
-				Expr::value("acme"),
-				Expr::value(worker.id),
-				Expr::value(thread.id),
-				Expr::value(node.clone()),
-				Expr::value(home),
-				Expr::value("agent"),
-				Expr::value("1"),
-				Expr::value("FAILED"),
-				Expr::value("ACTIVE"),
-				Expr::value(serde_json::json!({"data": {}, "state_version": 1})),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.unwrap();
-		let stint_id = Uuid::new_v4();
-		let now_stint = Utc::now();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("stints"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"run_id",
-						"agent_id",
-						"agent_version",
-						"node",
-						"started_at",
-						"ended_at",
-						"end_reason",
-					]
-					.map(Alias::new),
-				)
-				.values_panic::<_, reinhardt::query::Value>([
-					stint_id.into(),
-					"acme".into(),
-					run_id.into(),
-					"agent".into(),
-					"1".into(),
-					node.clone().into(),
-					now_stint.into(),
-					now_stint.into(),
-					"stopped".into(),
-				])
-				.to_string(PostgresQueryBuilder),
+		}
+	}
+	let limited = Uuid::new_v4();
+	for (operation, kind, retry_after) in [
+		(limited, AcpSignalKind::Throttle, Some(600)),
+		// History recovery reports the same Operation again.
+		(limited, AcpSignalKind::Disconnect, Some(3_600)),
+		(Uuid::new_v4(), AcpSignalKind::Throttle, Some(5)),
+		(Uuid::new_v4(), AcpSignalKind::Disconnect, None),
+	] {
+		record_acp_signal(
+			&mut tx,
+			"acme",
+			run,
+			operation,
+			kind,
+			retry_after.map(std::time::Duration::from_secs),
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("execution_layer_stint_ends"))
-				.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		(stint_id, run_id, node)
-	};
-	let _ = (run_id, node);
-	let pending_cp = crate::apps::execution::models::task_pods::LayerCheckpoint::build()
-		.id(stint_id)
-		.tenant("acme")
-		.scratch_space_id(space)
-		.layer(layer.id)
-		.pod_id(None)
-		.pod_generation(None)
-		.task_generation(layer.task_generation)
-		.ended_at(Utc::now())
-		.retry_at(Some(Utc::now() + chrono::Duration::minutes(30)))
-		.state(aidash_domain::scratch::lifecycle::CheckpointState::Pending.as_str())
-		.digest(None)
-		.kind("stint")
-		.stint_id(Some(stint_id))
-		.final_generation(None)
-		.position(1)
-		.requested(true)
-		.attempts(0)
-		.finish();
-	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
-		.insert_with_executor(&mut *tx, &pending_cp)
-		.await
-		.unwrap();
-	layer.last_stint_id = Some(stint_id);
-	for state in [LayerState::Active, LayerState::Saving] {
-		layer.state = state.as_str().to_owned();
-		let pending =
-			view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
-				.await
-				.unwrap();
-		assert_eq!(
-			pending,
-			view::TaskLayerFileLookup::Pending,
-			"checkpoint-pending layer in state {state:?} must return Pending"
-		);
 	}
 
-	// Saved checkpoint with no pending transition: standalone task_layer_file_stat returns
-	// Unavailable (never Pending / never reads tar inside TX), while classify_saved_copy +
-	// read_saved_copy_files resolve tar members, uninstalled_patch, and inherited specials.
-	let patch_body = b"from uninstalled patch";
-	let patch_digest = Digest::from_bytes(Sha256::digest(patch_body).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		patch_digest,
-		patch_body.len() as u64,
-		Box::pin(std::io::Cursor::new(patch_body.to_vec())),
-	)
-	.await
-	.unwrap();
-	let patch_paths_bytes = serde_json::to_vec(&serde_json::json!({
-		"queues/pages/p1/patched.md": patch_digest.to_string(),
-	}))
-	.unwrap();
-	let patch_paths_digest = Digest::from_bytes(Sha256::digest(&patch_paths_bytes).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		patch_paths_digest,
-		patch_paths_bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(patch_paths_bytes)),
-	)
-	.await
-	.unwrap();
-	let patch_manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(
-		std::collections::BTreeMap::from([("paths.json".to_owned(), patch_paths_digest)]),
-	)
-	.unwrap();
-	let patch_version = bases::version_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		space,
-		&patch_manifest,
-		false,
-	)
-	.await
-	.unwrap();
-
-	let inherited_layout_bytes = serde_json::to_vec(&serde_json::json!({
-		"work/queues/pages/p1/inherited_link.md": {"kind": "symlink"},
-	}))
-	.unwrap();
-	let inherited_layout_digest =
-		Digest::from_bytes(Sha256::digest(&inherited_layout_bytes).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		inherited_layout_digest,
-		inherited_layout_bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(inherited_layout_bytes)),
-	)
-	.await
-	.unwrap();
-	let inherited_manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(
-		std::collections::BTreeMap::from([("layout.json".to_owned(), inherited_layout_digest)]),
-	)
-	.unwrap();
-	let inherited_version = bases::version_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		space,
-		&inherited_manifest,
-		false,
-	)
-	.await
-	.unwrap();
-
-	let mut base_files = std::collections::BTreeMap::new();
-	base_files.insert("queues/pages/p1/inherited_link.md".to_owned(), digest);
-	base_files.insert("queues/pages/p1/base_only.md".to_owned(), digest);
-	let base_manifest =
-		aidash_domain::scratch::space_base::SpaceBaseManifest::new(base_files).unwrap();
-	let base_version = bases::version_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		space,
-		&base_manifest,
-		false,
-	)
-	.await
-	.unwrap();
-
-	let empty_tar = tar(&[]);
-	let empty_tar_digest = Digest::from_bytes(Sha256::digest(&empty_tar).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		empty_tar_digest,
-		empty_tar.len() as u64,
-		Box::pin(std::io::Cursor::new(empty_tar)),
-	)
-	.await
-	.unwrap();
-	let mut saved_cp = pending_cp.clone();
-	saved_cp.state = aidash_domain::scratch::lifecycle::CheckpointState::Saved
-		.as_str()
-		.to_owned();
-	saved_cp.digest = Some(empty_tar_digest.to_string());
-	saved_cp.requested = false;
-	saved_cp.retry_at = None;
-	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
-		.save_with_executor(&mut *tx, &saved_cp)
+	let now = Utc::now();
+	let read = queue_signals(&mut tx, "acme", &[task], since, now)
 		.await
 		.unwrap();
+	assert_eq!(read.responses, 65);
+	let throttle = read.throttle.unwrap();
+	assert_eq!(throttle.status, 429);
+	let until = throttle.retry_after_until.unwrap();
+	assert!(until > now + chrono::Duration::seconds(500), "{until}");
+	assert!(until <= now + chrono::Duration::seconds(600), "{until}");
 
-	layer.state = LayerState::Active.as_str().to_owned();
-	layer.base_version_id = base_version.id;
-	layer.patch_version_id = Some(patch_version.id);
-	layer.boot_patch = Some(reinhardt::db::orm::Json(serde_json::json!({
-		"id": patch_version.id,
-		"digest": patch_version.digest,
-		"manifest_bytes": patch_version.manifest_bytes,
-		"installed": false,
-	})));
-	layer.inherited_version_id = Some(inherited_version.id);
-	layer.inherited_snapshot = Some(reinhardt::db::orm::Json(serde_json::json!({
-		"id": inherited_version.id,
-		"digest": inherited_version.digest,
-		"manifest_bytes": inherited_version.manifest_bytes,
-	})));
-	assert_eq!(
-		view::task_layer_file_stat(
-			&store,
-			&mut tx,
-			"acme",
-			&layer,
-			"queues/pages/p1/patched.md"
-		)
-		.await
-		.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let plan = match view::classify_saved_copy(&mut tx, &layer).await.unwrap() {
-		view::SavedCopyClassification::Ready(plan) => plan,
-		other => panic!("expected Ready(plan), got {other:?}"),
-	};
-	let resolved = view::read_saved_copy_files(
-		&store,
-		&plan,
-		&[
-			"queues/pages/p1/patched.md".into(),
-			"queues/pages/p1/inherited_link.md".into(),
-			"queues/pages/p1/base_only.md".into(),
-		],
-	)
-	.await
-	.unwrap();
-	assert_eq!(
-		resolved["queues/pages/p1/patched.md"],
-		view::TaskLayerFileLookup::Found {
-			version: format!("{}:{patch_digest}", patch_version.id),
-			sha256: patch_digest.to_string(),
-			size: patch_body.len() as u64,
-		}
-	);
-	assert_eq!(
-		resolved["queues/pages/p1/inherited_link.md"],
-		view::TaskLayerFileLookup::Missing
-	);
-	assert_eq!(
-		resolved["queues/pages/p1/base_only.md"],
-		view::TaskLayerFileLookup::Found {
-			version: format!("{}:{digest}", base_version.id),
-			sha256: digest.to_string(),
-			size: body.len() as u64,
-		}
-	);
-
-	// Corrupt checkpoint archive (bad tar header checksum) resolves to Unavailable
-	// instead of crashing or looping Pending.
-	let mut corrupt = vec![b'x'; 512];
-	corrupt.resize(1536, 0);
-	let corrupt_digest = Digest::from_bytes(Sha256::digest(&corrupt).into());
-	bases::store_content_with(
-		blob_store.as_ref(),
-		&mut tx,
-		"acme",
-		corrupt_digest,
-		corrupt.len() as u64,
-		Box::pin(std::io::Cursor::new(corrupt)),
-	)
-	.await
-	.unwrap();
-	let mut corrupt_plan = plan;
-	corrupt_plan.checkpoint_digest = corrupt_digest;
-	assert_eq!(
-		view::read_saved_copy_files(
-			&store,
-			&corrupt_plan,
-			&["queues/pages/p1/patched.md".into()]
-		)
-		.await
-		.unwrap()["queues/pages/p1/patched.md"],
-		view::TaskLayerFileLookup::Unavailable
-	);
-	// Restore pending checkpoint for the remaining assertions below.
-	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
-		.save_with_executor(&mut *tx, &pending_cp)
+	let other = queue_signals(&mut tx, "acme", &[Uuid::new_v4()], since, now)
 		.await
 		.unwrap();
-
-	// Unreadable / discarded / unsaved / lost / deleted / released states stay Unavailable.
-	layer.state = LayerState::Active.as_str().to_owned();
-	let mut discarded = layer.clone();
-	discarded.discarded = true;
-	assert_eq!(
-		view::task_layer_file_stat(
-			&store,
-			&mut tx,
-			"acme",
-			&discarded,
-			"queues/pages/p1/part.md"
-		)
-		.await
-		.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let mut discarded_at = layer.clone();
-	discarded_at.discarded_at = Some(Utc::now());
-	assert_eq!(
-		view::task_layer_file_stat(
-			&store,
-			&mut tx,
-			"acme",
-			&discarded_at,
-			"queues/pages/p1/part.md"
-		)
-		.await
-		.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let mut unsaved = layer.clone();
-	unsaved.state = LayerState::Unsaved.as_str().to_owned();
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &unsaved, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let mut lost = layer.clone();
-	lost.lost = true;
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &lost, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let mut released = layer.clone();
-	released.state = LayerState::Released.as_str().to_owned();
-	assert_eq!(
-		view::task_layer_file_stat(
-			&store,
-			&mut tx,
-			"acme",
-			&released,
-			"queues/pages/p1/part.md"
-		)
-		.await
-		.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-	let mut deleted = layer.clone();
-	deleted.thread_deleted = true;
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &deleted, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Unavailable
-	);
-
-	// Stale retained version while fold_pending must defer rather than serve old bytes.
-	let mut fold_pending = layer.clone();
-	fold_pending.fold_pending = true;
-	fold_pending.retained_version_id = Some(version.id);
-	let deferred = view::task_layer_file_stat(
-		&store,
-		&mut tx,
-		"acme",
-		&fold_pending,
-		"queues/pages/p1/part.md",
-	)
-	.await
-	.unwrap();
-	assert_eq!(
-		deferred,
-		view::TaskLayerFileLookup::Pending,
-		"fold_pending layer must return Pending instead of serving stale retained version"
-	);
-
-	// Once result_version_id commits, file metadata is Found.
-	layer.result_version_id = Some(version.id);
-	assert_eq!(
-		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
-			.await
-			.unwrap(),
-		view::TaskLayerFileLookup::Found {
-			version: format!("{}:{digest}", version.id),
-			sha256: digest.to_string(),
-			size: body.len() as u64,
-		}
-	);
+	assert_eq!((other.responses, other.throttle), (0, None));
 	tx.rollback().await.unwrap();
 }

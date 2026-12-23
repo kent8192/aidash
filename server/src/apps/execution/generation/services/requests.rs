@@ -26,11 +26,13 @@ pub async fn provide(#[inject] runtime: Federation) -> GenerationRequests {
 impl GenerationRequests {
 	pub async fn set_policy(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(tenant, id): (String, String),
 		input: PolicyUpdate,
 	) -> Result<Policy> {
 		aidash_application::generation::policy::set(
+			outside,
 			&crate::bootstrap::generation_policy_repository(&self.runtime.store, actor),
 			&tenant,
 			&id,
@@ -41,8 +43,14 @@ impl GenerationRequests {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn policies(&self, actor: Actor, tenant: String) -> Result<Vec<Policy>> {
+	pub async fn policies(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+	) -> Result<Vec<Policy>> {
 		aidash_application::generation::policy::list(
+			outside,
 			&crate::bootstrap::generation_policy_repository(&self.runtime.store, actor),
 			&tenant,
 		)
@@ -51,6 +59,7 @@ impl GenerationRequests {
 	}
 	pub async fn assign(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(tenant, id): (String, Uuid),
 		input: AssignInput,
@@ -65,8 +74,7 @@ impl GenerationRequests {
 		if let Some(selection) = &input.task_model {
 			// The person may delegate this Task, so they may also pick the model
 			// of a Task that has none; a Task's existing model stays.
-			let mut access = Access::begin(&f.store, &identity).await?;
-			let result = async {
+			Access::scoped(outside, &f.store, &identity, async |access| {
 				let task =
 					crate::apps::workspaces::models::Task::read_many_in(&mut **access.tx, &[id])
 						.await?
@@ -75,19 +83,15 @@ impl GenerationRequests {
 				let resource = access.task_resource(&task).await?;
 				access.require(&resource, "task.delegate").await?;
 				if task.task_model.is_none() {
-					crate::authorization::execution::set_task_model(
-						&mut access,
-						id,
-						Some(selection),
-					)
-					.await?;
+					crate::authorization::execution::set_task_model(access, id, Some(selection))
+						.await?;
 				}
 				Ok(())
-			}
-			.await;
-			access.finish(result).await?;
+			})
+			.await?;
 		}
 		crate::apps::execution::generation::assign(
+			outside,
 			&f,
 			&identity,
 			id,
@@ -96,8 +100,14 @@ impl GenerationRequests {
 		)
 		.await
 	}
-	pub async fn requests(&self, actor: Actor, tenant: String) -> Result<Vec<Request>> {
+	pub async fn requests(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		tenant: String,
+	) -> Result<Vec<Request>> {
 		aidash_application::generation::reads::list(
+			outside,
 			&crate::bootstrap::generation_read_repository(&self.runtime.store, actor),
 			&tenant,
 		)
@@ -106,11 +116,13 @@ impl GenerationRequests {
 	}
 	pub async fn control(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(tenant, id): (String, Uuid),
 		input: crate::generation::lifecycle::Control,
 	) -> Result<Request> {
 		aidash_application::generation::lifecycle::control(
+			outside,
 			&crate::bootstrap::generation_control_repository(&self.runtime, actor),
 			&tenant,
 			id,
@@ -121,10 +133,12 @@ impl GenerationRequests {
 	}
 	pub async fn history(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(tenant, id): (String, Uuid),
 	) -> Result<Vec<crate::generation::lifecycle::History>> {
 		aidash_application::generation::reads::history(
+			outside,
 			&crate::bootstrap::generation_read_repository(&self.runtime.store, actor),
 			&tenant,
 			id,
@@ -132,8 +146,14 @@ impl GenerationRequests {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn usage(&self, actor: Actor, (tenant, id): (String, Uuid)) -> Result<Usage> {
+	pub async fn usage(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		(tenant, id): (String, Uuid),
+	) -> Result<Usage> {
 		aidash_application::generation::reads::usage(
+			outside,
 			&crate::bootstrap::generation_read_repository(&self.runtime.store, actor),
 			&tenant,
 			id,
@@ -141,8 +161,14 @@ impl GenerationRequests {
 		.await
 		.map_err(Into::into)
 	}
-	pub async fn spec(&self, actor: Actor, (tenant, id): (String, Uuid)) -> Result<Spec> {
+	pub async fn spec(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		(tenant, id): (String, Uuid),
+	) -> Result<Spec> {
 		aidash_application::generation::reads::specification(
+			outside,
 			&crate::bootstrap::generation_read_repository(&self.runtime.store, actor),
 			&tenant,
 			id,

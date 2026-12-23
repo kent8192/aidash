@@ -31,11 +31,15 @@ pub(super) fn remote_plugins(draft: &Draft) -> Option<AgentBindings> {
 /// its locks before listing. The answers
 /// are pinned only after authority and the draft revision are checked again. The listing's sessions
 /// end before this returns.
-pub(super) async fn list(sessions: &Arc<dyn PluginSessions>, agent: &AgentBindings) -> Listings {
+pub(super) async fn list(
+	outside: &mut crate::OutsideTx,
+	sessions: &Arc<dyn PluginSessions>,
+	agent: &AgentBindings,
+) -> Listings {
 	// Listing uses a temporary key; it never creates a retained execution session.
 	let listing = Uuid::new_v4();
-	let listed = list_servers(sessions.as_ref(), listing, agent).await;
-	sessions.close(listing).await;
+	let listed = list_servers(outside, sessions, listing, agent).await;
+	sessions.close(outside, listing).await;
 	listed
 }
 

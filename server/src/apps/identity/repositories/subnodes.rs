@@ -1,6 +1,7 @@
 //! Run-scoped Subnode creation under the caller's retained authority.
 use crate::{
 	apps::{execution::models::subnodes::SubnodeRecord, identity::services::access::Access},
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 	federation::Federation,
 };
 use aidash_application::{
@@ -20,8 +21,7 @@ use chrono::Utc;
 use reinhardt::{
 	db::orm::{Model, execution::convert_values},
 	query::{
-		Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder,
+		Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	},
 };
 use serde_json::{Value, json};
@@ -188,6 +188,16 @@ pub(crate) struct Creation<'a> {
 	pub card_thread_id: Option<Uuid>,
 	pub creator_authority: Allowance,
 	pub members: BTreeMap<String, Allowance>,
+	/// The call as written, when `latest` was resolved to exact versions. It
+	/// identifies a retry, which may resolve to a newer version.
+	pub requested: Option<&'a Create>,
+}
+impl Creation<'_> {
+	fn fingerprint(&self, input: &Create) -> aidash_application::Result<String> {
+		Ok(crate::registry::digest(&serde_json::to_value(
+			self.requested.unwrap_or(input),
+		)?))
+	}
 }
 #[async_trait]
 impl AuthorizationLease for Creation<'_> {
@@ -222,21 +232,23 @@ impl CreateScope for Creation<'_> {
 		input: &Create,
 	) -> Result<Option<Subnode>> {
 		// Lock the creator first, fencing terminal transition and parallel creates.
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		let row = self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+			.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		let row = lock_order::query_optional(
+			self.access.tx.native_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run.id)],
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.ok_or(aidash_application::Error::Forbidden)?;
+		let row = reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner());
 		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden)?;
 		let control: String = row.get("control").ok_or(crate::Error::Forbidden)?;
 		if matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
@@ -245,7 +257,7 @@ impl CreateScope for Creation<'_> {
 				"creating Run has ended".into(),
 			));
 		}
-		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
+		let fingerprint = self.fingerprint(input)?;
 		let tenant = self.access.identity.tenant.clone();
 		let row = SubnodeRecord::by_key(self.access.tx.native_mut(), &tenant, run.id, key).await?;
 		match row {
@@ -354,7 +366,7 @@ impl CreateScope for Creation<'_> {
 			ended_at: None,
 			ended_reason: None,
 		};
-		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
+		let fingerprint = self.fingerprint(input)?;
 		SubnodeRecord::insert_active(self.access.tx.native_mut(), &value, key, &fingerprint)
 			.await?;
 		self.access.tx.remember_subnode(run.id, thread_id);
@@ -422,28 +434,31 @@ async fn lock_pair(
 		.and_where(Expr::col("id").eq(Expr::value(id.0)));
 	// Dispatch can already own Task Pod and event locks. A sweep also needs to
 	// reach other candidates while either record is unavailable (#1746, #1734).
-	if matches!(usage, PairUse::Queue) || crate::database::sweep::active() {
-		run.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait);
-		subnode
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait);
-	} else {
-		// lock-wait: foreground management serializes the creator through commit.
-		run.lock(LockType::NoKeyUpdate);
-		// lock-wait: after the creator, serialize foreground edits of this Subnode.
-		subnode.lock(LockType::Update);
-	}
-	let (sql, values) = run.build(PostgresQueryBuilder);
-	tx.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or(crate::Error::Forbidden)?;
-	let (sql, values) = subnode.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+	let behavior = (matches!(usage, PairUse::Queue) || crate::database::sweep::active())
+		.then_some(NonBlocking::Nowait);
+	lock_order::query_optional(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(creator)],
+		LockMode::NoKeyUpdate,
+		behavior,
+		run,
+		None,
+	)
+	.await?
+	.ok_or(crate::Error::Forbidden)?;
+	let Some(record) = lock_order::queries::query_optional_model::<SubnodeRecord>(
+		tx,
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(id.0)],
+		LockMode::Update,
+		behavior,
+		subnode,
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
-	let record: SubnodeRecord =
-		serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
 	if record.creator_run_id != creator {
 		return Err(crate::Error::Conflict(
 			"Subnode creator changed during acquisition".into(),
@@ -805,13 +820,14 @@ pub(crate) async fn usable_tool_bindings(
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
 						crate::Error::Forbidden
+						| crate::Error::ForbiddenBecause(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),
@@ -836,14 +852,22 @@ pub(crate) async fn require_admission(
 		return Err(crate::Error::Forbidden);
 	}
 	let tenant = access.identity.tenant.clone();
-	let rows = SubnodeRecord::objects()
-		.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
-		.filter(SubnodeRecord::field_thread_id().eq(task.thread_id))
-		.select_for_update()
-		.all_with_executor(access.tx.native_mut())
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let Some(subnode) = rows.into_iter().next() else {
+	let mut subnode_query = Query::select();
+	subnode_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+		.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)));
+	let Some(subnode) = lock_order::queries::query_optional_model::<SubnodeRecord>(
+		access.tx.native_mut(),
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(task.thread_id)],
+		LockMode::Update,
+		None,
+		subnode_query,
+	)
+	.await?
+	else {
 		return Ok(());
 	};
 	if subnode.state != "active" {
@@ -972,35 +996,34 @@ impl Management<'_> {
 		)
 		.await?;
 		// A replay can return the original Task. Never restart a terminal item.
-		if task.status == crate::domain::TaskStatus::Open {
-			let updated: crate::domain::Task = crate::database::query_as(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(
-						Alias::new("status"),
-						crate::domain::TaskStatus::Running.as_str(),
-					)
-					.value(Alias::new("owner"), creator.clone())
-					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-					.and_where(Expr::col("id").eq(Expr::value(task.id)))
-					.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-					.and_where(Expr::col("revision").eq(task.revision))
-					.and_where(Expr::col("status").eq("OPEN"))
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
+		let updated = if task.status == crate::domain::TaskStatus::Open {
+			let updated_row = lock_order::execute_update_returning_optional(
+				&mut **self.access.tx,
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				|update| {
+					update
+						.value(
+							Alias::new("status"),
+							crate::domain::TaskStatus::Running.as_str(),
+						)
+						.value(Alias::new("owner"), creator.clone())
+						.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+						.and_where(Expr::col("revision").eq(task.revision))
+						.and_where(Expr::col("status").eq("OPEN"))
+						.returning_all();
+				},
 			)
-			.fetch_one(&mut **self.access.tx)
-			.await?;
-			self.federation
-				.store
-				.event(
-					&mut self.access.tx,
-					Some(updated.thread_id),
-					"task.updated",
-					json!(updated),
-				)
-				.await?;
-		}
+			.await?
+			.ok_or_else(|| crate::Error::Conflict("Task changed".into()))?;
+			let updated: crate::domain::Task = crate::database::Record::decode(&updated_row)?;
+			Some(updated)
+		} else {
+			None
+		};
 		if let Some(source) = source_task {
 			crate::apps::execution::repositories::task_pods::record_layer_source(
 				self.access.tx.native_mut(),
@@ -1041,6 +1064,18 @@ impl Management<'_> {
 				)
 				.await?;
 		}
+		// Emit after run_inputs::publish so AdvisoryRunInput (2035) precedes Events (3490).
+		if let Some(updated) = updated {
+			self.federation
+				.store
+				.event(
+					&mut self.access.tx,
+					Some(updated.thread_id),
+					"task.updated",
+					json!(updated),
+				)
+				.await?;
+		}
 		Ok(task.id)
 	}
 
@@ -1071,6 +1106,67 @@ impl Management<'_> {
 			Some(parent_item_task),
 			Some(parent_item_task),
 			predecessor_layer_task,
+			None,
+		)
+		.await
+	}
+
+	/// Create and delegate a child External Agent Participant Task inside a Work Queue item.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_in_item_external(
+		&mut self,
+		subnode: &Subnode,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+		parent_item_task: Uuid,
+		predecessor_layer_task: Option<Uuid>,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			&seat.entry,
+			run,
+			key,
+			title,
+			request,
+			None,
+			None,
+			None,
+			Some(parent_item_task),
+			Some(parent_item_task),
+			predecessor_layer_task,
+			Some(seat),
+		)
+		.await
+	}
+
+	/// Create and delegate a standalone External Agent seat Task (ADR 0252 §1).
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn task_for_external(
+		&mut self,
+		subnode: &Subnode,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+		run: &RunMetadata,
+		key: &str,
+		title: &str,
+		request: &str,
+	) -> Result<(Uuid, EntityRef)> {
+		self.task_for_with_parent(
+			subnode,
+			&seat.entry,
+			run,
+			key,
+			title,
+			request,
+			None,
+			None,
+			None,
+			None,
+			None,
+			None,
+			Some(seat),
 		)
 		.await
 	}
@@ -1101,6 +1197,7 @@ impl Management<'_> {
 			None,
 			None,
 			None,
+			None,
 		)
 		.await
 	}
@@ -1120,6 +1217,7 @@ impl Management<'_> {
 		parent_id: Option<Uuid>,
 		work_queue_item_task_id: Option<Uuid>,
 		predecessor_layer_task: Option<Uuid>,
+		external_seat: Option<&aidash_domain::external_agent::ExternalAgentSnapshot>,
 	) -> Result<(Uuid, EntityRef)> {
 		use aidash_application::ports::authorization::worker_tasks::WorkerTaskScope;
 		if let Some(range) = journal_range {
@@ -1128,6 +1226,12 @@ impl Management<'_> {
 					"invalid journal range".into(),
 				));
 			}
+			crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+				&mut **self.access.tx.native_mut(),
+				run.id,
+				crate::database::lock_order::LockMode::Share,
+			)
+			.await?;
 			let count: i64 = crate::database::native::query_scalar(
 				&Query::select()
 					.expr(Expr::cust("COUNT(*)"))
@@ -1184,30 +1288,31 @@ impl Management<'_> {
 			)
 			.await?;
 		if run.agent_id == aidash_domain::tool::conductor::ID {
-			crate::authorization::execution::conductor::require_handoff_reads(
+			crate::authorization::execution::conductor::require_handoff_reads_for(
 				self.access,
 				run,
 				agent,
+				external_seat.is_some(),
 				&subnode.node,
 				&task,
 			)
 			.await?;
 		}
 		if let Some(range) = journal_range {
-			let (sql, values) = Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("journal_range"),
-					Expr::value(serde_json::to_value(range)?),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.build(PostgresQueryBuilder);
-			self.access
-				.tx
-				.as_mut()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
+			let range_value = serde_json::to_value(range)?;
+			lock_order::execute_update_for_mode(
+				self.access.tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(Alias::new("journal_range"), Expr::value(range_value))
+						.and_where(Expr::col("id").eq(Expr::value(task.id)));
+				},
+			)
+			.await?;
 			crate::apps::identity::services::run_inputs::record_run_read(
 				self.access.tx.as_mut(),
 				run.id,
@@ -1217,21 +1322,24 @@ impl Management<'_> {
 			.await?;
 		}
 		if let Some(item_task_id) = work_queue_item_task_id {
-			let (sql, values) = Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("work_queue_item_task_id"),
-					Expr::value(item_task_id),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
-				.build(PostgresQueryBuilder);
-			self.access
-				.tx
-				.as_mut()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
+			let tenant = self.access.identity.tenant.clone();
+			lock_order::execute_update_for_mode(
+				self.access.tx.as_mut(),
+				LockResource::Tasks,
+				vec![LockKey::Uuid(task.id)],
+				LockMode::Update,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("work_queue_item_task_id"),
+							Expr::value(item_task_id),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant)));
+				},
+			)
+			.await?;
 		}
 		if let Some(predecessor) = predecessor_layer_task {
 			crate::apps::execution::repositories::task_pods::hand_over(
@@ -1265,16 +1373,26 @@ impl Management<'_> {
 		let assigned_agent = agent.clone();
 		if let Some(existing) = scope.execution_grant(task.id).await? {
 			let mut chain = scope.subjects().to_vec();
-			chain.push(aidash_domain::agent_subject(
-				&subnode.node,
-				&agent.id,
-				&agent.version,
-			));
+			if external_seat.is_none() {
+				chain.push(aidash_domain::agent_subject(
+					&subnode.node,
+					&agent.id,
+					&agent.version,
+				));
+			}
 			if existing.subject_chain != chain || existing.credential_id != identity.credential_id {
 				return Err(aidash_application::Error::Refused(
 					"the task was already delegated under a different authority".into(),
 				));
 			}
+		} else if let Some(seat) = external_seat {
+			crate::apps::identity::services::execution::delegate_external_in(
+				self.federation,
+				self.access,
+				task.id,
+				seat,
+			)
+			.await?;
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}

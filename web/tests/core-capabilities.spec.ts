@@ -71,7 +71,11 @@ async function core(page: Page) {
           version: "1.0.0",
           kind: "agent",
           name: { en: "Researcher" },
-          config: { schema_version: 1, bindings: [], remove_default: [] },
+          config: {
+            schema_version: 1,
+            bindings: [],
+            remove_default: ["workspace_message"],
+          },
         },
         {
           id: "skill-source",
@@ -222,12 +226,12 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   );
   await expect(config.getByLabel("Registering Node")).not.toBeEditable();
   await expect(
-    config.getByText("workspace_read and human_request are always included.", {
+    config.getByText("thread_read and human_request are always included.", {
       exact: false,
     }),
   ).toBeVisible();
   await expect(
-    config.getByRole("checkbox", { name: "workspace_read", exact: true }),
+    config.getByRole("checkbox", { name: "thread_read", exact: true }),
   ).toHaveCount(0);
   await expect(
     config.getByRole("checkbox", { name: "human_request", exact: true }),
@@ -264,6 +268,10 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   await config
     .getByLabel("Member IDs (empty selects all)")
     .fill("shell_exec, shell_poll, shell_cancel");
+  // Saved before the Workspace tools became Thread tools (#1008).
+  await expect(
+    config.getByRole("checkbox", { name: "thread_message", exact: true }),
+  ).not.toBeChecked();
   await config
     .getByRole("checkbox", { name: "task_delegate", exact: true })
     .uncheck();
@@ -277,7 +285,7 @@ test("Binding setup saves explicit Sources and Host packages in a new immutable 
   expect(saved).toMatchObject({
     source_version: "1.0.0",
     new_version: "1.1.0",
-    remove_default: ["task_delegate"],
+    remove_default: ["thread_message", "task_delegate"],
     bindings: [
       {
         kind: "source",
@@ -334,6 +342,8 @@ test("failed-extraction originals stay private and downloadable", async ({
   const { errors } = await core(page);
   const writes: { method: string; path: string; body: unknown }[] = [];
   let uploaded = false;
+  // The Runner lost the first extraction, so the second attempt is shown first.
+  let lost = true;
   const upload = "11111111-1111-4111-8111-111111111111";
   // The file goes in resumable parts (tus 1.0, ADR 0168).
   await page.route("**/api/uploads**", (route) => {
@@ -393,9 +403,14 @@ test("failed-extraction originals stay private and downloadable", async ({
               {
                 reference_id: "uploaded-original",
                 revision: 2,
-                state: "ready",
                 name: "broken.pdf",
-                extraction_state: "malformed",
+                ...(lost
+                  ? {
+                      state: "extracting",
+                      extraction_state: "runtime_lost",
+                      extraction_attempt: 2,
+                    }
+                  : { state: "ready", extraction_state: "malformed" }),
                 digest: "b".repeat(64),
               },
             ]
@@ -412,6 +427,10 @@ test("failed-extraction originals stay private and downloadable", async ({
       mimeType: "application/pdf",
       buffer: Buffer.from("%PDF-broken"),
     });
+  await expect(
+    page.getByText("Reading the document again (2/3)", { exact: true }),
+  ).toBeVisible();
+  lost = false;
   await expect(
     page.getByText("ready · malformed", { exact: true }),
   ).toBeVisible();
@@ -1139,5 +1158,39 @@ test("a generated image uses its Run and command download endpoint", async ({
     "/api/executions/run-0/core-operations/display-operation/files/display-one/download",
     "/api/executions/run-0/core-operations/display-operation/files/display-one/download",
   ]);
+  expect(errors).toEqual([]);
+});
+
+test("an App API approval link opens the eligible approver's queue at the requested card", async ({
+  page,
+}) => {
+  const { errors } = await core(page);
+  await page.route("**/api/capabilities/approvals**", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          toolApproval("another"),
+          toolApproval("requested", {
+            call: {
+              id: "call-1",
+              name: "lookup_account",
+              arguments: { id: "linked approval" },
+            },
+          }),
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.goto("/trust?approval=requested");
+  const queue = page.getByRole("region", { name: "Approvals awaiting you" });
+  await expect(queue.getByRole("article").first()).toContainText(
+    "linked approval",
+  );
+  await page.keyboard.press("Escape");
+  await expect(queue).toBeHidden();
+  await page.goto("/trust?approval=not-eligible");
+  await expect(page.getByRole("button", { name: /Decisions/ })).toBeVisible();
+  await expect(queue).toBeHidden();
   expect(errors).toEqual([]);
 });

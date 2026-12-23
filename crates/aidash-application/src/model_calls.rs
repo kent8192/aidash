@@ -12,6 +12,7 @@ use aidash_domain::{
 pub struct PlanRetry {
 	until: Option<std::time::Instant>,
 	request: Option<Box<ModelRequest>>,
+	permit: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl PlanRetry {
@@ -30,20 +31,41 @@ impl PlanRetry {
 		}
 	}
 
+	/// Keep what [`crate::ports::ModelProvider::admit`] was granted until the
+	/// call takes it. Dropping it unused must give the grant back.
+	pub fn hold_permit<T: Send + 'static>(&mut self, permit: T) {
+		self.permit = Some(Box::new(permit));
+	}
+
+	/// The grant of [`Self::hold_permit`], for the one call it admits.
+	pub fn take_permit<T: 'static>(&mut self) -> Option<T> {
+		self.permit
+			.take()
+			.and_then(|permit| permit.downcast().ok())
+			.map(|permit| *permit)
+	}
+
 	pub fn take(&mut self) -> Option<ModelRequest> {
 		self.request.take().map(|request| *request)
 	}
 
 	/// Direct adapter probes have no Usage Record to settle between sends.
 	pub async fn unmetered(
+		outside: &mut crate::OutsideTx,
 		provider: &dyn crate::ports::ModelProvider,
 		request: ModelRequest,
 		progress: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
 		let mut plan = Self::default();
-		let result = provider.infer_attempt(request, progress, &mut plan).await;
+		let result = provider
+			.infer_attempt(outside, request, progress, &mut plan)
+			.await;
 		match plan.take() {
-			Some(request) => provider.infer_attempt(request, progress, &mut plan).await,
+			Some(request) => {
+				provider
+					.infer_attempt(outside, request, progress, &mut plan)
+					.await
+			}
 			None => result,
 		}
 	}
@@ -75,9 +97,12 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 		}
 		Err(
 			Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Unauthorized
 			| Error::Refused(_)
 			| Error::ProviderRejected { .. }
+			| Error::ProviderInputTooLarge { .. }
+			| Error::BrokerRequestBodyTooLarge
 			| Error::Context(Failure::Refused)
 			| Error::TerminalResponse(Failure::Refused, _),
 		) => Outcome::Refused,
@@ -90,6 +115,9 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 		Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 		Err(error) => match error.terminal_usage() {
 			Some(response) => UsageOutcome::Completed(response.reported.clone()),
+			None if let Some(class) = error.input_rejection() => UsageOutcome::Rejected {
+				class: class.label().into(),
+			},
 			None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
 			None if outcome(result) == Outcome::Refused => UsageOutcome::Rejected {
 				class: "provider_refused".into(),
@@ -109,6 +137,8 @@ mod tests {
 
 		let now = chrono::Utc::now();
 		let wait = DependencyWait {
+			outage_id: None,
+			probes: true,
 			service: "Provider".into(),
 			reason: "plan_allowance".into(),
 			asked: None,

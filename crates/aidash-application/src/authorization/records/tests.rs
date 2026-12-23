@@ -670,9 +670,27 @@ async fn attachment_record_requires_current_message_visibility(mut scope: Scope)
 	assert_eq!(output["message_id"], json!(message_id));
 	assert_eq!(scope.tracked.last().unwrap().messages[0].id, message_id);
 	assert!(output["attachment"].get("content").is_none());
+	// The check of the host follows the same policy and tracks no read.
+	let tracked = scope.tracked.len();
+	let thread = Uuid::from_u128(1);
+	let readable = readable_attachment(&mut scope, thread, id).await.unwrap();
+	assert_eq!(readable.unwrap().attachment.id, id);
+	let missing = readable_attachment(&mut scope, thread, Uuid::from_u128(98)).await;
+	assert!(missing.unwrap().is_none());
+	scope.ledger = Some(aidash_domain::provenance::Ledger::default());
+	assert!(matches!(
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	scope.ledger = None;
 	scope.visible = false;
 	assert!(matches!(
-		record(&mut scope, Uuid::from_u128(1), "attachment", id).await,
+		readable_attachment(&mut scope, thread, id).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.tracked.len(), tracked);
+	assert!(matches!(
+		record(&mut scope, thread, "attachment", id).await,
 		Err(Error::Forbidden)
 	));
 }

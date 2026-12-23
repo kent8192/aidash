@@ -4,7 +4,12 @@ import { Hint } from "../components/patterns";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import type { Submit } from "../forms";
-import { taskGoal, taskGoalChange } from "../generated/aidash";
+import {
+  taskCallAcknowledge,
+  taskGoal,
+  taskGoalChange,
+} from "../generated/aidash";
+import type { TaskUnrecordedCall } from "../generated/models";
 import type { Task } from "../types";
 import { Badge, Field, Panel, useI18n } from "../ui";
 
@@ -27,15 +32,28 @@ export function TaskGoal({
     retry: false,
   });
   const detail = history.data;
-  const last = detail?.verdicts.at(-1);
+  const stopped = task.status === "FAILED" ? detail?.stopped : null;
+  const sameGoal = stopped?.retry_class === "same_goal_eligible";
   const resume =
-    task.status === "FAILED" &&
-    (task.outcome === "could_not" || last?.judgment.verdict === "impossible");
+    sameGoal || stopped?.retry_class === "requires_goal_or_plan_change";
   const canEdit =
     editable &&
     (resume ||
       !["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"].includes(task.status));
   const goal = detail ? detail.goal : task.goal;
+  const change = (next: string | null) =>
+    submit(() =>
+      taskGoalChange(task.id, {
+        goal: next,
+        expected_revision: task.revision,
+        resume,
+      }),
+    ).then((saved) => {
+      if (saved) {
+        setDraft(null);
+        void history.refetch();
+      }
+    });
   return (
     <Panel title={t("taskGoal")}>
       <div className="grid gap-3">
@@ -66,28 +84,57 @@ export function TaskGoal({
               : "Could not load Goal history."}
           </p>
         )}
+        {stopped && stopped.unrecorded_calls.length > 0 && (
+          <section className="grid gap-2 text-sm">
+            <Hint>
+              {ja
+                ? "結果を記録できなかったツールです。一部だけ実行された可能性があります。すべて確認すると再開できるようになります。"
+                : "Aidash could not record the result of these tool calls, so each may have partly happened. Check all of them before resuming."}
+            </Hint>
+            <ul
+              aria-label={
+                ja ? "結果を記録できなかったツール" : "Unrecorded tool calls"
+              }
+              className="grid divide-y divide-border"
+            >
+              {stopped.unrecorded_calls.map((call) => (
+                <UnrecordedCall
+                  key={call.invocation_id}
+                  call={call}
+                  editable={editable}
+                  acknowledge={(note) =>
+                    submit(() =>
+                      taskCallAcknowledge(task.id, call.invocation_id, {
+                        settlement_id: stopped.settlement_id,
+                        note,
+                      }),
+                    ).then((saved) => {
+                      if (saved) void history.refetch();
+                    })
+                  }
+                />
+              ))}
+            </ul>
+          </section>
+        )}
         {canEdit && draft === null && (
-          <Button variant="outline" onClick={() => setDraft(goal ?? "")}>
-            {ja ? "ゴールを編集" : "Edit Goal"}
-          </Button>
+          <div className="flex gap-2">
+            {sameGoal && (
+              <Button onClick={() => void change(goal ?? null)}>
+                {ja ? "同じゴールで再開" : "Resume with the same Goal"}
+              </Button>
+            )}
+            <Button variant="outline" onClick={() => setDraft(goal ?? "")}>
+              {ja ? "ゴールを編集" : "Edit Goal"}
+            </Button>
+          </div>
         )}
         {canEdit && draft !== null && (
           <form
             className="grid gap-2"
             onSubmit={(event) => {
               event.preventDefault();
-              void submit(() =>
-                taskGoalChange(task.id, {
-                  goal: draft.trim() || null,
-                  expected_revision: task.revision,
-                  resume,
-                }),
-              ).then((saved) => {
-                if (saved) {
-                  setDraft(null);
-                  void history.refetch();
-                }
-              });
+              void change(draft.trim() || null);
             }}
           >
             <Hint>{t("taskGoalCommands")}</Hint>
@@ -179,5 +226,70 @@ export function TaskGoal({
         )}
       </div>
     </Panel>
+  );
+}
+
+function UnrecordedCall({
+  call,
+  editable,
+  acknowledge,
+}: {
+  call: TaskUnrecordedCall;
+  editable: boolean;
+  acknowledge: (note: string) => Promise<void>;
+}) {
+  const { locale } = useI18n();
+  const ja = locale === "ja-JP";
+  const [note, setNote] = useState("");
+  const given = call.acknowledgement;
+  return (
+    <li className="grid gap-2 py-2">
+      <p className="font-medium">{call.tool}</p>
+      {given ? (
+        <>
+          <p className="text-xs text-faint">
+            {ja ? "確認済み" : "Checked"} · {given.acknowledged_by} ·{" "}
+            <time dateTime={given.acknowledged_at}>
+              {new Date(given.acknowledged_at).toLocaleString(locale)}
+            </time>
+          </p>
+          <p className="whitespace-pre-wrap">{given.note}</p>
+        </>
+      ) : (
+        editable && (
+          <form
+            className="grid gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void acknowledge(note.trim());
+            }}
+          >
+            <Field
+              label={
+                ja
+                  ? `${call.tool} を確認した結果`
+                  : `What you found for ${call.tool}`
+              }
+            >
+              <Textarea
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+                maxLength={2000}
+                required
+                rows={2}
+              />
+            </Field>
+            <Button
+              type="submit"
+              variant="outline"
+              className="justify-self-start"
+              disabled={!note.trim()}
+            >
+              {ja ? "確認済みにする" : "Mark as checked"}
+            </Button>
+          </form>
+        )
+      )}
+    </li>
   );
 }

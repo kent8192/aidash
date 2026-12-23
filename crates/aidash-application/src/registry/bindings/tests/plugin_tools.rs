@@ -15,12 +15,20 @@ async fn pinned_run() -> (Run, Arc<FakeSessions>) {
 	let sessions = Arc::new(FakeSessions::default());
 	sessions.script("docs", Listed::Tools(vec![listed_tool("search")]));
 	let mut run = run_of(saved);
+	let dyn_sessions: Arc<dyn PluginSessions> = sessions.clone();
 	run.context.plugin_tools = Some(
-		pin_for_run(
-			sessions.as_ref(),
-			run.id,
-			run.context.binding_snapshot.as_deref().unwrap(),
-		)
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				pin_for_run(
+					outside,
+					&dyn_sessions,
+					run.id,
+					run.context.binding_snapshot.as_deref().unwrap(),
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap(),
 	);
