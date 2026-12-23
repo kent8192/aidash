@@ -1,6 +1,6 @@
 //! Current authority evaluation and immutable resource attributes are shared across all entry points.
 use crate::{Result, ports::authorization::lease::AuthorizationLease};
-use aidash_domain::policy::{Evaluation, Resource};
+use aidash_domain::policy::{Decision, Evaluation, Resource};
 use serde_json::Value;
 pub fn resource(
 	tenant: &str,
@@ -28,8 +28,20 @@ pub async fn decide(
 	resource: &Resource,
 	action: &str,
 ) -> Result<bool> {
-	let mut records = vec![];
-	let mut allowed = true;
+	let records = evaluate(scope, resource, action);
+	scope.record(&records).await?;
+	Ok(records.iter().all(|(_, decision)| decision.allowed))
+}
+
+/// Evaluate the full subject chain for a compound check. The caller records
+/// the results with the audit semantics of the operation that uses them.
+#[must_use]
+pub fn evaluate(
+	scope: &dyn AuthorizationLease,
+	resource: &Resource,
+	action: &str,
+) -> Vec<(Evaluation, Decision)> {
+	let mut records = Vec::with_capacity(scope.subjects().len());
 	for subject in scope.subjects() {
 		let input = Evaluation {
 			subject: subject.clone(),
@@ -39,11 +51,9 @@ pub async fn decide(
 		};
 		let mut decision = scope.snapshot().bundle.evaluate(&input);
 		decision.revision = scope.snapshot().revision;
-		allowed &= decision.allowed;
 		records.push((input, decision));
 	}
-	scope.record(&records).await?;
-	Ok(allowed)
+	records
 }
 #[cfg(test)]
 mod tests;

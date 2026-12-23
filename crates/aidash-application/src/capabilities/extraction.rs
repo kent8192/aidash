@@ -15,9 +15,10 @@
 //! it holds a whole text.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
 pub use aidash_domain::capabilities::extraction as rules;
+use aidash_runner_protocol::isolated::*;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rules::{Bookmark, CountSummary, OperationRequest, OutputFile, RenderSummary, Summary};
+use rules::{Bookmark, CountSummary, OutputFile, RenderSummary, Summary};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -113,18 +114,20 @@ async fn fetch_part(
 	file: &OutputFile,
 	offset: u64,
 ) -> Result<Vec<u8>> {
+	let name = &file.path;
 	let part = transfer
 		.request(
 			"GET",
-			&format!(
-				"/v1/operations/{operation}/files/{}?offset={offset}",
-				file.object_id
-			),
+			&format!("{JOBS}/{operation}/files/{name}?offset={offset}"),
 			None,
 		)
 		.await?;
+	let part: DocumentChunk = serde_json::from_value(part)?;
+	if part.offset != offset || part.size != file.size || part.digest != file.digest {
+		return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));
+	}
 	let bytes = STANDARD
-		.decode(part["data"].as_str().ok_or(Error::Forbidden)?)
+		.decode(part.data)
 		.map_err(|_| Error::Invalid("EXTRACTION_RESULT".into()))?;
 	if bytes.is_empty() || offset + bytes.len() as u64 > file.size {
 		return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));
@@ -205,6 +208,7 @@ fn finished(observed: &Value) -> Option<(Summary, Option<OutputFile>)> {
 /// A one-shot operation's Runner requests, charged to its Tenant, its original
 /// and the sink its output goes to.
 struct Transport<'a> {
+	outside: &'a mut crate::OutsideTx,
 	transport: &'a dyn RunnerTransport,
 	tenant: &'a str,
 	source: &'a mut dyn OriginalSource,
@@ -213,6 +217,7 @@ struct Transport<'a> {
 
 /// A Runner request charged to `tenant`.
 async fn send(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	tenant: &str,
 	method: &str,
@@ -221,12 +226,14 @@ async fn send(
 ) -> Result<Value> {
 	let mut body = body;
 	if method == "POST"
-		&& path == "/v1/operations"
+		&& path == JOBS
 		&& let Some(input) = &mut body
 	{
 		input["usage_tenant"] = json!(tenant);
 	}
-	transport.request(method, path, body.as_ref()).await
+	transport
+		.request(outside, method, path, body.as_ref())
+		.await
 }
 
 fn no_sink() -> Error {
@@ -236,7 +243,15 @@ fn no_sink() -> Error {
 #[async_trait]
 impl OutputTransfer for Transport<'_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		send(self.transport, self.tenant, method, path, body).await
+		send(
+			self.outside,
+			self.transport,
+			self.tenant,
+			method,
+			path,
+			body,
+		)
+		.await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
 		self.sink.as_mut().ok_or_else(no_sink)?.begin(size).await
@@ -263,63 +278,130 @@ fn terminal(observed: &Value) -> bool {
 	) && observed["termination_confirmed"] == true
 }
 
-/// Run one operation to its end and return what the Runner observed. The
-/// caller fetches outputs before [`acknowledge`] releases them. An operation
-/// this gives up on after creating it is cancelled and, once it ends,
-/// acknowledged, so the Runner does not keep its record and files.
+pub(super) fn path(id: Uuid) -> String {
+	format!("{JOBS}/{id}")
+}
+pub(super) const JOBS: &str = "/v2/document-jobs";
+pub(super) fn positive(n: u64) -> Result<std::num::NonZeroU32> {
+	u32::try_from(n)
+		.ok()
+		.and_then(std::num::NonZeroU32::new)
+		.ok_or_else(|| Error::Invalid("DOCUMENT_LIMIT".into()))
+}
+pub(super) fn extract(seconds: u64) -> Result<DocumentOperation> {
+	Ok(DocumentOperation::Extract {
+		mode: ExtractMode::Budget(positive(
+			seconds.saturating_sub(rules::BUDGET_MARGIN_SECONDS).max(1),
+		)?),
+	})
+}
+pub(super) async fn manifest(
+	port: &mut dyn OneShotPort,
+	original: &Original,
+	operation_id: Uuid,
+	operation: DocumentOperation,
+	seconds: u64,
+) -> Result<DocumentJob> {
+	let limits = port
+		.request("GET", "/v2/document-jobs/limits", None)
+		.await?;
+	Ok(DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id,
+		operation,
+		seconds: positive(seconds)?,
+		// The authorized transport supplies the billing tenant on each send.
+		usage_tenant: String::new(),
+		chunk: None,
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: original.size,
+			digest: original.digest.clone(),
+		},
+		output_bytes: positive(limits["output_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
+		disk_bytes: positive(limits["disk_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
+		release_on_ack: false,
+	})
+}
+/// The cancel body for a persisted Reference intent: its exact job and the
+/// Runner instance it was committed to. An absent operation then settles as
+/// a cancelled outcome the Runner keeps, never as an untyped 404.
+pub(super) fn cancel_body(data: &Value) -> Result<Value> {
+	Ok(json!(CancelDocumentJob {
+		instance: serde_json::from_value(data["instance"].clone())?,
+		job: serde_json::from_value(data["document_job"].clone())?,
+	}))
+}
+pub(super) fn verify(op: Uuid, reply: Value) -> Result<Value> {
+	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
+	if receipt.operation_id != op
+		|| receipt.profile != IsolatedProfile::Document
+		|| receipt.acknowledged
+		|| (terminal(&reply) && receipt.result_digest.is_none())
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok(reply)
+}
+pub(super) async fn upload(port: &mut dyn OneShotPort, mut job: DocumentJob) -> Result<Value> {
+	let mut offset = 0;
+	loop {
+		let bytes = if job.input.size == 0 {
+			vec![]
+		} else {
+			port.read_part(offset).await?
+		};
+		let end = offset + bytes.len() as u64;
+		if end > job.input.size || (bytes.is_empty() && end < job.input.size) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		job.chunk = Some(InputChunk {
+			offset,
+			data: STANDARD.encode(bytes),
+		});
+		let observed = verify(
+			job.operation_id,
+			port.request("POST", JOBS, Some(json!(job))).await?,
+		)?;
+		if observed["status"] != "awaiting_files" {
+			return Ok(observed);
+		}
+		if end == job.input.size {
+			return Err(Error::Conflict("DOCUMENT_UPLOAD_INCOMPLETE".into()));
+		}
+		offset = end;
+	}
+}
 async fn run(
 	port: &mut dyn OneShotPort,
 	original: &Original,
-	request: &OperationRequest<'_>,
+	id: Uuid,
+	operation: DocumentOperation,
+	seconds: u64,
 ) -> Result<Value> {
-	let observed = port
-		.request("POST", "/v1/operations", Some(request.body()))
-		.await?;
-	let result = drive(port, original, request, observed).await;
+	let mut job = manifest(port, original, id, operation, seconds).await?;
+	// Nothing reads a one-shot job after its acknowledgement, so the Runner
+	// removes its record and files then, as the legacy one-shot request did.
+	job.release_on_ack = true;
+	let result = drive(port, job).await;
 	if result.is_err() {
-		abandon(port, request.operation, request.digest).await;
+		abandon(port, id).await
 	}
 	result
 }
-
-/// Stage the original, start the operation and wait for its end.
-async fn drive(
-	port: &mut dyn OneShotPort,
-	original: &Original,
-	request: &OperationRequest<'_>,
-	mut observed: Value,
-) -> Result<Value> {
-	let path = format!("/v1/operations/{}", request.operation);
-	if observed["status"] == "awaiting_files" {
-		let mut offset = 0_u64;
-		while offset < original.size {
-			let bytes = port.read_part(offset).await?;
-			if bytes.is_empty() {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			port.request(
-				"POST",
-				&format!("{path}/inputs/{}?offset={offset}", request.file),
-				Some(json!({"data":STANDARD.encode(&bytes)})),
-			)
-			.await?;
-			offset += bytes.len() as u64;
-		}
-		observed = port.request("POST", &format!("{path}/start"), None).await?;
-	}
+async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
+	let id = job.operation_id;
+	let seconds = u64::from(job.seconds.get());
+	let path = format!("{JOBS}/{id}");
+	let mut observed = upload(port, job).await?;
 	// The Runner stops the operation at its time. Past that, sandbox start-up
 	// and a margin for collecting output, an unsettled operation is not waited on.
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(
-			request.seconds + rules::BUDGET_MARGIN_SECONDS * 4 + rules::DOCUMENT_START_SECONDS,
+			seconds + rules::BUDGET_MARGIN_SECONDS * 4 + rules::DOCUMENT_START_SECONDS,
 		);
 	let mut pause = std::time::Duration::from_millis(250);
 	while !terminal(&observed) {
-		if observed["status"] == "absent" {
-			return Err(Error::Conflict(
-				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
-			));
-		}
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::Conflict(
 				"RUNTIME_UNAVAILABLE: the Runner did not settle the operation after its time"
@@ -328,7 +410,13 @@ async fn drive(
 		}
 		tokio::time::sleep(pause).await;
 		pause = (pause * 2).min(std::time::Duration::from_secs(2));
-		observed = port.request("GET", &path, None).await?;
+		let reply = port.request("GET", &path, None).await?;
+		if reply["status"] == "absent" {
+			return Err(Error::Conflict(
+				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
+			));
+		}
+		observed = verify(id, reply)?;
 	}
 	Ok(observed)
 }
@@ -336,17 +424,27 @@ async fn drive(
 /// Cancel an operation given up on and acknowledge it once it ends. The
 /// Runner acknowledges only an ended operation, so a short wait follows the
 /// cancel; one that has not ended by then stays for the Runner's own cleanup.
-async fn abandon(port: &mut dyn OutputTransfer, operation: Uuid, digest: &str) {
-	let path = format!("/v1/operations/{operation}");
+async fn abandon(port: &mut dyn OutputTransfer, operation: Uuid) {
+	let path = format!("{JOBS}/{operation}");
 	// A Runner that does not take the cancel is not asked again here.
-	let Ok(mut observed) = port.request("POST", &format!("{path}/cancel"), None).await else {
+	let Ok(mut observed) = port
+		.request("POST", &format!("{path}/cancel"), Some(json!({})))
+		.await
+	else {
 		tracing::warn!(%operation, "a one-shot Runner operation given up on could not be cancelled");
 		return;
 	};
 	let mut pause = std::time::Duration::from_millis(250);
 	for _ in 0..ABANDON_POLLS {
+		if observed["status"] == "absent" {
+			return;
+		}
 		if terminal(&observed) {
-			acknowledge(port, operation, digest).await;
+			if let Ok(reply) = verify(operation, observed)
+				&& let Some(proof) = reply["result_digest"].as_str()
+			{
+				acknowledge(port, operation, proof).await;
+			}
 			return;
 		}
 		tokio::time::sleep(pause).await;
@@ -374,53 +472,44 @@ fn ended_without_completing(observed: &Value) -> Error {
 	))
 }
 
-/// Release a terminal operation's record and files on the Runner.
+pub(super) fn proof(digest: &str) -> Value {
+	json!(DocumentAck {
+		result_digest: digest.into()
+	})
+}
 async fn acknowledge(port: &mut dyn OutputTransfer, operation: Uuid, digest: &str) {
-	if let Err(error) = port
+	let reply = port
 		.request(
 			"POST",
-			&format!("/v1/operations/{operation}/ack"),
-			Some(json!({"digest":digest})),
+			&format!("{JOBS}/{operation}/ack"),
+			Some(proof(digest)),
 		)
-		.await
-	{
-		tracing::warn!(%operation, %error, "a one-shot Runner operation stays unacknowledged");
-	}
-}
-
-/// A fresh operation, area and staged file identity for each attempt; the
-/// Runner removes the operation once its result was collected.
-fn one_shot_request<'a>(
-	original: &'a Original,
-	code: &'a str,
-	seconds: u64,
-	work_units: u64,
-	outputs: &'a [&'a str],
-	digest: &'a str,
-) -> OperationRequest<'a> {
-	OperationRequest {
-		operation: Uuid::new_v4(),
-		area: Uuid::new_v4(),
-		digest,
-		code,
-		seconds,
-		file: Uuid::new_v4(),
-		size: original.size,
-		file_digest: &original.digest,
-		outputs,
-		work_units,
-		release_on_ack: true,
+		.await;
+	if !matches!(reply,Ok(value) if value["acknowledged"]==true) {
+		tracing::warn!(%operation,"a one-shot Runner operation stays unacknowledged");
 	}
 }
 
 /// Count the pages, slides or sheets of `original` with a short operation,
 /// so the extraction can be given 30 s for each (#1168 decision 6).
 pub async fn count(port: &mut dyn OneShotPort, original: &Original) -> Result<Counted> {
-	let (code, seconds) = rules::count_command();
-	let digest = aidash_domain::registry::rules::digest(&json!(["count", original.digest]));
-	let request = one_shot_request(original, &code, seconds, 0, &[], &digest);
-	let observed = run(port, original, &request).await?;
-	acknowledge(port, request.operation, &digest).await;
+	let id = Uuid::new_v4();
+	let observed = run(
+		port,
+		original,
+		id,
+		DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		rules::document_seconds(0),
+	)
+	.await?;
+	acknowledge(
+		port,
+		id,
+		observed["result_digest"].as_str().ok_or(Error::Forbidden)?,
+	)
+	.await;
 	if observed["status"] != "completed" {
 		return Err(ended_without_completing(&observed));
 	}
@@ -475,11 +564,13 @@ impl Held {
 /// document could not be read settles with `extraction_failed`; an operation
 /// the Runner ended without completing is an error, tried again later.
 pub async fn extract_held(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 ) -> Result<Held> {
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,
@@ -489,35 +580,32 @@ pub async fn extract_held(
 		Counted::Units(units) => units,
 		Counted::Settled(state) => return Ok(Held::settled(state)),
 	};
-	let (code, seconds) = rules::extraction_command(units);
-	let digest = aidash_domain::registry::rules::digest(&json!([
-		"extract/once",
-		shot.tenant,
-		original.digest
-	]));
-	let outputs = [rules::EXTRACTION_OUTPUT, rules::OUTLINE_OUTPUT];
-	let request = one_shot_request(original, &code, seconds, units, &outputs, &digest);
-	let observed = run(&mut port, original, &request).await?;
+	let id = Uuid::new_v4();
+	let seconds = rules::document_seconds(units);
+	let observed = run(&mut port, original, id, extract(seconds)?, seconds).await?;
+	let digest = observed["result_digest"]
+		.as_str()
+		.ok_or(Error::Forbidden)?
+		.to_owned();
 	if observed["status"] != "completed" {
-		acknowledge(&mut port, request.operation, &digest).await;
+		acknowledge(&mut port, id, &digest).await;
 		return Err(ended_without_completing(&observed));
 	}
 	// A completed operation without a whole summary is the document's doing:
 	// the script prints one for every document it can read.
 	let Some((summary, text)) = finished(&observed) else {
-		acknowledge(&mut port, request.operation, &digest).await;
+		acknowledge(&mut port, id, &digest).await;
 		return Ok(Held::settled("extraction_failed".into()));
 	};
-	let (bookmarks, bookmarks_omitted) =
-		match bookmarks(&mut port, request.operation, &observed, &summary).await {
-			Ok(found) => found,
-			Err(error) => {
-				acknowledge(&mut port, request.operation, &digest).await;
-				return Err(error);
-			}
-		};
+	let (bookmarks, bookmarks_omitted) = match bookmarks(&mut port, id, &observed, &summary).await {
+		Ok(found) => found,
+		Err(error) => {
+			acknowledge(&mut port, id, &digest).await;
+			return Err(error);
+		}
+	};
 	Ok(Held {
-		operation: request.operation,
+		operation: id,
 		digest,
 		extracted: Extracted {
 			summary,
@@ -530,12 +618,18 @@ pub async fn extract_held(
 }
 
 /// Stream a held extraction's text into `sink`, part by part.
-pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputSink) -> Result<()> {
+pub async fn stream_text(
+	outside: &mut crate::OutsideTx,
+	shot: &OneShot<'_>,
+	held: &Held,
+	sink: &mut dyn OutputSink,
+) -> Result<()> {
 	let Some(file) = &held.text else {
 		return Ok(());
 	};
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -545,12 +639,13 @@ pub async fn stream_text(shot: &OneShot<'_>, held: &Held, sink: &mut dyn OutputS
 }
 
 /// Remove a held extraction from the Runner.
-pub async fn release(shot: &OneShot<'_>, held: &Held) {
+pub async fn release(outside: &mut crate::OutsideTx, shot: &OneShot<'_>, held: &Held) {
 	if held.operation.is_nil() {
 		return;
 	}
 	let mut empty = Empty;
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source: &mut empty,
@@ -572,14 +667,15 @@ impl OriginalSource for Empty {
 /// Reference Documents use this (#1168 decision 7); an extraction that fails
 /// is refused with `EXTRACTION_FAILED`.
 pub async fn extract_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
 	sink: &mut dyn OutputSink,
 ) -> Result<Extracted> {
-	let held = extract_held(shot, source, original).await?;
-	let streamed = stream_text(shot, &held, sink).await;
-	release(shot, &held).await;
+	let held = extract_held(outside, shot, source, original).await?;
+	let streamed = stream_text(outside, shot, &held, sink).await;
+	release(outside, shot, &held).await;
 	streamed?;
 	if held.extracted.summary.state == "extraction_failed" {
 		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
@@ -590,6 +686,7 @@ pub async fn extract_once(
 /// Read one document location on the Runner. Image requests stream the PNG
 /// into `sink`. Text-only requests return a bounded excerpt in the summary.
 pub async fn render_once(
+	outside: &mut crate::OutsideTx,
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
 	original: &Original,
@@ -601,40 +698,35 @@ pub async fn render_once(
 			"PAGE_OUT_OF_RANGE: pages are counted from 1".into(),
 		));
 	}
-	let code = rules::render_command(target);
-	let digest = aidash_domain::registry::rules::digest(&json!([
-		"render/once",
-		shot.tenant,
-		original.digest,
-		target
-	]));
-	let outputs: &[&str] = if target.text_only {
-		&[]
-	} else {
-		&[rules::PAGE_IMAGE_OUTPUT]
+	let id = Uuid::new_v4();
+	let operation = DocumentOperation::Render {
+		page: positive(u64::from(target.page))?,
+		options: serde_json::from_value(
+			json!({"visual":target.visual,"text_only":target.text_only}),
+		)?,
 	};
-	// One page: its 30 s and the start allowance.
-	let request = one_shot_request(
-		original,
-		&code,
-		rules::document_seconds(1),
-		1,
-		outputs,
-		&digest,
-	);
 	let mut port = Transport {
+		outside,
 		transport: shot.transport,
 		tenant: shot.tenant,
 		source,
 		sink: Some(sink),
 	};
-	let observed = run(&mut port, original, &request).await?;
+	let observed = run(
+		&mut port,
+		original,
+		id,
+		operation,
+		rules::document_seconds(1),
+	)
+	.await?;
+	let digest = observed["result_digest"].as_str().ok_or(Error::Forbidden)?;
 	let result = async {
 		if observed["status"] != "completed" {
-            if observed["deadline_expired"] == true {
+            let cause = &observed["error"];
+            if cause["code"] == "DEADLINE_EXPIRED" {
                 return Err(page_timeout());
             }
-            let cause = &observed["error"];
             let code = cause["code"].as_str().unwrap_or("UNKNOWN");
             let diagnostic = cause["message"].as_str().unwrap_or("No Runner diagnostic");
             let detail: String = format!("{code:.64}: {diagnostic:.512}").chars()
@@ -668,11 +760,11 @@ pub async fn render_once(
 		}
 		let file = rules::output_file(&observed, rules::PAGE_IMAGE_OUTPUT)
 			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
-		fetch_output(&mut port, request.operation, &file).await?;
+		fetch_output(&mut port, id, &file).await?;
 		Ok(summary)
 	}
 	.await;
-	acknowledge(&mut port, request.operation, &digest).await;
+	acknowledge(&mut port, id, digest).await;
 	result
 }
 

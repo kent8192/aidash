@@ -4,10 +4,36 @@ use crate::Result;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+/// A call of a tool that is not replay-safe whose change may have happened
+/// although Aidash never recorded its outcome (ADR 0106).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LostCall {
+	pub run: Uuid,
+	/// The call's idempotency key, which names it to a person.
+	pub key: String,
+	pub tool: String,
+	pub outcome: LostOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LostOutcome {
+	/// Only a person can say what happened.
+	Uncertain,
+	/// Closed to replay and reconciliation: a warning goes with the work.
+	Unrecorded,
+}
+
+const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
+
+/// Derive the stable immutable `invocation_id` for an invocation's primary key.
+pub(crate) fn invocation_id_for_key(key: &str) -> Uuid {
+	Uuid::new_v5(&INVOCATION_ID_NAMESPACE, key.as_bytes())
+}
 
 impl Invocation {
 	pub(crate) async fn complete(
@@ -56,16 +82,68 @@ impl Invocation {
 			.rows_affected
 			== 1)
 	}
+	/// The Run that made tool call `key`.
+	pub(crate) async fn run_of(
+		tx: &mut dyn TransactionExecutor,
+		key: &str,
+	) -> Result<Option<Uuid>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await
+	}
+	/// The Uncertain and Unrecorded Calls of `runs` whose tools are not
+	/// replay-safe, oldest first. A `STARTED` call is not one: a parked Run's call
+	/// either never left or is a wait of the host's own.
+	pub(crate) async fn without_outcome(
+		tx: &mut dyn TransactionExecutor,
+		runs: &[Uuid],
+	) -> Result<Vec<LostCall>> {
+		if runs.is_empty() {
+			return Ok(Vec::new());
+		}
+		let (sql, values) = Query::select()
+			.columns(["run_id", "idempotency_key", "tool", "status"].map(Alias::new))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("run_id").is_in(runs.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+			.and_where(Expr::col("replay_safe").eq(Expr::value(false)))
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.order_by(Alias::new("idempotency_key"), Order::Asc)
+			.build(PostgresQueryBuilder);
+		tx.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| {
+				let row = QueryRow::from_backend_row(row).data;
+				Ok(LostCall {
+					run: serde_json::from_value(row["run_id"].clone())?,
+					key: serde_json::from_value(row["idempotency_key"].clone())?,
+					tool: serde_json::from_value(row["tool"].clone())?,
+					outcome: if row["status"] == "UNCERTAIN" {
+						LostOutcome::Uncertain
+					} else {
+						LostOutcome::Unrecorded
+					},
+				})
+			})
+			.collect()
+	}
 	/// Ends the `STARTED` calls of a Run that will never come back to them as Unrecorded
 	/// Calls (#1195): the Run ended, or `moved_on` past them to think again. Only a Run that
 	/// re-enters a call turns its row `UNCERTAIN`, so nothing else would ever settle these.
-	/// A call that is not replay-safe may have partly happened; the Run's error says so.
-	/// Returns the error the Run now carries when it changed.
+	/// A call that is not replay-safe may have partly happened; the Run's causes list it
+	/// beside its wait and its end (#1848). Returns the calls it listed.
 	pub(crate) async fn close_unrecorded(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		moved_on: bool,
-	) -> Result<Option<String>> {
+	) -> Result<Vec<aidash_domain::run_state::UnrecordedCall>> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
 			.value_expr(Alias::new("status"), Expr::value("UNRECORDED"))
@@ -73,44 +151,46 @@ impl Invocation {
 			.value(Alias::new("uncertain_reason"), Option::<String>::None)
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
-			.returning([Alias::new("tool"), Alias::new("replay_safe")])
+			.returning([
+				Alias::new("idempotency_key"),
+				Alias::new("tool"),
+				Alias::new("replay_safe"),
+			])
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-		let mut notes = Vec::new();
+		let mut calls = Vec::new();
 		for row in rows {
 			let row = QueryRow::from_backend_row(row).data;
 			if row["replay_safe"].as_bool() == Some(false) {
-				let tool = row["tool"].as_str().unwrap_or_default();
-				notes.push(unrecorded_note(tool, moved_on));
+				calls.push(aidash_domain::run_state::UnrecordedCall {
+					tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+					moved_on,
+				});
 			}
 		}
-		if notes.is_empty() {
-			return Ok(None);
+		if calls.is_empty() {
+			return Ok(calls);
 		}
-		let note = notes.join(" ");
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("error"),
-				Expr::cust_with_values(
-					"CASE WHEN COALESCE(error, '') = '' THEN ? ELSE error || ' ' || ? END",
-					[Expr::value(note.clone()), Expr::value(note)],
-				),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.returning([Alias::new("error")])
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok(QueryRow::from_backend_row(row).data["error"]
-			.as_str()
-			.map(str::to_owned))
+		let calls_json = serde_json::to_value(&calls)?;
+		crate::database::lock_order::execute_update_for_mode(
+			tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("causes"),
+						Expr::cust_with_values(
+							"jsonb_set(causes, '{unrecorded_calls}', COALESCE(causes->'unrecorded_calls', '[]'::jsonb) || ?::jsonb, true)",
+							[Expr::value(calls_json)],
+						),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
+		)
+		.await?;
+		Ok(calls)
 	}
-}
-
-/// What the Run's error says about an Unrecorded Call of a tool that is not replay-safe.
-fn unrecorded_note(tool: &str, moved_on: bool) -> String {
-	let when = if moved_on { "moved on" } else { "stopped" };
-	format!(
-		"Tool {tool} did not record its outcome before the Run {when} and may have partly happened."
-	)
 }

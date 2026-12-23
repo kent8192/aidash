@@ -1,0 +1,620 @@
+//! Placement envelopes, operation payloads and observations. The server owns transitions.
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TaskRequest<T> {
+	pub placement: Placement,
+	pub lease_expires_at: i64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub confirmed_layer_owner: Option<LayerOwner>,
+	#[serde(flatten)]
+	pub request: T,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerOwner {
+	pub fence: Fence,
+	pub layer_id: Uuid,
+	pub scratch_space_id: Uuid,
+	pub expires_at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Fence {
+	pub task_id: Uuid,
+	pub task_generation: u64,
+	pub pod_id: Uuid,
+	pub pod_generation: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Placement {
+	#[serde(flatten)]
+	pub fence: Fence,
+	pub scratch_space_id: Uuid,
+	pub layer_id: Uuid,
+	pub capacity: Capacity,
+	pub base_manifest: String,
+	pub manifest_bytes: u64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub patch: Option<LayerPatch>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub inherited: Option<LayerPatch>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerPatch {
+	pub id: Uuid,
+	pub digest: String,
+	pub manifest_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Capacity {
+	pub cpu_millis: u32,
+	pub memory_bytes: u64,
+	pub storage_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReservationPolicy {
+	pub start_cpu_millis: u32,
+	pub start_memory_bytes: u64,
+	pub floor_cpu_millis: u32,
+	pub floor_memory_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EnsurePod {
+	pub scratch_space_id: String,
+	pub image: String,
+	pub command_slots: u32,
+	pub cpu: u32,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub cpu_millis: Option<u32>,
+	pub memory_bytes: u64,
+	pub capacity_bytes: u64,
+	pub docker_enabled: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub tenant_id: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub fallback_images: Option<Vec<String>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub task_reservation: Option<ReservationPolicy>,
+	/// Absent from Warm Pod settings and from a worker's own request; the
+	/// server's Task Pod command names its incarnation.
+	#[serde(flatten, deserialize_with = "incarnation")]
+	pub incarnation: Option<Incarnation>,
+}
+
+/// The generation pair and Task Layer claim an `EnsurePod` command names (#1731).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Incarnation {
+	pub pod_generation: u64,
+	pub task_generation: u64,
+	/// The claim to mount, never replaced by a new one. `None` mounts the
+	/// Layer's claim, and creates it only for a `fresh` or restored Layer.
+	pub claim_uid: Option<String>,
+	/// Where restored bytes came from; never set together with `fresh`.
+	pub restore: Option<String>,
+	pub fresh: bool,
+}
+
+/// A flattened `Option` reads an incomplete incarnation as none, which would
+/// drop the claim the command names. Only a request without any of it has none.
+fn incarnation<'de, D: Deserializer<'de>>(fields: D) -> Result<Option<Incarnation>, D::Error> {
+	#[derive(Deserialize)]
+	struct Named {
+		pod_generation: Option<u64>,
+		task_generation: Option<u64>,
+		claim_uid: Option<String>,
+		restore: Option<String>,
+		fresh: Option<bool>,
+	}
+	match Named::deserialize(fields)? {
+		Named {
+			pod_generation: Some(pod_generation),
+			task_generation: Some(task_generation),
+			claim_uid,
+			restore,
+			fresh: Some(fresh),
+		} => Ok(Some(Incarnation {
+			pod_generation,
+			task_generation,
+			claim_uid,
+			restore,
+			fresh,
+		})),
+		Named {
+			pod_generation: None,
+			task_generation: None,
+			claim_uid: None,
+			restore: None,
+			fresh: None,
+		} => Ok(None),
+		_ => Err(D::Error::custom("incomplete Task Pod incarnation")),
+	}
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OperationRequest {
+	pub operation_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SpaceRequest {
+	pub scratch_space_id: String,
+}
+
+/// `POST /v2/pods/request-system-reset`. The Runner refuses it: only the server
+/// resets a Task Layer.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SystemReset {
+	pub scratch_space_id: Uuid,
+	pub pod_uid: Uuid,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RunRequest {
+	pub scratch_space_id: String,
+	pub run_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BrowserRequest {
+	pub run_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RefuseCommand {
+	pub operation_id: String,
+	pub scratch_space_id: String,
+	pub run_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StopRun {
+	pub scratch_space_id: String,
+	pub run_id: String,
+	pub reason: super::RunStopReason,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Stopped {
+	pub stopped: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Deleted {
+	pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaseObservation {
+	pub pod_uid: Uuid,
+	pub base_digest: String,
+	pub compatible: bool,
+	#[serde(default)]
+	pub update_pending: bool,
+	#[serde(default)]
+	pub immediate_update_requested: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub first_update_detected_at: Option<i64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub compatibility_status: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub update_deadline: Option<i64>,
+	pub live_processes: Vec<LiveProcess>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveProcess {
+	pub operation_id: Uuid,
+	pub background: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub deadline: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reservation {
+	pub cpu_millis: u32,
+	pub memory_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PruneChunk {
+	pub digest: String,
+	pub offset: u64,
+	pub data: String,
+	pub complete: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Prune {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub digest: Option<String>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub confirm_missing: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Quiescent {
+	pub quiescent: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Address {
+	pub address: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ViewerHeartbeat {
+	pub scratch_space_id: String,
+	pub viewer_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangeRequest {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub run_id: Option<Uuid>,
+	pub scratch_space_id: String,
+	pub offset: u64,
+	pub limit: u32,
+}
+
+/// `files/clear-thread`: delete a Thread's files from the Task Layer of a
+/// running Pod. With a ticket, only from the volume the server probed, and at
+/// most once.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClearThread {
+	pub settings: EnsurePod,
+	pub thread_id: Uuid,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub wipe_ticket: Option<ThreadWipe>,
+}
+
+/// The receipt to leave on the volume, and what the server saw there before.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipe {
+	/// Decimal digits.
+	pub ticket: String,
+	#[serde(flatten)]
+	pub expected: ThreadWipePrecondition,
+}
+
+/// `files/clear-status`: whether a volume carries this ticket's receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClearStatus {
+	pub thread_id: Uuid,
+	pub wipe_ticket: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub include_precondition: bool,
+}
+
+/// The Runner's answer about a Thread wipe on one Task Layer volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadWipeStatus {
+	/// The volume exists and carries this ticket's wipe receipt.
+	pub wiped: bool,
+	pub volume: VolumePresence,
+}
+
+/// Whether the Task Layer's volume exists. An absent volume proves nothing
+/// about a wipe: a stored copy of the Layer may still hold the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumePresence {
+	Present,
+	Absent,
+}
+
+/// A conditional clear is valid only for this exact volume and prior receipt.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipeProbe {
+	#[serde(flatten)]
+	pub status: ThreadWipeStatus,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub precondition: Option<ThreadWipePrecondition>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ThreadWipePrecondition {
+	pub claim_uid: String,
+	/// The receipt of the last wipe of this Thread on the volume.
+	pub receipt: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Cleared {
+	pub cleared: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Cancelled {
+	pub cancelled_waiting: bool,
+}
+type Counts = std::collections::BTreeMap<String, u64>;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Active {
+	pub active: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Usage {
+	pub bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BackgroundEndedRequest {
+	pub scratch_space_id: String,
+	pub run_id: String,
+	pub operation_id: String,
+	pub pod_uid: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BackgroundEnded {
+	pub ended: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PoolResponse {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub accepted: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub retired: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExpandRequest {
+	pub pod_id: Uuid,
+	pub generation: i64,
+	pub layer_id: Uuid,
+	pub claim_uid: String,
+	pub pool_id: String,
+	pub target_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExpandResponse {
+	#[serde(flatten)]
+	pub request: ExpandRequest,
+	pub requested_bytes: u64,
+	pub provisioned_bytes: u64,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub rejected: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StorageCapacity {
+	pub adaptive: bool,
+	pub minimum_bytes: u64,
+	pub unit_bytes: u64,
+	pub largest_free_bytes: Option<u64>,
+	pub layers: Vec<StorageReading>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StorageReading {
+	pub pod_id: Uuid,
+	pub generation: i64,
+	pub layer_id: Uuid,
+	pub claim_uid: String,
+	pub pool_id: String,
+	pub free_bytes: Option<u64>,
+	pub observed_at: i64,
+	pub capacity_bytes: u64,
+	pub used_bytes: u64,
+	pub available_bytes: u64,
+	pub requested_bytes: u64,
+	pub provisioned_bytes: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CapacityMetrics {
+	pub unavailable: Counts,
+	pub oldest_seconds: std::collections::BTreeMap<String, f64>,
+	pub crashes_last_hour: Counts,
+	pub max_crashes_last_hour: u64,
+	pub sampled: u64,
+	pub over_memory: u64,
+	pub orphans_deleted: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AllocationHealth {
+	pub scratch_space_id: Uuid,
+	pub pod_uid: Option<String>,
+	pub cause: Option<String>,
+	pub asked: Option<String>,
+	pub detail: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub memory_bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub memory_limit: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub threads: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub process_limit: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub commands: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangeLog {
+	pub data: String,
+	pub next_offset: u64,
+	pub eof: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct McpReply {
+	pub ready: bool,
+	#[serde(flatten)]
+	pub result: super::McpCallResult,
+}
+
+/// `layer/quiesce` carries only the envelope.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Quiesce {}
+
+/// `layer/checkpoint` streams a tar archive of the checkpoint it names.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SnapshotRequest {
+	Layer {
+		checkpoint: Checkpoint,
+		/// The volume incarnation to read; another one answers `layer_gone`.
+		claim_uid: Option<String>,
+		task_generation: u64,
+		versions: Versions,
+	},
+	Stint {
+		stint_id: Uuid,
+		/// As in `Layer`.
+		claim_uid: Option<String>,
+	},
+}
+
+/// Which checkpoint a snapshot belongs to; the Runner reads a copy as a Stint.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "of", content = "id", rename_all = "snake_case")]
+pub enum Checkpoint {
+	Stint(Uuid),
+	Final(u64),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Versions {
+	pub base: Option<Uuid>,
+	pub inherited: Option<Uuid>,
+}
+
+/// `pods/stop` and `pods/delete`: the Space and the generation to end.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PodLifecycle {
+	pub scratch_space_id: Uuid,
+	pub pod_generation: u64,
+}
+
+/// What `pods/stop` or `pods/delete` ended; `gone` when no Pod was there.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PodEnded {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub gone: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub stopped: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub deleted: bool,
+}
+
+/// `layer/release`: delete the claim the server named, for its generation.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerRelease {
+	pub scratch_space_id: Uuid,
+	/// `null` when the server never observed the claim. The key itself is
+	/// required, so an incomplete request never deletes a volume.
+	#[serde(deserialize_with = "Option::deserialize")]
+	pub claim_uid: Option<String>,
+	pub task_generation: u64,
+}
+
+/// `layer/release` answers `gone` when no matching claim was left.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Released {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub released: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub gone: bool,
+}
+
+/// `POST /v3/task-pool/reconcile`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PoolRequest {
+	Warm {
+		pod_id: Uuid,
+		generation: u64,
+		scratch_space_id: Uuid,
+		settings: Box<EnsurePod>,
+	},
+	Retire {
+		pod_id: Uuid,
+		generation: u64,
+		scratch_space_id: Uuid,
+	},
+}
+
+/// `GET /v3/task-pods/observations?boot=&after=` (#1731).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ObservationPoll {
+	/// The Runner start; a new value resets the cursor.
+	pub boot: Uuid,
+	/// The cursor to pass as `after` next time.
+	pub next: u64,
+	pub observed_at: i64,
+	/// Every call that may create a Pod had returned before this time.
+	pub settled_at: i64,
+	/// Every kind has been listed at least once since the Runner started.
+	pub complete: bool,
+	pub snapshot: Snapshot,
+	pub observations: Vec<ObservationEvent>,
+	pub warm_pool_size: u8,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+	pub pods: Vec<SnapshotPod>,
+	pub volumes: Vec<SnapshotVolume>,
+	pub nodes: Vec<SnapshotNode>,
+}
+
+/// A labelled Pod that may still run. A Warm Pod has no Task generation and
+/// reports no Task Layer.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SnapshotPod {
+	pub pod_id: Uuid,
+	pub task_layer_id: Option<Uuid>,
+	pub pod_generation: u64,
+	pub task_generation: Option<u64>,
+	pub uid: Option<String>,
+	pub node: Option<String>,
+	pub ready: bool,
+	pub claim_uid: Option<String>,
+	pub reservation: Option<Reservation>,
+	/// `unschedulable` or `resize_deferred`.
+	pub capacity: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub base: Option<BaseObservation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SnapshotVolume {
+	pub task_layer_id: Uuid,
+	pub claim_uid: Option<String>,
+	pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SnapshotNode {
+	pub name: String,
+	pub uid: Option<String>,
+	pub boot_id: Option<String>,
+}
+
+/// One change the Runner saw. `aidash-domain` decodes `kind` and its fields
+/// into an Observation; this envelope carries the identity every kind shares.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ObservationEvent {
+	pub pod_id: Option<Uuid>,
+	pub task_layer_id: Option<Uuid>,
+	pub pod_generation: Option<u64>,
+	pub task_generation: Option<u64>,
+	/// RFC 3339.
+	pub observed_at: String,
+	pub kind: String,
+	#[serde(flatten)]
+	pub detail: serde_json::Map<String, serde_json::Value>,
+}

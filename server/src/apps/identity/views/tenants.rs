@@ -48,7 +48,12 @@ pub async fn relabel(
 	Path(tenant): Path<String>,
 	Json(input): Json<LabelUpdate>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.relabel(actor, origin, tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.relabel(outside, actor, origin, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 /// Creates a new Personal Tenant for a signed-in External Identity whose
