@@ -39715,6 +39715,10 @@
             "required": ["head", "imported_through", "inferred_through"],
             "type": "object"
           },
+          "JournalState": {
+            "enum": ["Active", "Closed", "Archived", "Expired", "Erased"],
+            "type": "string"
+          },
           "JudgingProgress": {
             "properties": {
               "consecutive_not_yet": {
@@ -41613,6 +41617,17 @@
                   "$ref": "#/components/schemas/Invocation"
                 },
                 "type": "array"
+              },
+              "journal_state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/JournalState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Context Journal can no longer be inspected here, after its events\nwere archived, expired or erased. An erased Run shows no context or calls."
               },
               "media_input_routes": {
                 "description": "Each current route lists MIME types accepted together by the run model.",
@@ -70857,6 +70872,11 @@
     "responses": {
       "200": {
         "definitions": {
+          "ArchiveMode": {
+            "description": "Tenant execution setting. Optional archives may fall back to expiration\nonly at the hard deadline. Mandatory ones must keep retrying.",
+            "enum": ["disabled", "optional", "mandatory"],
+            "type": "string"
+          },
           "EffectivePodCapacity": {
             "properties": {
               "adaptive_storage": {
@@ -71090,6 +71110,14 @@
                 },
                 "type": "array"
               },
+              "journal_archive": {
+                "$ref": "#/components/schemas/ArchiveMode"
+              },
+              "journal_archive_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -71139,6 +71167,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "journal_archive",
+              "journal_archive_days",
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
@@ -71172,6 +71202,11 @@
     "responses": {
       "200": {
         "definitions": {
+          "ArchiveMode": {
+            "description": "Tenant execution setting. Optional archives may fall back to expiration\nonly at the hard deadline. Mandatory ones must keep retrying.",
+            "enum": ["disabled", "optional", "mandatory"],
+            "type": "string"
+          },
           "EffectivePodCapacity": {
             "properties": {
               "adaptive_storage": {
@@ -71405,6 +71440,14 @@
                 },
                 "type": "array"
               },
+              "journal_archive": {
+                "$ref": "#/components/schemas/ArchiveMode"
+              },
+              "journal_archive_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -71454,6 +71497,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "journal_archive",
+              "journal_archive_days",
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",

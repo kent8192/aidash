@@ -6,35 +6,33 @@ use aidash_domain::{
 	context::lifecycle::{ExtractionOutcome, JournalState},
 	topology::work_queue::QueueItemStatus,
 };
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use uuid::Uuid;
 
 impl Store {
-	/// Pin the Run's Dreaming opt-out before closing. Cancellation always wins.
-	pub async fn set_journal_dreaming(
-		tx: &mut native::Transaction,
+	/// Record that Dreaming does not extract this Run, because it is disabled. An
+	/// extraction that already ran, or a cancellation, keeps its own outcome.
+	pub(crate) async fn journal_not_extracted(
+		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
-		enabled: bool,
 	) -> Result<()> {
-		let outcome = ExtractionOutcome::initial(RunPhase::Ready, enabled);
-		let result = native::query(
+		let outcome = serde_json::to_value(ExtractionOutcome::NotApplicable)?;
+		native::query(
+			// orm-query-exception: one guarded UPDATE cannot overwrite a newer outcome
 			&Query::update()
 				.table("run_context_journals")
 				.value(
 					"extraction_outcome",
-					serde_json::to_value(outcome)?
-						.as_str()
-						.expect("unit variant"),
+					outcome.as_str().expect("unit variant"),
 				)
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("journal_state").eq("Active"))
+				.and_where(Expr::col("journal_state").eq("Closed"))
+				.and_where(Expr::col("extraction_outcome").eq("pending"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.execute(&mut **tx)
+		.execute(tx)
 		.await?;
-		if result.rows_affected() != 1 {
-			return Err(Error::Conflict("Context Journal is not active".into()));
-		}
 		Ok(())
 	}
 

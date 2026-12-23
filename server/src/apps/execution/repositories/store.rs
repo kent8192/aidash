@@ -5345,7 +5345,8 @@ impl Store {
 		{
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
-		super::context_journal::append(tx, run.id, &safe_context).await?;
+		super::context_journal::append(tx, run.id, &safe_context, saved.phase().is_terminal())
+			.await?;
 		let closed = match effects.inference_close {
 			InferenceCloseEffect::Accepted => {
 				crate::apps::execution::repositories::inference::close_pending(

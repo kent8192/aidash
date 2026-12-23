@@ -50,7 +50,7 @@ pub(crate) mod fences;
 mod publish;
 pub(crate) mod reconciliation_store;
 use fences::Admission;
-pub(crate) use fences::{admit, delete_inputs, delivered};
+pub(crate) use fences::{admit, delete_inputs, delivered, erase_run};
 pub(crate) use publish::record;
 
 fn scope(d: &Document) -> Result<MemoryScope> {

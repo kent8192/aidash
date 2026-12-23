@@ -1604,6 +1604,20 @@ impl Repository<'_> {
 				let Some(prior) = prior else {
 					return Ok(None);
 				};
+				// Only this mark is still added to an ended result. The rest can have
+				// been erased since the caller read it.
+				let mut marked = prior.clone();
+				let result =
+					if aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES
+						.contains(&expected)
+					{
+						result
+					} else {
+						if let Some(confirmed) = result.get("run_stop_confirmed") {
+							marked["run_stop_confirmed"] = confirmed.clone();
+						}
+						&marked
+					};
 				if state == "prepared" && prior["pod_status"].is_string() {
 					return Ok(None);
 				}
