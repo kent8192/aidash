@@ -11,6 +11,7 @@ use aidash_domain::{
 	apps::{AppManifest, AppSource, PlacementScopeKind, PlacementSpec, ViewerAccess},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
+	registry::Entry,
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
@@ -20,7 +21,7 @@ use reinhardt::query::{
 	QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -96,6 +97,34 @@ pub struct StoredAppVersion {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub customized_from: Option<String>,
 	pub created_at: DateTime<Utc>,
+}
+
+impl StoredAppVersion {
+	/// The Registry definition of this version. Catalog approval and the
+	/// Registry's lists read every kind as an [`Entry`].
+	fn to_metadata(&self) -> Result<Value> {
+		let manifest = &self.manifest;
+		Ok(serde_json::to_value(Entry {
+			binding_normalization: None,
+			installation: None,
+			id: manifest.id.clone(),
+			version: manifest.version.clone(),
+			kind: "app".into(),
+			name: [("en".into(), manifest.name.clone())].into(),
+			description: [("en".into(), manifest.description.clone())].into(),
+			capabilities: vec![],
+			tags: vec![],
+			languages: vec![],
+			schema: manifest.settings_schema.clone(),
+			config: serde_json::to_value(self)?,
+		})?)
+	}
+
+	fn from_metadata(metadata: Value) -> Result<Self> {
+		serde_json::from_value::<Entry>(metadata)
+			.and_then(|entry| serde_json::from_value(entry.config))
+			.map_err(|error| Error::Invalid(format!("invalid app registry metadata: {error}")))
+	}
 }
 
 /// Active Serving Version row decoded from `app_serving_versions`.
@@ -1036,10 +1065,7 @@ pub async fn list_all_app_versions(
 		.fetch_all(&mut *tx)
 		.await?;
 	rows.into_iter()
-		.map(|row| {
-			serde_json::from_value(row.metadata)
-				.map_err(|error| Error::Invalid(format!("invalid app registry metadata: {error}")))
-		})
+		.map(|row| StoredAppVersion::from_metadata(row.metadata))
 		.collect()
 }
 
@@ -1062,10 +1088,7 @@ pub async fn list_app_versions(
 		.fetch_all(&mut *tx)
 		.await?;
 	rows.into_iter()
-		.map(|row| {
-			serde_json::from_value(row.metadata)
-				.map_err(|error| Error::Invalid(format!("invalid app registry metadata: {error}")))
-		})
+		.map(|row| StoredAppVersion::from_metadata(row.metadata))
 		.collect()
 }
 
@@ -1088,11 +1111,8 @@ pub async fn get_app_version(
 		.columns(&["metadata"])
 		.fetch_optional(&mut *tx)
 		.await?;
-	row.map(|row| {
-		serde_json::from_value(row.metadata)
-			.map_err(|error| Error::Invalid(format!("invalid app registry metadata: {error}")))
-	})
-	.transpose()
+	row.map(|row| StoredAppVersion::from_metadata(row.metadata))
+		.transpose()
 }
 
 pub async fn get_app_version_by_id(
@@ -1135,7 +1155,7 @@ pub async fn mark_app_version_approved(
 	let Some(metadata) = row else {
 		return Ok(false);
 	};
-	let mut stored: StoredAppVersion = serde_json::from_value(metadata)?;
+	let mut stored = StoredAppVersion::from_metadata(metadata)?;
 	stored.approved = approved;
 	if approved {
 		stored.approved_at = Some(now);
@@ -1159,7 +1179,7 @@ pub async fn upsert_app_version(
 	tenant: &str,
 	stored: &StoredAppVersion,
 ) -> Result<()> {
-	let metadata = serde_json::to_value(stored)?;
+	let metadata = stored.to_metadata()?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("registry"))
 		.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))

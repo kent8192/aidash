@@ -395,7 +395,7 @@ fn a_duty_template_renders_a_duty_and_its_triggers() {
 	let draft = template
 		.render(
 			&manifest,
-			&NodeName::parse("research").unwrap(),
+			&NodeName::parse("calm-river-abcd1234").unwrap(),
 			given(&[
 				("name", "\"; import os #"),
 				("minutes", "90"),
@@ -405,7 +405,7 @@ fn a_duty_template_renders_a_duty_and_its_triggers() {
 		)
 		.unwrap();
 	assert_eq!(draft.definition.title, "Follow \"; import os # (all)");
-	assert_eq!(draft.definition.mission, "Watch research.");
+	assert_eq!(draft.definition.mission, "Watch calm-river-abcd1234.");
 	assert_eq!(
 		draft.definition.router_tool.as_deref(),
 		Some("aidash.collection-view.router@1.0.0")
@@ -442,7 +442,7 @@ fn a_duty_template_refuses_a_wrong_parameter(
 	let error = template
 		.render(
 			&manifest,
-			&NodeName::parse("research").unwrap(),
+			&NodeName::parse("calm-river-abcd1234").unwrap(),
 			given(parameters),
 		)
 		.unwrap_err();
@@ -496,7 +496,7 @@ fn a_duty_template_leaves_shell_code_alone() {
 		.unwrap()
 		.render(
 			&manifest,
-			&NodeName::parse("research").unwrap(),
+			&NodeName::parse("calm-river-abcd1234").unwrap(),
 			given(&[("name", "a")]),
 		)
 		.unwrap();

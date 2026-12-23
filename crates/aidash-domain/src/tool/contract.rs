@@ -1317,6 +1317,12 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	"app_find",
+	"app_request",
+	"app_place",
+	"app_scaffold",
+	"app_validate",
+	"app_register",
 	crate::external_agent::TOOL,
 	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
 	// checked by a test.

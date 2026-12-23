@@ -149,9 +149,9 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 	let changed: Vec<_> = expected
 		.iter()
 		.filter(|(reference, digest)| actual.get(*reference) != Some(*digest))
-		.map(|(reference, _)| reference)
+		.map(|(reference, _)| (reference, actual.get(reference)))
 		.collect();
-	assert!(changed.is_empty(), "{changed:?}");
+	assert!(changed.is_empty(), "{changed:#?}");
 	for entry in pinned_declarations(&validation, NODE).unwrap() {
 		let reference = format!("{}@{}", entry.id, entry.version);
 		if expected.contains_key(&reference) {
@@ -2060,7 +2060,7 @@ fn app_tools(version: &str) -> Vec<Entry> {
 
 #[tokio::test]
 async fn built_in_app_tools_are_seeded_and_need_no_approval() {
-	let validation = validation();
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut writer = Writer::default();
 	seed(&mut writer, &validation, NODE, &app_tools("1.0.0"))
 		.await
@@ -2084,6 +2084,7 @@ async fn built_in_app_tools_are_seeded_and_need_no_approval() {
 
 #[tokio::test]
 async fn only_a_built_in_apps_own_tool_is_exempt() {
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let tool = app_tools("1.0.0").remove(0);
 	let mut other_app = tool.clone();
 	other_app.config["transport"]["bundled_app"]["id"] = json!("aidash.other");
@@ -2099,7 +2100,7 @@ async fn only_a_built_in_apps_own_tool_is_exempt() {
 	marketplace.config["transport"]["bundled_app"]["id"] = json!("acme.board");
 	for entry in [other_app, other_version, unbundled, marketplace.clone()] {
 		assert!(!is_builtin_app_tool(&entry), "{}", entry.config);
-		let refused = seed(&mut Writer::default(), &validation(), NODE, &[entry]).await;
+		let refused = seed(&mut Writer::default(), &validation, NODE, &[entry]).await;
 		assert!(refused.is_err());
 	}
 	assert!(reject_owner_definition(&marketplace).is_err());

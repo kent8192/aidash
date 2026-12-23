@@ -109,16 +109,19 @@ export function whenLines(draft: DutyDraft, ja: boolean): string[] {
         ? `ほかの職務（${completed}件）のタスクが終わったとき`
         : `when a Task of ${completed === 1 ? "another Duty" : `${completed} other Duties`} ends`,
     );
-  if (draft.triggers.some((value) => value.kind === "topic"))
-    lines.push(
-      ja
-        ? "このアプリやスクリプトから知らせが届いたとき"
-        : "when this app or a script sends it an event",
-    );
+  for (const value of draft.triggers)
+    if (value.kind === "topic")
+      lines.push(
+        ja
+          ? `${value.node} のアプリやスクリプトから「${value.topic}」の知らせが届いたとき`
+          : `when an app or a script in ${value.node} sends the event "${value.topic}"`,
+      );
   const collections = [
     ...new Set(
       draft.triggers.flatMap((value) =>
-        value.kind === "data_change" ? [value.collection] : [],
+        value.kind === "data_change"
+          ? [`${value.collection} (${value.node})`]
+          : [],
       ),
     ),
   ];
@@ -128,11 +131,12 @@ export function whenLines(draft: DutyDraft, ja: boolean): string[] {
         ? `${collections.join("、")} のデータが変わったとき`
         : `when data in ${collections.join(", ")} changes`,
     );
-  if (draft.triggers.some((value) => value.kind === "node_event"))
-    lines.push(
-      ja
-        ? "ほかの Node から知らせが届いたとき"
-        : "when another Node sends it an event",
-    );
+  for (const value of draft.triggers)
+    if (value.kind === "node_event")
+      lines.push(
+        ja
+          ? `${value.from_node ?? "どの Node でも、そこ"}から知らせが届いたとき`
+          : `when ${value.from_node ?? "any Node"} sends it an event`,
+      );
   return lines;
 }

@@ -148,7 +148,7 @@ impl DutyScope for Fake {
 		Ok(own)
 	}
 	async fn open_thread_in(&mut self, node: &NodeName, _: &Definition) -> Result<Uuid> {
-		if node.as_str() == "closed" {
+		if node.as_str() == "warm-stone-ijkl9012" {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			));
@@ -891,7 +891,7 @@ async fn a_successor_takes_over_the_dutys_own_thread() {
 #[tokio::test]
 async fn a_successor_takes_over_the_thread_of_a_duty_registered_in_a_node() {
 	let mut alice = alice_in(Uuid::new_v4());
-	let node = NodeName::parse("research").unwrap();
+	let node = NodeName::parse("calm-river-abcd1234").unwrap();
 	let mut duty = register_in(&mut alice, &node, definition()).await.unwrap();
 	duty.stop(Halt::RequesterLeft, alice.now);
 	duty.successor = Some("carol".into());
@@ -1183,12 +1183,12 @@ async fn a_duty_registered_in_a_node_owns_its_thread_and_keeps_the_rules() {
 	let mut alice = alice_in(Uuid::new_v4());
 	let node = |name: &str| NodeName::parse(name).unwrap();
 	// Act
-	let duty = register_in(&mut alice, &node("research"), definition())
+	let duty = register_in(&mut alice, &node("calm-river-abcd1234"), definition())
 		.await
 		.unwrap();
-	let closed = register_in(&mut alice, &node("closed"), definition()).await;
+	let closed = register_in(&mut alice, &node("warm-stone-ijkl9012"), definition()).await;
 	alice.tier = Some(1);
-	let over = register_in(&mut alice, &node("research"), definition()).await;
+	let over = register_in(&mut alice, &node("calm-river-abcd1234"), definition()).await;
 	// Assert
 	assert_eq!(duty.origin_thread_id, Some(duty.thread_id));
 	assert!(alice.threads.contains(&duty.thread_id));
