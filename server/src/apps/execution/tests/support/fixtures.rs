@@ -2034,11 +2034,7 @@ pub async fn update_fixture_pending(
 	run: Uuid,
 	pending: reinhardt::query::SimpleExpr,
 ) {
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Expr, ExprTrait as _, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		SimpleExpr,
-	};
+	use reinhardt::query::{Expr, ExprTrait as _, IntoIden, SimpleExpr};
 	let worker = SimpleExpr::FunctionCall(
 		"set_config".into_iden(),
 		vec![

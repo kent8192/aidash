@@ -872,6 +872,8 @@ pub(crate) async fn persist(
 		grant_id: None,
 		do_not_relearn: false,
 		fence_epoch: 0,
+		canonical_source_key: None,
+		effective_at: None,
 		metadata: json!({
 			"run_id":reader.run, "thread_id":reader.thread, "owner_subject":reader.subject,
 			"node":doc.node, "publishable":publishable,

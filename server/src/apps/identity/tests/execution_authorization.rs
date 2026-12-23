@@ -2080,7 +2080,7 @@ async fn the_state_run_window_stops_at_denied_runs_and_stream_cursor_skips_denie
 	let visible = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let denied: Vec<Uuid> = (0..501).map(|_| Uuid::new_v4()).collect();
 	{
-		use reinhardt::query::{Alias, IntoValue, Query};
+		use reinhardt::query::{Alias, IntoValue};
 		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let newer = chrono::Utc::now() + chrono::Duration::seconds(1);
 		let mut sorted = denied.clone();
@@ -9344,7 +9344,6 @@ struct LateFiles {
 impl LateFiles {
 	async fn new(rig: &mut SubnodeRig) -> Self {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		use reinhardt::query::{PostgresQueryBuilder, Query};
 		use sha2::{Digest as _, Sha256};
 
 		let late = late_subnode(rig, &SUBNODE_FILE_TOOLS).await;

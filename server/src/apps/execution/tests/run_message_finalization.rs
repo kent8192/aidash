@@ -2491,7 +2491,7 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	let app = fixture.application;
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
-	let pool = f.store.pool.fixture_driver();
+	let _pool = f.store.pool.fixture_driver();
 	let mut worker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::lock_order::query_one(
 		&mut *worker,

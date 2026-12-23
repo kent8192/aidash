@@ -346,10 +346,10 @@ pub(crate) async fn erase_run(
 					.pop()
 					.ok_or_else(|| Error::NotFound("memory bank".into()))?;
 				let owner = Bank {
-					home: row.home,
-					tenant: row.tenant,
 					thread: row.thread_id(),
 					participant: row.participant_id(),
+					home: row.home,
+					tenant: row.tenant,
 				};
 				repository::lock_thread(lease, owner.thread, true).await?;
 				repository::claim_bank_by_id(lease, bank).await?;

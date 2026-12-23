@@ -50,6 +50,8 @@ async fn source(
 				grant_id: None,
 				do_not_relearn: false,
 				fence_epoch: 0,
+				canonical_source_key: None,
+				effective_at: None,
 				metadata: metadata.into(),
 			},
 		)

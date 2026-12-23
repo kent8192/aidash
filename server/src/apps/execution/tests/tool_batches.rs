@@ -793,9 +793,7 @@ async fn batched_reads_share_the_working_area_row(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	// Arrange: a Run positioned at a search plus read response. The search page
 	// is JSON-bounded and the read is bounded, so both share one batch.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
@@ -4695,7 +4693,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 				.block_on(async move {
 					// Arrange: a fact learned in the Thread, recalled by a new Run.
 					let b = Batching::new(runtime, scripted_model, 1).await;
-					let pool = b.f.store.pool.fixture_driver().clone();
+					let _pool = b.f.store.pool.fixture_driver().clone();
 					let gone = "The staging deploy key rotates every quarter.";
 					let source = learn_under_root(&b, b.task).await;
 					let retained = [

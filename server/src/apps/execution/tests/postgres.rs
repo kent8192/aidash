@@ -2793,7 +2793,7 @@ async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
 	#[from(store)]
 	_store_fixture: StoreFixture,
 ) {
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use tokio::time::{Duration, timeout};
 
 	let (store, url, schema) = _store_fixture.parts();

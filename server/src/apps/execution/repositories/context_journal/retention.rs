@@ -1,6 +1,6 @@
 //! Transactional evidence gates for ADR 0243. A positive result does not
 //! waive extraction, grace, Tenant retention or verified archive requirements.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{Result, database::native, store::Store};
 use aidash_domain::{
 	RunControl, RunPhase,
 	context::lifecycle::{ExtractionOutcome, JournalState},
@@ -13,10 +13,7 @@ use uuid::Uuid;
 impl Store {
 	/// Record that Dreaming does not extract this Run, because it is disabled. An
 	/// extraction that already ran, or a cancellation, keeps its own outcome.
-	pub(crate) async fn journal_not_extracted(
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-	) -> Result<()> {
+	pub async fn journal_not_extracted(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
 		let outcome = serde_json::to_value(ExtractionOutcome::NotApplicable)?;
 		native::query(
 			// orm-query-exception: one guarded UPDATE cannot overwrite a newer outcome
