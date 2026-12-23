@@ -757,9 +757,6 @@ pub(super) async fn serve_static_asset(
 	response
 }
 
-/// Proxies one HTTP request to a Tenant App Pod, injecting the request-scoped
-/// Viewer Token and Placement/Version headers strictly towards the Pod and
-/// stripping `X-Aidash-Viewer-Token` from every response (#1658 d4, d8, d29).
 /// How long a request waits for its App Pod (#1658 d19), like a Live preview.
 const POD_WAIT: Duration = Duration::from_secs(120);
 const POD_POLL: Duration = Duration::from_millis(500);
@@ -950,7 +947,7 @@ pub(super) async fn resolve(
 	method: &Method,
 	path: &str,
 	headers: &HeaderMap,
-) -> Result<Option<AppProxyTarget>, Response<Body>> {
+) -> Result<Option<AppProxyTarget>, Box<Response<Body>>> {
 	let limit = if is_navigation(method, headers) {
 		PAGE_WAIT
 	} else {
@@ -961,9 +958,9 @@ pub(super) async fn resolve(
 		let found = match authority.app(host, cookie, method.as_str(), path).await {
 			Ok(found) => found,
 			Err(aidash_application::Error::Conflict(code)) if code == "APP_WITHDRAWN" => {
-				return Err(waiting(Waiting::Withdrawn, method, headers));
+				return Err(waiting(Waiting::Withdrawn, method, headers).into());
 			}
-			Err(error) => return Err(error_response(error)),
+			Err(error) => return Err(error_response(error).into()),
 		};
 		let Some(target) = found else {
 			return Ok(None);
@@ -975,12 +972,15 @@ pub(super) async fn resolve(
 			AppUpstream::Failed => Waiting::Failed,
 		};
 		if kind == Waiting::Failed || tokio::time::Instant::now() >= deadline {
-			return Err(waiting(kind, method, headers));
+			return Err(waiting(kind, method, headers).into());
 		}
 		tokio::time::sleep(POD_POLL).await;
 	}
 }
 
+/// Proxies one HTTP request to a Tenant App Pod, injecting the request-scoped
+/// Viewer Token and Placement/Version headers strictly towards the Pod and
+/// stripping `X-Aidash-Viewer-Token` from every response (#1658 d4, d8, d29).
 pub(super) async fn app_http(
 	client: &reqwest::Client,
 	target: &AppProxyTarget,
