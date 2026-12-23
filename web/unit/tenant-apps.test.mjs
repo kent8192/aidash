@@ -584,7 +584,7 @@ test("an app's Duty draft keeps its blanks and names when it runs", () => {
   assert.deepEqual(whenLines(draft, true), [
     "毎週月曜 09:00 (Asia/Tokyo)に確認",
     "ほかの職務（2件）のタスクが終わったとき",
-    "このアプリやスクリプトから知らせが届いたとき",
+    "sales のアプリやスクリプトから「a」の知らせが届いたとき",
   ]);
   assert.equal(
     whenLines(draft, false)[0],
