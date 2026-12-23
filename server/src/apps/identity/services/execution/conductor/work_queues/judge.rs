@@ -3520,7 +3520,7 @@ async fn process_cross_queue_handoff(
 		.iter()
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
-			messages: vec![NoticeText::unrecorded(cross.summary.clone())],
+			messages: cross.messages(),
 			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();

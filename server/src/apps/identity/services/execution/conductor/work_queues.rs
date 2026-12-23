@@ -5372,6 +5372,7 @@ async fn participate_in_item_inner(
 								entries: back_entries.clone(),
 								is_back: true,
 								summary: text.to_owned(),
+								report: None,
 								work: corrective,
 								source_member: Some(who.to_owned()),
 							});
@@ -7363,11 +7364,14 @@ async fn settle_in_tx_inner(
 												if let Some(run) = author {
 													prog.work.record_author(pass_res.added, run);
 												}
-												let outside = prog.work.stage_exit(
+												let mut outside = prog.work.stage_exit(
 													&members,
 													&pass_res,
 													&completion.text,
 												);
+												if let Some(report) = completion.report_delivery() {
+													outside.annotate(&report);
+												}
 												let mut back_target: Option<(
 													String,
 													BTreeSet<String>,
@@ -7417,6 +7421,7 @@ async fn settle_in_tx_inner(
 															entries: back_entries,
 															is_back: true,
 															summary: completion.text.clone(),
+															report: completion.report_delivery(),
 															work: corrective,
 															source_member: Some(
 																participant_name.clone(),
@@ -8251,7 +8256,7 @@ async fn settle_in_tx_inner(
 			.iter()
 			.map(|entry| Notice {
 				recipient: Some(entry.clone()),
-				messages: vec![NoticeText::unrecorded(cross.summary.clone())],
+				messages: cross.messages(),
 				pieces: Vec::new(),
 			})
 			.collect();

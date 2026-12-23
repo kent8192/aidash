@@ -155,10 +155,23 @@ pub struct PendingCrossQueue {
 	pub target_queue: String,
 	pub entries: BTreeSet<String>,
 	pub is_back: bool,
+	/// The member's words.
 	pub summary: String,
+	/// What Aidash says about the completion whose words `summary` holds.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub report: Option<NoticeText>,
 	pub work: Work,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub source_member: Option<String>,
+}
+
+impl PendingCrossQueue {
+	/// What the entries of the target queue receive.
+	pub fn messages(&self) -> Vec<NoticeText> {
+		std::iter::once(NoticeText::unrecorded(self.summary.clone()))
+			.chain(self.report.clone())
+			.collect()
+	}
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

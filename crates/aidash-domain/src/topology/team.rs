@@ -796,6 +796,13 @@ impl Work {
 		staged
 	}
 
+	/// Add what Aidash says about the completion whose words these pieces carry.
+	pub fn annotate(&mut self, notice: &NoticeText) {
+		for piece in &mut self.pieces {
+			piece.message.push(notice.clone());
+		}
+	}
+
 	/// Assign references before merging with the parent. Delayed joins keep the
 	/// association on the piece, never in text supplied by a Participant.
 	pub fn label_results(
