@@ -22,14 +22,16 @@ def summarize(samples, root, now, max_age):
     malformed = 0
     failed_at = -math.inf
     for line in samples:
+        epoch = None
         try:
             row = json.loads(line)
-            epoch = row["epoch"]
-            if not math.isfinite(epoch) or epoch > now:
+            stamp = row["epoch"]
+            if not math.isfinite(stamp) or stamp > now:
                 raise ValueError
+            epoch = stamp
             if row.get("error"):
                 failed_at = max(failed_at, epoch)
-                error = latest is None or failed_at >= latest[0]
+                error = error or latest is None or failed_at >= latest[0]
                 continue
             if "counts" not in row:
                 continue
@@ -42,26 +44,31 @@ def summarize(samples, root, now, max_age):
             )):
                 raise ValueError
             if latest is None or epoch > latest[0]:
-                cache = []
-                for entry in counts.get("usage") or []:
+                # A null list was not reported; an empty one is a measured zero.
+                usage = counts.get("usage")
+                cache = None if usage is None else []
+                for entry in usage or []:
                     # Keep missing reports distinct from measured zero hits.
                     cache.append({key: entry[key] for key in (
                         "upstream_model", "purpose", "outcome", "n", "inputs", "hits", "reported"
                     )})
-                latest = (epoch, groups or [], cache if "usage" in counts else None)
+                latest = (epoch, groups, cache)
                 error = epoch <= failed_at
         except (ValueError, KeyError, TypeError, AttributeError):
             malformed += 1
             error = True
+            if epoch is not None:
+                failed_at = max(failed_at, epoch)
     age = now - latest[0] if latest else None
     available = latest is not None and age <= max_age and not error
+    counted = available and latest[1] is not None
     return {
         "age_seconds": age,
         "cache": latest[2] if available else None,
         "collector_error": error,
         "malformed_rows": malformed,
-        "run_groups": len(latest[1]) if available else None,
-        "runs": sum(group["n"] for group in latest[1]) if available else None,
+        "run_groups": len(latest[1]) if counted else None,
+        "runs": sum(group["n"] for group in latest[1]) if counted else None,
     }
 
 

@@ -54,6 +54,28 @@ class Reports(unittest.TestCase):
                      json.dumps({"epoch": 2, "counts": counts})])
         self.assertIsNone(summarize(rows, root, 5, 5)["cache"])
 
+    def test_unreported_lists_are_unknown_and_empty_lists_are_zero(self):
+        root = uuid4()
+        for value, runs, cache in ((None, None, None), ([], 0, [])):
+            counts = {"root": str(root), "runs": value, "usage": value}
+            report = summarize([json.dumps({"epoch": 1, "counts": counts})], root, 2, 5)
+            self.assertEqual((report["runs"], report["run_groups"], report["cache"]),
+                             (runs, runs, cache))
+            self.assertFalse(report["collector_error"])
+
+    def test_replayed_rows_do_not_clear_a_later_failure(self):
+        root = uuid4()
+
+        def row(epoch, n):
+            return json.dumps({"epoch": epoch, "counts": {"root": str(root), "runs": [{"n": n}]}})
+
+        rows = [row(1, 4), row(5, -1), row(2, 4)]
+        self.assertTrue(summarize(rows, root, 6, 30)["collector_error"])
+        self.assertIsNone(summarize(rows, root, 6, 30)["runs"])
+        self.assertEqual(summarize([*rows, row(6, 7)], root, 7, 30)["runs"], 7)
+        rows = [row(5, 4), '{"epoch":', json.dumps({"epoch": 3, "error": "offline"})]
+        self.assertTrue(summarize(rows, root, 6, 30)["collector_error"])
+
     def test_offsets_survive_restart_rename_truncation_and_split_lines(self):
         with TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
