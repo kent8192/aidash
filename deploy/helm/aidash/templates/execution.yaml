@@ -181,9 +181,6 @@ spec:
             - { name: AIDASH_NODE_CACHE, value: {{ $nodeCache | quote }} }
             - { name: AIDASH_NODE_CACHE_BYTES, value: {{ int64 $e.pods.nodeCacheBytes | quote }} }
             - { name: AIDASH_GUARD_STATE, value: {{ $guardState | quote }} }
-            {{- if not $e.paths.guardState }}
-            - { name: AIDASH_GUARD_LEGACY_STATE, value: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: AIDASH_SENTRY_BINARIES, value: {{ toJson $sentries | quote }} }
           readinessProbe:
             exec:
@@ -192,9 +189,6 @@ spec:
           volumeMounts:
             - { name: node-cache, mountPath: {{ $nodeCache }} }
             - { name: state, mountPath: {{ $guardState }} }
-            {{- if not $e.paths.guardState }}
-            - { name: legacy-state, mountPath: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: containerd-run, mountPath: /run/containerd }
             - { name: runsc-root, mountPath: {{ $e.paths.runscRoot }} }
             {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
@@ -207,9 +201,6 @@ spec:
       volumes:
         - { name: node-cache, hostPath: { path: {{ $nodeCache }}, type: DirectoryOrCreate } }
         - { name: state, hostPath: { path: {{ $guardState }}, type: DirectoryOrCreate } }
-        {{- if not $e.paths.guardState }}
-        - { name: legacy-state, hostPath: { path: /var/lib/aidash-node-guard, type: DirectoryOrCreate } }
-        {{- end }}
         - { name: containerd-run, hostPath: { path: /run/containerd, type: Directory } }
         - { name: runsc-root, hostPath: { path: {{ $e.paths.runscRoot }}, type: DirectoryOrCreate } }
         {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
@@ -299,6 +290,33 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ $cluster }}-storage-capacity
+{{- end }}
+{{- with $e.runner.externalAgentJobs }}
+{{- if and .enabled (ne (.snapshotStrategy | default "serialized") "serialized") }}
+---
+# A copied profile holds credentials. The Runner makes one only on a storage
+# class that deletes the volume with its claim, so it must read the class.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $cluster }}-external-agent-storage
+rules:
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    resourceNames: [{{ required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $cluster }}-external-agent-storage
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $cluster }}-external-agent-storage
+{{- end }}
 {{- end }}
 {{- range $binding := list (dict "namespace" $sandbox "role" "sandbox") (dict "namespace" $trusted "role" "guard") }}
 ---
@@ -401,6 +419,11 @@ data:
     {{- end }}
     {{- $_ := set $acp "extra_gateways" $extraGateways }}
     {{- end }}
+    {{- if ne (.snapshotStrategy | default "serialized") "serialized" }}
+    {{- $_ := set $acp "snapshot_strategy" .snapshotStrategy }}
+    {{- $_ := set $acp "snapshot_harnesses" .snapshotHarnesses }}
+    {{- $_ := set $acp "snapshot_wait_seconds" (int .snapshotWaitSeconds) }}
+    {{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
     {{- end }}
@@ -408,7 +431,6 @@ data:
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}
   execution-pods.json: |-
-    {{- if not (has $e.pods.helperBaseAbi (list "" "rust" "python")) }}{{ fail "invalid helperBaseAbi" }}{{ end }}
     {{- $helper := required "execution.pods.helperImage must be digest pinned" $e.pods.helperImage -}}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $helper) -}}{{ fail "execution.pods.helperImage must be digest pinned" }}{{- end -}}
     {{- $proxy := $e.pods.proxy.endpoint -}}
@@ -436,8 +458,6 @@ data:
           "max_command_slots" (int $e.pods.maxCommandSlots) "max_cpu" (int $e.pods.maxCpu) "max_memory_bytes" (int64 $e.pods.maxMemoryBytes)
           "max_capacity_bytes" (int64 $e.pods.maxCapacityBytes) "proxy_endpoint" $proxy
           "proxy_namespace" $proxyNamespace "proxy_selector" $proxySelector -}}
-    {{- if $e.pods.helperBaseAbi -}}{{- $_ := set $pods "helper_base_abi" $e.pods.helperBaseAbi -}}{{- end -}}
-    {{- if $e.pods.helperManifest -}}{{- $_ := set $pods "helper_manifest" $e.pods.helperManifest -}}{{- end -}}
     {{- if $tenantProxies -}}{{- $_ := set $pods "tenant_proxy_endpoints" $tenantProxies -}}{{- end -}}
     {{- if $e.pods.storageClassName -}}{{- $_ := set $pods "storage_class" $e.pods.storageClassName -}}{{- end -}}
     {{- toJson $pods | nindent 4 }}

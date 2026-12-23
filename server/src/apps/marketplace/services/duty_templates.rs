@@ -4,7 +4,7 @@
 //! that takes the Marketplace distribution lock first, as every Marketplace
 //! request does, and the Tenant's Duty registration lock after it. The
 //! Marketplace and Duty adapters borrow the same Access one after the other.
-use super::{management::handoff, storage};
+use super::{management::with_handoff, storage};
 use crate::apps::marketplace::serializers::duty_templates::{
 	InstallDutyTemplate, InstalledDuty, PublishDutyTemplate, UpdateDutyTemplate,
 };
@@ -84,17 +84,21 @@ async fn view(f: &Federation, access: &mut Access, duty: Duty) -> Result<DutyVie
 /// its time trigger and the kinds of its other triggers, with empty
 /// instructions for the person to write.
 pub(crate) async fn draft(f: &Federation, actor: Actor, id: Uuid) -> Result<Value> {
-	let mut access = Access::begin(&f.store, subject(&actor)?).await?;
-	let result = async {
-		let (duty, kinds) = own_duty(f, &mut access, id).await?;
-		Ok(serde_json::to_value(Template::draft(
-			&duty.definition,
-			&kinds,
-			true,
-		))?)
-	}
-	.await;
-	access.finish(result).await
+	let identity = subject(&actor)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			Access::scoped(outside, &f.store, identity, async |access| {
+				let (duty, kinds) = own_duty(f, access, id).await?;
+				Ok(serde_json::to_value(Template::draft(
+					&duty.definition,
+					&kinds,
+					true,
+				))?)
+			})
+			.await
+		},
+	))
+	.await
 }
 
 /// Publishes one of the person's own Duties as a Marketplace template. It
@@ -106,32 +110,36 @@ pub(crate) async fn publish(
 	id: Uuid,
 	input: PublishDutyTemplate,
 ) -> Result<Response> {
-	let mut access = storage::begin(&f.store, subject(&actor)?, true).await?;
-	let result = async {
-		let (duty, kinds) = own_duty(f, &mut access, id).await?;
-		let template = Template::from_duty(
-			&duty.definition,
-			&kinds,
-			&input.triggers,
-			input.suggest_agent,
-		)?;
-		Ok(templates::publish(
-			&mut crate::bootstrap::marketplace_publication_scope(&f.store, &mut access),
-			&template,
-			&PublishTemplate {
-				package_id: input.package_id,
-				version: input.version,
-				author: input.author,
-				description: input.description,
-				idempotency_key: input.idempotency_key,
-			},
-			f.store.deployment.as_str(),
-			Utc::now(),
-		)
-		.await?)
-	}
-	.await;
-	handoff(&f.store, access, result).await
+	let identity = subject(&actor)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			with_handoff(outside, &f.store, identity, true, async |access| {
+				let (duty, kinds) = own_duty(f, access, id).await?;
+				let template = Template::from_duty(
+					&duty.definition,
+					&kinds,
+					&input.triggers,
+					input.suggest_agent,
+				)?;
+				Ok(templates::publish(
+					&mut crate::bootstrap::marketplace_publication_scope(&f.store, access),
+					&template,
+					&PublishTemplate {
+						package_id: input.package_id,
+						version: input.version,
+						author: input.author,
+						description: input.description,
+						idempotency_key: input.idempotency_key,
+					},
+					f.store.deployment.as_str(),
+					Utc::now(),
+				)
+				.await?)
+			})
+			.await
+		},
+	))
+	.await
 }
 
 /// Sets up a Duty from a Marketplace template from a Thread, which opens the
@@ -144,68 +152,72 @@ pub(crate) async fn install(
 	key: String,
 	input: InstallDutyTemplate,
 ) -> Result<Response> {
-	let mut access = storage::begin(&f.store, subject(&actor)?, false).await?;
-	let result = async {
-		let now = Utc::now();
-		let (version, template) = templates::installable(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			&key,
-			&input.digest,
-			f.store.deployment.as_str(),
-			now,
-		)
-		.await?;
-		let (tenant, requester) = (
-			access.identity.tenant.clone(),
-			access.identity.subject.clone(),
-		);
-		duty_repository::lock_registrations(&mut *access.tx, &tenant).await?;
-		let duty = match duty_repository::installed(
-			&mut *access.tx,
-			&tenant,
-			&requester,
-			input.idempotency_key,
-		)
-		.await?
-		{
-			Some(duty)
-				if duty.origin_thread_id == Some(input.thread_id)
-					&& duty
-						.template
-						.as_ref()
-						.is_some_and(|source| source.key == version.key) =>
-			{
-				duty
-			}
-			Some(_) => {
-				return Err(Error::Conflict(
-					"idempotency key has different input".into(),
-				));
-			}
-			None => {
-				duty_app::install_template(
-					&mut Adapter {
-						access: &mut access,
-						store: &f.store,
-						scratch_policy: &f.config.scratch_policy,
-						now,
-					},
-					input.thread_id,
-					&template,
-					input.agent,
-					input.task_model,
-					Source::of(&version, Some(input.idempotency_key)),
+	let identity = subject(&actor)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			with_handoff(outside, &f.store, identity, false, async |access| {
+				let now = Utc::now();
+				let (version, template) = templates::installable(
+					&mut crate::bootstrap::marketplace_distribution_scope(access),
+					&key,
+					&input.digest,
+					f.store.deployment.as_str(),
+					now,
+				)
+				.await?;
+				let (tenant, requester) = (
+					access.identity.tenant.clone(),
+					access.identity.subject.clone(),
+				);
+				duty_repository::lock_registrations(&mut *access.tx, &tenant).await?;
+				let duty = match duty_repository::installed(
+					&mut *access.tx,
+					&tenant,
+					&requester,
+					input.idempotency_key,
 				)
 				.await?
-			}
-		};
-		Ok(InstalledDuty {
-			duty: view(f, &mut access, duty).await?,
-			triggers_to_create: template.to_create(),
-		})
-	}
-	.await;
-	handoff(&f.store, access, result).await
+				{
+					Some(duty)
+						if duty.origin_thread_id == Some(input.thread_id)
+							&& duty
+								.template
+								.as_ref()
+								.is_some_and(|source| source.key == version.key) =>
+					{
+						duty
+					}
+					Some(_) => {
+						return Err(Error::Conflict(
+							"idempotency key has different input".into(),
+						));
+					}
+					None => {
+						duty_app::install_template(
+							&mut Adapter {
+								access: &mut *access,
+								store: &f.store,
+								scratch_policy: &f.config.scratch_policy,
+								now,
+							},
+							input.thread_id,
+							&template,
+							input.agent,
+							input.task_model,
+							Source::of(&version, Some(input.idempotency_key)),
+						)
+						.await?
+					}
+				};
+				Ok(InstalledDuty {
+					duty: view(f, access, duty).await?,
+					triggers_to_create: template.to_create(),
+				})
+			})
+			.await
+		},
+	))
+	.await
 }
 
 /// Moves a Duty installed from a template to a later version of it that the
@@ -216,33 +228,37 @@ pub(crate) async fn update(
 	id: Uuid,
 	input: UpdateDutyTemplate,
 ) -> Result<Response> {
-	let mut access = storage::begin(&f.store, subject(&actor)?, false).await?;
-	let result = async {
-		let now = Utc::now();
-		let (version, template) = templates::installable(
-			&mut crate::bootstrap::marketplace_distribution_scope(&mut access),
-			&input.key,
-			&input.digest,
-			f.store.deployment.as_str(),
-			now,
-		)
-		.await?;
-		let duty = duty_app::update_from_template(
-			&mut Adapter {
-				access: &mut access,
-				store: &f.store,
-				scratch_policy: &f.config.scratch_policy,
-				now,
-			},
-			id,
-			&template,
-			Source::of(&version, None),
-		)
-		.await?;
-		view(f, &mut access, duty).await
-	}
-	.await;
-	handoff(&f.store, access, result).await
+	let identity = subject(&actor)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			with_handoff(outside, &f.store, identity, false, async |access| {
+				let now = Utc::now();
+				let (version, template) = templates::installable(
+					&mut crate::bootstrap::marketplace_distribution_scope(access),
+					&input.key,
+					&input.digest,
+					f.store.deployment.as_str(),
+					now,
+				)
+				.await?;
+				let duty = duty_app::update_from_template(
+					&mut Adapter {
+						access: &mut *access,
+						store: &f.store,
+						scratch_policy: &f.config.scratch_policy,
+						now,
+					},
+					id,
+					&template,
+					Source::of(&version, None),
+				)
+				.await?;
+				view(f, access, duty).await
+			})
+			.await
+		},
+	))
+	.await
 }
 
 /// The latest later version of the template a Duty came from that the

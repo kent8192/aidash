@@ -13,8 +13,8 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::{backends::TransactionExecutor, orm::Model};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
+	Alias, Condition, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -173,15 +173,19 @@ pub(crate) async fn insert_run(
 	// Script tool's invocation outlives the Duty and says so itself, and its
 	// commands must not get an inline script's App API credential.
 	if matches!(run.program, Program::Inline(_)) {
-		native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("duty_script"), true)
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("id").eq(Expr::value(run.task)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(run.task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("duty_script"), true)
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(run.task)));
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
 	}
 	let (language, source, tool) = columns(run.program);
@@ -374,14 +378,22 @@ pub(crate) async fn settle(
 	task: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
-	let Some(mut row) = DutyScriptRunRecord::objects()
-		.filter(DutyScriptRunRecord::field_tenant().eq(tenant.to_owned()))
-		.filter(DutyScriptRunRecord::field_task_id().eq(task))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(framework)?
-		.pop()
+	let query = Query::select()
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(Alias::new(DutyScriptRunRecord::table_name()))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.to_owned();
+	let Some(mut row) =
+		crate::database::lock_order::queries::query_optional_model::<DutyScriptRunRecord>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::DutyScriptRuns,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	else {
 		return Ok(false);
 	};
@@ -534,8 +546,13 @@ pub(crate) async fn claim_watcher(
 	id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<Option<Duty>> {
-	let ids: Vec<Uuid> = native::query_scalar(
-		&Query::select()
+	let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Duties,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("duties"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
@@ -543,11 +560,9 @@ pub(crate) async fn claim_watcher(
 			.and_where(Expr::col("halt").is_null())
 			.and_where(Expr::col("watcher").is_not_null())
 			.and_where(Expr::col("watcher_next_at").lte(Expr::value(now)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		"id",
 	)
-	.scalar_all(&mut *tx)
 	.await?;
 	if ids.is_empty() {
 		return Ok(None);

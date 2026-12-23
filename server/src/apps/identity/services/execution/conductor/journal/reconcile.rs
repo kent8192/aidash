@@ -16,7 +16,7 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use std::{
@@ -153,7 +153,64 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			tracing::warn!(%subnode, %error, "Subnode journal reconcile failed");
 		}
 	}
+	reconcile_cards(f, &scope).await?;
 	super::super::migration::nodes::reconcile(f, &scope).await
+}
+
+/// Cards one page of the sweep reads. A pass visits every page.
+const CARD_SWEEP_PAGE: u64 = 200;
+
+/// The Card-scoped half of the sweep (ADR 0240 §6): every Card whose
+/// Conductor Request ledger has an open request or owes a delivery, Root
+/// Task Plan proposals and Graph View requests included, which no Subnode
+/// sequence cursor reaches. Owed deliveries and wakes are retried; what stays
+/// stuck for a whole interval is logged as an error and counted in
+/// `aidash_wait_graph_stall_total`.
+async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Result<()> {
+	use crate::apps::execution::models::ConductorRequestLedgerRow;
+	let mut after = None;
+	loop {
+		let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
+			ConductorRequestLedgerRow::outstanding(&mut **tx, after, CARD_SWEEP_PAGE).await
+		})
+		.await?;
+		let Some((last, ..)) = cards.last() else {
+			return Ok(());
+		};
+		after = Some(*last);
+		sweep_cards(f, cards).await;
+	}
+}
+
+async fn sweep_cards(f: &Federation, cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>) {
+	for (card, tenant, updated_at) in cards {
+		let report = chrono::Utc::now() - updated_at
+			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
+		let result = async {
+			let scope = TenancyScope::tenant(&tenant)?;
+			batch::transaction!(&f.store.pool, &scope, async |tx| {
+				super::super::requests::sweep(&f.store, &mut **tx, card, report).await
+			})
+			.await
+		}
+		.await;
+		match result {
+			Ok(stalls) => {
+				for stall in stalls {
+					metrics::counter!("aidash_wait_graph_stall_total", "kind" => stall.kind)
+						.increment(1);
+					tracing::error!(
+						%card,
+						%tenant,
+						kind = stall.kind,
+						detail = %stall.detail,
+						"Card wait graph stalled"
+					);
+				}
+			}
+			Err(error) => tracing::warn!(%card, %error, "Card Conductor Request sweep failed"),
+		}
+	}
 }
 
 pub(crate) async fn reconcile_subnode(
@@ -181,236 +238,251 @@ pub(crate) async fn reconcile_subnode(
 	// it on every pass made each live Subnode an Authority Change every 30 s,
 	// which waited on running work, was refused with POLICY_BUSY and paused the
 	// Tenant (#1732 E2E). Run-end backfill and warnings need only a shared read.
-	let exclusive = batch::transaction!(&f.store.pool, &scope, async |tx| {
-		crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false).await?;
-		Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
-			saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.any(|end| end.kind == EndKind::Node)
-		}))
-	})
-	.await?;
-
-	let (settled, post_seq, remote_stops) =
-		batch::transaction!(&f.store.pool, &scope, async |tx| {
-			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
-				.await?;
-			crate::transactions::gate::read_in(&mut *tx).await?;
-			crate::apps::execution::models::CardHead::lock(&mut **tx, subnode).await?;
-			let Some(mut saved) = read(&mut **tx, subnode).await? else {
-				return Ok((true, 0_i64, Vec::new()));
-			};
-
-			if !saved.state.deferred_stops.is_empty() {
-				use aidash_domain::topology::journal::Stop;
-				let scope = if saved.state.parent_cancelled {
-					Stop::Parent
-				} else {
+	let (exclusive, (settled, post_seq, remote_stops)) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let exclusive = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false)
+					.await?;
+				Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
 					saved
 						.state
-						.orphaned_by
-						.map_or(Stop::Subnode, Stop::Orphaned)
-				};
-				let deferred = super::effects::deferred(&mut **tx, &saved.state, &scope).await?;
-				if deferred != saved.state.deferred_stops {
-					let reason = saved.state.stopped.clone().unwrap_or_default();
-					let key = format!("recheck-stop:{}", saved.state.sequence);
-					saved
-						.change_in(
-							&f.store,
-							&mut **tx,
-							Change::GuardedStop {
-								scope,
-								reason: reason.clone(),
-								deferred,
-							},
-							key,
-						)
-						.await?;
-					super::super::work_queues::sync_all_after_stop(&mut saved, &reason);
-					saved.persist_in(&mut **tx, subnode).await?;
-				}
-			}
-			// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
-			// Run stops, and re-request Run cancellations that are still running.
-			let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
-			for r in saved.state.member_runs.values().filter(|r| r.is_live()) {
-				tracked_runs.insert(r.run, r.task);
-			}
-			for q in saved.state.queues.values() {
-				for a in q.attempts.values().flatten().map(|(_, a)| a) {
-					for r in a.runs.values().filter(|r| r.is_live()) {
-						tracked_runs.insert(r.run, r.task);
-					}
-				}
-			}
-			for end in saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| end.kind == EndKind::Run)
-			{
-				tracked_runs.entry(end.id).or_insert(end.task);
-			}
+						.ends_unconfirmed
+						.iter()
+						.any(|end| end.kind == EndKind::Node)
+				}))
+			})
+			.await?;
 
-			if !tracked_runs.is_empty() {
-				let run_ids: Vec<Uuid> = tracked_runs.keys().copied().collect();
-				let exec_rows: Vec<(Uuid, String, String)> = native::query_as(
-					&Query::select()
-						.columns(["id", "phase", "control"].map(Alias::new))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").is_in(run_ids.into_iter().map(Expr::value)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["id", "phase", "control"])
-				.fetch_all(&mut **tx)
-				.await?;
-				for (run, phase_str, control) in exec_rows {
-					let Some(&task) = tracked_runs.get(&run) else {
-						continue;
+			let result = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
+					.await?;
+				crate::transactions::gate::read_in(&mut *tx).await?;
+				crate::apps::execution::models::CardHead::lock_ordered(&mut **tx, subnode).await?;
+				let Some(mut saved) = read(&mut **tx, subnode).await? else {
+					return Ok((true, 0_i64, Vec::new()));
+				};
+
+				if !saved.state.deferred_stops.is_empty() {
+					use aidash_domain::topology::journal::Stop;
+					let scope = if saved.state.parent_cancelled {
+						Stop::Parent
+					} else {
+						saved
+							.state
+							.orphaned_by
+							.map_or(Stop::Subnode, Stop::Orphaned)
 					};
-					if let Some(phase) = terminal_run_phase(&phase_str) {
-						let key = format!("run-ended:{run}");
-						if !saved.state.seen.contains_key(&key) {
-							saved
-								.change(&mut **tx, Change::RunEnded { run, task, phase }, key)
-								.await?;
-						}
-					} else if saved.state.has_unconfirmed_run_end(run) && control != "CANCELLED" {
-						let current = RunInput::queue_receiver(&mut **tx, run).await?;
-						if current.phase().is_terminal()
-							|| current.control == aidash_domain::RunControl::Cancelled
-							|| crate::apps::execution::repositories::interventions::protected(
+					let deferred =
+						super::effects::deferred(&mut **tx, &saved.state, &scope).await?;
+					if deferred != saved.state.deferred_stops {
+						let reason = saved.state.stopped.clone().unwrap_or_default();
+						let key = format!("recheck-stop:{}", saved.state.sequence);
+						saved
+							.change_in(
+								&f.store,
 								&mut **tx,
-								&current,
-								saved.state.parent_cancelled,
+								Change::GuardedStop {
+									scope,
+									reason: reason.clone(),
+									deferred,
+								},
+								key,
 							)
-							.await?
-						{
-							continue;
-						}
-						f.store
-							.control_in_executor(&mut **tx, run, RunControlAction::Cancel)
 							.await?;
+						super::super::work_queues::sync_all_after_stop(&mut saved, &reason);
+						saved.persist_in(&mut **tx, subnode).await?;
 					}
 				}
-			}
-
-			// 2. Emit one durable warning per unconfirmed end after 10 minutes.
-			let warn_after = chrono::Duration::minutes(WARN_AFTER_MINUTES);
-			let now = chrono::Utc::now();
-			let due_warnings: Vec<(EndKind, Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| !end.warned && now - end.requested_at >= warn_after)
-				.map(|end| (end.kind, end.id, end.task, end.requested_at))
-				.collect();
-			for (kind, id, task, requested_at) in due_warnings {
-				let kind_label = match kind {
-					EndKind::Node => "node",
-					EndKind::Run => "run",
-				};
-				tracing::warn!(
-					%subnode,
-					kind = kind_label,
-					%id,
-					%task,
-					%requested_at,
-					"Unconfirmed Subnode end still pending after 10 minutes"
-				);
-				saved
-					.change(
-						&mut **tx,
-						Change::EndWarningRecorded { kind, id },
-						format!("end-warn:{kind_label}:{id}:{}", requested_at.timestamp()),
-					)
-					.await?;
-			}
-
-			// 3. Reconcile unconfirmed EndKind::Node stops (cancelling unclaimed Open
-			// Tasks in-tx, confirming terminal Tasks without grants, and queueing
-			// remote stop_planned_grant RPCs outside this tx).
-			let node_ends: Vec<Uuid> = saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| end.kind == EndKind::Node)
-				.map(|end| end.id)
-				.collect();
-			let mut remote_stops = Vec::new();
-			let conductor = saved.runtime.conductor;
-			for task_id in node_ends {
-				let task: Option<Task> = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(task_id)))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?;
-				let Some(task) = task else {
-					confirm_node_stop(&mut **tx, &mut saved, task_id, conductor, "CANCELLED")
-						.await?;
-					continue;
-				};
-				let mut current_status = task.status;
-				if current_status == TaskStatus::Open {
-					super::effects::apply_effects(
-						&mut **tx,
-						&f.store,
-						&[aidash_domain::topology::journal::Effect::RequestNodeStop {
-							task: task.id,
-						}],
-					)
-					.await?;
-					current_status = TaskStatus::Cancelled;
+				// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
+				// Run stops, and re-request Run cancellations that are still running.
+				let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+				for r in saved.state.member_runs.values().filter(|r| r.is_live()) {
+					tracked_runs.insert(r.run, r.task);
 				}
-				let grants: Vec<Uuid> = if current_status == TaskStatus::Completed {
-					Vec::new()
-				} else {
-					native::query_scalar(
+				for q in saved.state.queues.values() {
+					for a in q.attempts.values().flatten().map(|(_, a)| a) {
+						for r in a.runs.values().filter(|r| r.is_live()) {
+							tracked_runs.insert(r.run, r.task);
+						}
+					}
+				}
+				for end in saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| end.kind == EndKind::Run)
+				{
+					tracked_runs.entry(end.id).or_insert(end.task);
+				}
+
+				if !tracked_runs.is_empty() {
+					let run_ids: Vec<Uuid> = tracked_runs.keys().copied().collect();
+					let exec_rows: Vec<(Uuid, String, String)> = native::query_as(
 						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("authorization_remote_grants"))
-							.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+							.columns(["id", "phase", "control"].map(Alias::new))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").is_in(run_ids.into_iter().map(Expr::value)))
 							.to_string(PostgresQueryBuilder),
 					)
-					.scalar_all(&mut **tx)
-					.await?
-				};
-				if grants.is_empty() {
-					if current_status.is_terminal() {
-						confirm_node_stop(
+					.columns(&["id", "phase", "control"])
+					.fetch_all(&mut **tx)
+					.await?;
+					for (run, phase_str, control) in exec_rows {
+						let Some(&task) = tracked_runs.get(&run) else {
+							continue;
+						};
+						if let Some(phase) = terminal_run_phase(&phase_str) {
+							let key = format!("run-ended:{run}");
+							if !saved.state.seen.contains_key(&key) {
+								saved
+									.change(&mut **tx, Change::RunEnded { run, task, phase }, key)
+									.await?;
+							}
+						} else if saved.state.has_unconfirmed_run_end(run) && control != "CANCELLED"
+						{
+							let current = RunInput::queue_receiver(&mut **tx, run).await?;
+							if current.phase().is_terminal()
+								|| current.control == aidash_domain::RunControl::Cancelled
+								|| crate::apps::execution::repositories::interventions::protected(
+									&mut **tx,
+									&current,
+									saved.state.parent_cancelled,
+								)
+								.await?
+							{
+								continue;
+							}
+							f.store
+								.control_in_executor(&mut **tx, run, RunControlAction::Cancel)
+								.await?;
+						}
+					}
+				}
+
+				// 2. Emit one durable warning per unconfirmed end after 10 minutes.
+				let warn_after = chrono::Duration::minutes(WARN_AFTER_MINUTES);
+				let now = chrono::Utc::now();
+				let due_warnings: Vec<(EndKind, Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| !end.warned && now - end.requested_at >= warn_after)
+					.map(|end| (end.kind, end.id, end.task, end.requested_at))
+					.collect();
+				for (kind, id, task, requested_at) in due_warnings {
+					let kind_label = match kind {
+						EndKind::Node => "node",
+						EndKind::Run => "run",
+					};
+					tracing::warn!(
+						%subnode,
+						kind = kind_label,
+						%id,
+						%task,
+						%requested_at,
+						"Unconfirmed Subnode end still pending after 10 minutes"
+					);
+					saved
+						.change(
 							&mut **tx,
-							&mut saved,
-							task_id,
-							conductor,
-							current_status.as_str(),
+							Change::EndWarningRecorded { kind, id },
+							format!("end-warn:{kind_label}:{id}:{}", requested_at.timestamp()),
 						)
 						.await?;
-					}
-				} else {
-					remote_stops.push(PendingRemoteNodeStop {
-						task: task_id,
-						grants,
-						conductor,
-						is_terminal: current_status.is_terminal(),
-					});
 				}
-			}
 
-			let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let settled = saved.state.deferred_stops.is_empty()
-				&& saved.state.ends_unconfirmed.is_empty()
-				&& !saved.state.has_live_runs();
-			Ok((settled, post_seq, remote_stops))
-		})
-		.await?;
+				// 3. Reconcile unconfirmed EndKind::Node stops (cancelling unclaimed Open
+				// Tasks in-tx, confirming terminal Tasks without grants, and queueing
+				// remote stop_planned_grant RPCs outside this tx).
+				let node_ends = crate::database::lock_order::SortedIds::new(
+					saved
+						.state
+						.ends_unconfirmed
+						.iter()
+						.filter(|end| end.kind == EndKind::Node)
+						.map(|end| end.id),
+				);
+				let mut remote_stops = Vec::new();
+				let conductor = saved.runtime.conductor;
+				for task_id in node_ends.iter().copied() {
+					// Earlier journal writes and prior loop iterations' apply_effects
+					// may hold ranks above Tasks (1690), so acquire non-blockingly.
+					let task: Option<Task> =
+						crate::database::lock_order::queries::query_optional_record(
+							&mut **tx,
+							crate::database::lock_order::LockResource::Tasks,
+							vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+							crate::database::lock_order::LockMode::Update,
+							Some(crate::database::lock_order::NonBlocking::Nowait),
+							Query::select()
+								.column(ColumnRef::Asterisk)
+								.from(Alias::new("tasks"))
+								.and_where(Expr::col("id").eq(Expr::value(task_id)))
+								.to_owned(),
+						)
+						.await?;
+					let Some(task) = task else {
+						confirm_node_stop(&mut **tx, &mut saved, task_id, conductor, "CANCELLED")
+							.await?;
+						continue;
+					};
+					let mut current_status = task.status;
+					if current_status == TaskStatus::Open {
+						super::effects::apply_effects(
+							&mut **tx,
+							&f.store,
+							&[aidash_domain::topology::journal::Effect::RequestNodeStop {
+								task: task.id,
+							}],
+						)
+						.await?;
+						current_status = TaskStatus::Cancelled;
+					}
+					let grants: Vec<Uuid> = if current_status == TaskStatus::Completed {
+						Vec::new()
+					} else {
+						native::query_scalar(
+							&Query::select()
+								.column(Alias::new("id"))
+								.from(Alias::new("authorization_remote_grants"))
+								.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_all(&mut **tx)
+						.await?
+					};
+					if grants.is_empty() {
+						if current_status.is_terminal() {
+							confirm_node_stop(
+								&mut **tx,
+								&mut saved,
+								task_id,
+								conductor,
+								current_status.as_str(),
+							)
+							.await?;
+						}
+					} else {
+						remote_stops.push(PendingRemoteNodeStop {
+							task: task_id,
+							grants,
+							conductor,
+							is_terminal: current_status.is_terminal(),
+						});
+					}
+				}
+
+				let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
+				let settled = saved.state.deferred_stops.is_empty()
+					&& saved.state.ends_unconfirmed.is_empty()
+					&& !saved.state.has_live_runs();
+				Ok((settled, post_seq, remote_stops))
+			})
+			.await?;
+			Ok::<_, Error>((exclusive, result))
+		}),
+	)
+	.await?;
 
 	update_settled_cache(subnode, settled, post_seq);
 
@@ -420,44 +492,53 @@ pub(crate) async fn reconcile_subnode(
 		}
 		let mut grants_settled = true;
 		for grant in stop.grants {
-			grants_settled &=
-				crate::apps::identity::repositories::home_execution::stop_planned_grant(
-					f, &tenant, grant,
-				)
-				.await?;
+			grants_settled &= crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					crate::apps::identity::repositories::home_execution::stop_planned_grant(
+						outside, f, &tenant, grant,
+					)
+					.await
+				}),
+			)
+			.await?;
 		}
 		if !grants_settled {
 			continue;
 		}
-		let confirmed_settled = batch::transaction!(&f.store.pool, &scope, async |tx| {
-			let status: Option<String> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("status"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("id").eq(Expr::value(stop.task)))
-					.and_where(Expr::col("status").is_in([
-						"COMPLETED",
-						"FAILED",
-						"CANCELLED",
-						"ABANDONED",
-					]))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let Some(status) = status else {
-				return Ok(None);
-			};
-			let Some(mut saved) = read(&mut **tx, subnode).await? else {
-				return Ok(None);
-			};
-			confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status).await?;
-			let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let is_settled = saved.state.deferred_stops.is_empty()
-				&& saved.state.ends_unconfirmed.is_empty()
-				&& !saved.state.has_live_runs();
-			Ok(Some((is_settled, seq)))
-		})
+		let confirmed_settled = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+					let status: Option<String> = native::query_scalar(
+						&Query::select()
+							.column(Alias::new("status"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(stop.task)))
+							.and_where(Expr::col("status").is_in([
+								"COMPLETED",
+								"FAILED",
+								"CANCELLED",
+								"ABANDONED",
+							]))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					let Some(status) = status else {
+						return Ok(None);
+					};
+					let Some(mut saved) = read(&mut **tx, subnode).await? else {
+						return Ok(None);
+					};
+					confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status)
+						.await?;
+					let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
+					let is_settled = saved.state.deferred_stops.is_empty()
+						&& saved.state.ends_unconfirmed.is_empty()
+						&& !saved.state.has_live_runs();
+					Ok(Some((is_settled, seq)))
+				})
+			}),
+		)
 		.await?;
 		if let Some((is_settled, seq)) = confirmed_settled {
 			clear_remote_stop_cache(stop.task);
@@ -636,7 +717,7 @@ pub(crate) mod tests {
 				.await
 				.unwrap()
 				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
-		let fed = test_federation(store.clone());
+		let fed = Federation::fixture(store.clone());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let acme = TenantName::new("acme").unwrap();
 
@@ -735,44 +816,65 @@ pub(crate) mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		for nt in [node_open_task.id, node_claimed_task.id] {
-			native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(Alias::new("node_handoff_card_id"), card.id)
-					.and_where(Expr::col("id").eq(Expr::value(nt)))
-					.to_string(PostgresQueryBuilder),
+		for nt in
+			crate::database::lock_order::SortedIds::new([node_open_task.id, node_claimed_task.id])
+				.iter()
+				.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(nt)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("node_handoff_card_id"), card.id)
+						.and_where(Expr::col("id").eq(Expr::value(nt)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
-		native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("status"), TaskStatus::Running.as_str())
-				.value(Alias::new("owner"), "alice")
-				.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				node_claimed_task.id,
+			)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), TaskStatus::Running.as_str())
+					.value(Alias::new("owner"), "alice")
+					.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		// Simulate a worker Run whose phase turned terminal in DB without RunEnded.
-		native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), "FAILED")
-				.and_where(Expr::col("id").eq(Expr::value(worker_run.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(worker_run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "FAILED")
+					.and_where(Expr::col("id").eq(Expr::value(worker_run.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
 
 		saved
 			.append_in(

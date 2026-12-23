@@ -194,7 +194,9 @@ pub(crate) async fn start(
 	access.require(&resource, NODE_USE).await?;
 	access.set_node(node.clone());
 	if scope.caller_kind == AppCallerKind::InlineScript {
-		let duty = scope.duty_id.ok_or(Error::Forbidden)?;
+		let duty = scope.duty_id.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
 		check_duty_list(&mut **access.tx, &tenant, duty, tool).await?;
 	}
 	let entry = catalog::entry(access, tool, "tool.invoke").await?;
@@ -243,7 +245,9 @@ pub(crate) async fn start(
 		StartInvocationOutcome::Started(record) => record,
 		StartInvocationOutcome::Deduplicated(record) => {
 			if !visible(access, &record).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 			return Ok(Call {
 				record,
@@ -259,7 +263,13 @@ pub(crate) async fn start(
 		}
 	};
 	let calling_run = match scope.run_id {
-		Some(run) => Some(run_metadata(access, run).await?.ok_or(Error::Forbidden)?),
+		Some(run) => Some(
+			run_metadata(access, run)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?,
+		),
 		None => None,
 	};
 	if let Some(run) = &calling_run {
@@ -347,7 +357,9 @@ pub(crate) async fn start_for_duty(
 	};
 	let run = run_metadata(access, run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?;
 	require_approved(f, access, &run, &record, input).await
 }
 
@@ -412,7 +424,9 @@ async fn check_duty_list(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let listed: Vec<String> = serde_json::from_value(listed.ok_or(Error::Forbidden)?)?;
+	let listed: Vec<String> = serde_json::from_value(listed.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::CapabilityUnapproved,
+	))?)?;
 	let wanted = format!("{}@{}", tool.id, tool.version);
 	if listed.contains(&wanted) {
 		Ok(())

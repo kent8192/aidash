@@ -12,18 +12,14 @@ use crate::{
 	admission::Profile,
 	bad,
 	journal::{read, save},
-	refusal, unavailable,
+	refusal::unwritten,
+	unavailable,
 };
 use aidash_runner_protocol::{
 	ExecutionPodErrorCode,
 	script::{ScriptReceipt, ScriptTest},
 };
-use axum::{
-	Json,
-	body::Bytes,
-	http::{Method, StatusCode, request::Parts},
-	response::{IntoResponse, Response},
-};
+use axum::http::StatusCode;
 use serde_json::json;
 use std::{
 	path::{Path, PathBuf},
@@ -65,23 +61,19 @@ impl Controller {
 			.map_err(|_| unavailable())
 	}
 
-	pub(crate) async fn script_test(&self, parts: &Parts, body: Bytes) -> Reply<Response> {
-		if parts.method != Method::POST {
-			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
-		}
+	pub(crate) async fn example_test(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
 		let until = hold(&self.config);
+		if test.seconds.get() > super::MAX_SECONDS {
+			return Err(bad());
+		}
 		let (test, digest) = blocking(move || {
-			let test: ScriptTest = serde_json::from_slice(&body).map_err(|_| bad())?;
-			if test.seconds.get() > super::MAX_SECONDS {
-				return Err(bad());
-			}
 			let digest = identity(&test)?;
 			Ok((test, digest))
 		})
 		.await?;
 		let operation = test.operation_id;
 		if let Some(receipt) = self.tested(operation, &digest)? {
-			return Ok(Json(receipt).into_response());
+			return Ok(receipt);
 		}
 		let (controller, same) = (self.clone(), digest.clone());
 		let receipt = self
@@ -90,7 +82,7 @@ impl Controller {
 				controller.run_example(test, &same).await
 			})
 			.await?;
-		Ok(Json(receipt.unwrap_or_else(|| running(operation))).into_response())
+		Ok(receipt.unwrap_or_else(|| running(operation)))
 	}
 
 	async fn run_example(&self, test: ScriptTest, digest: &str) -> Reply<ScriptReceipt> {
@@ -99,20 +91,14 @@ impl Controller {
 		if let Some(receipt) = self.tested(operation, digest)? {
 			return Ok(receipt);
 		}
-		if !self.admitted() {
-			return Err(refusal(
-				StatusCode::CONFLICT,
-				ExecutionPodErrorCode::AdmissionUnverified,
-				"admission unverified",
-			));
-		}
+		self.require_admission()?;
 		let image = match test.program.image.as_deref() {
 			None => None,
 			Some(wanted) => {
 				let digest =
 					pin(wanted).ok_or_else(|| refused("the image is not pinned to a digest"))?;
 				let image = operator_image(&self.config, digest).ok_or_else(|| {
-					refusal(
+					crate::refusal(
 						StatusCode::CONFLICT,
 						ExecutionPodErrorCode::SettingsMismatch,
 						"the image is not one this Runner is configured with",
@@ -148,7 +134,7 @@ impl Controller {
 			&path,
 			&json!({"operation_id":operation,"digest":digest,"status":"running","started_at":now()}),
 		)
-		.map_err(|_| unavailable())?;
+		.map_err(unwritten)?;
 		let profile = Profile::Script {
 			operation,
 			payload,
@@ -170,7 +156,7 @@ impl Controller {
 					&json!({"operation_id":operation,"digest":digest,"status":receipt.status,
 						"termination_confirmed":true,"receipt":receipt,"completed_at":now()}),
 				)
-				.map_err(|_| unavailable())?;
+				.map_err(unwritten)?;
 				Ok(receipt)
 			}
 			Err(error) => {

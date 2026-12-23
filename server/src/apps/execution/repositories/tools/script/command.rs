@@ -11,6 +11,7 @@ use crate::authorization::execution::{
 	script_command::{Admitted, ScriptCall},
 };
 use crate::{Error, Result, domain::Run, store::Store};
+use aidash_application::OutsideTx;
 use aidash_application::ports::capabilities::execution_pod::EgressCredential;
 use aidash_application::script_tools::protocol::{
 	ScriptArtifact, ScriptReceipt, ScriptRun, ScriptRunProfile, ScriptStatus,
@@ -65,6 +66,7 @@ impl ScriptEnd {
 /// have started it; the Runner keys the command by the invocation, so it never
 /// runs twice. `Err` means that nothing is decided yet and the step may retry.
 pub(crate) async fn execute(
+	outside: &mut OutsideTx,
 	store: &Store,
 	authority: &WorkerAuthority,
 	run: &Run,
@@ -83,27 +85,32 @@ pub(crate) async fn execute(
 	if let Some(end) = ScriptEnd::of(&record) {
 		return Ok(end);
 	}
-	let admitted = match authority.admit_script(store, run, &record).await {
+	let admitted = match authority.admit_script(outside, store, run, &record).await {
 		Ok(admitted) => admitted,
-		Err(error) => return refuse(store, &record, error).await,
+		Err(error) => return refuse(outside, store, &record, error).await,
 	};
 	if let Err(reason) = matches_schema(&record.input, &admitted.config.input_schema) {
 		let reason = format!("the input does not match the tool's input schema: {reason}");
-		return refuse(store, &record, Error::Invalid(reason)).await;
+		return refuse(outside, store, &record, Error::Invalid(reason)).await;
 	}
 	let artifacts = match bundles(store, &record.tenant, &admitted).await {
 		Ok(artifacts) => artifacts,
-		Err(error) => return refuse(store, &record, error).await,
+		Err(error) => return refuse(outside, store, &record, error).await,
 	};
-	ready(&admitted.pod).await?;
+	ready(outside, &admitted.pod).await?;
 	// From here the command may exist, so every way out ends in a settlement.
-	let outcome = dispatch(store, run, &record, &admitted, artifacts).await?;
+	let outcome = dispatch(outside, store, run, &record, &admitted, artifacts).await?;
 	let end = decide(&admitted.config.output_schema, record.replay, &outcome);
-	settle(store, &record, end).await
+	settle(outside, store, &record, end).await
 }
 
 /// Ends a call that can never start. Another failure is left for a retry.
-async fn refuse(store: &Store, record: &InvocationRecord, error: Error) -> Result<ScriptEnd> {
+async fn refuse(
+	outside: &mut OutsideTx,
+	store: &Store,
+	record: &InvocationRecord,
+	error: Error,
+) -> Result<ScriptEnd> {
 	// An earlier worker may have sent the command: only the Runner knows its end.
 	if record.dispatched_at.is_some() {
 		return Err(error);
@@ -117,6 +124,7 @@ async fn refuse(store: &Store, record: &InvocationRecord, error: Error) -> Resul
 	};
 	tracing::info!(invocation = %record.id, %reason, "a Script tool call was refused");
 	settle(
+		outside,
 		store,
 		record,
 		Decided {
@@ -162,6 +170,7 @@ async fn bundles(store: &Store, tenant: &str, admitted: &Admitted) -> Result<Vec
 
 /// Sends the command and waits for its end. `Err` only before it was sent.
 async fn dispatch(
+	outside: &mut OutsideTx,
 	store: &Store,
 	run: &Run,
 	record: &InvocationRecord,
@@ -179,6 +188,7 @@ async fn dispatch(
 	} else {
 		let ttl = Duration::from_secs(COMMAND_SECONDS.get().into()) + CREDENTIAL_GRACE;
 		let token = issue_command_credential(
+			outside,
 			store,
 			CommandCredential {
 				tenant: &record.tenant,
@@ -192,14 +202,14 @@ async fn dispatch(
 		.await?;
 		Some(EgressCredential(token))
 	};
-	let mut tx = store
+	let scope = TenancyScope::tenant(&record.tenant)?;
+	let first = store
 		.pool
-		.begin(&TenancyScope::tenant(&record.tenant)?)
+		.scoped_with(outside, &scope, async |tx| {
+			script_tools::mark_dispatched(&mut **tx, &record.tenant, record.id, chrono::Utc::now())
+				.await
+		})
 		.await?;
-	let first =
-		script_tools::mark_dispatched(tx.as_mut(), &record.tenant, record.id, chrono::Utc::now())
-			.await?;
-	tx.commit().await?;
 	let command = ScriptRun {
 		profile: ScriptRunProfile::ScriptTool,
 		operation_id: record.id,
@@ -211,7 +221,7 @@ async fn dispatch(
 		proxy_credential: credential,
 		seconds: COMMAND_SECONDS,
 	};
-	Ok(run_command(&*admitted.pod.runtime, &command, !first).await)
+	Ok(run_command(outside, &*admitted.pod.runtime, &command, !first).await)
 }
 
 /// What an outcome means for the invocation.
@@ -280,10 +290,15 @@ fn decide(output_schema: &Value, replay: ScriptReplay, outcome: &ScriptOutcome) 
 
 /// Records the end and revokes the credential in one transaction. When the
 /// Run ended first, its settlement stands and is returned.
-async fn settle(store: &Store, record: &InvocationRecord, decided: Decided) -> Result<ScriptEnd> {
+async fn settle(
+	outside: &mut OutsideTx,
+	store: &Store,
+	record: &InvocationRecord,
+	decided: Decided,
+) -> Result<ScriptEnd> {
 	let mut attempt = 0;
 	let recorded = loop {
-		match record_end(store, record, &decided).await {
+		match record_end(outside, store, record, &decided).await {
 			Err(error) if error.has_database_code("55P03") && attempt < SETTLE_ATTEMPTS => {
 				attempt += 1;
 				tokio::time::sleep(SETTLE_PAUSE).await;
@@ -298,7 +313,8 @@ async fn settle(store: &Store, record: &InvocationRecord, decided: Decided) -> R
 			// The end is not recorded, but the command is over: its credential
 			// must not outlive it.
 			if let Err(revoke) =
-				super::revoke_invocation_credentials(store, &record.tenant, record.id).await
+				super::revoke_invocation_credentials(outside, store, &record.tenant, record.id)
+					.await
 			{
 				tracing::error!(
 					invocation = %record.id,
@@ -312,34 +328,35 @@ async fn settle(store: &Store, record: &InvocationRecord, decided: Decided) -> R
 }
 
 async fn record_end(
+	outside: &mut OutsideTx,
 	store: &Store,
 	record: &InvocationRecord,
 	decided: &Decided,
 ) -> Result<InvocationRecord> {
-	let mut tx = store
+	let scope = TenancyScope::tenant(&record.tenant)?;
+	store
 		.pool
-		.begin(&TenancyScope::tenant(&record.tenant)?)
-		.await?;
-	let ended = settlement::end(
-		tx.as_mut(),
-		&record.tenant,
-		record.id,
-		Ending {
-			status: decided.status,
-			output: decided.output.as_ref(),
-			error: decided.error.as_deref(),
-			image_digest: decided.image_digest.as_deref(),
-		},
-	)
-	.await?;
-	let ended = match ended {
-		Some(ended) => ended,
-		None => script_tools::get_invocation(tx.as_mut(), &record.tenant, record.id)
-			.await?
-			.ok_or_else(|| Error::NotFound("Script tool invocation".into()))?,
-	};
-	tx.commit().await?;
-	Ok(ended)
+		.scoped_with(outside, &scope, async |tx| {
+			let ended = settlement::end(
+				&mut **tx,
+				&record.tenant,
+				record.id,
+				Ending {
+					status: decided.status,
+					output: decided.output.as_ref(),
+					error: decided.error.as_deref(),
+					image_digest: decided.image_digest.as_deref(),
+				},
+			)
+			.await?;
+			match ended {
+				Some(ended) => Ok(ended),
+				None => script_tools::get_invocation(&mut **tx, &record.tenant, record.id)
+					.await?
+					.ok_or_else(|| Error::NotFound("Script tool invocation".into())),
+			}
+		})
+		.await
 }
 
 #[cfg(test)]

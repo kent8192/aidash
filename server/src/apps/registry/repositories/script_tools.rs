@@ -3,10 +3,11 @@
 //!
 //! Covers `script_tool_dependencies`, `script_tool_tests`,
 //! `script_tool_invocations` and `script_tool_agent_calls` created by
-//! `registry/0133_script_tools.rs`. A transaction advisory lock serializes
+//! `registry/0137_script_tools.rs`. A transaction advisory lock serializes
 //! idempotency checks per Node, caller, tool version and key, and ADR 0106
 //! decides what a retry may do.
 
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native;
 use crate::{Error, Result};
 use aidash_domain::registry::EntityRef;
@@ -14,8 +15,8 @@ use aidash_domain::tool::script::ScriptReplay;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, Func, IntoIden as _, LockBehavior, LockType, OnConflict,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, Func, IntoIden as _, OnConflict, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -479,20 +480,16 @@ async fn lock_idempotency_key(
 		input.tool_version,
 		key,
 	))?;
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::advisory_xact_late(
+		tx,
+		LockResource::AdvisoryScriptToolCall,
+		LockKey::Text(lock_key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 /// Starts a Script tool invocation, or returns the one the same caller already
@@ -525,7 +522,6 @@ pub(crate) async fn start_invocation(
 				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
 				.and_where(Expr::col("tool_id").eq(Expr::value(input.tool_id)))
 				.and_where(Expr::col("tool_version").eq(Expr::value(input.tool_version)))
-				.lock(LockType::Update)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_optional(&mut *tx)
@@ -708,7 +704,7 @@ pub(crate) async fn lock_running(
 	for column in INVOCATION_COLUMNS {
 		query.column((calls.clone(), Alias::new(column)));
 	}
-	let sql = query
+	let open = query
 		.from(calls.clone())
 		.inner_join(
 			runs.clone(),
@@ -729,14 +725,20 @@ pub(crate) async fn lock_running(
 				.eq(Expr::value(InvocationStatus::Running.as_str())),
 		)
 		.order_by((calls, Alias::new("id")), Order::Asc)
-		.lock(LockType::Update)
-		.lock_tables(["script_tool_invocations"])
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	crate::database::contention::row(
 		"script_tool_invocations",
 		task,
-		native::query(&sql).fetch_all(&mut *tx),
+		lock_order::query_all(
+			tx,
+			LockResource::ScriptToolInvocations,
+			vec![LockKey::All],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			open,
+			Some(&["script_tool_invocations"]),
+			None,
+		),
 	)
 	.await?
 	.iter()
@@ -854,16 +856,22 @@ pub(crate) async fn hold_running(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<InvocationRecord> {
-	native::query(
-		&Query::select()
+	let keys = vec![LockKey::Uuid(id)];
+	let behavior = lock_order::late_in(tx, LockResource::ScriptToolInvocations, &keys).await?;
+	lock_order::query_optional(
+		tx,
+		LockResource::ScriptToolInvocations,
+		keys,
+		LockMode::Share,
+		behavior,
+		Query::select()
 			.columns(INVOCATION_COLUMNS.map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_optional(&mut *tx)
 	.await?
 	.map(|row| invocation_from_row(&row))
 	.transpose()?
@@ -994,16 +1002,21 @@ pub(crate) async fn hold_wanted(
 	tenant: &str,
 	task: Uuid,
 ) -> Result<()> {
-	let stopped: Option<Option<DateTime<Utc>>> = native::query_scalar(
-		&Query::select()
+	let keys = vec![LockKey::Uuid(task)];
+	let behavior = lock_order::late_in(tx, LockResource::ScriptToolAgentCalls, &keys).await?;
+	let stopped: Option<Option<DateTime<Utc>>> = lock_order::scalar_optional(
+		tx,
+		LockResource::ScriptToolAgentCalls,
+		keys,
+		LockMode::Share,
+		behavior,
+		Query::select()
 			.column(Alias::new("stopped_at"))
 			.from(Alias::new("script_tool_agent_calls"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *tx)
 	.await?;
 	if stopped.flatten().is_some() {
 		return Err(Error::Conflict(
@@ -1025,19 +1038,24 @@ pub(crate) async fn stop_agent_calls(
 		return Ok(());
 	};
 	let wanted = || Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value));
-	let sql = Query::select()
+	let links = Query::select()
 		.column(Alias::new("task_id"))
 		.from(Alias::new("script_tool_agent_calls"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(wanted())
 		.order_by(Alias::new("task_id"), Order::Asc)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	crate::database::contention::row(
 		"script_tool_agent_calls",
 		*first,
-		native::query_scalar::<Uuid>(&sql).scalar_all(&mut *tx),
+		lock_order::scalar_all::<Uuid>(
+			tx,
+			LockResource::ScriptToolAgentCalls,
+			tasks.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			links,
+		),
 	)
 	.await?;
 	native::query(
@@ -1291,19 +1309,25 @@ pub(crate) async fn append_log(
 	(id, run): (Uuid, Uuid),
 	entry: Value,
 ) -> Result<bool> {
-	let current = native::query(
-		&Query::select()
+	let current = lock_order::query_optional(
+		tx,
+		LockResource::ScriptToolInvocations,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		None,
+		Query::select()
 			.columns(["logs", "status"].map(Alias::new))
 			.from(Alias::new("script_tool_invocations"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_optional(&mut *tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied,
+	))?;
 	let status: String = current.try_get("status")?;
 	if InvocationStatus::parse(&status)?.is_terminal() {
 		return Err(Error::Conflict(format!(

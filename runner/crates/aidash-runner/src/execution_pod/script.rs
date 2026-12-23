@@ -1,4 +1,5 @@
-//! Script tool calls in the Run's Task Pod (`/v2/scripts/run`, `/v2/scripts/stop`).
+//! Script tool calls in the Run's Task Pod (`scripts/run` and `scripts/stop` of
+//! `/v3/tasks/{task}/`).
 //!
 //! A call is a command record of kind `script`, so the Run's stop, the Pod's
 //! removal and a Runner restart treat it as any other command. A claim beside
@@ -8,11 +9,15 @@ use super::*;
 use crate::script::{
 	self, KIND, LAST_LOOK, LAUNCHER, Launch, MAX_SECONDS, Payload, blocking, conflict,
 };
+use crate::{
+	ScriptControl,
+	task_pods::{Bound, Gate},
+};
 use aidash_runner_protocol::{
 	EgressCredential,
-	script::{ScriptReceipt, ScriptRun, ScriptStatus, ScriptStop},
+	script::{ScriptReceipt, ScriptRun, ScriptStatus, ScriptStop, ScriptTest},
+	task::TaskRequest,
 };
-use serde::de::DeserializeOwned;
 use std::{io::ErrorKind, path::Path};
 use tokio::time::Instant;
 
@@ -26,20 +31,6 @@ const CLAIM_KEPT: Duration = Duration::from_secs(7 * 86400);
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
 /// Within the time the server waits for a stop.
 const STOP_LIMIT: Duration = Duration::from_secs(40);
-
-/// Splits a request from what the Task Pod client adds to every body.
-fn parse<T: DeserializeOwned>(body: &[u8]) -> Reply<(Value, T)> {
-	let mut request: Value = serde_json::from_slice(body).map_err(|_| bad())?;
-	let fields = request.as_object_mut().ok_or_else(bad)?;
-	let mut place = json!({"scratch_space_id":fields.get("scratch_space_id")});
-	for key in ["placement", "lease_expires_at", "confirmed_layer_owner"] {
-		if let Some(value) = fields.remove(key) {
-			place[key] = value
-		}
-	}
-	let request = serde_json::from_value(request).map_err(|_| bad())?;
-	Ok((place, request))
-}
 
 fn load(path: &Path) -> Reply<Option<Value>> {
 	match read(path) {
@@ -94,21 +85,18 @@ fn receipt(operation: Uuid, r: &Value) -> Reply<ScriptReceipt> {
 
 /// One checked `ScriptRun`, with its credential apart from everything recorded.
 struct Call {
-	place: Value,
 	run: ScriptRun,
 	digest: String,
 	credential: Option<EgressCredential>,
 }
 
-fn call(body: &[u8]) -> Reply<Call> {
-	let (place, mut run) = parse::<ScriptRun>(body)?;
+fn check(mut run: ScriptRun) -> Reply<Call> {
 	if run.seconds.get() > MAX_SECONDS {
 		return Err(bad());
 	}
 	let credential = run.proxy_credential.take();
 	let digest = script::identity(&run)?;
 	Ok(Call {
-		place,
 		run,
 		digest,
 		credential,
@@ -131,39 +119,26 @@ fn prepare(run: &ScriptRun) -> Reply<Payload> {
 	.payload()
 }
 
+#[async_trait::async_trait]
+impl ScriptControl for Controller {
+	async fn run_script(&self, task: Uuid, call: TaskRequest<ScriptRun>) -> Reply<ScriptReceipt> {
+		let until = script::hold(&self.config);
+		// Results and stops stay available while admission is closed.
+		let (at, run) = self.bind(task, call, Gate::Supervision).await?;
+		let call = blocking(move || check(run)).await?;
+		self.follow_script(at, call, until).await
+	}
+	async fn stop_script(&self, task: Uuid, call: TaskRequest<ScriptStop>) -> Reply<ScriptReceipt> {
+		let deadline = Instant::now() + STOP_LIMIT;
+		let (at, stop) = self.bind(task, call, Gate::Supervision).await?;
+		self.end_script(at, stop, deadline).await
+	}
+	async fn test_script(&self, test: ScriptTest) -> Reply<ScriptReceipt> {
+		self.example_test(test).await
+	}
+}
+
 impl Controller {
-	pub(crate) async fn script(
-		&self,
-		task: Option<&str>,
-		route: &str,
-		body: Bytes,
-	) -> Reply<Response> {
-		let receipt = match route {
-			"scripts/run" => {
-				let call = blocking(move || call(&body)).await?;
-				self.run_script(task, call).await?
-			}
-			"scripts/stop" => {
-				let (place, stop) = parse::<ScriptStop>(&body)?;
-				self.stop_script(task, &place, &stop).await?
-			}
-			_ => return Ok(StatusCode::NOT_FOUND.into_response()),
-		};
-		Ok(Json(receipt).into_response())
-	}
-
-	/// The Pod a request names, once its placement is confirmed. Results and
-	/// stops stay available while admission is closed.
-	async fn script_pod(&self, task: Option<&str>, place: &Value, route: &str) -> Reply<Self> {
-		match task {
-			Some(task) if self.admitted() => self.bind_task(place, task, route).await?,
-			Some(task) if place["placement"]["task_id"] == task => {}
-			None if place["placement"].is_null() => {}
-			_ => return Err(bad()),
-		}
-		self.execution_scope(place)
-	}
-
 	fn claim_file(&self, operation: Uuid) -> PathBuf {
 		self.global_root
 			.join("script-operations")
@@ -205,19 +180,15 @@ impl Controller {
 		Ok(Some(pod))
 	}
 
-	async fn run_script(&self, task: Option<&str>, call: Call) -> Reply<ScriptReceipt> {
-		let until = script::hold(&self.config);
+	async fn follow_script(&self, at: Bound, call: Call, until: Instant) -> Reply<ScriptReceipt> {
 		let operation = call.run.operation_id;
 		let digest = call.digest.clone();
-		let here = self.script_pod(task, &call.place, "scripts/run").await?;
+		let here = at.scope.clone();
 		let mut pod = self.started_script(operation, &digest, &here)?;
 		if pod.is_none() {
-			let starter = here.clone();
 			let started = self
 				.scripts
-				.join((KIND, operation), &digest, until, async move {
-					starter.start_script(call).await
-				})
+				.join((KIND, operation), &digest, until, at.start_script(call))
 				.await?;
 			if started.is_none() {
 				return Ok(script::running(operation));
@@ -237,85 +208,6 @@ impl Controller {
 			}
 			tokio::time::sleep_until((Instant::now() + LOOK_AGAIN).min(until)).await;
 		}
-	}
-
-	/// Starts the script unless it already was. Answers once it is recorded.
-	async fn start_script(&self, call: Call) -> Reply<ScriptReceipt> {
-		let Call {
-			place,
-			run,
-			digest,
-			credential,
-		} = call;
-		let operation = run.operation_id;
-		if self.started_script(operation, &digest, self)?.is_some() {
-			return Ok(script::running(operation));
-		}
-		if !self.admitted() {
-			return Err(fail("admission_unverified"));
-		}
-		// A script without Declared Effects has nothing to reach.
-		let credential = credential.filter(|_| !run.program.effects.is_empty());
-		if let Some(credential) = &credential {
-			proxy(&self.config, &credential.0)?;
-		}
-		let (run, payload) = blocking(move || {
-			let payload = prepare(&run)?;
-			Ok((run, payload))
-		})
-		.await?;
-		let name = pod_name(&place)?;
-		let pod = self
-			.pod(&name)
-			.await?
-			.ok_or_else(|| fail("pod_unavailable"))?;
-		let image = script::image_digest(&pod, IMAGE_CONTAINER)
-			.ok_or_else(|| fail("image_status_unavailable"))?;
-		if let Some(wanted) = &run.program.image
-			&& !runs_image(&pod, wanted)
-		{
-			return Err(fail("settings_mismatch"));
-		}
-		let scope = self
-			.root
-			.strip_prefix(&self.global_root)
-			.ok()
-			.and_then(Path::to_str)
-			.ok_or_else(unavailable)?;
-		let claim_file = self.claim_file(operation);
-		let mut claim = json!({"operation_id":operation,"digest":digest,"scope":scope,"scratch_space_id":run.scratch_space_id,"run_id":run.run_id,"image_digest":image,"started":false,"claimed_at":now()});
-		save(&claim_file, &claim).map_err(|_| unavailable())?;
-		if let Some(claims) = claim_file.parent() {
-			script::prune(claims, CLAIM_KEPT, |path| {
-				path.extension().is_some_and(|e| e == "json")
-			});
-		}
-		let folder = format!("/tmp/aidash-script-{operation}");
-		let mut command = json!({"operation_id":operation,"scratch_space_id":run.scratch_space_id,"run_id":run.run_id,"placement":place["placement"],"code":format!("exec python3 -I -B {LAUNCHER} {folder} {} file",payload.digest),"timeout_seconds":run.seconds,"background":false,"image_digest":image,"staged":folder});
-		if let Some(credential) = credential {
-			command["proxy_credential"] = json!(credential)
-		}
-		let started = match self.stage(&name, &folder, payload.bytes).await {
-			Ok(()) => {
-				let _lock = self.execution_lock.lock().await;
-				self.submit_internal(command, KIND, Some(digest)).await
-			}
-			Err(error) => Err(error),
-		};
-		if let Err(error) = started {
-			// A refusal recorded by a stop keeps its claim.
-			if load(&self.command_file(&operation.to_string())?)?.is_none() {
-				let _ = std::fs::remove_file(&claim_file);
-			}
-			self.unstage(&name, &folder).await;
-			return Err(error);
-		}
-		claim["started"] = json!(true);
-		if save(&claim_file, &claim).is_err() {
-			// The command record still answers for the script while it is kept.
-			tracing::warn!(%operation, "a started script's claim was not updated");
-		}
-		Ok(script::running(operation))
 	}
 
 	async fn in_guest(&self, pod: &str, command: Vec<String>, input: Vec<u8>) -> bool {
@@ -379,32 +271,29 @@ impl Controller {
 	/// The script's current receipt. Processes it left behind are stopped first,
 	/// and `reason` stops the script itself.
 	async fn look_at_script(&self, operation: Uuid, reason: Option<&str>) -> Reply<ScriptReceipt> {
-		let _lock = self.execution_lock.lock().await;
-		let mut record =
-			load(&self.command_file(&operation.to_string())?)?.ok_or_else(unavailable)?;
+		let id = operation.to_string();
+		load(&self.command_file(&id)?)?.ok_or_else(unavailable)?;
 		let unknown = |error| match reason {
 			Some(_) => Err(error),
 			// The Pod did not answer this time. The script may go on.
 			None => Ok(script::running(operation)),
 		};
-		if let Err(error) = self.settle(&mut record, reason).await {
-			return unknown(error);
-		}
-		if let Some(left) = record["left_running"].as_str()
-			&& let Some(mut left) = load(&self.command_file(left)?)?
-		{
-			if let Err(error) = self.settle(&mut left, Some("stopped")).await {
-				return unknown(error);
-			}
-			if active(&left) {
-				return Ok(script::running(operation));
+		let record = match self.settle(&id, reason).await {
+			Ok(record) => record,
+			Err(error) => return unknown(error),
+		};
+		if let Some(left) = record["left_running"].as_str() {
+			match self.settle(left, Some("stopped")).await {
+				Ok(left) if active(&left) => return Ok(script::running(operation)),
+				Ok(_) => {}
+				Err(error) => return unknown(error),
 			}
 		}
 		receipt(operation, &record)
 	}
 
 	/// Records that this operation never starts, if nothing recorded it before.
-	async fn refuse_script(&self, place: &Value, stop: &ScriptStop, claim: &Value) -> Reply<()> {
+	async fn refuse_script(&self, at: &Bound, stop: &ScriptStop, claim: &Value) -> Reply<()> {
 		let _lock = self.execution_lock.lock().await;
 		if load(&self.command_file(&stop.operation_id.to_string())?)?.is_some() {
 			return Ok(());
@@ -414,24 +303,22 @@ impl Controller {
 		}
 		let mut image = claim["image_digest"].clone();
 		if image.is_null() {
-			let pod = self.pod(&pod_name(place)?).await?;
+			let pod = self.pod(&at.pod).await?;
 			image = json!(pod.and_then(|pod| script::image_digest(&pod, IMAGE_CONTAINER)));
 		}
-		self.persist(&json!({"operation_id":stop.operation_id,"scratch_space_id":allocation(place)?,"run_id":stop.run_id,"kind":KIND,"status":"refused","image_digest":image,"terminal_at":now()}))
+		self.persist(&json!({"operation_id":stop.operation_id,"scratch_space_id":at.allocation,"run_id":stop.run_id,"kind":KIND,"status":"refused","image_digest":image,"terminal_at":now()}))
 	}
 
-	async fn stop_script(
+	async fn end_script(
 		&self,
-		task: Option<&str>,
-		place: &Value,
-		stop: &ScriptStop,
+		at: Bound,
+		stop: ScriptStop,
+		deadline: Instant,
 	) -> Reply<ScriptReceipt> {
-		let deadline = Instant::now() + STOP_LIMIT;
-		let here = self.script_pod(task, place, "scripts/stop").await?;
 		let operation = stop.operation_id;
 		let claim = load(&self.claim_file(operation))?.unwrap_or_default();
 		let pod = if claim.is_null() {
-			here
+			at.scope.clone()
 		} else {
 			if claim["run_id"] != json!(stop.run_id)
 				|| claim["scratch_space_id"] != json!(stop.scratch_space_id)
@@ -440,7 +327,7 @@ impl Controller {
 			}
 			self.claimed(&claim)?
 		};
-		pod.refuse_script(place, stop, &claim).await?;
+		pod.refuse_script(&at, &stop, &claim).await?;
 		let record = load(&pod.command_file(&operation.to_string())?)?.ok_or_else(unavailable)?;
 		if record["run_id"] != json!(stop.run_id) {
 			return Err(conflict());
@@ -463,6 +350,101 @@ impl Controller {
 			}
 			tokio::time::sleep(LOOK_AGAIN).await;
 		}
+	}
+}
+
+impl Bound {
+	/// Starts the script unless it already was. Answers once it is recorded.
+	async fn start_script(self, call: Call) -> Reply<ScriptReceipt> {
+		let Call {
+			run,
+			digest,
+			credential,
+		} = call;
+		let scope = &self.scope;
+		let operation = run.operation_id;
+		if scope.started_script(operation, &digest, scope)?.is_some() {
+			return Ok(script::running(operation));
+		}
+		scope.require_admission()?;
+		// A script without Declared Effects has nothing to reach.
+		let credential = credential.filter(|_| !run.program.effects.is_empty());
+		if let Some(credential) = &credential {
+			proxy(&scope.config, &credential.0)?;
+		}
+		let (run, payload) = blocking(move || {
+			let payload = prepare(&run)?;
+			Ok((run, payload))
+		})
+		.await?;
+		let pod = scope
+			.pod(&self.pod)
+			.await?
+			.ok_or_else(|| fail("pod_unavailable"))?;
+		let image = script::image_digest(&pod, IMAGE_CONTAINER)
+			.ok_or_else(|| fail("image_status_unavailable"))?;
+		if let Some(wanted) = &run.program.image
+			&& !runs_image(&pod, wanted)
+		{
+			return Err(fail("settings_mismatch"));
+		}
+		let journal = scope
+			.root
+			.strip_prefix(&scope.global_root)
+			.ok()
+			.and_then(Path::to_str)
+			.ok_or_else(unavailable)?;
+		let claim_file = scope.claim_file(operation);
+		let mut claim = json!({"operation_id":operation,"digest":digest,"scope":journal,"scratch_space_id":run.scratch_space_id,"run_id":run.run_id,"image_digest":image,"started":false,"claimed_at":now()});
+		save(&claim_file, &claim).map_err(unwritten)?;
+		if let Some(claims) = claim_file.parent() {
+			script::prune(claims, CLAIM_KEPT, |path| {
+				path.extension().is_some_and(|e| e == "json")
+			});
+		}
+		let folder = format!("/tmp/aidash-script-{operation}");
+		let command = CommandRequest {
+			operation_id: operation.to_string(),
+			scratch_space_id: self.space.clone(),
+			run_id: run.run_id.to_string(),
+			code: format!(
+				"exec python3 -I -B {LAUNCHER} {folder} {} file",
+				payload.digest
+			),
+			expected_session_id: None,
+			cwd: None,
+			timeout_seconds: Some(run.seconds.get()),
+			background: false,
+			notify_on_exit: false,
+			proxy_credential: credential,
+		};
+		let start = Start {
+			kind: KIND,
+			client_digest: Some(digest),
+			session: None,
+			staged: Some(Staged {
+				folder: folder.clone(),
+				image,
+			}),
+		};
+		let started = match scope.stage(&self.pod, &folder, payload.bytes).await {
+			Ok(()) => self.submit(command, start).await,
+			Err(error) => Err(error),
+		};
+		if let Err(error) = started {
+			// A refusal recorded by a stop keeps its claim.
+			if load(&scope.command_file(&operation.to_string())?)?.is_none() {
+				let _ = std::fs::remove_file(&claim_file);
+			}
+			scope.unstage(&self.pod, &folder).await;
+			return Err(error);
+		}
+		claim["started"] = json!(true);
+		if save(&claim_file, &claim).is_err() {
+			// The command record still answers for the script while it is kept.
+			tracing::warn!(%operation, "a started script's claim was not updated");
+		}
+		Ok(script::running(operation))
 	}
 }
 

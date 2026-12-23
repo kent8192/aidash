@@ -71,6 +71,7 @@ pub(crate) struct Subject<'a> {
 /// example the Runner could not run has no receipt, so the whole registration
 /// fails with that error.
 pub(crate) async fn run_example_tests(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	config: &ScriptToolConfig,
 	artifacts: &[ScriptArtifact],
@@ -104,6 +105,7 @@ pub(crate) async fn run_example_tests(
 		})?;
 		let ran_at = Utc::now();
 		let receipt = script_tools::run_test(
+			outside,
 			runner,
 			&ScriptTest {
 				profile: ScriptTestProfile::ScriptExample,

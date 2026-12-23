@@ -95,7 +95,9 @@ pub struct TryScriptToolResponse {
 fn require_subject(actor: Actor) -> Result<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		)),
 	}
 }
 
@@ -113,32 +115,36 @@ pub async fn effects(
 	let result: Result<ScriptEffectsResponse> = async {
 		let identity = require_subject(actor)?;
 		let tenant = identity.tenant.clone();
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let res = async {
-			let reference = EntityRef {
-				id: id.clone(),
-				version: version.clone(),
-			};
-			let entry = catalog::entry(&mut access, &reference, "registry.read").await?;
-			let config = script_config(&entry)?;
-			let dependencies = list_dependencies(&mut **access.tx, &tenant, &id, &version).await?;
-			let pure = config.declared_effects.is_empty();
-			Ok(ScriptEffectsResponse {
-				id,
-				version,
-				language: config.language,
-				replay: config.replay,
-				declared_effects: config.declared_effects,
-				pure,
-				bundled_app: config.bundled_app,
-				image: config.image,
-				input_schema: config.input_schema,
-				output_schema: config.output_schema,
-				dependencies,
-			})
-		}
-		.await;
-		access.finish(res).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let reference = EntityRef {
+						id: id.clone(),
+						version: version.clone(),
+					};
+					let entry = catalog::entry(access, &reference, "registry.read").await?;
+					let config = script_config(&entry)?;
+					let dependencies =
+						list_dependencies(&mut **access.tx, &tenant, &id, &version).await?;
+					let pure = config.declared_effects.is_empty();
+					Ok(ScriptEffectsResponse {
+						id,
+						version,
+						language: config.language,
+						replay: config.replay,
+						declared_effects: config.declared_effects,
+						pure,
+						bundled_app: config.bundled_app,
+						image: config.image,
+						input_schema: config.input_schema,
+						output_schema: config.output_schema,
+						dependencies,
+					})
+				})
+				.await
+			},
+		))
+		.await
 	}
 	.await;
 	crate::http::json(result)
@@ -158,25 +164,28 @@ pub async fn tests(
 	let result: Result<ScriptTestsResponse> = async {
 		let identity = require_subject(actor)?;
 		let tenant = identity.tenant.clone();
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let res = async {
-			let reference = EntityRef {
-				id: id.clone(),
-				version: version.clone(),
-			};
-			let entry = catalog::entry(&mut access, &reference, "registry.read").await?;
-			script_config(&entry)?;
-			let receipts = list_tests(&mut **access.tx, &tenant, &id, &version).await?;
-			let all_passed = all_tests_passed(&receipts);
-			Ok(ScriptTestsResponse {
-				id,
-				version,
-				all_passed,
-				tests: receipts,
-			})
-		}
-		.await;
-		access.finish(res).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let reference = EntityRef {
+						id: id.clone(),
+						version: version.clone(),
+					};
+					let entry = catalog::entry(access, &reference, "registry.read").await?;
+					script_config(&entry)?;
+					let receipts = list_tests(&mut **access.tx, &tenant, &id, &version).await?;
+					let all_passed = all_tests_passed(&receipts);
+					Ok(ScriptTestsResponse {
+						id,
+						version,
+						all_passed,
+						tests: receipts,
+					})
+				})
+				.await
+			},
+		))
+		.await
 	}
 	.await;
 	crate::http::json(result)
@@ -197,29 +206,32 @@ pub async fn invocations(
 ) -> ViewResult<Response> {
 	let result: Result<ScriptInvocationsResponse> = async {
 		let identity = require_subject(actor)?;
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let res = async {
-			let reference = EntityRef {
-				id: id.clone(),
-				version: version.clone(),
-			};
-			let entry = catalog::entry(&mut access, &reference, "registry.read").await?;
-			script_config(&entry)?;
-			let records = script_calls::visible_invocations(
-				&mut access,
-				&reference,
-				query.offset,
-				query.limit,
-			)
-			.await?;
-			Ok(ScriptInvocationsResponse {
-				id,
-				version,
-				invocations: records,
-			})
-		}
-		.await;
-		access.finish(res).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					let reference = EntityRef {
+						id: id.clone(),
+						version: version.clone(),
+					};
+					let entry = catalog::entry(access, &reference, "registry.read").await?;
+					script_config(&entry)?;
+					let records = script_calls::visible_invocations(
+						access,
+						&reference,
+						query.offset,
+						query.limit,
+					)
+					.await?;
+					Ok(ScriptInvocationsResponse {
+						id,
+						version,
+						invocations: records,
+					})
+				})
+				.await
+			},
+		))
+		.await
 	}
 	.await;
 	crate::http::json(result)
@@ -242,18 +254,24 @@ pub async fn try_script(
 		let identity = require_subject(actor)?;
 		let node = NodeName::parse(&body.node)?;
 		let tool = EntityRef { id, version };
-		let mut access = Access::begin(&f.store, &identity).await?;
-		let started = script_calls::start(
-			&f,
-			&mut access,
-			&AppCallerScope::browser_session(),
-			&node,
-			&tool,
-			&body.input,
-			body.idempotency_key.as_deref(),
-		)
-		.await;
-		let call = access.finish(started).await?;
+		let call = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				Access::scoped(outside, &f.store, &identity, async |access| {
+					script_calls::start(
+						&f,
+						access,
+						&AppCallerScope::browser_session(),
+						&node,
+						&tool,
+						&body.input,
+						body.idempotency_key.as_deref(),
+					)
+					.await
+				})
+				.await
+			},
+		))
+		.await?;
 		f.notify.notify_waiters();
 		let status = if call.deduplicated {
 			StatusCode::OK

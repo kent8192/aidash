@@ -125,23 +125,24 @@ pub async fn generate_with_model(
 			false,
 		)
 		.await?;
-		let (charge, owner) = match scope.run_id {
-			Some(run) => (
-				budgets::charge_of(&mut **access.tx, run)
-					.await?
-					.ok_or(Error::Forbidden)?,
-				Attribution::for_run(&mut **access.tx, run).await?,
-			),
-			None => (
-				budgets::Charge {
-					tenant: tenant.clone(),
-					node: node.as_str().to_owned(),
-					root_subject: identity.subject.clone(),
-					duty: budgets::NO_DUTY,
-				},
-				Attribution::node(tenant.clone(), node.as_str().to_owned()),
-			),
-		};
+		let (charge, owner) =
+			match scope.run_id {
+				Some(run) => (
+					budgets::charge_of(&mut **access.tx, run).await?.ok_or(
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+					)?,
+					Attribution::for_run(&mut **access.tx, run).await?,
+				),
+				None => (
+					budgets::Charge {
+						tenant: tenant.clone(),
+						node: node.as_str().to_owned(),
+						root_subject: identity.subject.clone(),
+						duty: budgets::NO_DUTY,
+					},
+					Attribution::node(tenant.clone(), node.as_str().to_owned()),
+				),
+			};
 		let (gate, _) = budgets::gate_for(&mut **access.tx, &charge, Utc::now()).await?;
 		budgets::admit(gate)?;
 		let attempt = start_auxiliary(
@@ -167,13 +168,11 @@ pub async fn generate_with_model(
 	let call = attempt.call;
 	// The answer is paid for even when the caller hangs up, so asking and
 	// charging do not end with the request.
-	let response = tokio::spawn(ask(
-		f.clone(),
-		tenant.clone(),
-		config,
-		request,
-		attempt,
-		charge,
+	let (f, tenant) = (f.clone(), tenant.clone());
+	let response = tokio::spawn(crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			ask(outside, f, tenant, config, request, attempt, charge).await
+		}),
 	))
 	.await
 	.map_err(|error| Error::Internal(format!("the model request stopped: {error}")))??;
@@ -193,6 +192,7 @@ pub async fn generate_with_model(
 
 /// Asks the model, then records the answer's usage and charges the Budget.
 async fn ask(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	tenant: String,
 	config: ModelConfig,
@@ -216,7 +216,9 @@ async fn ask(
 		},
 	);
 	let result = match provider {
-		Ok(provider) => tokio::time::timeout(TIMEOUT, provider.infer(request, &NoProgress))
+		Ok(provider) => outside
+			.deadline(TIMEOUT)
+			.run(provider.infer(outside, request, &NoProgress))
 			.await
 			.unwrap_or_else(|_| {
 				Err(aidash_application::Error::upstream(
@@ -230,7 +232,7 @@ async fn ask(
 	let usage = aidash_application::model_calls::usage(&result);
 	f.store
 		.control_pool
-		.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
+		.atomic_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
 			if finish_auxiliary(tx, &attempt, &result).await?
 				&& !matches!(usage, UsageOutcome::Rejected { .. })
 			{

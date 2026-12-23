@@ -1,7 +1,7 @@
 //! Reinhardt ORM models for Script tool persistence (#1657).
 //!
-//! Field definitions match `registry/0133_script_tools.rs` and
-//! `registry/0135_script_tools_state.rs`.
+//! Field definitions match `registry/0137_script_tools.rs` and
+//! `registry/0139_script_tools_state.rs`.
 
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Json;

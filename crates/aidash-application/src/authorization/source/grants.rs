@@ -414,7 +414,11 @@ pub async fn description_mode<R: GrantRepository>(
 						return Err(unreachable_before_command(&target));
 					}
 				}
-				Err(Error::Forbidden) if revision_race && attempt < 2 => break,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_))
+					if revision_race && attempt < 2 =>
+				{
+					break;
+				}
 				Err(error) => return Err(error),
 			}
 		}
@@ -572,7 +576,14 @@ async fn description_pass<R: GrantRepository>(
 			*revision_race = true;
 			return Err(Error::Forbidden);
 		}
-		let fresh = &fresh.value;
+		// An admitted grant continues with the built-in Memory of the release that admitted
+		// it (ADR 0202). Before admission the receiver must still serve the pinned bytes.
+		let continuing = binding.is_some();
+		let fresh = if continuing {
+			fresh.value.clone().pinned_by(&inspection)
+		} else {
+			fresh.value.clone()
+		};
 		let semantic: Binding = serde_json::from_value(current.semantic)?;
 		let request = semantic.request();
 		if !fresh.satisfies(&inspection) {
@@ -584,9 +595,14 @@ async fn description_pass<R: GrantRepository>(
 		if receiver_only {
 			scope.append_subject(executor);
 		}
-		let rebound = scope.semantic_binding(&task, node, fresh, &request).await;
+		let rebound = scope.semantic_binding(&task, node, &fresh, &request).await;
 		scope.replace_subjects(sending);
-		if rebound? != semantic {
+		let rebound = if continuing {
+			rebound?.pinned_by(&semantic)
+		} else {
+			rebound?
+		};
+		if rebound != semantic {
 			return Err(Error::RemoteSemantic(Failure::Configuration));
 		}
 		// Read now, on every describe, so a list change reaches the receiver at its

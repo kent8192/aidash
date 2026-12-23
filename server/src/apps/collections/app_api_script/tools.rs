@@ -129,7 +129,9 @@ pub async fn call_script_tool(
 	let mut access = open_app_access(&f.store, identity).await?;
 	let readable = match script_calls::visible(&mut access, &ended).await {
 		Ok(true) => Ok(()),
-		Ok(false) => Err(Error::Forbidden),
+		Ok(false) => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		)),
 		Err(error) => Err(error),
 	};
 	access.finish(readable).await?;

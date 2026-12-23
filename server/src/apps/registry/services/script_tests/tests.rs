@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::{run_owner, run_root};
 use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::json;
@@ -16,6 +17,7 @@ struct Runner {
 impl RunnerTransport for Runner {
 	async fn request(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &str,
 		path: &str,
 		body: Option<&Value>,
@@ -54,6 +56,13 @@ fn config(example: Value) -> ScriptToolConfig {
 	.unwrap()
 }
 
+async fn run(runner: &Runner, example: Value) -> aidash_application::Result<ExampleTestReport> {
+	run_owner(run_root(async |outside| {
+		run_example_tests(outside, runner, &config(example), &[], SUBJECT).await
+	}))
+	.await
+}
+
 const SUBJECT: Subject<'static> = Subject {
 	tenant: "acme",
 	tool_id: "sum",
@@ -77,9 +86,7 @@ async fn an_example_passes_only_with_the_result_it_promises(
 	example["name"] = json!("one");
 	example["input"] = json!({"rows": [1]});
 	example["mock_models"] = json!({"classifier": [{"label": "a"}]});
-	let report = run_example_tests(&runner, &config(example), &[], SUBJECT)
-		.await
-		.unwrap();
+	let report = run(&runner, example).await.unwrap();
 	assert_eq!(report.receipts[0].passed, passes, "{report:?}");
 	assert_eq!(report.receipts[0].image_digest, IMAGE);
 	assert_eq!(refuse_failed(&report).is_ok(), passes);
@@ -97,11 +104,7 @@ async fn a_test_without_an_observed_image_is_not_a_receipt() {
 	let mut runner = runner("completed", Some(json!({"total": 1})), None);
 	runner.result["image_digest"] = Value::Null;
 	let example = json!({"name": "one", "input": {}, "expected_output": {"total": 1}});
-	assert!(
-		run_example_tests(&runner, &config(example), &[], SUBJECT)
-			.await
-			.is_err()
-	);
+	assert!(run(&runner, example).await.is_err());
 	assert!(refuse_failed(&ExampleTestReport { receipts: vec![] }).is_err());
 }
 

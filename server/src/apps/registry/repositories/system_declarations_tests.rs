@@ -63,17 +63,23 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 	};
 	registry.seed_system().await.unwrap();
 	assert_eq!(stored(&store, &tenant, &reference).await, built);
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&reference,
-			0,
-			true,
-			"fixture",
-		)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&reference,
+					0,
+					true,
+					"fixture",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let issued = authorization
 		.issue_credential("acme", "reader", 3600, "fixture")
 		.await
@@ -101,11 +107,17 @@ async fn startup_overwrites_differing_system_bytes_and_reads_serve_the_build(
 		.await
 		.unwrap();
 	assert_eq!(read, built);
-	let single = catalog::get(&store, &reader, &reference).await.unwrap();
+	let (single, listed) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let single = catalog::get(outside, &store, &reader, &reference).await?;
+			let listed = catalog::list(outside, &store, &reader, &Search::default()).await?;
+			Ok::<_, crate::Error>((single, listed))
+		}),
+	)
+	.await
+	.unwrap();
 	assert_eq!(single, built);
-	let listed = catalog::list(&store, &reader, &Search::default())
-		.await
-		.unwrap()
+	let listed = listed
 		.into_iter()
 		.filter(|entry| entry.id == reference.id && entry.version == reference.version)
 		.collect::<Vec<_>>();

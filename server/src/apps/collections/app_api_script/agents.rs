@@ -159,7 +159,9 @@ async fn thread_of(
 	};
 	let own = run_metadata(access, run)
 		.await?
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?
 		.thread_id;
 	if asked.is_some_and(|asked| asked != own) {
 		return Err(Error::Invalid(
@@ -494,7 +496,9 @@ async fn answered(
 		if !access.allowed(task.thread_id, "thread.read").await?
 			|| !access.task_visible(&task).await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		let message: Option<Message> = crate::database::query_as(
 			&Query::select()
@@ -516,7 +520,9 @@ async fn answered(
 			Error::NotFound(format!("the answer of the Agent's Task {}", task.id))
 		})?;
 		if !access.message_visible(&message).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		let run = run_of_task(&mut access, task.id).await?;
 		let output =

@@ -1,10 +1,19 @@
 use super::*;
+use aidash_runner_protocol::{
+	PodReceipt,
+	task::{
+		AllocationHealth, CapacityMetrics, Deleted, EnsurePod, ExpandRequest, ExpandResponse,
+		LayerRelease, ObservationPoll, PodEnded, PodLifecycle, PoolRequest, PoolResponse, Prune,
+		PruneChunk, Quiesce, Quiescent, Released, SnapshotRequest, StorageCapacity, TaskRequest,
+	},
+};
+use axum::{body::Body, http::request::Parts};
 use kube_transport::KubeTransport;
 use serde_json::Value;
 use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 
-type Lock = Arc<Mutex<()>>;
+pub(crate) type Lock = Arc<Mutex<()>>;
 #[derive(Clone)]
 pub struct Controller {
 	pub(crate) kube: Arc<dyn KubeTransport>,
@@ -15,14 +24,20 @@ pub struct Controller {
 	pub(crate) index: Arc<OnceLock<allocation::Index>>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
+	pub(crate) disposable_profiles: bool,
 	pub(crate) task_lock: Lock,
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
 	pub(crate) scripts: Arc<script::Works>,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
-	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
-	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
+	pub(crate) storage_samples:
+		Arc<std::sync::Mutex<HashMap<(Uuid, u64), task_pods::StorageSample>>>,
+	pub(crate) observations: Arc<Mutex<task_pods::ObservationState>>,
+	/// The newest generation of each Warm Pod row this Runner retired.
+	pub(crate) pool_retired: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+	/// The Task Pod this controller acts for, once `execution_scope` chose one.
+	pub(crate) placement: Option<Value>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -45,6 +60,7 @@ impl Controller {
 			index: Default::default(),
 			external_state: Default::default(),
 			external_lock: Default::default(),
+			disposable_profiles: false,
 			task_lock: Default::default(),
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
@@ -52,10 +68,20 @@ impl Controller {
 			scripts: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
-			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
+			observations: Arc::new(Mutex::new(task_pods::ObservationState::new())),
+			pool_retired: Default::default(),
+			placement: None,
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
+	}
+	/// Let External Agent jobs run on copies of a profile, which lose the sessions
+	/// made on them. Only the tests of the copy mechanism call this: no setting
+	/// reaches it, so a deployment keeps every session (ADR 0252).
+	#[doc(hidden)]
+	pub fn with_disposable_profiles(mut self) -> Self {
+		self.disposable_profiles = true;
+		self
 	}
 	pub(crate) fn image_source(&self) -> Reply<&str> {
 		self.resolved_image_source
@@ -227,6 +253,82 @@ pub fn runner_manifest() -> RunnerManifest {
 	}
 }
 #[async_trait::async_trait]
+impl TaskPodControl for Controller {
+	async fn observations(&self, boot: Option<Uuid>, after: u64) -> Reply<ObservationPoll> {
+		self.observe(boot, after).await
+	}
+	async fn expand(&self, request: ExpandRequest) -> Reply<ExpandResponse> {
+		self.expand_volume(request).await
+	}
+	async fn reconcile_pool(&self, request: PoolRequest) -> Reply<PoolResponse> {
+		self.pool(request).await
+	}
+}
+#[async_trait::async_trait]
+impl TaskLayerControl for Controller {
+	async fn ensure(&self, task: Uuid, request: TaskRequest<EnsurePod>) -> Reply<PodReceipt> {
+		self.start_task_pod(task, request).await
+	}
+	async fn stop(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		let stopped = self.end_task_pod(task, request, "stopped").await?;
+		Ok(PodEnded {
+			gone: !stopped,
+			stopped,
+			deleted: false,
+		})
+	}
+	async fn delete(&self, task: Uuid, request: TaskRequest<PodLifecycle>) -> Reply<PodEnded> {
+		let deleted = self.end_task_pod(task, request, "pod_lost").await?;
+		Ok(PodEnded {
+			gone: !deleted,
+			stopped: false,
+			deleted,
+		})
+	}
+	async fn quiesce(&self, task: Uuid, request: TaskRequest<Quiesce>) -> Reply<Quiescent> {
+		let quiescent = self.quiesce_layer(task, request).await?;
+		Ok(Quiescent { quiescent })
+	}
+	async fn checkpoint(&self, task: Uuid, request: TaskRequest<SnapshotRequest>) -> Reply<Body> {
+		self.copy_layer(task, request).await
+	}
+	async fn release(&self, task: Uuid, request: TaskRequest<LayerRelease>) -> Reply<Released> {
+		let released = self.release_layer(task, request).await?;
+		Ok(Released {
+			released,
+			gone: !released,
+		})
+	}
+	async fn prune(&self, task: Uuid, request: TaskRequest<Prune>) -> Reply<bool> {
+		self.prune_layer(task, request).await
+	}
+	async fn prune_chunk(&self, task: Uuid, request: TaskRequest<PruneChunk>) -> Reply<bool> {
+		self.stage_prune_chunk(task, request).await
+	}
+	async fn purge_legacy_space(&self, space: Uuid) -> Reply<Deleted> {
+		Controller::purge_legacy_space(self, &space.to_string()).await?;
+		Ok(Deleted { deleted: true })
+	}
+}
+#[async_trait::async_trait]
+impl BaseBlobControl for Controller {
+	async fn blob(&self, space: Uuid, digest: &str, parts: Parts, body: Bytes) -> Reply<Response> {
+		self.tus(&parts, body, space, digest).await
+	}
+}
+#[async_trait::async_trait]
+impl CapacityControl for Controller {
+	async fn storage_capacity(&self) -> Reply<StorageCapacity> {
+		self.storage().await
+	}
+	async fn capacity_metrics(&self) -> Reply<CapacityMetrics> {
+		self.capacity().await
+	}
+	async fn allocations(&self) -> Reply<Vec<AllocationHealth>> {
+		self.allocation_health().await
+	}
+}
+#[async_trait::async_trait]
 impl ControlPlane for Controller {
 	async fn health(&self) -> Reply<RunnerHealth> {
 		Ok(RunnerHealth {
@@ -310,59 +412,5 @@ impl ControlPlane for Controller {
 	}
 	async fn acknowledge(&self, id: Uuid, a: AllocationAck) -> Reply<AllocationAcknowledgement> {
 		self.ack_receipt(id, a).await
-	}
-	async fn dispatch(&self, p: Parts, b: Bytes) -> Reply<Response> {
-		let path = p.uri.path();
-		let family =
-			|s: &str| path == s || path.strip_prefix(s).is_some_and(|t| t.starts_with('/'));
-		if family("/v3/external-agent-jobs") {
-			return self.external(&p, b).await;
-		}
-		if family("/v2/journal-eval/sessions") || family("/v2/document-jobs") {
-			return self.isolated(&p, b).await;
-		}
-		if path == aidash_runner_protocol::script::TEST_PATH {
-			return self.script_test(&p, b).await;
-		}
-		if path == "/v2/allocations" && p.method == "GET" {
-			return self.allocations().await;
-		}
-		if path == "/v2/storage-capacity" && p.method == "GET" {
-			return self.storage_capacity().await;
-		}
-		if family("/v3/task-pods")
-			|| family("/v3/spaces")
-			|| matches!(
-				path,
-				"/v3/task-pool/reconcile" | "/v3/legacy-spaces/purge" | "/v2/capacity-metrics"
-			) {
-			return self.task(&p, b).await;
-		}
-		let (task, route) = if let Some(t) = path.strip_prefix("/v3/tasks/") {
-			let (id, r) = t.split_once('/').ok_or_else(bad)?;
-			if Uuid::parse_str(id).is_err() {
-				return Err(bad());
-			}
-			(Some(id), r)
-		} else if let Some(r) = path.strip_prefix("/v2/") {
-			(None, r)
-		} else {
-			return Ok(StatusCode::NOT_FOUND.into_response());
-		};
-		if p.method != "POST" {
-			return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
-		}
-		match route.split('/').next().unwrap_or_default() {
-			"base" | "layer" => self.task(&p, b).await,
-			"files" | "mcp" | "python" | "browser" | "previews" => self
-				.guest(task, route, b)
-				.await
-				.map(|v| Json(v).into_response()),
-			"scripts" => self.script(task, route, b).await,
-			"pods" | "commands" | "runs" | "background" | "changes" | "viewers" => {
-				self.execution(&p, b).await
-			}
-			_ => Ok(StatusCode::NOT_FOUND.into_response()),
-		}
 	}
 }

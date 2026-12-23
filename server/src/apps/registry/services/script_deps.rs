@@ -300,6 +300,7 @@ pub fn validate_dependencies(
 /// Fetches every package the base image does not have and builds one bundle
 /// per lock. A package that cannot be fetched and verified refuses the version.
 pub(crate) async fn fetch_bundles(
+	outside: &mut aidash_application::OutsideTx,
 	source: &dyn ScriptPackages,
 	locks: Vec<ValidatedDependencyLock>,
 ) -> Result<Vec<Bundle>> {
@@ -311,7 +312,10 @@ pub(crate) async fn fetch_bundles(
 			if is_in_base_image(&lock.ecosystem, &dep.name) {
 				continue;
 			}
-			let package = source.fetch(dep, left).await?;
+			let package = crate::database::provider_io::dispatch(outside, async || {
+				source.fetch(dep, left).await
+			})
+			.await?;
 			left = left.checked_sub(package.bytes.len()).ok_or_else(|| {
 				Error::Unprocessable(format!(
 					"script dependencies exceed {MAX_DEPENDENCY_BYTES} bytes"

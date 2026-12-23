@@ -133,6 +133,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "subnode_journal_events", TenantOwned),
 	table("execution", "subnode_journal_items", TenantOwned),
 	table("execution", "subnode_journal_participants", TenantOwned),
+	table("execution", "drive_job_staging", TenantOwned),
 	table("execution", "drive_job_blobs", TenantOwned),
 	table("execution", "drive_read_dependencies", TenantOwned),
 	table("execution", "drive_snapshot_pins", TenantOwned),
@@ -149,6 +150,7 @@ pub const TABLES: &[Table] = &[
 	table("execution", "core_execution_scopes", TenantOwned),
 	table("execution", "core_blobs", TenantOwned),
 	table("execution", "core_blob_uploads", TenantOwned),
+	table("execution", "core_blob_deletions", TenantOwned),
 	table("execution", "core_tus_uploads", TenantOwned),
 	table("execution", "core_tus_upload_parts", TenantOwned),
 	table("execution", "core_blob_references", TenantOwned),
@@ -161,6 +163,12 @@ pub const TABLES: &[Table] = &[
 	table("execution", "execution_task_layer_commands", TenantOwned),
 	table("execution", "execution_task_layer_sources", TenantOwned),
 	table("execution", "execution_task_capacity_waits", TenantOwned),
+	table("execution", "execution_task_settlements", TenantOwned),
+	table(
+		"execution",
+		"execution_external_effect_acknowledgements",
+		TenantOwned,
+	),
 	table("execution", "execution_space_base_versions", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
@@ -181,6 +189,9 @@ pub const TABLES: &[Table] = &[
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
 	table("execution", "external_agent_exchanges", TenantOwned),
+	table("execution", "external_agent_profiles", TenantOwned),
+	table("execution", "external_agent_profile_waits", TenantOwned),
+	table("execution", "external_agent_aimd_signals", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
 	named("execution", "core_capacity_limits"),
@@ -236,8 +247,12 @@ pub const TABLES: &[Table] = &[
 	table("execution", "run_inbox_heads", TenantOwned),
 	// the right to write a Card's team state (#1847, ADR 0222)
 	table("execution", "card_heads", TenantOwned),
+	// a Card's Conductor Requests, written only under its head (ADR 0240)
+	table("execution", "conductor_request_ledgers", TenantOwned),
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
+	// a Work Queue judgment handoff applied by the Card Writer (#2016, ADR 0233)
+	table("execution", "card_judge_requests", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
 	table("execution", "run_interventions", TenantOwned),
 	table("execution", "card_intervention_requests", TenantOwned),
@@ -311,11 +326,14 @@ pub const TABLES: &[Table] = &[
 	// the Master Key check
 	table("identity", "credential_store_keys", DeploymentWide),
 	table("identity", "credential_store_resources", TenantOwned),
+	table("identity", "retired_secret_names", DeploymentWide),
 	table("identity", "credential_store_versions", TenantOwned),
 	audit("identity", "dashboard_administration_history"),
 	table("identity", "dashboard_execution_origins", TenantOwned),
 	// External Identities
 	table("identity", "dashboard_identities", DeploymentWide),
+	// restorations asked of the common authentication service
+	table("identity", "identity_restorations", DeploymentWide),
 	// sign-in state
 	table("identity", "dashboard_login_transactions", DeploymentWide),
 	// back-channel logout
@@ -386,6 +404,7 @@ pub const TABLES: &[Table] = &[
 	// this Deployment's Plan Connection host ID
 	table("identity", "plan_connection_hosts", DeploymentWide),
 	table("identity", "plan_connections", TenantOwned),
+	table("identity", "plan_connection_refresh_claims", TenantOwned),
 	table("identity", "oauth_connections", TenantOwned),
 	table("identity", "remote_connection_calls", TenantOwned),
 	table("identity", "oauth_authorizations", TenantOwned),
@@ -566,6 +585,11 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
 	table("workspaces", "thread_queue_limits", TenantOwned),
+	table(
+		"workspaces",
+		"workspace_deliverable_lineage_events",
+		TenantOwned,
+	),
 ];
 
 #[cfg(test)]

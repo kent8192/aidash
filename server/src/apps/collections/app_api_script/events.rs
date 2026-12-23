@@ -181,7 +181,15 @@ pub async fn emit_event(
 		.as_ref()
 		.map_or(0, |delivered| delivered.receivers);
 	if let Some(delivered) = delivered {
-		after_topic(f, tenant, event_id, delivered).await;
+		let (f, tenant) = (f.clone(), tenant.clone());
+		let woken = crate::database::provider_io::try_isolated_root(move |outside| {
+			Box::pin(async move { after_topic(outside, &f, &tenant, event_id, delivered).await })
+		})
+		.await;
+		if let Err(error) = woken {
+			// The events are stored; the scheduler's next sweep delivers them.
+			tracing::warn!(%error, %event_id, "topic event delivery deferred; staying pending");
+		}
 	}
 	Ok(EmitEventResultObject {
 		event_id: event_id.into(),

@@ -6,14 +6,11 @@ use crate::apps::execution::repositories::run_stops;
 use crate::apps::registry::repositories::script_tools::{
 	self, Ending, InvocationRecord, InvocationStatus,
 };
-use crate::database::native;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use aidash_domain::tool::script::ScriptReplay;
 use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Order, Query};
 use uuid::Uuid;
 
 /// Stops the Agents and Script tools `invocation` waits for.
@@ -39,20 +36,25 @@ pub(crate) async fn stop_tasks(
 	script_tools::stop_agent_calls(tx, tenant, &tasks, Utc::now()).await?;
 	// The caller may hold Task and Run locks, so a busy child is tried again
 	// rather than waited for.
-	let sql = Query::select()
+	let open = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	crate::database::contention::row(
 		"task_executions",
 		first,
-		native::query_scalar::<Uuid>(&sql).scalar_all(&mut *tx),
+		lock_order::scalar_all::<Uuid>(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::All],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			open,
+		),
 	)
 	.await?;
 	run_stops::stop_runs(

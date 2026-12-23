@@ -311,20 +311,24 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	mapping["enabled"] = json!(true);
 	assert_eq!(acme_admin.send("POST", path, mapping.clone()).await.0, 200);
 	// Tenant approval is independent of the mapped subject's wildcard policy.
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		1,
-		false,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	// Disabling the mapped Agent hides it; the eight seeded built-in Agents
@@ -342,20 +346,24 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 	builtin.push(aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID);
 	builtin.sort();
 	assert_eq!(ids, builtin);
-	aidash_server::authorization::Authorization {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		2,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&aidash_server::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			2,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	// An explicit deny on the mapped local identity filters the remote result.

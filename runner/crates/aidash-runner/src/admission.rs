@@ -29,7 +29,6 @@ pub(crate) enum Profile {
 		output_bytes: u64,
 		disk_bytes: u64,
 		seconds: u64,
-		output_dir: std::path::PathBuf,
 	},
 	/// An example test of a Script tool (#1657).
 	Script {
@@ -57,6 +56,23 @@ pub(crate) fn image(pod: &Pod) -> Option<&str> {
 		.find(|c| c.name == "execution")?
 		.image
 		.as_deref()
+}
+
+/// Life of the admission Pod, which runs only the fixed isolation proof.
+const ADMISSION_POD_SECONDS: u64 = 720;
+/// Time a Pod outlives its operation. The server waits the same 240 s beyond the
+/// operation's time for start-up and output (#2198).
+const POD_MARGIN_SECONDS: u64 = 240;
+
+/// How long the Pod's containers run. A Pod that ended before its operation
+/// would fail work the server still allows.
+fn pod_seconds(profile: &Profile) -> u64 {
+	match profile {
+		Profile::Admission => ADMISSION_POD_SECONDS,
+		Profile::Query { seconds, .. }
+		| Profile::Document { seconds, .. }
+		| Profile::Script { seconds, .. } => seconds.saturating_add(POD_MARGIN_SECONDS),
+	}
 }
 
 fn ready(p: &Pod) -> bool {
@@ -90,13 +106,11 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		}
 		Profile::Admission => {}
 	}
-	let (image, lifetime) = match profile {
-		// The Pod outlives the script's time limit, which the Runner applies.
-		Profile::Script { image, seconds, .. } => (
-			image.as_ref().map_or(config["image"].clone(), |i| json!(i)),
-			seconds + 300,
-		),
-		_ => (config["image"].clone(), 720),
+	let image = match profile {
+		Profile::Script {
+			image: Some(image), ..
+		} => json!(image),
+		_ => config["image"].clone(),
 	};
 	let mut volumes = vec![];
 	let mut mounts = vec![];
@@ -123,6 +137,7 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			.push(json!({"name":"script","emptyDir":{"sizeLimit":SCRIPT_DIR_BYTES.to_string()}}));
 		mounts.push(json!({"name":"script","mountPath":SCRIPT_DIR}));
 	}
+	let idle = json!(["sleep", pod_seconds(profile).to_string()]);
 	let mut containers = vec![];
 	if let Profile::Document { input_size, .. } = profile {
 		let references_limit = input_size
@@ -132,13 +147,13 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			json!({"name":"references","emptyDir":{"sizeLimit":references_limit.to_string()}}),
 		);
 		mounts.push(json!({"name":"references","mountPath":"/references","readOnly":true}));
-		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep","720"],
+		containers.push(json!({"name":"stage","image":config["image"],"command":idle,
             "securityContext":security,"volumeMounts":[{"name":"references","mountPath":"/references"}],
             "resources":{"requests":{"cpu":"10m","memory":"8Mi"},"limits":{"cpu":"250m","memory":"64Mi"}}}));
 	}
 	containers.insert(
 		0,
-		json!({"name":"execution","image":image,"command":["sleep",lifetime.to_string()],
+		json!({"name":"execution","image":image,"command":idle,
     "securityContext":security,"volumeMounts":mounts,"resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":limits},
     "env":[{"name":"HOME","value":"/tmp/home"},{"name":"OPENBLAS_NUM_THREADS","value":"1"}]}),
 	);
@@ -307,7 +322,15 @@ impl Controller {
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
 		let name = format!("operation-{id}");
-		let created = self.kube.create(&pod).await?;
+		let created = {
+			let starting = self
+				.isolated_start(id)
+				.map_err(|_| anyhow::anyhow!("sandbox start unavailable"))?;
+			let _starting = starting.lock().await;
+			// A stop that found no Pod has already answered that none runs.
+			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
+			self.kube.create(&pod).await?
+		};
 		let uid = created.metadata.uid.context("pod uid")?;
 		let result = async {
 			let live = timeout(Duration::from_secs(90), async {
@@ -324,9 +347,16 @@ impl Controller {
 			self.run_profile(id, &live, &name, profile).await
 		}
 		.await;
-		self.kube
-			.delete(&name, &uid, Duration::from_secs(70))
-			.await?;
+		if result.is_ok() {
+			// `run_profile` succeeds only with the guard's stop proof.
+			self.kube
+				.delete(&name, &uid, Duration::from_secs(70))
+				.await?;
+		} else {
+			self.retire_isolated(id)
+				.await
+				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+		}
 		result
 	}
 	async fn run_profile(&self, id: Uuid, pod: &Pod, name: &str, profile: Profile) -> Result<V> {
@@ -555,7 +585,6 @@ impl Controller {
 				outputs,
 				output_bytes,
 				seconds,
-				output_dir,
 				..
 			} => {
 				let file = tokio::fs::File::open(&input_path).await?;
@@ -596,13 +625,14 @@ impl Controller {
 					doc_cmd,
 					vec![],
 					usize::try_from(output_bytes)?.min(8 << 20),
-					seconds.clamp(1, 600),
+					// The job names its own time, which grows with the document.
+					seconds,
 				)
 				.await?;
 				guard.freeze().await?;
 				let mut budget =
 					usize::try_from(output_bytes)?.min(usize::try_from(resources.working_bytes)?);
-				crate::journal::mkdir(&output_dir)?;
+				let mut saved = serde_json::Map::new();
 				let mut saved_files = Vec::new();
 				let mut candidates: Vec<String> = Vec::new();
 				if let Ok(summary) = serde_json::from_slice::<V>(&stdout) {
@@ -626,7 +656,7 @@ impl Controller {
 					budget = budget.saturating_sub(data.len());
 					let object_id = Uuid::new_v4().to_string();
 					let file_digest = hex::encode(Sha256::digest(&data));
-					std::fs::write(output_dir.join(&object_id), &data)?;
+					saved.insert(object_id.clone(), STANDARD.encode(&data).into());
 					saved_files.push(json!({
 						"path": rel,
 						"size": data.len(),
@@ -641,6 +671,7 @@ impl Controller {
 					"writer_frozen": true,
 					"termination_confirmed": true,
 					"files": saved_files,
+					"outputs": saved,
 				}))
 			}
 		}
@@ -724,6 +755,51 @@ mod tests {
 				.iter()
 				.all(|m| m["readOnly"] == true)
 		);
+		Ok(())
+	}
+
+	#[test]
+	fn a_pod_outlives_the_operation_it_runs() -> Result<()> {
+		let cfg = json!({"image":"runner","runtime_class":"runsc","cpu":1,"memory_bytes":1073741824,"working_bytes":4096,"temporary_bytes":4096});
+		// A 630-page book: 120 s and 30 s for each page.
+		let book = Profile::Document {
+			input_path: std::path::PathBuf::new(),
+			input_size: 1,
+			args: vec![],
+			outputs: vec![],
+			output_bytes: 1,
+			disk_bytes: 4096,
+			seconds: 19_020,
+		};
+		let query = Profile::Query {
+			code: String::new(),
+			input_path: std::path::PathBuf::new(),
+			seconds: 600,
+		};
+		let example = Profile::Script {
+			operation: Uuid::nil(),
+			payload: script::Payload {
+				bytes: vec![],
+				digest: String::new(),
+			},
+			image: None,
+			seconds: 600,
+		};
+		for (profile, containers, seconds) in [
+			(book, 2, "19260"),
+			(query, 1, "840"),
+			(example, 1, "840"),
+			(Profile::Admission, 1, "720"),
+		] {
+			let pod = serde_json::to_value(manifest(&cfg, Uuid::new_v4(), &profile)?)?;
+			let commands: Vec<_> = pod["spec"]["containers"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|container| container["command"].clone())
+				.collect();
+			assert_eq!(commands, vec![json!(["sleep", seconds]); containers]);
+		}
 		Ok(())
 	}
 }

@@ -37,6 +37,7 @@ use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
 };
+use aidash_domain::settlement::ReportSnapshot;
 use async_graphql::{
 	ComplexObject, Context, EmptySubscription, Enum, ErrorExtensions, ID, InputObject, Json,
 	Object, Schema, SimpleObject,
@@ -60,7 +61,7 @@ pub struct GraphqlContext {
 
 fn map_app_error(err: Error) -> async_graphql::Error {
 	let code = match err {
-		Error::Forbidden => "FORBIDDEN",
+		Error::Forbidden | Error::ForbiddenBecause(_) => "FORBIDDEN",
 		Error::Unauthorized => "UNAUTHORIZED",
 		Error::NotFound(_) => "NOT_FOUND",
 		Error::Conflict(_) => "CONFLICT",
@@ -1449,6 +1450,21 @@ impl QueryRoot {
 			.await
 			.map_err(map_app_error)?;
 		Ok(AidashRunPageObject::from(page))
+	}
+
+	/// How the work on a Node stands for the viewer: current states, how attempts
+	/// ended, stopped Cards and tainted Deliverables, as the Node's own report
+	/// gives them. The JSON is a `ReportSnapshot`.
+	async fn work_report(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+	) -> async_graphql::Result<Json<ReportSnapshot>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let report = aidash_data::work_report(&gql.federation, &gql.identity, &gql.scope, &node)
+			.await
+			.map_err(map_app_error)?;
+		Ok(Json(report))
 	}
 
 	#[allow(clippy::too_many_arguments)]

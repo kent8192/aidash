@@ -52,6 +52,9 @@ pub struct MemoryRemoteReadGate {
 	pub tenant: String,
 	#[field(null = true)]
 	pub deletion_notices: Option<Json<Vec<aidash_domain::memory::DeletionNotice>>>,
+	/// The index rows that the Run got at its start. Null before the start.
+	#[field(null = true)]
+	pub start_delivery: Option<Json<Vec<aidash_domain::memory::l0::DeliveredDocument>>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_history")]
@@ -247,6 +250,11 @@ pub struct MemoryModelAttempt {
 	/// historical unknown; an empty array is work performed outside a Run.
 	#[field(null = true)]
 	pub source_run_ids: Option<Json<Value>>,
+	/// The memory sources behind the topic hints that this call and the earlier
+	/// calls of its operation showed to the model. The answer is not used again
+	/// once one of them was withdrawn. NULL is historical.
+	#[field(null = true)]
+	pub hint_sources: Option<Json<Value>>,
 	/// Provider-reported facts, distinct from the policy tariff and allowance.
 	#[field(null = true)]
 	pub provider_usage: Option<Json<Value>>,

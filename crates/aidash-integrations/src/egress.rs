@@ -1190,6 +1190,7 @@ async fn serve_with_manager(
 			tunnels.flush_tallies(&*scopes).await;
 			return Ok(());
 		}
+		// allow-same-task-mux: pure egress HTTP gateway accept loop racing shutdown watch, sampling/tally intervals, and JoinSet connection completions; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = stopping.changed() => {},
 			_ = sampling.tick() => resources::sample(&tunnels, memory_limit),
@@ -1402,6 +1403,7 @@ async fn forward_app_api(
 			Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
 			Err(
 				aidash_application::Error::Forbidden
+				| aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::AuthorityRefused(_),
 			) => {
 				return refuse(StatusCode::FORBIDDEN, "app_api_script_only");
@@ -1644,7 +1646,9 @@ async fn forward_service(
 	let scope = match manager.resolve(&*scopes, token).await {
 		Ok(scope) => scope,
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_unavailable"),
@@ -1684,7 +1688,9 @@ async fn forward_service(
 		}
 		Ok(ExternalAdmission::Refused(refusal)) => return service_refused(&refusal),
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(aidash_application::Error::Refused(message))
@@ -1901,6 +1907,7 @@ async fn forward_service(
 		}
 	};
 	let body = body.map_err(|error: BoxError| error);
+	// allow-same-task-mux: pure egress proxy upload send racing cancellation watch; no DB tx, provider, or Runner work
 	let response = match tokio::select! {
 		refusal = stopped(&mut active_rx) => {
 			completion.status = refusal.status.as_u16();
@@ -2065,6 +2072,7 @@ async fn forward_service(
 	let mut bridge_active = active_rx.clone();
 	let output = async_stream::try_stream! {
 		loop {
+			// allow-same-task-mux: pure egress proxy downstream read racing cancellation watch; no DB tx, provider, or Runner work
 			let checked = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err(refusal),
 				next = tokio::time::timeout_at(deadline,tokio::time::timeout(IDLE,downstream.next())) => Ok(next),
@@ -2095,6 +2103,7 @@ async fn forward_service(
 			};
 			debits.count(Direction::Received, bytes.len());
 			yield Frame::data(bytes);
+			// allow-same-task-mux: pure egress proxy byte-debit flush racing cancellation watch; no DB tx, provider, or Runner work
 			let debit = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err((refusal, true)),
 				result = debits.flush_due(Direction::Received, deadline) => result.map_err(|refusal| (refusal, false)),
@@ -2113,11 +2122,13 @@ async fn forward_service(
 		let interrupted = {
 			let mut output = Box::pin(output);
 			let stop = loop {
+				// allow-same-task-mux: pure egress proxy frame forward racing cancellation watch; no DB tx, provider, or Runner work
 				let frame = tokio::select! {
 					refusal = stopped(&mut bridge_active) => break Some(refusal),
 					frame = output.next() => frame,
 				};
 				let Some(frame) = frame else { break None };
+				// allow-same-task-mux: pure egress proxy frame send racing cancellation watch; no DB tx, provider, or Runner work
 				tokio::select! {
 					refusal = stopped(&mut bridge_active) => break Some(refusal),
 					result = sender.send(frame) => if result.is_err() { break None },
@@ -2252,7 +2263,9 @@ async fn forward_external_agent_gateway(
 		Err(aidash_application::Error::Unauthorized) => {
 			return refuse(StatusCode::UNAUTHORIZED, "gateway_token_invalid");
 		}
-		Err(aidash_application::Error::Forbidden) => {
+		Err(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_),
+		) => {
 			return refuse(StatusCode::FORBIDDEN, "gateway_forbidden");
 		}
 		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
@@ -2393,6 +2406,7 @@ async fn forward_external_agent_gateway(
 		}
 	}
 	.map_err(|error: BoxError| error);
+	// allow-same-task-mux: pure egress external-agent gateway upload send racing cancellation watch; no DB tx, provider, or Runner work
 	let response = match tokio::select! {
 		refusal = stopped(&mut active_rx) => return refusal.response(),
 		response = tokio::time::timeout_at(
@@ -2456,6 +2470,7 @@ async fn forward_external_agent_gateway(
 	let output = async_stream::try_stream! {
 		let _monitor = monitor_guard;
 		loop {
+			// allow-same-task-mux: pure egress external-agent gateway downstream read racing cancellation watch; no DB tx, provider, or Runner work
 			let checked = tokio::select! {
 				refusal = stopped(&mut active_rx) => Err(refusal),
 				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => Ok(next),
@@ -2525,16 +2540,17 @@ pub async fn web_request_slot(
 		});
 	let (_, manager) = &*MANAGER;
 	let memory_limit = resources::memory_limit(memory_limit);
-	let mut samples = tokio::time::interval(resources::SAMPLE_INTERVAL);
 	let acquire = manager.acquire_watched_for(scope, || None);
 	tokio::pin!(acquire);
 	resources::sample(manager, memory_limit);
 	loop {
-		tokio::select! {
-			result = &mut acquire => return result
-				.map(|(permit, _)| permit)
-				.map_err(|(_, reason)| aidash_application::Error::Refused(reason.into())),
-			_ = samples.tick() => resources::sample(manager, memory_limit),
+		match tokio::time::timeout(resources::SAMPLE_INTERVAL, &mut acquire).await {
+			Ok(result) => {
+				return result
+					.map(|(permit, _)| permit)
+					.map_err(|(_, reason)| aidash_application::Error::Refused(reason.into()));
+			}
+			Err(_) => resources::sample(manager, memory_limit),
 		}
 	}
 }

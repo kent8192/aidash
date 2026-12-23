@@ -11,7 +11,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::types::PgBinOper;
 use reinhardt::query::{
-	Alias, BinOper, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, BinOper, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SelectStatement, SimpleExpr,
 };
 use serde_json::Value;
@@ -239,17 +239,20 @@ pub(crate) async fn lock_ask(
 	key: &str,
 	side: AskSide,
 ) -> Result<bool> {
-	let row: Option<PauseRow> = crate::database::native::query_as(
-		&Query::select()
+	let row: Option<PauseRow> = crate::database::lock_order::queries::query_optional_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("control"))
 			.column(Alias::new("control_source"))
 			.expr_as(paused_call(), Alias::new("paused_call"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok(false);
@@ -377,16 +380,31 @@ async fn add_to_run_list(
 	id: Uuid,
 	pattern: ToolPattern,
 ) -> Result<ToolList> {
-	let (sql, values) = Query::select()
-		.column(Alias::new(column))
-		.from(Alias::new(table))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or_else(|| crate::Error::NotFound("remote execution not found".into()))?;
+	let resource = match table {
+		"authorization_remote_admissions" => {
+			crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions
+		}
+		"authorization_remote_grants" => {
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants
+		}
+		_ => return Err(crate::Error::Invalid("unknown run list table".into())),
+	};
+	let row = crate::database::lock_order::query_optional(
+		tx,
+		resource,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new(column))
+			.from(Alias::new(table))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.ok_or_else(|| crate::Error::NotFound("remote execution not found".into()))?;
+	let row = row.into_inner();
 	let current: ToolList =
 		super::node_registrations::optional_json(&row, column)?.unwrap_or_default();
 	let updated = current.with(pattern)?;

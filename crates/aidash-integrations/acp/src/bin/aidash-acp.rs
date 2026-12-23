@@ -69,6 +69,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		.collect::<Vec<_>>()
 		.try_into()
 		.map_err(|_| "expected adapter, profile and workspace directory arguments")?;
+	let session_dir = env::var_os("AIDASH_ACP_SESSION_DIR")
+		.map(|value| {
+			let path = PathBuf::from(value);
+			if path.is_absolute() {
+				Ok(path)
+			} else {
+				Err("invalid ACP session directory")
+			}
+		})
+		.transpose()?;
 	let authentication_challenge_file = env::var_os("AIDASH_ACP_AUTH_CHALLENGE_FILE")
 		.map(|value| {
 			let path = PathBuf::from(value);
@@ -93,6 +103,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
+		session: session_dir.as_deref(),
 		authentication_challenge_file: authentication_challenge_file.as_deref(),
 		proxy,
 	};

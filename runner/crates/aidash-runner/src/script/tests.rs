@@ -104,8 +104,12 @@ fn dependencies_are_checked_against_their_digest() -> anyhow::Result<()> {
 	for (index, change) in changes.iter().enumerate() {
 		let mut program = run.program.clone();
 		change(&mut program);
-		let refusal = verify(&program).err().map(|failure| failure.0);
-		assert_eq!(refusal, Some(StatusCode::BAD_REQUEST), "change {index}");
+		let refusal = verify(&program).err().map(|failure| failure.code().clone());
+		assert_eq!(
+			refusal,
+			Some(ExecutionPodErrorCode::InvalidRequest),
+			"change {index}"
+		);
 	}
 	let mut bundled = run.program;
 	bundled.artifacts.clear();

@@ -7,7 +7,7 @@ use aidash_application::{
 use aidash_domain::semantic::{Source, mutations::Entry, remote::SourceRead};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
@@ -58,31 +58,21 @@ impl SemanticSourceScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn disclosed_entry(&mut self, id: Uuid) -> Result<Option<Entry>> {
-		let result: NativeResult<Option<crate::semantic::Entry>> = async {
-			let entry: Option<crate::semantic::Entry> = {
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("semantic_entries"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			};
-			Ok(entry)
-		}
-		.await;
-		result.map(|row| row.map(Into::into)).map_err(Into::into)
+		let entry: Option<crate::semantic::Entry> =
+			crate::database::lock_order::queries::query_optional_as(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.column(Asterisk)
+					.from(Alias::new("semantic_entries"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?;
+		Ok(entry.map(Into::into))
 	}
 	async fn source_permitted(&mut self, entry: &Entry) -> Result<bool> {
 		crate::semantic::service::Lease::Inherited(&mut *self.access)

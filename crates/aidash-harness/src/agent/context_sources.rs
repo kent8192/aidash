@@ -5,6 +5,7 @@ use super::*;
 impl Executor<'_> {
 	pub(super) async fn revisioned_instruction_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		bindings: &str,
@@ -32,7 +33,7 @@ impl Executor<'_> {
 				Err(error) => return Err(error),
 			}
 		}
-		let text = read_planned_source(self.environment, run, token, source, frame)
+		let text = read_planned_source(outside, self.environment, run, token, source, frame)
 			.await?
 			.and_then(|value| value.as_str().map(str::to_owned))
 			.unwrap_or_default();
@@ -44,6 +45,7 @@ impl Executor<'_> {
 
 	pub(super) async fn semantic_sources(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		plan: &[PlannedContextSource],
@@ -100,6 +102,7 @@ impl Executor<'_> {
 		}
 		let values = if let Some(key) = &key {
 			collect_data_phase(
+				outside,
 				self.environment,
 				run,
 				token,
@@ -123,6 +126,7 @@ impl Executor<'_> {
 }
 
 pub(super) async fn read_planned_source(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &mut Run,
 	token: Uuid,
@@ -130,7 +134,7 @@ pub(super) async fn read_planned_source(
 	frame: ContextSourceFrame<'_>,
 ) -> Result<Option<Value>> {
 	let read = environment
-		.context_source(run, &source.handle, token, frame)
+		.context_source(outside, run, &source.handle, token, frame)
 		.await;
 	finish_source_read(
 		environment.store(),
@@ -143,6 +147,7 @@ pub(super) async fn read_planned_source(
 }
 
 pub(super) async fn collect_data_phase(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	run: &mut Run,
 	token: Uuid,
@@ -155,7 +160,8 @@ pub(super) async fn collect_data_phase(
 		let ContextSourceTarget::Pinned(key) = &source.target else {
 			return Err(Error::Invalid("data source targets instructions".into()));
 		};
-		if let Some(value) = read_planned_source(environment, run, token, source, frame).await?
+		if let Some(value) =
+			read_planned_source(outside, environment, run, token, source, frame).await?
 			&& values.insert(key.clone(), value).is_some()
 		{
 			return Err(Error::Invalid(

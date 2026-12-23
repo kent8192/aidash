@@ -157,7 +157,7 @@ where
 	let mut error = None;
 	for part in run_parallel(work, |fut| fut).await {
 		match part {
-			Ok(part) => merged.merge(part.facts, part.incomplete),
+			Ok(part) => merged.merge_episode(part),
 			Err(e) => error = Some(e),
 		}
 	}

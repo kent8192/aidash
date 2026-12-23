@@ -24,6 +24,10 @@ pub mod model_calls;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
+pub mod outside_tx;
+pub use outside_tx::OutsideTx;
+pub mod task_group;
+pub use task_group::{TaskGroup, spawn_isolated};
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;
@@ -40,6 +44,7 @@ pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
 pub mod script_tools;
+pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
 pub mod tenancy;
@@ -71,6 +76,17 @@ impl PlacementContention {
 	}
 }
 
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
+impl From<aidash_domain::Error> for Error {
+	fn from(error: aidash_domain::Error) -> Self {
+		match error {
+			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			error => Self::Domain(error),
+		}
+	}
+}
+
 impl From<PlacementContention> for Error {
 	fn from(contention: PlacementContention) -> Self {
 		Self::TemporaryDatabase(Box::new(contention))
@@ -86,7 +102,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error(transparent)]
-	Domain(#[from] aidash_domain::Error),
+	Domain(aidash_domain::Error),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 	#[error("{0}")]
@@ -97,6 +113,12 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
@@ -123,6 +145,10 @@ pub enum Error {
 	/// Key, so nothing is sent to another Deployment.
 	#[error("federation_disabled")]
 	FederationDisabled,
+	/// The Card Writer refused a Conductor's wait or completion (ADR 0240 §6).
+	/// The Conductor thinks again with the denial as Goal feedback.
+	#[error(transparent)]
+	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),
@@ -130,6 +156,10 @@ pub enum Error {
 	Unauthorized,
 	#[error("forbidden")]
 	Forbidden,
+	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
+	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	#[error("forbidden")]
+	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
@@ -325,6 +355,34 @@ pub enum Error {
 }
 
 impl Error {
+	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// such as [`Error::AuthorityRefused`], are not included.
+	pub fn is_forbidden(&self) -> bool {
+		match self {
+			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::Domain(error) => error.is_forbidden(),
+			_ => false,
+		}
+	}
+
+	/// Whether a repository refused a change with this error. It then decided so
+	/// before it asked for a commit, so nothing was stored. After any other
+	/// error the commit may have taken effect.
+	pub(crate) fn is_refusal(&self) -> bool {
+		self.is_forbidden()
+			|| matches!(
+				self,
+				Self::Conflict(_) | Self::Invalid(_) | Self::NotFound(_) | Self::Unauthorized
+			)
+	}
+	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {
+		match self {
+			Self::ForbiddenBecause(reason) => Some(*reason),
+			Self::Domain(error) => error.forbidden_reason(),
+			_ => None,
+		}
+	}
+
 	/// Only the placement owner can identify the resource that caused a wait.
 	pub fn placement_contention(&self) -> Option<&PlacementContention> {
 		match self {
@@ -344,6 +402,16 @@ impl Error {
 			self,
 			Self::Upstream(_) | Self::Internal(_) | Self::Unavailable(_) | Self::Runner(_)
 		)
+	}
+
+	/// Why the Runner refused a request, when this is such a refusal.
+	pub fn runner_code(
+		&self,
+	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
+		match self {
+			Self::Runner(refusal) => Some(&refusal.code),
+			_ => None,
+		}
 	}
 
 	/// The text of a failure that was once `External(String)`: an outside

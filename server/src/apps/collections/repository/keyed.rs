@@ -8,11 +8,12 @@ use super::{
 };
 use crate::Error;
 use crate::apps::collections::models::{RecordRow, RecordVersionRow};
+use crate::database::lock_order::{self, LockKey, LockResource};
 use aidash_domain::collections::{ChangeKind, EvidenceRef, RECORD_RESTORE_DAYS, apply_merge_patch};
 use chrono::Duration;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr};
+use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -85,18 +86,18 @@ pub(super) async fn earlier(
 	let Some(KeyedOperation { key, .. }) = meta.keyed else {
 		return Ok(None);
 	};
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				// lock-wait: an equal request waits for the outcome of the first one.
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("record-write:{tenant}:{}", key.0)).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	// An equal request waits for the outcome of the first one.
+	let lock_key = format!("record-write:{tenant}:{}", key.0);
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryRecordWrite,
+		LockKey::Text(lock_key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock_key).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.execute(&mut *tx)
-	.await
-	.map_err(Error::from)?;
+	.await?;
 
 	let operations = operations();
 	// One ID more than asked for shows that the earlier batch was longer.

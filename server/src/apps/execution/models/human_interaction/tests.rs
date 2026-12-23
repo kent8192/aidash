@@ -13,9 +13,7 @@ use aidash_domain::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait};
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
@@ -78,6 +76,8 @@ fn local_run_record(
 		pending_human_request_id: None,
 		stdio_session: None,
 		outside_versions: None,
+		wake_kind: "immediate".into(),
+		next_wake_at: None,
 	}
 }
 
@@ -237,16 +237,22 @@ async fn pending_information_questions_transfer_with_identity_and_deadline(
 			answer_by: Some(deadline),
 			resume: ResumeState::Thinking(Default::default()),
 		}));
-		let (sql, values) = Query::update()
-			.table(Alias::new(Run::table_name()))
-			.value_expr(Alias::new("phase"), Expr::value("WAITING"))
-			.value_expr(
-				Alias::new("pending"),
-				Expr::value(encode(&waiting, &RecoveryState::default()).unwrap()),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(from_run.id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		let encoded_waiting = encode(&waiting, &RecoveryState::default()).unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(from_run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("phase"), Expr::value("WAITING"))
+					.value_expr(Alias::new("pending"), Expr::value(encoded_waiting))
+					.and_where(Expr::col("id").eq(Expr::value(from_run.id)));
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		(q1, q2)
 	};
@@ -351,12 +357,20 @@ async fn addressed_participant_question_keeps_conducted_card_thread_across_membe
 	let card = store.create_thread(&scope, "alice", "Card").await.unwrap();
 	let (member_a, member_b) = {
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(card.id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.and_where(Expr::col("id").eq(Expr::value(card.id)));
+			},
+		)
+		.await
+		.unwrap();
 		let space = crate::apps::workspaces::repositories::scratch::default_space_id(
 			&mut *tx,
 			"acme",
@@ -556,16 +570,22 @@ async fn in_flight_answer_transfers_once_while_earlier_consumed_answer_stays_on_
 			answer_by: None,
 			resume: ResumeState::Thinking(Default::default()),
 		}));
-		let (sql, values) = Query::update()
-			.table(Alias::new(Run::table_name()))
-			.value_expr(Alias::new("phase"), Expr::value("WAITING"))
-			.value_expr(
-				Alias::new("pending"),
-				Expr::value(encode(&waiting, &RecoveryState::default()).unwrap()),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(from_run.id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		let encoded_waiting = encode(&waiting, &RecoveryState::default()).unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(from_run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("phase"), Expr::value("WAITING"))
+					.value_expr(Alias::new("pending"), Expr::value(encoded_waiting))
+					.and_where(Expr::col("id").eq(Expr::value(from_run.id)));
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		(q_old, q_inflight)
 	};

@@ -360,18 +360,48 @@ impl TestEnv {
 		.await;
 		let thread_id = Uuid::new_v4();
 		let task_id = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) \
-			 VALUES ($1, $2, $3, 'Collections', 1, $4, $5)",
-		)
-		.bind(thread_id)
-		.bind(tenant)
-		.bind(node)
-		.bind(scratch)
-		.bind(&owner.identity.subject)
-		.execute(self.driver())
-		.await
-		.unwrap();
+		{
+			let mut tx = self
+				.federation
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				crate::database::lock_order::LockKey::Uuid(thread_id),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"node",
+								"title",
+								"revision",
+								"scratch_space_id",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(thread_id),
+							reinhardt::query::Expr::value(tenant),
+							reinhardt::query::Expr::value(node),
+							reinhardt::query::Expr::value("Collections"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(scratch),
+							reinhardt::query::Expr::value(owner.identity.subject.as_str()),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		sqlx::query(
 			"INSERT INTO authorization_threads (thread_id, tenant, owner_subject) \
 			 VALUES ($1, $2, $3)",
@@ -382,27 +412,57 @@ impl TestEnv {
 		.execute(self.driver())
 		.await
 		.unwrap();
-		sqlx::query(
-			"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by) \
-			 VALUES ($1, $2, $3, 'Seed', 'Tool run', 'COMPLETED', 1, $4)",
-		)
-		.bind(task_id)
-		.bind(tenant)
-		.bind(thread_id)
-		.bind(&owner.identity.subject)
-		.execute(self.driver())
-		.await
-		.unwrap();
+		{
+			let mut tx = self
+				.federation
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(task_id),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"thread_id",
+								"title",
+								"description",
+								"status",
+								"revision",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(task_id),
+							reinhardt::query::Expr::value(tenant),
+							reinhardt::query::Expr::value(thread_id),
+							reinhardt::query::Expr::value("Seed"),
+							reinhardt::query::Expr::value("Tool run"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(owner.identity.subject.as_str()),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let mut row = run_fixtures::run();
 		row.tenant = tenant.to_owned();
 		row.node = node.parse().unwrap();
 		row.thread_id = thread_id;
 		row.task_id = task_id;
 		row.home_node = format!("{}/{node}", self.federation.store.deployment);
-		crate::apps::execution::models::Run::objects()
-			.create_with_conn(&mut self.database.lease.handle(), &row)
-			.await
-			.unwrap();
+		run_fixtures::insert_run(&self.federation.store.pool, &row).await;
 		sqlx::query(
 			"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
 			 VALUES ($1, $2, $3, $4, $5, $6, ARRAY[$6, 'fixture'])",
@@ -1585,9 +1645,11 @@ async fn delete_restore_and_purge_phase(
 	.await
 	.unwrap();
 	for deletion in node_purge::claim(&env.federation.store).await.unwrap() {
-		node_purge::purge_node(&env.federation.store, deletion)
-			.await
-			.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &env.federation.store, deletion).await
+		}))
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		env.count(&format!(

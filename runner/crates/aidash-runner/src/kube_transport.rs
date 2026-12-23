@@ -1,5 +1,6 @@
 //! Namespaced Pod transport. Only a remote Status proves the outcome of an exec.
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use futures::{
 	StreamExt,
 	stream::{self, BoxStream},
@@ -19,8 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
 	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+	sync::mpsc,
 	time::{sleep, timeout},
 };
+
+/// The most stdout one chunk of `exec_output` carries.
+const CHUNK: usize = 64 << 10;
 
 pub struct Exec {
 	pub pod: String,
@@ -73,16 +78,16 @@ pub trait KubeTransport: Send + Sync {
 		anyhow::bail!("claim patch unavailable")
 	}
 	async fn list_claims(&self, _labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
-		Ok(vec![])
+		anyhow::bail!("claim list unavailable")
 	}
 	async fn get_storage_class(&self, _name: &str) -> Result<Option<Value>> {
-		Ok(None)
+		anyhow::bail!("storage class reads unavailable")
 	}
 	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
-		Ok(vec![])
+		anyhow::bail!("storage capacity list unavailable")
 	}
 	async fn list_nodes(&self) -> Result<Vec<Value>> {
-		Ok(vec![])
+		anyhow::bail!("node list unavailable")
 	}
 	async fn apply_policy(&self, _policy: &NetworkPolicy) -> Result<()> {
 		anyhow::bail!("network policy unavailable")
@@ -109,16 +114,26 @@ pub trait KubeTransport: Send + Sync {
 		}
 		self.exec(request).await
 	}
+	/// Run an exec and pass its stdout on while it runs. Only the outcome says
+	/// whether the bytes passed on are complete, and `stdout` stays empty. The
+	/// exec ends when the receiver is gone.
+	async fn exec_output(&self, _request: Exec, _stdout: mpsc::Sender<Bytes>) -> Execution {
+		Execution {
+			stdout: Output::default(),
+			stderr: Output::default(),
+			outcome: Outcome::Unknown("exec output streaming unavailable".into()),
+		}
+	}
 	/// Run an exec keeping stdin open so caller answers can be relayed while reading stdout lines.
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		_answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let result = self.exec(request).await;
 		for line in result.stdout.data.split_inclusive(|&b| b == b'\n') {
-			on_line(line.to_vec());
+			let _ = on_line(line.to_vec());
 		}
 		result
 	}
@@ -132,6 +147,60 @@ impl Pods {
 			client,
 			namespace.to_owned(),
 		)
+	}
+	/// Run one exec. Stdout goes to `forward`, or is kept up to `request.cap`.
+	async fn attach(
+		&self,
+		request: Exec,
+		input: Box<dyn AsyncRead + Send + Unpin>,
+		forward: Option<mpsc::Sender<Bytes>>,
+	) -> Execution {
+		let mut params = AttachParams::default()
+			.container(request.container)
+			.stdin(true)
+			.stdout(true)
+			.stderr(true);
+		if forward.is_some() {
+			params = params.max_stdout_buf_size(CHUNK);
+		}
+		let mut stdout = Output::default();
+		let mut stderr = Output::default();
+		let mut process = None;
+		let result = timeout(request.deadline, async {
+			let p = process.insert(self.0.exec(&request.pod, request.command, &params).await?);
+			let stdin = p.stdin().context("no stdin")?;
+			let out = p.stdout().context("no stdout")?;
+			let err = p.stderr().context("no stderr")?;
+			let status = p.take_status().context("no status channel")?;
+			let read = async {
+				match forward {
+					Some(to) => relay(out, to).await,
+					None => drain(out, request.cap, &mut stdout).await,
+				}
+			};
+			exchange(
+				stdin,
+				input,
+				status,
+				read,
+				drain(err, request.cap, &mut stderr),
+			)
+			.await
+		})
+		.await;
+		if let Some(p) = process {
+			p.abort();
+		}
+		let outcome = match result {
+			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
+			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
+			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
+		};
+		Execution {
+			stdout,
+			stderr,
+			outcome,
+		}
 	}
 }
 
@@ -320,50 +389,16 @@ impl KubeTransport for Pods {
 		request: Exec,
 		input: Box<dyn AsyncRead + Send + Unpin>,
 	) -> Execution {
-		let params = AttachParams::default()
-			.container(request.container)
-			.stdin(true)
-			.stdout(true)
-			.stderr(true);
-		let mut stdout = Output::default();
-		let mut stderr = Output::default();
-		let mut process = None;
-		let result = timeout(request.deadline, async {
-			let p = process.insert(self.0.exec(&request.pod, request.command, &params).await?);
-			let stdin = p.stdin().context("no stdin")?;
-			let out = p.stdout().context("no stdout")?;
-			let err = p.stderr().context("no stderr")?;
-			let status = p.take_status().context("no status channel")?;
-			exchange(
-				stdin,
-				out,
-				err,
-				status,
-				input,
-				request.cap,
-				(&mut stdout, &mut stderr),
-			)
-			.await
-		})
-		.await;
-		if let Some(p) = process {
-			p.abort();
-		}
-		let outcome = match result {
-			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
-			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
-			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
-		};
-		Execution {
-			stdout,
-			stderr,
-			outcome,
-		}
+		self.attach(request, input, None).await
+	}
+	async fn exec_output(&self, mut request: Exec, stdout: mpsc::Sender<Bytes>) -> Execution {
+		let input = std::io::Cursor::new(std::mem::take(&mut request.input));
+		self.attach(request, Box::new(input), Some(stdout)).await
 	}
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let params = AttachParams::default()
@@ -400,7 +435,9 @@ impl KubeTransport for Pods {
 					if n == 0 {
 						return Ok::<_, std::io::Error>(());
 					}
-					on_line(line.clone());
+					if !on_line(line.clone()) {
+						continue;
+					}
 					let keep = n.min(request.cap.saturating_sub(stdout.data.len()));
 					stdout.data.extend_from_slice(&line[..keep]);
 					stdout.truncated |= keep < n;
@@ -453,14 +490,33 @@ async fn drain(
 	}
 }
 
+/// Pass stdout on as it arrives. A receiver that is gone ends the exec at once,
+/// also while the process writes nothing.
+async fn relay(mut pipe: impl AsyncRead + Unpin, to: mpsc::Sender<Bytes>) -> std::io::Result<()> {
+	let gone = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+	let mut buf = vec![0; CHUNK];
+	loop {
+		let n = tokio::select! {
+			n = pipe.read(&mut buf) => n?,
+			_ = to.closed() => return Err(gone()),
+		};
+		if n == 0 {
+			return Ok(());
+		}
+		to.send(Bytes::copy_from_slice(&buf[..n]))
+			.await
+			.map_err(|_| gone())?;
+	}
+}
+
+/// Feed stdin while both outputs are read to their end. A failed reader ends
+/// the exchange without waiting for the process.
 async fn exchange(
 	mut stdin: impl AsyncWrite + Unpin,
-	stdout: impl AsyncRead + Unpin,
-	stderr: impl AsyncRead + Unpin,
-	status: impl Future<Output = Option<Status>>,
 	mut input: impl AsyncRead + Unpin,
-	cap: usize,
-	outputs: (&mut Output, &mut Output),
+	status: impl Future<Output = Option<Status>>,
+	stdout: impl Future<Output = std::io::Result<()>>,
+	stderr: impl Future<Output = std::io::Result<()>>,
 ) -> Result<Status> {
 	let send = async {
 		let result = tokio::io::copy(&mut input, &mut stdin).await;
@@ -469,22 +525,19 @@ async fn exchange(
 	};
 	let wait = async {
 		tokio::pin!(status);
-		tokio::select! {
-		remote=&mut status=>remote,
-		written=send=>{
-		// A cache hit can close stdin before consuming any data.
-		if let Err(error)=written{tracing::debug!(%error,"remote stdin closed")}
-		status.await
-		}
-		}
+		let remote = tokio::select! {
+			remote = &mut status => remote,
+			written = send => {
+				// A cache hit can close stdin before consuming any data.
+				if let Err(error) = written {
+					tracing::debug!(%error, "remote stdin closed")
+				}
+				status.await
+			}
+		};
+		Ok(remote)
 	};
-	let (remote, out, err) = tokio::join!(
-		wait,
-		drain(stdout, cap, outputs.0),
-		drain(stderr, cap, outputs.1)
-	);
-	out?;
-	err?;
+	let (remote, (), ()) = tokio::try_join!(wait, stdout, stderr)?;
 	remote.context("exec disconnected without remote status")
 }
 
@@ -516,12 +569,10 @@ mod tests {
 				Duration::from_secs(3),
 				exchange(
 					stdin,
-					stdout,
-					stderr,
-					remote,
 					&[3; 4096][..],
-					6,
-					(&mut a, &mut b),
+					remote,
+					drain(stdout, 6, &mut a),
+					drain(stderr, 6, &mut b),
 				),
 			)
 			.await
@@ -535,19 +586,61 @@ mod tests {
 	}
 	#[tokio::test]
 	async fn missing_status_is_not_success() {
-		let (mut a, mut b) = Default::default();
+		let mut out = Output::default();
 		let result = exchange(
 			tokio::io::sink(),
-			&b"ok"[..],
-			tokio::io::empty(),
-			async { None },
 			&b""[..],
-			8,
-			(&mut a, &mut b),
+			async { None },
+			drain(&b"ok"[..], 8, &mut out),
+			async { Ok(()) },
 		)
 		.await;
 		assert!(result.is_err());
-		assert_eq!(a.data, b"ok");
+		assert_eq!(out.data, b"ok");
+	}
+
+	#[tokio::test]
+	async fn stdout_is_passed_on_before_the_process_ends() {
+		let (mut process, stdout) = duplex(CHUNK);
+		let (to, mut chunks) = mpsc::channel(1);
+		let (exit, status) = tokio::sync::oneshot::channel();
+		let exec = tokio::spawn(async move {
+			exchange(
+				tokio::io::sink(),
+				&b""[..],
+				async { status.await.ok() },
+				relay(stdout, to),
+				async { Ok(()) },
+			)
+			.await
+		});
+		process.write_all(b"first").await.unwrap();
+		assert_eq!(chunks.recv().await.unwrap(), "first");
+		process.write_all(b"second").await.unwrap();
+		assert_eq!(chunks.recv().await.unwrap(), "second");
+		assert!(!exec.is_finished());
+		drop(process);
+		assert!(chunks.recv().await.is_none());
+		exit.send(Status::default()).unwrap();
+		assert!(exec.await.unwrap().is_ok());
+	}
+
+	#[tokio::test]
+	async fn an_idle_process_ends_with_its_reader() {
+		let (_process, stdout) = duplex(CHUNK);
+		let (to, chunks) = mpsc::channel(1);
+		drop(chunks);
+		let result = timeout(
+			Duration::from_secs(3),
+			exchange(
+				tokio::io::sink(),
+				&b""[..],
+				std::future::pending(),
+				relay(stdout, to),
+				async { Ok(()) },
+			),
+		);
+		assert!(result.await.unwrap().is_err());
 	}
 
 	#[tokio::test]

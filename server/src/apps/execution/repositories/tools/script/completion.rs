@@ -138,7 +138,9 @@ async fn may_receive(store: &Store, call: &AgentCall, task: &Task) -> Result<boo
 		let mut access =
 			match Access::begin_subject(store, &call.tenant, &call.caller_subject, false).await {
 				Ok(access) => access,
-				Err(Error::Unauthorized | Error::Forbidden) => return Ok(false),
+				Err(error) if matches!(error, Error::Unauthorized) || error.is_forbidden() => {
+					return Ok(false);
+				}
 				Err(error) => return Err(error),
 			};
 		let allowed = async {
@@ -149,7 +151,7 @@ async fn may_receive(store: &Store, call: &AgentCall, task: &Task) -> Result<boo
 		}
 		.await;
 		match access.finish(allowed).await {
-			Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
+			Err(error) if matches!(error, Error::NotFound(_)) || error.is_forbidden() => Ok(false),
 			other => other,
 		}
 	})

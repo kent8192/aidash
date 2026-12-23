@@ -131,10 +131,16 @@ cloud-adapters = [
 authentication = ["dep:reinhardt", "dep:prost", "dep:tonic-prost"]
 # Fake-provider constructors for tests (ADR 0006). Production dependencies never
 # enable it.
-test-support = ["dep:rcgen", "dep:tokio-rustls", "dep:tempfile"]
+test-support = [
+  "aidash-application/test-support",
+  "dep:rcgen",
+  "dep:tokio-rustls",
+  "dep:tempfile",
+]
 
 [dev-dependencies]
 aidash-application = { workspace = true, features = ["test-support"] }
+aidash-runner-proof.workspace = true
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 socket2 = "0.6"
 tracing-subscriber = { version = "0.3", default-features = false, features = [

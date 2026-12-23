@@ -13,23 +13,20 @@ fn golden() -> Value {
 fn frame(index: usize) -> String {
 	golden()["frames"][index]["stdout"].as_str().unwrap().into()
 }
-fn request(suffix: &str) -> (String, Value) {
-	let case = requests()
-		.into_iter()
-		.find(|c| c["path"].as_str().unwrap().ends_with(suffix))
-		.unwrap();
+fn sent(name: &str) -> (String, Value) {
+	let case = request(name);
 	(case["path"].as_str().unwrap().into(), case["body"].clone())
 }
 /// The recorded call with an operation ID of its own.
 fn call() -> (String, Value, String) {
-	let (path, mut body) = request("/scripts/run");
+	let (path, mut body) = sent("script_run");
 	let operation = Uuid::new_v4().to_string();
 	body["operation_id"] = json!(operation);
 	body["proxy_credential"] = json!(SECRET);
 	(path, body, operation)
 }
 fn example() -> (Value, String) {
-	let (_, mut body) = request(TESTS);
+	let (_, mut body) = sent("script_test");
 	let operation = Uuid::new_v4().to_string();
 	body["operation_id"] = json!(operation);
 	(body, operation)
@@ -59,7 +56,7 @@ impl Rig {
 		let root = tempfile::tempdir().unwrap();
 		let server =
 			Server::start_with(&cluster, root.path(), json!({"script_answer_seconds":1})).await;
-		let (path, body) = request("/pods/ensure");
+		let (path, body) = sent("pod_ensure");
 		server.call(&path, Some(&body)).await;
 		Self {
 			cluster,
@@ -252,7 +249,7 @@ async fn a_script_that_cannot_be_trusted_does_not_start() {
 
 	// Nothing started, so the ID is still free. The Pod runs this image.
 	let mut same_image = body;
-	same_image["program"]["image"] = request("/pods/ensure").1["image"].clone();
+	same_image["program"]["image"] = sent("pod_ensure").1["image"].clone();
 	rig.end(&operation, exited(0, &frame(0)));
 	assert!(rig.ended(&path, &same_image).await.ok);
 }
@@ -261,7 +258,7 @@ async fn a_script_that_cannot_be_trusted_does_not_start() {
 async fn a_stop_ends_the_script_and_keeps_a_late_one_from_starting() {
 	let rig = Rig::new().await;
 	let (path, body, operation) = call();
-	let (stop_path, mut stop) = request("/scripts/stop");
+	let (stop_path, mut stop) = sent("script_stop");
 	stop["operation_id"] = json!(operation);
 	assert_eq!(
 		rig.receipt(&path, &body).await.status,
@@ -297,7 +294,7 @@ async fn stopping_the_run_stops_its_scripts() {
 		rig.receipt(&path, &body).await.status,
 		ScriptStatus::Running
 	);
-	let (stop_path, mut stop) = request("/scripts/stop");
+	let (stop_path, mut stop) = sent("script_stop");
 	stop.as_object_mut().unwrap().remove("operation_id");
 	let stop_path = stop_path.replace("scripts/stop", "runs/stop");
 
@@ -392,10 +389,7 @@ async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	let rig = Rig::new().await;
 	let (mut body, operation) = example();
 	// The operator's image, named through a registry of the Tenant's choice.
-	let image = request("/pods/ensure").1["image"]
-		.as_str()
-		.unwrap()
-		.to_owned();
+	let image = sent("pod_ensure").1["image"].as_str().unwrap().to_owned();
 	let (_, digest) = image.split_once('@').unwrap();
 	body["program"]["image"] = json!(format!("registry.example/base@{digest}"));
 	*rig.cluster.example.lock().unwrap() = Example::Lost;

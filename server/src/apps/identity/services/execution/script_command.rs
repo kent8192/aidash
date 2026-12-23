@@ -1,7 +1,7 @@
 //! What one Script tool command needs of its Run's authority (#1657 d7, d9).
 //! Each step takes the authority, decides in one transaction and gives the
 //! authority up again, so nothing is held while the Runner works (ADR 0219).
-use super::{Access, WorkerAuthority};
+use super::{Access, AuthoritySlot, WorkerAuthority};
 use crate::apps::execution::repositories::{operations::pods, subnodes};
 use crate::apps::identity::repositories::catalog_approvals;
 use crate::apps::registry::repositories::script_tools::{
@@ -40,26 +40,27 @@ pub(crate) struct Admitted {
 }
 
 impl WorkerAuthority {
-	/// The Run's authority as it is now. The caller suspends it again.
+	/// The Run's authority as it is now. The caller releases it again.
 	async fn hold_for_script(
 		&self,
 		store: &Store,
 		run: &Run,
-	) -> Result<(RwLockWriteGuard<'_, Access>, VisibilityEpoch)> {
+	) -> Result<(RwLockWriteGuard<'_, AuthoritySlot>, VisibilityEpoch)> {
 		if self.remote.is_some() || !run.is_local(store.deployment.as_str()) {
 			return Err(Error::Invalid(
 				"a Script tool runs only on the Deployment that owns its Run".into(),
 			));
 		}
 		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
+		let tenant = outer.identity().tenant.clone();
+		if outer.is_active() {
+			outer.release().await?;
 		}
-		crate::database::authority_change::enter(&store.pool, &outer.identity.tenant).await;
+		crate::database::authority_change::enter(&store.pool, &tenant).await;
 		let visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 		self.refresh_pod_file_authority(&mut outer, store, run)
 			.await?;
-		Self::remember_file_catalog(&mut outer, run, None).await?;
+		Self::remember_file_catalog(outer.active_mut()?, run, None).await?;
 		Ok((outer, visibility))
 	}
 
@@ -73,18 +74,19 @@ impl WorkerAuthority {
 	) -> Result<StartInvocationOutcome> {
 		let (mut outer, _visibility) = self.hold_for_script(store, run).await?;
 		let result = async {
-			let mut access = Access::under_lease(&outer).await?;
+			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let result = find(&mut access, run, call).await;
 			access.finish(result).await
 		}
 		.await;
-		outer.suspend().await?;
+		outer.release().await?;
 		result
 	}
 
 	/// Checks that `record` may run now and places its Task Pod.
 	pub(crate) async fn admit_script(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		record: &InvocationRecord,
@@ -101,14 +103,38 @@ impl WorkerAuthority {
 		pods::require_app_writable_storage(store, &record.tenant, run.task_id).await?;
 		let (mut outer, _visibility) = self.hold_for_script(store, run).await?;
 		let result = async {
-			let mut access = Access::under_lease(&outer).await?;
-			let result = admit(store, &mut access, run, record).await;
-			access.finish(result).await
+			// A refused call places no Pod.
+			checked(outer.active_ref()?, run, record).await?;
+			let pod = self
+				.task_pod(outside, store, &mut outer, run)
+				.await?
+				.ok_or_else(|| {
+					Error::Invalid("this Deployment has no Runner for Script tools".into())
+				})?;
+			// The Pod is placed with the authority released (ADR 0255), so what
+			// allows the call is read again under the refreshed one.
+			let (config, bundles) = checked(outer.active_ref()?, run, record).await?;
+			Ok(Admitted {
+				config,
+				bundles,
+				pod,
+			})
 		}
 		.await;
-		outer.suspend().await?;
+		outer.release().await?;
 		result
 	}
+}
+
+/// [`allowed`] in a transaction of its own under the Run's lease.
+async fn checked(
+	outer: &Access,
+	run: &Run,
+	record: &InvocationRecord,
+) -> Result<(ScriptToolConfig, Vec<(ValidatedDependencyLock, String)>)> {
+	let mut access = Access::under_lease(outer).await?;
+	let result = allowed(&mut access, run, record).await;
+	access.finish(result).await
 }
 
 async fn find(
@@ -166,12 +192,12 @@ async fn find(
 	.await
 }
 
-async fn admit(
-	store: &Store,
+/// The tool `record` calls with its stored bundles, if it may run now.
+async fn allowed(
 	access: &mut Access,
 	run: &Run,
 	record: &InvocationRecord,
-) -> Result<Admitted> {
+) -> Result<(ScriptToolConfig, Vec<(ValidatedDependencyLock, String)>)> {
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
@@ -189,21 +215,17 @@ async fn admit(
 	}
 	catalog_approvals::require_current(&mut access.tx, &record.tenant, &node, &tool)
 		.await
-		.map_err(|error| match error {
-			Error::Forbidden => Error::Invalid(format!(
-				"{}@{} is no longer approved on this Node",
-				tool.id, tool.version
-			)),
-			error => error,
+		.map_err(|error| {
+			if error.is_forbidden() {
+				Error::Invalid(format!(
+					"{}@{} is no longer approved on this Node",
+					tool.id, tool.version
+				))
+			} else {
+				error
+			}
 		})?;
 	let config = script_config(&catalog_approvals::definition(&mut access.tx, &tool).await?)?;
 	let bundles = runnable(&mut **access.tx, &record.tenant, &tool, &config).await?;
-	let pod = pods::tool_context(store, access, &metadata)
-		.await?
-		.ok_or_else(|| Error::Invalid("this Deployment has no Runner for Script tools".into()))?;
-	Ok(Admitted {
-		config,
-		bundles,
-		pod,
-	})
+	Ok((config, bundles))
 }

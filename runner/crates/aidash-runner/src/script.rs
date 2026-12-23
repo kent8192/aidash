@@ -10,7 +10,6 @@ use crate::{Failure, Reply, bad, refusal, unavailable};
 use aidash_runner_protocol::{
 	ExecutionPodErrorCode,
 	canonical::canonical_json,
-	control::Refusal,
 	script::{
 		ANSWER_SECONDS, ScriptArtifact, ScriptProgram, ScriptReceipt, ScriptRunLanguage,
 		ScriptStatus, is_image_digest,
@@ -161,8 +160,13 @@ pub(crate) fn image_digest(pod: &Pod, container: &str) -> Option<String> {
 		.iter()
 		.chain(&status.container_statuses)
 		.flatten();
-	crate::task_pods::extract_sha256_digest(&containers.find(|c| c.name == container)?.image_id)
+	let image = &containers.find(|c| c.name == container)?.image_id;
+	// `registry/name@sha256:…`, or the digest alone.
+	image
+		.rsplit(['@', '/'])
+		.next()
 		.filter(|digest| is_image_digest(digest))
+		.map(str::to_owned)
 }
 
 /// The `sha256:` digest an image reference is pinned to.
@@ -291,7 +295,7 @@ pub(crate) fn prune(dir: &Path, age: Duration, done: impl Fn(&Path) -> bool) {
 	}
 }
 
-type Answer = Result<ScriptReceipt, (StatusCode, Refusal)>;
+type Answer = Reply<ScriptReceipt>;
 /// The kind of work and its operation ID.
 type Key = (&'static str, Uuid);
 
@@ -330,10 +334,7 @@ impl Works {
 		{
 			works.remove(&key);
 		}
-		answer
-			.ok_or_else(unavailable)?
-			.map(Some)
-			.map_err(|(status, refusal)| Failure(status, Box::new(refusal)))
+		answer.ok_or_else(unavailable)?.map(Some)
 	}
 
 	fn begin(
@@ -360,10 +361,7 @@ impl Works {
 			},
 		);
 		tokio::spawn(async move {
-			let done = work
-				.await
-				.map_err(|Failure(status, refusal)| (status, *refusal));
-			let _ = send.send(Some(done));
+			let _ = send.send(Some(work.await));
 		});
 		Ok(answer)
 	}

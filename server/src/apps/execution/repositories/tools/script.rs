@@ -6,7 +6,7 @@
 //! own, which goes when the command ends. An [`INLINE_SCRIPT`] credential
 //! belongs to the Run of a Duty's inline Router or Watcher and ends with it.
 //!
-//! [`admit_app_api`] refuses every other kind (`Error::Forbidden`) and mints a
+//! [`admit_app_api`] refuses every other kind and mints a
 //! short-lived signed `aidash_app_` bearer token with
 //! `crate::apps::collections::scope_token`, so there is one token format.
 
@@ -17,6 +17,7 @@ use crate::apps::identity::models::AuthorizationCatalog;
 use crate::database::native;
 use crate::store::Store;
 use crate::{Error, Result};
+use aidash_application::OutsideTx;
 use aidash_application::egress::AppApiAdmission;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects};
@@ -67,34 +68,37 @@ pub(crate) struct CommandCredential<'a> {
 /// Issues the credential of one Script tool command. The database keeps only
 /// its digest.
 pub(crate) async fn issue_command_credential(
+	outside: &mut OutsideTx,
 	store: &Store,
 	request: CommandCredential<'_>,
 ) -> Result<String> {
 	let ttl = TimeDelta::from_std(request.ttl)
 		.map_err(|_| Error::Invalid("script command credential TTL out of range".into()))?;
-	let mut tx = store
+	let scope = TenancyScope::tenant(request.tenant)?;
+	store
 		.pool
-		.begin(&TenancyScope::tenant(request.tenant)?)
-		.await?;
-	let token = Owner {
-		kind: SCRIPT_COMMAND,
-		tenant: request.tenant,
-		space: Some(request.space),
-		run: Some(request.run),
-		id: request.run,
-		invocation: Some(request.invocation),
-		subject: Some(request.subject),
-		expires: Some((Utc::now() + ttl).timestamp()),
-	}
-	.issue(&mut tx)
-	.await?;
-	if token.len() > MAX_APP_API_TOKEN_BYTES {
-		return Err(Error::Invalid(format!(
-			"script command credential exceeds {MAX_APP_API_TOKEN_BYTES}-byte limit"
-		)));
-	}
-	tx.commit().await?;
-	Ok(token)
+		.scoped_with(outside, &scope, async |tx| {
+			let token = Owner {
+				kind: SCRIPT_COMMAND,
+				tenant: request.tenant,
+				space: Some(request.space),
+				run: Some(request.run),
+				id: request.run,
+				invocation: Some(request.invocation),
+				subject: Some(request.subject),
+				key_owner: None,
+				expires: Some((Utc::now() + ttl).timestamp()),
+			}
+			.issue(tx)
+			.await?;
+			if token.len() > MAX_APP_API_TOKEN_BYTES {
+				return Err(Error::Invalid(format!(
+					"script command credential exceeds {MAX_APP_API_TOKEN_BYTES}-byte limit"
+				)));
+			}
+			Ok(token)
+		})
+		.await
 }
 
 /// Revokes every credential of one invocation, in the transaction that ends it.
@@ -117,14 +121,17 @@ pub(crate) async fn revoke_invocation_credentials_in(
 
 /// Revokes every credential of one invocation once its command is over.
 pub(crate) async fn revoke_invocation_credentials(
+	outside: &mut OutsideTx,
 	store: &Store,
 	tenant: &str,
 	invocation: Uuid,
 ) -> Result<u64> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	let revoked = revoke_invocation_credentials_in(tx.as_mut(), tenant, invocation).await?;
-	tx.commit().await?;
-	Ok(revoked)
+	store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			revoke_invocation_credentials_in(&mut **tx, tenant, invocation).await
+		})
+		.await
 }
 
 /// Signs [`AppTokenClaims`] using the unified `aidash_app_` token format.
@@ -176,10 +183,18 @@ pub(crate) async fn active_command(
 	invocation: Option<Uuid>,
 ) -> Result<ActiveCommand> {
 	use crate::apps::registry::repositories::script_tools::{InvocationStatus, get_invocation};
-	let record = get_invocation(tx, tenant, invocation.ok_or(Error::Forbidden)?)
-		.await?
-		.filter(|record| record.status == InvocationStatus::Running && record.run_id == Some(run))
-		.ok_or(Error::Forbidden)?;
+	let record = get_invocation(
+		tx,
+		tenant,
+		invocation.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?,
+	)
+	.await?
+	.filter(|record| record.status == InvocationStatus::Running && record.run_id == Some(run))
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied,
+	))?;
 	let approved = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(tenant.to_owned()))
 		.filter(AuthorizationCatalog::field_node().eq(record.node.clone()))
@@ -190,7 +205,9 @@ pub(crate) async fn active_command(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	if approved.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		));
 	}
 	let metadata: Value = native::query_scalar(
 		&Query::select()
@@ -203,14 +220,18 @@ pub(crate) async fn active_command(
 	)
 	.scalar_optional(&mut *tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied,
+	))?;
 	let entry: crate::registry::Entry = serde_json::from_value(metadata)?;
 	let descriptor: ToolDescriptor = serde_json::from_value(entry.config)?;
 	let Some(ToolConfig::Script {
 		declared_effects, ..
 	}) = descriptor.transport
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	};
 	Ok(ActiveCommand {
 		invocation: record.id,
@@ -266,13 +287,17 @@ async fn inline_run(
 	)
 	.fetch_optional(&mut *tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied,
+	))?;
 	let node: String = row.try_get("node")?;
 	let duty: Option<Uuid> = row.try_get("started_by_duty")?;
 	Ok((
 		NodeName::parse(&node)?,
 		row.try_get("task_id")?,
-		duty.ok_or(Error::Forbidden)?,
+		duty.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))?,
 		row.try_get("root_subject")?,
 	))
 }
@@ -292,45 +317,61 @@ async fn require_unrevoked(
 	if revoked.is_empty() {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	}
 }
 
 /// Verifies a credential that may call the App API. Only the two script kinds
-/// may; `Error::Forbidden` tells an ordinary Run's command so.
-async fn script_credential(store: &Store, credential: &str) -> Result<(EgressCredential, Uuid)> {
+/// may; an ordinary Run's command is refused.
+async fn script_credential(
+	outside: &mut OutsideTx,
+	store: &Store,
+	credential: &str,
+) -> Result<(EgressCredential, Uuid)> {
 	if credential.len() > MAX_APP_API_TOKEN_BYTES {
 		return Err(Error::Unauthorized);
 	}
-	let row = egress_credentials::lookup(store, credential).await?;
+	let row = egress_credentials::lookup(outside, store, credential).await?;
 	if row.kind != SCRIPT_COMMAND && row.kind != INLINE_SCRIPT {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		));
 	}
-	let run = row.run_id().ok_or(Error::Forbidden)?;
+	let run = row.run_id().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::PolicyDenied,
+	))?;
 	Ok((row, run))
 }
 
 /// Whether the command behind `credential` may still call the App API. An open
 /// request asks this again while it streams.
-pub(crate) async fn app_api_active(store: &Store, credential: &str) -> Result<()> {
-	let (row, run) = script_credential(store, credential).await?;
-	let mut tx = store
+pub(crate) async fn app_api_active(
+	outside: &mut OutsideTx,
+	store: &Store,
+	credential: &str,
+) -> Result<()> {
+	let (row, run) = script_credential(outside, store, credential).await?;
+	store
 		.pool
-		.begin(&TenancyScope::tenant(&row.tenant)?)
-		.await?;
-	require_unrevoked(&mut *tx, &row.tenant, run).await?;
-	if row.kind == SCRIPT_COMMAND {
-		active_command(&mut *tx, &row.tenant, run, row.invocation_id).await?;
-	} else {
-		inline_run(&mut *tx, &row.tenant, run).await?;
-	}
-	tx.commit().await
+		.scoped_with(outside, &TenancyScope::tenant(&row.tenant)?, async |tx| {
+			require_unrevoked(&mut **tx, &row.tenant, run).await?;
+			if row.kind == SCRIPT_COMMAND {
+				active_command(&mut **tx, &row.tenant, run, row.invocation_id).await?;
+			} else {
+				inline_run(&mut **tx, &row.tenant, run).await?;
+			}
+			Ok(())
+		})
+		.await
 }
 
 /// Admits one Pod request to `http://api.aidash.internal/...` (#1657 d7, d13).
 /// The signed claims carry the command's own Run, Node and invocation, so the
 /// App API trusts nothing the script says about itself.
 pub async fn admit_app_api(
+	outside: &mut OutsideTx,
 	store: &Store,
 	signing_key: &[u8],
 	credential: &str,
@@ -342,7 +383,7 @@ pub async fn admit_app_api(
 			"App API token signing key is not configured".into(),
 		));
 	}
-	let (row, run) = script_credential(store, credential).await?;
+	let (row, run) = script_credential(outside, store, credential).await?;
 	let tenant = row.tenant;
 	let now = Utc::now();
 	// A request may last as long as its command. Only its start needs the bearer.
@@ -352,49 +393,55 @@ pub async fn admit_app_api(
 		.unwrap_or(now + MAX_BEARER_TTL);
 	let bearer_expires = expires_at.min(now + MAX_BEARER_TTL);
 
-	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-	require_unrevoked(&mut *tx, &tenant, run).await?;
-	let claims = if row.kind == SCRIPT_COMMAND {
-		let command = active_command(&mut *tx, &tenant, run, row.invocation_id).await?;
-		AppTokenClaims {
-			tenant: tenant.clone(),
-			subject: command.subject,
-			caller_kind: AppCallerKind::ScriptRun,
-			app_version_id: None,
-			app: None,
-			placement: None,
-			placement_settings: Value::Null,
-			node: Some(command.node),
-			declared_effects: command.effects,
-			run_id: Some(run),
-			run_task_id: command.task,
-			duty_id: command.duty,
-			script_tool_version: Some(format!("{}@{}", command.tool.id, command.tool.version)),
-			invocation_id: Some(command.invocation),
-			exp: bearer_expires.timestamp(),
-		}
-	} else {
-		let (node, task, duty, subject) = inline_run(&mut *tx, &tenant, run).await?;
-		AppTokenClaims {
-			tenant: tenant.clone(),
-			subject,
-			caller_kind: AppCallerKind::InlineScript,
-			app_version_id: None,
-			app: None,
-			placement: None,
-			placement_settings: Value::Null,
-			node: Some(node),
-			// Inline scripts read Records only (#1866 d6).
-			declared_effects: DeclaredEffects::new([DeclaredEffect::RecordsRead]),
-			run_id: Some(run),
-			run_task_id: Some(task),
-			duty_id: Some(duty),
-			script_tool_version: None,
-			invocation_id: None,
-			exp: bearer_expires.timestamp(),
-		}
-	};
-	tx.commit().await?;
+	let claims = store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+			require_unrevoked(&mut **tx, &tenant, run).await?;
+			Ok(if row.kind == SCRIPT_COMMAND {
+				let command = active_command(&mut **tx, &tenant, run, row.invocation_id).await?;
+				AppTokenClaims {
+					tenant: tenant.clone(),
+					subject: command.subject,
+					caller_kind: AppCallerKind::ScriptRun,
+					app_version_id: None,
+					app: None,
+					placement: None,
+					placement_settings: Value::Null,
+					node: Some(command.node),
+					declared_effects: command.effects,
+					run_id: Some(run),
+					run_task_id: command.task,
+					duty_id: command.duty,
+					script_tool_version: Some(format!(
+						"{}@{}",
+						command.tool.id, command.tool.version
+					)),
+					invocation_id: Some(command.invocation),
+					exp: bearer_expires.timestamp(),
+				}
+			} else {
+				let (node, task, duty, subject) = inline_run(&mut **tx, &tenant, run).await?;
+				AppTokenClaims {
+					tenant: tenant.clone(),
+					subject,
+					caller_kind: AppCallerKind::InlineScript,
+					app_version_id: None,
+					app: None,
+					placement: None,
+					placement_settings: Value::Null,
+					node: Some(node),
+					// Inline scripts read Records only (#1866 d6).
+					declared_effects: DeclaredEffects::new([DeclaredEffect::RecordsRead]),
+					run_id: Some(run),
+					run_task_id: Some(task),
+					duty_id: Some(duty),
+					script_tool_version: None,
+					invocation_id: None,
+					exp: bearer_expires.timestamp(),
+				}
+			})
+		})
+		.await?;
 	let bearer_token = sign_app_token(signing_key, &claims)?;
 	let tool = claims
 		.script_tool_version

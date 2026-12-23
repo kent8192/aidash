@@ -41,18 +41,34 @@ async fn outcome(
 	resumed: bool,
 	stopped: Option<ScriptReceipt>,
 ) -> ScriptOutcome {
-	let answers = Mutex::new(VecDeque::from(answers));
-	follow(
-		Uuid::nil(),
-		Duration::from_secs(600),
-		resumed,
-		|| {
-			let answer = answers.lock().unwrap().pop_front();
-			async move { answer.unwrap_or_else(|| Err(lost())) }
+	let command = Answers {
+		answers: Mutex::new(answers.into()),
+		stopped,
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let limit = Duration::from_secs(600);
+			follow(outside, Uuid::nil(), limit, resumed, &command).await
 		},
-		|| async move { stopped },
-	)
+	))
 	.await
+}
+
+struct Answers {
+	answers: Mutex<VecDeque<Answer>>,
+	stopped: Option<ScriptReceipt>,
+}
+
+#[async_trait]
+impl Command for Answers {
+	async fn ask(&self, _: &mut OutsideTx) -> Answer {
+		let answer = self.answers.lock().unwrap().pop_front();
+		answer.unwrap_or_else(|| Err(lost()))
+	}
+	async fn stop(&self, _: &mut OutsideTx) -> Option<ScriptReceipt> {
+		self.stopped.clone()
+	}
 }
 
 #[tokio::test(start_paused = true)]

@@ -67,17 +67,13 @@ macro_rules! peer {
 		version!($version);
 		pub type $manifest = Manifest<$version>;
 		impl Manifest<$version> {
-			/// Check both local knowledge and peer evidence for every requirement.
+			/// Require the same major, and both local knowledge and peer evidence
+			/// for every requirement.
 			pub fn accepts(&self, peer: &Self, required: &[&str]) -> bool {
-				matches!(
-					self.protocol_version
-						.0
-						.major
-						.checked_sub(peer.protocol_version.0.major),
-					Some(0 | 1)
-				) && required.iter().all(|&name| {
-					self.capabilities.contains(name) && peer.capabilities.contains(name)
-				})
+				self.protocol_version.0.major == peer.protocol_version.0.major
+					&& required.iter().all(|&name| {
+						self.capabilities.contains(name) && peer.capabilities.contains(name)
+					})
 			}
 		}
 	};
@@ -88,20 +84,18 @@ peer!(NodeGuardProtocolVersion, NodeGuardManifest);
 peer!(SandboxProtocolVersion, SandboxManifest);
 peer!(AcpProtocolVersion, AcpManifest);
 
+impl HelperProtocolVersion {
+	/// The only major whose operations and receipts this release understands.
+	pub const MAJOR: u32 = 2;
+	pub fn is_supported(self) -> bool {
+		self.0.major == Self::MAJOR
+	}
+}
+
+/// Every receipt names the protocol of the helper that wrote it.
 #[derive(Serialize, Deserialize)]
 pub struct HelperReceipt {
-	/// The original streamed helper did not send a version.
-	pub protocol_version: Option<HelperProtocolVersion>,
+	pub protocol_version: HelperProtocolVersion,
 	pub status: String,
 	pub exit_code: Option<i32>,
-}
-impl HelperReceipt {
-	pub fn version(&self) -> HelperProtocolVersion {
-		self.protocol_version
-			.unwrap_or(HelperProtocolVersion(SemVer {
-				major: 1,
-				minor: 0,
-				patch: 0,
-			}))
-	}
 }

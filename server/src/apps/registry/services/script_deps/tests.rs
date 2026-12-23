@@ -1,4 +1,5 @@
 use super::*;
+use crate::database::{run_owner, run_root};
 use async_trait::async_trait;
 use rstest::rstest;
 
@@ -13,6 +14,13 @@ impl ScriptPackages for Source {
 	) -> aidash_application::Result<ScriptPackage> {
 		Ok(self.0.clone())
 	}
+}
+
+async fn fetch(source: &Source, locks: Vec<ValidatedDependencyLock>) -> Result<Vec<Bundle>> {
+	run_owner(run_root(async |outside| {
+		fetch_bundles(outside, source, locks).await
+	}))
+	.await
 }
 
 fn package(filename: &str, entries: &[&str], native: bool) -> ScriptPackage {
@@ -40,7 +48,7 @@ async fn a_bundle_holds_every_package_the_image_lacks() {
 	let deps = [dependency("pypi", "Pad"), dependency("pypi", "numpy")];
 	let locks = validate_dependencies(ScriptLanguage::Python, &deps).unwrap();
 	let source = Source(package("pad-1.0.0-py3-none-any.whl", &["pad.py"], false));
-	let bundles = fetch_bundles(&source, locks.clone()).await.unwrap();
+	let bundles = fetch(&source, locks.clone()).await.unwrap();
 	assert_eq!(bundles.len(), 1);
 	assert_eq!(bundles[0].artifacts.len(), 1);
 	assert_eq!(bundles[0].artifacts[0].name, "Pad");
@@ -73,7 +81,7 @@ async fn native_or_empty_packages_refuse_the_version(
 		ScriptLanguage::TypeScript
 	};
 	let locks = validate_dependencies(language, &[dependency(ecosystem, "pad")]).unwrap();
-	assert!(fetch_bundles(&Source(found), locks).await.is_err());
+	assert!(fetch(&Source(found), locks).await.is_err());
 }
 
 #[rstest]

@@ -162,18 +162,14 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
 	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
-	let (lock_probe, lock_values) = Query::select()
-		.expr_as(
-			Expr::cust_with_values("pg_try_advisory_xact_lock(?)", [Expr::value(probe)]),
-			Alias::new("acquired"),
-		)
-		.build(PostgresQueryBuilder);
 	for tx in [&mut left, &mut right] {
-		let acquired = tx
-			.fetch_one(&lock_probe, convert_values(lock_values.clone()))
-			.await?
-			.get::<bool>("acquired")
-			.map_err(reinhardt::core::exception::Error::from)?;
+		let acquired = crate::database::lock_order::try_advisory_xact(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryNodeCopy,
+			crate::database::lock_order::LockKey::Int(probe),
+			vec![Expr::value(probe).into()],
+		)
+		.await?;
 		if !acquired {
 			return Err(Error::Invalid(
 				"source and target must be independent databases".into(),
@@ -197,17 +193,24 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	if stage {
 		let db = open(&config.database_url).await?;
 		let mut claim = db.begin_in_cell(&scope).await?;
+		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
+		let row = crate::database::lock_order::query_one(
+			&mut *claim,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("home_cell"))
+				.from(Alias::new("tenants"))
+				.and_where(Expr::col("name").eq(tenant))
+				.to_owned(),
+		)
+		.await?;
+		let name: String = row.try_get("home_cell")?;
 		switched = movement.placement(&mut *claim).await?;
-		let home_sql = Query::select()
-			.column(Alias::new("home_cell"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(reinhardt::query::LockType::Share)
-			.to_string(PostgresQueryBuilder);
-		let name: String = crate::database::native::query(&home_sql)
-			.fetch_one(&mut *claim)
-			.await?
-			.try_get("home_cell")?;
 		if switched && !moving {
 			return Err(Error::Conflict("destination already in use".into()));
 		}
