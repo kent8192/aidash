@@ -130,6 +130,7 @@ impl RunnerTransport for Runner {
 			.collect::<Vec<_>>();
 		Ok(
 			json!({"profile":"document","operation_id":operation,"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":status,"termination_confirmed":true,
+			"error":summary["error"],
 			"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}),
 		)
 	}
@@ -499,4 +500,49 @@ async fn a_changed_output_is_refused() {
 		sink.finish(&"0".repeat(64)).await,
 		Err(Error::Conflict(message)) if message == "EXTRACTION_OUTPUT_CHANGED"
 	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowledge() {
+	for expired in [true, false] {
+		let mut runner = Runner::new(
+			json!({"error":{"code":if expired {"DEADLINE_EXPIRED"} else {"COMMAND_FAILED"},
+				"message":format!("{}missing glyph", "broken font ".repeat(500))}}),
+			&[],
+		);
+		runner.status = "failed";
+		let document = b"%PDF-1.7".to_vec();
+		let shot = OneShot {
+			transport: &runner,
+			tenant: "acme",
+		};
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				render_once(
+					outside,
+					&shot,
+					&mut Bytes(document.clone()),
+					&original(&document),
+					&rules::PageTarget::new(Some(1), Default::default(), false).unwrap(),
+					&mut Collected::default(),
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap_err();
+		if expired {
+			assert!(
+				matches!(error, Error::Invalid(ref message) if message.starts_with("PAGE_TIMEOUT:")),
+				"{error:?}"
+			);
+		} else {
+			assert!(
+				matches!(error, Error::Conflict(ref message) if message.starts_with("PAGE_IMAGE_FAILED: COMMAND_FAILED: ") && message.ends_with("missing glyph") && message.len() < 600),
+				"{error:?}"
+			);
+		}
+		assert!(runner.calls().last().unwrap().ends_with("/ack"));
+	}
 }

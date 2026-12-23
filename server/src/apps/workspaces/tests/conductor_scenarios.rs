@@ -3995,7 +3995,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	)
 	.await;
 	assert_eq!(status, 200, "{cleared}");
-	assert_eq!(cleared["revision"], 0, "{cleared}");
+	assert_eq!(cleared["revision"], 4, "{cleared}");
 	assert!(cleared["limit"].is_null(), "{cleared}");
 	let card = scenario.card().await;
 	assert!(card["queue_limits"].is_null(), "{card}");
@@ -4003,6 +4003,40 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		card["work_queues"][0]["max_concurrency"].is_null(),
 		"{card}"
 	);
+
+	assert_eq!(card["cleared_queue_revisions"]["chapters"], 4);
+	let (status, restored) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":4,"max_concurrency":2,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{restored}");
+	assert_eq!(restored["revision"], 5);
+	let (status, stale) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	assert_eq!(
+		scenario.card().await["queue_limits"][0]["max_concurrency"],
+		2
+	);
+	let (status, cleared) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":5}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cleared}");
 
 	// The first chapter can wake the Conductor before the second return.
 	// Keep the Card open until both returns reach its input ledger.
@@ -5637,6 +5671,30 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		assert!(item["child_task_id"].is_string(), "{item}");
 		assert!(!waited_on.contains(&item["child_task_id"]), "{wait}");
 	}
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let owner = board["your_turn"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|candidate| candidate["thread_id"] == json!(scenario.thread))
+		.expect("the requester still has a question");
+	let total = owner["tasks_by_status"]
+		.as_object()
+		.unwrap()
+		.values()
+		.map(|count| count.as_u64().unwrap())
+		.sum::<u64>();
+	assert!(
+		total >= 1 + items.len() as u64 + waited_on.len() as u64,
+		"the Card includes its planned workers: {owner}"
+	);
 	let read = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -5817,11 +5875,11 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 			"work_handoff",
 			json!({"instruction":"Check the report again."}),
 		),
-		call("work_return", json!({"content":"Report checked."})),
 		say("The worker checked the report."),
 		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 	]);
 	let scenario = Scenario::start(&fixture, false, script, start).await;
+	stop_recovery::script_restarting_worker(&scenario);
 	if let Some(version) = pinned {
 		scenario.pin_conductor(version).await;
 	}
@@ -5835,6 +5893,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.into_iter()
 		.find(|run| run.task_id == old_task)
 		.unwrap();
+	stop_recovery::wait_for_return(&scenario, old_task).await;
 	let (status, stopped) = common::post(
 		&scenario.app,
 		&scenario.token,
@@ -5894,8 +5953,9 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
 				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600"}),
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
 			),
+			call("work_return",json!({"content":"The file is ready."})),
 			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
@@ -5986,7 +6046,14 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.fetch_optional(pool)
 		.await
 		.unwrap();
-		if state.as_deref() == Some("running") {
+		if state.as_deref() == Some("running")
+			&& store
+				.run(&TEST_FIXTURE, old_run.id)
+				.await
+				.unwrap()
+				.recovery
+				.team_wait
+		{
 			break;
 		}
 		if tokio::time::Instant::now() >= deadline {

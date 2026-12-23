@@ -68,6 +68,20 @@ impl Executor<'_> {
 				Some(guard) => guard.admit_inference(attempt, &request).await?,
 				None => None,
 			};
+			if let Err(error) = enter_provider_gate(
+				outside,
+				guard,
+				visibility,
+				provider.as_ref(),
+				&mut plan_retry,
+			)
+			.await
+			{
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				return Err(error);
+			}
 			let dispatched = store
 				.record_usage_dispatch(
 					run,
@@ -98,12 +112,9 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
+				visibility.resume().await?;
 				return Err(error);
 			}
-			if let Some(guard) = guard {
-				guard.release().await?;
-			}
-			visibility.suspend().await?;
 			// Lives only from the race to its match, so its size costs nothing.
 			#[allow(clippy::large_enum_variant)]
 			enum AuxiliaryRace {

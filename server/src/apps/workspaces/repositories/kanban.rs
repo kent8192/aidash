@@ -381,13 +381,21 @@ fn card_threads(
 	card: impl Into<reinhardt::query::SimpleExpr>,
 ) -> reinhardt::query::SelectStatement {
 	let card = card.into();
+	// A planned Task owns a Card under the root. Its workers run one level below it.
+	let planned = Query::select()
+		.column("id")
+		.from_as("threads", "planned_cards")
+		.and_where(Expr::col(("planned_cards", "card_thread_id")).eq(card.clone()))
+		.and_where(Expr::col(("planned_cards", "deleted_at")).is_null())
+		.to_owned();
 	Query::select()
 		.column(Alias::new("id"))
 		.from_as(Alias::new("threads"), Alias::new("card_threads"))
 		.and_where(
 			Expr::col((Alias::new("card_threads"), Alias::new("id")))
 				.eq(card.clone())
-				.or(Expr::col((Alias::new("card_threads"), Alias::new("card_thread_id"))).eq(card)),
+				.or(Expr::col((Alias::new("card_threads"), Alias::new("card_thread_id"))).eq(card))
+				.or(Expr::col(("card_threads", "card_thread_id")).in_subquery(planned)),
 		)
 		.to_owned()
 }

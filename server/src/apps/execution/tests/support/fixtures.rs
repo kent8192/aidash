@@ -74,6 +74,61 @@ pub async fn store_other_build_declaration(store: &Store, entry: &aidash_domain:
 		.unwrap();
 }
 
+/// Save the Run's changed Outage Wait as its worker would.
+async fn save_outage_wait(
+	tx: &mut aidash_server::database::native::Transaction,
+	run: &aidash_domain::Run,
+) {
+	let pending = run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
+		.unwrap()
+		.pending;
+	let updated = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::cust(
+						"set_config('aidash.input_ledger_worker','true',true)",
+					)
+					.eq("true"),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
+}
+
+/// Let a Run that waits for another Run's retry look at the Outage again now.
+#[allow(dead_code)] // Shared by the Provider and Context Compaction journeys.
+pub async fn wake_outage_member(store: &Store, run: &mut aidash_domain::Run) {
+	use aidash_domain::{RunState, WaitingState};
+
+	let RunState::Waiting(wait) = &mut run.state else {
+		panic!("expected a Provider wait: {run:?}");
+	};
+	let WaitingState::Outage { wake_at, .. } = wait.as_mut() else {
+		panic!("expected a Provider Outage Wait: {wait:?}");
+	};
+	*wake_at = chrono::Utc::now();
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	save_outage_wait(&mut tx, run).await;
+	tx.commit().await.unwrap();
+}
+
 /// Advance the Run and its elected Provider retry without sleeping.
 #[allow(dead_code)] // Shared by the Provider and Plan Connection journeys.
 pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run, at_bound: bool) {
@@ -142,33 +197,7 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
 
-	let pending = run
-		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
-		.unwrap()
-		.pending;
-	let updated = aidash_server::database::lock_order::execute_update_for_mode(
-		&mut *tx,
-		aidash_server::database::lock_order::LockResource::TaskExecutions,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
-		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value("pending", pending)
-				.and_where(
-					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
-				)
-				.and_where(
-					reinhardt::query::Expr::cust(
-						"set_config('aidash.input_ledger_worker','true',true)",
-					)
-					.eq("true"),
-				);
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(updated, 1);
+	save_outage_wait(&mut tx, run).await;
 	tx.commit().await.unwrap();
 }
 

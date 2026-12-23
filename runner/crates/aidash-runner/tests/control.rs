@@ -778,6 +778,43 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 	}
 }
 
+/// The caller learns why a document program left no result (#1529).
+#[tokio::test]
+async fn a_failed_document_reports_its_cause() {
+	use aidash_runner::kube_transport::{DEADLINE, Execution, Outcome};
+	fn late() -> Execution {
+		let mut ended = cluster::failed();
+		ended.outcome = Outcome::Unknown(DEADLINE.into());
+		ended
+	}
+	fn broken() -> Execution {
+		let mut ended = cluster::failed();
+		ended.stderr.data = [vec![b'x'; 5000], b"broken font\n".to_vec()].concat();
+		ended
+	}
+	let cases: [(fn() -> Execution, &str, &str); 2] = [
+		(late, "DEADLINE_EXPIRED", "time limit"),
+		(broken, "COMMAND_FAILED", "broken font"),
+	];
+	for (failure, code, message) in cases {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		*cluster.document_failure.lock().unwrap() = Some(failure);
+		let op = Uuid::new_v4();
+		let receipt = server
+			.call("/v2/document-jobs", Some(&extraction(op, b"document")))
+			.await;
+		assert_eq!(receipt["status"], "failed", "{receipt}");
+		assert_eq!(receipt["termination_confirmed"], true);
+		assert_eq!(receipt["error"]["code"], code);
+		let reported = receipt["error"]["message"].as_str().unwrap();
+		assert!(reported.ends_with(message), "{reported}");
+		assert!(reported.len() <= 2048);
+		assert!(cluster.pod(&format!("operation-{op}")).is_none());
+	}
+}
+
 /// ADR 0237: a missing stop proof cannot release a writer.
 #[tokio::test]
 async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {

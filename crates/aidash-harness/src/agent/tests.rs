@@ -144,6 +144,8 @@ struct State {
 	deny_visibility_resume: bool,
 	permit_completion: bool,
 	provider_status: Option<u16>,
+	admit_wait: Mutex<Option<aidash_application::recovery::DependencyWait>>,
+	fail_usage_dispatch: bool,
 	dependency_status: Option<TaskStatus>,
 	remote_home: bool,
 	node_handoff_origin: Option<NodeHandoffOrigin>,
@@ -854,6 +856,9 @@ impl ExecutionStore for Backend {
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("usage.dispatch");
+		if self.0.fail_usage_dispatch {
+			return Err(Error::Unavailable("usage dispatch failed".into()));
+		}
 		let mut usage = self.0.usage.lock().unwrap();
 		for (_, outcome) in usage
 			.iter_mut()
@@ -1900,8 +1905,47 @@ impl ExecutionVisibility for Backend {
 	}
 }
 
+/// The grant of [`Backend::admit`]: dropping it unused gives it back.
+struct Permit(Option<Backend>);
+
+impl Drop for Permit {
+	fn drop(&mut self) {
+		if let Some(backend) = &self.0 {
+			backend.record("provider.release");
+		}
+	}
+}
+
 #[async_trait]
 impl ModelProvider for Backend {
+	async fn admit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<()> {
+		self.record("provider.admit");
+		if let Some(wait) = self.0.admit_wait.lock().unwrap().take() {
+			return Err(Error::Port(Box::new(
+				aidash_application::recovery::ProviderAdmissionWait(wait),
+			)));
+		}
+		retry.hold_permit(Permit(Some(self.clone())));
+		Ok(())
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		if let Some(mut permit) = retry.take_permit::<Permit>() {
+			permit.0 = None;
+		}
+		self.infer(outside, request, progress).await
+	}
+
 	async fn infer(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
@@ -2153,6 +2197,8 @@ fn fixture() -> Fixture {
 		deny_visibility_resume: false,
 		permit_completion: true,
 		provider_status: None,
+		admit_wait: Mutex::new(None),
+		fail_usage_dispatch: false,
 		dependency_status: None,
 		remote_home: false,
 		node_handoff_origin: None,
@@ -2858,9 +2904,9 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 			"save",
 			"authority.inference",
 			"reservation.admit",
-			"usage.dispatch",
 			"authority.release",
 			"visibility.suspend",
+			"usage.dispatch",
 			"inference.start",
 			"provider.infer",
 			"authority.release",
@@ -6671,44 +6717,56 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
-#[case::ordinary(None, 0)]
-#[case::input_during_wait(Some(1), 0)]
-#[case::input_after_wake(Some(2), 1)]
+#[case::python_during_wait(Some(1), 0, "code_interpreter", "python_poll")]
+#[case::python_after_wake(Some(2), 1, "code_interpreter", "python_poll")]
+#[case::ordinary(None, 0, "shell", "shell_poll")]
+#[case::input_during_wait(Some(1), 0, "shell", "shell_poll")]
+#[case::input_after_wake(Some(2), 1, "shell", "shell_poll")]
 #[tokio::test]
-async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
+async fn a_woken_operation_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
 	#[case] input_after_step: Option<usize>,
 	#[case] exit_code: i32,
+	#[case] kind: &'static str,
+	#[case] poll_name: &'static str,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
 		ToolSpec {
-			name: "shell".into(),
+			name: kind.into(),
 			description: "Shell".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell",
+		kind,
 	);
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
 	let poll = Scripted::new(
 		ToolSpec {
-			name: "shell_poll".into(),
+			name: poll_name.into(),
 			description: "Poll".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell_poll",
+		poll_name,
 	);
 	let completed = json!({
-		"kind":"shell", "status":"completed", "operation_id":operation,
+		"kind":kind, "status":"completed", "operation_id":operation,
 		"output":"done", "exit_code":exit_code
 	});
 	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell.clone());
-	state.custom.insert("shell_poll".into(), poll.clone());
-	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	state.custom.insert(kind.into(), shell.clone());
+	state.custom.insert(poll_name.into(), poll.clone());
+	let mut calls = vec![call(
+		"call-1",
+		kind,
+		if kind == "shell" {
+			json!({"command":"sleep 1"})
+		} else {
+			json!({"code":"print(1)"})
+		},
+	)];
 	if input_after_step.is_some() {
-		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+		calls.push(call("stale", kind, json!({"command":"echo stale"})));
 	}
 	respond(&mut fixture.run, calls);
 	let observed = fixture.run.observed_input_seq;
@@ -11283,4 +11341,109 @@ async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fix
 	for (i, change) in changes.iter().enumerate().skip(2) {
 		assert_eq!(change["number"], i + 1);
 	}
+}
+
+fn provider_wait() -> aidash_application::recovery::DependencyWait {
+	let now = chrono::Utc::now();
+	aidash_application::recovery::DependencyWait {
+		service: "Provider".into(),
+		reason: "plan_allowance".into(),
+		asked: None,
+		started_at: now,
+		next_try: now + chrono::Duration::hours(1),
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_main_inference_without_recording_usage_or_attempts(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	*state.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.resume")
+			.count(),
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.suspend")
+			.count(),
+		"{calls:?}"
+	);
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_summary_stage_without_compaction_or_usage_dispatch(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	*fixture.backend.0.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(!calls.contains(&"compaction.begin"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_reservation(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.fail_usage_dispatch = true;
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(calls.contains(&"provider.release"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 }

@@ -84,6 +84,7 @@ pub struct CacheProbe {
 	/// Set for requests an Agent makes.
 	pub prompt_cache: Option<CacheDecision>,
 	pub window: Option<HistoryWindow>,
+	pub isolated_reading: bool,
 	pub compactions: u64,
 	pub generation: u64,
 	pub fallback: bool,
@@ -108,6 +109,7 @@ impl CacheProbe {
 			scope,
 			prompt_cache: None,
 			window: None,
+			isolated_reading: false,
 			compactions: 0,
 			generation: 0,
 			fallback: false,
