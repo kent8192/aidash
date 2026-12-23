@@ -88314,10 +88314,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -88341,10 +88338,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -88352,10 +88346,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -88851,10 +88842,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -88878,10 +88866,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -88889,10 +88874,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -90340,10 +90322,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -90367,10 +90346,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -90378,10 +90354,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
