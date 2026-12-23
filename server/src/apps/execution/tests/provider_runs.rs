@@ -844,20 +844,25 @@ async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
 			.await
 			.unwrap();
 		// An Agent without a model does not carry its approval to one.
-		authorization
-			.set_catalog(
-				"acme",
-				&node.node,
-				&aidash_domain::registry::EntityRef {
-					id: model.id,
-					version: model.version,
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		let reference = aidash_domain::registry::EntityRef {
+			id: model.id,
+			version: model.version,
+		};
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&reference,
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 	let agent = |id: &str, prompt_cache: Option<&str>| {
 		let mut config =
