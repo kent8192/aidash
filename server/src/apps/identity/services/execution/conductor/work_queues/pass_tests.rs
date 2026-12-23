@@ -700,7 +700,6 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 	};
 	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
 		"page",
-		1,
 		BTreeSet::from(["reader".into()]),
 	));
 	progress.open_requests = vec![ask("reader"), ask("checker")];

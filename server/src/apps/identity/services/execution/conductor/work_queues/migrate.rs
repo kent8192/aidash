@@ -487,8 +487,7 @@ fn check_seats(
 			)));
 		}
 		let previous = exec
-			.document
-			.as_ref()
+			.pinned_document()
 			.and_then(|d| d.participants.iter().find(|p| p.id() == seat));
 		let next = doc.participants.iter().find(|p| p.id() == seat);
 		if !previous
