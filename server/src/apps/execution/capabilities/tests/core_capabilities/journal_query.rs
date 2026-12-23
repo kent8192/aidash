@@ -55,6 +55,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let stuck = stop_unconfirmed.clone();
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
+	let lose_stop_reply = Arc::new(AtomicBool::new(false));
+	let lost_stop_reply = lose_stop_reply.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
 	let pool = c.f.store.pool.clone();
 	let run_id = run.id;
@@ -86,6 +88,9 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 				reply["truncated"] = json!(false);
 			}
 			reply
+		} else if path.ends_with("/stop") && lost_stop_reply.swap(false, Ordering::SeqCst) {
+			// The session is closed, but the server cannot read that.
+			json!({})
 		} else if path.ends_with("/stop") {
 			json!({"termination_confirmed":! stuck.load(Ordering::SeqCst) && !interrupt.swap(false, Ordering::SeqCst)}) }
 		else if path.ends_with("/ack") {
@@ -724,7 +729,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	let reset =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			tool.invoke(outside, &context, input, "journal-first-range")
+			tool.invoke(outside, &context, input.clone(), "journal-first-range")
 				.await
 		}))
 		.await
@@ -744,6 +749,28 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.count(),
 		2
 	);
+
+	// The same loss after a failed cell must not leave the Run without a session.
+	let closed = reset["session_id"].clone();
+	cell_uncertain.store(true, Ordering::SeqCst);
+	lose_stop_reply.store(true, Ordering::SeqCst);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		tool.invoke(outside, &context, input.clone(), "journal-lost-stop")
+			.await
+	}))
+	.await
+	.unwrap_err();
+	assert!(!lose_stop_reply.load(Ordering::SeqCst));
+	cell_uncertain.store(false, Ordering::SeqCst);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-after-lost-stop")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
 
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

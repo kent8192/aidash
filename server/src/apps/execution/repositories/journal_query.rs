@@ -429,7 +429,7 @@ pub(crate) async fn execute(
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
 		.ok_or(Error::Forbidden)?;
-	let admitted = scope.record;
+	let mut admitted = scope.record;
 	access.finish(Ok(())).await?;
 	let cell = Cell {
 		operation,
@@ -468,7 +468,7 @@ pub(crate) async fn execute(
 			if matches!(
 				observed["status"].as_str(),
 				Some("failed" | "cancelled" | "uncertain")
-			) && !reset_failed(store, outside, run, &transport, &admitted).await?
+			) && !reset_failed(store, outside, run, &transport, &mut admitted).await?
 			{
 				// The kernel may still run. Fence the operation for
 				// reclamation and let the Run continue with a call error.
@@ -599,33 +599,37 @@ async fn finish_discard(
 }
 
 /// Stop the kernel of a cell the Runner reported as failed, cancelled or
-/// uncertain. Returns `false`, without changing the record, when the Runner
-/// does not confirm the stop.
+/// uncertain. Returns `false` when the Runner does not confirm the stop; the
+/// operation stays pending. The Runner can close the session and its reply still
+/// be lost, so the record stops matching any authority before the stop is sent:
+/// the next call then stops the session again and starts a new one.
 async fn reset_failed(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
-	admitted: &Record,
+	admitted: &mut Record,
 ) -> Result<bool> {
 	let mut access = authorized(store, run).await?;
-	let expected = core_records::get(&mut access, admitted.id, "journal_session").await?;
-	if !unchanged(&expected, admitted) {
+	let mut failed = core_records::get(&mut access, admitted.id, "journal_session").await?;
+	if !unchanged(&failed, admitted) {
 		return Err(changed());
 	}
+	failed.data["fingerprint"] = json!("cell_failed");
+	core_records::update(&mut access, &mut failed).await?;
 	access.finish(Ok(())).await?;
-	let session = serde_json::from_value(expected.data["session_id"].clone())?;
-	if !stop_session(outside, transport, &expected, session).await? {
+	*admitted = failed;
+	let session = serde_json::from_value(admitted.data["session_id"].clone())?;
+	if !stop_session(outside, transport, admitted, session).await? {
 		return Ok(false);
 	}
 	let mut access = authorized(store, run).await?;
-	let mut record = core_records::get(&mut access, expected.id, "journal_session").await?;
-	if !unchanged(&record, &expected) {
+	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
+	if !unchanged(&record, admitted) {
 		return Err(changed());
 	}
 	record.data["pending"] = json!(false);
 	record.data["receipt_pending"] = json!(false);
-	record.data["fingerprint"] = json!("cell_failed");
 	core_records::update(&mut access, &mut record).await?;
 	access.finish(Ok(())).await?;
 	Ok(true)
