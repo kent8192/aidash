@@ -3086,7 +3086,7 @@ def check_outside_tx_roots(
     return errors
 
 
-# Object content I/O that does not go through a read or write proving that no
+# Object content I/O of the server that does not go through a read or write proving that no
 # transaction is open (`StoredBlob`, `AttachmentBytes`, `FencedBlobs` with an
 # `OutsideTx`). The lists only shrink: a new site belongs outside its
 # transaction, and a site that is gone must leave its list.
@@ -3094,13 +3094,20 @@ HELD_BLOB_IO_ROOTS = ("server/src", "enterprise")
 HELD_BLOB_IO_CALL = re.compile(
     r"\bblob_io_beside_siblings\s*(?:::\s*<[^;{}()]*>\s*)?\("
     r"|\.\s*(?:put_held|store_verified_held|begin_object|begin_object_converting)\s*\("
-    r"|\b(?:blobs?|blob_store\s*\(\s*\)\s*\.\s*await\s*\??)\s*\.\s*"
-    r"(?:get|exists|put|put_if_absent)\s*\("
+    r"|\b(?:blobs|blob_store)\s*\(\s*\)(?:\s*\.\s*await)?\s*\??\s*\.\s*"
+    r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
     r"|\bcapabilities\s*\.\s*(?:read|read_range|read_chunk)\s*\("
     r"|\bspace_base\s*::\s*read_manifest\s*\("
 )
+# A name bound to the store, whatever it is called: `let x = ….blob_store()…`
+# or a parameter or field `x: &dyn BlobStore`.
+HELD_BLOB_IO_BINDING = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*[^;{}]*?\bblob_store\s*\(\s*\)"
+    r"|\b(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:(?:std::sync::)?Arc\s*<\s*)?dyn\s+(?:\w+\s*::\s*)*BlobStore\b"
+)
 HELD_BLOB_IO_SITES = {
     "asserts that no transaction is open; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/drives/jobs/reconcile.rs", "resolve", "get"): 1,
         ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
         ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
@@ -3108,6 +3115,9 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/task_pods/fold.rs", "blob_with", "get"): 1,
         ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "stream_verified_blob", "get"): 1,
         ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "spool_reserved_blob", "get"): 1,
+    },
+    "after its last transaction, on the owner's OutsideTx; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/identity/services/tenant_purge.rs", "release_objects", "delete_tenant"): 1,
     },
     "on a task of its own beside a transaction (ADR 0255)": {
         ("server/src/apps/execution/repositories/task_pods/outbox.rs", "abandon_isolated", "blob_io_beside_siblings"): 1,
@@ -3124,7 +3134,7 @@ HELD_BLOB_IO_SITES = {
         ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
         ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
     },
-    "between the writes of one transaction (#2015)": {
+    "between the writes of one transaction (#2015 8f-3)": {
         ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
         ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
@@ -3148,6 +3158,19 @@ HELD_BLOB_IO_SITES = {
 }
 
 
+def _held_blob_io_calls(clean):
+    """Every HELD_BLOB_IO_CALL and every untyped call on a name bound to the store."""
+    found = {match.start(): match.group(0) for match in HELD_BLOB_IO_CALL.finditer(clean)}
+    names = {a or b for a, b in HELD_BLOB_IO_BINDING.findall(clean)}
+    if names:
+        bound = re.compile(
+            rf"\b(?:{'|'.join(sorted(names))})\s*(?:\.\s*as_ref\s*\(\s*\)\s*)?\.\s*"
+            r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+        )
+        found.update((match.start(), match.group(0)) for match in bound.finditer(clean))
+    return sorted(found.items())
+
+
 def _held_blob_io_name(call):
     """The method or function a HELD_BLOB_IO_CALL match calls."""
     return re.search(r"(\w+)\s*(?:::\s*<.*>\s*)?\($", call, re.S).group(1)
@@ -3167,13 +3190,14 @@ def check_held_blob_io(root, *, sites=None, check_stale=None):
         if is_test_rs(rel):
             continue
         raw = path.read_text()
-        if HELD_BLOB_IO_CALL.search(raw) is None:
+        if HELD_BLOB_IO_CALL.search(raw) is None and HELD_BLOB_IO_BINDING.search(raw) is None:
             continue
         _, clean = _strip_test_items(*_scan_rust_lex(raw))
-        spans = _function_spans(clean)
-        for match in HELD_BLOB_IO_CALL.finditer(clean):
-            key = (rel, _enclosing_fn(spans, match.start()), _held_blob_io_name(match.group(0)))
-            seen.setdefault(key, []).append(clean.count("\n", 0, match.start()) + 1)
+        calls = _held_blob_io_calls(clean)
+        spans = _function_spans(clean) if calls else []
+        for start, call in calls:
+            key = (rel, _enclosing_fn(spans, start), _held_blob_io_name(call))
+            seen.setdefault(key, []).append(clean.count("\n", 0, start) + 1)
     errors = []
     for key, lines in sorted(seen.items(), key=str):
         count = expected.get(key, (0, None))[0]

@@ -2610,8 +2610,7 @@ class HeldBlobIoTests(unittest.TestCase):
 
     def test_untyped_and_held_calls_fail(self):
         for call in (
-            "blobs.get(tenant, digest, None)",
-            "blobs\n        .get(tenant, digest, None)",
+            "draft.blobs().get(tenant, digest, None)",
             "store.capabilities.blob_store().await?.get(tenant, digest, None)",
             "blob_store()\n        .await?\n        .exists(tenant, digest)",
             "store.capabilities.read_chunk(access, &file, 0)",
@@ -2625,10 +2624,23 @@ class HeldBlobIoTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1, errors)
                 self.assertTrue(errors[0].startswith(f"{self.SITE}:2:"), errors)
 
+    def test_untyped_calls_on_any_name_bound_to_the_store_fail(self):
+        for bound in (
+            "fn f(store: &dyn BlobStore) {\n",
+            "fn f(store: Arc<dyn aidash_application::ports::blob_store::BlobStore>) {\n",
+            "struct Copy<'a> { store: &'a dyn BlobStore }\nfn f() {\n",
+            "fn f() {\n    let store = runtime\n        .capabilities\n        .blob_store()\n        .await?;\n",
+        ):
+            for call in ("get(t, d, None)", "delete_tenant(t)", "put_if_absent(t, d, 1, input)"):
+                with self.subTest(bound=bound, call=call):
+                    errors = self.errors(f"async {bound}    store\n        .{call}.await;\n}}\n")
+                    self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(self.errors("fn f(store: &Store) { store.get(1); }\n"), [])
+
     def test_typed_reads_other_receivers_comments_and_tests_pass(self):
         self.assertEqual(
             self.errors(
-                "async fn f() {\n"
+                "async fn f(blobs: &dyn BlobStore) {\n"
                 "    // blobs.get(tenant, digest, None)\n"
                 '    let text = "blobs.get(1)";\n'
                 "    StoredBlob::new(tenant, digest, size).read(store, outside, 0..1).await;\n"
@@ -2645,7 +2657,7 @@ class HeldBlobIoTests(unittest.TestCase):
 
     def test_a_listed_site_covers_its_count_only(self):
         sites = {"step lease": {(self.SITE, "f", "get"): 1}}
-        one = "    blobs.get(tenant, digest, None).await;\n"
+        one = "    draft.blobs().get(tenant, digest, None).await;\n"
         self.assertEqual(self.errors(f"async fn f() {{\n{one}}}\n", sites=sites), [])
         errors = self.errors(f"async fn f() {{\n{one}{one}}}\n", sites=sites)
         self.assertEqual(len(errors), 1, errors)
