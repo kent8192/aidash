@@ -483,6 +483,8 @@ export interface EvaluatedKpi extends EvaluatedIndicator {
   dutyId: string;
   dutyName: string;
   selfReported: boolean;
+  /** A model declared it (d8), so a person has yet to look at it. */
+  agentProposed: boolean;
 }
 
 export interface LimitWarning {
@@ -2123,6 +2125,7 @@ export function buildReport(input: ReportInputs): FullReport {
       selfReported:
         current.selfReportedCount > 0 ||
         record.data.measurementMethod === "self_reported",
+      agentProposed: fieldAuthor(record.versions, "name").kind === "model",
       certification: evaluateCertification({
         kind: "kpi",
         target: record,

@@ -583,13 +583,7 @@ function renderKpiCard(
 ): string {
   const locale = viewer.locale;
   const tz = kpi.timeZone || effectiveTimeZone(viewer);
-  const tags: string[] = [
-    certificationTag(
-      kpi,
-      m,
-      kpi.certification.state === "uncertified" && kpi.selfReported,
-    ),
-  ];
+  const tags: string[] = [certificationTag(kpi, m, kpi.agentProposed)];
   if (kpi.selfReported) {
     tags.push(
       `<span class="rp-badge rp-badge-self" title="${escapeHtml(m.selfReportedHint)}">${icon("info")}${escapeHtml(m.selfReported)}</span>`,

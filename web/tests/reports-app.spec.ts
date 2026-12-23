@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type FrameLocator, type Page } from "@playwright/test";
 import { createAppApiClient } from "../../apps/builtin/reports/app_data.ts";
 import { REPORT_SECTION_ORDER } from "../../apps/builtin/reports/logic.ts";
 import { routeReport } from "../../apps/builtin/reports/router.ts";
@@ -283,6 +283,15 @@ async function openReports(page: Page, node: string) {
   return frame;
 }
 
+/** Picks an entry of the page's Manage menu. */
+async function manage(frame: FrameLocator, entry: string) {
+  await frame.locator(".rp-header .rp-menu > summary").click();
+  await frame
+    .locator(".rp-header")
+    .getByRole("button", { name: entry, exact: true })
+    .click();
+}
+
 /** Every message an app asked the dashboard to open something with. */
 async function recordOpenMessages(page: Page) {
   const messages: Array<Record<string, unknown>> = [];
@@ -320,8 +329,9 @@ test("V1: administrators set KGIs and see measurements, pace and failures in the
   const frame = await openReports(page, "default");
   const iframe = page.locator('iframe[title="Reports"]');
   await expect(iframe).toHaveAttribute("sandbox", SANDBOX_VALUE);
-  await expect(frame.locator(".rp-subtitle")).toContainText("no model");
-  await expect(frame.locator(".rp-header")).toContainText("TZ: Asia/Tokyo");
+  const content = frame.locator("#app-content");
+  await expect(content).toContainText("Built without a model");
+  await expect(content).toContainText("Times are shown in Asia/Tokyo.");
 
   const sections = frame.locator("[data-section-id]");
   expect(
@@ -333,7 +343,7 @@ test("V1: administrators set KGIs and see measurements, pace and failures in the
     frame.locator('details[data-section-id="uncertified_kpis"]'),
   ).not.toHaveAttribute("open");
 
-  await frame.getByRole("button", { name: "New KGI" }).click();
+  await manage(frame, "New KGI");
   const dialog = frame.getByRole("dialog", { name: "New KGI" });
   await dialog.locator('select[name="scope"]').selectOption("tenant");
   await dialog.locator('input[name="name"]').fill("Shipped PRs");
@@ -358,25 +368,25 @@ test("V1: administrators set KGIs and see measurements, pace and failures in the
   });
   await openReports(page, "default");
   await expect(card).toContainText("40 prs");
-  await expect(card).toContainText("behind pace 22%");
+  await expect(card).toContainText("Behind pace 22%");
   await expect(card).toContainText("upstream timeout");
   await expect(card).toContainText("Last good: 40");
   // 03:00 UTC is noon in Tokyo.
   await expect(card).toContainText("12:00");
 
-  await frame.getByRole("button", { name: "Record measurement" }).click();
+  await manage(frame, "Enter a value by hand");
   const manual = frame.getByRole("dialog", {
-    name: "Record manual measurement",
+    name: "Enter a value by hand",
   });
   await manual.locator('input[name="value"]').fill("15");
   await manual.getByRole("button", { name: "Write measurement" }).click();
   await expect(card).toContainText("55 prs");
-  await expect(card).toContainText("on track");
+  await expect(card).toContainText("On course");
 
   // A Node Administrator sets KGIs on their own Node, and no Tenant KGI.
   await openDashboard(page, api, "bob");
   await openReports(page, "eng");
-  await frame.getByRole("button", { name: "New KGI" }).click();
+  await manage(frame, "New KGI");
   await expect(
     dialog.locator('select[name="scope"] option[value="tenant"]'),
   ).toHaveCount(0);
@@ -409,34 +419,36 @@ test("V2: a Certification survives a new target and lapses for good with the KPI
   const uncertified = frame.locator('[data-section-id="uncertified_kpis"]');
   const certified = frame.locator('[data-section-id="certified_kpis"]');
   const edit = frame.getByRole("dialog", { name: "Edit KPI: Review Velocity" });
+  const act = async (action: string) => {
+    const card = frame.locator(`#kpi-${kpi}`);
+    await card.locator(".rp-menu > summary").click();
+    await card.getByRole("button", { name: action, exact: true }).click();
+  };
   const save = async (name: string, value: string) => {
-    await frame
-      .locator(`#kpi-${kpi}`)
-      .getByRole("button", { name: "Edit" })
-      .click();
+    await act("Edit");
     await edit.locator(`input[name="${name}"]`).fill(value);
     await edit.getByRole("button", { name: "Save KPI" }).click();
     await expect(edit).toHaveCount(0);
   };
 
-  await uncertified.locator("summary").click();
+  await uncertified.locator("> summary").click();
   await expect(uncertified).toContainText("uncertified (agent-proposed)");
-  await uncertified.getByRole("button", { name: "Certify v1" }).click();
-  await expect(certified).toContainText("certified (v1)");
+  await act("Certify");
+  await expect(certified).toContainText("certified");
 
   await save("target", "35");
   await expect(certified).toContainText("target 35");
-  await expect(certified).toContainText("certified (v1)");
+  await expect(certified).toContainText("certified");
 
   await save("unit", "hours");
-  await expect(uncertified).toContainText("certification lapsed (was v1)");
-  await expect(uncertified).toContainText("unit");
+  await expect(uncertified).toContainText("certification lapsed");
+  await expect(uncertified).toContainText("meaning changed (unit)");
   // The old unit again does not bring the old Certification back.
   await save("unit", "tasks");
-  await expect(uncertified).toContainText("certification lapsed (was v1)");
+  await expect(uncertified).toContainText("certification lapsed");
 
-  await uncertified.getByRole("button", { name: "Certify v4" }).click();
-  await expect(certified).toContainText("certified (v4)");
+  await act("Certify");
+  await expect(certified.locator(`#kpi-${kpi}`)).toContainText("certified");
 });
 
 test("V3: a follow's Report Duty is confirmed in the dashboard and rings only the bell, only on a change", async ({
@@ -449,14 +461,18 @@ test("V3: a follow's Report Duty is confirmed in the dashboard and rings only th
   await openDashboard(page, api, "alice");
   // Opened on another Node, the follow still belongs to the default Node.
   const frame = await openReports(page, "eng");
-  await frame.getByRole("button", { name: "Follow", exact: true }).click();
-  const drawer = frame.getByRole("dialog", { name: "Follow Reports" });
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const drawer = frame.getByRole("dialog", { name: "Notifications" });
   await drawer.locator('input[name="batch_minutes"]').fill("45");
   await drawer.getByRole("button", { name: "Add follow" }).click();
   await expect(drawer).toHaveCount(0);
   const follow = onlyId(api, "default", "follow", "My Report");
 
-  await frame.getByRole("button", { name: "Follow", exact: true }).click();
+  await frame
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
   await drawer.getByRole("button", { name: "Create Report Duty" }).click();
   await expect
     .poll(() => messages)
@@ -567,7 +583,7 @@ test("V4: each person sees their own Nodes, and a model's numbers never count fo
   );
   await expect(frame.locator(`#kgi-${engKgi}`)).toBeVisible();
   await expect(pending).toContainText("Left behind");
-  await frame.locator('[data-section-id="uncertified_kpis"] summary').click();
+  await frame.locator('[data-section-id="uncertified_kpis"] > summary').click();
   await expect(frame.locator(`#kpi-${kpi}`)).toContainText("12 tasks");
   await expect(frame.locator(`#kpi-${kpi}`)).toContainText("self-reported");
 
@@ -656,4 +672,17 @@ test("V5: pending decisions and stopped work are the Kanban's Cards, each with a
       },
     ]);
   await expect(page).toHaveURL(/channel=card-201/);
+});
+
+test("V6: a stopped Duty opens in the dashboard's Duty settings", async ({
+  page,
+}) => {
+  const api = createFakeTenant();
+  addDuty(api, "d-billing", "eng", "alice", { halt: "failures" });
+  await openDashboard(page, api, "alice");
+  const frame = await openReports(page, "default");
+  const stopped = frame.locator('[data-section-id="stopped_work"]');
+  await expect(stopped).toContainText("Its time trigger kept failing.");
+  await stopped.getByRole("button", { name: "Open Duty" }).click();
+  await expect(page).toHaveURL(/\/settings\?.*duty=d-billing/);
 });
