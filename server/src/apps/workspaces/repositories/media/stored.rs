@@ -20,7 +20,7 @@ use aidash_domain::{
 };
 use reinhardt::{
 	db::orm::{FieldAssignment, Model as _},
-	query::{Alias, Expr, ExprTrait as _, Query},
+	query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _},
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
@@ -321,10 +321,14 @@ impl Rendered {
 			)
 				.into(),
 		];
-		ChannelAttachment::objects()
+		let update = ChannelAttachment::objects()
 			.filter(ChannelAttachment::field_thread_id().eq(self.thread))
 			.filter(ChannelAttachment::field_id().eq(self.attachment))
-			.update_fields_with_conn(&mut **access.tx, fields)
+			.update_fields_query(fields)
+			.map_err(reinhardt::core::exception::Error::from)?;
+		access
+			.tx
+			.execute_generated(update.build(PostgresQueryBuilder), None)
 			.await?;
 		Ok(())
 	}
