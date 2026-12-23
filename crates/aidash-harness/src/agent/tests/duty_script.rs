@@ -320,3 +320,53 @@ async fn a_script_run_whose_script_is_gone_mid_run_fails_without_a_call(
 		"no call is recorded as a model's"
 	);
 }
+
+#[rstest]
+#[case::truncated("completed",json!({"truncated":true}),"cut at the Runner")]
+#[case::failed("failed",json!({"error":{"code":"STOPPED","message":"time limit"}}),"STOPPED: time limit")]
+#[tokio::test]
+async fn projected_receipts_refuse_incomplete_script_output(
+	mut fixture: Fixture,
+	#[case] state: &str,
+	#[case] mut data: Value,
+	#[case] reason: &str,
+) {
+	use aidash_domain::capabilities::operations::{MountedFile, projection::OperationView};
+	struct Preview;
+	#[async_trait]
+	impl aidash_application::ports::capabilities::projection::OutputReader for Preview {
+		fn read_bytes(&self) -> Result<usize> {
+			Ok(4096)
+		}
+		async fn read(&mut self, _: &MountedFile) -> Result<Vec<u8>> {
+			panic!("inline preview")
+		}
+	}
+	data["preview"] = json!(format!("{MARK}partial"));
+	data["exit_code"] = json!(2);
+	let result = aidash_application::capabilities::projection::result(
+		&mut Preview,
+		&OperationView {
+			id: Uuid::new_v4(),
+			area_id: Uuid::nil(),
+			kind: "shell",
+			state,
+			generation: 1,
+			revision: 1,
+			epoch: 1,
+			policy_revision: 1,
+			input: &json!({}),
+			result: &data,
+		},
+		0,
+	)
+	.await
+	.unwrap();
+	script_run(&mut fixture, vec![json!(result)]);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let error = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(error.to_string().contains(reason), "{error}");
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}

@@ -1129,13 +1129,16 @@ async fn read_allowance_released(
 }
 
 async fn read_operation_finished(reader: Reader<'_>, run: Uuid, operation: Uuid) -> Result<bool> {
-	let active = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("core_operations"))
-		.and_where(Expr::col("id").eq(Expr::value(operation)))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
-		.to_owned();
+	let active =
+		Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("id").eq(Expr::value(operation)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("state").is_in(
+				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
+			))
+			.to_owned();
 	Ok(!exists(reader, active).await?)
 }
 
