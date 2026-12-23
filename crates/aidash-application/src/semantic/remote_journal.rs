@@ -3,6 +3,7 @@ use crate::{
 	Error, OutsideTx, Result,
 	ports::semantic::remote_journal::{JournalRepository, JournalScope, with_journal},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::semantic::{
 	Failure,
 	remote::{
@@ -55,7 +56,7 @@ pub async fn bound(
 	if record.digest != operation.digest()?
 		|| record.binding != json!({"operation":operation,"semantic":binding})
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	};
 	Ok(record)
 }

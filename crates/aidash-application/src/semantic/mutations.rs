@@ -1,5 +1,6 @@
 //! Mutations apply the same authority and replay rules for HTTP and worker callers.
 use crate::{Error, OutsideTx, Result, ports::semantic::mutations::*};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	semantic::{
 		indexing::{IndexingSpec, validate_text},
@@ -213,7 +214,7 @@ pub async fn put(
 		if !scope.permits(old, "semantic.write").await?
 			|| !scope.permits(old, "semantic.read").await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		if old.deleted {
 			return Err(Error::Conflict(
@@ -246,12 +247,12 @@ pub async fn put(
 	if !scope.permits(&entry, "semantic.write").await?
 		|| !scope.permits(&entry, "semantic.read").await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let text = scope
 		.source(thread, &input.source)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	validate_text(&text, spec.max_input_bytes)?;
 	let entry = scope.put(entry, saved).await?;
 	scope.schedule(&entry, &index.collection).await?;
@@ -320,9 +321,9 @@ pub async fn change(
 	let entry = scope
 		.lock_entry(thread, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if aidash_domain::semantic::retired_working_image(&entry.source) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	if delete
 		&& matches!(
@@ -334,7 +335,7 @@ pub async fn change(
 		));
 	}
 	if !scope.permits(&entry, action).await? || !scope.permits(&entry, "semantic.read").await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	if let aidash_domain::semantic::Source::AttachmentImage { .. } =
 		serde_json::from_value(entry.source.clone())?
@@ -362,7 +363,7 @@ pub async fn change(
 		let text = scope
 			.source(thread, &serde_json::from_value(entry.source.clone())?)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 		validate_text(&text, index.configuration()?.max_input_bytes)?;
 	}
 
