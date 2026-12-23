@@ -101,7 +101,8 @@ impl NativeRepository {
 				query
 					.all_with_executor(tx.as_mut())
 					.await
-					.map_err(|error| crate::Error::from(error.into()))
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)
 			})
 			.await?;
 		rows.into_iter()

@@ -1075,13 +1075,13 @@ impl Repository for NativeRepository {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, None, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			held(
+			Ok(held(
 				tx.as_mut(),
 				&owner.tenant,
 				&owner.subject,
 				Provider::Chatgpt,
 			)
-			.await
+			.await?)
 		})
 		.await
 	}
