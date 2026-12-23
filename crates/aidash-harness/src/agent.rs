@@ -5302,7 +5302,7 @@ connection: None,
 						if let Some(formats) = combined_formats.as_deref()
 							&& !model.has_current_media_route(formats.iter().map(String::as_str))
 						{
-							return Err(aidash_domain::Error::Invalid(format!(
+							return Err(Error::Invalid(format!(
 								"recipient model {} has no current media route for every selected format",
 								model.model_id
 							)));
