@@ -272,8 +272,6 @@ pub(super) enum CallError {
 	NotFound(String),
 	/// A check refused without saying which authority did.
 	InternalCheck,
-	/// A request for input that an MCP server made during the call could not be completed.
-	McpInputFailed(String),
 }
 
 /// A statement naming the tool, when its name is one a binding can have.
@@ -474,15 +472,6 @@ impl Explain for CallError {
 					"An internal check refused this call. Changing authority will not help."
 				),
 				FailsAgain,
-			),
-			Self::McpInputFailed(words) => quoting(
-				Explanation::new(
-					agent_code!("mcp_input_failed"),
-					statement!("A request for input made during the call could not be completed."),
-					Unknown,
-				),
-				QuoteAuthor::Untyped,
-				words,
 			),
 		}
 	}

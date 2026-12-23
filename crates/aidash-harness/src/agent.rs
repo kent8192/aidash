@@ -4977,7 +4977,9 @@ impl<'a> Executor<'a> {
 					).await?;
 					match invoked {
 						Ok(output) => {
-							if contract.behavior.tenant_tool_call() {
+							if contract.behavior.tenant_tool_call()
+								&& aidash_domain::tool::ReceiptRefusal::result(&output).is_none()
+							{
 								self.checkpoint_connection_success(run, token, &call.name).await?;
 							}
 							Outcome::Receipt(output)
@@ -5528,7 +5530,7 @@ impl<'a> Executor<'a> {
                             let result = if resume.mcp.as_ref().is_some_and(|checkpoint| *key == format!("{}:mcp:round:{}", checkpoint.key, checkpoint.continuation_sends)) {
                                 // A person's reconciliation is final tool data, even when
                                 // it resembles the adapter's trusted protocol envelope.
-                                serde_json::to_value(mcp::StoredRound::Typed { typed_result: boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)? })?
+boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)?
                             } else { boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)? };
                             store.invocation_finish(run, token, key, &result).await?;
 						}
