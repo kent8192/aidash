@@ -919,7 +919,13 @@ impl Service {
 				.await?;
 		}
 		if row.pinned_version.is_some() {
-			self.reconcile_candidate(row).await?;
+			// Wait for the claim: a purge that skipped a busy one would report
+			// success with the Key Material still stored.
+			let tenant = row.tenant.clone();
+			self.with_claim(&tenant, async |claim| {
+				self.settle_candidate_fenced(claim, &row, false).await
+			})
+			.await?;
 		}
 		Ok(())
 	}
