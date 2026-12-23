@@ -1,6 +1,7 @@
 //! Original catalog joins and locks implement portable admission/discovery ports.
 use crate::{
 	Result,
+	apps::identity::models::AuthorizationCatalog,
 	authorization::access::Access,
 	database::{
 		gateway_locks,
@@ -12,6 +13,7 @@ use aidash_application::ports::catalog::CatalogScope;
 use aidash_domain::identity::catalog::CatalogRestriction;
 use aidash_domain::policy::Resource;
 use async_trait::async_trait;
+use reinhardt::db::orm::Model as _;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
@@ -81,23 +83,16 @@ async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<V
 /// withdrawal of one bundled tool then stands beside its app's approval.
 async fn decided_alone(access: &mut Access, reference: &EntityRef) -> Result<bool> {
 	let node = access.catalog_node().await?;
-	let row: Option<bool> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("enabled"))
-			.from(Alias::new("authorization_catalog"))
-			.and_where(
-				Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.as_str())),
-			)
-			.and_where(Expr::col(Alias::new("entry_id")).eq(Expr::value(reference.id.as_str())))
-			.and_where(
-				Expr::col(Alias::new("entry_version")).eq(Expr::value(reference.version.as_str())),
-			)
-			.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?;
-	Ok(row.is_some())
+	let tenant = access.identity.tenant.clone();
+	let rows = AuthorizationCatalog::objects()
+		.filter(AuthorizationCatalog::field_tenant().eq(tenant))
+		.filter(AuthorizationCatalog::field_entry_key().eq(reference.id.clone()))
+		.filter(AuthorizationCatalog::field_entry_version().eq(reference.version.clone()))
+		.filter(AuthorizationCatalog::field_node().eq(node.as_str().to_owned()))
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	Ok(!rows.is_empty())
 }
 
 /// The Marketplace app whose version bundles `reference`, if one does.

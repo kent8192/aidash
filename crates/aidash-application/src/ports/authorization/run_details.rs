@@ -1,8 +1,8 @@
 //! A Run inspection holds one current disclosure transaction through its bounded projection.
 use crate::Result;
 use aidash_domain::{
-	RawRun, RunInspection, RunMetadata, invocation::InvocationSummary, policy::Resource,
-	run_state::RunReadsBlock,
+	RawRun, RunInspection, RunMetadata, context::lifecycle::JournalState,
+	invocation::InvocationSummary, policy::Resource, run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -12,6 +12,8 @@ pub struct RunDetails {
 	pub intervention: Option<aidash_domain::intervention::Summary>,
 	pub intervention_detail: Option<String>,
 	pub memory_notice_received: bool,
+	/// Why the journal events are gone, or `None` while they can be inspected.
+	pub journal_state: Option<JournalState>,
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
 	pub egress_waits: Vec<EgressWait>,
@@ -114,6 +116,10 @@ pub trait RunDetailsScope: Send {
 	/// Whether a memory deletion notice reached this Run's Context Journal.
 	async fn memory_notice_received(&mut self, _id: Uuid) -> Result<bool> {
 		Ok(false)
+	}
+	/// The state of a Context Journal whose events have left the database.
+	async fn journal_state(&mut self, _id: Uuid) -> Result<Option<JournalState>> {
+		Ok(None)
 	}
 	async fn provider_tool_activity(
 		&mut self,

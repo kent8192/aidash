@@ -326,6 +326,7 @@ impl<'a> ConsumerRunReader<'a> {
 	}
 
 	async fn manifest(&self, tenant: &str, space: &Base) -> Result<BTreeMap<String, String>> {
+		crate::database::provider_io::require_no_transaction("pilot sample manifest read");
 		let blobs = self.f.store.capabilities.blob_store().await?;
 		let digest = space
 			.digest
@@ -714,6 +715,7 @@ async fn attachment_of(
 /// The SHA-256 of a stored object, computed while it streams. `None` when it is
 /// not stored.
 async fn hash(blobs: &dyn BlobStore, tenant: &str, digest: &str) -> Result<Option<String>> {
+	crate::database::provider_io::require_no_transaction("pilot sample read");
 	const CHUNK: usize = 64 * 1024;
 	let digest = digest
 		.parse()

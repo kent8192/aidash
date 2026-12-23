@@ -2,70 +2,152 @@ use super::*;
 use serde_json::json;
 use std::sync::Mutex;
 
+/// The generation and owner token of each person's claim, by Tenant and person.
+type Claims = BTreeMap<(String, String), (i64, Option<Uuid>)>;
+
 #[derive(Clone, Default)]
 struct Memory {
 	rows: Arc<Mutex<Vec<SiteSignin>>>,
+	claims: Arc<Mutex<Claims>>,
 	// resource -> version number -> value
 	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
 	/// The caller's authority ended before the deletion.
 	refused: Arc<std::sync::atomic::AtomicBool>,
 	/// The next commit fails: rolled back, or applied without an answer.
 	failing: Arc<Mutex<Option<Failing>>>,
+	/// While the next save lists the Store, its claim expires and another save
+	/// stores and pins this value.
+	overtaking: Arc<Mutex<Option<String>>>,
 }
 #[derive(Clone, Copy)]
 enum Failing {
 	RolledBack,
 	Unanswered,
 }
-struct Rows(Memory, String, String, Vec<SiteSignin>);
-#[async_trait]
-impl Scope for Rows {
-	async fn list(&mut self) -> Result<Vec<SiteSignin>> {
-		Ok(self
-			.0
-			.rows
-			.lock()
-			.unwrap()
-			.iter()
-			.filter(|r| r.tenant == self.1 && r.subject == self.2)
-			.cloned()
-			.collect())
-	}
-	async fn upsert(&mut self, row: &SiteSignin) -> Result<()> {
-		let mut rows = self.0.rows.lock().unwrap();
-		rows.retain(|r| r.id != row.id);
-		rows.push(row.clone());
-		Ok(())
-	}
-	async fn remove(&mut self, id: Uuid) -> Result<()> {
-		self.0.rows.lock().unwrap().retain(|r| r.id != id);
-		Ok(())
-	}
-	async fn confirm(&mut self) -> Result<()> {
-		if self.0.refused.load(std::sync::atomic::Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+impl Memory {
+	fn check_claim(&self, tenant: &str, subject: &str, claim: Claim) -> Result<()> {
+		let claims = self.claims.lock().unwrap();
+		match claims.get(&(tenant.into(), subject.into())) {
+			Some((generation, Some(token)))
+				if *generation == claim.generation && *token == claim.owner_token =>
+			{
+				Ok(())
+			}
+			_ => Err(Error::Conflict("Saved Site Sign-in claim lost".into())),
 		}
-		Ok(())
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		match self.0.failing.lock().unwrap().take() {
-			None => return Ok(()),
-			Some(Failing::RolledBack) => *self.0.rows.lock().unwrap() = self.3.clone(),
-			Some(Failing::Unanswered) => {}
+	fn maybe_fail(&self, apply: impl FnOnce(&mut Vec<SiteSignin>)) -> Result<()> {
+		let failure = self.failing.lock().unwrap().take();
+		match failure {
+			None => {
+				apply(&mut self.rows.lock().unwrap());
+				Ok(())
+			}
+			Some(Failing::RolledBack) => Err(Error::Internal("connection lost".into())),
+			Some(Failing::Unanswered) => {
+				apply(&mut self.rows.lock().unwrap());
+				Err(Error::Internal("connection lost".into()))
+			}
 		}
-		Err(Error::Internal("connection lost".into()))
 	}
 }
 #[async_trait]
 impl Repository for Memory {
-	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
-		let rows = self.rows.lock().unwrap().clone();
-		Ok(Box::new(Rows(
-			self.clone(),
-			tenant.into(),
-			subject.into(),
-			rows,
-		)))
+	async fn list(&self, tenant: &str, subject: &str) -> Result<Vec<SiteSignin>> {
+		Ok(self
+			.rows
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|r| r.tenant == tenant && r.subject == subject)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(
+		&self,
+		tenant: &str,
+		subject: &str,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
+		let mut claims = self.claims.lock().unwrap();
+		let entry = claims
+			.entry((tenant.into(), subject.into()))
+			.or_insert((0, None));
+		if entry.1.is_some() {
+			return Ok(ClaimOutcome::Busy);
+		}
+		entry.0 += 1;
+		let token = Uuid::new_v4();
+		entry.1 = Some(token);
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: token,
+			generation: entry.0,
+		}))
+	}
+	async fn release_claim(&self, tenant: &str, subject: &str, claim: Claim) -> Result<()> {
+		let mut claims = self.claims.lock().unwrap();
+		if let Some(entry) = claims.get_mut(&(tenant.into(), subject.into()))
+			&& entry.0 == claim.generation
+			&& entry.1 == Some(claim.owner_token)
+		{
+			entry.1 = None;
+		}
+		Ok(())
+	}
+	async fn list_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+	) -> Result<Vec<SiteSignin>> {
+		self.check_claim(tenant, subject, claim)?;
+		self.list(tenant, subject).await
+	}
+	async fn upsert_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		row: &SiteSignin,
+	) -> Result<()> {
+		self.check_claim(tenant, subject, claim)?;
+		let row = row.clone();
+		self.maybe_fail(|rows| {
+			rows.retain(|r| r.id != row.id);
+			rows.push(row);
+		})
+	}
+	async fn mark_deleted_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		ids: &[Uuid],
+	) -> Result<()> {
+		if self.refused.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(Error::Forbidden);
+		}
+		self.check_claim(tenant, subject, claim)?;
+		self.maybe_fail(|rows| {
+			for row in rows
+				.iter_mut()
+				.filter(|r| r.tenant == tenant && r.subject == subject && ids.contains(&r.id))
+			{
+				row.pinned_version.clear();
+				row.size_bytes = 0;
+			}
+		})
+	}
+	async fn remove_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<()> {
+		self.check_claim(tenant, subject, claim)?;
+		self.rows.lock().unwrap().retain(|r| r.id != id);
+		Ok(())
 	}
 	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
 		let mut subjects: Vec<_> = self
@@ -104,6 +186,22 @@ impl Store for Memory {
 		Ok(format!("{resource}/versions/{n}"))
 	}
 	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		let overtaking = self.overtaking.lock().unwrap().take();
+		if let Some(value) = overtaking {
+			for (generation, owner) in self.claims.lock().unwrap().values_mut() {
+				*generation += 1;
+				*owner = Some(Uuid::new_v4());
+			}
+			let mut values = self.values.lock().unwrap();
+			let versions = values.get_mut(resource).unwrap();
+			let number = versions.keys().max().map_or(1, |number| number + 1);
+			versions.insert(number, value);
+			for row in self.rows.lock().unwrap().iter_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = format!("{resource}/versions/{number}");
+				}
+			}
+		}
 		Ok(self
 			.values
 			.lock()
@@ -216,6 +314,24 @@ async fn a_failed_save_leaves_only_the_values_that_are_pinned(
 	assert!(values.values().all(|versions| versions.len() == 1));
 	let loaded = service.load("t", "alice").await.unwrap().unwrap();
 	assert!(names(&loaded).contains(&format!("a={kept}")));
+}
+
+/// A slow cleanup outlives its claim. What another save pinned meanwhile stays.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_newer_value() {
+	// Arrange
+	let (service, memory) = service();
+	let first = state(vec![cookie("a", "example.com", "first")]);
+	service.save("t", "alice", None, &first).await.unwrap();
+	let newer = state(vec![cookie("a", "example.com", "newer")]);
+	*memory.overtaking.lock().unwrap() = Some(newer.to_string());
+	// Act
+	let second = state(vec![cookie("a", "example.com", "second")]);
+	service.save("t", "alice", None, &second).await.unwrap();
+	// Assert
+	assert!(memory.overtaking.lock().unwrap().is_none());
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&loaded), ["a=newer"]);
 }
 
 /// A save that removes one site and changes another is refused as a whole: the

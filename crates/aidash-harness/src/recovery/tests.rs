@@ -989,6 +989,8 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 				service: "Provider".into(),
 				reason: "plan_allowance".into(),
 				asked: None,
+				outage_id: None,
+				probes: true,
 				started_at: now,
 				next_try: now + chrono::Duration::hours(1),
 			})
@@ -1034,6 +1036,67 @@ async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
 	assert!(
 		matches!(writes.last(), Some(Write::Pause(_, event)) if event == "execution.plan_allowance_exhausted"),
 		"{writes:?}"
+	);
+}
+
+/// A Run that meets the same shared Outage again keeps its row unless the saved
+/// wake would miss its own probe (#1709).
+#[rstest]
+#[case::member_keeps_its_safety_net(false, 200, 300, 0, 300)]
+#[case::member_whose_wake_passed_sleeps_again(false, 200, -1, 1, 200)]
+#[case::representative_moves_a_late_wake_forward(true, 2, 300, 1, 2)]
+#[case::representative_keeps_the_same_probe(true, 300, 300, 0, 300)]
+#[tokio::test]
+async fn the_same_shared_outage_writes_only_a_wake_that_changes(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] probes: bool,
+	#[case] next_try: i64,
+	#[case] saved_wake: i64,
+	#[case] saves: usize,
+	#[case] expected_wake: i64,
+) {
+	let at = |seconds| now + chrono::Duration::seconds(seconds);
+	let wait = |next_try, probes| {
+		ExecutionFailure::DependencyWait(DependencyWait {
+			service: "Provider".into(),
+			reason: "unavailable".into(),
+			asked: None,
+			outage_id: Some("outage-1".into()),
+			probes,
+			started_at: now,
+			next_try,
+		})
+	};
+	let first = now - chrono::Duration::minutes(1);
+	recover(
+		&repository,
+		repository.token,
+		wait(at(saved_wake), true),
+		first,
+	)
+	.await
+	.unwrap();
+	repository.writes.lock().unwrap().clear();
+
+	recover(
+		&repository,
+		repository.token,
+		wait(at(next_try), probes),
+		now,
+	)
+	.await
+	.unwrap();
+
+	assert_eq!(repository.writes.lock().unwrap().len(), saves);
+	let run = repository.run.lock().unwrap();
+	assert!(
+		matches!(
+			&run.as_ref().unwrap().state,
+			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { wake_at, .. }
+				if *wake_at == at(expected_wake))
+		),
+		"{run:?}"
 	);
 }
 

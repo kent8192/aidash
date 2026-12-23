@@ -250,6 +250,7 @@ async fn release_objects(
 				.build(PostgresQueryBuilder);
 			crate::database::limits::execute_unlimited(&mut **tx, &sql, convert_values(values))
 				.await?;
+			// orm-query-exception: a purge runs without the statement time limit
 			let (sql, values) = Query::delete()
 				.from_table(Alias::new("script_tool_dependencies"))
 				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))

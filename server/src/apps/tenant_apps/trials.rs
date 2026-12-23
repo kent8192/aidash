@@ -34,7 +34,7 @@ use reinhardt::{
 		backends::TransactionExecutor,
 		orm::{Json, Model, execution::convert_values},
 	},
-	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{PostgresQueryBuilder, QueryStatementBuilder},
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -175,11 +175,12 @@ pub async fn end(
 	app_id: &str,
 	version: &str,
 ) -> Result<()> {
-	let (sql, values) = Query::delete()
-		.from_table(Alias::new(AppTrialRow::table_name()))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("app_id")).eq(Expr::value(app_id)))
-		.and_where(Expr::col(Alias::new("version")).eq(Expr::value(version)))
+	let (sql, values) = AppTrialRow::objects()
+		.filter(AppTrialRow::field_tenant().eq(tenant.to_owned()))
+		.filter(AppTrialRow::field_app_id().eq(app_id.to_owned()))
+		.filter(AppTrialRow::field_version().eq(version.to_owned()))
+		.delete_query()
+		.map_err(framework)?
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values))
 		.await

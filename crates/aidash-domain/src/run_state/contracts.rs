@@ -70,6 +70,12 @@ pub enum ActivationTrigger {
 	ExternalAgentAllowance {
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// The shared Outage says whose turn it is; `wake_at` is only the safety net (#1709).
+	Outage {
+		outage_id: String,
+		started_at: DateTime<Utc>,
+		wake_at: DateTime<Utc>,
+	},
 	/// The Run's own subscription to a profile hold decides, never a clock
 	/// (ADR 0252 §6).
 	ProfileHold {
@@ -366,6 +372,16 @@ pub fn derive_scheduling(
 	}
 	match state {
 		RunState::Waiting(wait) => match wait.as_ref() {
+			WaitingState::Outage {
+				outage_id: Some(outage_id),
+				started_at,
+				wake_at,
+				..
+			} => SchedulingContract::Activation(ActivationTrigger::Outage {
+				outage_id: outage_id.clone(),
+				started_at: *started_at,
+				wake_at: *wake_at,
+			}),
 			WaitingState::Outage { wake_at, .. }
 			| WaitingState::Timer { wake_at, .. }
 			| WaitingState::FailureDelivery { wake_at, .. } => {

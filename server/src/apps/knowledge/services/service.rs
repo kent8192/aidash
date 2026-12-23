@@ -222,7 +222,7 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 		thread: Uuid,
 		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		max_bytes: usize,
-	) -> aidash_application::Result<aidash_application::ports::semantic::IndexImage> {
+	) -> aidash_application::Result<aidash_application::ports::semantic::PlannedImage> {
 		crate::bootstrap::semantic_retrieval_scope(self.store, self.lease)
 			.query_attachment(thread, query, max_bytes)
 			.await
@@ -263,6 +263,17 @@ impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
 impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhases
 	for NativeRetrievalPhases<'_>
 {
+	fn read_image<'o>(
+		&'o mut self,
+		outside: &'o mut aidash_application::OutsideTx,
+		image: &'o aidash_application::ports::semantic::PlannedImage,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<Vec<u8>>> {
+		Box::pin(
+			crate::apps::workspaces::repositories::attachment_bytes::read_image(
+				self.store, outside, image,
+			),
+		)
+	}
 	fn with_phase<'o>(
 		&'o mut self,
 		outside: &'o mut aidash_application::OutsideTx,

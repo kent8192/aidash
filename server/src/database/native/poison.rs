@@ -57,6 +57,37 @@ impl Drop for Locks {
 	}
 }
 
+/// Records transaction lifetime once, emitting `"dropped"` on implicit rollback
+/// when dropped before an explicit commit or rollback.
+struct LifetimeGuard {
+	operation: &'static str,
+	opened: std::time::Instant,
+	recorded: bool,
+}
+
+impl LifetimeGuard {
+	fn start() -> Self {
+		Self {
+			operation: crate::database::contention::current(),
+			opened: std::time::Instant::now(),
+			recorded: false,
+		}
+	}
+
+	fn finish(&mut self, outcome: &'static str) {
+		if !self.recorded {
+			self.recorded = true;
+			crate::database::contention::finished(self.operation, self.opened, outcome);
+		}
+	}
+}
+
+impl Drop for LifetimeGuard {
+	fn drop(&mut self) {
+		self.finish("dropped");
+	}
+}
+
 pub(in crate::database) struct Remembering {
 	// Declared before `inner` so an unconfirmed disposal fence is registered
 	// before dropping the connection spawns SQLx's `after_release` hook.
@@ -71,9 +102,8 @@ pub(in crate::database) struct Remembering {
 	pub(super) memory: Arc<Fences>,
 	checkpoints: Vec<Checkpoint>,
 	marks: Vec<Arc<AtomicBool>>,
-	/// When the transaction began and which operation opened it (#1847).
-	opened: std::time::Instant,
-	operation: &'static str,
+	/// Tracks transaction lifetime and emits `"dropped"` on implicit rollback (#1847).
+	lifetime: LifetimeGuard,
 	/// Counts this transaction against the flow that opened it until it ends.
 	_held: crate::database::held::Held,
 }
@@ -203,8 +233,7 @@ impl Remembering {
 			checkpoints: Vec::new(),
 			marks: Vec::new(),
 			recovery: None,
-			opened: std::time::Instant::now(),
-			operation: crate::database::contention::current(),
+			lifetime: LifetimeGuard::start(),
 			_held: crate::database::held::Held::open(),
 		}
 	}
@@ -332,7 +361,6 @@ impl Remembering {
 	// Native, erased and both ORM entry points terminate here. No durable
 	// pre-commit work is safe once a statement has failed or been cancelled.
 	pub(super) async fn finish(mut self: Box<Self>) -> crate::Result<()> {
-		let (operation, opened) = (self.operation, self.opened);
 		let prepared = self.prepare().await;
 		if let Err(cause) = prepared {
 			let mut disposal = self.disposal.take();
@@ -340,7 +368,7 @@ impl Remembering {
 				d.register_before_terminal();
 			}
 			let rolled_back = self.inner.rollback().await;
-			crate::database::contention::finished(operation, opened, "rollback");
+			self.lifetime.finish("rollback");
 			if let Err(error) = rolled_back {
 				tracing::warn!(%error, "rolling back an aborted transaction failed");
 				return Err(
@@ -352,13 +380,21 @@ impl Remembering {
 			}
 			return Err(cause);
 		}
+		let mut lifetime = std::mem::replace(
+			&mut self.lifetime,
+			LifetimeGuard {
+				operation: "",
+				opened: std::time::Instant::now(),
+				recorded: true,
+			},
+		);
 		let committed = self.publish_and_commit().await;
 		let outcome = if committed.is_ok() {
 			"commit"
 		} else {
 			"rollback"
 		};
-		crate::database::contention::finished(operation, opened, outcome);
+		lifetime.finish(outcome);
 		Ok(committed?)
 	}
 
@@ -707,7 +743,7 @@ impl TransactionExecutor for Remembering {
 		self.finish().await.map_err(framework)
 	}
 	async fn rollback(mut self: Box<Self>) -> Result<()> {
-		crate::database::contention::finished(self.operation, self.opened, "rollback");
+		self.lifetime.finish("rollback");
 		let mut disposal = self.disposal.take();
 		if let Some(d) = disposal.as_mut() {
 			d.register_before_terminal();

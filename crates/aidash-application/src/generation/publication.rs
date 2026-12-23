@@ -14,7 +14,9 @@ pub async fn publish(
 	job: &Request,
 	spec: &Spec,
 ) -> Result<()> {
-	let entry: Entry = serde_json::from_value(job.definition.clone())?;
+	let mut entry: Entry = serde_json::from_value(job.definition.clone())?;
+	// A request queued before #2133 may carry its template's stored value.
+	entry.omit_explicit_prompt_cache();
 	let subject = aidash_domain::agent_subject(
 		&format!("{}/{}", scope.node_id(), job.node),
 		&entry.id,

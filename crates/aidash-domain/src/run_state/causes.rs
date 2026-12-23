@@ -260,6 +260,18 @@ impl RunCauses {
 		listed
 	}
 
+	/// The same causes without their texts, for a Run whose journal is erased.
+	/// The kinds, the Completion Message and the typed failure hold none.
+	pub fn erase(&mut self) {
+		if let Some(wait) = &mut self.current_wait {
+			wait.detail = "[erased]".into();
+		}
+		if let Some(cause) = &mut self.terminal_cause {
+			cause.detail = None;
+		}
+		self.unrecorded_calls.clear();
+	}
+
 	/// Why the Run waits now, in its own words.
 	pub fn wait_detail(&self) -> Option<&str> {
 		self.current_wait.as_ref().map(|wait| wait.detail.as_str())

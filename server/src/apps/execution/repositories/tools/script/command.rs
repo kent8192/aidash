@@ -1,6 +1,7 @@
 //! One Script tool command in its Run's Task Pod (#1657 d7, d9). The command
 //! gets its own credential, which goes when the command ends, however it ends.
 use super::{CommandCredential, completion::matches_schema, issue_command_credential, settlement};
+use crate::apps::execution::repositories::stored_files::StoredBlob;
 use crate::apps::registry::repositories::script_tools::{
 	self, Ending, InvocationRecord, InvocationStatus, StartInvocationOutcome,
 };
@@ -10,6 +11,7 @@ use crate::authorization::execution::{
 	WorkerAuthority,
 	script_command::{Admitted, ScriptCall},
 };
+use crate::database::native;
 use crate::{Error, Result, domain::Run, store::Store};
 use aidash_application::OutsideTx;
 use aidash_application::ports::capabilities::execution_pod::EgressCredential;
@@ -19,9 +21,11 @@ use aidash_application::script_tools::protocol::{
 use aidash_application::script_tools::{ScriptOutcome, program, ready, run_command};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::tool::script::ScriptReplay;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
 /// How long a credential outlives its script's own limit, so the Runner can
@@ -93,7 +97,7 @@ pub(crate) async fn execute(
 		let reason = format!("the input does not match the tool's input schema: {reason}");
 		return refuse(outside, store, &record, Error::Invalid(reason)).await;
 	}
-	let artifacts = match bundles(store, &record.tenant, &admitted).await {
+	let artifacts = match bundles(outside, store, &record.tenant, &admitted).await {
 		Ok(artifacts) => artifacts,
 		Err(error) => return refuse(outside, store, &record, error).await,
 	};
@@ -137,35 +141,60 @@ async fn refuse(
 	.await
 }
 
-async fn bundles(store: &Store, tenant: &str, admitted: &Admitted) -> Result<Vec<ScriptArtifact>> {
+async fn bundles(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	admitted: &Admitted,
+) -> Result<Vec<ScriptArtifact>> {
 	let mut artifacts = Vec::new();
-	if admitted.bundles.is_empty() {
-		return Ok(artifacts);
-	}
-	let blobs = store.capabilities.blob_store().await?;
 	for (lock, digest) in &admitted.bundles {
-		let object = digest
-			.parse()
-			.map_err(|_| Error::Invalid("a stored dependency digest is damaged".into()))?;
-		let reader = blobs.get(tenant, object, None).await?.ok_or_else(|| {
+		let gone = || {
 			Error::Invalid(format!(
 				"the stored {} dependencies are gone",
 				lock.ecosystem
 			))
-		})?;
-		let mut bytes = Vec::new();
-		reader
-			.take(MAX_BUNDLE_BYTES + 1)
-			.read_to_end(&mut bytes)
-			.await?;
-		if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+		};
+		let size = bundle_size(outside, store, tenant, digest)
+			.await?
+			.ok_or_else(gone)?;
+		if size > MAX_BUNDLE_BYTES {
 			return Err(Error::Invalid(
 				"the stored dependencies are larger than allowed".into(),
 			));
 		}
+		let bytes = StoredBlob::new(tenant, digest, size)
+			.read(store, outside, 0..size)
+			.await?
+			.ok_or_else(gone)?;
 		artifacts.extend(open_bundle(lock, digest, &bytes)?);
 	}
 	Ok(artifacts)
+}
+
+/// The size the catalogue records for a stored bundle.
+async fn bundle_size(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	digest: &str,
+) -> Result<Option<u64>> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let size: Option<i64> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("size"))
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("digest").eq(Expr::value(digest)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(store.pool.in_scope_with(outside, &scope))
+	.await?;
+	size.map(|size| {
+		u64::try_from(size)
+			.map_err(|_| Error::Internal("a stored bundle has a negative size".into()))
+	})
+	.transpose()
 }
 
 /// Sends the command and waits for its end. `Err` only before it was sent.

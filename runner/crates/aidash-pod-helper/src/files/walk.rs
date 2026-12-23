@@ -41,7 +41,13 @@ fn glob(s: &str, search: bool) -> Result<Regex> {
 				if chars.next_if_eq(&'!').is_some() {
 					pattern.push('^')
 				}
-				for c in chars.by_ref() {
+				while let Some(c) = chars.next() {
+					if c == '\\' {
+						// The next character itself, never a regex class like `\w`.
+						let literal = chars.next_if(|&c| c != ']').unwrap_or(c);
+						pattern.push_str(&regex::escape(&literal.to_string()));
+						continue;
+					}
 					pattern.push(c);
 					if c == ']' {
 						break;

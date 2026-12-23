@@ -38,8 +38,39 @@ impl IndexImage {
 	}
 }
 
+/// An image its reader may use, before its bytes are read. They are read with
+/// no transaction open and must match `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedImage {
+	pub media_type: String,
+	pub description: Option<String>,
+	pub sha256: String,
+	pub size: i64,
+	pub bytes: ImageBytes,
+}
+impl PlannedImage {
+	pub fn with_bytes(&self, bytes: Vec<u8>) -> IndexImage {
+		IndexImage {
+			media_type: self.media_type.clone(),
+			bytes,
+			description: self.description.clone(),
+		}
+	}
+}
+
+/// Where an image's bytes are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageBytes {
+	/// A legacy attachment keeps them in its row.
+	Row(Vec<u8>),
+	Object {
+		tenant: String,
+		id: Uuid,
+	},
+}
+
 pub enum IndexImageRead {
-	Image(IndexImage),
+	Planned(PlannedImage),
 	TooLarge,
 }
 
@@ -62,7 +93,7 @@ pub trait SemanticIndexingSession: Send {
 	/// Decide the requested action for the entry held by this scope.
 	async fn permits(&mut self, action: &str) -> Result<bool>;
 	async fn source(&mut self, thread: Uuid, source: &Source) -> Result<Option<String>>;
-	/// Fetch only a current, authorized image and refuse reads beyond `max_bytes`.
+	/// Name only a current, authorized image of at most `max_bytes`.
 	async fn image(
 		&mut self,
 		_thread: Uuid,
@@ -180,6 +211,12 @@ pub trait SemanticIndexingRepository: Send + Sync {
 		id: Uuid,
 		authority: &Value,
 	) -> Result<()>;
+	/// Read an image a restored scope planned, once that scope has ended.
+	async fn read_image(
+		&self,
+		outside: &mut crate::OutsideTx,
+		image: &PlannedImage,
+	) -> Result<Vec<u8>>;
 	async fn cleanup_due(&self) -> Result<CleanupBatch>;
 	fn with_cleanup<'o>(
 		&'o self,

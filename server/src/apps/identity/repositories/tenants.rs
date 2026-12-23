@@ -144,6 +144,11 @@ async fn insert_root(
 	creator: Creator,
 ) -> Result<(String, DateTime<Utc>)> {
 	let now = database_time(tx).await?;
+	// A new Tenant starts in its creator's zone, when one is known (#1867).
+	let default_time_zone = match creator.identity() {
+		Some(identity) => super::time_zones::person(tx, identity).await?,
+		None => None,
+	};
 	for _ in 0..8 {
 		let name = TenantName::from_entropy(*Uuid::new_v4().as_bytes()).into_string();
 		let (sql, values) = Query::insert()
@@ -156,6 +161,7 @@ async fn insert_root(
 					"created_at",
 					"created_by_kind",
 					"created_by_identity",
+					"default_time_zone",
 				]
 				.map(Alias::new),
 			)
@@ -166,6 +172,7 @@ async fn insert_root(
 				IntoValue::into_value(now),
 				IntoValue::into_value(creator.kind()),
 				IntoValue::into_value(creator.identity()),
+				IntoValue::into_value(default_time_zone.clone()),
 			])
 			.on_conflict(
 				OnConflict::column(Alias::new("name"))

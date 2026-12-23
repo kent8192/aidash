@@ -103,6 +103,28 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
+/// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
+/// when a `retained_bytes` ceiling is configured, ensuring collection writes
+/// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
+pub(crate) async fn lock_retained_quota_if_capped(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
+	)
+	.await?;
+	if limits.retained_bytes.is_some() {
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 /// Enforces the Tenant's `retained_bytes` storage ceiling using
 /// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
 /// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
@@ -635,6 +657,7 @@ pub(crate) async fn enqueue_data_changes(
 	if subscribers.is_empty() {
 		return Ok(Vec::new());
 	}
+	lock_retained_quota_if_capped(tx, tenant).await?;
 	let chain_depth = cause.map_or(0, |c| c.chain_depth);
 	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let cause_task_id = cause.and_then(|c| c.cause_task_id);
@@ -987,7 +1010,11 @@ pub(crate) async fn deliver_topic(
 ) -> Result<Delivered> {
 	let too_deep = cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let mut delivered = Delivered::default();
-	for sub in topic_subscribers(tx, tenant, event.node, event.topic).await? {
+	let subscribers = topic_subscribers(tx, tenant, event.node, event.topic).await?;
+	if !subscribers.is_empty() {
+		lock_retained_quota_if_capped(tx, tenant).await?;
+	}
+	for sub in subscribers {
 		if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
 			continue;
 		}
@@ -2114,19 +2141,31 @@ pub(crate) async fn waking_run(
 	task: Uuid,
 	run: Uuid,
 ) -> Result<(Uuid, Uuid)> {
-	let card = Query::select()
-		.expr(Func::coalesce(vec![
-			Expr::col(Alias::new("card_thread_id")).into(),
-			Expr::col(Alias::new("id")).into(),
-		]))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.to_owned();
+	let card: Uuid = native::query_scalar(
+		&Query::select()
+			.expr(Func::coalesce(vec![
+				Expr::col(Alias::new("card_thread_id")).into(),
+				Expr::col(Alias::new("id")).into(),
+			]))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	let conductor = crate::authorization::execution::conductor::journal::read(&mut *tx, card)
+		.await?
+		.and_then(|team| team.conducting_run());
+	let target = match conductor {
+		Some(id) => Expr::col("id").eq(Expr::value(id)),
+		None => Expr::col("thread_id").eq(Expr::value(card)),
+	};
+
 	let row = native::query(
 		&Query::select()
 			.columns(["task_id", "id"].map(Alias::new))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(target)
 			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.limit(1)
@@ -2136,6 +2175,7 @@ pub(crate) async fn waking_run(
 	.await?;
 	match row {
 		Some(row) => Ok((row.try_get("task_id")?, row.try_get("id")?)),
+		None if conductor.is_some() => Err(Error::NotFound("booked Conductor".into())),
 		None => Ok((task, run)),
 	}
 }

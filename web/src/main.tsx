@@ -111,6 +111,7 @@ import { Button } from "./components/ui/button";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { NotificationProvider } from "./notifications";
 import { useApprovalInbox } from "./capabilities/inbox";
+import { useCaptureTimeZone } from "./time-zones";
 import type { DutyNotices } from "./duties-model";
 import type { NoticeTarget } from "./notifications/model";
 import {
@@ -629,6 +630,8 @@ function Dashboard({
   );
   // Capability approvals are addressed to tenant subjects, never to Deployment Administrators.
   const inbox = useApprovalInbox(connected && subjectTenant !== null);
+  // A person's first visit records the browser's zone (#1867).
+  useCaptureTimeZone(subjectTenant);
   // Stopped Schedules and the Tasks Schedules started, for the bell (#557).
   const dutyNotices = useQuery({
     queryKey: ["schedule-notices"],
