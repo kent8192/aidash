@@ -327,7 +327,7 @@ impl Host {
 
 #[async_trait]
 impl BrowserHost for Host {
-	async fn pod(&self) -> Result<Option<PodContext>> {
+	async fn pod(&self, _: &mut crate::OutsideTx) -> Result<Option<PodContext>> {
 		Ok(Some(PodContext {
 			admission: None,
 			runtime: self.pod.clone(),

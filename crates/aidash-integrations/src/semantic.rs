@@ -87,15 +87,21 @@ impl PreparedEmbedding {
 		outside: &mut OutsideTx,
 		dispatch: Option<&dyn EmbeddingDispatch>,
 	) -> Result<Embedding> {
+		// Both sides of the send store their record in a transaction, which a
+		// deadline over the call waits for (ADR 0234).
 		if let Some(dispatch) = dispatch {
-			dispatch.begin().await?;
+			dispatch.begin(Some(&mut *outside)).await?;
+			if outside.deadline_passed() {
+				// Nothing is sent any more, so nothing was charged.
+				dispatch.withdraw(Some(&mut *outside)).await?;
+			}
 		}
 		let raw = outside
 			.exclusive(async || Self::send_raw(self.call, &self.config).await)
 			.await?;
 		let embedding = Self::decode_response(&self.config, raw)?;
 		if let Some(dispatch) = dispatch {
-			dispatch.received(&embedding.vector).await?;
+			dispatch.received(Some(outside), &embedding.vector).await?;
 		}
 		Ok(embedding)
 	}
@@ -109,13 +115,13 @@ impl PreparedEmbedding {
 		dispatch: Option<&dyn EmbeddingDispatch>,
 	) -> Result<Embedding> {
 		if let Some(dispatch) = dispatch {
-			dispatch.begin().await?;
+			dispatch.begin(None).await?;
 		}
 		token.consume();
 		let raw = Self::send_raw(self.call, &self.config).await?;
 		let embedding = Self::decode_response(&self.config, raw)?;
 		if let Some(dispatch) = dispatch {
-			dispatch.received(&embedding.vector).await?;
+			dispatch.received(None, &embedding.vector).await?;
 		}
 		Ok(embedding)
 	}
@@ -268,7 +274,7 @@ pub async fn prepare_embed_input(
 		provider_tools: vec![],
 		model: config.model.clone(),
 		operations: vec![Operation::Embeddings],
-		max_output_tokens: 1,
+		max_output_tokens: Some(1),
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],

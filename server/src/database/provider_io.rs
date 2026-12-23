@@ -12,10 +12,12 @@
 //!
 //! A task is a Tokio task, or the thread when the code runs outside one, such
 //! as a test body under `block_on`.
+use super::task_scope::CapturedTaskScope;
 use aidash_application::{
 	OutsideTx,
 	task_group::{
-		CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, try_spawn_independent_root,
+		CleanupOwner, DrainError, DrainSupervisor, IsolatedHandle, IsolatedOutput,
+		try_spawn_independent_root,
 	},
 };
 use std::{future::Future, pin::Pin};
@@ -166,7 +168,10 @@ where
 
 /// Run closure-scoped work registered with a surviving [`DrainSupervisor`] so
 /// parent cancellation keeps the recovery/authority fence held until the child
-/// finishes unwinding and dropping its transactions (ADR 0234, #1967).
+/// finishes unwinding and dropping its transactions (ADR 0234, #1967). The
+/// caller waits for the child as part of its own unit of work, so the child
+/// checks the caller's Visibility Epoch, and a child refused as Stale leaves
+/// the caller refused too (ADR 0153).
 pub(crate) async fn isolated_root_under<T>(
 	supervisor: &DrainSupervisor,
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
@@ -176,18 +181,146 @@ pub(crate) async fn isolated_root_under<T>(
 where
 	T: Send + 'static,
 {
+	let scope = CapturedTaskScope::capture();
 	let handle = try_spawn_independent_root(
 		require_closed,
 		CleanupOwner::AbortUnder(supervisor.clone()),
-		None,
-		move |child| Box::pin(super::disposal::run_owner(work(child))),
+		super::visibility::inherited(),
+		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
 	)?;
-	Ok(handle.join().await)
+	join_isolated_child(supervisor, handle).await
+}
+
+/// Run fenced blob-store I/O (ADR 0255: generation-scoped deletes, staged
+/// stream publication) on its own task root, lending the child its
+/// `&mut OutsideTx` for `FencedBlobs`. For edges that cannot reach a token:
+/// maintenance loops and cleanup tasks already run under an isolated root
+/// they cannot reach, so a nested `run_root` would panic. Code that holds a
+/// token calls `FencedBlobs` directly instead.
+///
+/// The calling task waits for the child, so a transaction it held would span
+/// the I/O exactly as if it ran inline: the call refuses one first. Dropping
+/// the returned future aborts the child, and whoever drains the caller waits
+/// for it.
+pub(crate) async fn blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	require_closed("blob io");
+	spawn_blob_io(work).await
+}
+
+/// [`blob_io`] without the caller-side check, for work that shares its task
+/// with siblings. The Task Layer outbox runs up to eight commands concurrently
+/// on one task (`buffer_unordered`). A sibling command's short transaction is
+/// counted on that task while this command holds none, so the caller-side count
+/// cannot tell them apart. The command's own steps keep every transaction
+/// closed before calling (outbox §1716a/b); the child root still checks its own
+/// task.
+pub(crate) async fn blob_io_beside_siblings<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	spawn_blob_io(work).await
+}
+
+/// Run `work` on a task root of its own beside the blob I/O the caller is about
+/// to do with `outside`, such as the renewal of the leases that I/O relies on.
+/// Dropping the handle aborts it. It is no part of the caller's unit of work,
+/// so it is not held to the caller's Visibility Epoch.
+pub(crate) fn beside_blob_io<T>(
+	outside: &mut OutsideTx,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	outside.assert_current_task("beside_blob_io");
+	start_blob_io(None, work)
+}
+
+async fn spawn_blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	let output = start_blob_io(super::visibility::inherited(), work)
+		.join()
+		.await;
+	if output.visibility_stale {
+		super::visibility::adopt_stale_child();
+	}
+	output.apply_refusal_note();
+	output.value
+}
+
+/// The child has a supervisor of its own that never drains, so its caller is
+/// never refused, and it passes its caller's drain barrier on.
+fn start_blob_io<T>(
+	expected: Option<aidash_application::task_group::ExpectedVisibilityEpoch>,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedHandle<T>
+where
+	T: Send + 'static,
+{
+	let scope = CapturedTaskScope::capture();
+	try_spawn_independent_root(
+		require_closed,
+		CleanupOwner::AbortUnder(DrainSupervisor::new(1)),
+		expected,
+		move |child| Box::pin(super::disposal::run_owner(scope.scope(work(child)))),
+	)
+	.expect("a fresh supervisor is open")
+}
+
+async fn join_isolated_child<T>(
+	supervisor: &DrainSupervisor,
+	handle: IsolatedHandle<T>,
+) -> std::result::Result<IsolatedOutput<T>, DrainError> {
+	match handle.try_join().await {
+		Ok(output) => {
+			if output.visibility_stale {
+				super::visibility::adopt_stale_child();
+			}
+			Ok(output)
+		}
+		// Only the supervisor cancels a child whose handle is still held.
+		Err(_) if supervisor.is_draining() => Err(DrainError::Draining {
+			generation: supervisor.generation(),
+		}),
+		Err(cancelled) => panic!("{cancelled}"),
+	}
+}
+
+/// The context of a grouped child: aborted under `supervisor`, and held to the
+/// Visibility Epoch of the task that spawns it (ADR 0153, ADR 0234).
+fn child_context(supervisor: &DrainSupervisor) -> aidash_application::task_group::ChildContext {
+	aidash_application::task_group::ChildContext {
+		expected_visibility_epoch: super::visibility::inherited(),
+		cleanup: CleanupOwner::AbortUnder(supervisor.clone()),
+		lease: None,
+	}
 }
 
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
 /// so parent cancellation keeps the recovery/authority fence held until the
 /// child finishes unwinding and dropping its transactions (ADR 0234, #1967).
+/// `work` gets no token, so it may open the child's one root itself.
 pub(crate) async fn isolated_task_under<F>(
 	supervisor: &DrainSupervisor,
 	work: F,
@@ -196,7 +329,12 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
+	let handle = aidash_application::task_group::try_spawn_independent(
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		super::visibility::inherited(),
+		super::disposal::run_owner(CapturedTaskScope::capture().scope(work)),
+	)?;
+	join_isolated_child(supervisor, handle).await
 }
 
 async fn with_drain_supervisor<T>(
@@ -212,12 +350,13 @@ async fn with_drain_supervisor<T>(
 
 /// Run `tasks` concurrently inside one isolated root and [`TaskGroup`], calling
 /// `on_item` in completion order. Returning [`std::ops::ControlFlow::Break`]
-/// cancels and joins every remaining child before returning (ADR 0234).
+/// cancels and joins every remaining child before returning (ADR 0234). A child
+/// refused as Stale ends the search the same way, and the search fails.
 pub(crate) async fn search_isolated_tasks<S, T, R, F>(
 	tasks: Vec<F>,
 	mut state: S,
 	mut on_item: impl FnMut(&mut S, T) -> std::ops::ControlFlow<R> + Send + 'static,
-) -> std::result::Result<std::result::Result<R, S>, DrainError>
+) -> std::result::Result<IsolatedOutput<std::result::Result<R, S>>, DrainError>
 where
 	S: Send + 'static,
 	F: Future<Output = T> + Send + 'static,
@@ -225,7 +364,11 @@ where
 	R: Send + 'static,
 {
 	if tasks.is_empty() {
-		return Ok(Err(state));
+		return Ok(IsolatedOutput {
+			value: Err(state),
+			refusal_note: None,
+			visibility_stale: false,
+		});
 	}
 	with_drain_supervisor(async move |supervisor| {
 		let child_supervisor = supervisor.clone();
@@ -233,26 +376,42 @@ where
 			Box::pin(async move {
 				let mut group = aidash_application::TaskGroup::new();
 				for task in tasks {
-					let context = aidash_application::task_group::ChildContext::new()
-						.abort_under(child_supervisor.clone());
+					let context = child_context(&child_supervisor);
+					let task = CapturedTaskScope::capture().scope(task);
 					if let Err(error) = group.try_spawn_with_context(child, context, task) {
 						group.abort_and_join().await;
 						return Err(error);
 					}
 				}
-				while let Some(item) = group.join_next().await {
-					item.apply_refusal_note();
-					if let std::ops::ControlFlow::Break(found) = on_item(&mut state, item.value) {
-						group.abort_and_join().await;
-						return Ok(Ok(found));
+				let mut notes = vec![None; group.len()];
+				let mut found = None;
+				while let Some((index, item)) = group.join_next_indexed().await {
+					notes[index] = item.refusal_note;
+					// The candidates were chosen at an epoch that has passed.
+					if item.visibility_stale {
+						super::visibility::adopt_stale_child();
+						break;
+					}
+					if let std::ops::ControlFlow::Break(value) = on_item(&mut state, item.value) {
+						found = Some(value);
+						break;
 					}
 				}
-				Ok(Err(state))
+				group.abort_and_join().await;
+				aidash_application::task_group::merge_refusal_notes(notes);
+				Ok(match found {
+					Some(found) => Ok(found),
+					None => Err(state),
+				})
 			})
 		})
 		.await?;
 		output.apply_refusal_note();
-		output.value
+		Ok(IsolatedOutput {
+			value: output.value?,
+			refusal_note: None,
+			visibility_stale: output.visibility_stale,
+		})
 	})
 	.await
 }
@@ -281,8 +440,8 @@ where
 				let mut group = aidash_application::TaskGroup::new();
 				for task in tasks {
 					let semaphore = std::sync::Arc::clone(&semaphore);
-					let context = aidash_application::task_group::ChildContext::new()
-						.abort_under(child_supervisor.clone());
+					let context = child_context(&child_supervisor);
+					let task = CapturedTaskScope::capture().scope(task);
 					if let Err(error) = group.try_spawn_with_context(child, context, async move {
 						let _permit = semaphore
 							.acquire_owned()
@@ -300,6 +459,9 @@ where
 					.into_iter()
 					.map(|item| {
 						item.apply_refusal_note();
+						if item.visibility_stale {
+							super::visibility::adopt_stale_child();
+						}
 						item.value
 					})
 					.collect())
@@ -312,27 +474,80 @@ where
 	.await
 }
 
-/// Spawn a detached background task registered with a named [`DrainSupervisor`]
-/// slot from `RunDrains::service_slot` so shutdown awaits physical database
-/// disposal before returning (ADR 0234).
-pub(crate) fn spawn_detached_under<F>(
+/// Spawn a detached background task with its own `&mut OutsideTx` root
+/// registered with a named [`DrainSupervisor`] slot from
+/// `RunDrains::service_slot` so shutdown awaits physical database disposal
+/// before returning (ADR 0234). Registration happens before this returns, so a
+/// shutdown that starts later always finds the task. While the slot drains,
+/// `work` is dropped instead of starting after the drain, and the caller gets
+/// the refusal.
+pub(crate) fn spawn_detached_root_under<F>(
 	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
 	work: F,
-) -> tokio::task::JoinHandle<()>
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError>
 where
-	F: Future<Output = ()> + Send + 'static,
+	F: for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+		+ Send
+		+ 'static,
 {
-	tokio::spawn(async move {
-		let supervisor = slot.lock().await.clone();
-		let _ = isolated_task_under(&supervisor, work).await;
+	spawn_registered_detached(slot, |supervisor| {
+		aidash_application::task_group::try_spawn_detached_root(
+			require_closed,
+			supervisor,
+			move |child| Box::pin(super::disposal::run_owner(work(child))),
+		)
 	})
 }
 
-/// Run `items` with at most `limit` concurrent items, giving each item its
-/// own isolated Tokio task and `&mut OutsideTx` root via [`try_isolated_root`]
-/// so concurrent items never share a root or per-task transaction count
-/// (ADR 0234). Dropping this future aborts every in-flight child task while
-/// preserving its [`DrainSupervisor`] cleanup fence.
+fn spawn_registered_detached(
+	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	spawn: impl FnOnce(&DrainSupervisor) -> std::result::Result<IsolatedHandle<()>, DrainError>,
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError> {
+	/// Two registrations never meet at the slot's lock, so a slot found locked
+	/// below is held by a drain, which keeps the lock until it has finished.
+	static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let spawned = {
+		let _registering = REGISTERING
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		match slot.try_lock() {
+			Ok(supervisor) => spawn(&supervisor),
+			Err(_) => Err(DrainError::ServiceDraining),
+		}
+	};
+	let handle = spawned.inspect_err(|error| {
+		tracing::warn!(%error, "a background task was refused");
+	})?;
+	Ok(tokio::spawn(async move {
+		let _ = handle.try_join().await;
+	}))
+}
+
+/// Spawn a detached background task registered with a named [`DrainSupervisor`]
+/// slot from `RunDrains::service_slot` so shutdown awaits physical database
+/// disposal before returning (ADR 0234). `work` gets no token, so it may open
+/// the child's one root itself.
+pub(crate) fn spawn_detached_under<F>(
+	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	work: F,
+) -> std::result::Result<tokio::task::JoinHandle<()>, DrainError>
+where
+	F: Future<Output = ()> + Send + 'static,
+{
+	spawn_registered_detached(slot, |supervisor| {
+		aidash_application::task_group::try_spawn_detached(
+			supervisor,
+			super::disposal::run_owner(work),
+		)
+	})
+}
+
+/// Run `items` with at most `limit` concurrent active items inside one
+/// isolated root and [`TaskGroup`], giving each item its own isolated Tokio
+/// task and `&mut OutsideTx` root so concurrent items never share a root or
+/// per-task transaction count (ADR 0234). Results are returned in completion
+/// order. Dropping this future cancels remaining children while keeping the
+/// enclosing [`DrainSupervisor`] cleanup fence held.
 pub(crate) async fn map_isolated_roots<I, T, W>(
 	items: impl IntoIterator<Item = I>,
 	limit: usize,
@@ -344,16 +559,58 @@ where
 		+ 'static,
 	T: Send + 'static,
 {
-	use futures_util::StreamExt as _;
+	let jobs: Vec<W> = items.into_iter().map(&mut work).collect();
+	if jobs.is_empty() {
+		return Vec::new();
+	}
+	let count = jobs.len();
 	let limit = limit.max(1);
-	futures_util::stream::iter(items)
-		.map(|item| {
-			let job = work(item);
-			async move { try_isolated_root(job).await }
+	let outcome = with_drain_supervisor(async move |supervisor| {
+		let child_supervisor = supervisor.clone();
+		let output = isolated_root_under(&supervisor, move |child| {
+			Box::pin(async move {
+				let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+				let mut group = aidash_application::TaskGroup::new();
+				for job in jobs {
+					let semaphore = std::sync::Arc::clone(&semaphore);
+					let context = child_context(&child_supervisor);
+					let scope = CapturedTaskScope::capture();
+					if let Err(error) =
+						group.try_spawn_root_with_context(child, context, move |item_outside| {
+							Box::pin(async move {
+								let _permit = semaphore
+									.acquire_owned()
+									.await
+									.expect("concurrency semaphore remains open");
+								scope.scope(job(item_outside)).await
+							})
+						}) {
+						group.abort_and_join().await;
+						return Err(error);
+					}
+				}
+				let mut results = Vec::with_capacity(group.len());
+				let mut notes = vec![None; group.len()];
+				while let Some((index, item)) = group.join_next_indexed().await {
+					notes[index] = item.refusal_note;
+					if item.visibility_stale {
+						super::visibility::adopt_stale_child();
+					}
+					results.push(Ok(item.value));
+				}
+				aidash_application::task_group::merge_refusal_notes(notes);
+				Ok(results)
+			})
 		})
-		.buffer_unordered(limit)
-		.collect()
-		.await
+		.await?;
+		output.apply_refusal_note();
+		output.value
+	})
+	.await;
+	match outcome {
+		Ok(results) => results,
+		Err(error) => (0..count).map(|_| Err(error)).collect(),
+	}
 }
 
 /// Refuse a provider call while this task holds a transaction (ADR 0224).
@@ -382,6 +639,8 @@ fn require_closed(call: &'static str) {
 /// One transaction this task holds open. Dropping it, including when a
 /// cancelled future drops the transaction, closes the count.
 pub(crate) struct Held {
+	/// A deadline over the caller's work waits for this transaction (ADR 0234).
+	_open: aidash_application::outside_tx::OpenTransaction,
 	#[cfg(any(debug_assertions, test))]
 	key: Option<counted::Key>,
 }
@@ -389,6 +648,7 @@ pub(crate) struct Held {
 impl Held {
 	pub(crate) fn enter() -> Self {
 		Self {
+			_open: aidash_application::outside_tx::OpenTransaction::enter(),
 			#[cfg(any(debug_assertions, test))]
 			key: counted::enter(),
 		}
@@ -404,10 +664,40 @@ impl Drop for Held {
 	}
 }
 
+/// Proof that children work under the authority lease this task opened (ADR
+/// 0010). Until it is dropped, [`require_closed`] leaves one open transaction of
+/// this task out: the lease. Any other one still refuses the spawn.
+pub(crate) struct LeaseLent {
+	#[cfg(any(debug_assertions, test))]
+	key: counted::Key,
+}
+
+/// Call it only while this task holds the lease.
+pub(crate) fn lend_lease() -> LeaseLent {
+	LeaseLent {
+		#[cfg(any(debug_assertions, test))]
+		key: counted::lend(),
+	}
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Drop for LeaseLent {
+	fn drop(&mut self) {
+		counted::take_back(self.key);
+	}
+}
+
 /// The number of transactions this task holds open, for tests.
 #[cfg(test)]
 pub(crate) fn open() -> usize {
 	counted::open()
+}
+
+/// How many times this task opened a transaction beside one it held, outside
+/// the audit protocol of ADR 0220, for tests.
+#[cfg(test)]
+pub(crate) fn nested() -> usize {
+	counted::nested()
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -422,6 +712,10 @@ mod counted {
 	}
 
 	static OPEN: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
+	/// Tasks whose one open lease children work under now.
+	static LENT: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
+	#[cfg(test)]
+	static NESTED: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
 	/// Backtraces already warned about. A disabled backtrace prints the same
 	/// text every time, so without `RUST_LIB_BACKTRACE=1` one warning stands
 	/// for all of them.
@@ -436,11 +730,32 @@ mod counted {
 
 	pub(super) fn open() -> usize {
 		let key = current();
+		let lent = LENT
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.contains(&key);
 		OPEN.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
 			.get(&key)
 			.copied()
 			.unwrap_or(0)
+			.saturating_sub(usize::from(lent))
+	}
+
+	pub(super) fn lend() -> Key {
+		let key = current();
+		let first = LENT
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.insert(key);
+		assert!(first, "this task lent its authority lease already");
+		key
+	}
+
+	pub(super) fn take_back(key: Key) {
+		LENT.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.remove(&key);
 	}
 
 	pub(super) fn enter() -> Option<Key> {
@@ -451,10 +766,29 @@ mod counted {
 			*count += 1;
 			*count
 		};
-		if held > 1 {
+		// An audit row must outlive a rollback of its caller, so ADR 0220 gives
+		// it a transaction of its own.
+		if held > 1 && !crate::database::native::ownership::auditing() {
+			#[cfg(test)]
+			{
+				let mut nested = NESTED
+					.lock()
+					.unwrap_or_else(|poisoned| poisoned.into_inner());
+				*nested.entry(key).or_default() += 1;
+			}
 			second(held);
 		}
 		Some(key)
+	}
+
+	#[cfg(test)]
+	pub(super) fn nested() -> usize {
+		NESTED
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.get(&current())
+			.copied()
+			.unwrap_or(0)
 	}
 
 	pub(super) fn leave(key: Key) {
@@ -500,6 +834,22 @@ mod tests {
 	async fn a_provider_call_inside_a_transaction_panics() {
 		let _held = Held::enter();
 		require_no_transaction("test provider call");
+	}
+
+	#[tokio::test]
+	async fn a_lent_lease_excuses_no_other_transaction() {
+		let _lease = Held::enter();
+		let lent = lend_lease();
+		require_no_transaction("a child under the lease");
+		let other = Held::enter();
+		assert_eq!(open(), 1, "a second transaction still refuses the spawn");
+		drop(other);
+		drop(lent);
+		assert_eq!(
+			open(),
+			1,
+			"the lease counts again once it is no longer lent"
+		);
 	}
 
 	#[tokio::test]
@@ -741,6 +1091,156 @@ mod tests {
 		}))
 		.await;
 		assert!(matches!(refused, Err(DrainError::Draining { .. })));
+	}
+
+	/// A bridge child does part of its caller's work, so it is held to the
+	/// caller's epoch, and its staleness reaches the caller even when the
+	/// child swallowed the refusal (ADR 0153, ADR 0234).
+	#[tokio::test]
+	async fn bridge_children_share_the_callers_visibility_epoch() {
+		use aidash_application::task_group::{
+			ExpectedVisibilityEpoch, check_expected_epoch, current_epoch_is_stale,
+			current_expected_epoch, scope_expected_epoch,
+		};
+		async fn current_epoch() -> Option<ExpectedVisibilityEpoch> {
+			current_expected_epoch()
+		}
+		let ((), stale) = scope_expected_epoch(ExpectedVisibilityEpoch(7), async {
+			let inherited = try_isolated_root(|_| Box::pin(async { current_expected_epoch() }))
+				.await
+				.unwrap();
+			assert_eq!(inherited, Some(ExpectedVisibilityEpoch(7)));
+			let grouped = join_isolated_tasks_ordered(vec![current_epoch(), current_epoch()], 1)
+				.await
+				.unwrap();
+			assert_eq!(grouped, vec![Some(ExpectedVisibilityEpoch(7)); 2]);
+			assert!(!current_epoch_is_stale());
+
+			let searched = search_isolated_tasks(
+				vec![async {
+					let _ = check_expected_epoch(8);
+				}],
+				(),
+				|_, ()| std::ops::ControlFlow::<()>::Continue(()),
+			)
+			.await
+			.unwrap();
+			assert!(searched.visibility_stale);
+			assert!(current_epoch_is_stale());
+		})
+		.await;
+		assert!(stale);
+
+		let independent = try_isolated_root(|_| Box::pin(async { current_expected_epoch() }))
+			.await
+			.unwrap();
+		assert_eq!(independent, None);
+	}
+
+	/// Every helper that waits for children passes their staleness on, whatever
+	/// the child made of the refusal.
+	#[tokio::test]
+	async fn joined_children_that_swallow_a_stale_refusal_leave_the_caller_stale() {
+		use aidash_application::task_group::{
+			ExpectedVisibilityEpoch, check_expected_epoch, scope_expected_epoch,
+		};
+		async fn swallow() {
+			let _ = check_expected_epoch(8);
+		}
+		let (values, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			join_isolated_tasks_ordered(vec![swallow(), swallow()], 2),
+		)
+		.await;
+		assert_eq!(values.unwrap(), vec![(), ()]);
+		assert!(stale);
+
+		let (results, stale) = scope_expected_epoch(
+			ExpectedVisibilityEpoch(7),
+			map_isolated_roots([()], 1, |()| |_| Box::pin(swallow())),
+		)
+		.await;
+		assert!(results.iter().all(std::result::Result::is_ok));
+		assert!(stale);
+	}
+
+	/// A shutdown that starts right after a detached spawn must find the task.
+	#[tokio::test]
+	async fn detached_work_is_registered_before_the_spawn_returns() {
+		let drains = aidash_application::task_group::RunDrains::new();
+		let slot = drains.service_slot("test");
+		let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+		let task = spawn_detached_under(slot.clone(), async move {
+			let _dropped = dropped_tx;
+			std::future::pending::<()>().await;
+		})
+		.unwrap();
+		assert_eq!(slot.try_lock().unwrap().active_count(), 1);
+		drains.drain_all().await;
+		assert!(matches!(
+			dropped_rx.try_recv(),
+			Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+		));
+		task.await.unwrap();
+
+		// A drain that waits for a disposal refuses new work, and says so.
+		let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+		spawn_detached_under(slot.clone(), async move {
+			let _ = hold_tx.send(aidash_application::task_group::current_disposal_hold());
+		})
+		.unwrap()
+		.await
+		.unwrap();
+		let disposing = hold_rx
+			.await
+			.unwrap()
+			.expect("a registered task has a hold");
+		let mut drain = Box::pin(drains.drain_all());
+		assert!(futures_util::poll!(&mut drain).is_pending());
+		assert!(matches!(
+			spawn_detached_under(slot.clone(), async {
+				panic!("work started while its service was draining")
+			}),
+			Err(DrainError::ServiceDraining)
+		));
+		drop(disposing);
+		drain.await;
+		spawn_detached_under(slot, async {}).unwrap().await.unwrap();
+	}
+
+	/// Registrations that meet at one slot are all admitted: a busy slot is not
+	/// a drain.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn concurrent_registrations_are_all_admitted() {
+		let slot = aidash_application::task_group::RunDrains::new().service_slot("test");
+		let runtime = tokio::runtime::Handle::current();
+		let start = std::sync::Barrier::new(8);
+		let refused: usize = std::thread::scope(|threads| {
+			let workers: Vec<_> = (0..8)
+				.map(|_| {
+					threads.spawn(|| {
+						let _runtime = runtime.enter();
+						start.wait();
+						(0..200)
+							.filter(|_| spawn_detached_under(slot.clone(), async {}).is_err())
+							.count()
+					})
+				})
+				.collect();
+			workers
+				.into_iter()
+				.map(|worker| worker.join().unwrap())
+				.sum()
+		});
+		assert_eq!(refused, 0);
+	}
+
+	#[tokio::test]
+	async fn a_bridge_cancelled_by_its_supervisor_reports_the_drain() {
+		let supervisor = DrainSupervisor::new(1);
+		let bridge = isolated_task_under(&supervisor, std::future::pending::<()>());
+		let (outcome, _) = tokio::join!(bridge, supervisor.abort_and_drain());
+		assert!(matches!(outcome, Err(DrainError::Draining { .. })));
 	}
 
 	async fn try_isolated_root_under_for_test(

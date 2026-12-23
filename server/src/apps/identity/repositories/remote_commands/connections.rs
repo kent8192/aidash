@@ -107,8 +107,7 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 			}
 			Target::Registry {
 				config,
-				preinstalled: aidash_application::registry::system::is_deployment_definition(entry)
-					&& entry.config["tier"] == "preinstalled",
+				preinstalled: aidash_application::registry::system::is_external_preinstalled(entry),
 			}
 		}
 		ToolKey::Plugin {

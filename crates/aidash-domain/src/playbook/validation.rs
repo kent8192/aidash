@@ -208,7 +208,7 @@ pub(super) fn teams(playbook: &Playbook, out: &mut Vec<Violation>) {
 				if matches!(
 					req,
 					crate::topology::EvidenceRequirement::PageImage { source,.. }
-						| crate::topology::EvidenceRequirement::IndependentReading { source,.. } if source!="$input"
+						| crate::topology::EvidenceRequirement::IndependentReading { source,.. } if source!=&crate::topology::EvidenceSource::Input
 				) {
 					out.push(Violation::new(
 						Rule::WorkQueues,
@@ -259,6 +259,7 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 				result: dependency.result.clone(),
 				confirmed_by: dependency.confirmed_by.clone(),
 				version: None,
+				consumed_deliverables: vec![],
 			})
 			.collect(),
 	}

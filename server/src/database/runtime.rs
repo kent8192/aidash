@@ -171,14 +171,18 @@ async fn run_after_release(
 	// SET ROLE is reset explicitly. A failed reset closes the connection.
 	// RESET ALL keeps what the connection set at login. A connection
 	// whose server stopped answering would otherwise keep its pool slot.
-	let reset = tokio::time::timeout(limits::RELEASE_LIMIT, async {
+	let reusable = tokio::time::timeout(limits::RELEASE_LIMIT, async {
 		if check_disposal {
 			let mut select = Query::select();
 			super::disposal::select_backend_identity(&mut select);
 			let lookup = select.to_string(PostgresQueryBuilder);
 			let row: super::disposal::BackendIdentityRow =
 				sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
-			disposal_identity = Some(row.into_identity());
+			let identity = row.into_identity();
+			if super::disposal::needs_rollback(&identity) {
+				connection.execute("ROLLBACK").await?;
+			}
+			disposal_identity = Some(identity);
 		}
 		#[cfg(test)]
 		if let Some(hook) = hook
@@ -192,15 +196,12 @@ async fn run_after_release(
 		}
 		connection.execute("RESET ROLE").await?;
 		connection.execute("RESET ALL").await?;
-		Ok::<_, sqlx::Error>(())
+		// The age check may ask the server too, so it shares the limit.
+		super::workload::reusable(&mut *connection, age).await
 	})
 	.await
 	.map_err(|_| sqlx::Error::PoolTimedOut)
 	.and_then(|result| result);
-	let reusable = match reset {
-		Ok(()) => super::workload::reusable(connection, age).await,
-		Err(error) => Err(error),
-	};
 	if let Some(identity) = disposal_identity {
 		if matches!(reusable, Ok(true)) {
 			super::disposal::confirm_identity(&identity);

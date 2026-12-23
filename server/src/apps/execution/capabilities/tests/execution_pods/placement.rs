@@ -3,28 +3,23 @@
 use super::*;
 use aidash_domain::{Run, RunControl, RunPhase};
 use aidash_server::database::native;
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::{Expr, IntoIden, SimpleExpr};
 use tokio::time::{sleep, timeout};
 
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
 	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("task-pods:acme:{space}")).into(),
-						Expr::value(0_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::AdvisoryScratchSpace,
+		aidash_server::database::lock_order::LockKey::Text(format!("task-pods:acme:{space}")),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("task-pods:acme:{space}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
 	)
-	.execute(&mut *holder)
 	.await
 	.unwrap();
 	holder
@@ -44,6 +39,14 @@ async fn next_step(p: &Pod, run: Uuid) -> Run {
 	.expect("the worker must yield even with the Space lock held")
 }
 
+async fn lease_until(p: &Pod, run: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+	sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+		.bind(run)
+		.fetch_optional(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
 async fn pending_read(p: &Pod) -> Run {
 	p.runner
 		.lock()
@@ -56,7 +59,7 @@ async fn pending_read(p: &Pod) -> Run {
 		if run.phase() == RunPhase::ToolCall {
 			return run;
 		}
-		assert!(!run.phase().is_terminal(), "{:?}", run.error);
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		run = next_step(p, run.id).await;
 	}
 	panic!("the admitted Tool never reached its send boundary");
@@ -76,10 +79,14 @@ async fn placement_survives_worker_turnover_and_missing_release_without_a_failed
 		let current = next_step(&p, run.id).await;
 		assert_eq!(current.phase(), RunPhase::ToolCall);
 		assert_eq!(current.lease_owner, None);
-		assert_eq!(current.lease_until, None);
+		assert_eq!(lease_until(&p, run.id).await, None);
 		assert!(current.recovery.retry.is_none());
 		assert_eq!(current.recovery.lease_recoveries, 0);
-		assert!(current.error.is_none(), "{:?}", current.error);
+		assert!(
+			current.causes.current_wait.is_none(),
+			"{:?}",
+			current.causes
+		);
 		let wait = current.recovery.placement.unwrap();
 		assert_eq!(wait.space, space);
 		assert_eq!(wait.collisions, collision);
@@ -100,7 +107,7 @@ async fn placement_survives_worker_turnover_and_missing_release_without_a_failed
 	// No capability worker, release observer or in-memory retry survives.
 	holder.rollback().await.unwrap();
 	let ended = p.drive(run.id).await;
-	assert_eq!(ended.phase(), RunPhase::Completed, "{:?}", ended.error);
+	assert_eq!(ended.phase(), RunPhase::Completed, "{:?}", ended.causes);
 	assert!(ended.recovery.placement.is_none());
 	assert_eq!(
 		result_of(&tool_results(&ended), "file_read")["content"],

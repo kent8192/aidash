@@ -484,3 +484,120 @@ fn gateway_config_debug_redacts_header_values() {
 	assert!(debug.contains("<redacted>"));
 	assert!(!debug.contains("top-secret-token"));
 }
+
+#[test]
+fn session_dir_moves_only_xdg_state_and_reply_preserves_structured_failures() {
+	let root = tempfile::tempdir().unwrap();
+	for dir in ["adapters", "profile", "work", "session"] {
+		fs::create_dir(root.path().join(dir)).unwrap();
+	}
+	fixture(
+		&root.path().join("adapters/codex-acp"),
+		r#"#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+
+assert Path(os.environ["HOME"]).name == "profile"
+assert "AIDASH_ACP_SESSION_DIR" not in os.environ
+state = Path(os.environ["XDG_STATE_HOME"])
+cache = Path(os.environ["XDG_CACHE_HOME"])
+assert state.name == "state" and state.parent.name in ("session", ".acp-session") and state.is_dir()
+assert cache.name == "cache" and cache.parent.name in ("session", ".acp-session") and cache.is_dir()
+assert not (Path(os.environ["HOME"]) / "state").exists()
+
+init = json.loads(input())
+print(json.dumps({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}), flush=True)
+sess = json.loads(input())
+print(json.dumps({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "s1"}}), flush=True)
+prompt = json.loads(input())
+error_data = json.loads(Path(sess["params"]["cwd"], "error.json").read_text())
+print(json.dumps({"jsonrpc": "2.0", "id": prompt["id"], "error": error_data}), flush=True)
+input()
+"#,
+	);
+	let run_with_session = |session_dir: &Path, error: Value| -> (bool, Value) {
+		fs::write(
+			root.path().join("work/error.json"),
+			serde_json::to_vec(&error).unwrap(),
+		)
+		.unwrap();
+		let mut child = Command::new(env!("CARGO_BIN_EXE_aidash-acp"))
+			.args([
+				root.path().join("adapters"),
+				root.path().join("profile"),
+				root.path().join("work"),
+			])
+			.env("AIDASH_ACP_SESSION_DIR", session_dir)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		{
+			let mut input = child.stdin.take().unwrap();
+			serde_json::to_writer(
+				&mut input,
+				&json!({
+					"harness": "codex",
+					"timeout_seconds": 5,
+					"request": {"operation": "prompt", "text": "Hello"}
+				}),
+			)
+			.unwrap();
+			input.flush().unwrap();
+		}
+		let output = child.wait_with_output().unwrap();
+		if output.status.success() {
+			(true, serde_json::from_slice(&output.stdout).unwrap())
+		} else {
+			(false, Value::Null)
+		}
+	};
+
+	let (ok, rate_limited) = run_with_session(
+		&root.path().join("session"),
+		json!({"code": -32603, "message": "429", "data": {"reason": "rate_limited", "retryAfterSecs": 30}}),
+	);
+	assert!(ok);
+	assert_eq!(rate_limited["status"], "failed");
+	assert_eq!(rate_limited["reason"], "rate_limited");
+	assert_eq!(rate_limited["retry_after_secs"], 30);
+	assert_eq!(rate_limited["prompt_queued"], true);
+
+	let (ok, rejected) = run_with_session(
+		&root.path().join("session"),
+		json!({"code": -32000, "message": "bad key", "data": {"reason": "api_key_rejected"}}),
+	);
+	assert!(ok);
+	assert_eq!(rejected["status"], "failed");
+	assert_eq!(rejected["reason"], "api_key_rejected");
+
+	let (ok, unknown) = run_with_session(
+		&root.path().join("session"),
+		json!({"code": -32603, "message": "vendor", "data": {"reason": "custom_vendor_throttle", "resetsAtUnix": 1900000000, "retryAfterSecs": 15}}),
+	);
+	assert!(ok);
+	assert_eq!(unknown["status"], "failed");
+	assert_eq!(unknown["reason"], "custom_vendor_throttle");
+	assert_eq!(unknown["resets_at_unix"], 1_900_000_000);
+	assert_eq!(unknown["retry_after_secs"], 15);
+
+	// Session dir overlapping profile must be rejected.
+	let profile_sub = root.path().join("profile/sub");
+	fs::create_dir(&profile_sub).unwrap();
+	let (ok, _) = run_with_session(&profile_sub, json!({"code": -32603, "message": "x"}));
+	assert!(!ok);
+
+	// Session dir inside /work is accepted when explicitly chosen.
+	let work_session = root.path().join("work/.acp-session");
+	fs::create_dir(&work_session).unwrap();
+	let (ok, inside_work) = run_with_session(
+		&work_session,
+		json!({"code": -32603, "message": "429", "data": {"reason": "rate_limited", "retryAfterSecs": 5}}),
+	);
+	assert!(ok);
+	assert_eq!(inside_work["reason"], "rate_limited");
+	assert_eq!(inside_work["retry_after_secs"], 5);
+	assert!(work_session.join("state").is_dir());
+	assert!(work_session.join("cache").is_dir());
+}

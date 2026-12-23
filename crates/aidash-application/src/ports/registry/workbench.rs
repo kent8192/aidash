@@ -1,11 +1,13 @@
 //! Draft authority ports borrow the caller's transaction and current credential.
 use super::{DefinitionLookup, DefinitionWriter};
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation, PolicyBundle},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait DraftAuthority: DefinitionLookup {
@@ -22,9 +24,9 @@ use aidash_domain::registry::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-/// The scope retains draft row locks, current identity and atomic writes until commit or drop.
+/// The scope retains draft row locks, current identity and atomic writes until the closure returns.
 #[async_trait]
-pub trait DraftScope: DraftAuthority + Sized {
+pub trait DraftScope: DraftAuthority {
 	async fn read(&mut self, id: Uuid, lock: bool) -> Result<Draft>;
 	async fn insert(&mut self, draft: &Draft, managed_id: &str) -> Result<Draft>;
 	async fn save_content(
@@ -51,26 +53,99 @@ pub trait DraftScope: DraftAuthority + Sized {
 	async fn remove_share(&mut self, draft: Uuid, subject: &str) -> Result<()>;
 	async fn transfer(&mut self, id: Uuid, owner: &str) -> Result<()>;
 	async fn archive(&mut self, id: Uuid, archived: bool) -> Result<()>;
-	async fn commit(self) -> Result<()>;
 }
-#[async_trait]
 pub trait DraftRepository: Send + Sync {
-	type Scope: DraftScope;
 	fn principal(&self) -> Principal;
 	fn node_id(&self) -> &str;
-	async fn begin(&self) -> Result<Self::Scope>;
+	/// Run `work` inside a closure-scoped draft transaction bound to `outside`.
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Publication may carry approvals; the preview identifies a possible source.
-	async fn begin_publication(&self, _preview: &Entry) -> Result<Self::Scope> {
-		self.begin().await
-	}
+	fn with_publication_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		_preview: Option<&Entry>,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PublicationScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Embed after the preflight scope is committed, before the write scope opens.
-	async fn embed_reference_images(
-		&self,
-		_reference: &aidash_domain::registry::EntityRef,
-		_images: &[aidash_domain::registry::knowledge::ValidatedImage],
-	) -> Result<(Entry, Vec<Vec<f32>>)> {
-		Err(crate::Error::Forbidden)
+	fn embed_reference_images<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_reference: &'o aidash_domain::registry::EntityRef,
+		_images: &'o [aidash_domain::registry::knowledge::ValidatedImage],
+	) -> BoxFuture<'o, Result<(Entry, Vec<Vec<f32>>)>> {
+		Box::pin(async { Err(crate::Error::Forbidden) })
 	}
+}
+
+pub async fn with_draft<'o, T: Send + 'static>(
+	repository: &'o dyn DraftRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("draft scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("draft scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("draft scope lost its value".into()))
+}
+
+pub async fn with_publication<'o, T: Send + 'static>(
+	repository: &'o dyn DraftRepository,
+	outside: &'o mut OutsideTx,
+	preview: Option<&Entry>,
+	work: impl for<'s> FnOnce(&'s mut dyn PublicationScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_publication_scope(
+			outside,
+			preview,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("publication scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("publication scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("publication scope lost its value".into()))
 }
 
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord};

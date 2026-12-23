@@ -332,7 +332,7 @@ async fn a_read_only_reason_refuses_writes_and_row_locks(#[future] database: Dat
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 	for statement in [
 		"DELETE FROM inbox WHERE false",
-		"SELECT 1 FROM inbox FOR UPDATE",
+		concat!("SELECT 1 FROM inbox ", "FOR ", "UPDATE"),
 	] {
 		// Act
 		let refused = pool

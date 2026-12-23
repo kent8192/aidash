@@ -229,22 +229,23 @@ pub(crate) async fn authorized(access: &mut Access, id: Uuid, node: &str) -> Res
 	Ok(run)
 }
 
-pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunManagement> {
+pub(crate) async fn get(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<RunManagement> {
 	// A Deployment Administrator's stop has its own content-free route handlers
 	// (`safety_stop`); it never reaches the Subject diagnostics below.
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = async {
-		let (mut run, resource) = readable(&mut access, id, f.config.deployment.as_str()).await?;
+	Access::scoped(outside, &f.store, &identity, async |access| {
+		let (mut run, resource) = readable(access, id, f.config.deployment.as_str()).await?;
 		let may_control = access.decide(&resource, "run.control").await?;
 		let may_decline = if run.is_local(f.config.deployment.as_str()) {
-			crate::apps::identity::repositories::execution::details::may_decline_run(
-				&mut access,
-				&run,
-			)
-			.await?
+			crate::apps::identity::repositories::execution::details::may_decline_run(access, &run)
+				.await?
 		} else {
 			false
 		};
@@ -270,12 +271,12 @@ pub(crate) async fn get(f: Federation, actor: Actor, id: Uuid) -> Result<RunMana
 			crate::apps::knowledge::repositories::receiver_caches::status(&mut access.tx, id)
 				.await?;
 		Ok(result)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 pub(crate) async fn control(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -289,21 +290,22 @@ pub(crate) async fn control(
 		return Err(Error::Forbidden);
 	};
 	use crate::apps::execution::models::subnode_journal::batch;
-	let result: RunManagement = batch::retry!(async {
-		let mut access = Access::begin(&f.store, &identity).await?;
-		batch::begin(&mut **access.tx).await?;
-		let result = async {
-			let run = authorized(&mut access, id, f.config.deployment.as_str()).await?;
-			let run = if run.control == RunControl::Cancelled {
-				run
-			} else {
-				f.store.control_in(&mut access.tx, id, action).await?
-			};
-			Ok(run.into())
-		}
-		.await;
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+	let result: RunManagement = batch::retry!(outside; async {
+		Access::scoped(&mut *outside, &f.store, &identity, async |access| {
+			batch::begin(&mut **access.tx).await?;
+			let result = async {
+				let run = authorized(access, id, f.config.deployment.as_str()).await?;
+				let run = if run.control == RunControl::Cancelled {
+					run
+				} else {
+					f.store.control_in(&mut access.tx, id, action).await?
+				};
+				Ok(run.into())
+			}
+			.await;
+			batch::finish(&mut **access.tx, result).await
+		})
+		.await
 	})
 	.await?;
 	f.store.run_control_committed(result.id, result.control);

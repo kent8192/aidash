@@ -13,6 +13,20 @@ use aidash_domain::{
 use serde_json::json;
 use uuid::Uuid;
 
+pub fn verify_prepared(record: &Record, input: &Input, peer: &str, digest: &str) -> Result<()> {
+	if record.digest != digest
+		|| record.boundary != input.boundary
+		|| record.peer_node != peer
+		|| record.usage != json!(input.usage)
+	{
+		return Err(Error::Conflict("provider admission binding changed".into()));
+	}
+	if record.state != "PREPARING" {
+		return Err(Error::RemoteSemantic(Failure::Pending));
+	}
+	Ok(())
+}
+
 pub async fn prepare(
 	repository: &dyn GenerationDispatchRepository,
 	input: &Input,
@@ -25,20 +39,7 @@ pub async fn prepare(
 		return Err(Error::Forbidden);
 	}
 	let digest = input.usage.digest()?;
-	let mut preparation = repository.begin_preparation().await?;
-	preparation.insert(input, peer, &digest).await?;
-	let record = preparation.record(input.usage.attempt_id).await?;
-	if record.digest != digest
-		|| record.boundary != input.boundary
-		|| record.peer_node != peer
-		|| record.usage != json!(input.usage)
-	{
-		return Err(Error::Conflict("provider admission binding changed".into()));
-	}
-	if record.state != "PREPARING" {
-		return Err(Error::RemoteSemantic(Failure::Pending));
-	}
-	preparation.commit().await
+	repository.prepare(input, peer, &digest).await
 }
 
 pub async fn bound(repository: &dyn GenerationDispatchRepository, input: &Input) -> Result<Record> {
