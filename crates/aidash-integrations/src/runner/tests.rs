@@ -638,10 +638,16 @@ async fn task_pod_routes_exchange_their_wire_contracts() {
 async fn a_task_pod_call_without_a_task_pod_is_not_sent() {
 	let (_server, mut client, keys) = fixture().await;
 	client.placement = None;
-	assert!(matches!(
-		client.result("op").await,
-		Err(ExecutionPodError::Transport(Error::Invalid(_)))
-	));
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			assert!(matches!(
+				client.result(outside, "op").await,
+				Err(ExecutionPodError::Transport(Error::Invalid(_)))
+			));
+		},
+	))
+	.await;
 	assert!(keys.peers().is_empty());
 }
 
