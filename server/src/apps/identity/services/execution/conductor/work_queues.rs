@@ -8721,7 +8721,15 @@ async fn dispatch_pending_for_thread_inner(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(outside, f, scope, root_thread_id, creator_run_id, None).await
+	Box::pin(card_pass(
+		outside,
+		f,
+		scope,
+		root_thread_id,
+		creator_run_id,
+		None,
+	))
+	.await
 }
 
 /// Limit only evaluator transactions. Keep external provider calls and
@@ -8789,25 +8797,25 @@ async fn card_pass(
 		Ok(Some((creator, dispatches, pending))) => {
 			async {
 				for (key, delivery) in dispatches {
-					dispatch_node(
+					Box::pin(dispatch_node(
 						f,
 						&creator,
 						root_thread_id,
 						key,
 						delivery,
 						evaluate_at.is_some(),
-					)
+					))
 					.await?;
 				}
 				if pending {
-					admission::fill(
+					Box::pin(admission::fill(
 						outside,
 						f,
 						scope,
 						root_thread_id,
 						creator_run_id,
 						evaluate_at,
-					)
+					))
 					.await?;
 				}
 				Ok(())
@@ -8819,23 +8827,15 @@ async fn card_pass(
 		Err(error) if error.has_database_code("55P03") => Err(error),
 		Err(error) => return Err(error),
 	};
-	match admission {
-		Ok(()) => {
-			judge::settle_ready_items(outside, f, scope, root_thread_id, evaluate_at.is_some())
-				.await
-		}
-		Err(error) => {
-			judge::drive_settlement(
-				outside,
-				f,
-				scope,
-				root_thread_id,
-				evaluate_at.is_some(),
-				Some(error),
-			)
-			.await
-		}
-	}
+	Box::pin(judge::drive_settlement(
+		outside,
+		f,
+		scope,
+		root_thread_id,
+		evaluate_at.is_some(),
+		admission.err(),
+	))
+	.await
 }
 
 async fn subnode_pass_once(
@@ -9431,13 +9431,13 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 			}
 			if !more {
 				for (id, tenant, sequence) in
-					outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
+					Box::pin(outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards)).await?
 				{
 					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
-				drain_external_agent_profile_wakes(f, now).await?;
+				Box::pin(drain_external_agent_profile_wakes(f, now)).await?;
 				return Ok(());
 			}
 		}
@@ -9509,18 +9509,25 @@ async fn evaluate_card(
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	let passed = card_pass(
+	let passed = Box::pin(card_pass(
 		outside,
 		f,
 		&scope,
 		root_thread_id,
 		creator_run_id,
 		Some(now),
-	)
+	))
 	.await;
 	// An item that cannot settle must not stop the queue's pilot as well.
 	if gates {
-		pilot::verify_samples(f, &scope, root_thread_id, creator_run_id, now).await?;
+		Box::pin(pilot::verify_samples(
+			f,
+			&scope,
+			root_thread_id,
+			creator_run_id,
+			now,
+		))
+		.await?;
 	}
 	passed
 }

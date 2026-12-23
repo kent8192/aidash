@@ -898,11 +898,12 @@ impl RuntimeTasks {
 				move |_| {
 					let runtime = queues.clone();
 					async move {
-						if let Err(error) =
+						if let Err(error) = Box::pin(
 							crate::authorization::execution::conductor::work_queues::evaluation_pass(
 								&runtime,
-							)
-							.await
+							),
+						)
+						.await
 						{
 							tracing::warn!(%error, "Work Queue evaluation pass failed");
 						}
