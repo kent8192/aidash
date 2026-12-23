@@ -16,7 +16,7 @@
 
 use super::super::{Access, Error, Federation, Result, Saved, journal, recipient_subjects, teams};
 use super::{
-	ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind, notify_run_caused,
+	ItemParticipant, ItemParticipantStatus, OpenRequest, OpenRequestKind, files, notify_run_caused,
 };
 use crate::apps::execution::models::RunInput;
 use crate::apps::identity::models::AuthorizationRunRead;
@@ -27,8 +27,12 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
-use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+use aidash_domain::run_input::{
+	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
+	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
+};
 use aidash_domain::topology::work_queue::QueueEvent;
+use aidash_domain::topology::work_queue::delivery::EvidenceStatus;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::QueryStatementBuilder;
 use reinhardt::query::{
@@ -39,9 +43,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const REMINDER_KEY_PART: &str = "wq-expert-missing-reply";
 const ENDED_KEY_PART: &str = "wq-expert-ended";
-const REDELIVER_KEY_PART: &str = "wq-expert-redeliver";
 const REFUSED_KEY_PART: &str = "wq-expert-refused";
 const OP_EXPERT_ENDED: &str = "expert_ended";
 const OP_EXPERT_REDELIVERED: &str = "expert_redelivered";
@@ -50,7 +52,7 @@ const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Lease timestamps (`lease_until`, `lease_owner`) are intentionally ignored so an
+/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
 /// expired lease awaiting recovery is never misclassified as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {
@@ -132,6 +134,7 @@ pub(crate) struct ExpertRecovery {
 pub(crate) struct PlanRecoveries {
 	pub entries: BTreeMap<String, Vec<ExpertRecovery>>,
 	pub all: Vec<ExpertRecovery>,
+	pub silent_node: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -323,37 +326,41 @@ fn has_redelivery_refusal(
 	})
 }
 
-fn set_asker_wait_reason_if_changed(exec: &mut ItemExecution, asker: &str, reason: String) -> bool {
-	let Some(participant) = exec.participants.get_mut(asker) else {
-		return false;
-	};
+fn pending_asker_wait_reason(
+	participants: &BTreeMap<String, ItemParticipant>,
+	asker: &str,
+	reason: String,
+) -> Option<(String, String)> {
+	let participant = participants.get(asker)?;
 	if participant.status != ItemParticipantStatus::Waiting {
-		return false;
+		return None;
 	}
 	if participant.wait_reason.as_deref() == Some(reason.as_str()) {
-		return false;
+		return None;
 	}
-	participant.wait_reason = Some(reason);
-	true
+	Some((asker.to_owned(), reason))
 }
 
 /// Applies ended-expert status for a single open external request on an item execution,
-/// returning an idempotent Conductor wake payload when newly flagged.
+/// returning an optional participant wait-reason update and idempotent Conductor wake payload.
+#[allow(clippy::too_many_arguments)]
 fn apply_ended_expert_to_item(
 	card: Uuid,
 	queue: &str,
 	item_id: &str,
-	exec: &mut ItemExecution,
+	participants: &BTreeMap<String, ItemParticipant>,
+	prog: &mut super::ItemExecutionProgress,
 	req: &OpenRequest,
 	liveness: &SeatLiveness,
-) -> (bool, Option<PendingWake>) {
+) -> (bool, Option<(String, String)>, Option<PendingWake>) {
 	let wait = ended_wait_reason(queue, item_id, req, liveness);
-	let mut mutated = set_asker_wait_reason_if_changed(exec, &req.asker, wait.clone());
+	let wait_update = pending_asker_wait_reason(participants, &req.asker, wait.clone());
 	let marker = liveness.marker();
-	if event_has_ended_marker(&exec.history, &req.request_id, &marker) {
-		return (mutated, None);
+	if event_has_ended_marker(&prog.history, &req.request_id, &marker) {
+		return (false, wait_update, None);
 	}
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		OP_EXPERT_ENDED,
 		Some(req.asker.clone()),
 		Some(req.target.clone()),
@@ -362,7 +369,6 @@ fn apply_ended_expert_to_item(
 		Some(req.request_id.clone()),
 		Some(ended_event_reason(&marker, &wait)),
 	);
-	mutated = true;
 
 	let (ended_run, ended_task, phase, control) = match liveness {
 		SeatLiveness::Ended {
@@ -393,26 +399,29 @@ fn apply_ended_expert_to_item(
 		key: ended_wake_key(queue, item_id, &req.target, &req.request_id, &marker),
 		content: format!("Work Queue external expert ended\n{payload}"),
 	};
-	(mutated, Some(wake))
+	(true, wait_update, Some(wake))
 }
 
 /// Records an idempotent read-check refusal for a restarted expert Run without failing
 /// the item, siblings, or unaffected requests.
+#[allow(clippy::too_many_arguments)]
 fn apply_redelivery_refusal_to_item(
 	card: Uuid,
 	queue: &str,
 	item_id: &str,
-	exec: &mut ItemExecution,
+	participants: &BTreeMap<String, ItemParticipant>,
+	prog: &mut super::ItemExecutionProgress,
 	req: &OpenRequest,
 	run_id: Uuid,
 	why: &str,
-) -> (bool, Option<PendingWake>) {
+) -> (bool, Option<(String, String)>, Option<PendingWake>) {
 	let wait = refused_wait_reason(queue, item_id, req, run_id, why);
-	let mut mutated = set_asker_wait_reason_if_changed(exec, &req.asker, wait.clone());
-	if has_redelivery_refusal(&exec.history, &req.request_id, run_id).is_some() {
-		return (mutated, None);
+	let wait_update = pending_asker_wait_reason(participants, &req.asker, wait.clone());
+	if has_redelivery_refusal(&prog.history, &req.request_id, run_id).is_some() {
+		return (false, wait_update, None);
 	}
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		OP_EXPERT_REDELIVERY_REFUSED,
 		Some(req.asker.clone()),
 		Some(req.target.clone()),
@@ -421,39 +430,48 @@ fn apply_redelivery_refusal_to_item(
 		Some(req.request_id.clone()),
 		Some(refused_event_reason(run_id, why)),
 	);
-	mutated = true;
 
 	let payload = json!({
-		"event": "work_queue_expert_redelivery_refused",
-		"card": card,
-		"queue": queue,
-		"item_id": item_id,
-		"seat": req.target,
-		"request_id": req.request_id,
-		"asker": req.asker,
-		"asker_task": req.asker_task,
-		"thread": req.thread,
-		"restarted_run": run_id,
-		"reason": wait,
-	});
+		   "event": "work_queue_expert_redelivery_refused",
+	"evidence":EvidenceStatus::Unverifiable,
+		   "card": card,
+		   "queue": queue,
+		   "item_id": item_id,
+		   "seat": req.target,
+		   "request_id": req.request_id,
+		   "asker": req.asker,
+		   "asker_task": req.asker_task,
+		   "thread": req.thread,
+		   "restarted_run": run_id,
+		   "reason": wait,
+	   });
 	let wake = PendingWake {
 		key: refused_wake_key(queue, item_id, &req.target, &req.request_id, run_id),
 		content: format!("Work Queue expert redelivery refused\n{payload}"),
 	};
-	(mutated, Some(wake))
+	(true, wait_update, Some(wake))
 }
 
-fn mark_redelivered_on_item(exec: &mut ItemExecution, req: &OpenRequest, run_id: Uuid) -> bool {
-	let mut mutated =
-		set_asker_wait_reason_if_changed(exec, &req.asker, redelivered_wait_reason(&req.target));
+fn mark_redelivered_on_item(
+	participants: &BTreeMap<String, ItemParticipant>,
+	prog: &mut super::ItemExecutionProgress,
+	req: &OpenRequest,
+	run_id: Uuid,
+) -> (bool, Option<(String, String)>) {
+	let wait_update = pending_asker_wait_reason(
+		participants,
+		&req.asker,
+		redelivered_wait_reason(&req.target),
+	);
 	let marker = format!("redelivered to run {run_id}");
-	let already_logged = exec.history.iter().any(|e| {
+	let already_logged = prog.history.iter().any(|e| {
 		e.operation == OP_EXPERT_REDELIVERED
 			&& e.request_id.as_deref() == Some(req.request_id.as_str())
 			&& e.reason.as_deref() == Some(marker.as_str())
 	});
 	if !already_logged {
-		exec.push_event(
+		super::push_progress_event(
+			prog,
 			OP_EXPERT_REDELIVERED,
 			Some(req.asker.clone()),
 			Some(req.target.clone()),
@@ -462,9 +480,9 @@ fn mark_redelivered_on_item(exec: &mut ItemExecution, req: &OpenRequest, run_id:
 			Some(req.request_id.clone()),
 			Some(marker),
 		);
-		mutated = true;
+		return (true, wait_update);
 	}
-	mutated
+	(false, wait_update)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -750,7 +768,24 @@ async fn request_missing_replies_inner(
 			.cause
 			.as_ref()
 			.map(|(seq, dedup, trace)| (*seq, dedup.as_str(), *trace));
-		notify_run_caused(store, tx, run.id, &content, key, cause).await?;
+		notify_run_caused(store, tx, run.id, &content, key.clone(), cause).await?;
+		if RunInput::for_run(&mut **tx, run.id)
+			.await?
+			.iter()
+			.any(|input| input.idempotency_key == key)
+		{
+			AskDelivery {
+				queue: item.queue.clone(),
+				item: item.item_id.clone(),
+				request_id: item.request.request_id.clone(),
+				participant: item.request.target.clone(),
+				task: run.task_id,
+				source: None,
+				delivery_kind: DeliveryKind::Reminder,
+			}
+			.record(&mut **tx, run.id, &key)
+			.await?;
+		}
 	}
 	Ok(true)
 }
@@ -932,88 +967,187 @@ async fn inspect_open_seats(
 	Ok(liveness)
 }
 
-fn escape_like(value: &str) -> String {
-	value
-		.replace('\\', "\\\\")
-		.replace('%', "\\%")
-		.replace('_', "\\_")
+/// Run, input sequence and message ID are the columns of the owning RunInput.
+/// The source is the original item Thread post, even for reference-only inputs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AskDelivery {
+	queue: String,
+	item: String,
+	request_id: String,
+	participant: String,
+	task: Uuid,
+	source: Option<Uuid>,
+	delivery_kind: DeliveryKind,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum DeliveryKind {
+	Initial,
+	Redeliver,
+	Reminder,
 }
 
-/// Only a host-issued Ask or the exact recovery receipt proves delivery.
-/// A reminder or a quoted request ID in another message proves nothing.
-async fn run_received_request(
-	tx: &mut dyn TransactionExecutor,
-	run_id: Uuid,
-	redeliver_key: &str,
-	request_id: &str,
-) -> Result<bool> {
-	let tag = format!("[request_id: {request_id}]");
-	let prefix = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:");
-	let mut references = Vec::new();
-	for input in RunInput::for_run(tx, run_id).await? {
-		if input.idempotency_key == redeliver_key {
-			return Ok(true);
+impl AskDelivery {
+	pub(super) fn initial(
+		queue: &str,
+		item: &str,
+		id: &str,
+		participant: &str,
+		task: Uuid,
+		source: Uuid,
+	) -> Self {
+		Self {
+			queue: queue.into(),
+			item: item.into(),
+			request_id: id.into(),
+			participant: participant.into(),
+			task,
+			source: Some(source),
+			delivery_kind: DeliveryKind::Initial,
 		}
-		if !input.idempotency_key.starts_with(&prefix) {
-			continue;
-		}
-		if input.content.contains(&tag) {
-			return Ok(true);
-		}
-		if input.reference_only
-			&& let Some(id) = input.message_id
+	}
+	// The pending member journal retains the host key until Run binding.
+	pub(super) fn pending_key(&self) -> Result<String> {
+		Ok(format!(
+			"{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}{}",
+			serde_json::to_string(self)?
+		))
+	}
+	pub(crate) async fn bind_initial(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+		task: Uuid,
+	) -> Result<()> {
+		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}"))
 		{
-			references.push(id);
+			let delivery: Self = serde_json::from_str(payload)?;
+			if delivery.task != task || delivery.delivery_kind != DeliveryKind::Initial {
+				return Err(Error::Forbidden);
+			}
+			delivery.record(tx, run, key).await?;
 		}
+		Ok(())
 	}
-	if references.is_empty() {
-		return Ok(false);
+	async fn record(&self, tx: &mut dyn TransactionExecutor, run: Uuid, key: &str) -> Result<()> {
+		RunInput::bind_ask_delivery(tx, run, key, serde_json::to_value(self)?).await
 	}
-	let contents: Vec<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("content"))
-			.from(Alias::new("messages"))
-			.and_where(Expr::col("id").is_in(references.into_iter().map(Expr::value)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(tx)
-	.await?;
-	Ok(contents.iter().any(|content| content.contains(&tag)))
 }
 
-async fn other_run_received_request(
+#[derive(Default)]
+struct DeliveryProof {
+	received: bool,
+	sources: BTreeSet<Uuid>,
+	legacy: bool,
+}
+
+impl DeliveryProof {
+	fn observe(
+		&mut self,
+		delivery: &AskDelivery,
+		current: bool,
+		queue: &str,
+		item: &str,
+		req: &OpenRequest,
+		task: Uuid,
+	) {
+		if delivery.queue != queue
+			|| delivery.item != item
+			|| delivery.request_id != req.request_id
+			|| delivery.participant != req.target
+			|| delivery.task != task
+			|| delivery.delivery_kind == DeliveryKind::Reminder
+		{
+			return;
+		}
+		if let Some(source) = delivery.source {
+			self.sources.insert(source);
+			self.received |= current;
+		}
+	}
+	fn status(&self) -> EvidenceStatus {
+		match self.sources.len() {
+			1 if self.received => EvidenceStatus::Verified,
+			0 if self.legacy => EvidenceStatus::Unverifiable,
+			0 | 1 => EvidenceStatus::Absent,
+			_ => EvidenceStatus::Unverifiable,
+		}
+	}
+	fn source(&self) -> Option<Uuid> {
+		if self.sources.len() == 1 {
+			self.sources.first().copied()
+		} else {
+			None
+		}
+	}
+}
+
+/// The source of a delivery the legacy writer left without a structured record:
+/// every delivery before ADR 0239 and, during phase 1 of its upgrade, every new one.
+/// Only keys link it to the Ask, never message content. An initial notice
+/// `wq-ext-ask:<operation>:<index>` names the asker's operation, whose request ID
+/// is `ask_request_id(asker Run, operation)` and whose Thread post is keyed
+/// `wq-ask-post:<operation>:<link>`. A redelivery key names the request and
+/// carries the original post as its message.
+#[allow(clippy::too_many_arguments)]
+fn legacy_source(
+	key: &str,
+	message: Uuid,
+	queue: &str,
+	item: &str,
+	req: &OpenRequest,
+	run: Uuid,
+	askers: &[Uuid],
+	link: Option<Uuid>,
+) -> Option<Uuid> {
+	if key == redeliver_key(queue, item, &req.request_id, run) {
+		return Some(message);
+	}
+	let rest = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:"))?;
+	if rest.starts_with("v2:") {
+		return None;
+	}
+	let (operation, index) = rest.rsplit_once(':')?;
+	index.parse::<usize>().ok()?;
+	let link = link?;
+	askers
+		.iter()
+		.any(|asker| {
+			aidash_domain::topology::team::ask_request_id(*asker, operation) == req.request_id
+		})
+		.then(|| Message::keyed_id(link, &format!("wq-ask-post:{operation}:{link}")))
+}
+
+async fn delivery_proof(
 	tx: &mut dyn TransactionExecutor,
-	exclude_run_id: Uuid,
-	task_id: Uuid,
-	request_id: &str,
-) -> Result<bool> {
-	let pattern = format!("%[request_id: {}]%", escape_like(request_id));
-	let runs = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
-		.and_where(Expr::col("id").ne(Expr::value(exclude_run_id)))
-		.to_owned();
-	let row = native::query(
-		&Query::select()
-			.column(("ri", "seq"))
-			.from_as(Alias::new("run_inputs"), Alias::new("ri"))
-			.inner_join(
-				Alias::new("messages"),
-				Expr::col(("ri", "message_id")).equals(("messages", "id")),
-			)
-			.and_where(Expr::col(("ri", "run_id")).in_subquery(runs))
-			.and_where(
-				Expr::col(("ri", "idempotency_key"))
-					.like(format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:%")),
-			)
-			.and_where(Expr::col(("messages", "content")).like(pattern))
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx)
-	.await?;
-	Ok(row.is_some())
+	task: Uuid,
+	current: Uuid,
+	queue: &str,
+	item: &str,
+	req: &OpenRequest,
+	link: Option<Uuid>,
+) -> Result<DeliveryProof> {
+	let mut proof = DeliveryProof::default();
+	let askers: Vec<Uuid> = load_task_runs(tx, req.asker_task)
+		.await?
+		.into_iter()
+		.map(|run| run.id)
+		.collect();
+	for run in load_task_runs(tx, task).await? {
+		for (key, data, message) in RunInput::ask_deliveries(tx, run.id).await? {
+			if let Some(data) = data {
+				let delivery: AskDelivery = serde_json::from_value(data)?;
+				proof.observe(&delivery, run.id == current, queue, item, req, task);
+			} else if let Some(source) =
+				legacy_source(&key, message, queue, item, req, run.id, &askers, link)
+			{
+				proof.sources.insert(source);
+				proof.received |= run.id == current;
+			} else if key.starts_with(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:")) {
+				proof.legacy = true;
+			}
+		}
+	}
+	Ok(proof)
 }
 
 async fn find_original_ask_message(
@@ -1021,8 +1155,11 @@ async fn find_original_ask_message(
 	root_thread_id: Uuid,
 	link_thread: Option<Uuid>,
 	request: &OpenRequest,
+	source: Option<Uuid>,
 ) -> Result<Option<MessageContract>> {
-	let tag = format!("[request_id: {}]\n", request.request_id);
+	let Some(source) = source else {
+		return Ok(None);
+	};
 	let mut threads = Query::select();
 	threads
 		.column(Alias::new("id"))
@@ -1047,8 +1184,7 @@ async fn find_original_ask_message(
 			.from(Alias::new("messages"))
 			.and_where(Expr::col("thread_id").in_subquery(threads))
 			.and_where(Expr::col("run_id").in_subquery(senders))
-			.and_where(Expr::col("idempotency_key").like("wq-ask-post:%"))
-			.and_where(Expr::col("content").like(format!("{}%", escape_like(&tag))))
+			.and_where(Expr::col("id").eq(Expr::value(source)))
 			.limit(2)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -1058,7 +1194,7 @@ async fn find_original_ask_message(
 		return Ok(None);
 	};
 	let msg = Message::decode(row)?;
-	Ok(msg.content.starts_with(&tag).then(|| msg.into()))
+	Ok(Some(msg.into()))
 }
 
 async fn verify_redelivery_reads(
@@ -1072,7 +1208,7 @@ async fn verify_redelivery_reads(
 ) -> Result<RedeliveryReadCheck> {
 	let chain = match recipient_subjects(access, new_run_id).await {
 		Ok(chain) => chain,
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			return Ok(RedeliveryReadCheck::Refused(
 				"restarted Run subject or credential does not match the Card authority".into(),
 			));
@@ -1131,7 +1267,7 @@ async fn verify_redelivery_reads(
 
 		if let Some(source_run) = asker_run {
 			let reads_visible = match view.run_reads_visible(source_run).await {
-				Err(Error::Forbidden) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 				other => other?,
 			};
 			if !reads_visible {
@@ -1156,7 +1292,7 @@ async fn verify_redelivery_reads(
 			}
 			Ok(refused)
 		}
-		Err(Error::Forbidden | Error::NotFound(_)) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			let err = view.named_since(mark, Error::Forbidden);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);
@@ -1201,11 +1337,13 @@ async fn recheck_inner(
 
 	let mut mutated = false;
 	let mut wakes = Vec::new();
+	let mut wait_updates: Vec<(String, String, String, String)> = Vec::new();
+	let mut ended_ops: Vec<(String, String, OpenRequest, SeatLiveness)> = Vec::new();
 	let mut live_candidates: Vec<(String, String, OpenRequest, Option<Uuid>, Uuid, Uuid)> =
 		Vec::new();
 
-	for (queue_name, queue_rt) in &mut state.runtime.queues {
-		for (item_id, exec) in &mut queue_rt.executions {
+	for (queue_name, queue_rt) in &state.runtime.queues {
+		for (item_id, exec) in &queue_rt.executions {
 			if exec.phase.is_terminal() {
 				continue;
 			}
@@ -1221,18 +1359,12 @@ async fn recheck_inner(
 				};
 				match liveness {
 					SeatLiveness::Ended { .. } => {
-						let (changed, wake) = apply_ended_expert_to_item(
-							root_thread_id,
-							queue_name,
-							item_id,
-							exec,
-							&req,
-							liveness,
-						);
-						mutated |= changed;
-						if let Some(wake) = wake {
-							wakes.push(wake);
-						}
+						ended_ops.push((
+							queue_name.clone(),
+							item_id.clone(),
+							req,
+							liveness.clone(),
+						));
 					}
 					SeatLiveness::Live { task_id, run_id } => {
 						let link = exec
@@ -1255,13 +1387,54 @@ async fn recheck_inner(
 		}
 	}
 
+	for (queue_name, item_id, req, liveness) in ended_ops {
+		let participants = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.executions.get(&item_id))
+			.map(|e| e.participants.clone())
+			.unwrap_or_default();
+		if let Some((changed, wait_update, wake)) =
+			state.runtime.queues.get_mut(&queue_name).and_then(|q| {
+				q.update_progress(&item_id, |prog| {
+					apply_ended_expert_to_item(
+						root_thread_id,
+						&queue_name,
+						&item_id,
+						&participants,
+						prog,
+						&req,
+						&liveness,
+					)
+				})
+			}) {
+			mutated |= changed;
+			if let Some((asker, reason)) = wait_update {
+				wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+			}
+			if let Some(wake) = wake {
+				wakes.push(wake);
+			}
+		}
+	}
+
 	live_candidates
 		.sort_by(|a, b| (&a.0, &a.1, &a.2.request_id).cmp(&(&b.0, &b.1, &b.2.request_id)));
 
 	for (queue_name, item_id, req, link, target_task_id, new_run_id) in live_candidates {
 		let key = redeliver_key(&queue_name, &item_id, &req.request_id, new_run_id);
-		let received =
-			run_received_request(&mut **access.tx, new_run_id, &key, &req.request_id).await?;
+		let proof = delivery_proof(
+			&mut **access.tx,
+			target_task_id,
+			new_run_id,
+			&queue_name,
+			&item_id,
+			&req,
+			link,
+		)
+		.await?;
+		let received = proof.status() == EvidenceStatus::Verified;
 		let Some(exec) = state
 			.runtime
 			.queues
@@ -1270,46 +1443,45 @@ async fn recheck_inner(
 		else {
 			continue;
 		};
+		let participants = exec.participants.clone();
 		let action = redelivery_for_run(&exec.history, &req.request_id, new_run_id, received);
 		if action == Redelivery::Skip {
 			continue;
 		}
 		if action == Redelivery::CheckPriorLedger
-			&& !other_run_received_request(
-				&mut **access.tx,
-				new_run_id,
-				target_task_id,
-				&req.request_id,
-			)
-			.await?
+			&& proof.source().is_none()
+			&& proof.status() == EvidenceStatus::Absent
 		{
 			continue;
 		}
-
-		let receiver = RunInput::locked_run(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::read_run(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}
 
 		let Some(ask_msg) =
-			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req).await?
+			find_original_ask_message(&mut **access.tx, root_thread_id, link, &req, proof.source())
+				.await?
 		else {
-			if let Some(exec) = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.and_then(|q| q.executions.get_mut(&item_id))
-			{
-				let (changed, wake) = apply_redelivery_refusal_to_item(
-					root_thread_id,
-					&queue_name,
-					&item_id,
-					exec,
-					&req,
-					new_run_id,
-					"original Ask message record could not be located on Card threads",
-				);
+			if let Some((changed, wait_update, wake)) =
+				state.runtime.queues.get_mut(&queue_name).and_then(|q| {
+					q.update_progress(&item_id, |prog| {
+						apply_redelivery_refusal_to_item(
+							root_thread_id,
+							&queue_name,
+							&item_id,
+							&participants,
+							prog,
+							&req,
+							new_run_id,
+							"unverifiable: missing or ambiguous original Ask delivery on Card threads",
+						)
+					})
+				}) {
 				mutated |= changed;
+				if let Some((asker, reason)) = wait_update {
+					wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+				}
 				if let Some(wake) = wake {
 					wakes.push(wake);
 				}
@@ -1317,7 +1489,8 @@ async fn recheck_inner(
 			continue;
 		};
 
-		match verify_redelivery_reads(
+		// The asker wrote the files as well, so this check covers their reads too.
+		let mut check = verify_redelivery_reads(
 			access,
 			root_thread_id,
 			new_run_id,
@@ -1326,10 +1499,29 @@ async fn recheck_inner(
 			link,
 			&ask_msg,
 		)
-		.await?
+		.await?;
+		if let (RedeliveryReadCheck::Allowed, Some(exchange)) = (&check, &req.files)
+			&& !files::available(access.tx.native_mut(), exchange).await?
 		{
+			check = RedeliveryReadCheck::Refused("the files of the Ask no longer exist".into());
+		}
+		match check {
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
+				crate::apps::identity::services::run_inputs::publish(
+					&mut **access.tx,
+					ask_msg.thread_id,
+					&aidash_domain::provenance::Publication {
+						content: aidash_domain::provenance::Content::new(
+							aidash_domain::provenance::ContentKind::Message,
+							ask_msg.id,
+						),
+						producer: ask_msg.run_id,
+						audience: aidash_domain::provenance::Audience::Run(new_run_id),
+						subnode_handoff: false,
+					},
+				)
+				.await?;
 				RunInput::team_message(
 					&mut **access.tx,
 					f.store.deployment.as_str(),
@@ -1339,6 +1531,16 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
+				let mut delivery = AskDelivery::initial(
+					&queue_name,
+					&item_id,
+					&req.request_id,
+					&req.target,
+					target_task_id,
+					ask_msg.id,
+				);
+				delivery.delivery_kind = DeliveryKind::Redeliver;
+				delivery.record(&mut **access.tx, new_run_id, &key).await?;
 				AuthorizationRunRead::record_sources(
 					&mut **access.tx,
 					new_run_id,
@@ -1346,38 +1548,70 @@ async fn recheck_inner(
 					&[("message".into(), ask_msg.id)],
 				)
 				.await?;
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					mutated |= mark_redelivered_on_item(exec, &req, new_run_id);
+				if let Some(exchange) = &req.files {
+					files::deliver(
+						&f.store,
+						access.tx.native_mut(),
+						new_run_id,
+						exchange,
+						state.cause(),
+					)
+					.await?;
+				}
+				if let Some((changed, wait_update)) =
+					state.runtime.queues.get_mut(&queue_name).and_then(|q| {
+						q.update_progress(&item_id, |prog| {
+							mark_redelivered_on_item(&participants, prog, &req, new_run_id)
+						})
+					}) {
+					mutated |= changed;
+					if let Some((asker, reason)) = wait_update {
+						wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+					}
 				}
 			}
 			RedeliveryReadCheck::Refused(why) => {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.and_then(|q| q.executions.get_mut(&item_id))
-				{
-					let (changed, wake) = apply_redelivery_refusal_to_item(
-						root_thread_id,
-						&queue_name,
-						&item_id,
-						exec,
-						&req,
-						new_run_id,
-						&why,
-					);
+				if let Some((changed, wait_update, wake)) =
+					state.runtime.queues.get_mut(&queue_name).and_then(|q| {
+						q.update_progress(&item_id, |prog| {
+							apply_redelivery_refusal_to_item(
+								root_thread_id,
+								&queue_name,
+								&item_id,
+								&participants,
+								prog,
+								&req,
+								new_run_id,
+								&why,
+							)
+						})
+					}) {
 					mutated |= changed;
+					if let Some((asker, reason)) = wait_update {
+						wait_updates.push((queue_name.clone(), item_id.clone(), asker, reason));
+					}
 					if let Some(wake) = wake {
 						wakes.push(wake);
 					}
 				}
 			}
 		}
+	}
+
+	for (queue_name, item_id, asker, reason) in wait_updates {
+		super::journal_item_participant_updated(
+			&f.store,
+			&mut **access.tx,
+			state,
+			&queue_name,
+			&item_id,
+			&asker,
+			ItemParticipantStatus::Waiting,
+			Some(reason),
+			"expert-wait",
+		)
+		.await?;
+		mutated = true;
 	}
 
 	if let Some(conductor_run) = conductor {
@@ -1400,11 +1634,20 @@ async fn recheck_inner(
 	Ok(mutated)
 }
 
-async fn thread_readable(access: &mut Access, thread_id: Uuid) -> Result<bool> {
-	match access.allowed(thread_id, "thread.read").await {
-		Ok(allowed) => Ok(allowed),
-		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
-		Err(other) => Err(other),
+async fn thread_readable_checked(
+	access: &mut Access,
+	thread_id: Uuid,
+	silent_node: &mut Option<String>,
+) -> Result<bool> {
+	access.begin_row();
+	let outcome = access.allowed(thread_id, "thread.read").await;
+	match access.classify_row(outcome).await? {
+		crate::authorization::access::RowVisibility::Visible => Ok(true),
+		crate::authorization::access::RowVisibility::Unconfirmed(node) => {
+			silent_node.get_or_insert(node);
+			Ok(false)
+		}
+		crate::authorization::access::RowVisibility::Hidden => Ok(false),
 	}
 }
 
@@ -1413,30 +1656,32 @@ pub(crate) fn plan_recoveries<'a>(
 	access: &'a mut Access,
 	root_thread: Uuid,
 	subnodes: &'a BTreeMap<String, Uuid>,
+	teams: &'a BTreeMap<Uuid, Saved>,
 ) -> futures_util::future::BoxFuture<'a, Result<PlanRecoveries>> {
-	Box::pin(plan_recoveries_inner(access, root_thread, subnodes))
+	Box::pin(plan_recoveries_inner(access, root_thread, subnodes, teams))
 }
 
 async fn plan_recoveries_inner(
 	access: &mut Access,
 	root_thread: Uuid,
 	subnodes: &BTreeMap<String, Uuid>,
+	teams: &BTreeMap<Uuid, Saved>,
 ) -> Result<PlanRecoveries> {
 	let mut out = PlanRecoveries::default();
 	let mut seen_cards = BTreeSet::new();
 
 	for (entry_id, &card) in subnodes {
 		seen_cards.insert(card);
-		if !thread_readable(access, card).await? {
+		if !thread_readable_checked(access, card, &mut out.silent_node).await? {
 			continue;
 		}
-		let Some(saved_state) = super::super::saved(access, card).await? else {
+		let Some(saved_state) = teams.get(&card) else {
 			continue;
 		};
 		if saved_state.runtime.queues.is_empty() {
 			continue;
 		}
-		let liveness = inspect_open_seats(&mut **access.tx, &saved_state).await?;
+		let liveness = inspect_open_seats(&mut **access.tx, saved_state).await?;
 		if liveness.is_empty() {
 			continue;
 		}
@@ -1449,7 +1694,7 @@ async fn plan_recoveries_inner(
 	}
 
 	if !seen_cards.contains(&root_thread)
-		&& thread_readable(access, root_thread).await?
+		&& thread_readable_checked(access, root_thread, &mut out.silent_node).await?
 		&& let Some(saved_state) = super::super::saved(access, root_thread).await?
 		&& !saved_state.runtime.queues.is_empty()
 	{
@@ -1470,10 +1715,85 @@ async fn plan_recoveries_inner(
 #[cfg(test)]
 mod tests {
 	use super::super::ItemPhase;
-	use super::super::{ItemParticipant, ItemParticipantKind, WorkQueueRuntime};
+	use super::super::{ItemParticipant, WorkQueueRuntime};
 	use super::*;
 	use aidash_domain::run_input::RunInput as DomainRunInput;
-	use aidash_domain::topology::{team::QueuedSlot, work_queue::WorkQueueState};
+	use aidash_domain::topology::{
+		team::QueuedSlot,
+		work_queue::{
+			WorkQueueState,
+			execution::{ItemExecution, ItemParticipantKind},
+		},
+	};
+
+	fn apply_ended_expert_to_exec(
+		card: Uuid,
+		queue: &str,
+		item_id: &str,
+		exec: &mut ItemExecution,
+		req: &OpenRequest,
+		liveness: &SeatLiveness,
+	) -> (bool, Option<PendingWake>) {
+		let mut prog = super::super::ItemExecutionProgress::from_execution(exec);
+		let (changed, wait_update, wake) = apply_ended_expert_to_item(
+			card,
+			queue,
+			item_id,
+			&exec.participants,
+			&mut prog,
+			req,
+			liveness,
+		);
+		prog.apply_to(exec);
+		if let Some((asker, reason)) = wait_update
+			&& let Some(p) = exec.participants.get_mut(&asker)
+		{
+			p.wait_reason = Some(reason);
+		}
+		(changed, wake)
+	}
+
+	fn apply_redelivery_refusal_to_exec(
+		card: Uuid,
+		queue: &str,
+		item_id: &str,
+		exec: &mut ItemExecution,
+		req: &OpenRequest,
+		run_id: Uuid,
+		why: &str,
+	) -> (bool, Option<PendingWake>) {
+		let mut prog = super::super::ItemExecutionProgress::from_execution(exec);
+		let (changed, wait_update, wake) = apply_redelivery_refusal_to_item(
+			card,
+			queue,
+			item_id,
+			&exec.participants,
+			&mut prog,
+			req,
+			run_id,
+			why,
+		);
+		prog.apply_to(exec);
+		if let Some((asker, reason)) = wait_update
+			&& let Some(p) = exec.participants.get_mut(&asker)
+		{
+			p.wait_reason = Some(reason);
+		}
+		(changed, wake)
+	}
+
+	fn mark_redelivered_on_exec(exec: &mut ItemExecution, req: &OpenRequest, run_id: Uuid) -> bool {
+		let mut prog = super::super::ItemExecutionProgress::from_execution(exec);
+		let (changed, wait_update) =
+			mark_redelivered_on_item(&exec.participants, &mut prog, req, run_id);
+		prog.apply_to(exec);
+		if let Some((asker, reason)) = wait_update
+			&& let Some(p) = exec.participants.get_mut(&asker)
+		{
+			p.wait_reason = Some(reason);
+		}
+		changed
+	}
 
 	fn sample_exec(
 		item_id: &str,
@@ -1495,6 +1815,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some(format!("Waiting for answer from `{target}`.")),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec.open_requests.push(OpenRequest {
@@ -1505,6 +1826,7 @@ mod tests {
 			thread: "expert-link".to_owned(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		});
 		exec.push_event(
 			"ask",
@@ -1541,6 +1863,82 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_legacy_delivery_is_linked_by_its_keys_never_by_its_content() {
+		// Arrange: the phase-1 writer keys the notice and the Thread post by the
+		// asker's operation, and the request ID is derived from the same pair.
+		let asker = Uuid::new_v4();
+		let run = Uuid::new_v4();
+		let link = Uuid::new_v4();
+		let message = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "unused");
+		let mut req = exec.open_requests[0].clone();
+		req.request_id = aidash_domain::topology::team::ask_request_id(asker, "op:7");
+		let notice = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:0");
+		let post = Message::keyed_id(link, &format!("wq-ask-post:op:7:{link}"));
+		let source = |key: &str, askers: &[Uuid], link| {
+			legacy_source(key, message, "q", "i", &req, run, askers, link)
+		};
+
+		// Act + Assert: the initial notice names the original post.
+		assert_eq!(source(&notice, &[asker], Some(link)), Some(post));
+		// Another asker's operation, a missing link or a structured key never links.
+		assert_eq!(source(&notice, &[Uuid::new_v4()], Some(link)), None);
+		assert_eq!(source(&notice, &[asker], None), None);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{{}}"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:x"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		// A legacy redelivery to this Run carries the original post as its message.
+		let redelivered = redeliver_key("q", "i", &req.request_id, run);
+		assert_eq!(source(&redelivered, &[], None), Some(message));
+		let other_run = redeliver_key("q", "i", &req.request_id, Uuid::new_v4());
+		assert_eq!(source(&other_run, &[asker], Some(link)), None);
+		// A reminder never establishes delivery.
+		assert_eq!(
+			source(&reminder_key(run, &req.request_id), &[asker], Some(link)),
+			None
+		);
+	}
+	#[test]
+	fn delivery_uses_the_input_record_across_restarts_and_ignores_reminders() {
+		let task = Uuid::new_v4();
+		let msg = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "key");
+		let req = &exec.open_requests[0];
+		let mut proof = DeliveryProof {
+			legacy: true,
+			..Default::default()
+		};
+		assert_eq!(proof.status(), EvidenceStatus::Unverifiable);
+		assert_eq!(proof.source(), None);
+		let mut delivery = AskDelivery::initial("q", "i", "key", "b", task, msg);
+		let stored: AskDelivery =
+			serde_json::from_value(serde_json::to_value(&delivery).unwrap()).unwrap();
+		proof.observe(&stored, false, "q", "i", req, task);
+		assert_eq!(proof.source(), Some(msg));
+		delivery.delivery_kind = DeliveryKind::Reminder;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert!(!proof.received);
+		delivery.delivery_kind = DeliveryKind::Redeliver;
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.status(), EvidenceStatus::Verified);
+		delivery.source = Some(Uuid::new_v4());
+		proof.observe(&delivery, true, "q", "i", req, task);
+		assert_eq!(proof.source(), None);
+	}
 	#[test]
 	fn two_asks_answer_one_and_finish_with_unaffected_sibling() {
 		let card = Uuid::new_v4();
@@ -1588,6 +1986,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 
@@ -1626,7 +2025,7 @@ mod tests {
 		};
 		let request = item_open.open_requests[0].clone();
 		let (changed, wake) =
-			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item_open, &request, &ended);
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut item_open, &request, &ended);
 		assert!(changed);
 		let wake = wake.expect("Conductor wake expected for unanswered req-2");
 		assert!(wake.content.contains("\"queue\":\"ocr\""));
@@ -1664,7 +2063,7 @@ mod tests {
 		// Second evaluation tick is strictly idempotent.
 		let request = item_open.open_requests[0].clone();
 		let (changed_again, wake_again) =
-			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item_open, &request, &ended);
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut item_open, &request, &ended);
 		assert!(!changed_again);
 		assert!(wake_again.is_none());
 
@@ -1715,6 +2114,7 @@ mod tests {
 			thread: "expert-link-2".into(),
 			kind: OpenRequestKind::ExternalMember,
 			child_task_id: None,
+			files: None,
 		};
 		item3.participants.insert(
 			"reviewer".into(),
@@ -1727,6 +2127,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		item3.open_requests.push(req_3b);
@@ -1776,13 +2177,13 @@ mod tests {
 
 		let request = item2.open_requests[0].clone();
 		let (_, wake2) =
-			apply_ended_expert_to_item(card, "ocr", "page-2", &mut item2, &request, &ended);
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut item2, &request, &ended);
 		let request = item3.open_requests[0].clone();
 		let (_, wake3a) =
-			apply_ended_expert_to_item(card, "ocr", "page-3", &mut item3, &request, &ended);
+			apply_ended_expert_to_exec(card, "ocr", "page-3", &mut item3, &request, &ended);
 		let request = item3.open_requests[1].clone();
 		let (_, wake3b) =
-			apply_ended_expert_to_item(card, "ocr", "page-3", &mut item3, &request, &ended);
+			apply_ended_expert_to_exec(card, "ocr", "page-3", &mut item3, &request, &ended);
 		let wake_keys: BTreeSet<_> = [wake2, wake3a, wake3b]
 			.into_iter()
 			.flatten()
@@ -1863,7 +2264,7 @@ mod tests {
 			control: Some("ACTIVE".into()),
 		};
 		let (changed_1, wake_1) =
-			apply_ended_expert_to_item(card, "ocr", "page-2", &mut exec, &req, &ended_1);
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut exec, &req, &ended_1);
 		assert!(changed_1);
 		assert!(wake_1.is_some());
 
@@ -1872,9 +2273,9 @@ mod tests {
 			redelivery_for_run(&exec.history, "req-2", run_2, false),
 			Redelivery::Retry
 		);
-		assert!(mark_redelivered_on_item(&mut exec, &req, run_2));
+		assert!(mark_redelivered_on_exec(&mut exec, &req, run_2));
 		// Once redelivered to run_2, subsequent passes are strictly no-op.
-		assert!(!mark_redelivered_on_item(&mut exec, &req, run_2));
+		assert!(!mark_redelivered_on_exec(&mut exec, &req, run_2));
 		assert_eq!(
 			redelivery_for_run(&exec.history, "req-2", run_2, true),
 			Redelivery::Skip
@@ -1892,7 +2293,7 @@ mod tests {
 			control: Some("ACTIVE".into()),
 		};
 		let (changed_2, wake_2) =
-			apply_ended_expert_to_item(card, "ocr", "page-2", &mut exec, &req, &ended_2);
+			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut exec, &req, &ended_2);
 		assert!(changed_2);
 		let wake_2 = wake_2.expect("New ended Run after restart must wake Conductor again");
 		assert!(wake_2.key.contains(&run_2.to_string()));
@@ -1911,7 +2312,7 @@ mod tests {
 		let mut exec = sample_exec("page-2", "reader", Uuid::new_v4(), "ocr-expert", "req-2");
 		let req = exec.open_requests[0].clone();
 
-		let (changed, wake) = apply_redelivery_refusal_to_item(
+		let (changed, wake) = apply_redelivery_refusal_to_exec(
 			card,
 			"ocr",
 			"page-2",
@@ -1931,7 +2332,7 @@ mod tests {
 			Redelivery::CheckPriorLedger
 		);
 		// Repeating on the next tick is idempotent.
-		let (changed_2, wake_2) = apply_redelivery_refusal_to_item(
+		let (changed_2, wake_2) = apply_redelivery_refusal_to_exec(
 			card,
 			"ocr",
 			"page-2",

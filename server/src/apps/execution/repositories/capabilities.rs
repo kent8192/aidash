@@ -29,6 +29,13 @@ pub(crate) struct Admission<'a> {
 	pub(crate) access: &'a mut Access,
 	pub(crate) run: &'a Run,
 	pub(crate) area: &'a mut Area,
+	pub(crate) external_scratch: std::collections::BTreeMap<
+		(String, String),
+		aidash_application::external_agent::ResolvedMaterial,
+	>,
+	/// What the owner of `access`'s transaction ran outside it for this
+	/// admission (ADR 0255 §4).
+	pub(crate) outside: Option<super::operations::pods::OutsideDone>,
 }
 impl From<Shell> for ShellRequest {
 	fn from(input: Shell) -> Self {
@@ -195,12 +202,26 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		&mut self,
 		source: aidash_domain::external_agent::Material,
 	) -> Result<aidash_application::external_agent::ResolvedMaterial> {
-		aidash_application::external_agent::resolve_material(
-			&mut crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run)),
+		let mut scope = crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run));
+		scope.outside = self.outside.clone();
+		let plan = aidash_application::external_agent::prepare_material(
+			&mut scope,
 			&self.run.metadata(),
 			source,
 		)
-		.await
+		.await?;
+		match plan {
+			aidash_application::external_agent::MaterialPlan::Ready(material) => Ok(material),
+			aidash_application::external_agent::MaterialPlan::Scratch {
+				path,
+				expected_digest,
+				..
+			} => self
+				.external_scratch
+				.get(&(path, expected_digest))
+				.cloned()
+				.ok_or_else(|| aidash_application::Error::Conflict("FILE_CHANGED".into())),
+		}
 	}
 	async fn external_agent_continuation(
 		&mut self,
@@ -283,10 +304,12 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			materials,
 		})
 	}
-	async fn verified_health(&mut self, python: bool) -> Result<()> {
-		operations::verified_health(self.store, python)
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		super::external_agent_profiles::credential_generation_for(self.access, harness)
 			.await
-			.map(|_| ())
 			.map_err(Into::into)
 	}
 	async fn admit_sandboxed_tool(&mut self) -> Result<()> {

@@ -12,11 +12,9 @@ const REASON: &str = "X にログインしてください";
 fn hands_over(fixture: &mut Fixture, answer_deadline: Option<i64>, by: DateTime<Utc>) -> Uuid {
 	let tool = human_request_tool(fixture, Some(ApprovalMode::Manual));
 	let request = Uuid::from_u128(0x1180);
-	*tool.outputs.lock().unwrap() = [json!({
-		"human_request_id": request,
-		"kind": HANDOVER_REQUEST_KIND,
-		"handover_answer_by": by.to_rfc3339(),
-	})]
+	*tool.outputs.lock().unwrap() = [json!(aidash_domain::browser::HandoverReceipt::new(
+		request, by
+	))]
 	.into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()

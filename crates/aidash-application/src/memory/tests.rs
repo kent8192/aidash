@@ -179,32 +179,40 @@ impl MemoryScope for Scope {
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
 		Err(Error::Forbidden)
 	}
-	async fn semantic(
+	async fn prepare_semantic(
 		&mut self,
 		_: &Bank,
 		_: &EntityRef,
-		_: &str,
-		_: &[Uuid],
-		_: usize,
-		_: Allowance,
-	) -> Result<Produced<Vec<Uuid>>> {
+		allowed: &[Uuid],
+	) -> Result<PreparedSemantic> {
 		if self.semantic_forbidden {
 			return Err(Error::Forbidden);
 		}
-		Ok(Produced {
-			output: if self.retention_test {
-				vec![Uuid::from_u128(1), Uuid::from_u128(2)]
+		Ok(PreparedSemantic {
+			index_revision: 1,
+			points: allowed.to_vec(),
+			point_to_unit: allowed.iter().map(|id| (*id, *id)).collect(),
+			thread_index_embedding: None,
+		})
+	}
+	async fn query_semantic(
+		&mut self,
+		_: &Bank,
+		_: &PreparedSemantic,
+		_: &[f32],
+		_: usize,
+	) -> Result<Vec<Uuid>> {
+		if self.semantic_forbidden {
+			return Err(Error::Forbidden);
+		}
+		Ok(if self.retention_test {
+			vec![Uuid::from_u128(1), Uuid::from_u128(2)]
+		} else {
+			vec![if self.foreign {
+				Uuid::from_u128(2)
 			} else {
-				vec![if self.foreign {
-					Uuid::from_u128(2)
-				} else {
-					unit().id
-				}]
-			},
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
+				unit().id
+			}]
 		})
 	}
 	async fn keyword(
@@ -226,6 +234,65 @@ impl MemoryScope for Scope {
 		Ok(())
 	}
 }
+struct TestPhases<'a, S> {
+	scope: &'a mut S,
+	open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct ScopeGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ScopeGuard {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+	}
+}
+
+impl<S: MemoryScope> MemoryPhases for TestPhases<'_, S> {
+	async fn read<T: Send>(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn MemoryScope,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
+		> + Send,
+	) -> Result<T> {
+		outside.assert_current_task("TestPhases::read");
+		self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		let _guard = ScopeGuard(self.open.clone());
+		work(self.scope).await
+	}
+
+	async fn write<T: Send>(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn MemoryScope,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
+		> + Send,
+	) -> Result<T> {
+		outside.assert_current_task("TestPhases::write");
+		self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		let _guard = ScopeGuard(self.open.clone());
+		work(self.scope).await
+	}
+}
+
+async fn with_phases<S: MemoryScope, T>(
+	scope: &mut S,
+	work: impl for<'a> AsyncFnOnce(&'a mut crate::OutsideTx, &'a mut TestPhases<'_, S>) -> T,
+) -> T {
+	let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let mut phases = TestPhases { scope, open };
+			work(outside, &mut phases).await
+		},
+	))
+	.await
+}
+
 struct Models {
 	invented: bool,
 	followup: Option<RecallQuery>,
@@ -237,12 +304,14 @@ impl MemoryModels for Models {
 	}
 	async fn consolidate(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		mandatory: &[Unit],
 		candidates: &[Unit],
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Vec<Evidence>>> {
+		outside.exclusive(async || {}).await;
 		Ok(Produced {
 			output: if self.invented {
 				vec![Evidence::Unit {
@@ -265,6 +334,7 @@ impl MemoryModels for Models {
 	}
 	async fn extract(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &str,
 		_: &[Evidence],
@@ -272,10 +342,12 @@ impl MemoryModels for Models {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
+		outside.exclusive(async || {}).await;
 		Err(Error::Forbidden)
 	}
 	async fn derive(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		kind: Kind,
 		mental_model: Option<&MentalModel>,
@@ -283,6 +355,7 @@ impl MemoryModels for Models {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Content>> {
+		outside.exclusive(async || {}).await;
 		let mut content = units[0].content.clone();
 		content.kind = kind;
 		content.mental_model = mental_model.cloned();
@@ -300,11 +373,13 @@ impl MemoryModels for Models {
 	}
 	async fn rerank(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		_: &str,
 		units: &[Unit],
 		allowance: Allowance,
 	) -> Result<Produced<Vec<(Uuid, f64)>>> {
+		outside.exclusive(async || {}).await;
 		let uses_model = self.reranker_uses_model(model)?;
 		assert_eq!(allowance.calls > 0, uses_model);
 		Ok(Produced {
@@ -317,12 +392,14 @@ impl MemoryModels for Models {
 	}
 	async fn reflect(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &str,
 		context: &[Unit],
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<ReflectStep>> {
+		outside.exclusive(async || {}).await;
 		Ok(Produced {
 			output: if let Some(query) = &self.followup {
 				ReflectStep::Recall {
@@ -344,6 +421,22 @@ impl MemoryModels for Models {
 					},
 				}
 			},
+			usage: Usage {
+				tokens: 1,
+				cost_micros: 1,
+			},
+		})
+	}
+	async fn embed(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_: &EntityRef,
+		_: &str,
+		_: Allowance,
+	) -> Result<Produced<Vec<f32>>> {
+		outside.exclusive(async || {}).await;
+		Ok(Produced {
+			output: vec![1.0, 0.0],
 			usage: Usage {
 				tokens: 1,
 				cost_micros: 1,
@@ -389,17 +482,20 @@ async fn local_rrf_leaves_calls_for_embedding_and_reflection() {
 				semantic_forbidden: false,
 				inclusive_reads: 0,
 			};
-			let result = if reflection {
-				engine
-					.reflect(&mut scope, &unit().bank, &query(4096))
-					.await
-					.map(|_| ())
-			} else {
-				engine
-					.recall(&mut scope, &unit().bank, &query(4096))
-					.await
-					.map(|_| ())
-			};
+			let result = with_phases(&mut scope, async |outside, phases| {
+				if reflection {
+					engine
+						.reflect(outside, phases, &unit().bank, &query(4096))
+						.await
+						.map(|_| ())
+				} else {
+					engine
+						.recall(outside, phases, &unit().bank, &query(4096))
+						.await
+						.map(|_| ())
+				}
+			})
+			.await;
 			assert_eq!(
 				result.is_ok(),
 				local,
@@ -431,7 +527,7 @@ async fn a_local_reranker_cannot_report_unreserved_model_usage() {
 		inclusive_reads: 0,
 	};
 	assert!(
-		matches!(engine.recall(&mut scope, &unit().bank, &query(4096)).await,
+		matches!(with_phases(&mut scope, async |outside, phases| engine.recall(outside, phases, &unit().bank, &query(4096)).await).await,
 		Err(Error::Invalid(message)) if message == "local reranker reported model usage")
 	);
 	assert!(!scope.delivered);
@@ -463,21 +559,34 @@ async fn semantic_consolidation_shares_its_synthesis_budget_and_rechecks_sources
 		semantic_forbidden: false,
 		inclusive_reads: 0,
 	};
-	let result = engine
-		.consolidate(&mut scope, &trigger, &snapshot)
-		.await
-		.unwrap();
+	let result = with_phases(&mut scope, async |outside, phases| {
+		engine
+			.consolidate(outside, phases, &trigger, &snapshot)
+			.await
+	})
+	.await
+	.unwrap();
 	assert_eq!(result.units, snapshot);
 	assert_eq!(result.allowance.calls, 1);
 	scope.stale = true;
 	assert!(matches!(
-		engine.consolidate(&mut scope, &trigger, &snapshot).await,
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.consolidate(outside, phases, &trigger, &snapshot)
+				.await
+		})
+		.await,
 		Err(Error::Conflict(_))
 	));
 	scope.stale = false;
 	scope.foreign = true;
 	assert!(matches!(
-		engine.consolidate(&mut scope, &trigger, &snapshot).await,
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.consolidate(outside, phases, &trigger, &snapshot)
+				.await
+		})
+		.await,
 		Err(Error::Invalid(_))
 	));
 	scope.foreign = false;
@@ -490,10 +599,13 @@ async fn semantic_consolidation_shares_its_synthesis_budget_and_rechecks_sources
 		..engine
 	};
 	assert!(
-		unsafe_engine
-			.consolidate(&mut scope, &trigger, &snapshot)
-			.await
-			.is_err()
+		with_phases(&mut scope, async |outside, phases| {
+			unsafe_engine
+				.consolidate(outside, phases, &trigger, &snapshot)
+				.await
+		})
+		.await
+		.is_err()
 	);
 	p.bounds.max_model_calls = 2;
 	let exhausted = Engine {
@@ -502,7 +614,12 @@ async fn semantic_consolidation_shares_its_synthesis_budget_and_rechecks_sources
 		models: &models,
 	};
 	assert!(matches!(
-		exhausted.consolidate(&mut scope, &trigger, &snapshot).await,
+		with_phases(&mut scope, async |outside, phases| {
+			exhausted
+				.consolidate(outside, phases, &trigger, &snapshot)
+				.await
+		})
+		.await,
 		Err(Error::Invalid(_))
 	));
 }
@@ -527,19 +644,25 @@ async fn recall_refuses_foreign_candidates_and_stale_delivery() {
 		inclusive_reads: 0,
 	};
 	assert!(
-		engine
-			.recall(&mut scope, &unit().bank, &query(4096))
-			.await
-			.is_err()
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.is_err()
 	);
 	assert!(!scope.delivered);
 	scope.foreign = false;
 	scope.stale = true;
 	assert!(
-		engine
-			.recall(&mut scope, &unit().bank, &query(4096))
-			.await
-			.is_err()
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.is_err()
 	);
 	assert!(!scope.delivered);
 }
@@ -564,17 +687,28 @@ async fn recall_counts_the_complete_envelope_and_distinguishes_no_space() {
 		inclusive_reads: 0,
 	};
 	assert_eq!(
-		engine
-			.recall(&mut scope, &unit().bank, &query(unit().content.text.len()))
-			.await
-			.unwrap(),
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(
+					outside,
+					phases,
+					&unit().bank,
+					&query(unit().content.text.len()),
+				)
+				.await
+		})
+		.await
+		.unwrap(),
 		Recall::NoSpace
 	);
 	assert!(matches!(
-		engine
-			.recall(&mut scope, &unit().bank, &query(4096))
-			.await
-			.unwrap(),
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.unwrap(),
 		Recall::Ready { .. }
 	));
 }
@@ -600,10 +734,13 @@ async fn recall_without_embedding_uses_keyword_without_calling_semantic_search()
 		inclusive_reads: 0,
 	};
 	assert!(matches!(
-		engine
-			.recall(&mut scope, &unit().bank, &query(4096))
-			.await
-			.unwrap(),
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.unwrap(),
 		Recall::Ready { .. }
 	));
 	assert!(scope.delivered);
@@ -648,9 +785,12 @@ async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_sam
 		.unwrap()
 		.expect("the source selector matches the fact");
 	assert!(matches!(
-		engine
-			.query_sources(&mut scope, &initial.bank, semantic_candidates)
-			.await,
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.query_sources(outside, phases, &initial.bank, semantic_candidates)
+				.await
+		})
+		.await,
 		Err(Error::SemanticUnavailable),
 	));
 	assert!(!scope.delivered);
@@ -660,10 +800,13 @@ async fn explicit_semantic_search_needs_an_index_while_lookup_can_return_the_sam
 		.await
 		.unwrap()
 		.expect("the source selector matches the same fact");
-	let lookup = engine
-		.query_sources(&mut scope, &initial.bank, lookup_candidates)
-		.await
-		.unwrap();
+	let lookup = with_phases(&mut scope, async |outside, phases| {
+		engine
+			.query_sources(outside, phases, &initial.bank, lookup_candidates)
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(
 		matches!(lookup, Recall::Ready { units } if units.iter().any(|unit| unit.id == initial.id))
 	);
@@ -699,10 +842,13 @@ async fn reflection_rejects_invented_citations() {
 		inclusive_reads: 0,
 	};
 	assert!(
-		engine
-			.reflect(&mut scope, &unit().bank, &query(4096))
-			.await
-			.is_err()
+		with_phases(&mut scope, async |outside, phases| {
+			engine
+				.reflect(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.is_err()
 	);
 }
 
@@ -740,14 +886,18 @@ async fn maintenance_cannot_claim_verification_from_synthesis() {
 			semantic_forbidden: false,
 			inclusive_reads: 0,
 		};
-		let result = engine
-			.maintain(
-				&mut scope,
-				&mutation,
-				Kind::Observation,
-				std::slice::from_ref(&source),
-			)
-			.await;
+		let result = with_phases(&mut scope, async |outside, phases| {
+			engine
+				.maintain(
+					outside,
+					phases,
+					&mutation,
+					Kind::Observation,
+					std::slice::from_ref(&source),
+				)
+				.await
+		})
+		.await;
 		if invented {
 			assert!(
 				matches!(
@@ -786,7 +936,7 @@ async fn reflection_followup_cannot_expand_the_callers_context_budget() {
 		inclusive_reads: 0,
 	};
 	assert!(
-		matches!(engine.reflect(&mut scope, &unit().bank, &query(1024)).await,
+		matches!(with_phases(&mut scope, async |outside, phases| engine.reflect(outside, phases, &unit().bank, &query(1024)).await).await,
 		Err(Error::Invalid(message)) if message == "reflection context budget exhausted")
 	);
 }
@@ -823,11 +973,13 @@ async fn model_reranker_ties_follow_retention_and_disabled_decay_keeps_id_order(
 			semantic_forbidden: false,
 			inclusive_reads: 0,
 		};
-		let Recall::Ready { units } = engine
-			.recall(&mut scope, &unit().bank, &query(4096))
-			.await
-			.unwrap()
-		else {
+		let Recall::Ready { units } = with_phases(&mut scope, async |outside, phases| {
+			engine
+				.recall(outside, phases, &unit().bank, &query(4096))
+				.await
+		})
+		.await
+		.unwrap() else {
 			panic!("ready");
 		};
 		assert_eq!(
@@ -862,10 +1014,13 @@ async fn inclusive_recall_uses_one_atomic_snapshot_instead_of_two_retention_read
 		foreign: false,
 		delivered: false,
 	};
-	let result = engine
-		.recall_including_dormant(&mut scope, &unit().bank, &query(4096))
-		.await
-		.unwrap();
+	let result = with_phases(&mut scope, async |outside, phases| {
+		engine
+			.recall_including_dormant(outside, phases, &unit().bank, &query(4096))
+			.await
+	})
+	.await
+	.unwrap();
 	assert!(matches!(result, Recall::Ready { .. }));
 	assert_eq!(scope.inclusive_reads, 1);
 	assert!(scope.delivered);
@@ -926,22 +1081,27 @@ impl MemoryScope for DiverseScope {
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
 		Err(Error::Forbidden)
 	}
-	async fn semantic(
+	async fn prepare_semantic(
 		&mut self,
 		_: &Bank,
 		_: &EntityRef,
-		_: &str,
 		allowed: &[Uuid],
-		_: usize,
-		_: Allowance,
-	) -> Result<Produced<Vec<Uuid>>> {
-		Ok(Produced {
-			output: allowed.to_vec(),
-			usage: Usage {
-				tokens: 1,
-				cost_micros: 1,
-			},
+	) -> Result<PreparedSemantic> {
+		Ok(PreparedSemantic {
+			index_revision: 1,
+			points: allowed.to_vec(),
+			point_to_unit: allowed.iter().map(|id| (*id, *id)).collect(),
+			thread_index_embedding: None,
 		})
+	}
+	async fn query_semantic(
+		&mut self,
+		_: &Bank,
+		prepared: &PreparedSemantic,
+		_: &[f32],
+		_: usize,
+	) -> Result<Vec<Uuid>> {
+		Ok(prepared.points.clone())
 	}
 	async fn keyword(
 		&mut self,
@@ -973,16 +1133,19 @@ impl MemoryModels for ScoredModels {
 	}
 	async fn consolidate(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &[Unit],
 		_: &[Unit],
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Vec<Evidence>>> {
+		outside.exclusive(async || {}).await;
 		Err(Error::Forbidden)
 	}
 	async fn extract(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &str,
 		_: &[Evidence],
@@ -990,10 +1153,12 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
+		outside.exclusive(async || {}).await;
 		Err(Error::Forbidden)
 	}
 	async fn derive(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: Kind,
 		_: Option<&MentalModel>,
@@ -1001,15 +1166,18 @@ impl MemoryModels for ScoredModels {
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<Content>> {
+		outside.exclusive(async || {}).await;
 		Err(Error::Forbidden)
 	}
 	async fn rerank(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &str,
 		units: &[Unit],
 		_: Allowance,
 	) -> Result<Produced<Vec<(Uuid, f64)>>> {
+		outside.exclusive(async || {}).await;
 		Ok(Produced {
 			output: units.iter().map(|u| (u.id, self.0[&u.id])).collect(),
 			usage: Usage {
@@ -1020,13 +1188,31 @@ impl MemoryModels for ScoredModels {
 	}
 	async fn reflect(
 		&self,
+		outside: &mut crate::OutsideTx,
 		_: &EntityRef,
 		_: &str,
 		_: &[Unit],
 		_: &Bounds,
 		_: Allowance,
 	) -> Result<Produced<ReflectStep>> {
+		outside.exclusive(async || {}).await;
 		Err(Error::Forbidden)
+	}
+	async fn embed(
+		&self,
+		outside: &mut crate::OutsideTx,
+		_: &EntityRef,
+		_: &str,
+		_: Allowance,
+	) -> Result<Produced<Vec<f32>>> {
+		outside.exclusive(async || {}).await;
+		Ok(Produced {
+			output: vec![1.0, 0.0],
+			usage: Usage {
+				tokens: 1,
+				cost_micros: 1,
+			},
+		})
 	}
 	async fn tokens(&self, _: &EntityRef, envelope: &str) -> Result<usize> {
 		Ok(if self.1 {
@@ -1074,11 +1260,11 @@ async fn recall_without_embedding_follows_links_from_temporal_hits() {
 	};
 	let mut request = query(4096);
 	request.time = Some(window);
-	let Recall::Ready { units } = engine
-		.recall(&mut scope, &unit().bank, &request)
-		.await
-		.unwrap()
-	else {
+	let Recall::Ready { units } = with_phases(&mut scope, async |outside, phases| {
+		engine.recall(outside, phases, &unit().bank, &request).await
+	})
+	.await
+	.unwrap() else {
 		panic!("expected temporal and linked Units")
 	};
 	let ids: BTreeSet<_> = units.iter().map(|unit| unit.id).collect();
@@ -1129,10 +1315,13 @@ async fn recalled_priced(
 		vector_reads: 0,
 		delivered: vec![],
 	};
-	let result = engine
-		.recall(&mut scope, &unit().bank, &query(tokens))
-		.await
-		.unwrap();
+	let result = with_phases(&mut scope, async |outside, phases| {
+		engine
+			.recall(outside, phases, &unit().bank, &query(tokens))
+			.await
+	})
+	.await
+	.unwrap();
 	let Recall::Ready { units } = result else {
 		panic!("expected delivered units, got {result:?}");
 	};

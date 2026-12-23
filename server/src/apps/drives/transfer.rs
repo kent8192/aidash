@@ -25,9 +25,8 @@ pub struct UploadSpec {
 
 /// Publishes the upload's bytes at `spec.path` without copying them: the Drive
 /// entry names the verified blob. Publishing the same upload again answers
-/// with the Drive's current state and changes nothing.
+/// with its original publication after checking the same input and current grant.
 pub(super) async fn publish(
-	store: &Store,
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -37,8 +36,25 @@ pub(super) async fn publish(
 	if !grant.authority().writes(&spec.path) {
 		return Err(Error::Forbidden);
 	}
-	let file = crate::apps::uploads::service::uploaded(store, access, spec.upload_id).await?;
+	let file = crate::apps::uploads::service::uploaded_row(access, spec.upload_id).await?;
 	let path = spec.path;
+	let claim = json!({
+		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index
+	});
+	if let Some(previous) = file.claim {
+		let unconfirmed = || Error::Conflict("DRIVE_PUBLICATION_UNCONFIRMED".into());
+		if previous != claim {
+			// Older claims did not bind the base or indexing choice. Do not
+			// infer either from a later manifest, or trust a partial match.
+			if previous == json!({"drive_id": drive.id, "path": path}) {
+				return Err(unconfirmed());
+			}
+			return Err(Error::Conflict("UPLOAD_CLAIMED".into()));
+		}
+		return db::publication_receipt(access.tx.as_mut(), drive, &grant.tenant, spec.upload_id)
+			.await?
+			.ok_or_else(unconfirmed);
+	}
 	let base = PublishBase::Paths(BTreeMap::from([(path.clone(), spec.base_version)]));
 	let provenance = Provenance {
 		author: &grant.person,
@@ -46,22 +62,8 @@ pub(super) async fn publish(
 		task_id: None,
 		run_id: None,
 		operation_id: Some(spec.upload_id),
+		sources: None,
 	};
-	let claim = json!({"drive_id": drive.id, "path": path});
-	if let Some(previous) = file.claim {
-		if previous != claim {
-			return Err(Error::Conflict("UPLOAD_CLAIMED".into()));
-		}
-		return db::publish(
-			access.tx.as_mut(),
-			drive,
-			grant,
-			&base,
-			Vec::new(),
-			provenance,
-		)
-		.await;
-	}
 	let media_type = if file.media_type == "application/octet-stream" {
 		mime_guess::from_path(&path)
 			.first_or_octet_stream()
@@ -76,14 +78,22 @@ pub(super) async fn publish(
 		media_type,
 		index: spec.index,
 	}];
-	let result = db::publish(access.tx.as_mut(), drive, grant, &base, changes, provenance).await?;
+	let result = db::publish(
+		access.tx.native_mut(),
+		drive,
+		grant,
+		&base,
+		changes,
+		provenance,
+	)
+	.await?;
 	if let Publication::Published { .. } = &result {
 		crate::apps::uploads::service::claim(access, spec.upload_id, &claim).await?;
 	}
 	Ok(result)
 }
 
-pub(super) async fn open(
+pub(crate) async fn open(
 	store: &Store,
 	grant: &Grant,
 	entry: &db::Entry,
@@ -104,7 +114,7 @@ pub(super) async fn open(
 }
 
 /// An HTTP single range, normalized to the BlobStore's exclusive end.
-pub(super) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
+pub(crate) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
 	let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
 	if start.is_empty() {
 		let suffix = end.parse::<u64>().ok()?;

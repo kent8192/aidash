@@ -1,6 +1,17 @@
 //! Receiver material is pinned and read under the live authority of a Remote Grant.
 use super::*;
 use aidash_domain::federation::tool_lists::DEFAULT_TOOLS;
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+
+/// `columns` of the rows in `table` that name one record.
+fn rows_naming(table: &str, columns: &[&str], kind: &str, id: Uuid) -> String {
+	Query::select()
+		.columns(columns.iter().map(|column| Alias::new(*column)))
+		.from(Alias::new(table))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+		.and_where(Expr::col("resource_id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder)
+}
 
 fn registration_path(peer: &Federation) -> String {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -62,17 +73,21 @@ async fn approve(p: &Pair, reference: &EntityRef, revision: i64, enabled: bool) 
 	let authorization = aidash_server::authorization::Authorization {
 		pool: p.b.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			reference,
-			revision,
-			enabled,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				reference,
+				revision,
+				enabled,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 }
 
 async fn register_source(p: &Pair, id: &str, source: &Value) -> EntityRef {
@@ -180,8 +195,8 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 		if let Some(found) = result(&run, round) {
 			return found;
 		}
-		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
-		assert!(!run.phase().is_terminal(), "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+		assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 		p.step().await;
 	}
 	panic!("tool result not recorded: {:?}", p.run().await);
@@ -484,21 +499,52 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(status, 409, "{stale}");
 	// Each side's resume must respect a pause imposed by a person or a Safety Stop.
 	for source in ["tenant", "deployment_administrator"] {
-		sqlx::query("UPDATE task_executions SET control_source = $1 WHERE id = $2")
-			.bind(source)
-			.bind(p.admission)
-			.execute(p.b.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				p.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control_source"), source)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(p.admission)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
 		assert_eq!(status, 409, "{source}: {refused}");
 		assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	}
-	sqlx::query("UPDATE task_executions SET control_source = 'system' WHERE id = $1")
-		.bind(p.admission)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control_source"), "system")
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(p.admission)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let policy = if home {
 		&p.source_policy
@@ -585,7 +631,7 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 		p.step().await;
 	}
 	let run = p.run().await;
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store
@@ -601,9 +647,12 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 }
 
 #[rstest::rstest]
+#[case::person_only(false)]
+#[case::receiving_card(true)]
 #[tokio::test]
 async fn the_home_checks_its_request_before_staging_a_message_without_a_delegating_area(
 	#[future(awt)] scoped_pair: Pair,
+	#[case] receiving_card: bool,
 ) {
 	let p = scoped_pair;
 	let bytes = b"message attachment";
@@ -662,6 +711,34 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	.await;
 	assert_eq!(status, 200, "{chunked}");
 
+	// Only the Home's receiving Card can name a local recipient. The
+	// executing peer's admission is never a substitute for that Run.
+	let home = p.a.store.pool.fixture_driver();
+	let recipient = receiving_card.then(Uuid::new_v4);
+	if let Some(run) = recipient {
+		let thread =
+			p.a.store
+				.task(&TEST_FIXTURE, p.task)
+				.await
+				.unwrap()
+				.thread_id;
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open.clone()).await;
@@ -675,6 +752,49 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, committed);
+	let receipt = &committed["receipt"];
+	let message: Uuid = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+	let attachment: Uuid =
+		serde_json::from_value(receipt["files"][0]["attachment_id"].clone()).unwrap();
+	for (kind, id) in [("message", message), ("attachment", attachment)] {
+		let outputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_remote_outputs",
+			&["grant_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(outputs, vec![p.grant]);
+		let addressed: Vec<(String, Uuid)> = sqlx::query_as(&rows_naming(
+			"authorization_publications",
+			&["audience_scope", "audience_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(
+			addressed,
+			recipient
+				.map(|run| ("run".to_string(), run))
+				.into_iter()
+				.collect::<Vec<_>>(),
+			"{kind} must not be replayed to future Thread members"
+		);
+		let inputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_run_inputs",
+			&["run_id"],
+			kind,
+			id,
+		))
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(inputs, recipient.into_iter().collect::<Vec<_>>(), "{kind}");
+	}
 	let (status, late) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, chunk).await;
 	assert_eq!(status, 409, "{late}");

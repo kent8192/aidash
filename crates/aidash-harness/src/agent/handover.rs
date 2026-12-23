@@ -19,12 +19,10 @@ pub(super) fn is_handover(kind: &str) -> bool {
 /// When the wait of the request a `browser_handover` call just raised ends, as its result
 /// announces. `None` for any other tool result: only the handover tool names its kind.
 pub(super) fn answer_by(output: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-	if output.get("kind").and_then(Value::as_str) != Some(HANDOVER_REQUEST_KIND) {
-		return None;
-	}
-	chrono::DateTime::parse_from_rfc3339(output.get("handover_answer_by")?.as_str()?)
-		.ok()
-		.map(|at| at.with_timezone(&chrono::Utc))
+	use serde::Deserialize;
+	aidash_domain::browser::HandoverReceipt::deserialize(output)
+		.ok()?
+		.answer_by()
 }
 
 /// The wait ran out: the person did not finish. An answer that came first wins.

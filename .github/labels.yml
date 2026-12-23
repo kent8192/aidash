@@ -18,6 +18,10 @@
   color: "d876e3"
   description: "Further information is requested"
 
+- name: research
+  color: "5319e7"
+  description: "Research, paper analysis, or design exploration before implementation"
+
 # Supplementary Labels
 - name: breaking-change
   color: "D93F0B"

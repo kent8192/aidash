@@ -9,24 +9,22 @@ use aidash_application::{
 	usage::PodTime,
 };
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-	instance: Uuid,
-	receipts: Vec<AllocationReceipt>,
-	next_after: String,
-	pending_evidence: u64,
-}
+use aidash_application::ports::capabilities::execution_pod::control::ReceiptPage as Page;
 #[async_trait]
 impl PodUsageRepository for Repository<'_> {
-	async fn pending_allocations(&self, after: Option<Uuid>) -> Result<AllocationPage> {
-		let health = self.runner_request("GET", "/v1/health", None).await?;
+	async fn pending_allocations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Option<Uuid>,
+	) -> Result<AllocationPage> {
+		let health = self
+			.runner_request(outside, "GET", "/v1/health", None)
+			.await?;
 		let page = self
 			.runner_request(
+				outside,
 				"GET",
 				&format!(
 					"/v1/allocations/receipts?limit=16&after={}",
@@ -71,16 +69,20 @@ impl PodUsageRepository for Repository<'_> {
 	async fn deliver_allocation(&self, event: PodTime) -> Result<()> {
 		self.store.usage.pod_time(event).await
 	}
-	async fn acknowledge_allocation(&self, receipt: &AllocationReceipt) -> Result<()> {
+	async fn acknowledge_allocation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		receipt: &AllocationReceipt,
+	) -> Result<()> {
 		let ack = self
 			.runner_request(
+				outside,
 				"POST",
 				&format!("/v1/allocations/{}/ack", receipt.allocation_id),
-				Some(json!({"instance":receipt.runner_instance, "digest":receipt.digest})),
+				Some(aidash_application::ports::capabilities::runner::allocation_ack(receipt)),
 			)
 			.await?;
-		if ack
-			!= json!({"allocation_id":receipt.allocation_id,"instance":receipt.runner_instance,"digest":receipt.digest,"acknowledged":true})
+		if !aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &ack)
 		{
 			return Err(Error::upstream(
 				aidash_application::upstream::Service::Runner,
@@ -90,4 +92,52 @@ impl PodUsageRepository for Repository<'_> {
 		}
 		Ok(())
 	}
+}
+
+#[test]
+fn runner_response_fixture() {
+	let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../runner/fixtures/runner-responses.json"
+	)))
+	.unwrap();
+	let case = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["scenario"] == "allocation_receipts")
+		.unwrap();
+	let reply: Page = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
+	assert_eq!(reply.receipts[0].runner_instance, reply.instance);
+	assert_eq!(reply.pending_evidence, 0);
+	// The Python handler's acknowledgement passes the production check, and a
+	// later listing no longer carries the receipt (ADR 0237).
+	let receipt = &reply.receipts[0];
+	let ack = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["scenario"] == "allocation_ack")
+		.unwrap();
+	let ack: serde_json::Value = serde_json::from_str(ack["wire"].as_str().unwrap()).unwrap();
+	assert!(
+		aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &ack)
+	);
+	let mut stale = ack.clone();
+	stale["digest"] = serde_json::json!("0".repeat(64));
+	assert!(
+		!aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &stale)
+	);
+	let relisted: Page = serde_json::from_str(
+		cases
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|v| v["scenario"] == "allocation_receipts_after_ack")
+			.unwrap()["wire"]
+			.as_str()
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(relisted.receipts.is_empty());
 }
