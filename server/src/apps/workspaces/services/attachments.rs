@@ -325,7 +325,7 @@ pub(crate) async fn from_upload(
 	use aidash_application::threads::channels::replayed;
 	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let owner = source.as_deref_mut().unwrap_or_else(|| lease.access_mut());
-	let mut file = uploads::uploaded_row(owner, input.upload_id).await?;
+	let mut file = uploads::uploaded(owner, input.upload_id).await?;
 	let claim = serde_json::json!({"thread_id": thread});
 	let principal = lease.principal();
 	if let Some(previous) = &file.claim {

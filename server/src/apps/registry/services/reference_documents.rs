@@ -103,7 +103,7 @@ impl Uploads {
 	) -> Result<BTreeMap<usize, Uuid>> {
 		let mut objects = BTreeMap::new();
 		for (index, upload, original) in &self.0 {
-			let file = uploads::uploaded_row(access, *upload).await?;
+			let file = uploads::uploaded(access, *upload).await?;
 			let object = match &file.claim {
 				Some(claim) if claimed(claim).as_ref() == Some(original) => {
 					let tenant = access.identity.tenant.clone();
@@ -168,7 +168,7 @@ pub(crate) async fn resolve(
 			));
 		}
 		let file = Access::scoped(outside, store, identity, async |access| {
-			uploads::uploaded_row(access, upload).await
+			uploads::uploaded(access, upload).await
 		})
 		.await?;
 		let original = match &file.claim {
