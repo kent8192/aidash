@@ -58,6 +58,8 @@ fn boundary_failure_codes_stay_distinct_and_collapse_authority_outwardly() {
 		BoundaryFailure::Budget(BudgetFailureCode::PlanAllowanceExhausted),
 		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
 		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible),
+		BoundaryFailure::Context(ContextFailureCode::RetryExhausted),
+		BoundaryFailure::Context(ContextFailureCode::WindowExhausted),
 		BoundaryFailure::Context(ContextFailureCode::TranscriptUnavailable),
 		BoundaryFailure::Database(DatabaseFailureCode::Unavailable),
 		BoundaryFailure::Database(DatabaseFailureCode::SerializationConflict),

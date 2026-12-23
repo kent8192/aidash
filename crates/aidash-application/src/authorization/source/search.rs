@@ -75,7 +75,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		&reading.description.semantic,
 	)
 	.await?;
-	let receipt = match claim(repository, outside, &operation, &reading.candidate_digest).await? {
+	let receipt = match Box::pin(claim(repository, outside, node, &operation, &reading)).await? {
 		Claim::Ready { receipt, .. } => *receipt,
 		Claim::Attempt(attempt) => {
 			let mut preparing = None;
@@ -177,11 +177,7 @@ where
 	let search = access
 		.prepare_search(task.thread_id, &input, &agent)
 		.await?;
-	let ordinary_digest = search.candidate_digest();
-	let candidate_digest = match access.native_stamp(&description.semantic).await? {
-		Some(native) => digest(&json!({"thread":ordinary_digest,"memory":native})),
-		None => ordinary_digest,
-	};
+	let candidate_digest = candidate_digest(access, &search, &description.semantic).await?;
 	Ok(Reading {
 		description,
 		task,
@@ -193,6 +189,19 @@ where
 		candidate_digest,
 		query_truncated: query_truncated || authorized.truncated,
 		max_tokens,
+	})
+}
+
+/// The identity of everything a receipt answers from, native memory included.
+async fn candidate_digest<S: SemanticSearchScope>(
+	access: &mut S,
+	search: &PreparedSearch,
+	semantic: &Binding,
+) -> Result<String> {
+	let ordinary = search.candidate_digest();
+	Ok(match access.native_stamp(semantic).await? {
+		Some(native) => digest(&json!({"thread":ordinary,"memory":native})),
+		None => ordinary,
 	})
 }
 
@@ -238,20 +247,49 @@ async fn recheck<S: SemanticSearchScope>(
 	Ok(current)
 }
 
-/// A cached receipt is `Ready` only while it names the current candidates.
+/// Check in a lease of its own that `reading` still names the current candidates.
+/// Only then may it replace a receipt, or be saved as an empty answer.
+async fn confirm<R: SemanticSearchRepository + ?Sized>(
+	repository: &R,
+	outside: &mut OutsideTx,
+	node: &str,
+	operation: &Operation,
+	reading: &Reading,
+) -> Result<()> {
+	let (mut access, _) = repository
+		.description(outside, node, operation.grant_id)
+		.await?;
+	let confirmed = async {
+		let current = recheck(&mut access, operation, reading).await?;
+		let semantic = &reading.description.semantic;
+		if candidate_digest(&mut access, &current, semantic).await? != reading.candidate_digest {
+			return Err(Error::RemoteSemantic(Failure::Unavailable));
+		}
+		Ok(())
+	}
+	.await;
+	access.finish_phase(confirmed).await
+}
+
+/// A cached receipt is `Ready` only while it names the current candidates. An
+/// older reading never expires a receipt that a newer one stored.
 async fn claim<R: SemanticSearchRepository + ?Sized>(
 	repository: &R,
 	outside: &mut OutsideTx,
+	node: &str,
 	operation: &Operation,
-	candidate_digest: &str,
+	reading: &Reading,
 ) -> Result<Claim> {
 	let mut expired = false;
 	loop {
 		match journal::claim(repository.journal(), outside, operation.id).await? {
-			Claim::Ready { receipt, fence } if receipt.candidate_digest != candidate_digest => {
+			Claim::Ready { receipt, fence }
+				if receipt.candidate_digest != reading.candidate_digest =>
+			{
 				if expired {
 					return Err(Error::RemoteSemantic(Failure::Pending));
 				}
+				confirm(repository, outside, node, operation, reading).await?;
 				repository
 					.journal()
 					.expire_cached(operation.id, fence)
@@ -275,6 +313,7 @@ async fn answer<R: SemanticSearchRepository + ?Sized>(
 	preparing: &mut Option<Input>,
 ) -> Result<Receipt> {
 	let result = if reading.search.allowed.is_empty() {
+		confirm(repository, outside, node, operation, &reading).await?;
 		reading.search.result
 	} else {
 		retrieve(
