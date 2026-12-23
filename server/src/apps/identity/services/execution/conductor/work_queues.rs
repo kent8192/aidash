@@ -1292,8 +1292,8 @@ pub(crate) fn holds_external_item_request(runtime: &teams::Runtime, who: &str) -
 fn group_pass_notices_by_queue(
 	state: &Saved,
 	notices: &[Notice],
-) -> BTreeMap<String, (BTreeSet<String>, Vec<String>)> {
-	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+) -> BTreeMap<String, (BTreeSet<String>, Vec<NoticeText>)> {
+	let mut by_queue: BTreeMap<String, (BTreeSet<String>, Vec<NoticeText>)> = BTreeMap::new();
 	for notice in notices {
 		let Some(holder) = notice.recipient.as_deref() else {
 			continue;
@@ -3906,6 +3906,7 @@ async fn missing_result(
 			.and_then(|q| q.state.items.get(&parent))
 			.is_some_and(|rec| rec.awaiting_correction && !rec.status.is_terminal())
 	{
+		let failure = format!("Work Queue {queue:?} item {item:?} produced no result: {reason}");
 		Box::pin(fail_item_in_tx(
 			store,
 			tx,
@@ -3913,7 +3914,7 @@ async fn missing_result(
 			root_thread_id,
 			&origin,
 			&parent,
-			&msg,
+			&failure,
 			false,
 		))
 		.await?;

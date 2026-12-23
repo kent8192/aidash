@@ -11,7 +11,7 @@ use aidash_domain::agent_result::{NoticeText, TeamNotice};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
-	conductor_request::{ItemScope, JournalLink, OpenRequest},
+	conductor_request::{ConductorRequestKind, ItemScope, JournalLink, OpenRequest},
 	topology::{journal::Route, work_queue::execution::ItemSource},
 	wait::{TeamActionOutcome, ToolOutcome},
 };

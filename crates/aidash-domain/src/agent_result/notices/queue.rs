@@ -92,7 +92,7 @@ pub enum QueueNotice {
 	JudgmentOutcomeUnknown {
 		queue: String,
 		item: String,
-		generation: i64,
+		generation: u64,
 		attempt: String,
 	},
 	TaintHold {

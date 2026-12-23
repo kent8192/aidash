@@ -4,6 +4,7 @@ use crate::apps::execution::{
 	repositories::task_pods::publication::fixtures, test_database::DatabaseFuture,
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::Notify as _;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
 
@@ -935,7 +936,7 @@ async fn an_unfolded_child_holds_back_the_results_that_completed_after_it(
 	assert!(
 		notices
 			.iter()
-			.any(|notice| notice.contains(&slow.to_string())),
+			.any(|notice| notice.notice().render().contains(&slow.to_string())),
 		"{notices:?}"
 	);
 	assert!(f.layer(first).await.is_none(), "taken in");

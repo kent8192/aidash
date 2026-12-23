@@ -1971,11 +1971,9 @@ async fn snapshot_of(
 						captured_ancestor(source_layer, space_ancestor),
 						work,
 						Some(inherited),
-						announce.then(|| {
-							format!(
-								"This item starts from a snapshot of Task {source}'s Task Layer."
-							)
-						}),
+						announce
+							.then(|| retried(RetryBase::SourceSnapshot { from: source }))
+							.flatten(),
 					)));
 				}
 				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
@@ -2007,9 +2005,7 @@ async fn snapshot_of(
 				SpaceAncestor::of(&layer),
 				version,
 				inherited,
-				Some(format!(
-					"This Task starts from the saved tree of Task {source}, whose Task Layer volume was released."
-				)),
+				retried(RetryBase::SourceReleasedTree { from: source }),
 			)));
 		}
 	}

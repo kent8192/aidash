@@ -626,7 +626,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 			delivery: Some(Box::new(journal::PendingNode::Notice {
 				seat: "remote".into(),
 				target,
-				content: "Review".into(),
+				content: vec![aidash_domain::agent_result::NoticeText::agent("Review")],
 			})),
 		},
 		Change::QueuesClosed {

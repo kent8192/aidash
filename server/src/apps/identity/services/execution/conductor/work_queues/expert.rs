@@ -27,7 +27,7 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
-use aidash_domain::agent_result::{NoticeText, Notify, QueueNotice, render_texts};
+use aidash_domain::agent_result::{NoticeText, QueueNotice};
 use aidash_domain::run_input::{
 	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
 	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
@@ -1725,6 +1725,7 @@ mod tests {
 	use super::super::ItemPhase;
 	use super::super::{ItemParticipant, WorkQueueRuntime};
 	use super::*;
+	use aidash_domain::agent_result::{Notify as _, render_texts};
 	use aidash_domain::run_input::RunInput as DomainRunInput;
 	use aidash_domain::topology::{
 		team::QueuedSlot,

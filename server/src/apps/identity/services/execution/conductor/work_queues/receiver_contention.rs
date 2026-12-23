@@ -222,9 +222,16 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 	let notice = format!("{TEAM_NOTICE_PREFIX}{creator}:wq:pages:1");
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	timeout(Duration::from_secs(5), async {
-		notify_run_caused(&store, &mut tx, creator, "ready", notice.clone(), None)
-			.await
-			.unwrap();
+		notify_run_caused(
+			&store,
+			&mut tx,
+			creator,
+			&[aidash_domain::agent_result::NoticeText::agent("ready")],
+			notice.clone(),
+			None,
+		)
+		.await
+		.unwrap();
 		store
 			.accept_member_message_in(&mut *tx, creator, &member, "Reviewed.", "result-1", 1 << 20)
 			.await

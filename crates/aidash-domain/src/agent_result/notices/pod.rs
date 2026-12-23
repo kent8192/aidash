@@ -96,6 +96,14 @@ pub enum RetryBase {
 	SourceWithoutLayer {
 		from: Uuid,
 	},
+	/// A Work Queue item copies the Layer of the Task it came from.
+	SourceSnapshot {
+		from: Uuid,
+	},
+	/// The Task this one starts from released its volume and kept the tree.
+	SourceReleasedTree {
+		from: Uuid,
+	},
 }
 
 impl Notify for PodNotice {
@@ -232,6 +240,14 @@ impl Notify for PodNotice {
 					),
 					RetryBase::Unreadable => statement!(
 						"The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base."
+					),
+					RetryBase::SourceSnapshot { from } => statement!(
+						"This item starts from a snapshot of Task {from}'s Task Layer.",
+						from = *from
+					),
+					RetryBase::SourceReleasedTree { from } => statement!(
+						"This Task starts from the saved tree of Task {from}, whose Task Layer volume was released.",
+						from = *from
 					),
 					RetryBase::SourceWithoutLayer { from } => statement!(
 						"The Task {from} this Task starts from has no Task Layer, so it starts from the Space Base.",

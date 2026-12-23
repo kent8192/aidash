@@ -5,7 +5,7 @@
 //! decisions: save it again, or discard it. Nothing deletes it on a timer.
 use super::*;
 use crate::authorization::access::Access;
-use aidash_domain::agent_result::{Notify, PodNotice};
+use aidash_domain::agent_result::PodNotice;
 
 /// What a Task Layer read answers once a person discarded the Layer.
 pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> PodNotice {
@@ -116,6 +116,7 @@ pub(crate) async fn save_again(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::Notify as _;
 
 	#[test]
 	fn a_read_of_a_discarded_layer_names_who_and_when() {

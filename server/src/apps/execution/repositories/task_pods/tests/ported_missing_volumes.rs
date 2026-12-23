@@ -419,8 +419,7 @@ async fn a_layer_that_started_afresh_reports_no_missing_volume(
 		let notice = inspection::restart_notice(&mut *tx, task)
 			.await
 			.unwrap()
-			.notice()
-			.render();
+			.map(|notice| notice.notice().render());
 		tx.commit().await.unwrap();
 		notice
 	};

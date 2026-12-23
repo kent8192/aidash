@@ -78,7 +78,6 @@ impl OutsideRounds {
 /// For a check made before the tool's own work; see [`blocked_in_work`] for the rest.
 fn blocked(key: &str, error: Error) -> Result<Value> {
 	use aidash_domain::coordination::{BlockedCause, Refusal};
-	use aidash_domain::tool::ReceiptRefusal;
 	// A refusal that already names its case keeps it.
 	if let Error::ToolRefused(refusal) = error {
 		let message = refusal.message();
@@ -3756,8 +3755,8 @@ impl WorkerAuthority {
 			drop(visibility);
 			// The principal whose request rows hold this call's patch claim.
 			let (tenant, principal) = (
-				outer.identity.tenant.clone(),
-				outer.identity.subject.clone(),
+				outer.identity().tenant.clone(),
+				outer.identity().subject.clone(),
 			);
 			let claims = RequestPatchClaims {
 				store,
@@ -5318,7 +5317,7 @@ impl WorkerAuthority {
 		}
 		// A missing task and one the Run may not see read the same, as for a local delegation.
 		let not_visible =
-			|| Error::from(aidash_application::authorization::worker_tasks::task_not_visible(task));
+			|| Error::from(aidash_application::authorization::worker_tasks::task_not_visible());
 		let record = slot
 			.active_mut()?
 			.delegation_task_read(task, &run.metadata())

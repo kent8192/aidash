@@ -7,6 +7,7 @@
 //! versions are extracted at runtime from the actual host-authored notices and
 //! tool responses.
 
+use super::super::conductor_requests::{delivery_refs, quoted_fields, unquoted};
 use super::super::{RunPhase, Scenario, call, common, say};
 use super::{
 	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,

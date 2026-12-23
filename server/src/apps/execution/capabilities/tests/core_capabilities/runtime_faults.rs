@@ -369,10 +369,13 @@ async fn disabled_admission_refuses_new_work_and_draining_preserves_saved_files(
 	assert_eq!(denied["error"]["retryable"], false, "{denied}");
 	// The operational rollback drains existing work through the Runner.
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
-	c.task_pod_runner()
-		.stop(&c.runtime_space.expect("runtime space").to_string())
-		.await
-		.unwrap();
+	let runner = c.task_pod_runner();
+	let space = c.runtime_space.expect("runtime space").to_string();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		runner.stop(outside, &space).await
+	}))
+	.await
+	.unwrap();
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.f.store.capabilities = Runtime::new(enabled).unwrap();

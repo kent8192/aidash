@@ -20,7 +20,7 @@ use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::agent_result::{Notify, TeamNotice};
+use aidash_domain::agent_result::{Notify as _, TeamNotice};
 use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};

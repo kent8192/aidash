@@ -504,3 +504,99 @@ async fn failure_delivery_reconciles_the_authoritative_outcome(
 	);
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
 }
+
+/// A refusal on a retry may say that nothing ran only when no earlier attempt was sent
+/// (ADR 0258).
+#[rstest]
+#[tokio::test]
+async fn the_journal_keeps_that_an_earlier_attempt_was_dispatched(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	// Arrange
+	let world = world(database.await, run).await;
+	let (store, token) = (&world.store, world.worker);
+	let leased = world.run().await;
+	let open = async |name: &str| {
+		store
+			.invocation_open(
+				&TEST_FIXTURE,
+				&leased,
+				token,
+				&world.key(name),
+				"tool",
+				&json!({}),
+				true,
+			)
+			.await
+			.unwrap()
+			.1
+	};
+	let dispatched = async |name: &str| {
+		store
+			.invocation_dispatched(&TEST_FIXTURE, &leased, &world.key(name))
+			.await
+			.unwrap()
+	};
+	let not_delivered = async |name: &str| {
+		store
+			.invocation_not_delivered(&TEST_FIXTURE, &leased, token, &world.key(name))
+			.await
+			.unwrap();
+	};
+
+	// A call whose only attempt was not delivered sent nothing.
+	assert!(!dispatched("quiet").await);
+	assert!(open("quiet").await);
+	not_delivered("quiet").await;
+	assert!(!dispatched("quiet").await);
+	assert!(open("quiet").await);
+
+	// A row found open was perhaps sent, and no later attempt can take that back.
+	assert!(open("sent").await);
+	assert!(dispatched("sent").await);
+	assert!(!open("sent").await);
+	not_delivered("sent").await;
+	assert!(dispatched("sent").await);
+	assert!(!open("sent").await);
+	let refusal = aidash_domain::tool::AuthorityRefusal {
+		tool: "task_delegate".into(),
+		check: aidash_domain::tool::RefusalCheck::Policy,
+		action: Some("task.delegate".into()),
+		subject: None,
+		call: None,
+	};
+	store
+		.invocation_refused(&TEST_FIXTURE, &leased, token, &world.key("sent"), &refusal)
+		.await
+		.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, String>(
+			"SELECT status FROM invocations WHERE idempotency_key = $1",
+		)
+		.bind(world.key("sent"))
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap(),
+		"STARTED"
+	);
+
+	// An MCP round that asked for input reached the server. A round whose result says
+	// that nothing ran did not.
+	for (call, round) in [
+		("asked", json!({"outcome":"input_required","data":{}})),
+		(
+			"refused",
+			json!({"status":"rejected","error":{"code":"refused","may_have_run":false}}),
+		),
+	] {
+		let name = format!("{call}:mcp:round:0");
+		open(&name).await;
+		store
+			.invocation_finish(&TEST_FIXTURE, &leased, token, &world.key(&name), &round)
+			.await
+			.unwrap();
+	}
+	assert!(dispatched("asked").await);
+	assert!(!dispatched("refused").await);
+}

@@ -39,11 +39,11 @@ pub enum TeamToolRefusal {
 	TeamWhyNotRewritten,
 	TeamOfOtherConductor {
 		thread: Uuid,
-		revision: u64,
+		revision: i64,
 	},
 	TeamHasEndedMember {
 		thread: Uuid,
-		revision: u64,
+		revision: i64,
 		words: String,
 	},
 	SimultaneousQuestions,

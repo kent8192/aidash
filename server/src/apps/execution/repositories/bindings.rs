@@ -8,7 +8,7 @@ use aidash_application::{
 	Error, Result,
 	ports::{
 		bindings::{ProviderCatalog, ProviderSet},
-		execution::ExecutionTool,
+		execution::{CallRecord, ExecutionTool},
 	},
 	registry::bindings::execution::{bound_specification, validate_bound_input},
 };

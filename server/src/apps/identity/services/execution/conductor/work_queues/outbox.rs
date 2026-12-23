@@ -5139,7 +5139,7 @@ mod tests {
 			&fx.store,
 			&mut owner.tx,
 			run,
-			"prefix",
+			&[aidash_domain::agent_result::NoticeText::agent("prefix")],
 			format!("{TEAM_NOTICE_PREFIX}prefix:{run}"),
 			saved.cause(),
 		)
@@ -5274,7 +5274,7 @@ mod tests {
 			&fx.store,
 			&mut tx,
 			first,
-			"page two",
+			&[aidash_domain::agent_result::NoticeText::agent("page two")],
 			format!("{TEAM_NOTICE_PREFIX}queue:pages:p2:0"),
 			None,
 		)

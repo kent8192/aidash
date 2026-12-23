@@ -277,7 +277,7 @@ fn script_participants_then(
 				"Check each outstanding team result before completing the task.",
 			));
 		}
-		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
+		if let Some(queue) = own.and_then(|id| queues.get_mut(&id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
 		Some(default.pop_front().unwrap_or_else(|| idle.clone()))

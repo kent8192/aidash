@@ -660,7 +660,7 @@ async fn start_with(
 
 enum Step {
 	/// The Stint may start with these notices.
-	Done(Vec<String>),
+	Done(Vec<PodNotice>),
 	/// The Space has no base yet.
 	NoBase(Uuid),
 	/// The Layer rebases onto these inputs, or other ones than were computed.

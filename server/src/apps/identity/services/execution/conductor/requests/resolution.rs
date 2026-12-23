@@ -17,7 +17,7 @@ use crate::apps::{
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
-	conductor_request::{ItemScope, ProposalTransition, Reply},
+	conductor_request::{ConductorRequestKind, ItemScope, ProposalTransition, Reply},
 	topology::migration::Mode,
 };
 

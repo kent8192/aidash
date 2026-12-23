@@ -1,6 +1,8 @@
 //! Run-owned state for the isolated Journal Query kernel.
 use crate::{authorization::access::Access, database::native::Transaction, store::Store};
-use aidash_application::capabilities::journal_query::runner as isolated;
+use aidash_application::capabilities::journal_query::{
+	TERMINATION_UNCONFIRMED, runner as isolated,
+};
 use aidash_application::{
 	Error, Result,
 	ports::capabilities::{
@@ -671,9 +673,7 @@ async fn finish_discard(
 			"a journal record has no runner instance".into(),
 		))?;
 	if !stop_session(outside, transport, record, session).await? {
-		return Err(Error::Conflict(
-			journal_query::TERMINATION_UNCONFIRMED.into(),
-		));
+		return Err(Error::Conflict(TERMINATION_UNCONFIRMED.into()));
 	}
 	record.data["pending"] = json!(false);
 	record.state = DISCARDED.into();
@@ -726,10 +726,7 @@ async fn settle_lost(
 	if isolated::lost(&error) && !reset_failed(store, outside, run, transport, admitted).await? {
 		// The session is closed but its kernel may still run. Without this fence
 		// the row would stay pending, and nothing would ever stop the kernel.
-		let output = call_error(
-			"JOURNAL_TERMINATION_UNCONFIRMED",
-			"The Runner lost the Journal Query cell and its kernel is still being stopped. No cell output is available. Use another approach for now.",
-		);
+		let output = call_error(KnowledgeRefusal::JournalKernelNotStopped);
 		discard_operation(outside, store, run.id, admitted, Some(&output)).await?;
 	}
 	Ok(error)
@@ -898,9 +895,7 @@ async fn recover(
 				Error::Internal("a journal record has an unreadable session id".into())
 			})?;
 			if !stop_session(outside, transport, &expected, session).await? {
-				return Err(Error::Conflict(
-					journal_query::TERMINATION_UNCONFIRMED.into(),
-				));
+				return Err(Error::Conflict(TERMINATION_UNCONFIRMED.into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
 			return Err(Error::Internal("a journal operation has no session".into()));

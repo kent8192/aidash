@@ -1030,7 +1030,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 		["loaded", "already_loaded", "loaded", "already_loaded"],
 		"{loads:?}"
 	);
-	for repeated in [loads[1], loads[3]] {
+	for repeated in [&loads[1], &loads[3]] {
 		assert!(repeated.get("exposure_update").is_none());
 	}
 	assert!(
