@@ -22,11 +22,22 @@ struct Repo {
 	fail_commit: Arc<AtomicBool>,
 	/// The caller's authority ended before the commit.
 	refuse_commit: Arc<AtomicBool>,
+	/// The next commit applies and then fails, as a connection lost before the
+	/// answer would.
+	lose_answer: Arc<AtomicBool>,
+	/// Scopes to open before one cannot be opened.
+	opens_before_failure: StdMutex<Option<usize>>,
+	/// A registration whose transaction ends only while the next caller waits
+	/// for the registration lock.
+	ending_registration: StdMutex<Option<DynamicClient>>,
+	unsettled_registrations: AtomicBool,
 }
 #[derive(Clone, Copy)]
 enum Registration {
 	Unanswered,
 	Refused,
+	/// Its commit is still under way when the caller gives up.
+	Ending,
 }
 struct Lease {
 	guard: OwnedMutexGuard<Data>,
@@ -34,6 +45,7 @@ struct Lease {
 	owner: Owner,
 	fail: Arc<AtomicBool>,
 	refuse: Arc<AtomicBool>,
+	lose: Arc<AtomicBool>,
 }
 #[async_trait]
 impl Scope for Lease {
@@ -82,12 +94,18 @@ impl Scope for Lease {
 			return Err(Error::Forbidden);
 		}
 		*self.guard = self.data.clone();
+		if self.lose.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
 		Ok(())
 	}
 }
 #[async_trait]
 impl Repository for Repo {
 	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>> {
+		if let Some(left) = self.opens_before_failure.lock().unwrap().as_mut() {
+			*left = left.checked_sub(1).ok_or_else(unavailable)?;
+		}
 		let guard = self.rows.clone().lock_owned().await;
 		let data = guard.clone();
 		Ok(Box::new(Lease {
@@ -96,6 +114,7 @@ impl Repository for Repo {
 			owner: owner.clone(),
 			fail: self.fail_commit.clone(),
 			refuse: self.refuse_commit.clone(),
+			lose: self.lose_answer.clone(),
 		}))
 	}
 	async fn prune_candidates(
@@ -144,8 +163,16 @@ impl Repository for Repo {
 	}
 	async fn cache_client(&self, c: &DynamicClient) -> Result<DynamicClient> {
 		let failing = self.failing_registrations.lock().unwrap().pop();
-		if matches!(failing, Some(Registration::Refused)) {
-			return Err(Error::Forbidden);
+		match failing {
+			Some(Registration::Refused) => return Err(Error::Forbidden),
+			Some(Registration::Ending) => {
+				self.ending_registration
+					.lock()
+					.unwrap()
+					.get_or_insert_with(|| c.clone());
+				return Err(unavailable());
+			}
+			_ => {}
 		}
 		let mut clients = self.clients.lock().unwrap();
 		let stored = clients.iter().find(|row| {
@@ -159,6 +186,16 @@ impl Repository for Repo {
 			Some(_) => Err(unavailable()),
 			None => Ok(winner),
 		}
+	}
+	async fn settled_client(&self, c: &DynamicClient) -> Result<Option<DynamicClient>> {
+		if self.unsettled_registrations.load(Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		if let Some(ending) = self.ending_registration.lock().unwrap().take() {
+			self.clients.lock().unwrap().push(ending);
+		}
+		self.dynamic_client(&c.tenant, &c.issuer, &c.redirect_uri)
+			.await
 	}
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
 		Ok(self
@@ -762,6 +799,94 @@ async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secr
 				.1
 				.contains_key(&client.pinned_version)
 		);
+	}
+}
+
+/// A registration may still commit after its caller failed. Its client secret is
+/// deleted only once the registration lock shows that no row names it.
+#[rstest::rstest]
+#[case::committed_late(false)]
+#[case::never_read(true)]
+#[tokio::test]
+async fn oauth_connections_an_unsettled_registration_keeps_its_client_secret(
+	#[case] unsettled: bool,
+) {
+	let f = Fixture::new();
+	*f.repo.failing_registrations.lock().unwrap() =
+		vec![Registration::Ending, Registration::Ending];
+	f.repo
+		.unsettled_registrations
+		.store(unsettled, Ordering::SeqCst);
+	let begun = f
+		.service
+		.begin(
+			&f.owner,
+			"https://mcp.example/mcp/",
+			&["read".into()],
+			None,
+			&mut Lookup,
+			&Url::parse("https://aidash.example/auth/connections/callback").unwrap(),
+			"/settings",
+		)
+		.await;
+	assert!(begun.is_err());
+	let late = f.repo.ending_registration.lock().unwrap().take();
+	let client = late.unwrap_or_else(|| f.repo.clients.lock().unwrap()[0].clone());
+	assert!(
+		f.secrets.0.lock().unwrap()[&client.secret_resource]
+			.1
+			.contains_key(&client.pinned_version)
+	);
+}
+
+/// A grant is revoked upstream only when no connection names it.
+#[rstest::rstest]
+#[case::refused(false, false, 1)]
+#[case::answer_lost(true, false, 0)]
+#[case::never_settled(true, true, 0)]
+#[tokio::test]
+async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
+	#[values(false, true)] brokered: bool,
+	#[case] committed: bool,
+	#[case] unreadable: bool,
+	#[case] revoked: usize,
+) {
+	let mut f = Fixture::new();
+	let calls = Arc::new(Calls::default());
+	if brokered {
+		f.service.reader = None;
+		f.service.calls = Some(calls.clone());
+	}
+	let begin = f.begin().await;
+	let id = begin.pending.connection;
+	if committed {
+		f.repo.lose_answer.store(true, Ordering::SeqCst);
+	} else {
+		f.repo.fail_commit.store(true, Ordering::SeqCst);
+	}
+	if unreadable {
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
+	}
+	let outcome = f.service.complete(begin.pending, Some("code"), None).await;
+	assert_eq!(outcome.is_ok(), committed && !unreadable);
+	assert_eq!(
+		f.oauth.revoked.load(Ordering::SeqCst) + calls.revokes.load(Ordering::SeqCst),
+		revoked
+	);
+	let row = f.repo.rows.lock().await.rows[&id].clone();
+	let state = if committed {
+		ConnectionState::Active
+	} else {
+		ConnectionState::Pending
+	};
+	assert_eq!(row.state, state);
+	if !brokered {
+		let versions = f
+			.secrets
+			.versions(TENANT, &row.secret_resource)
+			.await
+			.unwrap();
+		assert_eq!(versions.len(), usize::from(committed));
 	}
 }
 

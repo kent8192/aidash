@@ -35,6 +35,8 @@ struct Data {
 	/// Commits that apply and then fail, as a connection lost before the
 	/// answer would.
 	unanswered_commits: usize,
+	/// The read that settles a failed commit is not answered either.
+	unsettled: bool,
 	/// What another worker commits right after the next snapshot is read.
 	after_snapshot: Option<fn(&mut PlanConnection)>,
 }
@@ -173,7 +175,11 @@ impl Repository for Repo {
 		})
 	}
 	async fn settled_row(&self, owner: &Owner) -> Result<Option<PlanConnection>> {
-		Ok(self.0.lock().await.owned(owner, Provider::Chatgpt))
+		let data = self.0.lock().await;
+		if data.unsettled {
+			return Err(Error::Internal("database unavailable".into()));
+		}
+		Ok(data.owned(owner, Provider::Chatgpt))
 	}
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
 		Ok(self.0.lock().await.rows.get(&id).map(|row| Owner {
@@ -2026,6 +2032,34 @@ async fn an_unanswered_commit_keeps_the_version_it_pinned() {
 	let row = only_row(&fixture).await;
 	assert_eq!(row.state, State::Active);
 	assert_eq!(fixture.store.plaintexts().len(), 1);
+	fixture.service.bearer(row.pin()).await.unwrap();
+}
+
+/// Neither the commit nor the read after it is answered: the row may name the
+/// grant, so it is neither destroyed nor revoked.
+#[tokio::test]
+async fn an_unconfirmed_commit_does_not_revoke_the_grant() {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let old = only_row(&fixture).await;
+	{
+		let mut data = fixture.repo.0.lock().await;
+		data.unanswered_commits = 1;
+		data.unsettled = true;
+	}
+	assert!(connect(&fixture, Some("oaiapp_1"), None).await.is_err());
+	fixture.repo.0.lock().await.unsettled = false;
+	let row = only_row(&fixture).await;
+	assert_ne!(row.pinned_version, old.pinned_version);
+	assert!(
+		fixture
+			.authorization
+			.calls
+			.lock()
+			.unwrap()
+			.revoked
+			.is_empty()
+	);
 	fixture.service.bearer(row.pin()).await.unwrap();
 }
 

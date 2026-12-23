@@ -96,6 +96,16 @@ async fn lock(tx: &mut dyn TransactionExecutor, key: String, namespace: i64) -> 
 	.await
 	.map_err(Into::into)
 }
+/// Orders the registrations of one server and redirect for the rest of `tx`.
+async fn lock_registrations(
+	tx: &mut Transaction,
+	tenant: &str,
+	issuer: &str,
+	redirect_uri: &str,
+) -> Result<()> {
+	let key = serde_json::json!([tenant, issuer, redirect_uri]).to_string();
+	lock(tx.as_mut(), key, 554_003).await
+}
 impl NativeRepository {
 	async fn open(&self, owner: &Owner, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
 		if owner.subject.is_empty() || owner.subject.len() > 256 {
@@ -116,6 +126,43 @@ impl NativeRepository {
 			changed: false,
 		}))
 	}
+	/// Reads one registration, on request after every earlier one has ended.
+	async fn find_client(
+		&self,
+		tenant: &str,
+		issuer: &str,
+		redirect_uri: &str,
+		settled: bool,
+	) -> Result<Option<DynamicClient>> {
+		let pool = self.pool.clone();
+		let tenant = tenant.to_owned();
+		let issuer = issuer.to_owned();
+		let redirect_uri = redirect_uri.to_owned();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					if settled {
+						lock_registrations(tx, &tenant, &issuer, &redirect_uri).await?;
+					}
+					OAuthDynamicClient::objects()
+						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
+						.filter(OAuthDynamicClient::field_issuer().eq(issuer.as_str()))
+						.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect_uri.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(crate::Error::from)
+						.map(|mut rows| rows.pop().map(dynamic))
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
+	}
 	async fn cache(
 		&self,
 		c: &DynamicClient,
@@ -127,8 +174,7 @@ impl NativeRepository {
 		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
 				pool.scoped_with(outside, &scope, async |tx| {
-					let key = serde_json::json!([c.tenant, c.issuer, c.redirect_uri]).to_string();
-					lock(tx.as_mut(), key, 554_003).await?;
+					lock_registrations(tx, &c.tenant, &c.issuer, &c.redirect_uri).await?;
 					let existing = OAuthDynamicClient::objects()
 						.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
 						.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
@@ -201,6 +247,9 @@ impl Repository for AuthorizedRepository {
 		self.native
 			.cache(client, Some(self.authority.clone()))
 			.await
+	}
+	async fn settled_client(&self, client: &DynamicClient) -> Result<Option<DynamicClient>> {
+		self.native.settled_client(client).await
 	}
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>> {
 		self.native.dynamic_clients(tenant).await
@@ -302,31 +351,11 @@ impl Repository for NativeRepository {
 		issuer: &str,
 		redirect_uri: &str,
 	) -> Result<Option<DynamicClient>> {
-		let pool = self.pool.clone();
-		let tenant = tenant.to_owned();
-		let issuer = issuer.to_owned();
-		let redirect_uri = redirect_uri.to_owned();
-		let scope = TenancyScope::tenant(&tenant)?;
-		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				pool.scoped_with(outside, &scope, async |tx| {
-					OAuthDynamicClient::objects()
-						.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
-						.filter(OAuthDynamicClient::field_issuer().eq(issuer.as_str()))
-						.filter(OAuthDynamicClient::field_redirect_uri().eq(redirect_uri.as_str()))
-						.all_with_executor(&mut **tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)
-						.map_err(crate::Error::from)
-						.map(|mut rows| rows.pop().map(dynamic))
-				})
-				.await
-			})
-		})
-		.await
-		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-		output.apply_refusal_note();
-		output.value.map_err(Into::into)
+		self.find_client(tenant, issuer, redirect_uri, false).await
+	}
+	async fn settled_client(&self, client: &DynamicClient) -> Result<Option<DynamicClient>> {
+		self.find_client(&client.tenant, &client.issuer, &client.redirect_uri, true)
+			.await
 	}
 	async fn cache_client(&self, client: &DynamicClient) -> Result<DynamicClient> {
 		self.cache(client, None).await

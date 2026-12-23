@@ -162,6 +162,10 @@ pub trait Repository: Send + Sync {
 	) -> Result<Option<DynamicClient>>;
 	/// Returns the winner of a concurrent registration. The loser destroys its unused resource.
 	async fn cache_client(&self, client: &DynamicClient) -> Result<DynamicClient>;
+	/// The registration stored for the same server and redirect as `client`,
+	/// read under the lock that orders registrations. One whose answer was lost
+	/// has ended by then, so this tells whether it took effect.
+	async fn settled_client(&self, client: &DynamicClient) -> Result<Option<DynamicClient>>;
 	async fn dynamic_clients(&self, tenant: &str) -> Result<Vec<DynamicClient>>;
 	async fn delete_dynamic_client(&self, tenant: &str, id: Uuid) -> Result<()>;
 	async fn answer_requests(&self, owner: &Owner, resource: &str) -> Result<()>;
@@ -578,11 +582,7 @@ impl Service {
 			let winner = match cached {
 				Ok(winner) => winner,
 				Err(error) => {
-					let stored = self
-						.repository
-						.dynamic_client(&owner.tenant, &server.issuer, redirect_uri.as_str())
-						.await;
-					match stored {
+					match self.repository.settled_client(&candidate).await {
 						Ok(stored) if stored.as_ref().is_none_or(|row| row.id != id) => {
 							let _ = self.store.delete(&owner.tenant, &resource).await;
 						}
@@ -886,9 +886,15 @@ impl Service {
 			}
 			.await;
 			if let Err(e) = saved {
-				let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
-				self.discard_refused(&row, &e).await;
-				return Err(e);
+				match self.settled(&owner, &row, &e).await {
+					Settled::Stored => {}
+					Settled::Refused => {
+						let _ = calls.revoke(&owner.tenant, row.id, &receipt.version).await;
+						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+						return Err(e);
+					}
+					Settled::Unknown => return Err(e),
+				}
 			}
 
 			self.repository
@@ -953,17 +959,29 @@ impl Service {
 		}
 		.await;
 		if let Err(e) = written {
-			let token = SecretString::from(
-				stored
-					.refresh_token
-					.clone()
-					.unwrap_or(stored.access_token.clone()),
-			);
-			let _ = self.tokens.revoke(&server, &client, &token).await;
-			if row.pinned_version != replaced {
-				self.discard_refused(&row, &e).await;
+			let added = row.pinned_version != replaced;
+			let settled = if added {
+				self.settled(&owner, &row, &e).await
+			} else {
+				Settled::Refused
+			};
+			match settled {
+				Settled::Stored => {}
+				Settled::Refused => {
+					let token = SecretString::from(
+						stored
+							.refresh_token
+							.clone()
+							.unwrap_or(stored.access_token.clone()),
+					);
+					let _ = self.tokens.revoke(&server, &client, &token).await;
+					if added {
+						let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+					}
+					return Err(e);
+				}
+				Settled::Unknown => return Err(e),
 			}
-			return Err(e);
 		}
 
 		self.repository
@@ -975,11 +993,33 @@ impl Service {
 			Outcome::Connected
 		})
 	}
-	/// Destroys the version just written for `row` when the commit was refused.
-	/// After another failure the row may name it, so it stays.
-	async fn discard_refused(&self, row: &OAuthConnection, error: &Error) {
-		if error.is_forbidden() {
-			let _ = self.store.destroy(&row.tenant, &row.pinned_version).await;
+	/// What became of the grant that `row` names, after its save ended with
+	/// `error`. Reads the connection under its owner's lock, so the failed
+	/// transaction has ended by then.
+	async fn settled(&self, owner: &Owner, row: &OAuthConnection, error: &Error) -> Settled {
+		let stored = async {
+			let mut scope = self.repository.begin(owner).await?;
+			let rows = scope.list().await?;
+			scope.commit().await?;
+			Result::Ok(rows.into_iter().find(|stored| stored.id == row.id))
+		}
+		.await;
+		match stored {
+			Ok(Some(stored)) if stored.pinned_version == row.pinned_version => Settled::Stored,
+			// Each change raises the revision by one, so a connection that is
+			// not past this one never held the grant.
+			Ok(stored)
+				if error.is_refusal()
+					|| stored
+						.as_ref()
+						.is_none_or(|stored| stored.revision <= row.revision) =>
+			{
+				Settled::Refused
+			}
+			Ok(_) | Err(_) => {
+				tracing::warn!("an OAuth grant is kept: its commit is unconfirmed");
+				Settled::Unknown
+			}
 		}
 	}
 	async fn read(&self, row: &OAuthConnection, pin: &str) -> Result<Journal> {
@@ -1436,6 +1476,16 @@ fn numeric_pin(pin: &str) -> Result<&str> {
 	}
 	Ok(v)
 }
+/// What became of a grant whose save ended with an error.
+enum Settled {
+	/// The connection names it; only the answer was lost.
+	Stored,
+	/// No connection names it, and none will.
+	Refused,
+	/// A connection may name it. A disconnection finds it and revokes it.
+	Unknown,
+}
+
 fn apply_receipt(row: &mut OAuthConnection, receipt: &Receipt, requested: &[String]) -> Result<()> {
 	if !aidash_capability::connection::version_valid(&receipt.version) {
 		return Err(unavailable());

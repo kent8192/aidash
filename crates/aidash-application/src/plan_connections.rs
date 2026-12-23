@@ -152,6 +152,19 @@ pub struct StateUpdate {
 	pub actor: String,
 }
 
+/// Why a new grant was not reported as stored.
+enum Unwritten {
+	/// No row names the grant, and none will.
+	Refused(Error),
+	/// The commit ended without an answer, so a row may name the grant.
+	Unknown(Error),
+}
+impl From<Error> for Unwritten {
+	fn from(error: Error) -> Self {
+		Self::Refused(error)
+	}
+}
+
 /// Point-in-time read of one owner's Plan Connection, mapped identities, and
 /// durable refresh claim, captured with database time in one short transaction.
 #[derive(Debug, Clone)]
@@ -1404,10 +1417,14 @@ impl Service {
 			.await
 		{
 			Ok(outcome) => Ok(outcome),
-			Err(error) => {
+			Err(Unwritten::Refused(error)) => {
 				// Tokens Aidash could not store must not stay live at OpenAI.
 				self.revoke_quietly(&mut TxBoundary::ShortTx, &client, &issued.refresh_token)
 					.await;
+				Err(error)
+			}
+			Err(Unwritten::Unknown(error)) => {
+				tracing::warn!("a Plan Connection grant is kept: its commit is unconfirmed");
 				Err(error)
 			}
 		}
@@ -1509,7 +1526,7 @@ impl Service {
 		lifetime: Duration,
 		reconnecting: bool,
 		actor: &str,
-	) -> Result<Outcome> {
+	) -> std::result::Result<Outcome, Unwritten> {
 		let first = self
 			.register(owner, identity, &client, &account, reconnecting, actor)
 			.await?;
@@ -1518,7 +1535,7 @@ impl Service {
 			.read_snapshot(self.repository.as_ref(), owner)
 			.await?;
 		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
-			return Err(shared_subject());
+			return Err(shared_subject().into());
 		}
 		let mut row = snapshot.row.ok_or_else(|| {
 			Error::Conflict("the Plan Connection was disconnected while connecting".into())
@@ -1531,21 +1548,22 @@ impl Service {
 		if matches!(snapshot.claim, Some(RefreshClaimState::Ending { .. }))
 			&& claim_is_active(snapshot.claim.as_ref(), snapshot.db_now)
 		{
-			return Err(being_disconnected());
+			return Err(being_disconnected().into());
 		}
 		// A reconnection keeps the connection and its issued client, and must
 		// authenticate the same ChatGPT account it was issued for.
 		if row.client_id != client {
-			return Err(Error::Invalid(
-				"Sign in with ChatGPT returned a different client".into(),
-			));
+			return Err(
+				Error::Invalid("Sign in with ChatGPT returned a different client".into()).into(),
+			);
 		}
 		if row.account != account {
 			return Err(Error::Conflict(
 				"Sign in with ChatGPT authenticated a different ChatGPT account; \
 				 disconnect this Plan Connection before connecting another account"
 					.into(),
-			));
+			)
+			.into());
 		}
 		// Terminal cleanup removes the old pin before any uncertainty
 		// evidence. If it was interrupted, a reconnect must durably retain
@@ -1618,14 +1636,21 @@ impl Service {
 			match self.repository.settled_row(owner).await {
 				// The commit took effect and only its answer was lost.
 				Ok(Some(stored)) if stored.pinned_version.as_ref() == Some(&version) => {}
-				Ok(_) => {
+				// Each change raises the revision by one, so a row that is not
+				// past this one never held the new version.
+				Ok(stored)
+					if error.is_refusal()
+						|| stored
+							.as_ref()
+							.is_none_or(|stored| stored.revision <= row.revision) =>
+				{
 					self.destroy_quietly(&mut boundary, &row.tenant, &version)
 						.await;
-					return Err(error);
+					return Err(Unwritten::Refused(error));
 				}
-				// The version may be pinned. A later reconnection or
-				// disconnection finds it either way.
-				Err(_) => return Err(error),
+				// The version is or was pinned, for all this call knows. A later
+				// reconnection or disconnection finds it either way.
+				Ok(_) | Err(_) => return Err(Unwritten::Unknown(error)),
 			}
 		}
 		for version in stale {
