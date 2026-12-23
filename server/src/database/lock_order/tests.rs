@@ -372,6 +372,7 @@ fn reviewed_wait_paths_increase_strictly() {
 			DashboardDeploymentAdministratorGrants,
 			DeploymentAdministratorTokens,
 		],
+		&[Tenants, DashboardIdentities],
 		&[DashboardDeploymentAdministratorGrants, DashboardSessions],
 		&[TaskExecutions, CoreOperations, AdvisoryPlacementAdmission],
 		&[

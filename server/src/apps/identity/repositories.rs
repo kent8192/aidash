@@ -76,14 +76,16 @@ impl AuthorizationScope for PolicyTransaction<'_> {
 }
 
 /// Waits for the policy row as an Authority Change. A first policy has no
-/// running work to wait for. A transaction that also locks its caller's
-/// identity calls this first (ADR 0256).
+/// running work to wait for, so only its Tenant is held. A transaction that
+/// also locks its caller's identity calls this first (ADR 0256).
 pub(crate) async fn lock_replaced_policy(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	expected_revision: i64,
 ) -> crate::Result<()> {
 	if expected_revision == 0 {
+		// `replace` answers a missing Tenant.
+		super::models::Tenant::exists(tx, tenant).await?;
 		return Ok(());
 	}
 	match AuthorizationBundle::lock_frozen(tx, tenant, true).await {
