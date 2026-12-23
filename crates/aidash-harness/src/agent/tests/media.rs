@@ -510,8 +510,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 #[case::two(aidash_domain::projection::rollout::ImageCap::Two, 512_000, 2)]
 #[case::four(aidash_domain::projection::rollout::ImageCap::Four, 512_000, 4)]
 #[case::eight(aidash_domain::projection::rollout::ImageCap::Eight, 512_000, 8)]
-#[case::token_bound_four(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 2)]
-#[case::token_bound_eight(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 2)]
+#[case::four_in_a_small_window(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 4)]
+#[case::eight_in_a_small_window(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 8)]
 #[tokio::test]
 async fn recent_image_limit_only_charges_older_selections(
 	#[case] cap: aidash_domain::projection::rollout::ImageCap,
@@ -531,8 +531,8 @@ async fn recent_image_limit_only_charges_older_selections(
 		}),
 		..Default::default()
 	};
-	// Each image reserves 4096+ tokens plus its label and framing. In
-	// the smaller window the ten-percent limit binds before the count.
+	// Only the count bounds the history. No token estimate of an image can
+	// lower it, whatever the window (ADR 0245).
 	let mut route = model();
 	route.context_window = window;
 	for n in 0..retained + 2 {
@@ -604,8 +604,8 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 #[case::two("2", 512_000, 2, 22)]
 #[case::four("4", 512_000, 4, 10)]
 #[case::eight("8", 512_000, 8, 6)]
-#[case::three_fit_under_the_token_budget("4", 160_000, 3, 11)]
-#[case::token_limited("8", 128_000, 2, 22)]
+#[case::four_in_a_small_window("4", 160_000, 4, 10)]
+#[case::eight_in_a_small_window("8", 128_000, 8, 6)]
 #[tokio::test]
 async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budget(
 	#[case] cap: &str,
@@ -713,7 +713,10 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 
 #[tokio::test]
 async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_version() {
-	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	use aidash_domain::{
+		context::recovery::{InputRejection, RejectedInput},
+		projection::rollout::{Features, ImageCap, Pin},
+	};
 	let mut context = Context {
 		native_revision: ProjectionVersion::NativeV5,
 		cache_pin: Some(Pin {
@@ -753,8 +756,12 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		text: "Note for page 2: the table continues from page 1.".into(),
 	});
 
-	let mut small = model();
-	small.context_window = 1_000;
+	// The provider rejected this projection. Recovery removes every older
+	// image before it reduces anything else (ADR 0245).
+	context.recovery.rejected.push(RejectedInput {
+		cause: InputRejection::ContextOverflow,
+		shape: Default::default(),
+	});
 	let backend = fixture_with(|s| s.media_resolver = Some(resolve_page)).backend;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
@@ -768,7 +775,7 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 					outside,
 					&context,
 					Some(&backend),
-					&small,
+					&model(),
 					&Default::default(),
 					&mut request,
 				)
@@ -780,8 +787,9 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 	assert!(media_history::accepted_page_images(&request).is_empty());
 	assert!(replay.state.left_out_through.is_some());
 	context.media_replay = replay.state;
+	context.recovery.inference_accepted();
 	let mut context: Context = serde_json::from_value(json!(context)).unwrap();
-	// A larger window alone must never put old pixels back on the wire.
+	// The end of recovery alone must never put old pixels back on the wire.
 	let compacted = inference(&mut context, &model(), &[], |_| {
 		panic!("a compacted source must not be reread")
 	})
