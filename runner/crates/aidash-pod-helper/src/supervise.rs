@@ -10,6 +10,7 @@ use std::{
 mod output;
 use output::Output;
 const FORWARD_GRACE_SECONDS: u64 = 5;
+const REQUEST_POLL: Duration = Duration::from_millis(100);
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: i32) {
 	STOP.store(true, Ordering::Relaxed)
@@ -242,7 +243,10 @@ impl Request<'_> {
 			atomic(&running, 0o600, marker.to_string().as_bytes())?
 		}
 		let mut id = self.id.to_owned();
-		let mut result = if path(self.id, "stop").try_exists()? || STOP.load(Ordering::Relaxed) {
+		let mut result = if path(self.id, "stop").try_exists()?
+			|| path(self.id, "stop-command").try_exists()?
+			|| STOP.load(Ordering::Relaxed)
+		{
 			json!({"status":"stopped","exit_code":null})
 		} else {
 			self.execute(&mut id, channel)?
@@ -285,11 +289,19 @@ impl Request<'_> {
 		let mut code = None;
 		let mut termination = None;
 		let mut evidence = (false, None);
+		let request = path(self.id, "stop-command");
+		let mut looked = started;
 		let mut v = loop {
 			let busy = output.drain();
-			let stopped = STOP.load(Ordering::Relaxed);
-			let expired = self.timeout.is_some_and(|t| started.elapsed() >= t)
-				&& !(self.adopt() && exited.is_some());
+			// The time limit and a stop of the command both end with the command.
+			// What it leaves running has no limit of its own.
+			let command_runs = !(self.adopt() && exited.is_some());
+			let mut stopped = STOP.load(Ordering::Relaxed);
+			if command_runs && termination.is_none() && looked.elapsed() >= REQUEST_POLL {
+				stopped |= request.exists();
+				looked = Instant::now();
+			}
+			let expired = command_runs && self.timeout.is_some_and(|t| started.elapsed() >= t);
 			if termination.is_none() && (stopped || expired) {
 				termination = Some((
 					Instant::now(),

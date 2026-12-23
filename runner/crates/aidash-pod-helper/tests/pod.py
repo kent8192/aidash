@@ -56,6 +56,17 @@ def operation(code, seconds='4', kind='command', mode='normal'):
     return op, result
 
 
+def foreground(code):
+    """Start a command and return about a second later, without its result."""
+    op = str(uuid.uuid4())
+    child = subprocess.Popen(['/helper', 'supervise', 'normal', 'command', op, 'run', '.', '10', 'pod',
+                              code, '3', 'proof-stdin'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    child.stdin.write(proof + b'\n')
+    child.stdin.close()
+    time.sleep(1)
+    return op, child
+
+
 def receipt(op):
     assert call('result', str(uuid.uuid4())) is None
     for _ in range(250):
@@ -164,6 +175,33 @@ def test_supervise():
     assert verify_adopted_result(marker, proof)
     invoke('stop', op, 'pod')
     assert receipt(op)['status'] == 'stopped'
+    # A stop of the command alone ends the command, also before it starts.
+    for kind in ('command', 'background'):
+        op = str(uuid.uuid4())
+        early = subprocess.run(['/helper', 'stop-command', op, 'pod'], capture_output=True, timeout=12)
+        assert early.returncode, early
+        invoke('supervise', 'normal', kind, op, 'run', '.', '10', 'pod', 'touch started',
+               '3', 'proof-stdin', data=proof + b'\n')
+        assert receipt(op)['status'] == 'stopped' and not (root / 'work/started').exists()
+    op, _ = operation('sleep 30', '10', 'background')
+    invoke('stop-command', op, 'pod')
+    assert receipt(op)['status'] == 'stopped'
+    op, child = foreground('sleep 30 & sleep 30')
+    with child:
+        invoke('stop-command', op, 'pod')
+        assert receipt(op)['status'] == 'stopped' and child.wait(timeout=5) == 0
+    # It spares what the command left running, before and after the hand-over.
+    op, child = foreground('sleep 30 & exit 4')
+    with child:
+        assert not (state / 'operations' / (op + '.json')).exists()
+        invoke('stop-command', op, 'pod')
+        assert receipt(op)['status'] == 'completed' and child.wait(timeout=5) == 0
+    invoke('stop-command', op, 'pod')
+    time.sleep(1)
+    left = receipt(op)['left_running']
+    assert call('running', left)['running']
+    invoke('stop', left, 'pod')
+    assert receipt(left)['status'] == 'stopped'
     op, _ = operation('sleep 3 & exit 4')
     assert receipt(op)['left_running'] == op + '.left'
     assert receipt(op + '.left')['status'] == 'completed'
