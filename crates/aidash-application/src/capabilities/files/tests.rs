@@ -897,7 +897,7 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 		{
 			Ok(Invocation::Pod(call)) => crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 				|_| {},
-				async |outside| call.execute(outside, &run).await.and_then(|done| Ok(done)),
+				async |outside| call.execute(outside, &run).await,
 			))
 			.await
 			.map(|_| ()),
