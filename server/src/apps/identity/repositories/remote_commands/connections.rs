@@ -391,7 +391,7 @@ fn error_value(error: &Error, resource: &str) -> Value {
 			cause: failure.code().to_owned(),
 		}
 		.mark(
-			Ended::Failed,
+			Ended::Refused,
 			json!({"error":failure.code(),"message":failure.to_string()}),
 		);
 	}

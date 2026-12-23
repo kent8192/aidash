@@ -293,7 +293,7 @@ impl<'a> Executor<'a> {
 				| Error::Domain(aidash_domain::Error::ToolRefused(refusal)),
 			) => {
 				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, ?refusal, "tool call refused");
-				return Ok(Err(boundary::classified(&*refusal, phase, false)));
+				return Ok(Err(boundary::refused(&refusal, phase)));
 			}
 			// Both refuse the call before it takes effect and name what the model
 			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
@@ -5535,7 +5535,7 @@ impl<'a> Executor<'a> {
 									&& *expires_at > chrono::Utc::now(),
 							})
 						}
-						WaitingState::Reconciliation { key, resume, .. } => {
+						WaitingState::Reconciliation { key, .. } => {
 							#[derive(serde::Deserialize)]
 							struct ReconciliationAnswer {
 								#[serde(deserialize_with = "aidash_domain::required_json")]
@@ -5547,11 +5547,9 @@ impl<'a> Executor<'a> {
 										"reconciliation response must contain result".into(),
 									)
 								})?;
-                            let result = if resume.mcp.as_ref().is_some_and(|checkpoint| *key == format!("{}:mcp:round:{}", checkpoint.key, checkpoint.continuation_sends)) {
-                                // A person's reconciliation is final tool data, even when
-                                // it resembles the adapter's trusted protocol envelope.
-boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)?
-                            } else { boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)? };
+                            // A person's reconciliation is final tool data, even when it
+                            // resembles the adapter's trusted protocol envelope.
+                            let result = boundary::sealed(AgentResult::from_person(answer.result), false, std::time::Duration::ZERO)?;
                             store.invocation_finish(run, token, key, &result).await?;
 						}
 						_ => {}

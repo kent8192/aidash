@@ -131,6 +131,50 @@ impl Ended {
 }
 
 impl OutsideRefusal {
+	/// Whether something the call depends on did not answer before the call was sent. Every
+	/// other cause is a refusal when nothing was sent.
+	pub(super) fn outage(&self) -> bool {
+		match self {
+			Self::ConnectionUnavailable { .. } | Self::ListingFailed { .. } => true,
+			Self::Arguments { .. }
+			| Self::ArgumentsNotObject
+			| Self::UrlInvalid
+			| Self::UrlNotAllowed
+			| Self::EndpointInvalid
+			| Self::TransportUnconfigured
+			| Self::HeaderInvalid
+			| Self::NativeToolUnknown
+			| Self::NativeProviderUnavailable
+			| Self::NoLongerReadOnly
+			| Self::OutboundPolicy
+			| Self::ConnectionRequired { .. }
+			| Self::OauthConnectionUnusable { .. }
+			| Self::SecretRejected
+			| Self::SecretUnavailable { .. }
+			| Self::RemoteConnectionRefused
+			| Self::RemoteConnectionFailed
+			| Self::ServiceStatus { .. }
+			| Self::ProtocolError { .. }
+			| Self::ResponseTooLarge
+			| Self::StdioNotApproved
+			| Self::StdioGroupNotCallable
+			| Self::CapabilityChanged { .. }
+			| Self::StdioRequestInvalid { .. }
+			| Self::Mcp(_)
+			| Self::WebMethodInvalid
+			| Self::WebUrlInvalid
+			| Self::WebRedirectLoop
+			| Self::WebTooManyRedirects
+			| Self::WebRedirectInvalid
+			| Self::WebStorageExceeded
+			| Self::WebOutputAreaChanged
+			| Self::WebResponseNotKept { .. }
+			| Self::OutboundUrlRefused
+			| Self::OutboundOriginDenied
+			| Self::ExternalAgent(_) => false,
+		}
+	}
+
 	/// The error of a call refused before anything was sent.
 	pub fn error(self) -> crate::Error {
 		crate::Error::ToolRefused(Box::new(super::ReceiptRefusal::Outside(self)))

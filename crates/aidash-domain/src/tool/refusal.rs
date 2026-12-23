@@ -161,6 +161,24 @@ impl ReceiptRefusal {
 		self.explain().message().to_string()
 	}
 
+	/// Whether something the call depends on did not answer, rather than the call being refused.
+	fn outage(&self) -> bool {
+		match self {
+			Self::Team(_) | Self::DriveAccess => false,
+			Self::Outside(refusal) => refusal.outage(),
+		}
+	}
+
+	/// The result of a call that ended with this refusal before anything ran. An outage is a
+	/// failure, because the repeat guard counts every rejection as the Agent's own repetition.
+	pub fn nothing_ran(&self) -> AgentResult {
+		if self.outage() {
+			AgentResult::failed(self, false)
+		} else {
+			AgentResult::rejected(self)
+		}
+	}
+
 	/// The result of a receipt that names its refusal. A `refused` or `blocked` receipt ran
 	/// nothing unless a part of it is already kept. A `failed` or `conflict` one is known not to
 	/// have succeeded. An `uncertain` one is not known.
@@ -170,7 +188,7 @@ impl ReceiptRefusal {
 		let part_committed = receipt.get(PART_COMMITTED) == Some(&Value::Bool(true));
 		match status {
 			"refused" | "blocked" if part_committed => Some(AgentResult::failed(&refusal, true)),
-			"refused" | "blocked" => Some(AgentResult::rejected(&refusal)),
+			"refused" | "blocked" => Some(refusal.nothing_ran()),
 			"failed" | "conflict" => Some(AgentResult::failed(&refusal, true)),
 			"uncertain" => Some(AgentResult::uncertain(&refusal)),
 			_ => None,

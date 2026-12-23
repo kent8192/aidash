@@ -37,6 +37,15 @@ pub(super) fn classified(
 	}
 }
 
+/// A typed refusal as the result of a call checked in `phase`. Only a call that ran nothing
+/// raises one from dispatch.
+pub(super) fn refused(refusal: &aidash_domain::tool::ReceiptRefusal, phase: Phase) -> AgentResult {
+	match phase {
+		Phase::BeforeDispatch | Phase::Dispatch => refusal.nothing_ran(),
+		Phase::AfterEffect => AgentResult::failed(refusal, true),
+	}
+}
+
 /// What a call ended with, before the Run records it.
 #[derive(Debug)]
 pub(super) enum Outcome {

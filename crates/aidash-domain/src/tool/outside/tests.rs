@@ -182,7 +182,14 @@ fn every_refusal_keeps_its_code_and_text_through_a_receipt(
 	#[case] message: &str,
 ) {
 	for (ended, status) in [
-		(Ended::Refused, AgentStatus::Rejected),
+		(
+			Ended::Refused,
+			if refusal.outage() {
+				AgentStatus::Failed
+			} else {
+				AgentStatus::Rejected
+			},
+		),
 		(Ended::Failed, AgentStatus::Failed),
 		(Ended::Uncertain, AgentStatus::Uncertain),
 	] {
@@ -194,6 +201,27 @@ fn every_refusal_keeps_its_code_and_text_through_a_receipt(
 		assert_eq!(explanation.code().as_str(), code);
 		assert_eq!(explanation.message().as_str(), message);
 	}
+}
+
+#[rstest]
+#[case::connection_store(OutsideRefusal::ConnectionUnavailable { resource: None }, AgentStatus::Failed)]
+#[case::listing(OutsideRefusal::ListingFailed { cause: words() }, AgentStatus::Failed)]
+#[case::secret(OutsideRefusal::SecretUnavailable { hint: None }, AgentStatus::Rejected)]
+fn an_outage_before_the_send_is_a_failure_that_ran_nothing(
+	#[case] refusal: OutsideRefusal,
+	#[case] status: AgentStatus,
+) {
+	let from_receipt = ReceiptRefusal::result(&refusal.clone().receipt(Ended::Refused)).unwrap();
+	let from_error = ReceiptRefusal::Outside(refusal).nothing_ran();
+
+	assert_eq!(from_receipt, from_error);
+	assert_eq!(from_error.status(), status);
+	let value = serde_json::to_value(&from_error).unwrap();
+	assert_eq!(value["error"]["may_have_run"], false);
+	assert_eq!(
+		from_error.repeat_code().is_none(),
+		status == AgentStatus::Failed
+	);
 }
 
 #[rstest]
