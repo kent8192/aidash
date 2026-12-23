@@ -195,3 +195,19 @@ readOnly: true
 {{- define "aidash.workloadReady" -}}
 exec: { command: [python3, -I, /opt/aidash/workload_enrol.py, --ready, {{ . | toString | quote }}] }
 {{- end -}}
+
+{{- define "aidash.runnerCallers" -}}
+{{- $callers := list "server" "worker" "migration" -}}
+{{- if and .Values.preview.enabled (not .Values.preview.inProcess) .Values.execution.runner.appPods.image -}}
+{{- $callers = append $callers "preview" -}}
+{{- end -}}
+{{- toJson $callers -}}
+{{- end -}}
+
+{{- /* App API tokens are signed with a key derived from the Deployment's framework
+key. A gateway that signs or checks them has to derive the same one as the server. */ -}}
+{{- define "aidash.frameworkKeyEnv" -}}
+{{- with .Values.server.existingSecret | default .Values.existingSecret -}}
+- { name: REINHARDT_SECRET_KEY, valueFrom: { secretKeyRef: { name: {{ . | quote }}, key: REINHARDT_SECRET_KEY, optional: true } } }
+{{- end -}}
+{{- end -}}

@@ -717,6 +717,19 @@ It uses a private kubeconfig, a new kind cluster and upstream gVisor, and delete
 only that cluster after saving health/resource evidence. ARM's archive checksum
 is used only for local verification; it does not establish a GKE ARM profile.
 
+### App Pods
+
+Tenant Apps, the built-in ones included, run in App Pods. Build their image from
+`runner/app_pod/Dockerfile` in the repository root and set
+`execution.runner.appPods.image` to its registry digest. It needs
+`execution.pods.enabled` and `execution.egress.enabled`, and `preview.enabled` to
+open an app. An App Pod answers only the Preview gateway and reaches only the
+Egress gateway. Without the image, apps are listed but do not open.
+
+A Preview gateway outside the API process and the Egress gateway sign or check App
+API tokens, so the chart gives both the server Secret's `REINHARDT_SECRET_KEY`, and
+no other key of that Secret.
+
 ### External Agent jobs
 
 Build the ACP worker from `runner/acp.Dockerfile` and set

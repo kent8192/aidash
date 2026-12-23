@@ -16,6 +16,8 @@ tokio.workspace = true
 uuid.workspace = true
 tracing = "0.1"
 libc = "0.2"
+async-trait.workspace = true
+serde_json.workspace = true
 
 metrics.workspace = true
 chrono.workspace = true
@@ -25,5 +27,3 @@ tokio = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 
 aidash-domain.workspace = true
-async-trait.workspace = true
-serde_json.workspace = true

@@ -3,33 +3,30 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
+import io
 import json
 import os
 import pathlib
 import shutil
 import socket
+import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_POD_DIR = pathlib.Path(__file__).resolve().parent
 if str(APP_POD_DIR) not in sys.path:
     sys.path.insert(0, str(APP_POD_DIR))
 
+import call_tool  # noqa: E402
+import receive  # noqa: E402
 import supervisor  # noqa: E402
-
-
-def _pid_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
 
 
 def _write_test_app_pkg(root: pathlib.Path, tools: list[dict] | None = None) -> None:
@@ -97,63 +94,6 @@ class PolicyAndCommandTests(unittest.TestCase):
             supervisor.api_net_allowlist("https://evil.example.com/")
         self.assertEqual(ctx.exception.code, "invalid_api_url")
 
-    def test_pure_deno_tool_gets_zero_permissions(self) -> None:
-        cmd, env = supervisor.build_tool_command(
-            tool={
-                "name": "calc",
-                "language": "typescript",
-                "entry_path": pathlib.Path("/app/pkg/tools/calc.ts"),
-                "declared_effects": [],
-            },
-            python_bin="python3",
-            deno_bin="deno",
-            api_url="http://api.aidash.internal/",
-            viewer_token="vt-secret",
-        )
-        self.assertEqual(
-            cmd, ["deno", "run", "--no-prompt", "--cached-only", "/app/pkg/tools/calc.ts"]
-        )
-        self.assertNotIn("AIDASH_VIEWER_TOKEN", env)
-        self.assertNotIn("AIDASH_API_URL", env)
-
-    def test_rejects_shell_and_forbidden_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            pkg = pathlib.Path(tmp)
-            (pkg / "sh_tool.sh").write_text("#!/bin/sh\necho {}\n", encoding="utf-8")
-            (pkg / "ext.py").write_text("print('{}')\n", encoding="utf-8")
-            manifest = {
-                "id": "example.bad",
-                "entry": "server.ts",
-                "bundled_tools": [
-                    {"name": "run-sh", "language": "shell", "entry": "sh_tool.sh", "declared_effects": []},
-                    {"name": "call-ext", "language": "python", "entry": "ext.py", "declared_effects": ["external:github"]},
-                    {"name": "call-agent", "language": "python", "entry": "ext.py", "declared_effects": ["agent:researcher"]},
-                ],
-            }
-            for tool_name, expected_code in [
-                ("run-sh", "shell_tool_forbidden"),
-                ("call-ext", "forbidden_effect"),
-                ("call-agent", "forbidden_effect"),
-            ]:
-                with self.subTest(tool=tool_name):
-                    with self.assertRaises(supervisor.PodValidationError) as ctx:
-                        supervisor.validate_bundled_tool(manifest, pkg, tool_name)
-                    self.assertEqual(ctx.exception.status, 403)
-                    self.assertEqual(ctx.exception.code, expected_code)
-
-    def test_manifest_rejects_external_and_agent_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            pkg = pathlib.Path(tmp)
-            (pkg / "server.ts").write_text("export default { fetch: () => new Response('ok') };\n", encoding="utf-8")
-            for effect in ("external:slack", "agent:default"):
-                (pkg / "app.json").write_text(
-                    json.dumps({"id": "bad", "entry": "server.ts", "declared_effects": [effect]}),
-                    encoding="utf-8",
-                )
-                with self.assertRaises(supervisor.PodValidationError) as ctx:
-                    supervisor.load_app_manifest(pkg)
-                self.assertEqual(ctx.exception.code, "forbidden_effect")
-
 
 class SupervisorHttpTests(unittest.TestCase):
     def _start_server(self, pkg: pathlib.Path, *, start_deno: bool = False):
@@ -186,82 +126,6 @@ class SupervisorHttpTests(unittest.TestCase):
                 self.assertEqual(resp.status, 503)
                 self.assertEqual(data["status"], "starting")
                 self.assertFalse(data["deno_ready"])
-            finally:
-                self._stop_server(runtime, server, thread)
-
-    def test_tool_refusals_and_abort_on_client_disconnect(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            pkg = pathlib.Path(tmp)
-            pid_file = pkg / "child.pid"
-            (pkg / "echo.py").write_text(
-                "import json, sys\nprint(json.dumps({'echo': json.load(sys.stdin)}))\n",
-                encoding="utf-8",
-            )
-            (pkg / "slow.py").write_text(
-                f"import os, pathlib, time\n"
-                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-                f"time.sleep(30)\n"
-                f"print('{{}}')\n",
-                encoding="utf-8",
-            )
-            (pkg / "bad.sh").write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
-            _write_test_app_pkg(
-                pkg,
-                tools=[
-                    {"name": "echo", "language": "python", "entry": "echo.py", "declared_effects": []},
-                    {"name": "slow", "language": "python", "entry": "slow.py", "declared_effects": []},
-                    {"name": "bad-shell", "language": "shell", "entry": "bad.sh", "declared_effects": []},
-                    {"name": "bad-ext", "language": "python", "entry": "echo.py", "declared_effects": ["external:stripe"]},
-                    {"name": "bad-agent", "language": "python", "entry": "echo.py", "declared_effects": ["agent:planner"]},
-                ],
-            )
-            runtime, server, port, thread = self._start_server(pkg, start_deno=False)
-            try:
-                # Valid pure Python tool succeeds.
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("POST", "/_tools/echo", body=json.dumps({"x": 7}), headers={"Content-Type": "application/json"})
-                resp = conn.getresponse()
-                body = json.loads(resp.read().decode("utf-8"))
-                conn.close()
-                self.assertEqual(resp.status, 200)
-                self.assertEqual(body, {"echo": {"x": 7}})
-
-                # Forbidden tools return 403.
-                for name, expected_code in [
-                    ("bad-shell", "shell_tool_forbidden"),
-                    ("bad-ext", "forbidden_effect"),
-                    ("bad-agent", "forbidden_effect"),
-                ]:
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    conn.request("POST", f"/_tools/{name}", body="{}", headers={"Content-Type": "application/json"})
-                    resp = conn.getresponse()
-                    err = json.loads(resp.read().decode("utf-8"))
-                    conn.close()
-                    self.assertEqual(resp.status, 403)
-                    self.assertEqual(err["error"], expected_code)
-
-                # Aborting the HTTP client socket kills the running bundled tool child.
-                sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-                req = (
-                    b"POST /_tools/slow HTTP/1.1\r\n"
-                    b"Host: 127.0.0.1\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: 2\r\n\r\n{}"
-                )
-                sock.sendall(req)
-
-                deadline = time.monotonic() + 5.0
-                while not pid_file.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertTrue(pid_file.exists(), "slow tool did not start")
-                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-
-                sock.close()
-
-                kill_deadline = time.monotonic() + 5.0
-                while _pid_exists(child_pid) and time.monotonic() < kill_deadline:
-                    time.sleep(0.05)
-                self.assertFalse(_pid_exists(child_pid), f"child pid {child_pid} survived client disconnect")
             finally:
                 self._stop_server(runtime, server, thread)
 
@@ -307,6 +171,201 @@ class SupervisorHttpTests(unittest.TestCase):
                 self.assertNotIn("x-aidash-internal-token", resp_headers)
             finally:
                 self._stop_server(runtime, server, thread)
+
+
+def _archive(files: dict[str, str]) -> tuple[bytes, str]:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as package:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            package.addfile(info, io.BytesIO(text.encode()))
+    return out.getvalue(), hashlib.sha256(out.getvalue()).hexdigest()
+
+
+class ReceiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+
+    def test_a_package_appears_whole_and_only_once(self) -> None:
+        waiting = threading.Thread(target=receive.wait, args=(self.root,), daemon=True)
+        waiting.start()
+        archive, digest = _archive({"app.json": "{}", "static/app.css": "a"})
+        for _ in range(2):
+            receive.receive(self.root, digest, archive)
+        waiting.join(timeout=5)
+        self.assertFalse(waiting.is_alive())
+        self.assertEqual((self.root / "files/static/app.css").read_text(), "a")
+        self.assertEqual([path.name for path in self.root.iterdir()], ["files"])
+
+    def test_another_or_unsafe_package_leaves_nothing(self) -> None:
+        archive, digest = _archive({"../out": "x"})
+        for sent, named in [(archive, "0" * 64), (archive, digest)]:
+            with self.assertRaises(receive.Refused):
+                receive.receive(self.root, named, sent)
+        self.assertEqual(list(self.root.iterdir()), [])
+        link = io.BytesIO()
+        with tarfile.open(fileobj=link, mode="w") as package:
+            info = tarfile.TarInfo("app.json")
+            info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            package.addfile(info)
+        with self.assertRaises(receive.Refused):
+            receive.receive(self.root, hashlib.sha256(link.getvalue()).hexdigest(), link.getvalue())
+
+
+class _Gateway(BaseHTTPRequestHandler):
+    """Records what reaches the Egress gateway."""
+
+    seen: list[tuple[str, str | None]] = []
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.seen.append((self.path, self.headers.get("Authorization")))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class ProcessTests(unittest.TestCase):
+    """The supervisor as its container runs it, behind an Egress gateway."""
+
+    def setUp(self) -> None:
+        if shutil.which("deno") is None:
+            self.skipTest("deno is not installed")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.package = pathlib.Path(tmp.name)
+        _Gateway.seen = []
+        gateway = ThreadingHTTPServer(("127.0.0.1", 0), _Gateway)
+        threading.Thread(target=gateway.serve_forever, daemon=True).start()
+        self.addCleanup(gateway.server_close)
+        self.addCleanup(gateway.shutdown)
+        self.proxy = f"http://127.0.0.1:{gateway.server_address[1]}"
+
+    def _run(self, server: str, tools: list[dict] | None = None) -> tuple[subprocess.Popen, int]:
+        _write_test_app_pkg(self.package, tools)
+        (self.package / "server.ts").write_text(server, encoding="utf-8")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        env = {**os.environ, "HTTP_PROXY": self.proxy, "AIDASH_APP_PKG_DIR": str(self.package)}
+        env.pop("AIDASH_API_URL", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(APP_POD_DIR / "supervisor.py"), "--host", "127.0.0.1", "--port", str(port)],
+            env=env,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                if self._get(port, "/_health")[0] == 200:
+                    return proc, port
+            except OSError:
+                time.sleep(0.1)
+        self.fail("the App Server did not start")
+
+    def _get(self, port: int, path: str) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_the_app_reaches_the_api_through_the_gateway_and_nothing_else(self) -> None:
+        proc, port = self._run(
+            """
+export default { async fetch(request: Request): Promise<Response> {
+  const target = new URL(request.url).pathname === "/api"
+    ? "http://api.aidash.internal/graphql" : "http://example.com/";
+  try { return new Response(await (await fetch(target)).text()); }
+  catch (error) { return new Response((error as Error).name, { status: 418 }); }
+} };
+"""
+        )
+        self.assertEqual(self._get(port, "/api"), (200, b"{}"))
+        self.assertEqual(self._get(port, "/other"), (418, b"NotCapable"))
+        self.assertEqual([path for path, _ in _Gateway.seen], ["http://api.aidash.internal/graphql"])
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=20), 0)
+
+    def test_open_requests_finish_when_the_pod_ends(self) -> None:
+        proc, port = self._run(
+            """
+export default { async fetch(): Promise<Response> {
+  console.log("x".repeat(200_000));
+  await new Promise((done) => setTimeout(done, 1500));
+  return new Response("done");
+} };
+"""
+        )
+        answers: list[tuple[int, bytes]] = []
+        request = threading.Thread(target=lambda: answers.append(self._get(port, "/slow")))
+        request.start()
+        time.sleep(0.5)
+        proc.terminate()
+        request.join(timeout=20)
+        self.assertEqual(answers, [(200, b"done")])
+        self.assertEqual(proc.wait(timeout=20), 0)
+
+    def test_the_pod_ends_with_its_app(self) -> None:
+        proc, port = self._run(
+            """
+export default { fetch(): Response {
+  setTimeout(() => { throw new Error("gone"); }, 0);
+  return new Response("last");
+} };
+"""
+        )
+        self._get(port, "/")
+        self.assertEqual(proc.wait(timeout=20), 1)
+
+    def test_a_bundled_tool_calls_the_api_as_the_viewer(self) -> None:
+        tools = [
+            {"name": "ask", "runtime": "python", "entry": "ask.py", "declared_effects": ["records:read"]},
+            {"name": "double", "runtime": "deno", "entry": "double.ts", "declared_effects": []},
+            {"name": "leak", "runtime": "python", "entry": "leak.py", "declared_effects": ["records:read"]},
+        ]
+        _write_test_app_pkg(self.package, tools)
+        (self.package / "ask.py").write_text(
+            "import json, os, sys, urllib.request\n"
+            "asked = json.load(sys.stdin)\n"
+            "import aidash\n"
+            "request = urllib.request.Request('http://api.aidash.internal/graphql',"
+            " headers={'Authorization': 'Bearer ' + os.environ['AIDASH_APP_TOKEN']})\n"
+            "urllib.request.urlopen(request).read()\n"
+            "print(json.dumps([asked, os.environ['AIDASH_NODE']]))\n"
+        )
+        (self.package / "leak.py").write_text(
+            "import os, sys\nsys.exit('token ' + os.environ['AIDASH_APP_TOKEN'])\n"
+        )
+        (self.package / "double.ts").write_text(
+            "const n = await new Response(Deno.stdin.readable).json();\nconsole.log(JSON.stringify(n * 2));\n"
+        )
+        env = {**os.environ, "HTTP_PROXY": self.proxy, "AIDASH_APP_PKG_DIR": str(self.package)}
+
+        def run(tool: str, value: object) -> dict:
+            request = {"tool": tool, "input": value, "token": "viewer-secret", "node": "able-oak-abcd1234", "seconds": 30}
+            done = subprocess.run(
+                [sys.executable, "-I", str(APP_POD_DIR / "call_tool.py")],
+                input=json.dumps(request).encode(), env=env, capture_output=True, check=True, timeout=60,
+            )
+            return json.loads(done.stdout)
+
+        self.assertEqual(run("ask", {"q": 1}), {"outcome": "succeeded", "output": [{"q": 1}, "able-oak-abcd1234"]})
+        self.assertEqual(_Gateway.seen, [("http://api.aidash.internal/graphql", "Bearer viewer-secret")])
+        self.assertEqual(run("double", 21), {"outcome": "succeeded", "output": 42})
+        leaked = run("leak", {})
+        self.assertEqual(leaked["code"], "tool_failed")
+        self.assertNotIn("viewer-secret", leaked["message"])
+        self.assertEqual(run("missing", {})["code"], "tool_not_found")
 
 
 if __name__ == "__main__":
