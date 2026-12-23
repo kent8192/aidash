@@ -505,7 +505,8 @@ impl Controller {
 					doc_cmd,
 					vec![],
 					usize::try_from(output_bytes)?.min(8 << 20),
-					seconds.clamp(1, 600),
+					// The job names its own time, which grows with the document.
+					seconds,
 				)
 				.await?;
 				guard.freeze().await?;

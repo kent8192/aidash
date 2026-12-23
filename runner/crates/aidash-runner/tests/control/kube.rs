@@ -48,6 +48,8 @@ pub struct Cluster {
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
+	/// How long each command run by `exec` may take, in the order they ran.
+	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
@@ -382,6 +384,7 @@ impl KubeTransport for Cluster {
 	}
 	async fn exec(&self, mut r: Exec) -> Execution {
 		self.commands.lock().unwrap().push(r.command.clone());
+		self.deadlines.lock().unwrap().push(r.deadline);
 		if r.command.get(1).is_some_and(|s| s == "fenced-exec") {
 			let binding: Value = serde_json::from_str(&r.command[2]).unwrap();
 			assert!(binding["pod_generation"].as_u64().unwrap() > 0);
