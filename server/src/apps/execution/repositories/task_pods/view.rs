@@ -1043,7 +1043,10 @@ pub(crate) async fn saved_tree(
 	if layer.discarded || layer.thread_deleted || layer.state == LayerState::Unsaved.as_str() {
 		return answer(TaskLayerFileLookup::Unavailable);
 	}
-	if layer.fold_pending && whole(layer).is_none() {
+	if (layer.fold_pending || layer.state == LayerState::Recovering.as_str())
+		&& whole(layer).is_none()
+	{
+		// Its files are being published, or its last copy is being checked.
 		return Ok(Err(Unserved::Pending(None)));
 	}
 	if layer.result_version_id.is_some() || layer.retained_version_id.is_some() {
@@ -1053,29 +1056,25 @@ pub(crate) async fn saved_tree(
 	if !layer.has_volume && !restores {
 		return Ok(Ok(SavedTree::of(tx, layer).await?));
 	}
-	// A volume that replaced a lost one has no copy yet that is known to be
-	// newer than what was lost.
-	if !layer.has_volume || !layer.lost {
-		match newest_copy(tx, layer).await? {
-			NewestCopy::Settling => return Ok(Err(Unserved::Pending(None))),
-			NewestCopy::Missing => return answer(TaskLayerFileLookup::Unavailable),
-			NewestCopy::Never => {}
-			NewestCopy::Saved => match inherit::stowed(tx, layer).await? {
-				inherit::Stowed::Ready(tree) => {
-					return Ok(Ok(SavedTree::copied(tx, layer, tree).await?));
-				}
-				inherit::Stowed::Waiting(wait) => {
-					return Ok(Err(Unserved::Pending(Some(TreeRequest {
-						tenant: layer.tenant.clone(),
-						layer: layer.id,
-						wait,
-					}))));
-				}
-				inherit::Stowed::Failed(_) | inherit::Stowed::Unsaved => {
-					return answer(TaskLayerFileLookup::Unavailable);
-				}
-			},
-		}
+	match newest_copy(tx, layer).await? {
+		NewestCopy::Settling => return Ok(Err(Unserved::Pending(None))),
+		NewestCopy::Missing => return answer(TaskLayerFileLookup::Unavailable),
+		NewestCopy::Never => {}
+		NewestCopy::Saved => match inherit::stowed(tx, layer).await? {
+			inherit::Stowed::Ready(tree) => {
+				return Ok(Ok(SavedTree::copied(tx, layer, tree).await?));
+			}
+			inherit::Stowed::Waiting(wait) => {
+				return Ok(Err(Unserved::Pending(Some(TreeRequest {
+					tenant: layer.tenant.clone(),
+					layer: layer.id,
+					wait,
+				}))));
+			}
+			inherit::Stowed::Failed(_) | inherit::Stowed::Unsaved => {
+				return answer(TaskLayerFileLookup::Unavailable);
+			}
+		},
 	}
 	if layer.last_stint_id.is_some() {
 		return answer(TaskLayerFileLookup::Unavailable);
@@ -1097,28 +1096,35 @@ enum NewestCopy {
 	Never,
 }
 
+/// Whether a Pod of `layer` may still write: it was told to stop and the
+/// Runner has not shown it gone.
+async fn stopping(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+) -> Result<bool> {
+	use crate::apps::execution::models::task_pods::TaskPod;
+	use aidash_domain::scratch::lifecycle::PodState;
+
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	Ok(pods.iter().any(|pod| {
+		pod.state == PodState::Draining.as_str()
+			|| pod.retiring.0.as_array().is_some_and(|old| !old.is_empty())
+	}))
+}
+
 async fn newest_copy(
 	tx: &mut crate::database::native::Transaction,
 	layer: &TaskLayer,
 ) -> Result<NewestCopy> {
-	use crate::apps::execution::models::task_pods::{
-		LayerCheckpoint, LayerStintEnd, TaskLayerCommand,
-	};
-	use aidash_domain::scratch::lifecycle::{CheckpointState, Command};
+	use crate::apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd};
+	use aidash_domain::scratch::lifecycle::CheckpointState;
 
-	let commands = TaskLayerCommand::objects()
-		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer.id)))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?;
-	for row in commands {
-		// Until the Pod is gone, its processes may still write.
-		if matches!(
-			serde_json::from_value(row.command.0)?,
-			Command::StopPod { .. } | Command::IdleStop { .. } | Command::DeletePod { .. }
-		) {
-			return Ok(NewestCopy::Settling);
-		}
+	if stopping(tx, layer).await? {
+		return Ok(NewestCopy::Settling);
 	}
 	let ended = LayerStintEnd::objects()
 		.filter(LayerStintEnd::field_layer_id().eq(layer.id))
@@ -1148,13 +1154,17 @@ async fn newest_copy(
 	}) {
 		return Ok(NewestCopy::Settling);
 	}
-	// The newest copy predates the last Stint when that Stint's own capture
-	// was given up. Without a row, a later copy or the final one covers it.
+	// The last Stint's own copy shows whether the newest one includes it.
+	// Without one, the Layer was already stopping when that Stint ended and its
+	// final copy includes it, unless the volume was lost before.
+	let final_copy = checkpoints.iter().any(|row| {
+		Some(row.position) == saved && row.final_generation == Some(layer.task_generation)
+	});
 	let current = layer.last_stint_id.is_none_or(|stint| {
-		checkpoints
-			.iter()
-			.find(|row| row.stint_id == Some(stint))
-			.is_none_or(|row| saved.is_some_and(|saved| row.position <= saved))
+		match checkpoints.iter().find(|row| row.stint_id == Some(stint)) {
+			Some(row) => saved.is_some_and(|saved| row.position <= saved),
+			None => final_copy || !layer.lost,
+		}
 	});
 	Ok(match saved {
 		Some(_) if current => NewestCopy::Saved,

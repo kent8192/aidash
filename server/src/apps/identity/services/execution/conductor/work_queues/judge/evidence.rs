@@ -63,6 +63,29 @@ pub(super) fn is_runner_outage(error: &Error) -> bool {
 		if failure.service == aidash_application::upstream::Service::Runner)
 }
 
+/// `data` without where each verified file was read. The same bytes are the
+/// same evidence whether a Pod served them or, once it stopped, its copy.
+fn by_content(data: &Value) -> Value {
+	let mut data = data.clone();
+	for (list, file) in [
+		("/transcript/first_readings", "/observation/file"),
+		("/aidash_item_evidence/verified_read_backs", "/file"),
+	] {
+		for entry in data
+			.pointer_mut(list)
+			.and_then(Value::as_array_mut)
+			.into_iter()
+			.flatten()
+		{
+			if let Some(file) = entry.pointer_mut(file).and_then(Value::as_object_mut) {
+				file.remove("version");
+				file.remove("source");
+			}
+		}
+	}
+	data
+}
+
 pub(super) struct Snapshot {
 	pub data: Value,
 	pub history: Value,
@@ -561,7 +584,7 @@ pub(super) async fn assemble(
         "aidash_deliverable_record":packet.deliverable,"aidash_captured_shell_results":packet.commands,
         "aidash_item_evidence":metadata});
 	let fingerprint = digest(&json!([
-		data,
+		by_content(&data),
 		packet.digest,
 		exec.evidence_requirements,
 		packet.failures
@@ -578,6 +601,33 @@ pub(super) async fn assemble(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_same_bytes_are_the_same_evidence_from_a_pod_and_from_its_copy() {
+		let data = |version: &str, source: &str, digest: &str| {
+			let file =
+				json!({"path": "out.txt", "version": version, "source": source, "digest": digest});
+			json!({
+				"transcript": {"first_readings": [
+					{"requirement": {}, "satisfied": true, "observation": {"file": file, "participant": "reader"}},
+					{"requirement": {}, "satisfied": false, "observation": null},
+				]},
+				"aidash_item_evidence": {"verified_read_backs": [{"participant": "reader", "file": file}]},
+			})
+		};
+		let pod = by_content(&data("pod:1:1:a", "task_pod", "a"));
+		assert_eq!(pod, by_content(&data("v2:a", "task_layer", "a")));
+		assert_ne!(pod, by_content(&data("v2:b", "task_layer", "b")));
+	}
+
+	#[test]
+	fn only_a_runner_that_does_not_answer_is_an_outage() {
+		use aidash_application::upstream::Service;
+		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
+		assert!(is_runner_outage(&failed(Service::Runner)));
+		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
+		assert!(!is_runner_outage(&Error::Forbidden));
+	}
 
 	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {

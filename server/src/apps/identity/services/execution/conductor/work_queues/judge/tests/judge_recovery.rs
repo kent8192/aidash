@@ -3326,6 +3326,8 @@ impl ReaderLayer {
 						"storage_bytes",
 						"last_active_at",
 						"state",
+						"outcome",
+						"has_volume",
 					]
 					.map(Alias::new),
 				)
@@ -3339,6 +3341,8 @@ impl ReaderLayer {
 					Expr::value(1_i64 << 30),
 					Expr::value(Utc::now()),
 					Expr::value("released"),
+					Expr::value("empty"),
+					Expr::value(false),
 				])
 				.to_string(PostgresQueryBuilder),
 		)

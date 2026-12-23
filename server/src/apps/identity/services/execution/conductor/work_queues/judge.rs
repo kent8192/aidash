@@ -398,7 +398,7 @@ enum ApplyOutcome {
 	Applied,
 	DeferredSlotFull,
 	/// The files a paid verdict rests on cannot be read again yet.
-	DeferredStale,
+	DeferredUnread,
 }
 
 #[derive(Clone)]
@@ -4589,9 +4589,12 @@ async fn apply_judgment_in_tx(
 			Ok(now) if now.fingerprint == before.fingerprint => decision,
 			Ok(_) => AppliedDecision::Changed,
 			// Keep the lease and the paid receipt: the evidence may prove
-			// unchanged once the checkpoint or the new Pod has settled.
-			Err(err) if is_paid && evidence::is_stale(&err) => {
-				return Ok(ApplyOutcome::DeferredStale);
+			// unchanged once the checkpoint, the new Pod or the Runner has
+			// settled.
+			Err(err)
+				if is_paid && (evidence::is_stale(&err) || evidence::is_runner_outage(&err)) =>
+			{
+				return Ok(ApplyOutcome::DeferredUnread);
 			}
 			Err(err) => {
 				checked = unavailable(err)?;
@@ -5199,7 +5202,7 @@ pub(crate) async fn apply_next_card_judge_request(
 					};
 					if matches!(
 						applied,
-						ApplyOutcome::DeferredSlotFull | ApplyOutcome::DeferredStale
+						ApplyOutcome::DeferredSlotFull | ApplyOutcome::DeferredUnread
 					) {
 						access
 							.tx
