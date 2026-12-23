@@ -83,6 +83,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "fancy-regex",
  "futures-util",
  "hmac 0.12.1",
  "jsonschema",
