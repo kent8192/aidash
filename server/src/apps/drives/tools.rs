@@ -254,14 +254,21 @@ pub(crate) async fn read(
 			.map(Read::Ready);
 	}
 	let path = aidash_domain::drive::path(&location.path)?;
-	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
-		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
-		if drawn.is_some() {
-			return Err(because(DriveReason::FileChanged));
+	let entry = match db::named_file(access, &drive, &grant, path, Some(version)).await? {
+		db::Named::Found(entry) => *entry,
+		named @ (db::Named::Absent | db::Named::Hidden) => {
+			// A dependency on a hidden file would fail the Run's next revalidation, which
+			// would tell it that the file is there.
+			if matches!(named, db::Named::Absent) {
+				super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
+			}
+			if drawn.is_some() {
+				return Err(because(DriveReason::FileChanged));
+			}
+			return Ok(Read::Ready(
+				json!({"status":"absent","path":path,"version":version}),
+			));
 		}
-		return Ok(Read::Ready(
-			json!({"status":"absent","path":path,"version":version}),
-		));
 	};
 	// A replacement can have the same bytes but a new publication and
 	// source grant. Keep the original entry as well as the page digest.

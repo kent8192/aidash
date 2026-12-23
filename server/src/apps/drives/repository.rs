@@ -294,6 +294,32 @@ pub(super) async fn find_file(
 	path: &str,
 	version: Option<i64>,
 ) -> Result<Option<Entry>> {
+	match named_file(access, drive, grant, path, version).await? {
+		Named::Absent => Ok(None),
+		Named::Hidden => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		)),
+		Named::Found(entry) => Ok(Some(*entry)),
+	}
+}
+
+/// What a file's name leads to for this caller.
+pub(super) enum Named {
+	Absent,
+	/// The caller cannot read what the file's producer read. Listings and searches leave the
+	/// file out, so a Run that asks for it by name is answered as for an absent one, without
+	/// learning that it is there (ADR 0258).
+	Hidden,
+	Found(Box<Entry>),
+}
+
+pub(super) async fn named_file(
+	access: &mut Access,
+	drive: &Drive,
+	grant: &Grant,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Named> {
 	let path = drive::path(path)?;
 	if !grant.authority().reads(drive.closed, path) {
 		return Err(Error::ForbiddenBecause(
@@ -303,14 +329,12 @@ pub(super) async fn find_file(
 	let mut query = snapshot(drive, &grant.tenant, version.unwrap_or(drive.head))?;
 	query.and_where(col("path").eq(Expr::value(path)));
 	let Some(entry) = rows::<Entry>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(None);
+		return Ok(Named::Absent);
 	};
 	if !producer_readable(access, &grant.tenant, drive.id, entry.file.added_in_version).await? {
-		return Err(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::DriveAccessDenied,
-		));
+		return Ok(Named::Hidden);
 	}
-	Ok(Some(entry))
+	Ok(Named::Found(Box::new(entry)))
 }
 
 /// Authorize reading a specific Drive file under the caller's live `Access`

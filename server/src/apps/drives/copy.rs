@@ -367,14 +367,21 @@ async fn admit(
 			.await?;
 	let managed = pinned || input.drive.version.is_some();
 	let path = aidash_domain::drive::path(&input.drive.path)?;
-	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
-		if managed {
-			super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
-			return Ok(Admission::Answer(
-				json!({"status":"absent","path":path,"version":version}),
-			));
+	let entry = match db::named_file(access, &drive, &grant, path, Some(version)).await? {
+		db::Named::Found(entry) => *entry,
+		named @ (db::Named::Absent | db::Named::Hidden) => {
+			if managed {
+				// See `file_read`: only an absent file becomes a dependency.
+				if matches!(named, db::Named::Absent) {
+					super::dependencies::record(access, run, &drive, path, version, false, &[])
+						.await?;
+				}
+				return Ok(Admission::Answer(
+					json!({"status":"absent","path":path,"version":version}),
+				));
+			}
+			return Err(super::tools::raise(DriveRefusal::NotFound));
 		}
-		return Err(super::tools::raise(DriveRefusal::NotFound));
 	};
 	// A copy can be the Task's first Pod use, so it places the Task Pod, with
 	// no transaction open: the first pass hands the placement to the lease's
