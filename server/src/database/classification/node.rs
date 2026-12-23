@@ -329,7 +329,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "tenant_deletions"
 		| "tenants"
 		| "memory_learning_discovery"
-		| "memory_tenant_scope"
 		| "semantic_vector_collections"
 		| "marketplace_audiences"
 		| "marketplace_consents"

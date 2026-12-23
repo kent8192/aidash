@@ -2529,37 +2529,6 @@ impl Access {
 		}
 	}
 
-	/// The Nodes this authority found silent, taken so that a publisher view
-	/// can hand them back to the reader it ran for (#751).
-	pub(crate) fn take_peer_marks(&mut self) -> std::collections::BTreeSet<String> {
-		std::mem::take(&mut self.unavailable_peers)
-	}
-
-	/// Preserve discoverable peer marks from the publisher for retries. Only
-	/// its final row outcome may identify an unconfirmed row to the reader.
-	pub(crate) async fn adopt_silent_peers(
-		&mut self,
-		nodes: impl IntoIterator<Item = String>,
-		row_silence: Option<String>,
-	) -> Result<()> {
-		let mut nodes: std::collections::BTreeSet<String> = nodes.into_iter().collect();
-		if let Some(node) = &row_silence {
-			nodes.insert(node.clone());
-		}
-		for node in nodes {
-			let resource = self.resource("node", &node, json!({"remote_node":node}));
-			if self.decide(&resource, "federation.discover").await? {
-				let earlier = self.row_silence.take();
-				self.skip_peer(&node);
-				self.row_silence = earlier;
-				if row_silence.as_deref() == Some(node.as_str()) {
-					self.row_silence.get_or_insert(node);
-				}
-			}
-		}
-		Ok(())
-	}
-
 	/// The error for a Run whose graph a memory step found invalid, for the call
 	/// that began at `mark`. `Authority` and `Invalidated` both come from a read
 	/// that was not confirmed, so when this call's own checks met a Node that did

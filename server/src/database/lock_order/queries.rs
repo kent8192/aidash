@@ -88,8 +88,6 @@ pub(crate) enum GatewayLock {
 	},
 	OauthConnection(Uuid),
 	ExternalInvocation(String),
-	Tenant(String),
-	Sharing(String),
 	SourceThread(Uuid),
 	Requester(Uuid),
 	JournalRange {
@@ -249,18 +247,6 @@ impl GatewayLock {
 				vec![entry(
 					Invocations,
 					LockKey::Text(key.clone()),
-					LockMode::Share,
-				)]
-			}
-			Self::Tenant(name) => vec![entry(
-				Tenants,
-				LockKey::Text(name.clone()),
-				LockMode::KeyShare,
-			)],
-			Self::Sharing(tenant) => {
-				vec![entry(
-					MemoryTenantScope,
-					LockKey::Text(tenant.clone()),
 					LockMode::Share,
 				)]
 			}
@@ -431,8 +417,6 @@ impl GatewayLock {
 				"public.aidash_lock_external_invocation(?)",
 				vec![Expr::value(key.as_str()).into()],
 			),
-			Self::Tenant(_) => ("public.aidash_lock_tenant()", vec![]),
-			Self::Sharing(_) => ("public.aidash_lock_sharing()", vec![]),
 			Self::SourceThread(id) => (
 				"public.aidash_lock_source_thread(?)",
 				vec![Expr::value(*id).into()],

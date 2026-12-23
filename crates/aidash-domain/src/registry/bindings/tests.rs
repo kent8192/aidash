@@ -950,7 +950,7 @@ fn an_agent_from_before_image_retrieval_binds_thread_message_1_1_0() {
 
 #[test]
 fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
-	use crate::tool::preinstalled::{MemoryGroup, disabled};
+	use crate::tool::preinstalled::disabled;
 	let id = QualifiedRef::builtin("aidash://node-a", "agent");
 	let mut config = agent();
 	assert!(!config.memory_lookup_disabled(&[]));
@@ -966,16 +966,6 @@ fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 		config.validate().unwrap();
 		assert_eq!(config.memory_lookup_disabled(&[]), lookup);
 		assert_eq!(config.memory_edit_disabled(&[]), !lookup);
-		assert_eq!(
-			config.exposure_policy().memory_group("memory_amend"),
-			Some(MemoryGroup::Edit)
-		);
-		assert_eq!(
-			config.exposure_policy().memory_group("memory_read"),
-			Some(MemoryGroup::Lookup)
-		);
-		assert_eq!(config.exposure_policy().memory_group("memory_recall"), None);
-		assert_eq!(config.exposure_policy().memory_group("memory_mutate"), None);
 		let defaults = config.internal_memory_defaults(&id);
 		assert_eq!(defaults.len(), if lookup { 1 } else { 3 });
 		assert!(

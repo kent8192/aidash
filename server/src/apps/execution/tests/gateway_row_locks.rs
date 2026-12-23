@@ -63,8 +63,6 @@ const CASES: &[(&str, &str, &str)] = &[
 		"external_invocation('call')",
 		"idempotency_key, status, connection_id, run_id",
 	),
-	("tenants", "tenant()", ""),
-	("memory_tenant_scope", "sharing()", ""),
 	("threads", "source_thread(ID)", "id, node, created_by"),
 	(
 		"drive_versions",

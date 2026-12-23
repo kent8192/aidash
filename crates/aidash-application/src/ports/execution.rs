@@ -480,15 +480,6 @@ pub trait ExecutionStore: Send + Sync {
 		)
 		.await
 	}
-	/// Journal platform notices and publish the Run event without ending the lease.
-	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(
-			run,
-			token,
-			aidash_domain::run_state::RunEventKind::MemoryNotice,
-		)
-		.await
-	}
 	/// Persist updated `MemoryRecall` hydration digests and authorization
 	/// rewrite counter without ending the lease.
 	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {

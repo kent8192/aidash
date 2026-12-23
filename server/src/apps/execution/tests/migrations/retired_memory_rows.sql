@@ -44,5 +44,12 @@ VALUES
             "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
             "bindings": [], "remove_default": ["memory_mutate"]
         }
+    }'),
+    ('acme', 'aidash.conductor', '0.1.0', 'agent', '{
+        "id": "aidash.conductor", "version": "0.1.0", "kind": "agent",
+        "config": {
+            "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
+            "bindings": [], "remove_default": ["memory_recall", "task_create", "memory_mutate"]
+        }
     }');
 SET session_replication_role = origin;

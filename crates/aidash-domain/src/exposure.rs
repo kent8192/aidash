@@ -119,12 +119,6 @@ impl ExposurePolicy {
 			DEFAULT_TOOLS.to_vec()
 		}
 	}
-	/// Internal Preinstalled Memory tools require `deferred@1`.
-	pub fn memory_group(&self, operation: &str) -> Option<crate::tool::preinstalled::MemoryGroup> {
-		self.is_deferred()
-			.then(|| crate::tool::preinstalled::MemoryGroup::switch(operation))
-			.flatten()
-	}
 
 	/// Defaults that bound Skills require and that receive origin `SkillSupport`.
 	pub fn skill_support_tools(&self) -> &'static [&'static str] {

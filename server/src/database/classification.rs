@@ -485,7 +485,6 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "memory_remote_read_gates", TenantOwned),
 	table("knowledge", "memory_run_bindings", TenantOwned),
 	table("knowledge", "memory_task_participants", TenantOwned),
-	table("knowledge", "memory_tenant_scope", TenantOwned),
 	table("knowledge", "semantic_collections", TenantOwned),
 	table("knowledge", "semantic_entries", TenantOwned),
 	table("knowledge", "semantic_image_ledgers", TenantOwned),

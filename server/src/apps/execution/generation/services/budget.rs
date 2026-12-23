@@ -30,48 +30,6 @@ pub(crate) async fn capture(
 	.map_err(Into::into)
 }
 
-/// Charge one attempt to the ancestors of every origin. Each authority is
-/// checked in its own short transaction before the charge opens one.
-pub(crate) fn capture_many<'a>(
-	outside: &'a mut OutsideTx,
-	authorities: &'a [&'a PinnedAuthority],
-	store: &'a Store,
-	run: Uuid,
-	attempt: Uuid,
-) -> BoxFuture<'a, Result<Option<Attribution>>> {
-	struct Union(Vec<Uuid>);
-	#[async_trait::async_trait]
-	impl GenerationInferenceAuthority for Union {
-		async fn requests(&mut self, _: &str) -> aidash_application::Result<Vec<Uuid>> {
-			Ok(self.0.clone())
-		}
-	}
-	Box::pin(async move {
-		let mut requests = std::collections::BTreeSet::new();
-		// Every lease of one Run belongs to the Run's Tenant.
-		let tenancy = authorities
-			.first()
-			.ok_or(crate::Error::Forbidden)?
-			.tenancy()?;
-		for authority in authorities {
-			requests.extend(ancestors(outside, authority, store).await?);
-		}
-		charge(
-			outside,
-			"generation::budget::capture_many",
-			Box::pin(Attribution::capture(
-				&mut Union(requests.into_iter().collect()),
-				Arc::new(crate::bootstrap::generation_inference_repository(
-					store, tenancy,
-				)),
-				run,
-				attempt,
-			)),
-		)
-		.await
-	})
-}
-
 fn ancestors<'a>(
 	outside: &'a mut OutsideTx,
 	authority: &'a PinnedAuthority,

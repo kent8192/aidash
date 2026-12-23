@@ -320,7 +320,6 @@ resources! {
 	AdvisoryMemoryModel = 2610 => "@memory_model bank-prefix-xor-1250015",
 	AdvisoryPaidAdmission = 2620 => "@paid_admission hash(tenant/key,1267001)",
 	AdvisoryLegacyReembedding = 2630 => "@legacy_reembedding hash(tenant,1019022)",
-	MemoryTenantScope = 2640 => "memory_tenant_scope",
 	MemoryBanks = 2660 => "memory_banks",
 	MemoryTaskParticipants = 2710 => "memory_task_participants",
 	MemoryRunBindings = 2720 => "memory_run_bindings",

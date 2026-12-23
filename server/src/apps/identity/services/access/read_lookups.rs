@@ -1115,9 +1115,6 @@ impl Access {
 				.collect(),
 		)
 	}
-	pub(crate) fn state_metadata(&mut self, run: Uuid) -> Option<domain::RunMetadata> {
-		self.current_state_rows()?.metadata(run).cloned()
-	}
 	pub(crate) fn state_binding_exists(&mut self, run: Uuid) -> Option<bool> {
 		let rows = self.current_state_rows()?;
 		rows.metadata(run)?;

@@ -28,6 +28,8 @@ DROP FUNCTION public.aidash_lock_run_reads(uuid, bigint);
 DROP FUNCTION public.aidash_lock_publication(uuid);
 DROP FUNCTION public.aidash_lock_unit(uuid);
 DROP FUNCTION public.aidash_lock_bank_settings(uuid);
+DROP FUNCTION public.aidash_lock_sharing();
+DROP FUNCTION public.aidash_lock_tenant();
 
 -- Remove forced RLS policies explicitly before dropping the retired tables.
 DROP POLICY tenant_isolation ON public.memory_unit_origins;
@@ -48,6 +50,7 @@ DROP POLICY tenant_isolation ON public.memory_run_read_gates;
 DROP POLICY tenant_isolation ON public.memory_remote_reads;
 DROP POLICY tenant_isolation ON public.memory_receiver_caches;
 DROP POLICY tenant_isolation ON public.memory_units;
+DROP POLICY tenant_isolation ON public.memory_tenant_scope;
 
 -- Drop dependent tables before memory_units (foreign keys reference memory_units).
 DROP TABLE public.memory_unit_origins;
@@ -68,3 +71,6 @@ DROP TABLE public.memory_run_read_gates;
 DROP TABLE public.memory_remote_reads;
 DROP TABLE public.memory_receiver_caches;
 DROP TABLE public.memory_units;
+
+-- Only the recall of units read how far a Tenant lets its Agents share memory.
+DROP TABLE public.memory_tenant_scope;

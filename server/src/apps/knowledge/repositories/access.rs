@@ -99,15 +99,6 @@ impl Lease<'_> {
 			})
 			.await
 	}
-	/// Run system work that reaches every Tenant's knowledge for `reason`.
-	pub(crate) async fn scoped_deployment<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		reason: DeploymentScopeReason,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_within(outside, store, &TenancyScope::Deployment(reason), work).await
-	}
 	/// Run `work` under the authority saved with work on `thread`.
 	pub(crate) async fn scoped_restore<T>(
 		outside: &mut OutsideTx,
@@ -117,15 +108,6 @@ impl Lease<'_> {
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
 		Self::scoped_resume(outside, store, authority, None, thread, false, work).await
-	}
-	pub(crate) async fn scoped_restore_proof<T>(
-		outside: &mut OutsideTx,
-		store: &Store,
-		authority: Value,
-		thread: Uuid,
-		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
-	) -> Result<T> {
-		Self::scoped_resume(outside, store, authority, None, thread, true, work).await
 	}
 	/// Run `work` under `authority` as the caller that signed in with `session`.
 	/// A sign-in that ended since then refuses to open. Durable work has no

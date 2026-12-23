@@ -61,4 +61,7 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::DropTable {
 			name: "memory_units".into(),
 		})
+		.add_operation(Operation::DropTable {
+			name: "memory_tenant_scope".into(),
+		})
 }

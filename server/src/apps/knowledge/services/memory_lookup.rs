@@ -28,19 +28,6 @@ use uuid::Uuid;
 pub(crate) mod l0;
 pub(crate) mod live;
 
-/// Live check covering both Tenant `disabled_preinstalled_tools` and Agent
-/// `remove_default` exclusions for Internal Preinstalled `Memory Lookup`,
-/// as the legacy recall tools and `Memory Semantic Search` apply it.
-pub(crate) async fn lookup_disabled(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	tenant: &str,
-	snapshot: Option<&BindingSnapshot>,
-) -> Result<bool> {
-	let (disabled, agent) = switches(tx, tenant, snapshot).await?;
-	Ok(MemoryGroup::Lookup.disabled(&disabled, &[])
-		|| agent.is_some_and(|(_, config)| config.memory_lookup_disabled(&disabled)))
-}
-
 /// The same switches for document reads and L0 injection. The default Conductor
 /// removes the legacy recall names and still reads the shared scopes (ADR 0241).
 pub(crate) async fn document_lookup_disabled(

@@ -129,4 +129,5 @@ Stage 4 removed the Hindsight engine before the acceptance criteria above were m
 - Stored Memory units are not converted into documents. Aidash has no deployment that holds any.
 - Memory no longer crosses a Remote Grant as recalled units, so the receiving Node keeps no copy to clean up.
 - An Agent saved with `legacy@1` exposure has no Memory tool until it moves to `deferred@1` ([ADR 0250](0250-retire-legacy-exposure-policy-in-favor-of-deferred-v1.md)). The transitional read/write adapter of ADR 0241 is not kept.
+- The Tenant setting for how far Agents share memory (`GET` and `PUT /api/tenants/{tenant}/memory-scope`, `memory_tenant_scope`) is removed. Only recall of units read it. The scope of a document decides who reads it.
 - The external recovery ledger keeps only its epoch and serving gate. Revocation fences for documents live in PostgreSQL.

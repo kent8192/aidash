@@ -304,6 +304,16 @@ CREATE TABLE public.memory_receiver_caches (
 );
 CREATE TRIGGER memory_receiver_caches_atomic BEFORE INSERT OR UPDATE OR DELETE ON public.memory_receiver_caches FOR EACH STATEMENT EXECUTE FUNCTION public.atomic_write_guard();
 
+CREATE TABLE public.memory_tenant_scope (
+    tenant text NOT NULL PRIMARY KEY,
+    scope text NOT NULL,
+    revision bigint NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    CONSTRAINT memory_scope_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name) ON DELETE CASCADE,
+    CONSTRAINT memory_scope_valid CHECK (scope IN ('workspace', 'tenant_agent') AND revision > 0)
+);
+CREATE TRIGGER memory_tenant_scope_atomic BEFORE INSERT OR UPDATE OR DELETE ON public.memory_tenant_scope FOR EACH STATEMENT EXECUTE FUNCTION public.atomic_write_guard();
+
 -- Restore forced tenant isolation RLS policies.
 DO $$
 DECLARE
@@ -327,7 +337,8 @@ BEGIN
         'memory_unit_origins',
         'memory_unit_retention',
         'memory_unit_run_origins',
-        'memory_units'
+        'memory_units',
+        'memory_tenant_scope'
     ]
     LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -410,3 +421,37 @@ END
 $lock$;
 REVOKE ALL ON FUNCTION public.aidash_lock_run_reads(uuid, bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.aidash_lock_run_reads(uuid, bigint) TO aidash_dml, aidash_preview;
+
+CREATE FUNCTION public.aidash_lock_tenant() RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $lock$
+DECLARE
+    owner_tenant text := public.aidash_scope_tenant();
+BEGIN
+    IF owner_tenant IS NULL THEN
+        RAISE EXCEPTION 'Tenant scope required' USING ERRCODE = 'TS001';
+    END IF;
+    PERFORM 1 FROM public.tenants AS r
+     WHERE r.name = owner_tenant
+     FOR KEY SHARE;
+    RETURN FOUND;
+END
+$lock$;
+REVOKE ALL ON FUNCTION public.aidash_lock_tenant() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.aidash_lock_tenant() TO aidash_dml, aidash_preview;
+
+CREATE FUNCTION public.aidash_lock_sharing() RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $lock$
+DECLARE
+    owner_tenant text := public.aidash_scope_tenant();
+BEGIN
+    IF owner_tenant IS NULL THEN
+        RAISE EXCEPTION 'Tenant scope required' USING ERRCODE = 'TS001';
+    END IF;
+    PERFORM 1 FROM public.memory_tenant_scope AS r
+     WHERE r.tenant = owner_tenant
+     FOR SHARE;
+    RETURN FOUND;
+END
+$lock$;
+REVOKE ALL ON FUNCTION public.aidash_lock_sharing() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.aidash_lock_sharing() TO aidash_dml, aidash_preview;

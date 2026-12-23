@@ -3,7 +3,7 @@
 For #1981 (ADR 0241, ADR 0242), `knowledge/0088_retire_legacy_hindsight` (after
 `knowledge/0087_memory_reconciliation_state` and
 `execution/0335_journal_maintenance`) drops the tables of the retired Hindsight
-engine and ends its queued jobs. The stored Memory units are not converted, so they are
+engine, with the Tenant sharing setting that only it read, and ends its queued jobs. The stored Memory units are not converted, so they are
 lost. The step is raw SQL: the tables carry forced row policies, composite keys,
 PGroonga indexes, triggers and row-lock functions that a typed DropTable cannot
 drop or recreate. Reversal recreates the empty schema, not the rows.

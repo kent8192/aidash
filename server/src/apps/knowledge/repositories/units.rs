@@ -17,33 +17,6 @@ use uuid::Uuid;
 
 // Run evidence hashes ordered JSON. Retain the previous writer's bytes for
 // rollback. Match the exact final fields so nested payloads are never edited.
-fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
-	if run.lease_owner.is_some() {
-		return Err(Error::Conflict("completed Run still has a lease".into()));
-	}
-	let updated = serde_json::to_string(&run.updated_at)?;
-	let causes = serde_json::to_string(&run.causes)?;
-	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
-	let prefix = current
-		.strip_suffix(&suffix)
-		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
-	let field = if run.causes == Default::default() {
-		// Before 0310 a successful Run always had a null error.
-		r#""error":null"#.to_owned()
-	} else {
-		// Never drop diagnostic fields that the legacy format cannot express.
-		format!(r#""causes":{causes}"#)
-	};
-	Ok(format!(
-		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	))
-}
-
-pub(super) fn run_proof_digest(run: &aidash_domain::Run) -> Result<String> {
-	Ok(aidash_domain::semantic::indexing::content_digest(
-		&proof_snapshot(run, &serde_json::to_string(run)?)?,
-	))
-}
 
 pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
 	use aidash_domain::semantic::indexing::content_digest;
@@ -485,34 +458,6 @@ pub(super) async fn drive_file_origin(
 	let node = access.thread_node(thread).await?;
 	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
 	Ok(origin)
-}
-
-/// The existing Run provenance under the reader's authority, without opening
-/// the Run's memory bank. The caller checks the source Thread.
-pub(super) async fn run_source(lease: &mut Lease<'_>, thread: Uuid, id: Uuid) -> Result<()> {
-	let mut query = Query::select();
-	query
-		.column(ColumnRef::Asterisk)
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
-	let key = LockKey::Uuid(id);
-	let behavior = lock_order::late(
-		lease.tx(),
-		LockResource::TaskExecutions,
-		std::slice::from_ref(&key),
-	);
-	let run: aidash_domain::RunMetadata = lock_order::queries::query_optional_record(
-		lease.tx().as_mut(),
-		LockResource::TaskExecutions,
-		vec![key],
-		LockMode::KeyShare,
-		behavior,
-		query,
-	)
-	.await?
-	.ok_or_else(|| Error::Conflict("memory Run source removed".into()))?;
-	RunVisibility::Dependency.require(lease.access(), run).await
 }
 
 /// Check that every source still exists, is unchanged and may be disclosed. More

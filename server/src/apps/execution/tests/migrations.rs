@@ -10982,6 +10982,14 @@ async fn retiring_legacy_memory_keeps_dreaming_work_and_agent_choices(
 	.await
 	.unwrap();
 	assert_eq!(installed, json!(["memory_edit"]));
+	// The Conductor gave up only the retired tools. It still looks up documents.
+	let conductor: Value = sqlx::query_scalar(
+		"SELECT metadata #> '{config,remove_default}' FROM registry WHERE id = 'aidash.conductor' AND version = '0.1.0'",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(conductor, json!(["task_create"]));
 	let units: Option<String> = sqlx::query_scalar("SELECT to_regclass('memory_units')::text")
 		.fetch_one(&pool)
 		.await

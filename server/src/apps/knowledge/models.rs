@@ -8,9 +8,7 @@ pub use memory_documents::{MemoryDocument, MemoryFactSupersession, MemoryVerifie
 pub(crate) mod memory_banks;
 mod memory_journal_proof;
 pub(crate) mod memory_records;
-mod memory_tenant_scope;
 pub use memory_journal_proof::MemoryJournalProof;
-pub use memory_tenant_scope::MemoryTenantScope;
 mod read_dependencies;
 
 mod semantic_collections;

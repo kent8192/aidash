@@ -38,65 +38,6 @@ pub fn citable_tool_result(result: &serde_json::Value) -> bool {
 		&& !ContextEvent::is_withheld_result(result)
 }
 
-/// Where built-in memory may be recalled across Runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SharingScope {
-	Thread,
-	#[default]
-	TenantAgent,
-}
-impl SharingScope {
-	pub fn permits(self, same_tenant: bool, same_thread: bool, same_agent: bool) -> bool {
-		same_tenant && (same_thread || self == Self::TenantAgent && same_agent)
-	}
-}
-
-/// Audience of a Built-in Memory fact after proving live access to its Thread.
-#[derive(Debug, Clone, Copy)]
-pub struct RecallAudience {
-	pub scope: SharingScope,
-	pub same_thread: bool,
-	/// The Tenant explicitly selected Agent sharing and the Run is at the
-	/// same Home as the source, the boundary in force before decision 38.
-	pub legacy_agent_sharing: bool,
-	pub duty: Option<Uuid>,
-}
-impl RecallAudience {
-	pub fn admits_legacy(self) -> bool {
-		self.same_thread || (self.scope == SharingScope::TenantAgent && self.legacy_agent_sharing)
-	}
-	pub fn permits(
-		self,
-		request_scoped: bool,
-		same_agent: bool,
-		source_duty: Option<Uuid>,
-	) -> bool {
-		// A fact in the requester's own Thread is one the requester may read,
-		// whatever the Tenant's sharing scope says.
-		if self.same_thread {
-			return true;
-		}
-		// A Duty's facts belong to the Duty across all of its Threads.
-		if let Some(duty) = source_duty {
-			return self.duty == Some(duty);
-		}
-		if self.scope == SharingScope::Thread {
-			return false;
-		}
-		if !request_scoped {
-			return self.legacy_agent_sharing && same_agent;
-		}
-		self.scope.permits(true, false, same_agent)
-	}
-	/// A fact in a Node's shared bank (ADR 0196) reaches every Agent on the
-	/// Node whatever the scope, but one from a Duty's Run stays with that Duty
-	/// across all of its Threads (ADR 0173), as in [`Self::permits`].
-	pub fn permits_node_shared(self, source_duty: Option<Uuid>) -> bool {
-		self.same_thread || source_duty.is_none_or(|duty| self.duty == Some(duty))
-	}
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
@@ -370,23 +311,6 @@ impl Evidence {
 			| Self::Message { .. }
 			| Self::Deliverable { .. }
 			| Self::DriveFile { .. } => None,
-		}
-	}
-	/// A source outside every Thread. Other sources are in the Thread whose
-	/// bank holds the fact, which the requester must be able to read (ADR
-	/// 0173). A Drive file's own access decides instead (ADR 0196). A Unit
-	/// stands for its own sources.
-	pub fn threadless(&self) -> bool {
-		match self {
-			Self::DriveFile { .. } => true,
-			Self::Publication { .. }
-			| Self::Unit { .. }
-			| Self::Message { .. }
-			| Self::Deliverable { .. }
-			| Self::HumanResponse { .. }
-			| Self::ExternalCall { .. }
-			| Self::Run { .. }
-			| Self::JournalRange { .. } => false,
 		}
 	}
 	pub fn is_versioned_learning_source(&self) -> bool {
@@ -779,10 +703,6 @@ pub enum DeletionMark {
 }
 
 impl DeletionMark {
-	/// Replaces the deleted Unit's quote in marks, notices, and its tombstone
-	/// once the purge job erases that Unit's body. The mark itself remains.
-	pub const PURGED_TEXT: &str = "[Purged: the text of the deleted fact is no longer kept.]";
-
 	pub fn new(deleted_unit: Uuid, deleted_bank: Bank, deleted_text: String) -> Self {
 		Self::PersonDeleted {
 			deleted_unit,
@@ -845,35 +765,6 @@ impl Unit {
 	}
 	pub fn visible(&self) -> bool {
 		!self.deleted && !self.stale && self.content.verification != Verification::Contradicted
-	}
-}
-
-/// One Unit as a mutation returned it, with every field of [`Unit`].
-/// `unchanged` marks a correction identical to the current revision (#127
-/// decision 2): the revision stayed, no history was recorded and no Run that
-/// read the Unit stopped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Mutated {
-	#[serde(flatten)]
-	pub unit: Unit,
-	pub unchanged: bool,
-}
-impl Mutated {
-	/// Pair each returned Unit with the change that produced it. A changed
-	/// `Correct` or `Delete` always moves the revision past `expected_revision`,
-	/// so a `Correct` that kept it was identical. This holds for a first write
-	/// and for the receipt replay that rebuilds the same result.
-	pub fn of(changes: &[Change], units: Vec<Unit>) -> Vec<Self> {
-		units
-			.into_iter()
-			.map(|unit| {
-				let unchanged = changes.iter().any(|change| {
-					matches!(change, Change::Correct { id, expected_revision, .. }
-						if *id == unit.id && *expected_revision == unit.revision)
-				});
-				Self { unit, unchanged }
-			})
-			.collect()
 	}
 }
 
@@ -1008,14 +899,6 @@ pub struct Retention {
 	pub max_model_operations: usize,
 }
 impl Retention {
-	/// Logical expiry is checked at delivery, independently of asynchronous cleanup.
-	pub fn unit_expired(&self, learned_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-		self.unit_max_age_days.is_some_and(|days| {
-			learned_at
-				.checked_add_signed(chrono::Duration::days(i64::from(days)))
-				.is_none_or(|expires_at| expires_at <= now)
-		})
-	}
 	pub fn validate(&self, bounds: &Bounds) -> Result<()> {
 		if [
 			self.candidate_days,
@@ -1245,15 +1128,6 @@ pub enum Recall {
 	Ready { units: Vec<Unit> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RecallQuery {
-	pub text: String,
-	pub time: Option<TimeRange>,
-	pub kinds: Vec<Kind>,
-	pub max_tokens: usize,
-}
-
 /// Exact source associations narrow an already authorized set of facts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1317,13 +1191,6 @@ impl SourceQuery {
 		}
 		Ok(())
 	}
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Reflection {
-	pub text: String,
-	pub evidence: Vec<Evidence>,
 }
 
 #[cfg(test)]

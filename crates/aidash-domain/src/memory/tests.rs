@@ -2,89 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
-fn tenant_memory_scope_widens_only_for_the_same_agent_and_tenant() {
-	assert!(SharingScope::Thread.permits(true, true, false));
-	assert!(!SharingScope::Thread.permits(true, false, true));
-	assert!(SharingScope::TenantAgent.permits(true, false, true));
-	assert!(!SharingScope::TenantAgent.permits(true, false, false));
-	assert!(!SharingScope::TenantAgent.permits(false, true, true));
-}
-
-#[test]
-fn foreign_facts_keep_their_admission_audience_and_duty() {
-	let default = RecallAudience {
-		scope: SharingScope::default(),
-		same_thread: false,
-		legacy_agent_sharing: false,
-		duty: None,
-	};
-	assert_eq!(default.scope, SharingScope::TenantAgent);
-	assert!(!default.permits(false, true, None));
-	let opted_in = RecallAudience {
-		legacy_agent_sharing: true,
-		..default
-	};
-	assert!(opted_in.permits(false, true, None));
-	assert!(!opted_in.permits(false, false, None));
-	assert!(default.permits(true, true, None));
-	assert!(!default.permits(true, false, None));
-	let duty = Some(Uuid::new_v4());
-	let peer = RecallAudience { duty, ..default };
-	assert!(peer.permits(true, false, duty));
-	assert!(!default.permits(true, true, duty));
-	assert!(!peer.permits(true, true, Some(Uuid::new_v4())));
-	// A Duty's facts cross its Threads even where the Tenant stays within one.
-	assert!(
-		RecallAudience {
-			scope: SharingScope::Thread,
-			..peer
-		}
-		.permits(true, true, duty)
-	);
-	let local = RecallAudience {
-		same_thread: true,
-		..default
-	};
-	assert!(local.permits(false, false, duty));
-	assert!(local.permits(true, false, None));
-	assert!(local.permits(true, true, duty));
-	assert!(
-		RecallAudience {
-			scope: SharingScope::Thread,
-			..local
-		}
-		.permits(true, false, None)
-	);
-}
-
-#[test]
-fn a_node_shared_fact_from_a_duty_stays_with_that_duty() {
-	let duty = Some(Uuid::new_v4());
-	let other = RecallAudience {
-		scope: SharingScope::Thread,
-		same_thread: false,
-		legacy_agent_sharing: false,
-		duty: None,
-	};
-	// Node sharing ignores the Tenant scope and the Agent...
-	assert!(other.permits_node_shared(None));
-	// ...but not the Duty that a source Run worked for.
-	assert!(!other.permits_node_shared(duty));
-	let peer = RecallAudience { duty, ..other };
-	assert!(peer.permits_node_shared(duty));
-	assert!(peer.permits_node_shared(None));
-	assert!(!peer.permits_node_shared(Some(Uuid::new_v4())));
-	assert!(
-		RecallAudience {
-			same_thread: true,
-			..other
-		}
-		.permits_node_shared(duty)
-	);
-}
-
-#[test]
-fn only_a_drive_file_has_no_source_thread_and_run_sources_name_their_run() {
+fn run_sources_name_their_run() {
 	let run = Uuid::new_v4();
 	let journal = Evidence::JournalRange {
 		run_id: run,
@@ -113,10 +31,6 @@ fn only_a_drive_file_has_no_source_thread_and_run_sources_name_their_run() {
 	assert_eq!(result.run_id(), Some(run));
 	assert_eq!(message.run_id(), None);
 	assert_eq!(file.run_id(), None);
-	assert!(file.threadless());
-	for source in [&journal, &result, &message] {
-		assert!(!source.threadless(), "{source:?}");
-	}
 }
 
 #[test]
@@ -282,31 +196,6 @@ fn uncertain_positive_fences_reject_same_revision_identity_reuse() {
 		ledger.observe(&first).is_err(),
 		"clearing a revision cannot reopen its old body"
 	);
-}
-#[test]
-fn logical_retention_expires_at_the_declared_boundary() {
-	let retention = Retention {
-		unit_max_age_days: Some(1),
-		candidate_days: 7,
-		history_days: 30,
-		history_versions: 16,
-		model_result_days: 7,
-		backup_days: 7,
-		purge_after_seconds: 60,
-		purge_batch: 32,
-		max_unit_records: 128,
-		max_model_operations: 1024,
-	};
-	let learned = unit(1).learned_at;
-	let expires = learned + chrono::Duration::days(1);
-	assert!(!retention.unit_expired(learned, expires - chrono::Duration::microseconds(1)));
-	assert!(retention.unit_expired(learned, expires));
-	assert!(retention.unit_expired(learned, expires + chrono::Duration::seconds(1)));
-	let unlimited = Retention {
-		unit_max_age_days: None,
-		..retention
-	};
-	assert!(!unlimited.unit_expired(learned, expires));
 }
 fn journal_proof() -> Evidence {
 	Evidence::JournalRange {
@@ -713,50 +602,6 @@ fn semantic_consolidation_cannot_drop_conflicts_or_add_foreign_changed_support()
 	assert!(consolidation::select(&mandatory, &[candidate], &selected, &small).is_err());
 }
 
-#[test]
-fn extending_a_semantic_observation_preserves_previous_conflicts_transitively() {
-	let a = unit(1);
-	let mut b = unit(2);
-	b.content.text = "Do not answer in Japanese.".into();
-	let c = unit(3);
-	let mut previous = unit(4);
-	previous.content.kind = Kind::Observation;
-	previous.content.evidence = vec![a.evidence(), b.evidence()];
-	let snapshot = vec![a.clone(), b.clone(), c.clone(), previous];
-	let result = consolidation::preserve_observations(&[a, c], &snapshot, &bounds()).unwrap();
-	assert_eq!(result, snapshot[..3]);
-	let mut changed = snapshot.clone();
-	changed[1].revision += 1;
-	assert!(consolidation::preserve_observations(&result[..1], &changed, &bounds()).is_err());
-	let mut small = bounds();
-	small.max_evidence = 1;
-	assert!(consolidation::preserve_observations(&result[..1], &snapshot, &small).is_err());
-}
-#[test]
-fn manual_observations_do_not_merge_other_source_categories_into_automatic_groups() {
-	let world = unit(1);
-	let mut experience = unit(2);
-	experience.content.kind = Kind::Experience;
-	let mut manual = unit(3);
-	manual.content.kind = Kind::Observation;
-	manual.content.evidence = vec![world.evidence(), experience.evidence()];
-	let mut primary = unit(4);
-	primary.content.kind = Kind::Observation;
-	primary.content.evidence = vec![
-		world.evidence(),
-		Evidence::Message {
-			id: Uuid::from_u128(55),
-			revision: 1,
-			digest: "primary".into(),
-		},
-	];
-	let snapshot = vec![world.clone(), experience, manual, primary];
-	assert_eq!(
-		consolidation::preserve_observations(std::slice::from_ref(&world), &snapshot, &bounds())
-			.unwrap(),
-		vec![world]
-	);
-}
 #[test]
 fn derived_memory_cannot_become_verified_or_claim_raw_run_support() {
 	let mut content = unit(1).content;
@@ -1257,69 +1102,4 @@ fn diversity_lambda_is_optional_validated_and_omitted_when_unset() {
 	}
 	policy.diversity_lambda_millionths = None;
 	assert_eq!(serde_json::to_string(&policy).unwrap(), baseline);
-}
-
-#[test]
-fn mutated_flags_only_a_correct_that_kept_its_expected_revision() {
-	// Arrange: a repeated Unit kept revision 1; a corrected one moved to 2; an
-	// added one starts at 1; a deleted one moved to 3.
-	let (kept, edited, added, deleted) = (unit(1), unit(2), unit(3), unit(4));
-	let mut edited = edited;
-	edited.revision = 2;
-	let mut deleted = deleted;
-	deleted.revision = 3;
-	deleted.deleted = true;
-	let changes = [
-		Change::Correct {
-			id: kept.id,
-			expected_revision: 1,
-			content: kept.content.clone(),
-		},
-		Change::Correct {
-			id: edited.id,
-			expected_revision: 1,
-			content: edited.content.clone(),
-		},
-		Change::Add {
-			id: added.id,
-			content: added.content.clone(),
-		},
-		Change::Delete {
-			id: deleted.id,
-			expected_revision: 2,
-		},
-	];
-
-	// Act
-	let flags: Vec<_> = Mutated::of(&changes, vec![kept, edited, added, deleted])
-		.into_iter()
-		.map(|mutated| mutated.unchanged)
-		.collect();
-
-	// Assert
-	assert_eq!(flags, vec![true, false, false, false]);
-}
-
-#[test]
-fn mutated_serializes_every_unit_field_beside_its_flag() {
-	// Arrange
-	let mutated = Mutated {
-		unit: unit(1),
-		unchanged: true,
-	};
-
-	// Act
-	let value = serde_json::to_value(&mutated).unwrap();
-	let schema = serde_json::to_value(schemars::schema_for!(Mutated)).unwrap();
-
-	// Assert: a Unit reader sees the same fields, and the flag is declared.
-	assert_eq!(value["unchanged"], serde_json::json!(true));
-	assert_eq!(value["revision"], serde_json::json!(1));
-	assert_eq!(
-		serde_json::from_value::<Mutated>(value).unwrap(),
-		mutated,
-		"the flattened Unit round-trips despite its closed field set"
-	);
-	assert!(schema["properties"]["unchanged"].is_object(), "{schema}");
-	assert!(schema["properties"]["revision"].is_object(), "{schema}");
 }
