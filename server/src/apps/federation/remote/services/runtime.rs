@@ -512,9 +512,11 @@ impl Home {
 				})
 				.await?;
 			if remote_member {
-				return Err(Error::Refused(
-					"a Subnode member of a Run started by a Remote Grant cannot ask a person"
-						.into(),
+				return Err(Error::ToolRefused(
+					aidash_domain::coordination::Refusal::Subnode(
+						aidash_domain::subnodes::Refusal::RemoteMemberCannotAskPerson,
+					)
+					.refused(),
 				));
 			}
 			let run = self.execution.as_ref().ok_or(Error::Forbidden)?;
