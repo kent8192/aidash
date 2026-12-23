@@ -95,7 +95,7 @@ pub(super) async fn describe(
 	let mut thread = bank.thread;
 	let mut private = false;
 	let mut public_drive = false;
-	let mut canonical_source_key: Option<String> = None;
+	let canonical_source_key: Option<String>;
 	let mut effective_at: Option<chrono::DateTime<Utc>> = None;
 	let (kind, key, revision) = match proof {
 		Some(Evidence::DriveFile { file }) => {
