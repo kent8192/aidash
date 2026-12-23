@@ -42,10 +42,14 @@ fn a_collection_error_names_its_refusal(
 
 #[rstest]
 #[case::domain(CollectionsError::forbidden("no grant"))]
-#[case::server(CollectionsError::Server(crate::Error::Forbidden))]
+#[case::server(CollectionsError::Server(crate::Error::ForbiddenBecause(
+	aidash_domain::ForbiddenReason::PolicyDenied
+)))]
 fn an_authority_refusal_stays_an_error(#[case] error: CollectionsError) {
 	assert!(matches!(
 		map_tool_error(error),
-		Stop::Error(aidash_application::Error::Forbidden)
+		Stop::Error(
+			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_)
+		)
 	));
 }

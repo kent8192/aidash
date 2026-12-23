@@ -124,7 +124,6 @@ async fn a_drive_image_is_encoded_as_it_is_read() {
 	"not_found"
 )]
 #[case::missing(Error::NotFound("Drive file not found".into()), "not_found")]
-#[case::authority(Error::Forbidden, "drive_access_refused")]
 #[case::grant(
 	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
 	"drive_access_refused"

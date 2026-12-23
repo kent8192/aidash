@@ -32,19 +32,20 @@ pub(crate) fn handles(name: &str, input: &Value) -> bool {
 		|| name == "file_search" && input["scope"] == "drive"
 }
 
+/// Whether an authority refusal says that the caller may not know the resource exists.
+fn hidden(error: &Error) -> bool {
+	matches!(error, Error::ForbiddenBecause(reason)
+		if reason.explain().code() == aidash_domain::forbidden::not_found().code())
+}
+
 /// The Drive refusal `error` stands for, or `None` for a failure that is not the call's to
 /// answer, such as a database that does not respond.
 pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
 	let raised = |reason: &str| DriveReason::read(reason).map(DriveRefusal::Reason);
 	Some(match error {
-		Error::Forbidden => DriveRefusal::Access,
 		// What is hidden from the caller reads as what is not there.
-		Error::ForbiddenBecause(reason)
-			if reason.explain().code() == aidash_domain::forbidden::not_found().code() =>
-		{
-			DriveRefusal::NotFound
-		}
-		Error::ForbiddenBecause(_) => DriveRefusal::Access,
+		Error::Forbidden | Error::ForbiddenBecause(_) if hidden(error) => DriveRefusal::NotFound,
+		Error::Forbidden | Error::ForbiddenBecause(_) => DriveRefusal::Access,
 		Error::Invalid(reason) => raised(reason).unwrap_or_else(|| DriveRefusal::Invalid {
 			detail: reason.clone(),
 		}),
