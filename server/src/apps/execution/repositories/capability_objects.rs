@@ -1343,19 +1343,21 @@ impl Runtime {
 					if !try_lock_object(tx.as_mut(), id).await? {
 						return Ok(None);
 					}
-					// Never disturb a lease-backed upload reservation (tus or Drive staging).
-					let active_lease: Option<Uuid> = crate::database::native::query_scalar(
+					// A leased reservation belongs to its writer, and once it lapses to
+					// `reap_transfers`, which reads the key its bytes may have reached from
+					// the row. This intent does not name that key.
+					let leased: Option<Uuid> = crate::database::native::query_scalar(
 						&Query::select()
 							.column(Alias::new("id"))
 							.from(Alias::new("core_blob_uploads"))
 							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.and_where(transfer::active())
+							.and_where(Expr::col(Alias::new("lease_until")).is_not_null())
 							.limit(1)
 							.to_string(PostgresQueryBuilder),
 					)
 					.scalar_optional(&mut **tx)
 					.await?;
-					if active_lease.is_some() {
+					if leased.is_some() {
 						return Ok(None);
 					}
 					if temporary {

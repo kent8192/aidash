@@ -1,5 +1,5 @@
 //! Two logical writers can finish the same immutable digest in either order.
-use super::{NewObject, Runtime, SealedObject, digest};
+use super::{NewObject, Runtime, SealedObject, digest, lease_until};
 use crate::{
 	apps::execution::{
 		repositories::blob_fencing::deletion::{self, Collection},
@@ -9,7 +9,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, PutResult, memory::MemoryBlobStore,
+	BlobReader, BlobStore, FencedBlobs as _, PutResult, memory::MemoryBlobStore,
 };
 use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
 use reinhardt::query::{
@@ -304,6 +304,122 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 			.await
 			.unwrap()
 	);
+}
+
+/// A writer that stopped after its put leaves a leased row that alone names the
+/// key of its bytes. Only the sweep of lapsed leases may release it.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_bytes_of_a_stopped_writer_are_collected_from_its_reservation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://stopped-writers").unwrap(),
+	)
+	.await
+	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	let mut profile = (*store.capabilities.0).clone();
+	profile.storage = root.path().to_owned();
+	let blobs = Arc::new(MemoryBlobStore::default());
+	store.capabilities = Runtime::new(profile)
+		.unwrap()
+		.with_blob_store(blobs.clone());
+	let bytes = b"stored, but never catalogued";
+	let writer = store.clone();
+	let id = blob_io(move |outside| {
+		Box::pin(async move {
+			let object = NewObject {
+				area: None,
+				kind: "thread_attachment",
+				size: bytes.len() as u64,
+				grandfather_existing: false,
+			};
+			let runtime = &writer.capabilities;
+			let mut pending = runtime
+				.stage_object(outside, &writer.pool, "acme", object)
+				.await
+				.unwrap();
+			pending.write_block(bytes).await.unwrap();
+			let hash = digest(bytes);
+			let target = pending.bind("acme", &hash).await.unwrap();
+			runtime
+				.blob_store()
+				.await
+				.unwrap()
+				.put_generation(
+					outside,
+					"acme",
+					hash.parse().unwrap(),
+					bytes.len() as u64,
+					target.writes_at(),
+					Box::pin(&bytes[..]),
+				)
+				.await
+				.unwrap();
+			let id = pending.id;
+			std::mem::forget(pending);
+			id
+		})
+	})
+	.await;
+	native::query(
+		&Query::update()
+			.table("core_blob_uploads")
+			.value_expr("lease_until", lease_until(Duration::ZERO))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.in_scope(&scope))
+	.await
+	.unwrap();
+	let sweep = store.clone();
+	blob_io(move |outside| {
+		Box::pin(async move {
+			sweep
+				.capabilities
+				.reconcile_orphan_batch(outside, &sweep.pool, &mut None)
+				.await
+		})
+	})
+	.await
+	.unwrap();
+	let reservations = async || {
+		native::query_scalar::<uuid::Uuid>(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("tenant").eq("acme"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(store.pool.in_scope(&scope))
+		.await
+		.unwrap()
+	};
+	assert_eq!(reservations().await, vec![id]);
+	assert_eq!(
+		blobs
+			.generations("acme", digest(bytes).parse().unwrap())
+			.len(),
+		1
+	);
+
+	store
+		.capabilities
+		.reap_transfers(&store.pool, None, Duration::from_secs(10))
+		.await
+		.unwrap();
+	assert!(reservations().await.is_empty());
+	assert!(
+		blobs
+			.generations("acme", digest(bytes).parse().unwrap())
+			.is_empty()
+	);
+	assert!(!store.capabilities.object_path(id).exists());
+	assert!(!root.path().join(".intents").join(id.to_string()).exists());
 }
 
 fn db_error(

@@ -6,6 +6,7 @@ use aidash_domain::{
 	unconfirmed::{Kind, Tally},
 };
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub struct MessageSubmission<'a> {

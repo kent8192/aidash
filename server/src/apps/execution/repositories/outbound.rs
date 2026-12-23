@@ -179,7 +179,7 @@ impl OutboundRepository for Repository {
 			let mut record = domain(records::get(access, record.id, "outbound").await?);
 			let run = approvals::authorize(&self.store, access, &native(&record)).await?;
 			if record.area_id != area {
-				return Err(NativeError::Conflict(
+				return Err(crate::Error::Conflict(
 					"Web request output area changed".into(),
 				));
 			}
