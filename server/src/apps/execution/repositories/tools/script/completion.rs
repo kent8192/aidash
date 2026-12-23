@@ -13,6 +13,7 @@ use aidash_domain::duties::events::EventSource;
 use aidash_domain::identity::tenant_administration::NODE_USE;
 use aidash_domain::{Task, nodes::NodeName};
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -133,8 +134,15 @@ async fn send(
 
 /// Whether the person the caller acts for may still send events on the Node
 /// and read the Task whose answer the event carries.
-async fn may_receive(store: &Store, call: &AgentCall, task: &Task) -> Result<bool> {
-	native::beside("agent_completed", async {
+///
+/// The end of an access can deliver this event again, so the future names its
+/// type instead of leaving the compiler to prove it `Send` through itself.
+fn may_receive<'a>(
+	store: &'a Store,
+	call: &'a AgentCall,
+	task: &'a Task,
+) -> BoxFuture<'a, Result<bool>> {
+	Box::pin(native::beside("agent_completed", async {
 		let mut access =
 			match Access::begin_subject(store, &call.tenant, &call.caller_subject, false).await {
 				Ok(access) => access,
@@ -154,8 +162,7 @@ async fn may_receive(store: &Store, call: &AgentCall, task: &Task) -> Result<boo
 			Err(error) if matches!(error, Error::NotFound(_)) || error.is_forbidden() => Ok(false),
 			other => other,
 		}
-	})
-	.await
+	}))
 }
 
 #[cfg(test)]

@@ -91,7 +91,7 @@ spec:
             - { name: AIDASH_SECRET_ATTACHER_HOST, value: {{ printf "%s-backend" $.Release.Name | quote }} }
             # Script tools reach the App API through the gateway (#1657).
             - { name: AIDASH_APP_API_URL, value: {{ printf "http://%s-backend:8080/" $.Release.Name | quote }} }
-            {{- include "aidash.frameworkKeyEnv" $ | nindent 12 }}
+            {{- include "aidash.appApiKeyEnv" $ | nindent 12 }}
             - { name: AIDASH_EGRESS_IP_GROUP, value: {{ $group | quote }} }
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/capability-profile/profile.json }
             {{- include "aidash.telemetryEnv" (dict "root" $ "service" "aidash-egress" "metricExportIntervalMs" $.Values.telemetry.metricExportIntervalMs) | nindent 12 }}

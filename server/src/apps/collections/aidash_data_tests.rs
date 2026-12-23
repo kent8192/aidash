@@ -1786,6 +1786,9 @@ async fn a_work_report_needs_both_effects_the_placement_and_the_viewers_rights(
 				run_task_id: None,
 				duty_id: None,
 				script_tool_version: None,
+				app: None,
+				node: None,
+				invocation_id: None,
 				exp: future_exp(),
 			},
 		)
