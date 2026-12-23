@@ -776,7 +776,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. Once #2199 lands, a Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries (ADR 0258).
+A Run waiting without a worker for a dependency to recover. It sleeps until it is its turn: the Outage ends, it becomes the representative, or it gets a place in the group released after recovery. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. Once #2199 lands, a Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries (ADR 0258).
 
 **Placement contention**:
 A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.

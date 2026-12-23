@@ -1170,6 +1170,35 @@ impl RuntimeTasks {
 		);
 		let mut drain_slots = vec![activation_drain];
 		if worker_count > 0 {
+			let pool = federation.store.pool.clone();
+			let mut stopping = receiver.clone();
+			tasks.spawn_service(
+				"shared outage sweep",
+				runtime_task(async move {
+					while !*stopping.borrow() {
+						// Workers of every node sweep; the jitter keeps them apart.
+						let delay = Duration::from_millis(
+							8_000 + (uuid::Uuid::new_v4().as_u128() % 4_001) as u64,
+						);
+						if let Ok(changed) = tokio::time::timeout(delay, stopping.changed()).await {
+							if changed.is_err() {
+								break;
+							}
+							continue;
+						}
+						if let Err(error) =
+							crate::database::run_owner(crate::database::run_root(async |outside| {
+								crate::apps::execution::repositories::outages::sweep(outside, &pool)
+									.await
+							}))
+							.await
+						{
+							tracing::warn!(%error, "shared outage sweep failed");
+						}
+					}
+					Ok(())
+				}),
+			);
 			drain_slots.push(
 				worker_runtime
 					.store

@@ -365,6 +365,7 @@ async fn trigger_matches_domain_wake_schedule_and_marks_repair(
 				cadence: OutageCadence::Service,
 				cause: None,
 				asked: None,
+				outage_id: None,
 				resume: ResumeState::Ready(ReadyState {}),
 			})),
 			Default::default(),

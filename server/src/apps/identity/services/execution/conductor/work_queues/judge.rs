@@ -5627,6 +5627,8 @@ mod tests {
 				"dependency_wait",
 				Box::new(|| {
 					AppError::Port(Box::new(DependencyWait {
+						outage_id: None,
+						probes: true,
 						service: "Provider".into(),
 						reason: "plan_allowance".into(),
 						asked: None,

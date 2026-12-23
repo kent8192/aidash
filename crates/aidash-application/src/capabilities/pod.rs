@@ -698,6 +698,8 @@ async fn submit(
 					})
 					.unwrap_or(now);
 				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
+					outage_id: None,
+					probes: true,
 					service: "Scratch Space".into(),
 					reason: message,
 					asked: None,

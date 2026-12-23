@@ -152,6 +152,7 @@ fn covers_all_waiting_state_variants_and_remote_home_poll() {
 				cadence: OutageCadence::Service,
 				cause: None,
 				asked: None,
+				outage_id: None,
 				resume: ResumeState::Ready(ReadyState {}),
 			},
 			json!({}),

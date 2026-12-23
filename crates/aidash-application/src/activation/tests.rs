@@ -492,6 +492,8 @@ struct State {
 	lease_recovery_limit: Mutex<Option<u32>>,
 	/// The capability approval record a Run waits on, when one exists.
 	approval: Mutex<Option<Approval>>,
+	/// What the shared Outage answers a Run that asks for its turn.
+	outage_turn: Mutex<OutageTurn>,
 	/// Lease clocks by Run, kept apart from the Run as the database keeps them.
 	leases: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
 	/// Runs whose single-row lock probe returns `None` to simulate lock contention.
@@ -517,6 +519,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			run_revision: 7,
 			state: "pending".into(),
 			publication_epoch: 3,
+			reason: "handoff".into(),
 		})),
 		publications: Mutex::new(vec![]),
 		busy_obligation: Mutex::new(None),
@@ -540,6 +543,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		holds_recoveries: AtomicBool::new(false),
 		lease_recovery_limit: Mutex::new(None),
 		approval: Mutex::new(None),
+		outage_turn: Mutex::new(OutageTurn::Now),
 		leases: Mutex::default(),
 		locked_candidates: Mutex::default(),
 	}))
@@ -663,6 +667,10 @@ impl SchedulingScope for Scope {
 		} else {
 			*self.state.team_event.lock().unwrap()
 		})
+	}
+	async fn outage_turn(&mut self, _: Uuid, id: &str, _: DateTime<Utc>) -> Result<OutageTurn> {
+		self.state.record(format!("outage_turn:{id}"));
+		Ok(self.state.outage_turn.lock().unwrap().clone())
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");
@@ -1634,6 +1642,117 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 		*repository.0.deferred.lock().unwrap(),
 		vec![Some(now + chrono::Duration::seconds(30))]
 	);
+}
+
+#[rstest]
+#[case::turn_now(Some("outage-1"), OutageTurn::Now, 0)]
+#[case::representative_due(
+	Some("outage-1"),
+	OutageTurn::At {
+		due: DateTime::from_timestamp(1_791_072_060, 0).unwrap(),
+		kind: "Provider".into(),
+	},
+	60
+)]
+#[case::representative_retry_after_the_outage_bound(
+	Some("outage-1"),
+	OutageTurn::At {
+		due: DateTime::from_timestamp(1_991_072_060, 0).unwrap(),
+		kind: "Provider".into(),
+	},
+	24 * 3600
+)]
+#[case::not_turn_uses_safety_net(
+	Some("outage-1"),
+	OutageTurn::Wait { kind: "Provider".into() },
+	3600
+)]
+#[case::uncoordinated_uses_wake_at(None, OutageTurn::Now, 3600)]
+#[tokio::test]
+async fn outage_wait_due_checks_outage_turn_or_falls_back_to_wake_at(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] outage_id: Option<&str>,
+	#[case] turn: OutageTurn,
+	#[case] expected_seconds: i64,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Outage {
+			service: "Provider".into(),
+			started_at: now,
+			wake_at: now + chrono::Duration::seconds(3600),
+			cadence: aidash_domain::run_state::OutageCadence::PlanAllowance,
+			cause: Some("plan_allowance".into()),
+			asked: None,
+			outage_id: outage_id.map(str::to_owned),
+			resume: aidash_domain::ResumeState::Thinking(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	*repository.0.outage_turn.lock().unwrap() = turn;
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let expected = match expected_seconds {
+		60 => DateTime::from_timestamp(1_791_072_060, 0).unwrap(),
+		seconds => now + chrono::Duration::seconds(seconds),
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(expected)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn futile_outage_claim_defers_without_leasing_the_run(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	let wake_at = now + chrono::Duration::hours(1);
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Outage {
+			service: "ChatGPT plan usage limit".into(),
+			started_at: now,
+			wake_at,
+			cadence: aidash_domain::run_state::OutageCadence::PlanAllowance,
+			cause: Some("plan_allowance".into()),
+			asked: None,
+			outage_id: Some("outage-1".into()),
+			resume: aidash_domain::ResumeState::Thinking(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	*repository.0.run.lock().unwrap() = Some(row);
+	*repository.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let mut obligation = repository.0.obligation.lock().unwrap().take().unwrap();
+	obligation.reason = "outage".into();
+	let envelope = obligation.envelope(repository.node_id());
+	*repository.0.obligation.lock().unwrap() = Some(obligation);
+
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
+	assert!(matches!(result, Handoff::Recorded));
+	let events = repository.0.events.lock().unwrap();
+	assert!(!events.iter().any(|e| e == "lease"));
+	assert!(!events.iter().any(|e| e == "record_claim"));
+	assert!(events.iter().any(|e| e == "defer"));
+	assert_eq!(*repository.0.deferred.lock().unwrap(), vec![Some(wake_at)]);
 }
 
 #[rstest]

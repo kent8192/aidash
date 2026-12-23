@@ -114,6 +114,18 @@ pub struct Approval {
 	pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Whether a Run waiting on a shared Outage may take its turn now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutageTurn {
+	/// The Outage ended, the Run left it, its probe is due, it holds a release place,
+	/// or the representative missed its probe.
+	Now,
+	/// The Run is the representative and its next probe is due at this time.
+	At { due: DateTime<Utc>, kind: String },
+	/// Not the Run's turn yet; keep waiting until its own safety-net `wake_at`.
+	Wait { kind: String },
+}
+
 /// Read-only candidate evaluation scope for Phase 1 discovery (ADR 0257).
 /// Intentionally exposes neither row locks, write operations, nor advisory locks.
 #[async_trait]
@@ -192,6 +204,15 @@ pub trait DiscoveryScope: Send {
 		filter: &aidash_domain::WaitFilter,
 	) -> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
+	/// See [`SchedulingScope::outage_turn`].
+	async fn outage_turn(
+		&mut self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<OutageTurn> {
+		Ok(OutageTurn::Now)
+	}
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 }
 
@@ -276,6 +297,15 @@ pub trait SchedulingScope: Send {
 		filter: &aidash_domain::WaitFilter,
 	) -> Result<Option<DateTime<Utc>>>;
 	async fn approval(&mut self, id: Uuid) -> Result<Option<Approval>>;
+	/// Whether a Run in a shared Outage may take its turn now.
+	async fn outage_turn(
+		&mut self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<OutageTurn> {
+		Ok(OutageTurn::Now)
+	}
 	async fn dependencies_ready(&mut self, task: Uuid) -> Result<bool>;
 	/// Compare revision, install the lease, advance revision and persist recovery state.
 	async fn lease(

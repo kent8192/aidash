@@ -2,12 +2,13 @@
 use crate::apps::execution::models::RunLease;
 use crate::apps::execution::{
 	models::{InferenceUsage, Run as RunRecord},
-	repositories::{store::run_state::run_unblocked, wait_events},
+	repositories::{outages, store::run_state::run_unblocked, wait_events},
 };
 use crate::database::native::ReadOnlyTx;
 use crate::{Error, Result};
 use aidash_application::ports::activation::{
-	Approval, AuditCursor, DiscoveryScope, RecoveryCursor, SchedulingScope, WakeDeadlines,
+	Approval, AuditCursor, DiscoveryScope, OutageTurn, RecoveryCursor, SchedulingScope,
+	WakeDeadlines,
 };
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus, WaitFilter,
@@ -811,6 +812,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn outage_turn(
+		&mut self,
+		run: Uuid,
+		outage_id: &str,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<OutageTurn> {
+		read_outage_turn(&mut Reader::Write(self.tx.executor()), run, outage_id, now)
+			.await
+			.map_err(Into::into)
+	}
 	async fn dependencies_ready(&mut self, task: Uuid) -> aidash_application::Result<bool> {
 		read_dependencies_ready(&mut Reader::Write(self.tx.executor()), task)
 			.await
@@ -1146,6 +1157,17 @@ async fn read_next_wait_event(
 	.transpose()
 }
 
+async fn read_outage_turn(
+	reader: &mut Reader<'_>,
+	run: Uuid,
+	outage_id: &str,
+	now: DateTime<Utc>,
+) -> Result<OutageTurn> {
+	let (sql, values) = outages::turn_query(outage_id).build(PostgresQueryBuilder);
+	let row = reader.fetch_optional(&sql, convert_values(values)).await?;
+	outages::turn(row, run, now)
+}
+
 async fn read_approval(reader: &mut Reader<'_>, id: Uuid) -> Result<Option<Approval>> {
 	let (sql, values) = Query::select()
 		.columns([Alias::new("state"), Alias::new("expires_at")])
@@ -1361,6 +1383,16 @@ impl DiscoveryScope for Discovery<'_> {
 	}
 	async fn approval(&mut self, id: Uuid) -> aidash_application::Result<Option<Approval>> {
 		read_approval(&mut Reader::ReadOnly(self.tx), id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn outage_turn(
+		&mut self,
+		run: Uuid,
+		outage_id: &str,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<OutageTurn> {
+		read_outage_turn(&mut Reader::ReadOnly(self.tx), run, outage_id, now)
 			.await
 			.map_err(Into::into)
 	}

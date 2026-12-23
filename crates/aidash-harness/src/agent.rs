@@ -5964,30 +5964,11 @@ connection: None,
 						resume.into_state()
 					}
 					}
-					WaitingState::Outage { service,
-						started_at,
-						wake_at,
-						cadence,
-						cause,
-						asked, resume,
-					} => {
-						let mut slot = aidash_domain::run_state::RunSlot::from_run(run);
-						slot.state = RunState::Waiting(Box::new(WaitingState::Outage {
-							service,
-							started_at,
-							wake_at,
-							cadence,
-							cause,
-							asked,
-							resume,
-						}));
-						let transition = aidash_domain::run_state::machine::next(
-							slot,
-							aidash_domain::run_state::RunEvent::OutageWake,
-							chrono::Utc::now(),
-						)?;
-						transition.slot.apply_to_run(run);
-						run.state.clone()
+					waiting @ WaitingState::Outage { .. } => {
+						match crate::recovery::resume_outage_wait(store, run, token, waiting).await? {
+							crate::recovery::OutageResume::Resume(state) => state,
+							crate::recovery::OutageResume::StayParked => return Ok(()),
+						}
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()
