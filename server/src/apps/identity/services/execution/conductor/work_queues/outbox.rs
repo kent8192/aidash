@@ -2089,12 +2089,17 @@ async fn send_held_files(
 	who: &str,
 ) -> Result<bool> {
 	let exec = &state.runtime.queues[queue_name].executions[item_id];
-	let mut results = exec
-		.deliveries
-		.values()
-		.filter(|d| d.recipient == who)
-		.peekable();
-	if results.peek().is_none() || !results.all(Delivery::delivered) {
+	// The iterator ends here: a closure that lives across an await makes the
+	// future not provably `Send`.
+	let delivered = {
+		let mut results = exec
+			.deliveries
+			.values()
+			.filter(|d| d.recipient == who)
+			.peekable();
+		results.peek().is_some() && results.all(Delivery::delivered)
+	};
+	if !delivered {
 		return Ok(false);
 	}
 	if let Some(member) = seat_member(&state.runtime, who)
