@@ -671,7 +671,9 @@ async fn a_policy_change_does_not_wait_for_a_recall_embedding_and_revokes_it(
 	held.release.notify_one();
 	let outcome = recalling.await.unwrap();
 	assert!(
-		matches!(outcome, Err(aidash_server::Error::Forbidden)),
+		outcome
+			.as_ref()
+			.is_err_and(aidash_server::Error::is_forbidden),
 		"a recall that comes back without memory.read delivers nothing: {outcome:?}"
 	);
 }
