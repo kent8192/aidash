@@ -6738,6 +6738,7 @@ async fn loop_guard_survives_delegation_and_stops_chain_at_depth_8(
 								links: Default::default(),
 								limits: Default::default(),
 								bindings: Default::default(),
+								confirmed_inputs: Default::default(),
 							}),
 						),
 						send_hold: None,

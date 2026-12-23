@@ -3720,7 +3720,14 @@ impl<'a> Executor<'a> {
 								Inference::Response(response) => reservation.settle(outside, response).await?,
 								Inference::Interrupted(_, cause) => match cause.terminal_usage() {
 									Some(response) => reservation.settle(outside, response).await?,
-									None if cause.provider_dispatch_blocked() || matches!(cause, Error::ContextOverflow) => {
+									None if cause.provider_dispatch_blocked()
+										|| matches!(cause, Error::ContextOverflow)
+										|| (plan_retry.deadline().is_some()
+											&& matches!(
+												cause,
+												Error::ProviderRejected { status: 401, .. }
+											)) =>
+									{
 										reservation.abort().await?
 									}
 									None => {}
@@ -5217,6 +5224,7 @@ connection: None,
 					// selections' formats from their cached history references so a
 					// shared route is still found without reloading them (ADR 0246).
 					let mut adjusted_prior = None;
+					let mut combined_formats: Option<Vec<String>> = None;
 					{
 						let tool_state = run.state.tool()?;
 						let mut batch: Vec<aidash_domain::media::ModelMedia> = tool_state
@@ -5250,7 +5258,7 @@ connection: None,
 							{
 								let switched = adjusted.pop();
 								if adjusted[..] != batch[..batch.len() - 1] {
-									adjusted_prior = Some(adjusted);
+									adjusted_prior = Some(adjusted.clone());
 								}
 								if let Some(switched) = switched
 									&& switched != selected_item
@@ -5261,7 +5269,26 @@ connection: None,
 										Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
 										unfinished_key
 									);
+									if let Some(last) = formats.last_mut() {
+										*last = new_parts
+											.iter()
+											.rev()
+											.find_map(aidash_domain::provider::ContentPart::route_format)
+											.map(str::to_owned);
+									}
 								}
+								for (item, fmt) in adjusted.iter().zip(formats.iter_mut()) {
+									if matches!(
+										item,
+										aidash_domain::media::ModelMedia::ThreadAttachment(att) if att.wav
+									) {
+										*fmt = Some("wav".to_owned());
+									}
+								}
+							}
+							let all_formats: Vec<String> = formats.into_iter().flatten().collect();
+							if !all_formats.is_empty() {
+								combined_formats = Some(all_formats);
 							}
 						}
 					}
@@ -5272,6 +5299,14 @@ connection: None,
 					)));
 					tool_step!(*call, async {
 						validate_selected_media(new_parts, &model)?;
+						if let Some(formats) = combined_formats.as_deref()
+							&& !model.has_current_media_route(formats.iter().map(String::as_str))
+						{
+							return Err(Error::Invalid(format!(
+								"recipient model {} has no current media route for every selected format",
+								model.model_id
+							)));
+						}
 						if let Some(cap) = model.max_images_per_request {
 							let tool_state = run.state.tool()?;
 							let prior_is_image = |item: &aidash_domain::media::ModelMedia| {

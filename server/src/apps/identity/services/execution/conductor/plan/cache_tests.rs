@@ -324,6 +324,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			links: Default::default(),
 			bindings: Default::default(),
 			limits: BTreeMap::from([("items".into(), 1)]),
+			confirmed_inputs: Default::default(),
 		})),
 	)
 	.await;
@@ -353,9 +354,10 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		&scope,
 		&stream_a,
 		"take-1",
-		Change::Taken {
+		Change::ItemDispatched {
 			queue: "items".into(),
-			tasks: BTreeMap::from([("item-1".into(), item1_task)]),
+			item: "item-1".into(),
+			task: item1_task,
 			budget_refused: false,
 			thread: None,
 		},
@@ -383,9 +385,10 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		&scope,
 		&stream_a,
 		"take-2",
-		Change::Taken {
+		Change::ItemDispatched {
 			queue: "items".into(),
-			tasks: BTreeMap::from([("item-2".into(), item2_task)]),
+			item: "item-2".into(),
+			task: item2_task,
 			budget_refused: false,
 			thread: None,
 		},
@@ -431,6 +434,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 				},
 			)]),
 			limits: Default::default(),
+			confirmed_inputs: Default::default(),
 		})),
 	)
 	.await;
@@ -739,7 +743,7 @@ async fn real_redis_bidirectional_api_worker_reuse_and_independent_authority_rec
 		.unwrap()
 		.into_iter()
 		.find_map(|ev| match ev.change {
-			Change::Taken { tasks, .. } => tasks.get("item-2").copied(),
+			Change::ItemDispatched { item, task, .. } if item == "item-2" => Some(task),
 			_ => None,
 		})
 		.unwrap();

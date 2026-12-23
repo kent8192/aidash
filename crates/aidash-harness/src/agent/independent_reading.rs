@@ -1824,10 +1824,7 @@ mod tests {
 			rollout::{Features, Pin},
 		};
 		let (tools, _, work_return, _) = default_tools();
-		work_return.push_output(json!({
-			"status": "reading_committed",
-			"released": true
-		}));
+		work_return.push_output(json!({"status": "all_released"}));
 		let mut run = isolated_run(RunState::Thinking(ThinkingState::default()));
 		run.context.native_revision = ProjectionVersion::NativeV5;
 		run.context.cache_pin = Some(Pin {
@@ -1850,7 +1847,7 @@ mod tests {
 					name: "work_return".into(),
 					arguments: json!({
 						"content": "Page 2 text",
-						"independent_reading": {"source": "docs/scan.pdf", "page": 2}
+						"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
 					}),
 				}],
 				usage_complete: true,

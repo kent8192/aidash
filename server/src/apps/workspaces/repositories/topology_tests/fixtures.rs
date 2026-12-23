@@ -293,6 +293,7 @@ impl FixtureEnv {
 						links: BTreeMap::new(),
 						limits: BTreeMap::new(),
 						bindings: BTreeMap::new(),
+						confirmed_inputs: Default::default(),
 					})),
 				},
 				None,

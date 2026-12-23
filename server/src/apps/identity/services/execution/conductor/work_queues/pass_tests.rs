@@ -145,6 +145,7 @@ pub(crate) async fn queue_card(
 				links: Default::default(),
 				bindings: Default::default(),
 				limits: Default::default(),
+				confirmed_inputs: Default::default(),
 			})),
 			"apply".into(),
 		)
@@ -653,7 +654,6 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
 		"page",
-		1,
 		BTreeSet::from(["reader".into()]),
 	));
 	let source = Uuid::new_v4();
@@ -700,7 +700,6 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 	};
 	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
 		"page",
-		1,
 		BTreeSet::from(["reader".into()]),
 	));
 	progress.open_requests = vec![ask("reader"), ask("checker")];

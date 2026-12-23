@@ -2069,6 +2069,106 @@ class ConductorJournalTests(unittest.TestCase):
         self.assertTrue(any("stops.rs:2:" in e and "control_in" in e for e in errors), errors)
         self.assertTrue(any("work_queues.rs:2:" in e and "transition_item_task_in" in e for e in errors), errors)
 
+    def test_entry_points_are_classified_before_a_member_lookup(self):
+        tree = self.tree()
+        # The first fix for #2116 read queued IDs from the member map this way.
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            textwrap.dedent(
+                """\
+                async fn require_entry_inputs(access: &mut Access, state: &Saved) -> Result<()> {
+                    for id in &state.document.entry_points {
+                        let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
+                    }
+                    Ok(())
+                }
+                fn split_lookup(state: &Saved) -> Option<Uuid> {
+                    let first = state
+                        .document
+                        .entry_points
+                        .first()?;
+                    Some(state.runtime
+                        .members
+                        .get(first)?
+                        .task)
+                }
+                """
+            ),
+        )
+        errors = static_checks.check_conductor_entry_points(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("teams.rs:1: require_entry_inputs", errors[0])
+        self.assertIn("teams.rs:7: split_lookup", errors[1])
+        self.assertIn("classified_entry_points", errors[0])
+
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            textwrap.dedent(
+                """\
+                // state.document.entry_points must not index runtime.members.
+                async fn require_entry_inputs(access: &mut Access, state: &Saved) -> Result<()> {
+                    for entry in state.document.classified_entry_points() {
+                        match entry {
+                            EntryPoint::Persistent { id } => {
+                                state.runtime.members.get(id).ok_or(Error::Forbidden)?;
+                            }
+                            EntryPoint::Queued { .. } | EntryPoint::Node { .. } => {}
+                        }
+                    }
+                    Ok(())
+                }
+                fn position(doc: &Topology, id: &str) -> bool {
+                    doc.entry_points.iter().any(|entry| entry == id)
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture(state: &Saved) {
+                        state.runtime.members.get(&state.document.entry_points[0]);
+                    }
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_conductor_entry_points(tree.root), [])
+
+    def test_run_input_admission_stays_on_its_transaction(self):
+        tree = self.tree()
+        teams = f"{self.BASE}/teams.rs"
+        for body, name in (
+            (
+                "async fn admit_notice(access: &mut Access, f: &Federation) -> Result<()> {\n"
+                '    let limit = crate::database::native::beside("admit_notice_limit", async {\n'
+                "        f.run_message_limit(&receiver).await\n"
+                "    })\n    .await?;\n"
+                "    RunInput::team_message(&mut **access.tx, run, message, key, limit).await\n}\n",
+                "admit_notice",
+            ),
+            (
+                "async fn forward(access: &mut Access) -> Result<()> {\n"
+                '    let limit = beside("limit", read()).await?;\n'
+                "    admit_notice(access, f, run, message, key).await\n}\n",
+                "forward",
+            ),
+            (
+                "async fn wake(tx: &mut Tx) -> Result<()> {\n"
+                '    beside("limit", read()).await?;\n'
+                "    RunInput::admit_media(tx, run).await\n}\n",
+                "wake",
+            ),
+        ):
+            with self.subTest(name=name):
+                tree.write(teams, body)
+                [error] = static_checks.check_run_input_admission(tree.root)
+                self.assertIn(f"{teams}:1: {name}", error)
+
+        # ADR 0220 still allows a bounded read beside work that admits nothing.
+        tree.write(
+            teams,
+            'async fn poll() { native::beside("pod", read()).await }\n'
+            "async fn admit_notice(tx: &mut Tx) { RunInput::team_message(tx, run).await }\n",
+        )
+        self.assertEqual(static_checks.check_run_input_admission(tree.root), [])
+
 
 class MessagePublishTests(unittest.TestCase):
     def test_raw_message_append_variants_fail_outside_messages_and_tests(self):
