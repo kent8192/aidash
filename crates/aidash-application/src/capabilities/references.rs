@@ -401,8 +401,8 @@ struct ExtractionTarget<'a, 'o, 'r> {
 }
 
 #[async_trait::async_trait]
-impl extraction::OriginalSource for ExtractionTarget<'_, '_, '_> {
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+impl extraction::OneShotPort for ExtractionTarget<'_, '_, '_> {
+	async fn original_part(&mut self, offset: u64) -> Result<Vec<u8>> {
 		if offset >= self.original.size {
 			return Ok(Vec::new());
 		}

@@ -5,14 +5,20 @@ use crate::apps::execution::capabilities::serializers::skills::SkillMetadata;
 pub use crate::apps::execution::capabilities::serializers::skills::{
 	SkillAttachment, SkillList, SkillLoad, SkillRead,
 };
+use crate::apps::execution::repositories::files::Scope;
 use crate::{
 	Result, authorization::access::Access, domain::Run, registry::AgentConfig, store::Store,
+};
+use aidash_application::capabilities::{
+	files::stored::{Attempt, StoredAnswer},
+	skills as application,
 };
 use aidash_domain::capabilities::skills::{
 	PublicSkillMetadata, ReleaseSkillLoad, ReleaseText, SkillCorrection, SkillLoadCall,
 	SkillLoadOutcome, SkillReadOutcome, release_skill_id,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 pub(crate) fn imported(value: crate::skill_import::ImportedSkill) -> Result<SkillAttachment> {
 	aidash_domain::capabilities::skills::imported(value.source, value.instructions, value.files)
@@ -34,41 +40,66 @@ pub(crate) async fn pin(
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn invoke(
+/// Answer a Skill call that runs while a step's authority lease is open. What
+/// it asks to read is read under that lease, because the step's later calls
+/// rely on what the lease has checked. It ends when no step keeps a
+/// transaction open between its calls (ADR 0234, #2015).
+async fn under_step_lease<T>(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
-	name: &str,
-	input: Value,
-) -> Result<Value> {
-	aidash_application::capabilities::skills::invoke(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		name,
-		input,
-	)
-	.await
-	.map_err(Into::into)
+	call: impl AsyncFn(
+		&mut Scope<'_>,
+		&aidash_domain::RunMetadata,
+	) -> aidash_application::Result<Attempt<T>>,
+) -> Result<T> {
+	let metadata = run.metadata();
+	let mut stored = None;
+	for _ in 0..2 {
+		let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+		scope.stored = stored.take();
+		let query = match call(&mut scope, &metadata).await? {
+			Attempt::Done(value) => return Ok(value),
+			Attempt::Read(query) => query,
+		};
+		let mut files = BTreeMap::new();
+		for file in query.files() {
+			let bytes = store
+				.capabilities
+				.read(access, &FileEntry::from(file.clone()))
+				.await?;
+			files.insert(file.file_id, bytes);
+		}
+		stored = Some((query.key(), StoredAnswer::Files(files)));
+	}
+	Err(crate::Error::Conflict("FILE_CHANGED".into()))
 }
+
 pub(crate) async fn context(store: &Store, access: &mut Access, run: &Run) -> Result<String> {
-	aidash_application::capabilities::skills::context(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-	)
+	under_step_lease(store, access, run, async |scope, run| {
+		application::context(scope, run).await
+	})
 	.await
-	.map_err(Into::into)
+}
+pub(crate) async fn context_items(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+) -> Result<Vec<application::ContextItem>> {
+	under_step_lease(store, access, run, async |scope, run| {
+		application::context_items(scope, run).await
+	})
+	.await
 }
 pub(crate) async fn direct(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Vec<aidash_domain::exposure::DirectSkill>> {
-	aidash_application::capabilities::skills::direct(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-	)
+	under_step_lease(store, access, run, async |scope, run| {
+		application::direct(scope, run).await
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn direct_body(
 	store: &Store,
@@ -77,14 +108,10 @@ pub(crate) async fn direct_body(
 	skill_id: Uuid,
 	digest: &str,
 ) -> Result<Option<String>> {
-	aidash_application::capabilities::skills::direct_body(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		skill_id,
-		digest,
-	)
+	under_step_lease(store, access, run, async |scope, run| {
+		application::direct_body(scope, run, skill_id, digest).await
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn direct_file(
 	store: &Store,
@@ -94,15 +121,10 @@ pub(crate) async fn direct_file(
 	digest: &str,
 	path: &str,
 ) -> Result<Option<Vec<u8>>> {
-	aidash_application::capabilities::skills::direct_file(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		skill_id,
-		digest,
-		path,
-	)
+	under_step_lease(store, access, run, async |scope, run| {
+		application::direct_file(scope, run, skill_id, digest, path).await
+	})
 	.await
-	.map_err(Into::into)
 }
 pub(crate) async fn mounted(access: &mut Access, run: Uuid) -> Result<Vec<FileEntry>> {
 	aidash_application::capabilities::skills::mounted(

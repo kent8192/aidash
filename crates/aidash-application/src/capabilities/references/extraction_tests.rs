@@ -104,7 +104,7 @@ impl ReferenceRepository for Shared {
 	}
 	async fn update_checked(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		expected: &Record,
 		record: &mut Record,
 		output: Option<(Box<dyn StagedText>, u64, String)>,
@@ -115,7 +115,7 @@ impl ReferenceRepository for Shared {
 			Some((mut text, size, expected)) => {
 				let mut bytes = Vec::new();
 				while (bytes.len() as u64) < size {
-					bytes.extend(text.read_part(bytes.len() as u64).await?);
+					bytes.extend(text.read_part(outside, bytes.len() as u64).await?);
 				}
 				assert_eq!(digest(&bytes), expected);
 				self.0.lock().unwrap().text = Some(bytes);
@@ -562,7 +562,7 @@ async fn committed_reference_receipt_releases_only_the_proven_result() {
 
 #[async_trait]
 impl extraction::OriginalSource for extraction::Collected {
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+	async fn read_part(&mut self, _: &mut crate::OutsideTx, offset: u64) -> Result<Vec<u8>> {
 		let start = offset as usize;
 		Ok(self.bytes[start..(start + 8).min(self.bytes.len())].to_vec())
 	}

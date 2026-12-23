@@ -2903,6 +2903,7 @@ pub(crate) fn file_scope<'a>(
 		draw: None,
 		drawn: None,
 		outside: None,
+		stored: None,
 	}
 }
 

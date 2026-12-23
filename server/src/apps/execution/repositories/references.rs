@@ -1,6 +1,7 @@
 //! Reference ports retain current authority transactions, object guards and unchanged queries.
 use super::capability_objects::NewObject;
 use super::capability_records::{domain, native};
+use super::stored_files::StoredReader;
 use crate::apps::execution::capabilities::{
 	serializers::{contracts::FileEntry, references::Reference as NativeReference},
 	services::{
@@ -17,7 +18,10 @@ use crate::{
 use aidash_application::{
 	OutsideTx, Result,
 	capabilities::references::{StoredText, check_current, get, record_extraction},
-	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
+	ports::capabilities::{
+		files::StoredFiles as _,
+		references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
+	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::capabilities::{
@@ -212,17 +216,14 @@ impl ReferenceRepository for Repository<'_> {
 	) -> Result<Vec<u8>> {
 		let identity = identity_for(expected)?;
 		Access::scoped(outside, self.store, &identity, async |access| {
-			let mut scope = self.scope(access);
-			check_current(&mut scope, expected)
-				.await
-				.map_err(NativeError::from)?;
-			scope
-				.read_chunk(file, offset)
+			check_current(&mut self.scope(access), expected)
 				.await
 				.map_err(NativeError::from)
 		})
-		.await
-		.map_err(Into::into)
+		.await?;
+		StoredReader::new(self.store, outside, &identity.tenant)
+			.read_range(file, offset, 4 << 20)
+			.await
 	}
 	async fn update_checked(
 		&self,
@@ -259,7 +260,7 @@ impl ReferenceRepository for Repository<'_> {
 					.await?;
 				let mut offset = 0;
 				while offset < size {
-					let part = text.read_part(offset).await?;
+					let part = text.read_part(outside, offset).await?;
 					if part.is_empty() {
 						return Err(aidash_application::Error::Conflict(
 							"EXTRACTION_OUTPUT_CHANGED".into(),

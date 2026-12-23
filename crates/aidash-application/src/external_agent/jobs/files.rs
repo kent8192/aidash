@@ -3,12 +3,17 @@ use crate::{
 	Error, Result,
 	capabilities::{files, pod::files as scratch},
 	ports::capabilities::{
-		execution_pod::ManifestFile, files::FileScopePort, pod_operations::PodContext,
-		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+		execution_pod::ManifestFile,
+		files::{FileScopePort, SeatPart},
+		pod_operations::PodContext,
+		reconciliation::OperationReconciliationRepository,
+		runner::RunnerTransport,
 	},
 };
 use aidash_domain::{
-	RunMetadata, capabilities::operations::reconciliation::Snapshot, external_agent::Material,
+	RunMetadata,
+	capabilities::operations::{FileScope, MountedFile, reconciliation::Snapshot},
+	external_agent::Material,
 	registry::rules::validate_path,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -187,13 +192,30 @@ async fn mounted(
 
 pub enum MaterialPartPlan {
 	Ready(Vec<u8>),
-	Scratch {
-		pod: Box<PodContext>,
-		path: String,
-		expected_digest: String,
+	/// A part of a stored file, to be read with no transaction open.
+	Stored {
+		file: Box<MountedFile>,
+		offset: u64,
+		limit: u64,
+	},
+	/// A part of a file an attachment or a Drive keeps, read the same way.
+	Seat {
+		tenant: String,
+		digest: String,
 		size: u64,
 		offset: u64,
+		limit: u64,
 	},
+	Scratch(ScratchPart),
+}
+
+/// A part of a Scratch Space file, to be read with no transaction open.
+pub struct ScratchPart {
+	pod: Box<PodContext>,
+	path: String,
+	expected_digest: String,
+	size: u64,
+	offset: u64,
 }
 
 pub async fn prepare_part(
@@ -219,31 +241,30 @@ pub async fn prepare_part(
 				return Ok(MaterialPartPlan::Ready(Vec::new()));
 			}
 			let limit = remaining.min(4 << 20);
-			let bytes = if file.scope
-				== aidash_domain::capabilities::operations::FileScope::ReferenceDocuments
-			{
-				scope.reference_document_range(&file, offset, limit).await?
-			} else {
-				scope
-					.open_ranges(&file)
-					.await?
-					.read_range(offset, limit)
-					.await?
-			};
-			Ok(MaterialPartPlan::Ready(bytes))
+			if file.scope == FileScope::ReferenceDocuments {
+				return scope
+					.reference_document_range(&file, offset, limit)
+					.await
+					.map(MaterialPartPlan::Ready);
+			}
+			Ok(MaterialPartPlan::Stored {
+				file: Box::new(file),
+				offset,
+				limit,
+			})
 		}
 		Material::Scratch {
 			path,
 			expected_digest,
 		} => {
 			let pod = scope.recheck_pod(run).await?.ok_or_else(unavailable)?;
-			Ok(MaterialPartPlan::Scratch {
+			Ok(MaterialPartPlan::Scratch(ScratchPart {
 				pod: Box::new(pod),
 				path: path.clone(),
 				expected_digest: expected_digest.clone(),
 				size,
 				offset,
-			})
+			}))
 		}
 		Material::Attachment {
 			expected_digest, ..
@@ -258,48 +279,58 @@ pub async fn prepare_part(
 			if remaining == 0 {
 				return Ok(MaterialPartPlan::Ready(Vec::new()));
 			}
-			Ok(MaterialPartPlan::Ready(
-				scope
-					.seat_file_part(run, &material.source, offset, remaining.min(4 << 20))
-					.await?,
-			))
+			let limit = remaining.min(4 << 20);
+			Ok(
+				match scope
+					.seat_file_part(run, &material.source, offset, limit)
+					.await?
+				{
+					SeatPart::Ready(bytes) => MaterialPartPlan::Ready(bytes),
+					SeatPart::Stored {
+						tenant,
+						digest,
+						size,
+					} => MaterialPartPlan::Seat {
+						tenant,
+						digest,
+						size,
+						offset,
+						limit,
+					},
+				},
+			)
 		}
 	}
 }
 
-pub async fn finish_part(
-	outside: &mut crate::OutsideTx,
-	plan: MaterialPartPlan,
-) -> Result<Vec<u8>> {
-	match plan {
-		MaterialPartPlan::Ready(bytes) => Ok(bytes),
-		MaterialPartPlan::Scratch {
+impl ScratchPart {
+	pub async fn read(self, outside: &mut crate::OutsideTx) -> Result<Vec<u8>> {
+		let Self {
 			pod,
 			path,
 			expected_digest,
 			size,
 			offset,
-		} => {
-			let remaining = size.saturating_sub(offset);
-			if remaining == 0 {
-				let file = scratch::snapshot_file(outside, &pod, &path).await?;
-				if file.sha256 != expected_digest || file.size != size {
-					return Err(Error::Conflict("FILE_CHANGED".into()));
-				}
-				return Ok(Vec::new());
+		} = self;
+		let remaining = size.saturating_sub(offset);
+		if remaining == 0 {
+			let file = scratch::snapshot_file(outside, &pod, &path).await?;
+			if file.sha256 != expected_digest || file.size != size {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
 			}
-			scratch::read_part(
-				outside,
-				&pod,
-				&ManifestFile {
-					path,
-					size,
-					sha256: expected_digest,
-				},
-				offset,
-			)
-			.await
+			return Ok(Vec::new());
 		}
+		scratch::read_part(
+			outside,
+			&pod,
+			&ManifestFile {
+				path,
+				size,
+				sha256: expected_digest,
+			},
+			offset,
+		)
+		.await
 	}
 }
 

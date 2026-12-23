@@ -3188,39 +3188,45 @@ impl WorkerAuthority {
 					access.finish(finished).await
 				}
 				.await
-			} else if name == "file_read" && input["representation"] == "page_image" {
-				use crate::apps::drives::tools::{Read, read};
-				// An absent file, a rejected request or a cache hit uses the
-				// uninterrupted step lease. Only the private draw needs a gap.
+			} else if name == "file_read" || name == "file_search" {
+				use crate::apps::drives::tools::{Step, step};
+				// An absent file, a rejected request or metadata uses the
+				// uninterrupted step lease. Only reading bytes needs a gap.
 				async {
 					if !was_active {
 						Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
 					}
-					let mut access = Access::under_lease(outer.active_ref()?).await?;
-					let prepared = read(store, &mut access, run, input.clone(), None).await;
-					let (entry, plan) = match access.finish(prepared).await? {
-						Read::Ready(value) => return Ok(value),
-						Read::Draw { entry, plan } => (entry, plan),
-					};
-					let (drawn, _visibility) = self
-						.without_pod_file_authority(
-							&mut outer,
-							store,
-							run,
-							|| {
-								Error::ForbiddenBecause(
-									aidash_domain::ForbiddenReason::PolicyDenied,
-								)
-							},
-							async { plan.execute(store, outside).await.map_err(Into::into) },
-						)
-						.await?;
-					Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
-					let mut access = Access::under_lease(outer.active_ref()?).await?;
-					let settled = read(store, &mut access, run, input, Some((entry, drawn)))
-						.await
-						.and_then(Read::ready);
-					access.finish(settled).await
+					let mut fetched = None;
+					let mut rounds = 0;
+					loop {
+						let access = Access::under_lease(outer.active_ref()?).await?;
+						let fetch =
+							match step(store, access, run, name, input.clone(), fetched.take())
+								.await?
+							{
+								Step::Ready(value) => return Ok(value),
+								Step::Outside(fetch) if rounds < OUTSIDE_ROUNDS => fetch,
+								Step::Outside(_) => {
+									return Err(Error::Conflict("FILE_CHANGED".into()));
+								}
+							};
+						rounds += 1;
+						let (bytes, _visibility) = self
+							.without_pod_file_authority(
+								&mut outer,
+								store,
+								run,
+								|| {
+									Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::PolicyDenied,
+									)
+								},
+								async { fetch.execute(store, outside).await.map_err(Into::into) },
+							)
+							.await?;
+						fetched = Some(bytes);
+						Self::remember_file_catalog(outer.active_mut()?, run, Some(name)).await?;
+					}
 				}
 				.await
 			} else if name == "drive_publish" {
@@ -4843,12 +4849,7 @@ impl WorkerAuthority {
 		run: &Run,
 	) -> Result<Vec<aidash_application::capabilities::skills::ContextItem>> {
 		let mut slot = self.access.write().await;
-		aidash_application::capabilities::skills::context_items(
-			&mut crate::bootstrap::file_scope(Some(store), slot.active_mut()?, Some(run)),
-			&run.metadata(),
-		)
-		.await
-		.map_err(Into::into)
+		crate::capabilities::skills::context_items(store, slot.active_mut()?, run).await
 	}
 	pub async fn direct_skills(
 		&self,

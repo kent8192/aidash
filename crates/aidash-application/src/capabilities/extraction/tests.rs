@@ -139,7 +139,7 @@ struct Bytes(Vec<u8>);
 
 #[async_trait]
 impl OriginalSource for Bytes {
-	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+	async fn read_part(&mut self, _: &mut crate::OutsideTx, offset: u64) -> Result<Vec<u8>> {
 		let offset = offset as usize;
 		Ok(self.0[offset..(offset + 4).min(self.0.len())].to_vec())
 	}
