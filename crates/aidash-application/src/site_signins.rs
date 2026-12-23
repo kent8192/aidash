@@ -298,7 +298,11 @@ impl SiteSignins for Service {
 		let mut rows = scope.list().await?;
 		if rows.iter().any(deleted) {
 			scope.commit().await?;
-			self.finish_deletions(tenant, person).await?;
+			// A site whose contents cannot be destroyed now is skipped below;
+			// the others are still saved.
+			if self.finish_deletions(tenant, person).await.is_err() {
+				tracing::warn!("a removed Saved Site Sign-in is not destroyed yet");
+			}
 			scope = self.repository.begin(tenant, person).await?;
 			rows = scope.list().await?;
 		}

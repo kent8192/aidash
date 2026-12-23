@@ -629,8 +629,13 @@ async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	);
 	assert!(f.oauth.revoked.load(Ordering::SeqCst) > 0);
 }
+#[rstest::rstest]
+#[case::readable(false)]
+#[case::unreadable_afterwards(true)]
 #[tokio::test]
-async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_commit() {
+async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_commit(
+	#[case] unreadable: bool,
+) {
 	let f = Fixture::new();
 	f.repo.refuse_commit.store(true, Ordering::SeqCst);
 	let refused = f
@@ -655,6 +660,9 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 	let begin = f.begin().await;
 	let id = begin.pending.connection;
 	f.repo.refuse_commit.store(true, Ordering::SeqCst);
+	if unreadable {
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
+	}
 	let refused = f.service.complete(begin.pending, Some("code"), None).await;
 	assert!(matches!(refused, Err(Error::Forbidden)));
 	let row = f.repo.rows.lock().await.rows[&id].clone();

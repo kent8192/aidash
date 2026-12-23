@@ -1006,13 +1006,13 @@ impl Service {
 		.await;
 		match stored {
 			Ok(Some(stored)) if stored.pinned_version == row.pinned_version => Settled::Stored,
+			_ if error.is_refusal() => Settled::Refused,
 			// Each change raises the revision by one, so a connection that is
 			// not past this one never held the grant.
 			Ok(stored)
-				if error.is_refusal()
-					|| stored
-						.as_ref()
-						.is_none_or(|stored| stored.revision <= row.revision) =>
+				if stored
+					.as_ref()
+					.is_none_or(|stored| stored.revision <= row.revision) =>
 			{
 				Settled::Refused
 			}

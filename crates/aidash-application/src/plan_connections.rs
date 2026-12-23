@@ -1638,11 +1638,13 @@ impl Service {
 				Ok(Some(stored)) if stored.pinned_version.as_ref() == Some(&version) => {}
 				// Each change raises the revision by one, so a row that is not
 				// past this one never held the new version.
-				Ok(stored)
+				stored
 					if error.is_refusal()
-						|| stored
-							.as_ref()
-							.is_none_or(|stored| stored.revision <= row.revision) =>
+						|| stored.as_ref().is_ok_and(|stored| {
+							stored
+								.as_ref()
+								.is_none_or(|stored| stored.revision <= row.revision)
+						}) =>
 				{
 					self.destroy_quietly(&mut boundary, &row.tenant, &version)
 						.await;
