@@ -1662,7 +1662,9 @@ async fn revoked_summary_resume_advances_authorization_rewrites_on_cache_probe(
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed
+		))
 	));
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert_eq!(fixture.run.context.authorization_rewrites, 1);

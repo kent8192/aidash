@@ -148,8 +148,7 @@ impl IgnoreRules {
 			self.set
 				.matches(path)
 				.into_iter()
-				.filter(|&rule| wanted(self.kinds[rule].0))
-				.next_back()
+				.rfind(|&rule| wanted(self.kinds[rule].0))
 		};
 		let mut found = last(path, &|directory| !directory || is_directory);
 		if self.kinds.iter().any(|(directory, _)| *directory) {

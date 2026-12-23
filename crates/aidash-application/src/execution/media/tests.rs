@@ -871,9 +871,17 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 	mut model: ModelConfig,
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["wav".into()])];
-	assert!(matches!(
-		load(&mut scope, id(10), &[(7, id(1))], &model).await,
-		Err(Error::MediaRouteUnavailable { .. })
+	let batch = load(&mut scope, id(10), &[(7, id(1))], &model)
+		.await
+		.unwrap();
+	// One route takes the image. The audio, which only the other takes, is
+	// named without its content.
+	let [ContentPart::Text(_), shown, ContentPart::Text(_)] = &batch.parts[..] else {
+		panic!("{:?}", parts(&batch.parts));
+	};
+	assert!(!matches!(
+		shown,
+		ContentPart::Text(_) | ContentPart::Audio { .. }
 	));
 	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
 }
