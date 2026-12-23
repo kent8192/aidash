@@ -30,6 +30,8 @@ use uuid::Uuid;
 /// comes after that; each later one waits as long as the name is retired
 /// already, so the work for one name grows only with the logarithm of its age.
 const FIRST_SWEEP: &str = "interval '1 minute'";
+/// The pause after a failed sweep of one name.
+const RETRY_SWEEP: &str = "interval '10 minutes'";
 /// Names swept in one pass.
 const SWEEP_LIMIT: u64 = 25;
 
@@ -103,14 +105,20 @@ impl RetiredNames {
 			.map(|row| row.get("resource").map_err(failed))
 			.collect()
 	}
-	async fn swept(tx: &mut Transaction, resource: &str) -> crate::Result<()> {
+	/// Sets the next sweep of `resource`. A name whose deletion failed comes back
+	/// soon, but behind the names that are due already, so that names the Store
+	/// keeps refusing do not hold up the others.
+	async fn swept(tx: &mut Transaction, resource: &str, deleted: bool) -> crate::Result<()> {
+		let pause = if deleted {
+			format!("GREATEST(clock_timestamp() - retired_at, {FIRST_SWEEP})")
+		} else {
+			RETRY_SWEEP.to_owned()
+		};
 		let (sql, values) = Query::update()
 			.table(Alias::new(RetiredSecretName::table_name()))
 			.value_expr(
 				Alias::new("sweep_at"),
-				Expr::cust(format!(
-					"clock_timestamp() + GREATEST(clock_timestamp() - retired_at, {FIRST_SWEEP})"
-				)),
+				Expr::cust(format!("clock_timestamp() + {pause}")),
 			)
 			.and_where(Expr::col("resource").eq(Expr::value(resource)))
 			.build(PostgresQueryBuilder);
@@ -178,15 +186,13 @@ impl Store for RetiringStore {
 			// The name selects the secret; an external Store ignores the Tenant.
 			let deleted = outside
 				.exclusive(async || self.inner.delete("", &resource).await)
-				.await;
-			if deleted.is_err() {
-				failures += 1;
-				continue;
-			}
+				.await
+				.is_ok();
+			failures += usize::from(!deleted);
 			self.names
 				.0
 				.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-					RetiredNames::swept(tx, &resource).await
+					RetiredNames::swept(tx, &resource, deleted).await
 				})
 				.await?;
 		}

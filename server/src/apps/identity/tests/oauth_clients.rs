@@ -81,7 +81,11 @@ impl Store for Gated {
 
 /// A Store outside the database: it takes whatever arrives.
 #[derive(Default)]
-struct Remote(std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>);
+struct Remote(
+	std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+	/// Names it refuses to delete.
+	std::sync::Mutex<std::collections::BTreeSet<String>>,
+);
 #[async_trait::async_trait]
 impl Store for Remote {
 	fn resource(&self, id: Uuid) -> String {
@@ -122,6 +126,9 @@ impl Store for Remote {
 		Ok(())
 	}
 	async fn delete(&self, _: &str, resource: &str) -> StoreResult<()> {
+		if self.1.lock().unwrap().contains(resource) {
+			return Err(aidash_application::Error::Unavailable("refused".into()));
+		}
 		self.0.lock().unwrap().remove(resource);
 		Ok(())
 	}
@@ -185,6 +192,50 @@ async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: Endp
 		assert_eq!(sweep().await, 0);
 		assert!(remote.0.lock().unwrap().is_empty());
 	}
+}
+
+/// More names than one pass takes cannot be deleted. The next pass goes on with
+/// the names behind them.
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[tokio::test]
+async fn names_that_cannot_be_deleted_do_not_hold_up_the_sweep(
+	#[future] endpoint: EndpointFixture,
+) {
+	let f = endpoint.await;
+	let remote = Arc::new(Remote::default());
+	let store = RetiringStore::new(f.runtime.store.control_pool.clone(), remote.clone());
+	let sweep = async || {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			store.sweep_retired(outside).await
+		}))
+		.await
+		.unwrap()
+	};
+	for n in 0..25 {
+		let resource = store.oauth_client_resource(Uuid::now_v7());
+		store.delete("alpha", &resource).await.unwrap();
+		remote.1.lock().unwrap().insert(resource.clone());
+		sqlx::query("UPDATE retired_secret_names SET sweep_at = clock_timestamp() - interval '1 hour' - $1 * interval '1 second' WHERE resource = $2")
+			.bind(n)
+			.bind(&resource)
+			.execute(f.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+	let last = Uuid::now_v7();
+	let resource = store.oauth_client_resource(last);
+	store.delete("alpha", &resource).await.unwrap();
+	sqlx::query("UPDATE retired_secret_names SET sweep_at = clock_timestamp() WHERE resource = $1")
+		.bind(&resource)
+		.execute(f.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	remote.create_oauth_client("alpha", last).await.unwrap();
+	assert_eq!(sweep().await, 25);
+	assert!(remote.0.lock().unwrap().contains_key(&resource));
+	assert_eq!(sweep().await, 0);
+	assert!(remote.0.lock().unwrap().is_empty());
 }
 
 #[rstest]
