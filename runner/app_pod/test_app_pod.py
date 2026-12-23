@@ -141,6 +141,12 @@ class PolicyAndCommandTests(unittest.TestCase):
                     self.assertEqual(ctx.exception.status, 403)
                     self.assertEqual(ctx.exception.code, expected_code)
 
+    def test_events_effect_is_known(self) -> None:
+        self.assertEqual(supervisor.validate_effects_list(["events:emit"]), ["events:emit"])
+        with self.assertRaises(supervisor.PodValidationError) as ctx:
+            supervisor.validate_declared_effect("events:read")
+        self.assertEqual(ctx.exception.code, "invalid_effect")
+
     def test_manifest_rejects_external_and_agent_effects(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg = pathlib.Path(tmp)

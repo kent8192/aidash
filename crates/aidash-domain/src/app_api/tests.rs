@@ -24,6 +24,7 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		("records:read", DeclaredEffect::RecordsRead),
 		("records:write", DeclaredEffect::RecordsWrite),
 		("notify", DeclaredEffect::Notify),
+		("events:emit", DeclaredEffect::EventsEmit),
 		(
 			"aidash:tasks",
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
@@ -62,6 +63,8 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		"model:bad space",
 		"agent:\nfoo",
 		"records:admin",
+		"events:",
+		"events:read",
 	] {
 		assert!(
 			DeclaredEffect::parse(bad).is_err(),
@@ -106,6 +109,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	assert!(browser.require_records_read().is_ok());
 	assert!(browser.require_records_write().is_ok());
 	assert!(browser.require_notify().is_ok());
+	assert!(browser.require_events_emit().is_ok());
 	for kind in AidashDataKind::ALL {
 		assert!(browser.require_aidash(kind).is_ok());
 	}
@@ -120,6 +124,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	assert!(inline.require_records_read().is_ok());
 	assert!(inline.require_records_write().is_err());
 	assert!(inline.require_notify().is_err());
+	assert!(inline.require_events_emit().is_err());
 	for kind in AidashDataKind::ALL {
 		assert!(inline.require_aidash(kind).is_err());
 	}
@@ -138,6 +143,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 			DeclaredEffect::RecordsWrite,
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
 			DeclaredEffect::Notify,
+			DeclaredEffect::EventsEmit,
 		]),
 		run_id: Some(Uuid::now_v7()),
 		run_task_id: None,
@@ -149,6 +155,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	.into_scope();
 	assert!(forged.require_aidash(AidashDataKind::Tasks).is_err());
 	assert!(forged.require_notify().is_err());
+	assert!(forged.require_events_emit().is_err());
 	assert!(forged.require_records_read().is_ok());
 	assert!(forged.require_records_write().is_err());
 

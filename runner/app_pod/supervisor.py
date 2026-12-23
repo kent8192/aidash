@@ -115,7 +115,7 @@ def validate_declared_effect(effect: Any) -> str:
             f"Bundled tools and App Pods cannot declare agent effect {effect!r}.",
             403,
         )
-    if effect in {"records:read", "records:write", "notify"}:
+    if effect in {"records:read", "records:write", "notify", "events:emit"}:
         return effect
     if effect.startswith("aidash:"):
         kind = effect.split(":", 1)[1]

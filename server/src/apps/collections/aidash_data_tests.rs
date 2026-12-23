@@ -1209,6 +1209,68 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	assert!(sent["errors"].is_null(), "{sent}");
 	assert_eq!(sent["data"]["notify"]["sourceKind"], "viewer_token");
 
+	// #1658 d45: an app sends events only when its version declares `events:emit`,
+	// and nothing that starts work passes a token that was narrowed to reads.
+	let viewer_with = |effects: DeclaredEffects| {
+		scope_token::mint(
+			&env.federation,
+			&AppTokenClaims {
+				tenant: tenant.into(),
+				subject: "alice".into(),
+				caller_kind: AppCallerKind::ViewerToken,
+				app_version_id: Some(Uuid::now_v7()),
+				app: Some(board_app()),
+				placement: Some(PlacementScope::Tenant {
+					placement_id: Some(Uuid::now_v7()),
+					allowed_nodes: None,
+				}),
+				placement_settings: json!({}),
+				node: None,
+				declared_effects: effects,
+				run_id: None,
+				run_task_id: None,
+				duty_id: None,
+				script_tool_version: None,
+				invocation_id: None,
+				exp: future_exp(),
+			},
+		)
+		.unwrap()
+	};
+	const SEND: &str = r#"mutation($n: String!) { emitEvent(node: $n, topic: "board.changed", payload: {}, key: "k", deliverAt: "2099-01-01T00:00:00Z") { delayed } }"#;
+	const CANCEL: &str = r#"mutation($n: String!) { cancelEvent(node: $n, topic: "board.changed", key: "k") { cancelled } }"#;
+	const START: &str = r#"mutation($n: String!) { startAgent(input: { node: $n, agent: "triage", title: "t", prompt: "p", eventKey: "k" }) { status } }"#;
+	const ASK: &str = r#"mutation($n: String!) { generateWithModel(input: { node: $n, model: "fast", input: "hi" }) { text } }"#;
+	let declared = DeclaredEffects::new([
+		DeclaredEffect::RecordsRead,
+		DeclaredEffect::Notify,
+		DeclaredEffect::EventsEmit,
+		DeclaredEffect::Model("fast".into()),
+		DeclaredEffect::Agent("triage".into()),
+	]);
+	let reading =
+		viewer_with(crate::apps::tenant_apps::service::narrow_effects_for_method(&declared, true));
+	for query in [SEND, CANCEL, START, ASK] {
+		let (_, refused) = graphql_token(&env, &reading, query, json!({ "n": alpha })).await;
+		assert_eq!(
+			refused["errors"][0]["extensions"]["code"], "FORBIDDEN",
+			"{refused}"
+		);
+	}
+	let undeclared = "SELECT count(*) FROM app_read_audit WHERE viewer = 'alice' AND reason = 'undeclared_effect' AND NOT allowed AND kind IN ('events:emit', 'agent', 'model')";
+	assert_eq!(env.count(undeclared).await, 4);
+	let waiting = "SELECT count(*) FROM duty_delayed_events WHERE topic = 'board.changed'";
+	assert_eq!(env.count(waiting).await, 0);
+	let writing = viewer_with(declared);
+	let (_, sent) = graphql_token(&env, &writing, SEND, json!({ "n": alpha })).await;
+	assert_eq!(sent["data"]["emitEvent"]["delayed"], true, "{sent}");
+	assert_eq!(env.count(waiting).await, 1);
+	let (_, cancelled) = graphql_token(&env, &writing, CANCEL, json!({ "n": alpha })).await;
+	assert_eq!(
+		cancelled["data"]["cancelEvent"]["cancelled"], true,
+		"{cancelled}"
+	);
+
 	let script_notify_token = scope_token::mint(
 		&env.federation,
 		&AppTokenClaims {

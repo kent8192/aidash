@@ -201,6 +201,7 @@ export type GroupedDeclaredEffects = {
   records: string[];
   aidashData: string[];
   notify: boolean;
+  events: string[];
   external: string[];
   models: string[];
   agents: string[];
@@ -574,6 +575,7 @@ export function groupDeclaredEffects(
   const models: string[] = [];
   const agents: string[] = [];
   const other: string[] = [];
+  const events: string[] = [];
   let notify = false;
 
   for (const rawEffect of declaredEffects) {
@@ -583,6 +585,8 @@ export function groupDeclaredEffects(
       records.push(effect);
     } else if (effect === "notify") {
       notify = true;
+    } else if (effect.startsWith("events:")) {
+      events.push(effect);
     } else if (effect.startsWith("aidash:")) {
       aidashData.push(effect);
     } else if (effect.startsWith("external:")) {
@@ -600,6 +604,7 @@ export function groupDeclaredEffects(
     records: uniqueSorted(records),
     aidashData: uniqueSorted(aidashData),
     notify,
+    events: uniqueSorted(events),
     external: uniqueSorted(external),
     models: uniqueSorted(models),
     agents: uniqueSorted(agents),
@@ -632,10 +637,11 @@ export function allUnifiedEffects(
   return [...combined].sort((left, right) => left.localeCompare(right));
 }
 
-/** True when the app or any bundled Script tool declares write access to Records. */
+/** True when the app or a bundled Script tool may write Records or send events. */
 export function hasWriteEffect(grouped: GroupedDeclaredEffects): boolean {
   return (
     grouped.records.includes("records:write") ||
+    grouped.events.length > 0 ||
     grouped.bundledTools.some((tool) => hasWriteEffect(tool.effects))
   );
 }

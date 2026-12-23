@@ -54,6 +54,8 @@ Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id
 """,
     "events": """aidash events — Send, schedule, and cancel events (#1656, #1657)
 
+Effect: events:emit
+
 Python:
   aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None)
   aidash.events.send_later(topic, payload, *, delay_seconds=... | deliver_at=..., node=None, key=..., idempotency_key=None)
@@ -149,6 +151,7 @@ CLI:
   aidash:spend          Read spend and Budget usage in view
   aidash:settings       Read allowlisted viewer/Tenant/Node settings
   notify                Send notice to the acting person's bell
+  events:emit           Send, schedule, and cancel events
   external:<service>    Call an approved External service (disallowed in bundled apps)
   model:<name>          Call a named catalog-approved model via aidash.model.generate
   agent:<name|policy>   Run an approved Agent or Generation Policy (disallowed in bundled apps)

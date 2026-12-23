@@ -74,6 +74,7 @@ impl BundledToolManifest {
 				effect,
 				DeclaredEffect::RecordsWrite
 					| DeclaredEffect::Notify
+					| DeclaredEffect::EventsEmit
 					| DeclaredEffect::Model(_)
 					| DeclaredEffect::Agent(_)
 					| DeclaredEffect::ExternalService(_)

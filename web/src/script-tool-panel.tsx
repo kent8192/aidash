@@ -101,7 +101,12 @@ export interface ScriptToolPanelProps {
 
 function effectTone(effect: string): BadgeProps["tone"] {
   if (effect.startsWith("external:")) return "danger";
-  if (effect === "notify" || effect.startsWith("agent:")) return "warning";
+  if (
+    effect === "notify" ||
+    effect === "events:emit" ||
+    effect.startsWith("agent:")
+  )
+    return "warning";
   if (effect.startsWith("records:") || effect.startsWith("model:"))
     return "brand";
   return "neutral";

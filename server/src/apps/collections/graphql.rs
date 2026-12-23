@@ -60,22 +60,11 @@ pub struct GraphqlContext {
 }
 
 async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
-	let policy_revision = match open_app_access(&gql.store, &gql.identity).await {
-		Ok(access) => {
-			let rev = access.snapshot.revision;
-			let _ = access.finish(Ok(())).await;
-			rev
-		}
-		Err(_) => 0,
-	};
-	aidash_data::audit_denial(
+	aidash_data::audit_refusal(
 		&gql.store,
-		&gql.identity.tenant,
-		policy_revision,
-		&gql.identity.subject,
+		&gql.identity,
 		gql.scope.app_version_id,
-		kind,
-		node,
+		(kind, node),
 		reason,
 	)
 	.await;

@@ -27,7 +27,7 @@ Every event is recorded in the unified intake before delivery (ADR 0214). Attach
 ## Sending, scheduling, and cancelling events
 
 - You yourself: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. Both act on a topic of the Node you name.
-- From Script tools with at least one Declared Effect: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
+- From apps and Script tools that declare `events:emit`: call `aidash.events.send`, `aidash.events.send_later` (with required `key` and either `delay_seconds` or RFC 3339 `deliver_at`), and `aidash.events.cancel` (by `topic` and `key`).
 - Delayed Events have 15-second delivery granularity and join the Duty's event order at their delivery time.
 - Remember: an Agent or Script tool running in a Duty cannot write raw Collection SQL; use `record_query` / `record_write` or `aidash.data.records.*`.
 

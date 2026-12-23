@@ -191,6 +191,23 @@ impl AppCallerScope {
 		}
 	}
 
+	/// Sending an event wakes Duties, and cancelling one stops what it would
+	/// have woken, so both need the same effect (#1658 d45).
+	pub fn require_events_emit(&self) -> Result<()> {
+		if self.caller_kind == AppCallerKind::InlineScript {
+			return Err(Error::Invalid(
+				"inline scripts may not send or cancel events".into(),
+			));
+		}
+		match &self.declared_effects {
+			None => Ok(()),
+			Some(effects) if effects.allows_events_emit() => Ok(()),
+			Some(_) => Err(Error::Invalid(
+				"declared effect 'events:emit' is required".into(),
+			)),
+		}
+	}
+
 	pub fn require_node(&self, node: &NodeName) -> Result<()> {
 		if self.allows_node(node) {
 			Ok(())

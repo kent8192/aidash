@@ -2025,11 +2025,15 @@ mod tests {
 			DeclaredEffect::RecordsRead,
 			DeclaredEffect::RecordsWrite,
 			DeclaredEffect::Notify,
+			DeclaredEffect::EventsEmit,
+			DeclaredEffect::Agent("triage".into()),
 		]);
 		let narrowed = narrow_effects_for_method(&full, true);
 		assert!(narrowed.allows_records_read());
 		assert!(!narrowed.allows_records_write());
 		assert!(!narrowed.allows_notify());
+		assert!(!narrowed.allows_events_emit());
+		assert!(!narrowed.allows_agent("triage"));
 
 		let now = 1_700_000_000;
 		let claims = AppTokenClaims {

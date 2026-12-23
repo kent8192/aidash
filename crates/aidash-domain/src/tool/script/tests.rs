@@ -57,6 +57,7 @@ fn bundled_effects_reject_external_and_agent_only() {
 		DeclaredEffect::RecordsWrite,
 		DeclaredEffect::Aidash(AidashDataKind::Tasks),
 		DeclaredEffect::Notify,
+		DeclaredEffect::EventsEmit,
 		DeclaredEffect::Model("classifier".into()),
 	]);
 	validate_bundled_effects(&allowed).unwrap();
@@ -178,6 +179,7 @@ fn script_config_validation_enforces_language_schemas_effects_and_examples() {
 #[rstest]
 #[case("records:write", false)]
 #[case("notify", false)]
+#[case("events:emit", false)]
 #[case("agent:triage", false)]
 #[case("records:read", true)]
 #[case("aidash:tasks", true)]
