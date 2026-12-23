@@ -5,7 +5,7 @@ use uuid::Uuid;
 pub(crate) async fn post<'a>(
 	store: &'a Store,
 	federation: Option<&'a crate::federation::Federation>,
-	lease: &'a mut Lease,
+	lease: &'a mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelMessageInput,
 ) -> Result<(ChannelMessage, bool)> {
@@ -35,7 +35,7 @@ pub(crate) async fn post<'a>(
 /// the Thread undelivered instead of failing the whole post.
 pub(crate) async fn deliver(
 	f: &crate::federation::Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	(current, task): (aidash_domain::Run, aidash_domain::Task),
 	message: &ChannelMessage,
 ) -> Result<bool> {

@@ -259,7 +259,9 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
-	/// Lookup is the common prerequisite for L0, navigation and semantic search.
+	/// Lookup is the common prerequisite for navigation and semantic search. The
+	/// legacy recall tools follow it for every Agent; document reads and L0 use
+	/// [`Self::excludes_document_lookup`].
 	pub fn memory_lookup_disabled(&self, tenant: &[String]) -> bool {
 		crate::tool::preinstalled::MemoryGroup::Lookup.disabled(tenant, &self.remove_default)
 	}
@@ -279,14 +281,24 @@ impl AgentBindings {
 			return false;
 		};
 		if agent.id == conductor::ID && MemoryGroup::operation(operation).is_some() {
-			return group != MemoryGroup::Lookup
-				|| !conductor::is_intake_version(&agent.version)
-				|| self
-					.remove_default
-					.iter()
-					.any(|name| MemoryGroup::switch(name) == Some(group));
+			return group != MemoryGroup::Lookup || self.excludes_document_lookup(agent);
 		}
 		group.disabled(&[], &self.remove_default)
+	}
+
+	/// Whether this Agent gives up document lookup, and the L0 index with it.
+	/// The Conductor removed the old recall tools to forbid Personal access, and
+	/// still reads the shared scopes. Only the current names switch it off there.
+	pub fn excludes_document_lookup(&self, agent: &QualifiedRef) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		if agent.id != conductor::ID {
+			return self.memory_lookup_disabled(&[]);
+		}
+		!conductor::is_intake_version(&agent.version)
+			|| self
+				.remove_default
+				.iter()
+				.any(|name| MemoryGroup::switch(name) == Some(MemoryGroup::Lookup))
 	}
 
 	/// Additional defaults are resolved against installed providers, outside
@@ -511,6 +523,7 @@ impl AgentBindings {
 				"skill_list" | "skill_load" => &["1.0.0"],
 				"skill_read" => &["1.0.0", "1.1.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
+				"human_request" => &[crate::tool::conductor::LOST_CALL_HUMAN_REQUEST],
 				_ => &[],
 			};
 			if let Some(binding) = self.bindings.iter().find(|b| {
@@ -594,6 +607,8 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::DECISIONS_VERSION
+						| conductor::BREAKER_HOLD_VERSION
 						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
@@ -858,16 +873,20 @@ impl QualifiedRef {
 			// tools; the versions before both are kept as legacy entries. The
 			// versioned learning sources (#1205) added Evidence kinds to
 			// memory_mutate after the Topology's 1.2.0.
+			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
+			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"subnode_task" | "topology_check" | "topology_apply" => "1.4.0",
+				"topology_apply" => "1.5.0",
+				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "task_plan_apply" => "1.3.0",
+				| "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -1620,7 +1639,12 @@ impl BindingSnapshot {
 							&& matches!(
 								binding.identity.version.as_str(),
 								"1.0.0" | "1.0.1" | "1.1.0"
-							))) && binding.alias.as_deref() == Some(*name)
+							)) || (*name == "human_request"
+						&& binding.identity
+							== QualifiedRef {
+								version: crate::tool::conductor::LOST_CALL_HUMAN_REQUEST.into(),
+								..identity
+							})) && binding.alias.as_deref() == Some(*name)
 				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {

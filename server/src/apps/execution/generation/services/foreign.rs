@@ -15,12 +15,14 @@ pub(crate) use aidash_domain::generation::intent::Intent;
 pub(crate) use aidash_domain::generation::intent::{Input, Prepared, Reference};
 
 pub(crate) async fn request(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	task_id: Uuid,
 	input: Input,
 ) -> Result<Prepared> {
 	aidash_application::generation::foreign::home::request(
+		outside,
 		&crate::bootstrap::generation_home_repository(&f, actor),
 		task_id,
 		input,
@@ -29,12 +31,14 @@ pub(crate) async fn request(
 	.map_err(Into::into)
 }
 pub(crate) async fn describe(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	admitted: Admitted,
 	input: Reference,
 ) -> Result<Intent> {
 	let source = &admitted.sender.to_string();
 	aidash_application::generation::foreign::home::describe(
+		outside,
 		&crate::bootstrap::peer_generation_home_repository(&f, &admitted.receiver),
 		source,
 		input.intent_id,
@@ -128,8 +132,14 @@ pub(crate) async fn require_active(
 }
 
 use aidash_application::federation::inbound::Admitted;
-pub(crate) async fn cancel(f: Federation, actor: Actor, (task, id): (Uuid, Uuid)) -> Result<bool> {
+pub(crate) async fn cancel(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	actor: Actor,
+	(task, id): (Uuid, Uuid),
+) -> Result<bool> {
 	aidash_application::generation::foreign::home::cancel(
+		outside,
 		&crate::bootstrap::generation_home_repository(&f, actor),
 		&crate::bootstrap::generation_foreign_maintenance(&f),
 		task,
@@ -138,9 +148,15 @@ pub(crate) async fn cancel(f: Federation, actor: Actor, (task, id): (Uuid, Uuid)
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn cancel_at(f: Federation, admitted: Admitted, input: Reference) -> Result<bool> {
+pub(crate) async fn cancel_at(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	admitted: Admitted,
+	input: Reference,
+) -> Result<bool> {
 	let source = &admitted.sender.to_string();
 	aidash_application::generation::foreign::maintenance::cancel_at(
+		outside,
 		&crate::bootstrap::generation_foreign_maintenance(&f),
 		source,
 		input.intent_id,
@@ -148,8 +164,12 @@ pub(crate) async fn cancel_at(f: Federation, admitted: Admitted, input: Referenc
 	.await
 	.map_err(Into::into)
 }
-pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+) -> Result<()> {
 	aidash_application::generation::foreign::maintenance::reconcile(
+		outside,
 		&crate::bootstrap::generation_foreign_maintenance(f),
 	)
 	.await

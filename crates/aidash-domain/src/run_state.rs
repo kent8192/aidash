@@ -15,6 +15,18 @@ pub use causes::{
 	ACCOUNT_SUSPENDED, CurrentWait, IDENTITY_STATUS_UNAVAILABLE, RunCauses, TerminalCause,
 	TerminalKind, TransientError, UnrecordedCall, WaitKind,
 };
+pub mod contracts;
+pub use contracts::{
+	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
+	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
+	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+};
+pub mod machine;
+pub use machine::{
+	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
+	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
+	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, keep_safety_stop, next,
+};
 mod placement;
 pub use placement::PlacementWait;
 mod reads;
@@ -22,11 +34,13 @@ mod row;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod wake;
 pub use capability::{LeaseWait, PersistedCapability, StateRequirements};
 pub use reads::RunReadsBlock;
 pub use row::RawRun;
 pub use row::{RunInspection, RunMetadata};
 pub use summary::RunSummary;
+pub use wake::{WakeKind, WakeSchedule, wake_schedule};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -360,6 +374,15 @@ pub enum WaitingState {
 		resets_at: Option<DateTime<Utc>>,
 		resume: Box<ToolCallState>,
 	},
+	/// The turn in `resume` was proven never sent and waits for a hold the
+	/// Profile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes
+	/// when its own subscription to this hold generation is resolved.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: crate::external_agent::ProfileHoldKind,
+		resume: Box<ToolCallState>,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 		resume: ReadyState,
@@ -387,6 +410,12 @@ pub enum WaitingState {
 		key: String,
 		resume: Box<ToolCallState>,
 	},
+	/// Waiting for the Card Writer to settle held Card work and end the Run
+	/// (ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.
+	Settle {
+		request_id: Uuid,
+		resume: ResumeState,
+	},
 	FailureDelivery {
 		target: FailureTarget,
 		wake_at: DateTime<Utc>,
@@ -400,7 +429,7 @@ impl WaitingState {
 	/// that answers again (an Outage Wait) wakes it. A wait for a failure to be
 	/// delivered is the worker's own retry and keeps the Stint open. The database records Stints from the same rule.
 	pub fn ends_stint(&self) -> bool {
-		!matches!(self, Self::FailureDelivery { .. })
+		!matches!(self, Self::FailureDelivery { .. } | Self::Settle { .. })
 	}
 
 	/// The persisted name of this wait, which a Stint records as why it ended.
@@ -410,12 +439,50 @@ impl WaitingState {
 			Self::TaskWait { .. } => "task_wait",
 			Self::Operation { .. } => "operation",
 			Self::ExternalAgentAllowance { .. } => "external_agent_allowance",
+			Self::ProfileHold { .. } => "profile_hold",
 			Self::Dependencies { .. } => "dependencies",
 			Self::Timer { .. } => "timer",
 			Self::Human { .. } => "human",
 			Self::Approval { .. } => "approval",
 			Self::Reconciliation { .. } => "reconciliation",
+			Self::Settle { .. } => "settle",
 			Self::FailureDelivery { .. } => "failure_delivery",
+		}
+	}
+
+	/// What a Run in this wait goes on with when the Card Writer hands its end
+	/// back (ADR 0227 §1). A worker ends an External Agent seat straight from the
+	/// wait that woke it (ADR 0252), so the row still holds that wait.
+	///
+	/// The saved turn is enough for every one of them: the seat finds its
+	/// Operation again, and with it the same hold or the same reconciliation
+	/// request, which keeps the person's answer.
+	fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Outage { resume, .. }
+			| Self::TaskWait { resume, .. }
+			| Self::Timer { resume, .. }
+			| Self::Human { resume, .. } => Ok(resume),
+			Self::Dependencies { resume, .. } => Ok(ResumeState::Ready(resume)),
+			Self::Operation { resume, .. }
+			| Self::ExternalAgentAllowance { resume, .. }
+			| Self::ProfileHold { resume, .. }
+			| Self::Reconciliation { resume, .. } => Ok(ResumeState::ToolCall(resume)),
+			// A call that waits for approval has not ended, and the last two are
+			// ends already.
+			Self::Approval { .. } | Self::Settle { .. } | Self::FailureDelivery { .. } => {
+				Err(Error::Invalid(format!(
+					"a Run in the {} wait cannot enter Settle Wait",
+					self.reason()
+				)))
+			}
+		}
+	}
+
+	pub fn settle_request_id(&self) -> Option<Uuid> {
+		match self {
+			Self::Settle { request_id, .. } => Some(*request_id),
+			_ => None,
 		}
 	}
 
@@ -456,7 +523,7 @@ pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
 pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
 
 /// Retry interval for an external service or a plan allowance.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutageCadence {
 	Service,
@@ -520,6 +587,15 @@ impl RunState {
 			Self::Cancelled(_) => RunPhase::Cancelled,
 		}
 	}
+	pub fn settle_wait(&self) -> Option<(Uuid, &ResumeState)> {
+		match self {
+			Self::Waiting(s) => match s.as_ref() {
+				WaitingState::Settle { request_id, resume } => Some((*request_id, resume)),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
 	pub fn failure_delivery(&self) -> bool {
 		matches!(self, Self::Waiting(s) if matches!(**s, WaitingState::FailureDelivery{..}))
 	}
@@ -533,6 +609,43 @@ impl RunState {
 		match self {
 			Self::ToolCall(s) => Ok(s),
 			_ => Err(Error::Invalid("expected ToolCall state".into())),
+		}
+	}
+	/// The ToolCall whose response ends the Run: the current one, or the one its
+	/// Settle Wait keeps for the Card Writer. `None` when the Run ends from any
+	/// other state.
+	pub fn ending_tool(&self) -> Option<&ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_ref() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	pub fn ending_tool_mut(&mut self) -> Option<&mut ToolCallState> {
+		match self {
+			Self::ToolCall(s) => Some(s),
+			Self::Waiting(wait) => match wait.as_mut() {
+				WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
+				} => Some(s),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
+	/// The state Settle Wait keeps. Unlike [`Self::resume`], it also takes the
+	/// waits a Run can end from.
+	pub(crate) fn before_settle(self) -> Result<ResumeState> {
+		match self {
+			Self::Waiting(wait) => wait.before_settle(),
+			state => state.resume(),
 		}
 	}
 	pub fn resume(self) -> Result<ResumeState> {
@@ -554,28 +667,7 @@ impl RunState {
 				Ok(())
 			}
 		};
-		match self {
-			Self::ToolCall(s) => check(s),
-			Self::Waiting(s) => match s.as_ref() {
-				WaitingState::Approval { resume, .. }
-				| WaitingState::ExternalAgentAllowance { resume, .. }
-				| WaitingState::Reconciliation { resume, .. } => check(resume),
-				WaitingState::Timer {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Outage {
-					resume: ResumeState::ToolCall(s),
-					..
-				}
-				| WaitingState::Human {
-					resume: ResumeState::ToolCall(s),
-					..
-				} => check(s),
-				_ => Ok(()),
-			},
-			_ => Ok(()),
-		}
+		self.tool_states().map_or(Ok(()), check)
 	}
 }
 /// Maximum consecutive Lease Recoveries before a Crash Loop Failure (#604),
@@ -636,6 +728,8 @@ pub struct ContextRetryIntervention {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_continuation: Option<crate::WaitContinuation>,
 	/// Only an Egress hard limit stops background traffic during a pause.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub egress_budget_paused: bool,
@@ -665,6 +759,14 @@ pub struct RecoveryState {
 	pub handoff_task: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub team_wait: bool,
+	/// The Conductor Request this Participant waits on (ADR 0240 §2). Its Task
+	/// Wait resumes only once the reply reached this Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_request: Option<crate::conductor_request::ConductorRequestGate>,
+	/// The Conductor's consecutive refused turn ends over the same open
+	/// Conductor Requests (ADR 0240 §6).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_refusals: Option<crate::conductor_request::ConductorRefusals>,
 	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -715,7 +817,9 @@ pub struct RecoveryState {
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
-	/// Unassigned Tasks this Run abandoned before it could finish.
+	/// Unassigned Tasks this attempt abandoned before it could finish, as people
+	/// see them on the Run. The Home's own rows decide what the settlement and
+	/// the published answer name (#1952).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from
@@ -1076,6 +1180,7 @@ impl Run {
 			RunState::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => resume.included_input_seq,
 				WaitingState::Human {
 					resume: ResumeState::ToolCall(s),
@@ -1086,6 +1191,10 @@ impl Run {
 					..
 				}
 				| WaitingState::Outage {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => s.included_input_seq,

@@ -63,6 +63,7 @@ pub(super) async fn publish(
 		task_id: None,
 		run_id: None,
 		operation_id: Some(spec.upload_id),
+		sources: None,
 	};
 	let media_type = if file.media_type == "application/octet-stream" {
 		mime_guess::from_path(&path)

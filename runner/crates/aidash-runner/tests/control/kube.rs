@@ -11,7 +11,7 @@ use k8s_openapi::{
 use kube::ResourceExt;
 use serde_json::{Value, json};
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
@@ -79,8 +79,42 @@ pub struct Cluster {
 	/// New Pods wait in their `helpers` init container until the guard lets them go.
 	pub init_phase: Arc<AtomicBool>,
 	port_busy: Arc<AtomicBool>,
+	/// Keep cloned claims unbound even after a Pod uses them.
+	pub hold_clones: Arc<AtomicBool>,
+	/// Claims some Pod mounted, now or before.
+	mounted: Arc<Mutex<HashSet<String>>>,
+	/// Lines the ACP process prints before it dies with exit code 137.
+	pub acp_dies_after: Arc<Mutex<Option<Vec<u8>>>>,
+	/// Hold a dying ACP process open until its Runner is gone.
+	pub acp_hangs: Arc<AtomicBool>,
+	/// What the ACP image lists in `/work`.
+	pub acp_files: Arc<Mutex<Option<Value>>>,
+	/// Every created Pod and claim, in order.
+	pub created: Arc<Mutex<Vec<Value>>>,
 }
 impl Cluster {
+	pub fn has_pod(&self, name: &str) -> bool {
+		self.pods.lock().unwrap().contains_key(name)
+	}
+	pub fn claim_names(&self) -> Vec<String> {
+		self.claims.lock().unwrap().keys().cloned().collect()
+	}
+	/// External Agent claims bind like `WaitForFirstConsumer` claims: a clone only
+	/// while a Pod uses it, and a master profile from its first Pod on.
+	fn unbound(&self, claim: &PersistentVolumeClaim) -> bool {
+		let name = claim.name_any();
+		if name.starts_with("acp-profile-") && !name.starts_with("acp-profile-job-") {
+			return !self.mounted.lock().unwrap().contains(&name);
+		}
+		claim.spec.as_ref().is_some_and(|s| s.data_source.is_some())
+			&& (self.hold_clones.load(Ordering::SeqCst)
+				|| !self
+					.pods
+					.lock()
+					.unwrap()
+					.values()
+					.any(|p| mounts(p).contains(&name)))
+	}
 	/// End a command as its supervisor does: the result is saved, and nothing is
 	/// left to stop.
 	pub fn end_command(&self, id: &str) {
@@ -139,6 +173,13 @@ impl Cluster {
 			Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
 	}
 }
+fn mounts(pod: &Pod) -> Vec<String> {
+	pod.spec
+		.iter()
+		.flat_map(|s| s.volumes.iter().flatten())
+		.filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.clone()))
+		.collect()
+}
 fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
 	pod.metadata.resource_version = Some("1".into());
@@ -179,6 +220,16 @@ impl KubeTransport for Cluster {
 				st.phase = Some(phase.into());
 			}
 		}
+		if p.name_any().starts_with("acp-snap-")
+			&& let Some(st) = p.status.as_mut()
+		{
+			st.phase = Some("Succeeded".into());
+		}
+		self.created
+			.lock()
+			.unwrap()
+			.push(serde_json::to_value(pod)?);
+		self.mounted.lock().unwrap().extend(mounts(pod));
 		if self.init_phase.load(Ordering::SeqCst)
 			&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
 		{
@@ -190,7 +241,18 @@ impl KubeTransport for Cluster {
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
-		Ok(self.pods.lock().unwrap().get(name).cloned())
+		let mut pod = self.pods.lock().unwrap().get(name).cloned();
+		if let Some(p) = pod.as_mut() {
+			let used = mounts(p);
+			let claims: Vec<_> = {
+				let claims = self.claims.lock().unwrap();
+				used.iter().filter_map(|c| claims.get(c)).cloned().collect()
+			};
+			if claims.iter().any(|c| self.unbound(c)) {
+				p.status = Some(Default::default());
+			}
+		}
+		Ok(pod)
 	}
 	async fn list(&self, labels: &str) -> Result<Vec<Pod>> {
 		if labels.contains("guard") {
@@ -287,12 +349,20 @@ impl KubeTransport for Cluster {
 				*remaining -= 1;
 			}
 		}
-		Ok(self.claims.lock().unwrap().get(name).cloned())
+		drop(delayed);
+		let mut claim = self.claims.lock().unwrap().get(name).cloned();
+		if let Some(c) = claim.as_mut()
+			&& self.unbound(c)
+		{
+			c.status.get_or_insert_default().phase = Some("Pending".into());
+		}
+		Ok(claim)
 	}
 	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
 		Ok(self.claims.lock().unwrap().values().cloned().collect())
 	}
 	async fn create_claim(&self, p: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
+		self.created.lock().unwrap().push(serde_json::to_value(p)?);
 		let mut p = p.clone();
 		p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
 		p.metadata.resource_version = Some("1".into());
@@ -339,6 +409,7 @@ impl KubeTransport for Cluster {
 				"metadata": {"name": "csi"},
 				"provisioner": "pd.csi.storage.gke.io",
 				"allowVolumeExpansion": true,
+				"reclaimPolicy": if self.retain_volumes.load(Ordering::SeqCst) { "Retain" } else { "Delete" },
 			})));
 		}
 		Ok(None)
@@ -403,6 +474,10 @@ impl KubeTransport for Cluster {
 			json!({"protocol_version":"99.0.0","capabilities":[]})
 		} else if cmd == "/usr/local/bin/aidash-acp --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","job_files","acp_process"]})
+		} else if cmd == "/usr/local/bin/aidash-acp files manifest"
+			&& let Some(files) = self.acp_files.lock().unwrap().clone()
+		{
+			files
 		} else if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["freeze","limits","read","terminate","v2_limits","v2_ready","node-cache"]})
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
@@ -573,9 +648,31 @@ impl KubeTransport for Cluster {
 	async fn exec_interactive(
 		&self,
 		r: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
+		let last_words = self.acp_dies_after.lock().unwrap().clone();
+		if let Some(printed) = last_words {
+			self.commands.lock().unwrap().push(r.command.clone());
+			let mut stdout = Output::default();
+			for line in printed.split_inclusive(|&b| b == b'\n') {
+				if on_line(line.to_vec()) {
+					stdout.data.extend_from_slice(line);
+				}
+			}
+			if self.acp_hangs.load(Ordering::SeqCst) {
+				std::future::pending::<()>().await;
+			}
+			return Execution {
+				stdout,
+				stderr: Output::default(),
+				outcome: Outcome::Remote(Box::new(
+					serde_json::from_value(json!({"status":"Failure","reason":"NonZeroExitCode",
+						"details":{"causes":[{"reason":"ExitCode","message":"137"}]}}))
+					.unwrap(),
+				)),
+			};
+		}
 		if !self.interactive_permission.load(Ordering::SeqCst) {
 			return self.exec(r).await;
 		}

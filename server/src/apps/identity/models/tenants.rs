@@ -43,9 +43,8 @@ pub struct Tenant {
 use crate::{Result, database::native};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 impl Tenant {
@@ -56,23 +55,31 @@ impl Tenant {
 		deployment: i64,
 		exclusive: bool,
 	) -> Result<i64> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("credential_max_seconds"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("name").eq(tenant.to_owned()))
-			.lock(if exclusive {
-				LockType::Update
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			if exclusive {
+				crate::database::lock_order::LockMode::Update
 			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		let row = tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or(crate::Error::Forbidden)?;
+				crate::database::lock_order::LockMode::Share
+			},
+			None,
+			Query::select()
+				.column(Alias::new("credential_max_seconds"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("name").eq(tenant.to_owned()))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
 		// A NULL maximum reads as `None` through `QueryRow`: the Deployment's applies.
 		let configured: Option<i64> =
-			reinhardt::db::orm::QueryRow::from_backend_row(row).get("credential_max_seconds");
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+				.get("credential_max_seconds");
 		Ok(configured.unwrap_or(deployment).min(deployment))
 	}
 	/// Registry seeding and usage sampling also run as a worker. The default
@@ -114,15 +121,22 @@ impl Tenant {
 	/// Whether `tenant` has a root record, held against deletion until the
 	/// transaction ends.
 	pub(crate) async fn exists(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("name").eq(Expr::value(tenant)))
-			.lock(LockType::KeyShare)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_some())
+		Ok(crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::KeyShare,
+			None,
+			Query::select()
+				.column(Alias::new("name"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("name").eq(Expr::value(tenant)))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.is_some())
 	}
 }

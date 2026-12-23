@@ -6,7 +6,9 @@
 mod common;
 use aidash_application::{
 	Error, Result,
-	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+	plan_connections::{
+		Authorization, ExchangeRequest, Issued, RefreshFailure, Repository, Service,
+	},
 	provider_access::{Context, KeyMaterialReader, ProviderAccess, Source},
 	provider_credentials::Store,
 	tenancy::TenancyScope,
@@ -1488,48 +1490,48 @@ async fn materialize_plan_run(f: &Federation, run: Uuid) {
 		.await
 		.unwrap();
 	let node = common::default_node(&f.store, "alpha").await;
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::value(run))
-				.expr(Expr::value(task.id))
-				.expr(Expr::value(thread.id))
-				.expr(Expr::value(node.to_string()))
-				.expr(Expr::value(node.node.as_str()))
-				.expr(Expr::value("plan-agent"))
-				.expr(Expr::value("1.0.0"))
-				.expr(Expr::value(json!(
-					aidash_server::context::Context::default()
-				)))
-				.expr(Expr::value("alpha"))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	let mut tx = f
-		.store
-		.control_pool
-		.begin(&scope)
-		.await
-		.unwrap()
-		.into_executor()
-		.await
-		.unwrap();
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let mut tx = f.store.control_pool.begin(&scope).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(node.to_string()))
+						.expr(Expr::value(node.node.as_str()))
+						.expr(Expr::value("plan-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value(json!(
+							aidash_server::context::Context::default()
+						)))
+						.expr(Expr::value("alpha"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 }
 
@@ -1619,7 +1621,12 @@ async fn connections_serve_only_the_identity_that_connected_them(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
 
 	set_disabled(&f, "plan-connection-alice", true).await;
 	assert_eq!(
@@ -1637,7 +1644,11 @@ async fn connections_serve_only_the_identity_that_connected_them(
 	));
 	// A Run admitted before is stopped at its next call as well.
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// Identity Disablement only paused it.
@@ -1689,9 +1700,21 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	connect(&fixture, "browser-a", &owners).await;
 	let admitted = Uuid::new_v4();
 	admit_alice(&f, &snapshot, admitted).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(pin.identity, identity_of(&f, "plan-connection-alice").await);
 
 	set_disabled(&f, "plan-connection-alice", true).await;
@@ -1712,33 +1735,67 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	};
 	// The same connection, now B's: A's Run is refused at every entry.
 	assert_eq!(
-		pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-			.await
-			.unwrap(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt
+			)
+			.await,
+		))
+		.await
+		.unwrap(),
 		pin
 	);
 	assert!(matches!(
-		access.check(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.check(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access.resolve(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access
-			.plan_rejected(
-				&context(admitted),
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context(admitted),
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A Run admitted for B uses B's tokens.
 	let current = Uuid::new_v4();
 	admit_alice(&f, &snapshot, current).await.unwrap();
-	let resolved = access
-		.resolve(&context(current), endpoint, &source)
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				access
+					.resolve(outside, &context(current), endpoint, &source)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-2");
@@ -1766,13 +1823,26 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 	connect(&fixture, "browser-a", &context).await;
 	let run = Uuid::new_v4();
 	admit_alice(&f, &snapshot, run).await.unwrap();
-	let mut reader = f.store.pool.fixture_driver().begin().await.unwrap();
-	let read: Option<i32> =
-		sqlx::query_scalar("SELECT 1 FROM task_executions WHERE id = $1 FOR KEY SHARE")
-			.bind(run)
-			.fetch_optional(&mut *reader)
-			.await
-			.unwrap();
+	let mut reader = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let read: Option<i32> = aidash_server::database::lock_order::scalar_optional(
+		reader.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert!(read.is_some(), "the reader holds the Run row");
 	let access = AdmittedAccess {
 		store: f.store.clone(),
@@ -1786,13 +1856,30 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	let (first, second) = tokio::time::timeout(
-		std::time::Duration::from_secs(20),
-		futures_util::future::join(
-			access.resolve(&call, endpoint, &source),
-			access.resolve(&call, endpoint, &source),
+	let first_access = AdmittedAccess {
+		store: f.store.clone(),
+	};
+	let first_call = call.clone();
+	let first_source = source.clone();
+	let first_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				first_access
+					.resolve(outside, &first_call, endpoint, &first_source)
+					.await
+			},
 		),
-	)
+	));
+	let second_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| access.resolve(outside, &call, endpoint, &source).await,
+		),
+	));
+	let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		(first_task.await.unwrap(), second_task.await.unwrap())
+	})
 	.await
 	.expect("a Plan call does not wait for a reader of its Run");
 	assert_eq!(first.unwrap().bearer.expose_secret(), "plan-access-1");
@@ -1948,9 +2035,21 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		));
 	}
 	admit_once(run, "alice", false).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", run, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				run,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 
 	// The Run's calls use the owner's access token.
 	let access = AdmittedAccess {
@@ -1965,8 +2064,19 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-1");
 	// The same pinned Run after a restart with a different Deployment policy or Store.
 	for (has_store, reason) in [
@@ -2003,20 +2113,31 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		drop(tx);
 		let access = AdmittedAccess { store };
 		assert!(
-			matches!(access.resolve(&context, endpoint, &source).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
+			matches!(aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| access.resolve(outside, &context, endpoint, &source).await)).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
 		);
 	}
 	// A rejected access token forces one refresh.
 	assert!(
-		access
-			.plan_rejected(
-				&context,
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await
-			.unwrap()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context,
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await
+		.unwrap()
 	);
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-101");
 	{
 		use aidash_server::apps::execution::models::Event;
@@ -2084,7 +2205,13 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				})
 				.await
 				.unwrap();
-			let result = access.resolve(&other, endpoint, &source).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| access.resolve(outside, &other, endpoint, &source).await,
+				),
+			)
+			.await;
 			if forbid {
 				assert!(
 					result
@@ -2131,14 +2258,27 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		..Context::default()
 	};
 	assert!(matches!(
-		access.resolve(&maintenance, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &maintenance, endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotAdmitted))
 	));
 	let unpinned = Context {
 		run: Some(Uuid::new_v4()),
 		..context.clone()
 	};
-	assert!(access.resolve(&unpinned, endpoint, &source).await.is_err());
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &unpinned, endpoint, &source).await
+		))
+		.await
+		.is_err()
+	);
 
 	// Disconnecting deletes the pin, so the admitted Run fails at its next call.
 	let status = json_body(
@@ -2165,7 +2305,11 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	.await;
 	assert_eq!(disconnected.status(), 200);
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A remote admission contributes the strictest policy instead of refusing the Run.
@@ -2199,14 +2343,24 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.await
 			.unwrap();
 		let strict = aidash_domain::data_protection::DataProtection::strictest();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 		assert!(
-			access
-				.check(&context, endpoint, &source)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("forbids ChatGPT subscriptions")
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.check(outside, &context, endpoint, &source).await
+			))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("forbids ChatGPT subscriptions")
 		);
 		// A task materialized as a remote output has the same unknown source
 		// policy, independently of an incoming Run admission receipt.
@@ -2257,7 +2411,15 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			})
 			.await
 			.unwrap();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 	}
 	fixture.cleanup().await;
 }
@@ -2388,6 +2550,16 @@ async fn durable_service(f: &Federation, openai: &FakeOpenAi) -> Service {
 	}
 }
 
+async fn expire_refresh_claim(pool: &aidash_server::database::native::Pool, connection: Uuid) {
+	sqlx::query(
+		"UPDATE plan_connection_refresh_claims SET lease_until = clock_timestamp() - interval '1 second' WHERE plan_connection_id = $1",
+	)
+	.bind(connection)
+	.execute(pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
 async fn connect_durable(
 	fixture: &Fixture,
 	service: &Service,
@@ -2397,13 +2569,13 @@ async fn connect_durable(
 		tenant: "alpha".into(),
 		subject: "alice".into(),
 	};
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let saved_client = scope
-		.owned(Provider::Chatgpt)
+	let saved_client = service
+		.repository
+		.read_snapshot(&owner)
 		.await
 		.unwrap()
+		.row
 		.map(|row| row.client_id);
-	scope.commit().await.unwrap();
 	let request = plans::begin(
 		"urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60",
 		1457,
@@ -2435,14 +2607,28 @@ async fn connect_durable(
 		)
 		.await
 		.unwrap();
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let mut row = scope.owned(Provider::Chatgpt).await.unwrap().unwrap();
-	row.access_expires_at = chrono::Utc::now();
-	scope
-		.save(&row, "fixture.expired", "fixture")
+	let mut row = service
+		.repository
+		.read_snapshot(&owner)
 		.await
+		.unwrap()
+		.row
 		.unwrap();
-	scope.commit().await.unwrap();
+	let expected_revision = row.revision;
+	row.access_expires_at = chrono::Utc::now();
+	assert!(
+		service
+			.repository
+			.save_state(
+				&owner,
+				expected_revision,
+				&row,
+				"fixture.expired",
+				"fixture"
+			)
+			.await
+			.unwrap()
+	);
 	row
 }
 
@@ -2500,17 +2686,17 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		tenant: row.tenant.clone(),
 		subject: row.subject.clone(),
 	};
-	let mut scope = restarted.repository.begin(&owner).await.unwrap();
 	assert_eq!(
-		scope
-			.owned(Provider::Chatgpt)
+		restarted
+			.repository
+			.read_snapshot(&owner)
 			.await
 			.unwrap()
+			.row
 			.unwrap()
 			.pinned_version,
 		row.pinned_version
 	);
-	scope.commit().await.unwrap();
 	let mut replacement_is_durable = false;
 	for version in encrypted
 		.versions(&row.tenant, &row.secret_resource)
@@ -2557,6 +2743,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		fixture.cleanup().await;
 		return;
 	}
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let recovered = restarted.bearer(pin).await;
 	if after_commit {
 		assert_eq!(recovered.unwrap().expose_secret(), "plan-access-101");
@@ -2603,5 +2790,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 
 #[path = "plan_connections/recovery.rs"]
 mod recovery;
+#[path = "plan_connections/serialization.rs"]
+mod serialization;
 #[path = "plan_connections/upstream.rs"]
 mod upstream;

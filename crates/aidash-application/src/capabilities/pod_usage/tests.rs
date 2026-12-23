@@ -64,7 +64,11 @@ fn later_receipt(allocation: u128) -> AllocationReceipt {
 
 #[async_trait]
 impl PodUsageRepository for Repository {
-	async fn pending_allocations(&self, after: Option<Uuid>) -> Result<AllocationPage> {
+	async fn pending_allocations(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		after: Option<Uuid>,
+	) -> Result<AllocationPage> {
 		self.calls.lock().unwrap().push("pending");
 		self.after.lock().unwrap().push(after);
 		let acknowledged = self.acknowledged.lock().unwrap();
@@ -91,7 +95,11 @@ impl PodUsageRepository for Repository {
 		self.events.lock().unwrap().push(event);
 		Ok(())
 	}
-	async fn acknowledge_allocation(&self, receipt: &AllocationReceipt) -> Result<()> {
+	async fn acknowledge_allocation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		receipt: &AllocationReceipt,
+	) -> Result<()> {
 		self.calls.lock().unwrap().push("ack");
 		self.ack_attempts
 			.lock()
@@ -111,10 +119,20 @@ impl PodUsageRepository for Repository {
 		Ok(())
 	}
 }
+async fn run_sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, repository, cursor).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn a_revoked_or_purged_tenant_needs_no_authority_to_deliver_a_complete_allocation() {
 	let repository = repository();
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	run_sweep(&repository, &mut Cursor::default())
+		.await
+		.unwrap();
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		["pending", "sink", "ack"]
@@ -148,7 +166,7 @@ async fn failed_receipts_do_not_block_other_tenants_or_pages_and_retry_after_wra
 		repository.ack_fails = Some(failed);
 	}
 	let mut cursor = Cursor::default();
-	let error = sweep(&repository, &mut cursor).await.unwrap_err();
+	let error = run_sweep(&repository, &mut cursor).await.unwrap_err();
 	assert!(error.to_string().contains(if sink_failure {
 		"sink unavailable"
 	} else {
@@ -159,7 +177,7 @@ async fn failed_receipts_do_not_block_other_tenants_or_pages_and_retry_after_wra
 		BTreeSet::from([same_page]),
 		"a failed receipt must not block the later Tenant in its page"
 	);
-	sweep(&repository, &mut cursor).await.unwrap();
+	run_sweep(&repository, &mut cursor).await.unwrap();
 	assert_eq!(
 		*repository.acknowledged.lock().unwrap(),
 		BTreeSet::from([same_page, next_page]),
@@ -167,7 +185,7 @@ async fn failed_receipts_do_not_block_other_tenants_or_pages_and_retry_after_wra
 	);
 
 	// The last page wraps to the retained failure, which remains visible.
-	assert!(sweep(&repository, &mut cursor).await.is_err());
+	assert!(run_sweep(&repository, &mut cursor).await.is_err());
 	assert_eq!(
 		*repository.after.lock().unwrap(),
 		[None, Some(same_page), None]
@@ -185,7 +203,9 @@ async fn failed_receipts_do_not_block_other_tenants_or_pages_and_retry_after_wra
 	} else {
 		// Recovering ACK after a native restart replays the same idempotency payload.
 		repository.ack_fails = None;
-		sweep(&repository, &mut Cursor::default()).await.unwrap();
+		run_sweep(&repository, &mut Cursor::default())
+			.await
+			.unwrap();
 		assert_eq!(
 			*repository.acknowledged.lock().unwrap(),
 			BTreeSet::from([failed, same_page, next_page])
@@ -215,7 +235,9 @@ async fn altered_receipts_or_journal_identity_loss_are_never_delivered_or_acknow
 			_ => unreachable!(),
 		}
 		assert!(
-			sweep(&repository, &mut Cursor::default()).await.is_err(),
+			run_sweep(&repository, &mut Cursor::default())
+				.await
+				.is_err(),
 			"{mutation}"
 		);
 		assert_eq!(*repository.calls.lock().unwrap(), ["pending"], "{mutation}");
@@ -226,7 +248,11 @@ async fn unavailable_evidence_remains_operationally_visible() {
 	let mut repository = repository();
 	repository.page.receipts.clear();
 	repository.page.pending_evidence = 1;
-	assert!(sweep(&repository, &mut Cursor::default()).await.is_err());
+	assert!(
+		run_sweep(&repository, &mut Cursor::default())
+			.await
+			.is_err()
+	);
 	assert_eq!(*repository.calls.lock().unwrap(), ["pending"]);
 }
 
@@ -235,12 +261,12 @@ async fn last_pages_wrap_and_empty_pages_still_detect_journal_replacement() {
 	let mut repository = repository();
 	repository.page.next_after = Some(Uuid::from_u128(17));
 	let mut cursor = Cursor::default();
-	sweep(&repository, &mut cursor).await.unwrap();
+	run_sweep(&repository, &mut cursor).await.unwrap();
 	repository.page.receipts.clear();
 	repository.page.next_after = None;
-	sweep(&repository, &mut cursor).await.unwrap();
+	run_sweep(&repository, &mut cursor).await.unwrap();
 	repository.page.instance = Uuid::new_v4();
-	assert!(sweep(&repository, &mut cursor).await.is_err());
+	assert!(run_sweep(&repository, &mut cursor).await.is_err());
 	assert_eq!(
 		*repository.after.lock().unwrap(),
 		[None, Some(Uuid::from_u128(17)), None]

@@ -3,7 +3,7 @@
 use super::{
 	document::*,
 	team::queued_slots,
-	validation::{Check, Rule},
+	validation::{Check, Rule, ValidationMode},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -135,6 +135,7 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 	let mut fixed = Vec::new();
 	let mut unbounded = Vec::new();
 	let mut acyclic = vec![vec![]; n];
+	let mut ext_pass_targets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
 	let mut notes = vec![vec![]; n + doc.threads.len()];
 	let mut board_edges = Vec::new();
 	for (i, t) in doc.threads.iter().enumerate() {
@@ -243,9 +244,37 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 						"Send this person a question or approval as a note. Choose an Agent or Node for work.",
 					);
 				}
+				if c.mode == ValidationMode::Admission
+					&& key == "ask" && c.kinds.get(from.as_str())
+					== Some(&ParticipantKind::ExternalAgent)
+				{
+					c.error(
+						Rule::PeopleAndNodes,
+						"external_agent_ask",
+						format!("{p}/0"),
+						format!(
+							"{from:?} is an External Agent and cannot send outgoing ask requests. Let another Participant ask it instead."
+						),
+					);
+				}
 				if let (Some(a), Some(b)) = (lookup(from), lookup(to)) {
 					if key == "pass" {
 						pass[a].push(b);
+						if c.mode == ValidationMode::Admission
+							&& doc.participants[a].kind() == ParticipantKind::ExternalAgent
+						{
+							let targets = ext_pass_targets.entry(a).or_default();
+							if targets.insert(b) && targets.len() > 1 {
+								c.error(
+									Rule::SimplePassing,
+									"external_agent_branching_pass",
+									format!("{p}/1"),
+									format!(
+										"{from:?} is an External Agent and may declare at most one unconditional outgoing pass target."
+									),
+								);
+							}
+						}
 						if doc.participants[b].kind() == ParticipantKind::Node
 							&& !exits.contains(&b)
 						{
@@ -260,6 +289,18 @@ pub(super) fn check(doc: &Topology, c: &mut Check<'_>) {
 					let pair = [from.as_str(), to.as_str()];
 					if key == "pass" {
 						if let Some((index, back)) = back_by_pair.get(&pairs[j]) {
+							if c.mode == ValidationMode::Admission
+								&& doc.participants[a].kind() == ParticipantKind::ExternalAgent
+							{
+								c.error(
+									Rule::Cycles,
+									"external_agent_back_pass",
+									format!("{path}/back/{index}"),
+									format!(
+										"{from:?} is an External Agent and cannot own a Back Pass or loop choice."
+									),
+								);
+							}
 							backs.push(pair);
 							if back.control() == LoopControl::BreakContinue {
 								controlled.insert((i, *index, a));
@@ -467,6 +508,21 @@ fn check_closed_queues(doc: &Topology, c: &mut Check<'_>) {
 							format!("{path}/ask/{j}"),
 							format!(
 								"{from:?} cannot ask {to:?} inside Work Queue {:?}: the target Participant alone cannot identify an item. Use a pass pair or `queue_enqueue` to submit new work.",
+								q.queue
+							),
+						);
+					}
+					if c.mode == ValidationMode::Admission
+						&& kind == "pass" && !from_in
+						&& to_in && c.kinds.get(from.as_str())
+						== Some(&ParticipantKind::ExternalAgent)
+					{
+						c.error(
+							Rule::WorkQueues,
+							"external_agent_queue_producer",
+							format!("{path}/pass/{j}/0"),
+							format!(
+								"{from:?} is an External Agent and cannot enqueue or pass work into Work Queue {:?}.",
 								q.queue
 							),
 						);

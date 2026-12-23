@@ -1,5 +1,5 @@
 use super::*;
-use aidash_application::provider_access::Access;
+use aidash_application::{OutsideTx, provider_access::Access};
 use aidash_domain::{
 	agent_plugin::interaction::SamplingMessage,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source as NativeSource, Trust},
@@ -444,8 +444,11 @@ async fn a_plan_refuses_cache_breakpoints_before_resolving_access() {
 		cache_breakpoints: true,
 		..native_request()
 	};
-	let error = provider
-		.infer(request, &Recorder::default())
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &Recorder::default()).await,
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -823,7 +826,13 @@ struct FakeAccess {
 }
 #[async_trait]
 impl ProviderAccess for FakeAccess {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		_: &mut OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
 		assert_eq!(endpoint, "https://api.openai.com/v1");
 		assert!(matches!(source, Source::Plan { provider } if provider == "chatgpt"));
 		let inference = context.inference.as_ref().unwrap();
@@ -834,10 +843,15 @@ impl ProviderAccess for FakeAccess {
 			keyless: None,
 		})
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		unreachable!("inference never preflights a credential")
 	}
-	async fn plan_rejected(&self, _: &Context, disposition: Disposition) -> Result<bool> {
+	async fn plan_rejected(
+		&self,
+		_: &mut OutsideTx,
+		_: &Context,
+		disposition: Disposition,
+	) -> Result<bool> {
 		self.reports.lock().unwrap().push(disposition);
 		if disposition == Disposition::RefreshThenReconnect && self.refresh_succeeds {
 			*self.generation.lock().unwrap() += 1;
@@ -923,7 +937,13 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
 	let (url, _server) = serve(app).await;
 	let (plan, access) = provider(&url, true);
 	let recorder = Recorder::default();
-	let result = plan.infer(request(), &recorder).await.unwrap();
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request(), &recorder).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(result.text, "done");
 	let seen = seen.lock().unwrap();
 	assert_eq!(seen[0].0, "Bearer access-0");
@@ -978,7 +998,12 @@ async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Optio
 	request.cache_scope = Some(scope.clone());
 	request.routing_run = run;
 	// Act
-	plan.infer(request, &Recorder::default()).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| plan.infer(outside, request, &Recorder::default()).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	let seen = seen.lock().unwrap();
 	let (header, body) = &seen[0];
@@ -1057,7 +1082,13 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 	let recorder = Recorder::default();
 	let mut request = native_request();
 	for (step, expected_ids) in [(1, vec!["step-1-a", "step-1-b"]), (2, vec!["step-2-a"])] {
-		let result = plan.infer(request.clone(), &recorder).await.unwrap();
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| plan.infer(outside, request.clone(), &recorder).await,
+			))
+			.await
+			.unwrap();
 		assert_eq!(
 			result
 				.tool_calls
@@ -1089,7 +1120,13 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		// reasoning items, never a provider response ID.
 		request = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
 	}
-	let result = plan.infer(request, &recorder).await.unwrap();
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request, &recorder).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(result.text, "Finished all three.");
 	assert!(result.tool_calls.is_empty());
 	let seen = seen.lock().unwrap();
@@ -1176,21 +1213,37 @@ async fn rejected_access_tokens_are_refreshed_once_and_retried(
 	let result = if metered {
 		let mut retry = aidash_application::model_calls::PlanRetry::default();
 		assert!(matches!(
-			refreshed
-				.infer_attempt(request(), &progress, &mut retry)
-				.await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| refreshed
+					.infer_attempt(outside, request(), &progress, &mut retry)
+					.await
+			))
+			.await,
 			Err(Error::ProviderRejected { status: 401, .. })
 		));
 		assert_eq!(calls.lock().unwrap().len(), 1);
 		let again = retry.take().unwrap();
-		let response = refreshed
-			.infer_attempt(again, &progress, &mut retry)
+		let response =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					refreshed
+						.infer_attempt(outside, again, &progress, &mut retry)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert!(retry.take().is_none());
 		response
 	} else {
-		refreshed.infer(request(), &progress).await.unwrap()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| refreshed.infer(outside, request(), &progress).await,
+		))
+		.await
+		.unwrap()
 	};
 	assert_eq!(result.text, "ok");
 	assert_eq!(
@@ -1204,14 +1257,28 @@ async fn rejected_access_tokens_are_refreshed_once_and_retried(
 	// A refresh that cannot help leaves the Run asking for reconnection.
 	let (rejecting, _server) = provider_with_rejecting_server(false).await;
 	assert!(matches!(
-		rejecting.0.infer(request(), &Recorder::default()).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| rejecting
+				.0
+				.infer(outside, request(), &Recorder::default())
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NeedsReconnection))
 	));
 	// A refreshed token that is rejected again is neither a terminal refresh
 	// error nor a confirmed revocation: it is retried as unavailability.
 	let (refreshed, _server) = provider_with_rejecting_server(true).await;
 	assert!(matches!(
-		refreshed.0.infer(request(), &Recorder::default()).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| refreshed
+				.0
+				.infer(outside, request(), &Recorder::default())
+				.await
+		))
+		.await,
 		Err(Error::Upstream(_))
 	));
 	assert_eq!(
@@ -1250,8 +1317,11 @@ async fn streamed_invalid_users_report_a_refresh(#[case] refresh_succeeds: bool)
 	);
 	let (url, _server) = serve(app).await;
 	let (plan, access) = provider(&url, refresh_succeeds);
-	let error = plan
-		.infer(request(), &Recorder::default())
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| plan.infer(outside, request(), &Recorder::default()).await,
+		))
 		.await
 		.unwrap_err();
 	assert_eq!(
@@ -1287,8 +1357,15 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 	);
 	let (url, _server) = serve(app).await;
 	let (limited, access) = provider(&url, true);
-	let error = limited
-		.infer(request(), &Recorder::default())
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				limited
+					.infer(outside, request(), &Recorder::default())
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(matches!(error, Error::Plan(Failure::UsageLimit)));
@@ -1306,7 +1383,13 @@ async fn usage_limits_fail_without_a_retry_and_ineligible_plans_are_reported() {
 	let (url, _server) = serve(app).await;
 	let (ineligible, access) = provider(&url, true);
 	assert!(matches!(
-		ineligible.infer(request(), &Recorder::default()).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| ineligible
+				.infer(outside, request(), &Recorder::default())
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::Ineligible))
 	));
 	assert_eq!(
@@ -1334,6 +1417,7 @@ mod openrouter {
 	impl ProviderAccess for TenantAccess {
 		async fn resolve(
 			&self,
+			_: &mut OutsideTx,
 			context: &Context,
 			endpoint: &str,
 			source: &Source,
@@ -1355,7 +1439,7 @@ mod openrouter {
 				keyless: None,
 			})
 		}
-		async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+		async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 			unreachable!("inference never preflights a credential")
 		}
 	}
@@ -1508,12 +1592,24 @@ mod openrouter {
 		}];
 		// Media routes are absent, so the route check refuses before traffic.
 		assert!(matches!(
-			provider.infer(request.clone(), &Recorder::default()).await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(outside, request.clone(), &Recorder::default())
+					.await
+			))
+			.await,
 			Err(Error::Invalid(_))
 		));
 		assert_eq!(calls.load(Ordering::SeqCst), 0);
 		request.content_parts.clear();
-		let result = provider.infer(request, &Recorder::default()).await.unwrap();
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, request, &Recorder::default()).await,
+			))
+			.await
+			.unwrap();
 		assert_eq!(result.text, "done");
 		assert_eq!(result.tool_calls[0].name, "search");
 		assert_eq!(result.reported.cache_read_tokens, Some(800));
@@ -1580,8 +1676,15 @@ mod openrouter {
 		let calls = Arc::new(AtomicUsize::new(0));
 		let (provider, _server) =
 			openrouter_provider(app, config("http://unused", false), calls).await;
-		let result = provider
-			.infer(request(), &Recorder::default())
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(result.text, "whole");
@@ -1631,10 +1734,18 @@ mod openrouter {
 				Arc::new(AtomicUsize::new(0)),
 			)
 			.await;
-			let error = provider
-				.infer(request(), &Recorder::default())
-				.await
-				.unwrap_err();
+			let error = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						provider
+							.infer(outside, request(), &Recorder::default())
+							.await
+					},
+				),
+			)
+			.await
+			.unwrap_err();
 			let Error::TerminalResponse(failure, usage) = error else {
 				panic!("{error:?}")
 			};
@@ -1666,7 +1777,17 @@ mod openrouter {
 				Arc::new(AtomicUsize::new(0)),
 			)
 			.await;
-			let result = provider.infer(request(), &Recorder::default()).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						provider
+							.infer(outside, request(), &Recorder::default())
+							.await
+					},
+				),
+			)
+			.await;
 			assert!(
 				matches!(&result, Err(error) if error.provider_throttle().is_some_and(|throttle| throttle.status == 429)),
 				"{result:?}"
@@ -1720,11 +1841,15 @@ mod openrouter {
 			bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
 		}];
 		assert_eq!(
-			provider
-				.infer(request.clone(), &Recorder::default())
-				.await
-				.unwrap()
-				.text,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(outside, request.clone(), &Recorder::default())
+					.await
+			))
+			.await
+			.unwrap()
+			.text,
 			"done"
 		);
 		// Media discovery and the call each resolve access, and so does the
@@ -1756,7 +1881,11 @@ mod openrouter {
 		}
 		request.cache_scope.as_mut().unwrap().key_version = 2;
 		assert!(matches!(
-			provider.infer(request, &Recorder::default()).await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, request, &Recorder::default()).await
+			))
+			.await,
 			Err(Error::Invalid(_))
 		));
 		assert_eq!(
@@ -1879,10 +2008,16 @@ mod openrouter {
 		// Arrange
 		let (provider, _server, seen, signed) = cached_provider(model, Some("explicit")).await;
 		// Act
-		provider
-			.infer(tool_step(breakpoints), &Recorder::default())
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, tool_step(breakpoints), &Recorder::default())
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		assert_eq!(*signed.lock().unwrap(), [breakpoints]);
 		let seen = seen.lock().unwrap();
@@ -1932,8 +2067,15 @@ mod openrouter {
 		#[case] cache_mode: Option<&str>,
 	) {
 		let (provider, _server, seen, signed) = cached_provider(model, cache_mode).await;
-		let error = provider
-			.infer(tool_step(true), &Recorder::default())
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, tool_step(true), &Recorder::default())
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(
@@ -1983,16 +2125,28 @@ mod openrouter {
 			request.max_output_tokens = None;
 			request
 		};
-		provider
-			.infer(step(true), &Recorder::default())
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(true), &Recorder::default())
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		let captured = seen.lock().unwrap()[0].clone();
 		// Act
-		provider
-			.infer(step(false), &Retained(captured.clone()))
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(false), &Retained(captured.clone()))
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		let seen = seen.lock().unwrap();
 		let items = captured["input"].as_array().unwrap();
@@ -2058,7 +2212,12 @@ mod openrouter {
 			bytes: b"RIFF0000WAVE".to_vec(),
 		}];
 		// Act
-		let result = provider.infer(request, &Recorder::default()).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, request, &Recorder::default()).await,
+			))
+			.await;
 		// Assert
 		let seen = seen.lock().unwrap();
 		if !declared {
@@ -2104,10 +2263,16 @@ mod openrouter {
 		};
 		// Act
 		for run in [run, run, uuid::Uuid::from_u128(8)] {
-			provider
-				.infer(run_request(Some(run)), &Recorder::default())
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, run_request(Some(run)), &Recorder::default())
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		// Assert
 		let seen = seen.lock().unwrap();
@@ -2138,7 +2303,12 @@ mod openrouter {
 			request.cache_scope = None;
 		}
 		// Act
-		provider.infer(request, &Recorder::default()).await.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &Recorder::default()).await,
+		))
+		.await
+		.unwrap();
 		// Assert
 		assert!(seen.lock().unwrap()[0].get("session_id").is_none());
 	}
@@ -2167,7 +2337,14 @@ mod openrouter {
 			openrouter_provider(app, config, Arc::new(AtomicUsize::new(0))).await;
 		let result = tokio::time::timeout(
 			std::time::Duration::from_secs(3),
-			provider.infer(request(), &Recorder::default()),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			)),
 		)
 		.await
 		.unwrap();
@@ -2206,7 +2383,16 @@ mod openrouter {
 		});
 		let calls = Arc::new(AtomicUsize::new(0));
 		let (provider, _server) = openrouter_provider(app, config, calls).await;
-		let result = provider.infer(request(), &Recorder::default()).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			))
+			.await;
 		assert!(matches!(
 			result,
 			Err(Error::ProviderRouteUnavailable { model, refusal })
@@ -2256,7 +2442,16 @@ mod openrouter {
 			Some(aidash_domain::data_protection::Level::ZeroDataRetention),
 		)
 		.await;
-		let result = provider.infer(request(), &Recorder::default()).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			))
+			.await;
 		assert!(
 			matches!(
 				&result,
@@ -2294,7 +2489,16 @@ mod openrouter {
 			Some(aidash_domain::data_protection::Level::SafetyRetention),
 		)
 		.await;
-		let result = provider.infer(request(), &Recorder::default()).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request(), &Recorder::default())
+						.await
+				},
+			))
+			.await;
 		assert!(result.is_err(), "{result:?}");
 		assert_eq!(counter.load(Ordering::SeqCst), 0, "nothing is sent");
 	}
@@ -2314,7 +2518,13 @@ mod openrouter {
 		let (provider, _server) =
 			openrouter_provider(app, config("http://unused", true), calls).await;
 		assert!(matches!(
-			provider.infer(request(), &Recorder::default()).await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(outside, request(), &Recorder::default())
+					.await
+			))
+			.await,
 			Err(Error::ContextOverflow)
 		));
 	}
@@ -2344,10 +2554,18 @@ mod openrouter {
 			config.wire_api = wire_api;
 			let calls = Arc::new(AtomicUsize::new(0));
 			let (provider, _server) = openrouter_provider(app, config, calls).await;
-			let result = provider
-				.infer(request(), &Recorder::default())
-				.await
-				.unwrap();
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						provider
+							.infer(outside, request(), &Recorder::default())
+							.await
+					},
+				),
+			)
+			.await
+			.unwrap();
 			assert_eq!(result.text, "chat");
 			assert_eq!(
 				seen.lock().unwrap().as_slice(),

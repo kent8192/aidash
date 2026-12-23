@@ -427,6 +427,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 						secrets: Default::default(),
 					},
 					role_prompt: None,
+					external_agent: None,
 				},
 			)]),
 			limits: Default::default(),
@@ -520,16 +521,22 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		draft: None,
 	};
 	let plan_json = serde_json::to_value(&state).unwrap();
-	let (sql, values) = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("task_plan"), Expr::value(plan_json))
-		.and_where(Expr::col("id").eq(Expr::value(conductor.id)))
-		.build(PostgresQueryBuilder);
 	store
 		.pool
 		.atomic(&scope, async |tx| {
-			tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-				.await?;
+			crate::database::lock_order::execute_update_for_mode(
+				tx,
+				crate::database::lock_order::LockResource::Threads,
+				vec![crate::database::lock_order::LockKey::Uuid(conductor.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("task_plan"), Expr::value(plan_json))
+						.and_where(Expr::col("id").eq(Expr::value(conductor.id)));
+				},
+			)
+			.await?;
 			Ok(())
 		})
 		.await
@@ -1370,18 +1377,50 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 	let context_json = json!({
 		"binding_snapshot": snapshot_json
 	});
-	sqlx::query(
-		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, context, pending, revision) VALUES ($1, 'acme', $2, $3, $4, $5, 'research', '1.0.0', 'TOOL_CALL', $6, '{}'::jsonb, 1)",
+	let mut tx_seed = fx.store.pool.begin(&fx.scope).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *tx_seed,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"context",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run_id),
+					Expr::value("acme"),
+					Expr::value(task_id),
+					Expr::value(fx.subnode_a),
+					Expr::value(fx.node.clone()),
+					Expr::value(fx.deployment.clone()),
+					Expr::value("research"),
+					Expr::value("1.0.0"),
+					Expr::value("TOOL_CALL"),
+					Expr::value(context_json.clone()),
+					Expr::value(json!({})),
+					Expr::value(1),
+				]);
+		},
 	)
-	.bind(run_id)
-	.bind(task_id)
-	.bind(fx.subnode_a)
-	.bind(&fx.node)
-	.bind(&fx.deployment)
-	.bind(&context_json)
-	.execute(fx.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx_seed.commit().await.unwrap();
 
 	// First read misses and publishes to L1 + Redis L2.
 	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
@@ -1502,44 +1541,45 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 	let uncomm_run = Uuid::new_v4();
 	let mut tx_uncomm = fx.store.pool.begin(&fx.scope).await.unwrap();
 	tx_uncomm.savepoint("private_run").await.unwrap();
-	let (ins_sql, ins_vals) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns([
-			Alias::new("id"),
-			Alias::new("tenant"),
-			Alias::new("task_id"),
-			Alias::new("thread_id"),
-			Alias::new("node"),
-			Alias::new("home_node"),
-			Alias::new("agent_id"),
-			Alias::new("agent_version"),
-			Alias::new("phase"),
-			Alias::new("context"),
-			Alias::new("pending"),
-			Alias::new("revision"),
-		])
-		.values_panic([
-			Expr::value(uncomm_run),
-			Expr::value("acme"),
-			Expr::value(uncomm_task_id),
-			Expr::value(fx.subnode_a),
-			Expr::value(fx.node.clone()),
-			Expr::value(fx.deployment.clone()),
-			Expr::value("research"),
-			Expr::value("1.0.0"),
-			Expr::value("TOOL_CALL"),
-			Expr::value(context_json.clone()),
-			Expr::value(json!({})),
-			Expr::value(1),
-		])
-		.build(PostgresQueryBuilder);
-	tx_uncomm
-		.execute(
-			&ins_sql,
-			reinhardt::db::orm::execution::convert_values(ins_vals),
-		)
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *tx_uncomm,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(uncomm_run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					Alias::new("id"),
+					Alias::new("tenant"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("node"),
+					Alias::new("home_node"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("phase"),
+					Alias::new("context"),
+					Alias::new("pending"),
+					Alias::new("revision"),
+				])
+				.values_panic([
+					Expr::value(uncomm_run),
+					Expr::value("acme"),
+					Expr::value(uncomm_task_id),
+					Expr::value(fx.subnode_a),
+					Expr::value(fx.node.clone()),
+					Expr::value(fx.deployment.clone()),
+					Expr::value("research"),
+					Expr::value("1.0.0"),
+					Expr::value("TOOL_CALL"),
+					Expr::value(context_json.clone()),
+					Expr::value(json!({})),
+					Expr::value(1),
+				]);
+		},
+	)
+	.await
+	.unwrap();
 	let found_in_tx = RunModel::cached_binding_snapshot_in(
 		&mut *tx_uncomm,
 		&cache1,
@@ -1584,11 +1624,19 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 	tx_uncomm.commit().await.unwrap();
 
 	// Deleting committed Run from PG invalidates reuse even while L1 & Redis L2 remain warm.
-	sqlx::query("DELETE FROM task_executions WHERE id = $1")
-		.bind(run_id)
-		.execute(fx.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx_del = fx.store.pool.begin(&fx.scope).await.unwrap();
+	crate::database::lock_order::execute_delete_for(
+		&mut *tx_del,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		true,
+		|delete| {
+			delete.and_where(Expr::col("id").eq(Expr::value(run_id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx_del.commit().await.unwrap();
 	let mut tx_after = fx.store.pool.begin(&fx.scope).await.unwrap();
 	assert!(
 		RunModel::cached_binding_snapshot_in(
@@ -1634,9 +1682,61 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 	let owner = Uuid::new_v4();
 	let pool = fx.store.pool.fixture_driver();
 	let pending = json!({"state_version":1,"data":json!(aidash_domain::RunState::default())["data"],"recovery":aidash_domain::RecoveryState::default()});
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,context,pending,revision,lease_owner,ledger_worker_ready) VALUES ($1,'acme',$2,$3,$4,$5,'worker','1.0.0','READY',$6,$7,1,$8,true)")
-		.bind(id).bind(task).bind(thread).bind(&fx.node).bind(format!("{}/{}",fx.deployment,fx.node))
-		.bind(json!(crate::context::Context::default())).bind(pending).bind(owner).execute(pool).await.unwrap();
+	{
+		let mut tx = fx
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"context",
+							"pending",
+							"revision",
+							"lease_owner",
+							"ledger_worker_ready",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(id),
+						reinhardt::query::Expr::value("acme"),
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value(fx.node.as_str()),
+						reinhardt::query::Expr::value(format!("{}/{}", fx.deployment, fx.node)),
+						reinhardt::query::Expr::value("worker"),
+						reinhardt::query::Expr::value("1.0.0"),
+						reinhardt::query::Expr::value("READY"),
+						reinhardt::query::Expr::value(json!(crate::context::Context::default())),
+						reinhardt::query::Expr::value(pending),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value(owner),
+						reinhardt::query::Expr::value(true),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	sqlx::query(
 		"INSERT INTO run_leases (tenant,run_id,owner,until) VALUES ('acme',$1,$2,now()+interval '5 min')",
 	)
@@ -1666,6 +1766,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 			participant: "worker".into(),
 			task,
 			run: Some(id),
+			external_agent: None,
 		}
 	} else {
 		Change::RunBound {
@@ -1697,7 +1798,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 				&fx.scope,
 				&run,
 				owner,
-				"execution.waiting_for_external_agent_allowance",
+				aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance,
 			)
 			.await
 			.unwrap();

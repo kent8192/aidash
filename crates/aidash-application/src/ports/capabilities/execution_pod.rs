@@ -315,22 +315,39 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		None
 	}
 
-	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
+	async fn ensure(
+		&self,
+		outside: &mut crate::OutsideTx,
+		settings: &ExecutionPodSettings,
+	) -> Result<PodReceipt>;
 	/// One admission attempt for a durable operation that can yield its worker.
-	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
-		self.ensure(settings).await
+	async fn try_ensure(
+		&self,
+		outside: &mut crate::OutsideTx,
+		settings: &ExecutionPodSettings,
+	) -> Result<PodReceipt> {
+		self.ensure(outside, settings).await
 	}
 	/// Whether the server saw the bound Pod run (#1731): `Ok(false)` while it
 	/// is still starting. A replaced Pod answers `stale_generation`.
-	async fn started(&self) -> Result<bool> {
+	async fn started(&self, _outside: &mut crate::OutsideTx) -> Result<bool> {
 		Ok(true)
 	}
-	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult>;
-	async fn result(&self, operation_id: &str) -> Result<CommandResult>;
+	async fn execute(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &CommandRequest,
+	) -> Result<CommandResult>;
+	async fn result(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation_id: &str,
+	) -> Result<CommandResult>;
 	/// Refuse an operation id before the Runner accepts it, so a delayed submit
 	/// of it can never start (#745). Idempotent.
 	async fn refuse_command(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation_id: &str,
 		_scratch_space_id: &str,
 		_run_id: &str,
@@ -339,29 +356,72 @@ pub trait ExecutionPodRuntime: Send + Sync {
 			"this runtime cannot refuse a command".into(),
 		)))
 	}
-	async fn cancel_waiting(&self, scratch_space_id: &str, run_id: &str) -> Result<()>;
+	async fn cancel_waiting(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scratch_space_id: &str,
+		run_id: &str,
+	) -> Result<()>;
 	/// Stop one foreground command; the Run's other commands keep running.
-	async fn stop_command(&self, _operation_id: &str) -> Result<CommandResult> {
+	async fn stop_command(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation_id: &str,
+	) -> Result<CommandResult> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop one command".into(),
 		)))
 	}
-	async fn backgrounds(&self, scratch_space_id: &str) -> Result<BackgroundProcesses>;
-	async fn stop_background(&self, operation_id: &str) -> Result<CommandResult>;
-	async fn python_start(&self, request: &PythonStartRequest) -> Result<PythonSession>;
+	async fn backgrounds(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scratch_space_id: &str,
+	) -> Result<BackgroundProcesses>;
+	async fn stop_background(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation_id: &str,
+	) -> Result<CommandResult>;
+	async fn python_start(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &PythonStartRequest,
+	) -> Result<PythonSession>;
 	async fn stop_run(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scratch_space_id: &str,
 		run_id: &str,
 		reason: RunStopReason,
 	) -> Result<Vec<String>>;
-	async fn background_log(&self, request: &LogRequest) -> Result<LogChunk>;
-	async fn file_read(&self, request: &FileReadRequest) -> Result<FileChunk>;
-	async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult>;
-	async fn file_patch(&self, request: &FilePatchRequest) -> Result<FilePatchResult>;
-	async fn file_write(&self, request: &FileWriteRequest) -> Result<FileWriteResult>;
+	async fn background_log(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &LogRequest,
+	) -> Result<LogChunk>;
+	async fn file_read(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &FileReadRequest,
+	) -> Result<FileChunk>;
+	async fn file_search(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &FileSearchRequest,
+	) -> Result<FileSearchResult>;
+	async fn file_patch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &FilePatchRequest,
+	) -> Result<FilePatchResult>;
+	async fn file_write(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &FileWriteRequest,
+	) -> Result<FileWriteResult>;
 	async fn clear_thread(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_settings: &ExecutionPodSettings,
 		_thread: uuid::Uuid,
 	) -> Result<()> {
@@ -369,22 +429,47 @@ pub trait ExecutionPodRuntime: Send + Sync {
 			"this runtime cannot clear a Thread directory".into(),
 		)))
 	}
-	async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult>;
-	async fn preview_start(&self, request: &PreviewStartRequest) -> Result<PreviewTarget>;
-	async fn preview_stop(&self, operation_id: &str) -> Result<()>;
-	async fn mcp_start(&self, request: &McpStartRequest) -> Result<McpSession>;
-	async fn mcp_call(&self, request: &McpCallRequest) -> Result<McpCallResult>;
-	async fn mcp_stop(&self, operation_id: &str) -> Result<()>;
+	async fn file_manifest(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &FileManifestRequest,
+	) -> Result<FileManifestResult>;
+	async fn preview_start(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &PreviewStartRequest,
+	) -> Result<PreviewTarget>;
+	async fn preview_stop(&self, outside: &mut crate::OutsideTx, operation_id: &str) -> Result<()>;
+	async fn mcp_start(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &McpStartRequest,
+	) -> Result<McpSession>;
+	async fn mcp_call(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &McpCallRequest,
+	) -> Result<McpCallResult>;
+	async fn mcp_stop(&self, outside: &mut crate::OutsideTx, operation_id: &str) -> Result<()>;
 	/// Stop every stdio MCP session the Runner holds for the Run in this Scratch Space,
 	/// including one whose start the caller lost track of. Other Background processes of
 	/// the Run keep running. Returns once each session ended.
-	async fn mcp_stop_run(&self, _scratch_space_id: &str, _run_id: &str) -> Result<()> {
+	async fn mcp_stop_run(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_scratch_space_id: &str,
+		_run_id: &str,
+	) -> Result<()> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime cannot stop a Run's MCP sessions".into(),
 		)))
 	}
 	/// Start the Run's Agent Browser, or find the one it has (ADR 0163).
-	async fn browser_start(&self, _request: &BrowserStartRequest) -> Result<BrowserStarted> {
+	async fn browser_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_request: &BrowserStartRequest,
+	) -> Result<BrowserStarted> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
@@ -392,40 +477,72 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	/// The Pod IP address of the Run's Agent Browser, as the Runner of that Scratch
 	/// Space's Pod answers it; an error when the Run has no browser there. The Preview
 	/// gateway connects to it for a Browser Handover screen.
-	async fn browser_address(&self, _scratch_space_id: &str, _run_id: &str) -> Result<String> {
+	async fn browser_address(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_scratch_space_id: &str,
+		_run_id: &str,
+	) -> Result<String> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Forward one Playwright MCP tool call to the Run's browser.
-	async fn browser_call(&self, _request: &BrowserCallRequest) -> Result<BrowserCallResult> {
+	async fn browser_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_request: &BrowserCallRequest,
+	) -> Result<BrowserCallResult> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// The browser's storage state now; the browser keeps running.
-	async fn browser_state(&self, _run_id: &str) -> Result<BrowserState> {
+	async fn browser_state(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run_id: &str,
+	) -> Result<BrowserState> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
 	/// Stop the Run's browser and return its final storage state, if it had one.
-	async fn browser_stop(&self, _run_id: &str) -> Result<BrowserStopped> {
+	async fn browser_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run_id: &str,
+	) -> Result<BrowserStopped> {
 		Err(ExecutionPodError::Transport(crate::Error::Unavailable(
 			"this runtime has no Agent Browser".into(),
 		)))
 	}
-	async fn python_cell(&self, request: &CommandRequest) -> Result<CommandResult>;
-	async fn python_stop(&self, scratch_space_id: &str, run_id: &str) -> Result<()>;
+	async fn python_cell(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &CommandRequest,
+	) -> Result<CommandResult>;
+	async fn python_stop(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scratch_space_id: &str,
+		run_id: &str,
+	) -> Result<()>;
 	async fn change_log(
 		&self,
+		outside: &mut crate::OutsideTx,
 		scratch_space_id: &str,
 		offset: u64,
 		limit: u32,
 	) -> Result<ChangeLogChunk>;
-	async fn viewer_heartbeat(&self, scratch_space_id: &str, viewer_id: &str) -> Result<()>;
-	async fn stop(&self, scratch_space_id: &str) -> Result<()>;
-	async fn delete(&self, scratch_space_id: &str) -> Result<()>;
+	async fn viewer_heartbeat(
+		&self,
+		outside: &mut crate::OutsideTx,
+		scratch_space_id: &str,
+		viewer_id: &str,
+	) -> Result<()>;
+	async fn stop(&self, outside: &mut crate::OutsideTx, scratch_space_id: &str) -> Result<()>;
+	async fn delete(&self, outside: &mut crate::OutsideTx, scratch_space_id: &str) -> Result<()>;
 }
 
 #[cfg(test)]

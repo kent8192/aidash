@@ -1,5 +1,5 @@
 //! Report assembly enforces the selected execution identity and redacts only copied payloads by default.
-use crate::{Error, Result, ports::registry::workbench::report::ReportSources};
+use crate::{Error, OutsideTx, Result, ports::registry::workbench::report::ReportSources};
 use aidash_domain::{
 	identity::Principal,
 	registry::{
@@ -23,6 +23,7 @@ pub struct Output {
 }
 pub async fn assemble(
 	sources: &dyn ReportSources,
+	outside: &mut OutsideTx,
 	reference: EntityRef,
 	query: ReportQuery,
 ) -> Result<Output> {
@@ -31,7 +32,7 @@ pub async fn assemble(
 		"html" => Format::Html,
 		_ => return Err(Error::Invalid("report format must be json or html".into())),
 	};
-	let inspection = sources.inspect(&reference).await?;
+	let inspection = sources.inspect(outside, &reference).await?;
 	let context_input = match sources.principal() {
 		Principal::Subject { tenant, subject } => {
 			if query.tenant.as_ref().is_some_and(|t| t != &tenant)
@@ -48,11 +49,15 @@ pub async fn assemble(
 		Principal::DeploymentAdministrator => return Err(Error::Forbidden),
 	};
 	let context = if let Some(input) = context_input {
-		Some(sources.permission_context(&reference, input).await?)
+		Some(
+			sources
+				.permission_context(outside, &reference, input)
+				.await?,
+		)
 	} else {
 		None
 	};
-	let mut incidents = sources.incidents(&reference).await?;
+	let mut incidents = sources.incidents(outside, &reference).await?;
 	if !query.include_sensitive {
 		for incident in &mut incidents {
 			if let Some(copies) = incident.evidence.as_array_mut() {
