@@ -1,4 +1,5 @@
 //! Native retain/recall/derived-memory/reflect orchestration adapted from Hindsight.
+use aidash_domain::ForbiddenReason;
 pub mod dreaming;
 pub mod synthesis;
 pub mod tacit;
@@ -273,7 +274,7 @@ impl Engine<'_> {
 	) -> Result<Learned> {
 		self.validate()?;
 		if !self.policy.learn_from_runs {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let builtin = self.provider.id
 			== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
@@ -337,7 +338,7 @@ impl Engine<'_> {
 			|| self.provider.version != aidash_domain::registry::bindings::memory_defaults::VERSION
 			|| !source.is_versioned_learning_source()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		self.learn_evidence(
 			outside,

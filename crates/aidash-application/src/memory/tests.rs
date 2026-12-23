@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use async_trait::async_trait;
 
 fn policy() -> Policy {
@@ -156,7 +157,7 @@ impl MemoryScope for Scope {
 		}
 	}
 	async fn mutate(&mut self, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn propose(
 		&mut self,
@@ -165,7 +166,7 @@ impl MemoryScope for Scope {
 		_: &[Content],
 		_: &Bounds,
 	) -> Result<Vec<Candidate>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn review(
 		&mut self,
@@ -174,10 +175,10 @@ impl MemoryScope for Scope {
 		_: Option<&Mutation>,
 		_: &Bounds,
 	) -> Result<Option<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn prepare_semantic(
 		&mut self,
@@ -186,7 +187,7 @@ impl MemoryScope for Scope {
 		allowed: &[Uuid],
 	) -> Result<PreparedSemantic> {
 		if self.semantic_forbidden {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(PreparedSemantic {
 			index_revision: 1,
@@ -203,7 +204,7 @@ impl MemoryScope for Scope {
 		_: usize,
 	) -> Result<Vec<Uuid>> {
 		if self.semantic_forbidden {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(if self.retention_test {
 			vec![Uuid::from_u128(1), Uuid::from_u128(2)]
@@ -343,7 +344,7 @@ impl MemoryModels for Models {
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
 		outside.exclusive(async || {}).await;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn derive(
 		&self,
@@ -908,7 +909,7 @@ async fn maintenance_cannot_claim_verification_from_synthesis() {
 			);
 		} else {
 			assert!(
-				matches!(result, Err(Error::Forbidden)),
+				matches!(result, Err(Error::ForbiddenBecause(_))),
 				"valid unverified synthesis reaches the adapter's admission decision"
 			);
 		}
@@ -1058,7 +1059,7 @@ impl MemoryScope for DiverseScope {
 		Ok(())
 	}
 	async fn mutate(&mut self, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn propose(
 		&mut self,
@@ -1067,7 +1068,7 @@ impl MemoryScope for DiverseScope {
 		_: &[Content],
 		_: &Bounds,
 	) -> Result<Vec<Candidate>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn review(
 		&mut self,
@@ -1076,10 +1077,10 @@ impl MemoryScope for DiverseScope {
 		_: Option<&Mutation>,
 		_: &Bounds,
 	) -> Result<Option<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn publish(&mut self, _: &Evidence, _: &Mutation, _: &Bounds) -> Result<Vec<Unit>> {
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn prepare_semantic(
 		&mut self,
@@ -1141,7 +1142,7 @@ impl MemoryModels for ScoredModels {
 		_: Allowance,
 	) -> Result<Produced<Vec<Evidence>>> {
 		outside.exclusive(async || {}).await;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn extract(
 		&self,
@@ -1154,7 +1155,7 @@ impl MemoryModels for ScoredModels {
 		_: Allowance,
 	) -> Result<Produced<extraction::Extraction>> {
 		outside.exclusive(async || {}).await;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn derive(
 		&self,
@@ -1167,7 +1168,7 @@ impl MemoryModels for ScoredModels {
 		_: Allowance,
 	) -> Result<Produced<Content>> {
 		outside.exclusive(async || {}).await;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn rerank(
 		&self,
@@ -1196,7 +1197,7 @@ impl MemoryModels for ScoredModels {
 		_: Allowance,
 	) -> Result<Produced<ReflectStep>> {
 		outside.exclusive(async || {}).await;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	}
 	async fn embed(
 		&self,
