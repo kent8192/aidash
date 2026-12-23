@@ -1262,3 +1262,70 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 	);
 	p.close().await;
 }
+
+/// A Runner refusal only a person can fix, or one nobody has classified, pauses
+/// the Run after the short retries instead of waiting 24 h (#2188).
+#[rstest::rstest]
+#[case::image_missing("image_missing")]
+#[case::unclassified("brand_new_refusal")]
+#[tokio::test]
+async fn a_refusal_only_a_person_can_fix_pauses_the_run(#[case] code: &str, #[future] pod: Pod) {
+	let p = pod.await;
+	let run = p.admit().await;
+	p.runner.lock().ensure_error = Some(refusal(409, code));
+	let ensured = p.runner.calls("/v2/pods/ensure");
+	p.runner.script([json!({
+		"role":"assistant", "content":null, "tool_calls":[{
+			"id":"patch","type":"function",
+			"function":{"name":"apply_patch","arguments":json!({
+				"idempotency_key":Uuid::new_v4(),
+				"patch":"*** Begin Patch\n*** Add File: notes.md\n+note\n*** End Patch",
+			}).to_string()}
+		}]
+	})]);
+	let worker = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let started = tokio::time::Instant::now();
+	// A worker that waits for the refusal to pass never returns from its step,
+	// so the deadline bounds the steps and not only the loop.
+	let driven = tokio::time::timeout(Duration::from_secs(150), async {
+		loop {
+			let worked = worker.worker_once().await.unwrap();
+			let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			if current.control == aidash_domain::RunControl::Paused || current.phase().is_terminal()
+			{
+				break current;
+			}
+			if !worked {
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+		}
+	})
+	.await;
+	let Ok(current) = driven else {
+		let stuck = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		panic!(
+			"the Run did not pause: {:?} {:?}",
+			stuck.phase(),
+			stuck.causes
+		);
+	};
+	assert!(
+		!current.phase().is_terminal(),
+		"{:?} {:?}",
+		current.causes,
+		current.context.events().collect::<Vec<_>>()
+	);
+	assert!(started.elapsed() >= Duration::from_secs(62));
+	// The first attempt and the five short retries each reached the Runner.
+	assert_eq!(p.runner.calls("/v2/pods/ensure") - ensured, 6);
+	// A resume starts a new set of short retries.
+	assert!(current.recovery.retry.is_none(), "{:?}", current.recovery);
+	let detail = format!("{:?}", current.causes);
+	assert!(
+		detail.contains(code) && detail.contains("An operator is needed."),
+		"{detail}"
+	);
+	p.close().await;
+}

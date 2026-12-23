@@ -3,60 +3,95 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use aidash_runner_protocol::*;
-#[derive(Debug, PartialEq, Eq)]
-pub enum RecoveryOwner {
+/// What a Runner refusal is worth waiting for (#2188, amending ADR 0129).
+/// Every code has a class of its own: a new one does not compile until it is
+/// given one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitClass {
+	/// A definite answer: the Agent reads it, with this statement, and nothing
+	/// waits.
 	Agent(&'static str),
-	Environment,
-	Person,
+	/// The cause ends without anyone acting: the bounded retries, then the
+	/// Outage Wait of up to 24 hours.
+	EndsByItself,
+	/// Only a person can end the cause: the bounded retries, then the person
+	/// is told that an operator is needed.
+	NeedsPerson,
+	/// A code this server does not know. It waits like `NeedsPerson`.
+	Unknown,
+}
+
+impl WaitClass {
+	/// Whether waiting cannot end the refusal: only a person can, or nothing is
+	/// known about it.
+	pub fn needs_person(self) -> bool {
+		match self {
+			Self::NeedsPerson | Self::Unknown => true,
+			Self::Agent(_) | Self::EndsByItself => false,
+		}
+	}
 }
 
 pub trait ExecutionPodErrorRecovery {
-	fn recovery_owner(&self) -> RecoveryOwner;
+	fn wait_class(&self) -> WaitClass;
 }
 impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
-	fn recovery_owner(&self) -> RecoveryOwner {
+	fn wait_class(&self) -> WaitClass {
 		use ExecutionPodErrorCode::*;
 		match self {
-			InvalidPath => RecoveryOwner::Agent(
+			InvalidPath => WaitClass::Agent(
 				"Allowed: a relative Scratch Space path without '..'. Example: notes/report.txt.",
 			),
-			FileNotFound => RecoveryOwner::Agent(
+			FileNotFound => WaitClass::Agent(
 				"Allowed: an existing path in this Scratch Space. Example: run shell ls -la . and choose a listed name.",
 			),
-			InvalidRequest | RequestRejected | InvalidFileRequest => RecoveryOwner::Agent(
+			InvalidRequest | RequestRejected | InvalidFileRequest => WaitClass::Agent(
 				"Allowed: the fields and limits in the tool schema. Example: for a file read start with offset 0 and max_bytes 65536.",
 			),
-			ScratchDiskFull => RecoveryOwner::Agent(
+			ScratchDiskFull => WaitClass::Agent(
 				"Allowed: a write that fits the remaining Scratch Space. Example: inspect du -sh ./build, remove unneeded files, then retry the same write.",
 			),
-			CommandConflict => RecoveryOwner::Agent(
+			CommandConflict => WaitClass::Agent(
 				"Allowed: one argument set per operation ID. Example: poll the existing ID with shell_poll instead of resubmitting different work.",
 			),
-			CommandNotFound | NotBackground => RecoveryOwner::Agent(
+			CommandNotFound | NotBackground => WaitClass::Agent(
 				"Allowed: an operation ID from this Run of the required kind. Example: select an ID from process_list before polling or stopping it.",
 			),
-			CommandRefused => RecoveryOwner::Agent(
+			CommandRefused => WaitClass::Agent(
 				"Allowed: a new command only while the Run is active. Example: check Run control, then submit the command again.",
 			),
-			PodProcessLimit => RecoveryOwner::Agent(
+			PodProcessLimit => WaitClass::Agent(
 				"Allowed: fewer simultaneous processes than the limit above. Example: run make -j4 instead of make -j16.",
 			),
-			PythonUnavailable => RecoveryOwner::Agent(
+			PythonUnavailable => WaitClass::Agent(
 				"Allowed: an interpreter installed in this Scratch Space. Example: run shell command command -v python3, then use code_interpreter.",
 			),
-			BrowserNotStarted => RecoveryOwner::Agent(
+			BrowserNotStarted => WaitClass::Agent(
 				"Allowed: browser calls after browser_start succeeds. Example: call browser_start, then retry the browser call.",
 			),
-			PythonResultInvalid => RecoveryOwner::Agent(
+			PythonResultInvalid => WaitClass::Agent(
 				"Allowed: a cell result that fits the output budget. Example: print at most 100 lines, then rerun the cell.",
 			),
-			FileHelperFailed => RecoveryOwner::Agent(
-				"Allowed: retry the same patch with the same idempotency key to read the helper's receipt. Example: inspect the files before sending a different patch.",
+			FileHelperFailed => WaitClass::Agent(
+				"A write or patch may have taken effect. An apply_patch call with the same idempotency_key and patch applies it only if the volume holds no receipt of it.",
 			),
-
-			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
-				RecoveryOwner::Person
+			PatchReceiptUnavailable => {
+				WaitClass::Agent("Whether the patch was applied is not known.")
 			}
+			PatchReceiptIncomplete => {
+				WaitClass::Agent("The files the patch names may be partly changed.")
+			}
+
+			ImageMissing
+			| ImageUnauthorized
+			| CrashLoop
+			| RunnerProtocolMismatch
+			| FileProtocolMismatch
+			| SettingsMismatch
+			| CapacityMismatch
+			| VolumeUnprovisionable
+			| PurgeUnsupported => WaitClass::NeedsPerson,
+
 			StaleGeneration
 			| NodeCacheFull
 			| SpaceBaseStaging
@@ -75,10 +110,7 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| StartupFailed
 			| VolumeAttachFailed
 			| VolumeMountFailed
-			| ImageMissing
-			| ImageUnauthorized
 			| ImagePull
-			| CrashLoop
 			| Unschedulable
 			| NodeLost
 			| StartupTimeout
@@ -92,10 +124,6 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| RunnerDiskFull
 			| FileTimeLimit
 			| FileIoUnavailable
-			| RunnerProtocolMismatch
-			| FileProtocolMismatch
-			| PatchReceiptUnavailable
-			| PatchReceiptIncomplete
 			| PodUpdating
 			| BrowserBusy
 			| BrowserCallFailed
@@ -114,8 +142,9 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| RunnerInternalError
 			| LayerGone
 			| LayerPresent
-			| UnconfirmedLayerVolume
-			| Unknown(_) => RecoveryOwner::Environment,
+			| UnconfirmedLayerVolume => WaitClass::EndsByItself,
+
+			Unknown(_) => WaitClass::Unknown,
 		}
 	}
 }

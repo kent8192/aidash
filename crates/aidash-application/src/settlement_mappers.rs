@@ -476,7 +476,9 @@ pub fn map_execution_failure(failure: &ExecutionFailure) -> BoundaryFailure {
 		ExecutionFailure::MediaRoute(_) => {
 			BoundaryFailure::Provider(ProviderFailureCode::ModelUnavailable)
 		}
-		ExecutionFailure::ServiceOutage(_) | ExecutionFailure::DependencyWait(_) => {
+		ExecutionFailure::ServiceOutage(_)
+		| ExecutionFailure::OperatorNeeded(_)
+		| ExecutionFailure::DependencyWait(_) => {
 			BoundaryFailure::Tool(ToolFailureCode::EndpointUnavailable)
 		}
 		ExecutionFailure::PlanAllowance(_) => {

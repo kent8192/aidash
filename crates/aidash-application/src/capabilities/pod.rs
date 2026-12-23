@@ -10,7 +10,7 @@ use crate::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
 			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
-			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
+			ExecutionPodErrorRecovery, PodOutage, RunStopReason, WaitClass,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -383,7 +383,7 @@ fn now() -> f64 {
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
 		ExecutionPodError::Remote { code, message, .. } => {
-			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
+			let WaitClass::Agent(guidance) = code.wait_class() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
 					message,
@@ -632,7 +632,7 @@ async fn submit(
 			Ok(())
 		}
 		Err(ExecutionPodError::Remote { code, message, .. })
-			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
+			if !matches!(code.wait_class(), WaitClass::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
 			// Pre-dispatch refusals can retry the existing operation id. For
@@ -707,8 +707,8 @@ async fn submit(
 		}
 		Err(ExecutionPodError::Remote { code, message, .. }) => {
 			// The Runner answered, so it holds nothing for this operation.
-			let message = match code.recovery_owner() {
-				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
+			let message = match code.wait_class() {
+				WaitClass::Agent(guidance) => format!("{message}. {guidance}"),
 				_ => message,
 			};
 			let mut result = refused(operation, &code.to_string(), &message);
@@ -934,7 +934,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 							.map(|_| ())
 					}
 					ExecutionPodError::Remote { code, message, .. }
-						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
 							code,
@@ -1021,7 +1021,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						..
 					} => Ok(()),
 					ExecutionPodError::Remote { code, message, .. }
-						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+						if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
 							code,

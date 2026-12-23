@@ -4986,6 +4986,10 @@ impl Store {
 				"account_suspended",
 				Some(json!({"account_suspension_epoch":epoch})),
 			),
+			// The retries are spent; a resume starts a new set of them.
+			aidash_application::recovery::Pause::OperatorNeeded => {
+				(reason, Some(json!({"retry":null})))
+			}
 			_ => (reason, None),
 		};
 		self.pause_for_execution_reason(

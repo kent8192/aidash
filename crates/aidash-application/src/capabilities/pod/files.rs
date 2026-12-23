@@ -7,8 +7,8 @@ use crate::{
 		execution_pod::{
 			ExecutionPodError, ExecutionPodErrorCode, ExecutionPodErrorRecovery,
 			FileManifestRequest, FileManifestResult, FilePatchRequest, FileReadRequest,
-			FileSearchRequest, FileWriteRequest, ManifestFile, PodOutage, RecoveryOwner,
-			SearchPosition,
+			FileSearchRequest, FileWriteRequest, ManifestFile, PodOutage, SearchPosition,
+			WaitClass,
 		},
 		files::VolumeIdentity,
 		pod_operations::PodContext,
@@ -577,7 +577,7 @@ pub async fn volume(context: &PodContext) -> Result<VolumeIdentity> {
 	};
 	let receipt = context.ensure().await.map_err(|error| match error {
 		ExecutionPodError::Remote { code, message, .. }
-			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
+			if !matches!(code.wait_class(), WaitClass::Agent(_)) =>
 		{
 			outage(code, message)
 		}

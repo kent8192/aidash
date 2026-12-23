@@ -1969,3 +1969,50 @@ async fn a_database_failure_ends_the_run_with_its_own_text(
 		"{causes:?}"
 	);
 }
+
+/// A refusal only a person can fix gets the short retries and then that person,
+/// never the 24 h Outage Wait. Each retry reads nothing but the stored Run, so
+/// a restarted worker continues the same schedule (#2188).
+#[rstest]
+#[tokio::test]
+async fn a_refusal_only_a_person_can_fix_reaches_them_after_62_seconds(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::OperatorNeeded("image_missing: no such image".into());
+	let mut at = now;
+	for seconds in [2, 4, 8, 16, 32] {
+		assert!(
+			recover(&repository, repository.token, failure(), at)
+				.await
+				.unwrap()
+		);
+		let stored = {
+			let mut run = repository.run.lock().unwrap();
+			// What a restarted worker would load.
+			let restored: Run =
+				serde_json::from_value(serde_json::to_value(run.as_ref().unwrap()).unwrap())
+					.unwrap();
+			*run = Some(restored.clone());
+			restored
+		};
+		let retry_at = stored.recovery.retry.expect("a scheduled retry").at;
+		assert_eq!(retry_at - at, chrono::Duration::seconds(seconds));
+		at = retry_at;
+	}
+	assert_eq!(at - now, chrono::Duration::seconds(62));
+	assert!(
+		!recover(&repository, repository.token, failure(), at)
+			.await
+			.unwrap()
+	);
+	let writes = repository.writes.lock().unwrap();
+	assert_eq!(writes.len(), 6);
+	assert!(
+		matches!(&writes[5], Write::Pause(reason, event)
+			if reason.contains("image_missing") && reason.ends_with("An operator is needed.")
+				&& event == "execution.service_unavailable"),
+		"{:?}",
+		writes[5]
+	);
+}

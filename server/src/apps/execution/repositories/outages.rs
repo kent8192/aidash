@@ -502,7 +502,8 @@ impl Gate {
 
 use aidash_application::ports::capabilities::{
 	execution_pod::{
-		self, ExecutionPodError, ExecutionPodErrorCode as Code, PodReceipt, RunnerTimeout,
+		self, ExecutionPodError, ExecutionPodErrorCode as Code, ExecutionPodErrorRecovery as _,
+		PodReceipt, RunnerTimeout, WaitClass,
 	},
 	pod_operations::{PodAdmission, PodContext},
 };
@@ -510,6 +511,50 @@ use aidash_application::ports::capabilities::{
 pub(super) struct PodGates {
 	pub pod: Gate,
 	pub runner: Gate,
+	pub waiter: Waiter,
+}
+
+/// Who waits out a refused `ensure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waiter {
+	/// A Run's step. It joins no Outage for a refusal only a person can end:
+	/// the step's own bounded retries reach the person (#2188).
+	Step,
+	/// The sweep of durable commands, which has no person to pause for.
+	Sweep,
+}
+
+impl PodGates {
+	/// The lease of `gate`. A step that meets an Outage only a person can end
+	/// calls the Runner anyway, to read the refusal itself, holding no lease.
+	async fn ticket(&self, gate: &Gate, timeout: Duration) -> aidash_application::Result<Ticket> {
+		match gate.admit(timeout).await {
+			Err(aidash_application::Error::Port(error))
+				if self.waiter == Waiter::Step
+					&& error
+						.downcast_ref::<DependencyWait>()
+						.is_some_and(|wait| person_ends(&wait.reason)) =>
+			{
+				// No generation matches, so a failure of this call changes no Outage.
+				Ok(Ticket {
+					generation: u64::MAX,
+					lease: None,
+				})
+			}
+			admitted => admitted,
+		}
+	}
+}
+
+/// Whether an Outage's reason names a cause only a person ends.
+fn person_ends(reason: &str) -> bool {
+	reason == "version_skew"
+		|| match Code::from(reason).wait_class() {
+			WaitClass::NeedsPerson => true,
+			// Reasons that are not codes, such as "transport", parse as unknown.
+			// No Outage opens under an unknown code.
+			WaitClass::Unknown | WaitClass::Agent(_) | WaitClass::EndsByItself => false,
+		}
 }
 
 #[async_trait::async_trait]
@@ -518,8 +563,8 @@ impl PodAdmission for PodGates {
 		// Ensure is idempotent. Command submission and receipt reconciliation
 		// stay outside the gate and retain their own delivery evidence.
 		let timeout = Duration::seconds(1900);
-		let runner_ticket = self.runner.admit(timeout).await?;
-		let pod_ticket = match self.pod.admit(timeout).await {
+		let runner_ticket = self.ticket(&self.runner, timeout).await?;
+		let pod_ticket = match self.ticket(&self.pod, timeout).await {
 			Ok(ticket) => ticket,
 			Err(error) => {
 				self.runner.yield_retry(runner_ticket).await;
@@ -539,6 +584,15 @@ impl PodAdmission for PodGates {
 				_ = renewal => unreachable!("the lease renewal loop never finishes"),
 			}
 		};
+		if self.waiter == Waiter::Step
+			&& let Err(ExecutionPodError::Remote { code, .. }) = &response
+			&& code.wait_class().needs_person()
+		{
+			// The Runner answered. The step waits this refusal out on its own.
+			self.runner.answered(runner_ticket).await;
+			self.pod.yield_retry(pod_ticket).await;
+			return response;
+		}
 		let runner_failure = match &response {
 			Err(ExecutionPodError::Transport(aidash_application::Error::Port(error)))
 				if error.is::<RunnerTimeout>() =>
