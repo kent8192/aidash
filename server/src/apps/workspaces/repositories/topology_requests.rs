@@ -1381,99 +1381,107 @@ mod tests {
 		let move_plan = sample_move_plan("m-move", "piece-2-0", "b");
 		let retire_plan = sample_retire_plan("m-retire", "piece-2-0");
 
-		let (card_id, run, piece_id, human_doc_only, human_approved_move, participant_msg) = env
-			.with_tx(async |tx| {
-				let (card_id, run) = env.seed_conducted_card(tx, "Confirmed Card").await;
-				let piece_id = env
-					.seed_saved_topology(tx, card_id, run.id, &doc_v1, Some("Initial"))
-					.await;
-
-				let human_doc_only = env
-					.append_message(tx, card_id, "alice", "Add remote node", None)
-					.await;
-				let doc_only_edit: EditRequest = serde_json::from_value(json!({
-					"expected_revision": 1,
-					"document": doc_with_node,
-					"changes": [],
-					"reason": "Add node",
-					"summary": "Add node"
-				}))
-				.unwrap();
-				record_topology_request_events(
-					&env.store,
-					tx,
-					card_id,
-					"alice",
-					human_doc_only.id,
-					1,
-					&doc_only_edit,
-				)
-				.await
-				.unwrap();
-
-				let human_approved_move = env
-					.append_message(tx, card_id, "alice", "Approved move", None)
-					.await;
-				let approved_edit: EditRequest = serde_json::from_value(json!({
-					"expected_revision": 1,
-					"document": doc_v2,
-					"changes": [],
-					"reason": "Move",
-					"summary": "Move",
-					"migration": move_plan,
-					"approve_migration": true
-				}))
-				.unwrap();
-				record_topology_request_events(
-					&env.store,
-					tx,
-					card_id,
-					"alice",
-					human_approved_move.id,
-					1,
-					&approved_edit,
-				)
-				.await
-				.unwrap();
-
-				let participant_msg = env
-					.append_message(tx, card_id, "alice", "Participant edit", Some(run.id))
-					.await;
-
-				let retry_input = json!({
-					"revision": 1,
-					"document": doc_v2.to_string(),
-					"migration": sample_move_plan("m-retry", &piece_id, "b")
-				});
-				let retry_plan: Plan =
-					serde_json::from_value(retry_input["migration"].clone()).unwrap();
-				env.seed_work_migrated(
-					tx,
-					card_id,
-					2,
-					&doc_v2,
-					MigrationRecord {
-						plan: retry_plan,
-						signature: crate::registry::digest(&retry_input),
-						reorganization: "reorg-1".into(),
-						from_revision: 1,
-						sources: vec![PieceRef {
-							id: piece_id.clone(),
-							holder: "a".into(),
-						}],
-					},
-				)
+		let (
+			card_id,
+			run,
+			piece_id,
+			human_doc_only,
+			human_approved_move,
+			participant_msg,
+			retry_input,
+		) = env.with_tx(async |tx| {
+			let (card_id, run) = env.seed_conducted_card(tx, "Confirmed Card").await;
+			let piece_id = env
+				.seed_saved_topology(tx, card_id, run.id, &doc_v1, Some("Initial"))
 				.await;
-				Ok((
-					card_id,
-					run,
-					piece_id,
-					human_doc_only,
-					human_approved_move,
-					participant_msg,
-				))
-			})
+
+			let human_doc_only = env
+				.append_message(tx, card_id, "alice", "Add remote node", None)
+				.await;
+			let doc_only_edit: EditRequest = serde_json::from_value(json!({
+				"expected_revision": 1,
+				"document": doc_with_node,
+				"changes": [],
+				"reason": "Add node",
+				"summary": "Add node"
+			}))
+			.unwrap();
+			record_topology_request_events(
+				&env.store,
+				tx,
+				card_id,
+				"alice",
+				human_doc_only.id,
+				1,
+				&doc_only_edit,
+			)
+			.await
+			.unwrap();
+
+			let human_approved_move = env
+				.append_message(tx, card_id, "alice", "Approved move", None)
+				.await;
+			let approved_edit: EditRequest = serde_json::from_value(json!({
+				"expected_revision": 1,
+				"document": doc_v2,
+				"changes": [],
+				"reason": "Move",
+				"summary": "Move",
+				"migration": move_plan,
+				"approve_migration": true
+			}))
+			.unwrap();
+			record_topology_request_events(
+				&env.store,
+				tx,
+				card_id,
+				"alice",
+				human_approved_move.id,
+				1,
+				&approved_edit,
+			)
+			.await
+			.unwrap();
+
+			let participant_msg = env
+				.append_message(tx, card_id, "alice", "Participant edit", Some(run.id))
+				.await;
+
+			let retry_input = json!({
+				"revision": 1,
+				"document": doc_v2.to_string(),
+				"migration": sample_move_plan("m-retry", &piece_id, "b")
+			});
+			let retry_plan: Plan =
+				serde_json::from_value(retry_input["migration"].clone()).unwrap();
+			env.seed_work_migrated(
+				tx,
+				card_id,
+				2,
+				&doc_v2,
+				MigrationRecord {
+					plan: retry_plan,
+					signature: crate::registry::digest(&retry_input),
+					reorganization: "reorg-1".into(),
+					from_revision: 1,
+					sources: vec![PieceRef {
+						id: piece_id.clone(),
+						holder: "a".into(),
+					}],
+				},
+			)
 			.await;
+			Ok((
+				card_id,
+				run,
+				piece_id,
+				human_doc_only,
+				human_approved_move,
+				participant_msg,
+				retry_input,
+			))
+		})
+		.await;
 		let _ = (
 			card_id,
 			&run,

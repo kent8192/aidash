@@ -1096,6 +1096,11 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
 	assert_eq!(saved(&database, f.id).await.state, "failed");
+	// The durable job already records this failure, so the Run must not count it again.
+	assert_eq!(result["job_id"], json!(f.id));
+	let receipt: aidash_domain::tool::receipts::PublishReceipt =
+		serde_json::from_value(result).unwrap();
+	assert!(receipt.immediate_failure().is_none());
 }
 
 #[rstest::rstest]
@@ -1812,14 +1817,17 @@ async fn drive_job_transfers_of_one_claim_take_turns_and_survive_a_retry(databas
 		with_outside(async |outside| staging.reserve(outside, &owner, &wanted, true).await)
 			.await
 			.unwrap();
-	let uploads = reserved.into_iter().zip(files).map(|(reservation, file)| {
-		let (store, key) = (f.store.clone(), owner.lease_key());
-		crate::database::provider_io::try_isolated_root(move |outside| {
-			Box::pin(async move {
-				upload_bytes_reserved(outside, &store, &key, &reservation, file.1).await
+	let uploads = reserved
+		.into_iter()
+		.zip(files.clone())
+		.map(|(reservation, file)| {
+			let (store, key) = (f.store.clone(), owner.lease_key());
+			crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(async move {
+					upload_bytes_reserved(outside, &store, &key, &reservation, file.1).await
+				})
 			})
-		})
-	});
+		});
 	for upload in futures_util::future::join_all(uploads).await {
 		upload.unwrap().unwrap();
 	}

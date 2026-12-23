@@ -19,28 +19,6 @@ impl NativeAccess {
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn run_for_interaction(&mut self, id: Uuid) -> Result<domain::Run> {
-		let mark = self.access.call_mark();
-		let result = aidash_application::authorization::threads::run_for_interaction(
-			&mut crate::bootstrap::native_run_visibility_scope(self),
-			id,
-		)
-		.await
-		.map_err(Into::into);
-		result.map_err(|error| self.access.named_since(mark, error))
-	}
-
-	pub(crate) async fn human_resource(
-		&mut self,
-		request: &domain::HumanRequest,
-	) -> Result<Resource> {
-		aidash_application::authorization::visibility::resources::human_resource(
-			&mut crate::bootstrap::native_run_visibility_scope(self),
-			request,
-		)
-		.await
-		.map_err(Into::into)
-	}
 
 	pub(crate) async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		aidash_application::authorization::threads::resource(

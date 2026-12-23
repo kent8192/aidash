@@ -853,6 +853,7 @@ impl IndexWork<'_> {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn populate(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
@@ -1131,7 +1132,7 @@ impl EmbeddingDispatch for AdmittedSend {
 		&self,
 		mut outside: Option<&mut aidash_application::OutsideTx>,
 	) -> aidash_application::Result<()> {
-		self.dispatch.begin(outside.as_deref_mut()).await?;
+		self.dispatch.begin(outside).await?;
 		let earlier = self.admitted.swap(true, Ordering::AcqRel);
 		self.first.store(!earlier, Ordering::Release);
 		Ok(())
@@ -1587,6 +1588,7 @@ struct Hit {
 	score: f32,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SearchPlan {
 	Ready(serde_json::Value),
 	Embed {

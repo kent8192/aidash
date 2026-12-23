@@ -1012,7 +1012,7 @@ pub(crate) async fn recheck_attachment_space(
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
 	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
-	let owner = egress_credentials::lookup_in(&mut *access.tx, &token.0)
+	let owner = egress_credentials::lookup_in(&mut access.tx, &token.0)
 		.await
 		.map_err(|error| match error {
 			NativeError::Unauthorized => Error::Forbidden,
@@ -1142,7 +1142,9 @@ async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid
 		.from(Alias::new("core_operations"))
 		.and_where(
 			Condition::any()
-				.add(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+				.add(Expr::col("state").is_in(
+					aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
+				))
 				.add(
 					Condition::all()
 						.add(Expr::cust("result->>'left_running' IS NOT NULL"))

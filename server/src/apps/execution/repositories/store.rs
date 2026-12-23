@@ -8185,6 +8185,7 @@ tx.as_mut(),
 		Ok(id.is_some())
 	}
 	/// Borrow the caller's native transaction for both targeted and recovery claims.
+	#[cfg(test)]
 	pub(crate) async fn lease_run_in(
 		tx: &mut dyn TransactionExecutor,
 		worker: Uuid,

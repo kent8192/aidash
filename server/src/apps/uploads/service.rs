@@ -554,6 +554,7 @@ async fn assemble_once(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Step> {
+	#[allow(clippy::large_enum_variant)]
 	enum Admission {
 		Done(Step),
 		Reserved {

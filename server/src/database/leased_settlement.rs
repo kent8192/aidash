@@ -184,12 +184,12 @@ impl AttemptState {
 		existing_physical_attempt: Option<Uuid>,
 	) -> ReentryAction {
 		if let Some(attempt_id) = existing_physical_attempt {
-			return ReentryAction::ReuseAttempt(attempt_id);
+			return ReentryAction::Reuse(attempt_id);
 		}
 		if matches!(self, Self::ReservedNeverDispatched) {
-			ReentryAction::MayAllocateInitialAttempt
+			ReentryAction::MayAllocate
 		} else {
-			ReentryAction::RetainWithoutNewAttempt
+			ReentryAction::Retain
 		}
 	}
 }
@@ -232,11 +232,11 @@ pub(crate) enum ExpiryAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReentryAction {
 	/// No physical attempt exists and the reservation was never dispatched.
-	MayAllocateInitialAttempt,
+	MayAllocate,
 	/// Reuse the existing physical attempt UUID; never mint a fresh one.
-	ReuseAttempt(Uuid),
+	Reuse(Uuid),
 	/// Existing durable state precludes minting a new physical attempt.
-	RetainWithoutNewAttempt,
+	Retain,
 }
 
 /// Whether the external provider can answer an inquiry about a prior attempt's

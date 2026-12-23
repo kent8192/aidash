@@ -194,7 +194,7 @@ async fn authorize_prepare(
 	path: &str,
 	query: Option<&str>,
 	home: Option<&Store>,
-	mut home_tx: Option<&mut Transaction>,
+	home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<PreparedAttachment> {
 	let record = RequestRecord::objects()
@@ -239,7 +239,7 @@ async fn authorize_prepare(
 	let entry = approved_service(tx, scope_id, &pin).await?;
 	// A live lease can still predate a withdrawal. A different definition
 	// under the same pin must never redirect the already admitted request.
-	if let Some(authority) = home_tx.as_deref_mut()
+	if let Some(authority) = home_tx
 		&& approved_service(authority, scope_id, &pin).await? != entry
 	{
 		return Err(Error::ForbiddenBecause(
@@ -308,7 +308,7 @@ async fn authorize_commit(
 	value: secrecy::SecretString,
 	secret: Option<SecretIdentity>,
 	home: Option<&Store>,
-	mut home_tx: Option<&mut Transaction>,
+	home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
 	use reinhardt::query::ExprTrait as _;
@@ -361,7 +361,7 @@ async fn authorize_commit(
 	if entry != prepared.entry {
 		return Err(Error::Forbidden);
 	}
-	if let Some(authority) = home_tx.as_deref_mut()
+	if let Some(authority) = home_tx
 		&& approved_service(authority, scope_id, &prepared.pin).await? != entry
 	{
 		return Err(Error::Forbidden);

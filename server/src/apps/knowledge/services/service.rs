@@ -366,6 +366,7 @@ pub async fn history_list(
 	.await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn context_in(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,

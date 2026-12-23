@@ -72,7 +72,7 @@ impl Store {
 						update
 							.value(
 								Alias::new("provider_container"),
-								serde_json::to_value(&pin.as_ref().map(|p| &p.0))
+								serde_json::to_value(pin.as_ref().map(|p| &p.0))
 									.expect("provider container serializes"),
 							)
 							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))

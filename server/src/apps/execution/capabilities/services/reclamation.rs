@@ -8,6 +8,7 @@ pub(crate) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 
 /// `aidash_application::TaskGroup` fail-fast boundary (ADR 0220, ADR 0224,
 /// ADR 0234, #1928). If any loop fails or panics, or if this future is dropped,
 /// sibling tasks are aborted and joined before returning.
+#[cfg(test)]
 pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>) -> Result<()> {
 	crate::database::provider_io::with_local_drain(async move |supervisor| {
 		join_isolated_under(&supervisor, loops).await

@@ -88,9 +88,15 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 				Error::NotFound(_) => 404,
 				_ => 403,
 			};
-			Ok(
-				json!({"operation_id":key,"status":"blocked","error":crate::capabilities::errors::CapabilityError::message(status,&error.to_string())}),
-			)
+			Ok(serde_json::to_value(
+				aidash_domain::tool::receipts::RefusalReceipt::Blocked {
+					operation_id: key.into(),
+					error: aidash_domain::capabilities::errors::CapabilityError::message(
+						status,
+						&error.to_string(),
+					),
+				},
+			)?)
 		}
 		error => Err(error),
 	}
@@ -1602,6 +1608,7 @@ impl WorkerAuthority {
 		access.finish(cached).await?;
 		Ok(Home::free_bytes(&receipt))
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn message_with_files(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1865,6 +1872,7 @@ impl WorkerAuthority {
 	/// keeps the authorization locks, so revocation waits until every concurrent
 	/// call ends. Exclusive users take the write lock. A `shared_read` call
 	/// loads its Working Area with a shared row lock so batched reads overlap.
+	#[allow(clippy::too_many_arguments)]
 	pub async fn core_tool(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -2364,7 +2372,7 @@ impl WorkerAuthority {
 		// A Scratch material is snapshotted from the Task Pod, placed with this
 		// lease released (ADR 0255 §4).
 		let mut rounds = OutsideRounds::default();
-		let attempted = loop {
+		loop {
 			let placed = rounds.take();
 			let attempt = async {
 				let (prepared_plans, early) = {
@@ -2545,8 +2553,7 @@ impl WorkerAuthority {
 			{
 				break attempted;
 			}
-		};
-		attempted
+		}
 	}
 
 	pub(crate) async fn external_agent_seat_attempt_context(
@@ -5599,6 +5606,7 @@ impl Guard {
 			corpus_digest: Some(revisions.corpus),
 		})
 	}
+	#[allow(clippy::too_many_arguments)]
 	pub async fn semantic_context(
 		&self,
 		outside: &mut aidash_application::OutsideTx,

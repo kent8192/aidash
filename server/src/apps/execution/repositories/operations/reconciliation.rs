@@ -511,13 +511,10 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn require_external_agent_seat(&mut self) -> Result<()> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		crate::authorization::execution::conductor::teams::require_current_seat(
-			&mut self.access,
-			run,
-		)
-		.await?;
+		crate::authorization::execution::conductor::teams::require_current_seat(self.access, run)
+			.await?;
 		if crate::apps::identity::repositories::execution::guard::use_block(
-			&mut self.access,
+			self.access,
 			&run.metadata(),
 			false,
 		)
@@ -746,7 +743,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		&mut self,
 		harness: aidash_domain::external_agent::Harness,
 	) -> Result<u64> {
-		external_agent_profiles::credential_generation_for(&mut self.access, harness)
+		external_agent_profiles::credential_generation_for(self.access, harness)
 			.await
 			.map_err(Into::into)
 	}

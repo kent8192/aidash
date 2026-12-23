@@ -267,6 +267,7 @@ fn call_error(code: &str, message: &str) -> Value {
 	}})
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,

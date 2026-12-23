@@ -145,7 +145,7 @@ impl Executor<'_> {
 				}) {
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let (recheck, refusal) = InferenceRecheck::start(outside, guard).await?;
+			let (recheck, refusal) = InferenceRecheck::start(outside, guard, None).await?;
 			if let Some(refusal) = refusal
 				&& let Err(error) =
 					group.try_spawn_with_context(outside, independent_child_context(), async move {

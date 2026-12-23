@@ -126,7 +126,7 @@ async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 					gate.tx().as_mut(),
 					crate::database::lock_order::LockResource::MemoryParticipants,
 					vec![crate::database::lock_order::LockKey::Uuid(
-						selection.participant,
+						selection_participant,
 					)],
 					crate::database::lock_order::LockMode::Update,
 					Some(crate::database::lock_order::NonBlocking::Nowait),

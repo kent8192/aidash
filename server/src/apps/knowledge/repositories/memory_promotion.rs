@@ -322,14 +322,13 @@ pub(crate) async fn load_source_context(
 		.as_ref()
 		.map(|s| s.source_revision)
 		.unwrap_or(source_revision);
-	if let Some(src) = &existing_source {
-		if src.do_not_relearn
+	if let Some(src) = &existing_source
+		&& (src.do_not_relearn
 			|| src.status == "revoked"
 			|| src.metadata.0["third_party_restricted"] == true
-			|| src.metadata.0["origin"]["third_party_restricted"] == true
-		{
-			thread_blocks.insert(PromotionBlockReason::SourceRevokedOrRestricted);
-		}
+			|| src.metadata.0["origin"]["third_party_restricted"] == true)
+	{
+		thread_blocks.insert(PromotionBlockReason::SourceRevokedOrRestricted);
 	}
 
 	let existing_episode = MemoryDocument::objects()

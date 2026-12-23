@@ -72,7 +72,7 @@ impl DraftRepository for Repository {
 		let actor = self.actor.clone();
 		let runtime = self.runtime.clone();
 		Box::pin(async move {
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope {
@@ -108,7 +108,7 @@ impl DraftRepository for Repository {
 		let runtime = self.runtime.clone();
 		let preview = preview.cloned();
 		Box::pin(async move {
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			// A registration that may carry an approval takes the policy lock
 			// exclusively before the draft and Node rows (#873). Whether it may is
 			// decided under the shared lock that the same transaction then keeps,

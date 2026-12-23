@@ -1898,6 +1898,7 @@ async fn skipped_tick(
 /// Records a tick that started nothing, in a transaction of its own after the
 /// start rolled back. It is never retried silently: a refused start is a
 /// failed or skipped tick with its reason (#557, carried from #540).
+#[allow(clippy::too_many_arguments)]
 async fn record_miss(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
