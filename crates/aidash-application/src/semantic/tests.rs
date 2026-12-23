@@ -43,6 +43,10 @@ struct State {
 	claim_lost: bool,
 	/// The indexer's write permission is revoked during the embedding call.
 	revoke_during_call: bool,
+	/// New descriptions the image gets while its bytes are read, last first.
+	described_during_reads: Vec<String>,
+	/// The image's bytes are not in the store.
+	image_missing: bool,
 }
 fn vector_config() -> VectorConfig {
 	VectorConfig {
@@ -95,6 +99,8 @@ impl Default for Fixture {
 			embedded_text: None,
 			claim_lost: false,
 			revoke_during_call: false,
+			described_during_reads: vec![],
+			image_missing: false,
 		})))
 	}
 }
@@ -121,6 +127,9 @@ impl Fixture {
 		self.trace().iter().any(|actual| actual == action)
 	}
 }
+/// The image every attachment source of the fixture names.
+const INDEXED_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 struct Visibility(Fixture);
 #[async_trait]
 impl SemanticVisibility for Visibility {}
@@ -230,6 +239,21 @@ impl SemanticIndexingRepository for Fixture {
 		assert_eq!(*authority, self.0.lock().unwrap().authority);
 		self.record("revoke_authority")
 	}
+	async fn read_image(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &PlannedImage,
+	) -> Result<Vec<u8>> {
+		self.record("read_image")?;
+		let mut state = self.0.lock().unwrap();
+		if let Some(description) = state.described_during_reads.pop() {
+			state.description = Some(description);
+		}
+		if state.image_missing {
+			return Err(Error::NotFound("attachment unavailable".into()));
+		}
+		Ok(INDEXED_IMAGE.to_vec())
+	}
 	async fn cleanup_due(&self) -> Result<CleanupBatch> {
 		self.record("cleanup_due")?;
 		let s = self.0.lock().unwrap();
@@ -306,14 +330,18 @@ impl SemanticIndexingSession for Session {
 	}
 	async fn image(&mut self, _: Uuid, _: &Source, max: usize) -> Result<Option<IndexImageRead>> {
 		self.fixture.record("image")?;
-		let bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-		Ok(Some(if bytes.len() > max {
+		Ok(Some(if INDEXED_IMAGE.len() > max {
 			IndexImageRead::TooLarge
 		} else {
-			IndexImageRead::Image(IndexImage {
+			IndexImageRead::Planned(PlannedImage {
 				media_type: "image/png".into(),
-				bytes,
 				description: self.fixture.0.lock().unwrap().description.clone(),
+				sha256: indexing::content_digest_bytes(INDEXED_IMAGE),
+				size: INDEXED_IMAGE.len() as i64,
+				bytes: ImageBytes::Object {
+					tenant: "acme".into(),
+					id: Uuid::from_u128(30),
+				},
 			})
 		}))
 	}
@@ -402,7 +430,7 @@ impl SemanticIndexingSession for Session {
 		let expected = if source["kind"] == "working_image" || source["kind"] == "attachment_image"
 		{
 			indexing::image_digest(
-				&indexing::content_digest_bytes(b"\x89PNG\r\n\x1a\n"),
+				&indexing::content_digest_bytes(INDEXED_IMAGE),
 				description.as_deref(),
 			)
 		} else {
@@ -1011,15 +1039,75 @@ async fn unsupported_attachment_images_do_not_call_embedding(
 	assert!(!fixture.has("embed_image"));
 }
 
-#[tokio::test]
-async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep() {
+fn image_fixture() -> Fixture {
 	let fixture = Fixture::default();
 	{
 		let mut state = fixture.0.lock().unwrap();
 		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
 		state.plan.spec["embedding"]["inputs"] = json!(["text", "image"]);
 	}
-	fixture.fault("image");
+	fixture
+}
+
+#[tokio::test]
+async fn an_attachment_image_is_read_after_its_scope_ended_and_checked_again() {
+	let fixture = image_fixture();
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
+	let trace = fixture.trace();
+	let at = |action: &str| trace.iter().position(|item| item == action).unwrap();
+	let read = at("read_image");
+	assert_eq!(trace[read - 1], "commit");
+	assert_eq!(trace[read + 1], "restore");
+	assert!(read < at("embed_image"));
+	assert_eq!(trace.iter().filter(|item| *item == "read_image").count(), 1);
+	assert_eq!(trace.iter().filter(|item| *item == "image").count(), 2);
+	assert!(fixture.has("ready"));
+}
+
+#[tokio::test]
+async fn an_image_described_while_it_was_read_is_embedded_with_the_new_description() {
+	let fixture = image_fixture();
+	fixture.0.lock().unwrap().described_during_reads = vec!["A blue bicycle".into()];
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
+	assert_eq!(
+		fixture.0.lock().unwrap().embedded_text.as_deref(),
+		Some("A blue bicycle")
+	);
+}
+
+#[tokio::test]
+async fn an_image_that_keeps_changing_stays_due() {
+	let fixture = image_fixture();
+	fixture.0.lock().unwrap().described_during_reads = (0..=IMAGE_READS)
+		.map(|edit| format!("edit {edit}"))
+		.collect();
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
+	let trace = fixture.trace();
+	assert_eq!(
+		trace.iter().filter(|item| *item == "read_image").count(),
+		IMAGE_READS
+	);
+	for action in ["embed_image", "failed", "defer", "retire"] {
+		assert!(!fixture.has(action), "{action}");
+	}
+}
+
+#[tokio::test]
+async fn an_image_whose_bytes_are_gone_is_revoked() {
+	let fixture = image_fixture();
+	fixture.0.lock().unwrap().image_missing = true;
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
+	assert!(fixture.has("revoked:source authority revoked or source removed"));
+	assert!(!fixture.has("embed_image"));
+}
+
+#[rstest]
+#[case::planning("image")]
+#[case::reading("read_image")]
+#[tokio::test]
+async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep(#[case] step: &str) {
+	let fixture = image_fixture();
+	fixture.fault(step);
 	assert!(run_process(&fixture, fixture.id()).await.unwrap());
 	assert!(fixture.has("failed"));
 	assert!(!fixture.has("embed_image"));

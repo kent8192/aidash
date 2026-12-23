@@ -42,7 +42,7 @@ import urllib.request
 import uuid
 
 from workload_fixture import prepare_services, issuer_environment
-from administrator_fixture import administrator_identity, issue_administrator
+from administrator_fixture import administrator_identity, fixture_migration, issue_administrator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_task_evaluation as evaluation  # noqa: E402
@@ -448,9 +448,11 @@ def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_re
         checks = []
         for variant, provider, agent in variants:
             try:
-                thread = api.post("/api/threads", {"title": f"{experiment.prefix} memory {scenario['id']} "
-                                                            f"{variant['id']}"},
-                                  experiment.token)["id"]
+                title = f"{experiment.prefix} memory {scenario['id']} {variant['id']}"
+                thread = api.post("/api/threads", {
+                    "title": title, "request": f"Evaluate memory scenario {scenario['id']}.",
+                    "target_kind": "node", "target": {"id": experiment.default_node(), "version": "1"},
+                }, experiment.token)["id"]
                 # Memory banks require an enabled Thread index (enabled per Thread); its embeddings
                 # come from the fixture.
                 api.post(f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
@@ -659,6 +661,7 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
+    migrate = fixture_migration(binary, ROOT)
     diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
                                      env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
@@ -731,7 +734,7 @@ def run_deterministic(args, binary_directory):
             owner = dict(environment, **issuer_environment(fixture_root, private / "migration-material"), DATABASE_URL=environment["DATABASE_URL"].replace(
                 "postgres://aidash_server@", "postgres://aidash_owner@", 1))
             with open(log_directory / "setup.log", "wb") as setup:
-                for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
+                for command in (migrate, ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
                                    check=True, timeout=300)
             # Shut down the Node before the last Usage snapshot, keeping its

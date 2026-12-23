@@ -79,6 +79,8 @@ pub(super) async fn run_under(
 	let uploads_stopping = stopping.clone();
 	let releases_store = store.clone();
 	let releases_stopping = stopping.clone();
+	let journals_store = store.clone();
+	let journals_stopping = stopping.clone();
 	join_isolated_under(
 		&supervisor,
 		[
@@ -110,6 +112,7 @@ pub(super) async fn run_under(
 				releases_store,
 				releases_stopping,
 			)),
+			Box::pin(journals_store.run_journal_maintenance(journals_stopping)),
 			Box::pin(crate::apps::registry::services::reference_documents::run(
 				store, stopping,
 			)),

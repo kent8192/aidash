@@ -177,6 +177,7 @@ pub async fn validate_content(
 	// Sandbox tests and registration both start here, so behavioral evidence
 	// describes the configuration that is published, defaults included.
 	registry::apply_definition_defaults(scope, &mut entry).await;
+	registry::reject_explicit_prompt_cache(scope, &entry).await?;
 	registry::bindings::private::detach(
 		scope,
 		&mut entry,

@@ -203,9 +203,7 @@ impl Management {
 		let service = self.service()?;
 		self.tenant(actor, tenant)?;
 		if let Target::Reconnect { id, .. } = target {
-			let mut scope = service.repository.begin(tenant).await?;
-			let row = scope.get(id).await?;
-			scope.commit().await?;
+			let row = service.repository.get(tenant, id).await?;
 			if row.provider != provider {
 				return Err(Error::Invalid(
 					"Provider Authorization does not match the Provider Credential".into(),
@@ -336,19 +334,12 @@ impl Management {
 				self.bind_if_unbound(outside, actor, tenant, provider, id)
 					.await
 			}
-			Target::Reconnect { id, .. } => {
-				let mut scope = service
-					.repository
-					.begin(&validated.provider_credential.tenant)
-					.await?;
-				let bound = scope
-					.bindings()
-					.await?
-					.iter()
-					.any(|b| b.provider == provider && b.provider_credential_id == Some(id));
-				scope.commit().await?;
-				bound
-			}
+			Target::Reconnect { id, .. } => service
+				.repository
+				.bindings(&validated.provider_credential.tenant)
+				.await?
+				.iter()
+				.any(|b| b.provider == provider && b.provider_credential_id == Some(id)),
 		};
 		Ok(Supplied { validated, bound })
 	}
@@ -368,17 +359,16 @@ impl Management {
 	) -> bool {
 		let current = async {
 			let service = self.service()?;
-			let mut scope = service.repository.begin(&tenant).await?;
-			let binding = scope
-				.bindings()
+			let binding = service
+				.repository
+				.bindings(&tenant)
 				.await?
 				.into_iter()
 				.find(|b| b.provider == provider);
 			let usable = match binding.as_ref().and_then(|b| b.provider_credential_id) {
-				Some(bound) => scope.get(bound).await?.state == State::Active,
+				Some(bound) => service.repository.get(&tenant, bound).await?.state == State::Active,
 				None => false,
 			};
-			scope.commit().await?;
 			Ok::<_, Error>((binding, usable))
 		}
 		.await;
@@ -479,9 +469,7 @@ impl Management {
 	) -> Result<Metadata> {
 		let service = self.service()?;
 		self.tenant(&actor, &tenant)?;
-		let mut scope = service.repository.begin(&tenant).await?;
-		let row = scope.get(id).await?;
-		scope.commit().await?;
+		let row = service.repository.get(&tenant, id).await?;
 		self.authorize(
 			outside,
 			&actor,
@@ -505,9 +493,7 @@ impl Management {
 	) -> Result<Metadata> {
 		let service = self.service()?;
 		self.tenant(&actor, &tenant)?;
-		let mut scope = service.repository.begin(&tenant).await?;
-		let row = scope.get(id).await?;
-		scope.commit().await?;
+		let row = service.repository.get(&tenant, id).await?;
 		let audit_error = self
 			.authorize_operation(
 				outside,
@@ -550,9 +536,7 @@ impl Management {
 		let service = self.service()?;
 		self.tenant(&actor, &tenant)?;
 		let provider = provider.as_deref().map(Provider::credential).transpose()?;
-		let mut scope = service.repository.begin(&tenant).await?;
-		let rows = scope.bindings().await?;
-		scope.commit().await?;
+		let rows = service.repository.bindings(&tenant).await?;
 		let mut result = Vec::new();
 		for row in rows
 			.into_iter()

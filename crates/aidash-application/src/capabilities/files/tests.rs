@@ -1,7 +1,9 @@
 use super::*;
 use crate::capabilities::pod::tests::{Runtime, context};
-use crate::ports::capabilities::files::Limits;
+use crate::ports::capabilities::files::{Limits, StoredFiles};
 use aidash_domain::{policy::Resource, registry::Entry};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 #[test]
 fn stale_read_finishes_with_an_actionable_refusal() {
@@ -24,16 +26,43 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 }
 
 async fn invoke(
-	scope: &mut dyn FileScopePort,
+	scope: &mut Scope,
 	run: &RunMetadata,
 	name: &str,
 	input: Value,
 	key: &str,
 ) -> Result<Envelope> {
-	match super::invoke(scope, run, name, input, key).await? {
-		Invocation::Complete(result) => Ok(result),
-		Invocation::DrawPage | Invocation::Pod(_) => panic!("expected a Working Area result"),
+	let mut invocation = super::invoke(scope, run, name, input.clone(), key).await?;
+	if let Invocation::Read(query) = invocation {
+		let answer = query.run(scope).await?;
+		scope.drawn = Some((query.key(), answer));
+		invocation = super::invoke(scope, run, name, input, key).await?;
 	}
+	match invocation {
+		Invocation::Complete(result) => Ok(result),
+		Invocation::DrawPage | Invocation::Pod(_) | Invocation::Read(_) => {
+			panic!("expected a Working Area result")
+		}
+	}
+}
+
+/// Plan a read under the authority, then answer it as its owner does.
+async fn settle(scope: &mut Scope, planned: Attempt<Value>) -> Result<Value> {
+	match planned {
+		Attempt::Done(value) => Ok(value),
+		Attempt::Read(query) => match query.run(scope).await? {
+			StoredAnswer::Value(value) => Ok(value),
+			StoredAnswer::Files(_) => panic!("expected a tool result"),
+		},
+	}
+}
+async fn read(scope: &mut Scope, area: &Area, input: FileRead) -> Result<Value> {
+	let planned = stored::read(scope, area, input).await?;
+	settle(scope, planned).await
+}
+async fn search(scope: &mut Scope, area: &Area, input: FileSearch) -> Result<Value> {
+	let planned = stored::search(scope, area, input).await?;
+	settle(scope, planned).await
 }
 
 struct Scope {
@@ -62,6 +91,8 @@ struct Scope {
 	/// The Run's Reference Documents, and the range reads made of them.
 	documents: Vec<FileEntry>,
 	document_ranges: Vec<(Uuid, u64, u64)>,
+	/// What the owner of this authority drew, and the query it drew it for.
+	drawn: Option<(String, StoredAnswer)>,
 	/// The Reference Document pages drawn; `None` where no page may be drawn.
 	rendered: Option<Vec<(Uuid, u32)>>,
 	pod: Option<PodContext>,
@@ -265,14 +296,15 @@ impl FileScopePort for Scope {
 		_area: &mut Area,
 		input: Value,
 		_key: &str,
-	) -> Result<Value> {
+	) -> Result<Attempt<Value>> {
 		match action {
 			Action::Control { kind, cancel } => {
 				self.polled.push((kind.to_owned(), cancel, input));
 				Ok(self
 					.control_result
 					.clone()
-					.unwrap_or(json!({"status": "running"})))
+					.unwrap_or(json!({"status": "running"}))
+					.into())
 			}
 			_ => panic!("unexpected execute effect"),
 		}
@@ -280,13 +312,16 @@ impl FileScopePort for Scope {
 	async fn output(&mut self, _area: &Area, _id: Uuid) -> Result<Option<(String, i64, String)>> {
 		panic!("unexpected output effect")
 	}
-	async fn open(&mut self, file: &FileEntry) -> Result<Box<dyn VerifiedFile>> {
+	fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+		Ok(self
+			.drawn
+			.take()
+			.filter(|(key, _)| *key == query.key())
+			.map(|(_, answer)| answer))
+	}
+	async fn reference_document_text(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 		self.opens += 1;
-		tokio::time::sleep(self.open_delay).await;
-		Ok(Box::new(MemoryReader {
-			bytes: self.contents.get(&file.path).unwrap_or(&self.bytes).clone(),
-			offset: 0,
-		}))
+		Ok(self.contents.get(&file.path).unwrap_or(&self.bytes).clone())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>> {
 		self.reference_queries += 1;
@@ -316,6 +351,17 @@ impl FileScopePort for Scope {
 	) -> Result<()> {
 		assert_eq!(self.cached(key, digest).await?, Some(json!(claim)));
 		self.cache(key, digest, result).await
+	}
+}
+#[async_trait::async_trait]
+impl StoredFiles for Scope {
+	async fn read_range(&mut self, file: &FileEntry, offset: u64, limit: u64) -> Result<Vec<u8>> {
+		self.opens += 1;
+		tokio::time::sleep(self.open_delay).await;
+		let bytes = self.contents.get(&file.path).unwrap_or(&self.bytes);
+		let start = bytes.len().min(offset as usize);
+		let end = bytes.len().min(start.saturating_add(limit as usize));
+		Ok(bytes[start..end].to_vec())
 	}
 }
 fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
@@ -364,6 +410,7 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			references: Vec::new(),
 			documents: Vec::new(),
 			document_ranges: Vec::new(),
+			drawn: None,
 			rendered: None,
 			pod: None,
 			policy_revision: 0,
@@ -839,6 +886,56 @@ async fn a_revoked_reference_file_is_neither_read_nor_searched() {
 	.unwrap();
 	assert_eq!(paths(&listed), ["references/kept.md"], "{listed}");
 }
+#[tokio::test]
+async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let input = |max_bytes: usize| {
+		json!({
+			"file_id":file.file_id,
+			"representation":"text",
+			"max_bytes":max_bytes,
+		})
+	};
+	let Invocation::Read(query) = super::invoke(&mut scope, &run, "file_read", input(4), "read")
+		.await
+		.unwrap()
+	else {
+		panic!("no stored byte is read under the Run's authority")
+	};
+	assert_eq!(scope.opens, 0);
+	let answer = query.run(&mut scope).await.unwrap();
+	let drawn = Some((query.key(), answer));
+
+	scope.drawn = drawn.clone();
+	let other = super::invoke(&mut scope, &run, "file_read", input(5), "read")
+		.await
+		.unwrap();
+	assert!(
+		matches!(other, Invocation::Read(_)),
+		"another range is another query"
+	);
+	scope.drawn = drawn.clone();
+	let Invocation::Complete(result) =
+		super::invoke(&mut scope, &run, "file_read", input(4), "read")
+			.await
+			.unwrap()
+	else {
+		panic!("the answer was read")
+	};
+	assert_eq!(result.result["content"], "abcd");
+	assert_eq!(scope.opens, 1);
+
+	// A file revoked or changed since then is refused before the answer is used.
+	let mut changed = file.clone();
+	changed.digest = "changed".into();
+	scope.area.as_mut().unwrap().manifest = json!([changed]);
+	scope.references = vec![changed];
+	scope.drawn = drawn;
+	let changed = super::invoke(&mut scope, &run, "file_read", input(4), "read")
+		.await
+		.unwrap();
+	assert!(matches!(changed, Invocation::Read(_)));
+}
 fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEntry) {
 	let (mut scope, area, mut file) = fixture(b"abcdefgh");
 	let node = "aidash://local";
@@ -902,7 +999,7 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 			.await
 			.map(|_| ()),
 			Ok(Invocation::Complete(_)) => Ok(()),
-			Ok(Invocation::DrawPage) => panic!("unexpected DrawPage"),
+			Ok(Invocation::DrawPage | Invocation::Read(_)) => panic!("unexpected request"),
 			Err(error) => Err(error),
 		};
 		assert!(

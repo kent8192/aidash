@@ -30,6 +30,7 @@ fn manifest() -> serde_json::Value {
 			"probe",
 			"sandbox_v2",
 			"stop",
+			"stop-command",
 			"supervise"
 		]
 		.map(String::from)
@@ -254,7 +255,7 @@ fn run(args: &[&str]) -> Result<()> {
 		["supervise", a @ ..] => supervise::run(a),
 		[
 			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
-			| "forget" | "stop" | "foldscope" | "room" | "python-check",
+			| "forget" | "stop" | "stop-command" | "foldscope" | "room" | "python-check",
 			..,
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
@@ -293,7 +294,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

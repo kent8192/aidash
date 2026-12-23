@@ -689,6 +689,7 @@ mod tests {
 				links: Default::default(),
 				limits: Default::default(),
 				bindings: Default::default(),
+				confirmed_inputs: Default::default(),
 			})),
 			"apply".into(),
 		)
@@ -885,6 +886,7 @@ mod tests {
 					("holder".into(), binding.clone()),
 					("peer".into(), binding),
 				]),
+				confirmed_inputs: Default::default(),
 			})),
 			"topo-1".into(),
 			None,
@@ -1220,6 +1222,7 @@ mod tests {
 					("holder".into(), binding.clone()),
 					("peer".into(), binding),
 				]),
+				confirmed_inputs: Default::default(),
 			})),
 			"topo-1".into(),
 			None,

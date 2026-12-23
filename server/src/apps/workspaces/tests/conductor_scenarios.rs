@@ -3995,7 +3995,7 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 	)
 	.await;
 	assert_eq!(status, 200, "{cleared}");
-	assert_eq!(cleared["revision"], 0, "{cleared}");
+	assert_eq!(cleared["revision"], 4, "{cleared}");
 	assert!(cleared["limit"].is_null(), "{cleared}");
 	let card = scenario.card().await;
 	assert!(card["queue_limits"].is_null(), "{card}");
@@ -4003,6 +4003,40 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		card["work_queues"][0]["max_concurrency"].is_null(),
 		"{card}"
 	);
+
+	assert_eq!(card["cleared_queue_revisions"]["chapters"], 4);
+	let (status, restored) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":4,"max_concurrency":2,"why_limit":"Protect the renderer quota"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{restored}");
+	assert_eq!(restored["revision"], 5);
+	let (status, stale) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	assert_eq!(
+		scenario.card().await["queue_limits"][0]["max_concurrency"],
+		2
+	);
+	let (status, cleared) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&path,
+		json!({"expected_revision":5}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cleared}");
 
 	// The first chapter can wake the Conductor before the second return.
 	// Keep the Card open until both returns reach its input ledger.
@@ -5076,6 +5110,20 @@ struct SavedTeam {
 }
 
 async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
+	let mut document = document();
+	let mut second = document["participants"][0].clone();
+	second["id"] = json!("reviewer");
+	document["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(second);
+	document["entry_points"] = json!(["worker", "reviewer"]);
+	document["exit_points"] = document["entry_points"].clone();
+	saved_team_of(&fixture.application, document).await
+}
+
+/// As [`saved_team`], with another saved team on `app`.
+async fn saved_team_of(app: &common::TestApplication, duty_document: Value) -> SavedTeam {
 	let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let capture = requests.clone();
 	let router = StubRouter::new()
@@ -5089,10 +5137,8 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		)
 		.into_server_router();
 	let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-	let runtime = Federation::inject(&fixture.application.context)
-		.await
-		.unwrap();
-	let app = fixture.application.clone();
+	let runtime = Federation::inject(&app.context).await.unwrap();
+	let app = app.clone();
 	let (_, token, origin_task) = common::bootstrap(&runtime, &app, &provider.url).await;
 	let origin = runtime
 		.store
@@ -5100,15 +5146,6 @@ async fn saved_team(fixture: &common::ApplicationFixture) -> SavedTeam {
 		.await
 		.unwrap()
 		.thread_id;
-	let mut duty_document = document();
-	let mut second = duty_document["participants"][0].clone();
-	second["id"] = json!("reviewer");
-	duty_document["participants"]
-		.as_array_mut()
-		.unwrap()
-		.push(second);
-	duty_document["entry_points"] = json!(["worker", "reviewer"]);
-	duty_document["exit_points"] = duty_document["entry_points"].clone();
 	let reference = json!({"id":"duty-team","version":"1.0.0"});
 	let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 	let team: aidash_domain::topology::Topology =
@@ -5356,7 +5393,7 @@ async fn send_event(
 }
 
 /// #1298: a Router or Watcher on a saved team starts exactly one script
-/// invocation and one notice to the first Entry Point, with no model call.
+/// invocation and one notice to its dedicated local Task, with no model call.
 #[rstest::rstest]
 #[case::watcher("watcher")]
 #[case::router("router")]
@@ -5415,8 +5452,10 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	let tasks = scripts_of(&team, id, role).await;
 	assert_eq!(tasks.len(), 1, "one {role} invocation");
 	let member = tasks[0];
-	// The notice reaches the first Entry Point only, and once: across every
-	// Run there is exactly one team notice, and it is the script Task's.
+	// Both saved seats are research Agents. Neither should execute a script.
+	let script_run = team.run_of(member).await;
+	assert_eq!(script_run.agent_id, "aidash.data-analyst");
+	// Only the dedicated Task receives the notice.
 	assert_eq!(team.notices(member).await, 1);
 	let mut total = 0;
 	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
@@ -5637,6 +5676,30 @@ async fn a_queued_task_plan_entry_runs_until_its_items_settle(
 		assert!(item["child_task_id"].is_string(), "{item}");
 		assert!(!waited_on.contains(&item["child_task_id"]), "{wait}");
 	}
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let owner = board["your_turn"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|candidate| candidate["thread_id"] == json!(scenario.thread))
+		.expect("the requester still has a question");
+	let total = owner["tasks_by_status"]
+		.as_object()
+		.unwrap()
+		.values()
+		.map(|count| count.as_u64().unwrap())
+		.sum::<u64>();
+	assert!(
+		total >= 1 + items.len() as u64 + waited_on.len() as u64,
+		"the Card includes its planned workers: {owner}"
+	);
 	let read = authority
 		.task_plan_call(
 			&scenario.runtime,
@@ -5817,11 +5880,11 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 			"work_handoff",
 			json!({"instruction":"Check the report again."}),
 		),
-		call("work_return", json!({"content":"Report checked."})),
 		say("The worker checked the report."),
 		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 	]);
 	let scenario = Scenario::start(&fixture, false, script, start).await;
+	stop_recovery::script_restarting_worker(&scenario);
 	if let Some(version) = pinned {
 		scenario.pin_conductor(version).await;
 	}
@@ -5835,6 +5898,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.into_iter()
 		.find(|run| run.task_id == old_task)
 		.unwrap();
+	stop_recovery::wait_for_return(&scenario, old_task).await;
 	let (status, stopped) = common::post(
 		&scenario.app,
 		&scenario.token,
@@ -5894,8 +5958,9 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
 				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600"}),
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
 			),
+			call("work_return",json!({"content":"The file is ready."})),
 			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
@@ -5986,7 +6051,14 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.fetch_optional(pool)
 		.await
 		.unwrap();
-		if state.as_deref() == Some("running") {
+		if state.as_deref() == Some("running")
+			&& store
+				.run(&TEST_FIXTURE, old_run.id)
+				.await
+				.unwrap()
+				.recovery
+				.team_wait
+		{
 			break;
 		}
 		if tokio::time::Instant::now() >= deadline {

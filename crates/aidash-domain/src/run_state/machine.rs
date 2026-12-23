@@ -75,6 +75,7 @@ pub enum RunEventKind {
 	PluginToolsPinned,
 	McpCheckpoint,
 	MemoryNotice,
+	MemoryRecallPinned,
 	Waiting,
 	WaitingForHandoff,
 	WaitingForTeam,
@@ -176,6 +177,7 @@ impl RunEventKind {
 			Self::PluginToolsPinned => "execution.plugin_tools_pinned",
 			Self::McpCheckpoint => "execution.mcp_checkpoint",
 			Self::MemoryNotice => "execution.memory_notice",
+			Self::MemoryRecallPinned => "execution.memory_recall_pinned",
 			Self::Waiting => "execution.waiting",
 			Self::WaitingForHandoff => "execution.waiting_for_handoff",
 			Self::WaitingForTeam => "execution.waiting_for_team",
@@ -241,6 +243,7 @@ impl RunEventKind {
 				| Self::PluginToolsPinned
 				| Self::McpCheckpoint
 				| Self::MemoryNotice
+				| Self::MemoryRecallPinned
 				| Self::UnassignedTasksAbandoned
 				| Self::ContextSummaryRevoked
 		)
@@ -532,6 +535,8 @@ pub struct OutageWaitRequest {
 	pub short_retries_exhausted: bool,
 	pub cause: Option<String>,
 	pub asked: Option<String>,
+	/// The shared Outage the Run joined, when one coordinates its retries.
+	pub outage_id: Option<String>,
 	pub wait_kind: Option<WaitKind>,
 	pub wait_detail: Option<String>,
 	pub transient: Option<TransientError>,
@@ -1083,6 +1088,7 @@ fn apply_observation(
 						cadence,
 						cause,
 						asked,
+						outage_id,
 						..
 					} = wait.as_mut()
 					{
@@ -1092,6 +1098,7 @@ fn apply_observation(
 						*cadence = req.cadence;
 						*cause = req.cause;
 						*asked = req.asked;
+						*outage_id = req.outage_id;
 					} else {
 						// Activation wakes a non-outage wait no earlier than its retry.
 						slot.recovery.retry = Some(RetryState {
@@ -1110,6 +1117,7 @@ fn apply_observation(
 						cadence: req.cadence,
 						cause: req.cause,
 						asked: req.asked,
+						outage_id: req.outage_id,
 						resume,
 					}));
 				}

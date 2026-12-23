@@ -103,7 +103,7 @@ impl Uploads {
 	) -> Result<BTreeMap<usize, Uuid>> {
 		let mut objects = BTreeMap::new();
 		for (index, upload, original) in &self.0 {
-			let file = uploads::uploaded(store, access, *upload).await?;
+			let file = uploads::uploaded(access, *upload).await?;
 			let object = match &file.claim {
 				Some(claim) if claimed(claim).as_ref() == Some(original) => {
 					let tenant = access.identity.tenant.clone();
@@ -168,7 +168,7 @@ pub(crate) async fn resolve(
 			));
 		}
 		let file = Access::scoped(outside, store, identity, async |access| {
-			uploads::uploaded(store, access, upload).await
+			uploads::uploaded(access, upload).await
 		})
 		.await?;
 		let original = match &file.claim {
@@ -183,9 +183,8 @@ pub(crate) async fn resolve(
 			}
 		};
 		let mut source =
-			extraction::BlobSource::new(store, &identity.tenant, &original.digest, original.size)
-				.await?;
-		let head = source.read_part(0).await?;
+			extraction::BlobSource::new(store, &identity.tenant, &original.digest, original.size);
+		let head = source.read_part(outside, 0).await?;
 		if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
 			// Refused before any more of it is read.
 			if original.size > IMAGE_BYTES {
@@ -193,7 +192,7 @@ pub(crate) async fn resolve(
 			}
 			// An image is kept whole, as the image path stores it; the
 			// provider's own limits apply when the set is validated.
-			let bytes = read_all(&mut source, head, original.size).await?;
+			let bytes = read_all(outside, &mut source, head, original.size).await?;
 			document.media_type = media_type.to_owned();
 			document.data_base64 = Some(STANDARD.encode(bytes));
 		} else {
@@ -224,13 +223,14 @@ pub(crate) async fn resolve(
 /// stored whole, so it is held whole here once; the caller bounds its size
 /// first.
 async fn read_all(
+	outside: &mut aidash_application::OutsideTx,
 	source: &mut extraction::BlobSource,
 	head: Vec<u8>,
 	size: u64,
 ) -> Result<Vec<u8>> {
 	let mut bytes = head;
 	while (bytes.len() as u64) < size {
-		let part = source.read_part(bytes.len() as u64).await?;
+		let part = source.read_part(outside, bytes.len() as u64).await?;
 		if part.is_empty() {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -256,17 +256,12 @@ fn text_too_large() -> Attempt {
 /// Extract one claimed original. Only what the document itself causes makes
 /// it unreadable; anything else leaves it to be tried again.
 pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
-	let source = extraction::BlobSource::new(
+	let mut source = extraction::BlobSource::new(
 		store,
 		&claimed.tenant,
 		&claimed.original.digest,
 		claimed.original.size,
-	)
-	.await;
-	let mut source = match source {
-		Ok(source) => source,
-		Err(error) => return unavailable(&error),
-	};
+	);
 	if visual_document(&claimed.media_type) {
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -288,11 +283,14 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 	if claimed.original.size > TEXT_BYTES {
 		return text_too_large();
 	}
-	let head = match source.read_part(0).await {
-		Ok(head) => head,
-		Err(error) => return unavailable(&Error::from(error)),
-	};
-	match read_all(&mut source, head, claimed.original.size).await {
+	let read = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let head = source.read_part(outside, 0).await?;
+			read_all(outside, &mut source, head, claimed.original.size).await
+		},
+	))
+	.await;
+	match read {
 		Ok(bytes) if readability(&bytes) == Readability::Text => Attempt::Extracted {
 			text: String::from_utf8(bytes).unwrap_or_default(),
 			details: ExtractionDetails::default(),

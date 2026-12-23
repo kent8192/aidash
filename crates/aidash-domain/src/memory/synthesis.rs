@@ -4,6 +4,7 @@ use super::{
 	documents::{DocumentPath, IndexAllocation, KnowledgeMaturity, ProvenanceRef},
 	dreaming::{sanitize_summary, sanitize_title},
 	edit::{Piece, block, conditions, is_amendment_heading, is_condition, pieces},
+	reconciliation::{ReasonCode, VerdictKind},
 };
 use crate::Result;
 use chrono::{DateTime, Utc};
@@ -27,6 +28,13 @@ pub const MAX_SECTION_BYTES: usize = 15 * 1024;
 const COMPRESSED_LINE_BYTES: usize = 192;
 /// Label that only the host writes, in front of confirmed wording.
 const VERIFIED_LABEL: &str = "[verified]";
+/// Start of the line that the host writes under a contradicted confirmation.
+const COUNTER_EVIDENCE: &str = "- [Contradicted counter-evidence";
+
+/// Whether the host wrote this line about a confirmation. It states no fact.
+pub fn is_counter_evidence(line: &str) -> bool {
+	line.starts_with(COUNTER_EVIDENCE)
+}
 
 pub fn has_verified_label(text: &str) -> bool {
 	text.to_ascii_lowercase().contains(VERIFIED_LABEL)
@@ -41,13 +49,169 @@ fn without_verified_label(text: &str) -> String {
 	text
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Fact {
+	/// The host's identity of a structured Episode Fact. Text that no verdict can
+	/// name has none.
+	pub id: Option<Uuid>,
 	pub text: String,
 	pub case: Uuid,
 	pub run: Option<Uuid>,
 	pub contradicted: bool,
 	pub sources: Sources,
+	/// The Nodes that contributed this statement.
+	pub nodes: BTreeSet<String>,
+	pub procedure_like: bool,
+	pub multi_task_like: bool,
+}
+
+/// A Fact Supersession in force. The caller has admitted its sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSupersession {
+	pub winner_fact_id: Uuid,
+	pub loser_fact_id: Uuid,
+	pub kind: VerdictKind,
+	/// Authority and effective time of the winner, as the verdict compared them.
+	pub winner_rank: (u8, DateTime<Utc>),
+	pub support_sources: Sources,
+	/// Facts that a person pinned against this verdict. It retires none of them,
+	/// also when it reaches one only as a duplicate of its loser.
+	pub protected: BTreeSet<Uuid>,
+}
+
+/// Counter-evidence attached to a Verified amendment that a person confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCounterEvidence {
+	pub amendment_id: Uuid,
+	pub fact_id: Uuid,
+	pub reason_code: ReasonCode,
+	pub stage: u8,
+	pub confidence_millionths: u32,
+	pub sources: Sources,
+}
+
+/// The combined effect of every verdict in force.
+///
+/// `Duplicate` verdicts join facts into classes, whichever pairs were compared.
+/// A `Supersede` verdict retires the whole class of its loser, because every
+/// member says the same thing. Between two members of one class it retires only
+/// the loser itself. A pinned fact stays with its own wording: no verdict retires
+/// it, and no other member of its class speaks for it.
+#[derive(Debug, Default)]
+pub struct Verdicts {
+	/// The representative of each fact that belongs to a class.
+	representatives: BTreeMap<Uuid, Uuid>,
+	retired: BTreeSet<Uuid>,
+	/// What the verdicts that a representative won rest on.
+	support: BTreeMap<Uuid, Sources>,
+}
+
+impl Verdicts {
+	pub fn new(edges: &[ActiveSupersession]) -> Self {
+		fn root(parents: &BTreeMap<Uuid, Uuid>, mut id: Uuid) -> Uuid {
+			while let Some(&next) = parents.get(&id)
+				&& next != id
+			{
+				id = next;
+			}
+			id
+		}
+		let mut parents: BTreeMap<Uuid, Uuid> = edges
+			.iter()
+			.flat_map(|e| [e.winner_fact_id, e.loser_fact_id])
+			.map(|id| (id, id))
+			.collect();
+		for edge in edges.iter().filter(|e| e.kind == VerdictKind::Duplicate) {
+			let winner = root(&parents, edge.winner_fact_id);
+			let loser = root(&parents, edge.loser_fact_id);
+			parents.insert(loser, winner);
+		}
+		let class: BTreeMap<Uuid, Uuid> =
+			parents.keys().map(|&id| (id, root(&parents, id))).collect();
+
+		let mut supersedes: Vec<_> = edges
+			.iter()
+			.filter(|e| e.kind == VerdictKind::Supersede)
+			.collect();
+		// The newest winner decides first. Verdicts on single pairs can contradict
+		// each other once their classes are joined, and the older one yields.
+		supersedes.sort_by_key(|e| {
+			(
+				Reverse(e.winner_rank.1),
+				Reverse(e.winner_fact_id),
+				e.loser_fact_id,
+			)
+		});
+		let mut retired = BTreeSet::new();
+		let mut beats = BTreeMap::<Uuid, Vec<Uuid>>::new();
+		for edge in supersedes {
+			let mut retire = |id: Uuid| {
+				if !edge.protected.contains(&id) {
+					retired.insert(id);
+				}
+			};
+			retire(edge.loser_fact_id);
+			let (winner, loser) = (class[&edge.winner_fact_id], class[&edge.loser_fact_id]);
+			let mut seen = BTreeSet::new();
+			let mut stack = vec![loser];
+			while let Some(next) = stack.pop() {
+				if seen.insert(next) {
+					stack.extend(beats.get(&next).into_iter().flatten());
+				}
+			}
+			if !seen.contains(&winner) {
+				beats.entry(winner).or_default().push(loser);
+				for (&id, _) in class.iter().filter(|(_, class)| **class == loser) {
+					retire(id);
+				}
+			}
+		}
+
+		let mut ranks = BTreeMap::new();
+		for edge in edges {
+			let rank = ranks.entry(edge.winner_fact_id).or_insert(edge.winner_rank);
+			*rank = edge.winner_rank.max(*rank);
+		}
+		// The highest ranked member that is still in force speaks for its class.
+		let mut best = BTreeMap::<Uuid, Uuid>::new();
+		for (&id, &class) in class.iter().filter(|(id, _)| !retired.contains(*id)) {
+			let best = best.entry(class).or_insert(id);
+			if (ranks.get(&id), id) > (ranks.get(best), *best) {
+				*best = id;
+			}
+		}
+		let mut support = BTreeMap::<Uuid, Sources>::new();
+		for edge in edges {
+			if let Some(&id) = best.get(&class[&edge.winner_fact_id]) {
+				support.entry(id).or_default().extend(&edge.support_sources);
+			}
+		}
+		let pinned: BTreeSet<Uuid> = edges.iter().flat_map(|e| &e.protected).copied().collect();
+		Self {
+			representatives: class
+				.into_iter()
+				.filter_map(|(id, class)| {
+					let speaker = if pinned.contains(&id) {
+						id
+					} else {
+						*best.get(&class)?
+					};
+					Some((id, speaker))
+				})
+				.collect(),
+			retired,
+			support,
+		}
+	}
+
+	/// Whether another fact replaced this one.
+	pub fn retires(&self, id: Option<Uuid>) -> bool {
+		id.is_some_and(|id| self.retired.contains(&id))
+	}
+
+	fn representative(&self, id: Uuid) -> Uuid {
+		self.representatives.get(&id).copied().unwrap_or(id)
+	}
 }
 
 /// A dated edit: the date, its text, and the sources of that text.
@@ -75,6 +239,8 @@ pub struct Signal {
 	/// Everything else that was written by hand. A confirmed section is taken
 	/// out with [`take_section`], so that it is written only once.
 	pub edits: Vec<Edit>,
+	pub supersessions: Vec<ActiveSupersession>,
+	pub counter_evidence: Vec<ActiveCounterEvidence>,
 }
 
 #[derive(Default, Debug)]
@@ -88,6 +254,13 @@ pub struct Page {
 	pub confirmed: BTreeMap<Uuid, String>,
 	pub contradiction: bool,
 	pub evidence: usize,
+	/// Evidence without the lineages that a model joined as duplicates. Only this
+	/// count may draft a Skill or Playbook Candidate.
+	pub exact_evidence: usize,
+	/// Nodes behind the facts on this page.
+	pub contributing_nodes: BTreeSet<String>,
+	pub procedure_like: bool,
+	pub multi_task_like: bool,
 }
 impl Page {
 	pub fn maturity(&self) -> KnowledgeMaturity {
@@ -112,37 +285,69 @@ impl Page {
 	}
 }
 
+/// Cases and Runs, each with its neighbors.
 #[derive(Default)]
-struct Claim {
-	lineage: BTreeMap<(bool, Uuid), Vec<(bool, Uuid)>>,
-	sources: Sources,
-	contradicted: bool,
-}
-impl Claim {
+struct Lineage(BTreeMap<(bool, Uuid), Vec<(bool, Uuid)>>);
+impl Lineage {
 	// A shared Run joins case lineages even when a derivative bridges two
 	// previously independent groups. Count components, not publications.
-	fn add(&mut self, f: Fact) {
-		let case = (false, f.case);
-		self.lineage.entry(case).or_default();
-		if let Some(run) = f.run {
-			self.lineage.entry(case).or_default().push((true, run));
-			self.lineage.entry((true, run)).or_default().push(case);
+	fn add(&mut self, case: Uuid, run: Option<Uuid>) {
+		let case = (false, case);
+		self.0.entry(case).or_default();
+		if let Some(run) = run {
+			self.0.entry(case).or_default().push((true, run));
+			self.0.entry((true, run)).or_default().push(case);
 		}
-		self.sources.extend(f.sources);
-		self.contradicted |= f.contradicted;
 	}
-	fn independent(&mut self) -> usize {
+	fn independent(mut self) -> usize {
 		let mut count = 0;
-		while let Some((_, mut stack)) = self.lineage.pop_first() {
+		while let Some((_, mut stack)) = self.0.pop_first() {
 			count += 1;
 			while let Some(key) = stack.pop() {
-				if let Some(neighbors) = self.lineage.remove(&key) {
+				if let Some(neighbors) = self.0.remove(&key) {
 					stack.extend(neighbors)
 				}
 			}
 		}
 		count
 	}
+}
+
+#[derive(Default)]
+struct Claim {
+	/// Every fact that supports the claim.
+	lineage: Lineage,
+	/// Only the facts that state it in the same words.
+	exact: Lineage,
+	sources: Sources,
+	contradicted: bool,
+	nodes: BTreeSet<String>,
+	procedure_like: bool,
+	multi_task_like: bool,
+}
+impl Claim {
+	fn add(&mut self, f: Fact, exact: bool) {
+		self.lineage.add(f.case, f.run);
+		if exact {
+			self.exact.add(f.case, f.run);
+		}
+		self.sources.extend(f.sources);
+		self.contradicted |= f.contradicted;
+		self.nodes.extend(f.nodes);
+		self.procedure_like |= f.procedure_like;
+		self.multi_task_like |= f.multi_task_like;
+	}
+}
+
+/// What one line brings to the page it is written on.
+#[derive(Default)]
+struct Weight {
+	contradiction: bool,
+	evidence: usize,
+	exact_evidence: usize,
+	nodes: BTreeSet<String>,
+	procedure_like: bool,
+	multi_task_like: bool,
 }
 
 fn opposes(a: &str, b: &str) -> bool {
@@ -276,19 +481,44 @@ pub fn take_section(edits: &mut Vec<Edit>, id: &str) -> Option<Edit> {
 impl Signal {
 	pub fn consolidate(self) -> Vec<Page> {
 		let page_budget = PAGE_BYTES;
-		let mut claims = BTreeMap::<String, Claim>::new();
-		for f in self.episodes {
-			let text = f.text.trim().to_owned();
-			if !text.is_empty() {
-				claims.entry(text).or_default().add(f);
+		let verdicts = Verdicts::new(&self.supersessions);
+		let mut representatives = BTreeMap::<Uuid, String>::new();
+		for f in &self.episodes {
+			if let Some(id) = f.id
+				&& verdicts.representative(id) == id
+			{
+				representatives.insert(id, f.text.trim().to_owned());
 			}
+		}
+		let mut claims = BTreeMap::<String, Claim>::new();
+		for mut f in self.episodes {
+			let mut text = f.text.trim().to_owned();
+			if text.is_empty() || verdicts.retires(f.id) {
+				continue;
+			}
+			let mut exact = true;
+			if let Some(id) = f.id {
+				let representative = verdicts.representative(id);
+				if representative != id {
+					// The topic of the representative holds the claim. A copy here
+					// would count the same statement twice.
+					let Some(wording) = representatives.get(&representative) else {
+						continue;
+					};
+					exact = *wording == text;
+					text.clone_from(wording);
+				}
+				if let Some(support) = verdicts.support.get(&representative) {
+					f.sources.extend(support);
+				}
+			}
+			claims.entry(text).or_default().add(f, exact);
 		}
 		let mut pages = vec![];
 		let mut append = |mut text: &str,
 		                  sources: &Sources,
 		                  confirmed: Option<(Uuid, &str)>,
-		                  contradiction: bool,
-		                  evidence: usize,
+		                  weight: &Weight,
 		                  edit: Option<(&str, &str, &Sources)>| {
 			while !text.is_empty() {
 				if pages
@@ -307,8 +537,12 @@ impl Signal {
 				if let Some((id, section)) = confirmed {
 					page.confirmed.insert(id, section.to_owned());
 				}
-				page.contradiction |= contradiction;
-				page.evidence = page.evidence.max(evidence);
+				page.contradiction |= weight.contradiction;
+				page.evidence = page.evidence.max(weight.evidence);
+				page.exact_evidence = page.exact_evidence.max(weight.exact_evidence);
+				page.contributing_nodes.extend(weight.nodes.iter().cloned());
+				page.procedure_like |= weight.procedure_like;
+				page.multi_task_like |= weight.multi_task_like;
 				text = &text[n..];
 			}
 		};
@@ -316,6 +550,7 @@ impl Signal {
 		// The confirmed ones come first, are never compressed, and come back
 		// when a rebuild lost the document that held them.
 		let mut written = Written::default();
+		let plain = Weight::default();
 		for d in &self.confirmed {
 			let mut host = conditions(&d.applicability);
 			let sources = &d.sources | &d.text_sources;
@@ -325,7 +560,7 @@ impl Signal {
 				.enumerate()
 			{
 				if host.len() + block.len() + 1 > page_budget {
-					append(&host, &sources, None, false, 0, None);
+					append(&host, &sources, None, &plain, None);
 					host.clear();
 				}
 				append(
@@ -333,17 +568,34 @@ impl Signal {
 					&sources,
 					// An overlong wording is addressed by its first section.
 					(i == 0).then_some((d.id, id.as_str())),
-					false,
-					0,
+					&plain,
 					Some((&d.confirmed_on, &block, &d.text_sources)),
 				);
 				host.clear();
 			}
+			// The confirmed wording stays. Only a person can withdraw it.
+			for item in (self.counter_evidence.iter()).filter(|c| c.amendment_id == d.id) {
+				append(
+					&format!(
+						"{COUNTER_EVIDENCE}, stage {}, reason {}, fact {}]\n",
+						item.stage,
+						item.reason_code.as_str(),
+						item.fact_id
+					),
+					&item.sources,
+					None,
+					&Weight {
+						contradiction: true,
+						..Weight::default()
+					},
+					None,
+				);
+			}
 		}
-		for (text, mut claim) in claims {
+		for (text, claim) in claims {
 			let contradicted =
 				claim.contradicted || self.confirmed.iter().any(|d| opposes(&d.wording, &text));
-			let count = claim.independent();
+			let count = claim.lineage.independent();
 			let label = if contradicted {
 				"Contradicted"
 			} else if count > 1 {
@@ -355,8 +607,14 @@ impl Signal {
 				&format!("- [{label}, {count} independent] {text}\n"),
 				&claim.sources,
 				None,
-				contradicted,
-				count,
+				&Weight {
+					contradiction: contradicted,
+					evidence: count,
+					exact_evidence: claim.exact.independent(),
+					nodes: claim.nodes,
+					procedure_like: claim.procedure_like,
+					multi_task_like: claim.multi_task_like,
+				},
 				None,
 			);
 		}
@@ -379,8 +637,7 @@ impl Signal {
 								&format!("{block}\n"),
 								&refs,
 								None,
-								false,
-								0,
+								&plain,
 								Some((&date, &block, &refs)),
 							);
 						}
@@ -402,8 +659,7 @@ impl Signal {
 					&format!("- [{date}] {line}\n"),
 					&refs,
 					None,
-					false,
-					0,
+					&plain,
 					Some((&date, &line, &refs)),
 				);
 			}
@@ -556,8 +812,8 @@ mod tests {
 				text: "retain receipts".into(),
 				case: Uuid::from_u128(case),
 				run: Some(Uuid::from_u128(run)),
-				contradicted: false,
 				sources: source(),
+				..Default::default()
 			});
 		}
 		let p = s.consolidate().pop().unwrap();
@@ -584,8 +840,8 @@ mod tests {
 			text: "release".into(),
 			case: Uuid::new_v4(),
 			run: None,
-			contradicted: false,
 			sources: source(),
+			..Default::default()
 		});
 		for i in 0..160 {
 			s.edits.push((
@@ -752,6 +1008,185 @@ mod tests {
 			twins[0].confirmed,
 			BTreeMap::from([(direction, "a".to_owned())])
 		);
+	}
+
+	fn fact(id: u128, text: &str) -> Fact {
+		Fact {
+			id: Some(Uuid::from_u128(id)),
+			text: text.into(),
+			case: Uuid::from_u128(id + 100),
+			sources: source(),
+			nodes: BTreeSet::from([format!("node-{id}")]),
+			..Default::default()
+		}
+	}
+	/// A verdict whose winner took effect in the order of its number.
+	fn verdict(winner: u128, loser: u128, kind: VerdictKind) -> ActiveSupersession {
+		ActiveSupersession {
+			winner_fact_id: Uuid::from_u128(winner),
+			loser_fact_id: Uuid::from_u128(loser),
+			kind,
+			winner_rank: (1, DateTime::from_timestamp(winner as i64, 0).unwrap()),
+			support_sources: Sources::new(),
+			protected: BTreeSet::new(),
+		}
+	}
+	#[test]
+	fn verdicts_retire_facts_and_join_duplicates_into_one_claim() {
+		let mut old = fact(1, "timeout is 30s");
+		old.procedure_like = true;
+		let (new, same) = (
+			fact(2, "timeout is 60s"),
+			fact(3, "set timeout to sixty seconds"),
+		);
+		let (old_refs, new_refs, same_refs) = (
+			old.sources.clone(),
+			new.sources.clone(),
+			same.sources.clone(),
+		);
+		let page = Signal {
+			episodes: vec![old, new, same],
+			supersessions: vec![
+				verdict(2, 1, VerdictKind::Supersede),
+				verdict(2, 3, VerdictKind::Duplicate),
+			],
+			..Default::default()
+		}
+		.consolidate()
+		.pop()
+		.unwrap();
+		assert_eq!(page.body, "- [Supported, 2 independent] timeout is 60s\n");
+		assert_eq!((page.evidence, page.exact_evidence), (2, 1));
+		assert_eq!(page.maturity(), KnowledgeMaturity::Pattern);
+		assert_eq!(
+			page.contributing_nodes,
+			BTreeSet::from(["node-2".to_owned(), "node-3".to_owned()])
+		);
+		assert!(!page.procedure_like);
+		assert_eq!(page.sources, &new_refs | &same_refs);
+		assert!(page.sources.is_disjoint(&old_refs));
+	}
+	#[test]
+	fn every_verdict_on_one_class_counts_whichever_pairs_were_compared() {
+		use VerdictKind::{Duplicate, Supersede};
+		let body = |ids: &[u128], supersessions: Vec<ActiveSupersession>| {
+			let pages = Signal {
+				episodes: ids.iter().map(|&id| fact(id, &format!("f{id}"))).collect(),
+				supersessions,
+				..Default::default()
+			}
+			.consolidate();
+			pages.into_iter().map(|p| p.body).collect::<String>()
+		};
+		// One fact lost to two others. All three are one claim.
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![verdict(2, 1, Duplicate), verdict(3, 1, Duplicate)]
+			),
+			"- [Supported, 3 independent] f3\n"
+		);
+		// Superseding one member retires every member of its class.
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![verdict(2, 1, Duplicate), verdict(3, 1, Supersede)]
+			),
+			"- [Recorded, 1 independent] f3\n"
+		);
+		// Inside a class only the loser goes.
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![
+					verdict(2, 1, Duplicate),
+					verdict(3, 2, Duplicate),
+					verdict(3, 1, Supersede),
+				]
+			),
+			"- [Supported, 2 independent] f3\n"
+		);
+		// Joined classes contradict each other. The newest verdict wins, and the
+		// statement does not vanish with both classes.
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![
+					verdict(2, 1, Supersede),
+					verdict(3, 1, Duplicate),
+					verdict(3, 2, Supersede),
+				]
+			),
+			"- [Recorded, 1 independent] f3\n"
+		);
+		// The representative is in another topic, which holds the claim.
+		assert_eq!(body(&[1], vec![verdict(2, 1, Duplicate)]), "");
+		// A person undid the verdict against 1 and pinned it. A verdict against its
+		// duplicate retires only the duplicate, and 1 speaks for the class again.
+		let mut against_duplicate = verdict(3, 2, Supersede);
+		against_duplicate.protected = BTreeSet::from([Uuid::from_u128(1)]);
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![verdict(2, 1, Duplicate), against_duplicate]
+			),
+			"- [Recorded, 1 independent] f1\n- [Recorded, 1 independent] f3\n"
+		);
+		// The verdict of 3 against 2 was undone. 2 keeps its own wording, although
+		// 1 still joins it to the class of 3, and also when 3 is in another topic.
+		let undone = || {
+			[(3, 1), (2, 1)]
+				.map(|(winner, loser)| {
+					let mut verdict = verdict(winner, loser, Duplicate);
+					verdict.protected = BTreeSet::from([Uuid::from_u128(2)]);
+					verdict
+				})
+				.to_vec()
+		};
+		assert_eq!(
+			body(&[1, 2, 3], undone()),
+			"- [Recorded, 1 independent] f2\n- [Supported, 2 independent] f3\n"
+		);
+		assert_eq!(body(&[1, 2], undone()), "- [Recorded, 1 independent] f2\n");
+	}
+	#[test]
+	fn counter_evidence_follows_the_confirmed_wording_and_keeps_it() {
+		let (amendment_id, refs) = (Uuid::from_u128(7), source());
+		let page = Signal {
+			confirmed: vec![Direction {
+				id: amendment_id,
+				section: "rule".into(),
+				confirmed_on: "2026-12-19".into(),
+				wording: "Sign off".into(),
+				applicability: "production".into(),
+				sources: source(),
+				text_sources: source(),
+			}],
+			counter_evidence: vec![ActiveCounterEvidence {
+				amendment_id,
+				fact_id: Uuid::from_u128(1),
+				reason_code: ReasonCode::VerifiedConflict,
+				stage: 2,
+				confidence_millionths: 900_000,
+				sources: refs.clone(),
+			}],
+			..Default::default()
+		}
+		.consolidate()
+		.pop()
+		.unwrap();
+		assert_eq!(
+			page.body,
+			format!(
+				"[Verified] Applies when: production\n{}\n- [Contradicted counter-evidence, stage \
+				 2, reason verified_conflict, fact {}]\n",
+				block("rule", "Sign off"),
+				Uuid::from_u128(1)
+			)
+		);
+		assert!(page.contradiction);
+		assert_eq!(page.verification(), Verification::Verified);
+		assert!(page.sources.is_superset(&refs));
 	}
 
 	#[test]

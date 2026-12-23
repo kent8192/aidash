@@ -699,7 +699,7 @@ export function EntityForm({
                     ...(s("reference_embedding")
                       ? { reference_embedding: ref(s("reference_embedding")) }
                       : {}),
-                    // Omitted lets registration turn caching on where it works.
+                    // Omitted follows the Run's model; only "off" is written.
                     ...(s("prompt_cache")
                       ? { prompt_cache: s("prompt_cache") }
                       : {}),
@@ -894,8 +894,8 @@ export function EntityForm({
             </Field>
             <Field label={t("agentPromptCache")}>
               <NativeSelect name="prompt_cache" defaultValue="">
-                <option value="">{t("promptCacheDefault")}</option>
-                <option value="off">{t("promptCacheOff")}</option>
+                <option value="">{t("agentPromptCacheDefault")}</option>
+                <option value="off">{t("agentPromptCacheOff")}</option>
               </NativeSelect>
             </Field>
             <Hint>{t("agentPromptCacheHelp")}</Hint>

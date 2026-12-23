@@ -26,6 +26,8 @@ use tokio::{
 
 /// The most stdout one chunk of `exec_output` carries.
 const CHUNK: usize = 64 << 10;
+/// The unknown outcome of an exec that used up its own deadline.
+pub const DEADLINE: &str = "exec deadline elapsed";
 
 pub struct Exec {
 	pub pod: String,
@@ -194,7 +196,7 @@ impl Pods {
 		let outcome = match result {
 			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
 			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
-			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
+			Err(_) => Outcome::Unknown(DEADLINE.into()),
 		};
 		Execution {
 			stdout,
@@ -463,7 +465,7 @@ impl KubeTransport for Pods {
 		let outcome = match result {
 			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
 			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
-			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
+			Err(_) => Outcome::Unknown(DEADLINE.into()),
 		};
 		Execution {
 			stdout,
