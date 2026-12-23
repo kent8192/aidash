@@ -162,7 +162,11 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.connection_waiting")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::ConnectionWaiting,
+			)
 			.await?;
 		Ok(None)
 	}
@@ -211,12 +215,18 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.connection_waiting")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::ConnectionWaiting,
+			)
 			.await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn connection_answer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		waiting: &mut WaitingState,
 		request: Uuid,
@@ -244,12 +254,12 @@ impl Executor<'_> {
 				})
 			}) {
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
 			let pinned = self
 				.environment
-				.reconnect_plugin_tools(run, &pending.resource)
+				.reconnect_plugin_tools(outside, run, &pending.resource)
 				.await;
 			let resumed = visibility.resume().await;
 			if let Some(guard) = guard {
@@ -309,7 +319,6 @@ impl Executor<'_> {
 			});
 		}
 		run.recovery.connection_wait = None;
-		run.error = None;
 		Ok(true)
 	}
 }

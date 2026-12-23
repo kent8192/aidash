@@ -18,9 +18,8 @@ fn fixture() -> (RunMetadata, ExecutionGrant, ExecutionPrincipal) {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	let grant = ExecutionGrant {

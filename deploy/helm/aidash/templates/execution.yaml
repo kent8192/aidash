@@ -131,13 +131,12 @@ spec:
         - name: installer
           image: {{ $e.installer.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/gvisor_installer.py]
+          command: [/opt/aidash/aidash-node-guard, gvisor-installer, install]
           securityContext: { privileged: true }
           env:
             - name: CLUSTER_NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
             - { name: AIDASH_GVISOR_VERSION, value: {{ $e.gvisor.version | quote }} }
-            - { name: AIDASH_GVISOR_SHA, value: {{ $e.gvisor.sha256 | quote }} }
             - { name: AIDASH_GVISOR_LABEL, value: {{ $e.gvisor.label | quote }} }
             - { name: AIDASH_GVISOR_INSTALLED_LABEL, value: {{ $e.gvisor.installedLabel | quote }} }
             - { name: AIDASH_RUNSC_ROOT, value: {{ $e.paths.runscRoot | quote }} }
@@ -171,7 +170,7 @@ spec:
         - name: guard
           image: {{ $e.guard.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/node_guard.py, watch]
+          command: [/opt/aidash/aidash-node-guard, watch]
           securityContext: { privileged: true }
           env:
             - { name: AIDASH_SANDBOX_NAMESPACE, value: {{ $sandbox | quote }} }
@@ -182,30 +181,14 @@ spec:
             - { name: AIDASH_NODE_CACHE, value: {{ $nodeCache | quote }} }
             - { name: AIDASH_NODE_CACHE_BYTES, value: {{ int64 $e.pods.nodeCacheBytes | quote }} }
             - { name: AIDASH_GUARD_STATE, value: {{ $guardState | quote }} }
-            {{- if not $e.paths.guardState }}
-            - { name: AIDASH_GUARD_LEGACY_STATE, value: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: AIDASH_SENTRY_BINARIES, value: {{ toJson $sentries | quote }} }
           readinessProbe:
             exec:
-              command:
-                - python3
-                - -c
-                - |
-                  import fcntl
-                  f = open('{{ $guardState }}/watch.lock', 'a')
-                  try:
-                      fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                  except BlockingIOError:
-                      exit(0)
-                  exit(1)
+              command: [/opt/aidash/aidash-node-guard, ready]
             periodSeconds: 5
           volumeMounts:
             - { name: node-cache, mountPath: {{ $nodeCache }} }
             - { name: state, mountPath: {{ $guardState }} }
-            {{- if not $e.paths.guardState }}
-            - { name: legacy-state, mountPath: /var/lib/aidash-node-guard-legacy }
-            {{- end }}
             - { name: containerd-run, mountPath: /run/containerd }
             - { name: runsc-root, mountPath: {{ $e.paths.runscRoot }} }
             {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
@@ -218,9 +201,6 @@ spec:
       volumes:
         - { name: node-cache, hostPath: { path: {{ $nodeCache }}, type: DirectoryOrCreate } }
         - { name: state, hostPath: { path: {{ $guardState }}, type: DirectoryOrCreate } }
-        {{- if not $e.paths.guardState }}
-        - { name: legacy-state, hostPath: { path: /var/lib/aidash-node-guard, type: DirectoryOrCreate } }
-        {{- end }}
         - { name: containerd-run, hostPath: { path: /run/containerd, type: Directory } }
         - { name: runsc-root, hostPath: { path: {{ $e.paths.runscRoot }}, type: DirectoryOrCreate } }
         {{- if ne $e.paths.cgroupRoot "/sys/fs/cgroup" }}
@@ -256,7 +236,7 @@ rules:
     verbs: [patch]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
@@ -281,7 +261,7 @@ rules:
     verbs: [get, list]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
 {{- if $e.pods.storageClassName }}
 ---
 # The Runner reads the storage the cluster can still provision for Task
@@ -311,6 +291,33 @@ roleRef:
   kind: ClusterRole
   name: {{ $cluster }}-storage-capacity
 {{- end }}
+{{- with $e.runner.externalAgentJobs }}
+{{- if and .enabled (ne (.snapshotStrategy | default "serialized") "serialized") }}
+---
+# A copied profile holds credentials. The Runner makes one only on a storage
+# class that deletes the volume with its claim, so it must read the class.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $cluster }}-external-agent-storage
+rules:
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses]
+    resourceNames: [{{ required "execution.runner.externalAgentJobs.storageClassName is required" .storageClassName | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $cluster }}-external-agent-storage
+subjects:
+  - { kind: ServiceAccount, name: {{ $name }}-runner, namespace: {{ $.Release.Namespace | quote }} }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $cluster }}-external-agent-storage
+{{- end }}
+{{- end }}
 {{- range $binding := list (dict "namespace" $sandbox "role" "sandbox") (dict "namespace" $trusted "role" "guard") }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -336,9 +343,11 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get]
+  # The Runner watches nodes to report a deleted or rebooted node (#1731);
+  # Task Pods and claims are already watched through the sandbox Role.
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [get, list]
+    verbs: [get, list, watch]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -369,7 +378,7 @@ metadata:
   name: {{ $name }}-profile
 data:
   profile.json: |-
-    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "python3" "-I" "/opt/aidash/node_guard.py")) }}
+    {{- $runner := dict "journal" "/var/lib/aidash/journal" "namespace" $sandbox "image" $image "runtime_class" $runtime "kubectl" "/usr/local/bin/kubectl" "listen_host" "0.0.0.0" "listen_port" 8949 "node_selector" $selector "tolerations" $tolerations "node_guard" (dict "namespace" $trusted "selector" (printf "aidash.run/guard=%s" .Release.Name) "container" "guard" "command" (list "/opt/aidash/aidash-node-guard")) }}
     {{- if hasKey $e.runner "uncertainRetentionSeconds" }}{{- $_ := set $runner "uncertain_retention_seconds" $e.runner.uncertainRetentionSeconds }}{{- end }}
     {{- with $e.runner.externalAgentJobs }}
     {{- if .enabled }}
@@ -409,6 +418,11 @@ data:
       {{- $extraGateways = append $extraGateways (dict "ip" $group.clusterIP "port" $groupPort "origin" (printf "http://%s:%d" $group.clusterIP $groupPort)) }}
     {{- end }}
     {{- $_ := set $acp "extra_gateways" $extraGateways }}
+    {{- end }}
+    {{- if ne (.snapshotStrategy | default "serialized") "serialized" }}
+    {{- $_ := set $acp "snapshot_strategy" .snapshotStrategy }}
+    {{- $_ := set $acp "snapshot_harnesses" .snapshotHarnesses }}
+    {{- $_ := set $acp "snapshot_wait_seconds" (int .snapshotWaitSeconds) }}
     {{- end }}
     {{- $_ := set $runner "external_agent_jobs" $acp }}
     {{- end }}
@@ -478,7 +492,7 @@ spec:
           image: {{ $e.runner.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
           command: {{ include "aidash.enrolCommand" (dict "root" $ "role" "runner") }}
-          args: [python3, -I, /opt/aidash/control.py]
+          args: [/opt/aidash/aidash-runner]
           env:
             - { name: AIDASH_CAPABILITY_PROFILE, value: /etc/aidash/profile.json }
             {{- if $e.pods.enabled }}

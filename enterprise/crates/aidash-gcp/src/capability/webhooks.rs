@@ -76,6 +76,10 @@ fn unavailable() -> Error {
 
 #[async_trait::async_trait]
 impl ManagedWebhookSecrets for WebhookSecrets {
+	fn resource(&self, trigger: Uuid) -> String {
+		self.store.webhook_resource(trigger)
+	}
+
 	async fn add_version(
 		&self,
 		tenant: &str,
@@ -91,6 +95,13 @@ impl ManagedWebhookSecrets for WebhookSecrets {
 		let resource = self.store.webhook_resource(trigger);
 		self.store
 			.disable(tenant, &format!("{resource}/versions/{version}"))
+			.await
+	}
+
+	async fn destroy(&self, tenant: &str, trigger: Uuid, version: &str) -> Result<()> {
+		let resource = self.store.webhook_resource(trigger);
+		self.store
+			.destroy(tenant, &format!("{resource}/versions/{version}"))
 			.await
 	}
 

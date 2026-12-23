@@ -24,7 +24,12 @@ pub async fn create(
 	#[inject] actor: Actor,
 	Json(input): Json<CreateDraft>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.create(actor, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.create(outside, actor, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -37,7 +42,12 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Query(page): Query<DraftPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, page).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, page).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -50,7 +60,12 @@ pub async fn get(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.get(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -64,7 +79,12 @@ pub async fn save(
 	Path(id): Path<Uuid>,
 	Json(input): Json<SaveDraft>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.save(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.save(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -78,7 +98,12 @@ pub async fn duplicate(
 	Path(id): Path<Uuid>,
 	Json(input): Json<RevisionInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.duplicate(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.duplicate(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -92,7 +117,12 @@ pub async fn share(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ShareInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.share(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.share(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -105,7 +135,12 @@ pub async fn shares(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.shares(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.shares(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -119,7 +154,12 @@ pub async fn transfer(
 	Path(id): Path<Uuid>,
 	Json(input): Json<TransferInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.transfer(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.transfer(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -133,7 +173,12 @@ pub async fn archive(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ArchiveInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.archive(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.archive(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -147,7 +192,12 @@ pub async fn validate(
 	Path(id): Path<Uuid>,
 	Json(input): Json<RevisionInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.validate(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.validate(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -160,7 +210,12 @@ pub async fn versions(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.versions(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.versions(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -174,5 +229,10 @@ pub async fn register(
 	Path(id): Path<Uuid>,
 	Json(input): Json<RevisionInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.register(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.register(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }

@@ -39,7 +39,7 @@ pub struct Job {
 	pub profile: Option<ProfilePin>,
 	pub tool_references: std::collections::BTreeMap<String, EntityRef>,
 	pub limits: TestLimits,
-	pub context_window: usize,
+
 	pub model_provider: std::sync::Arc<dyn ModelProvider>,
 	pub request: ModelRequest,
 	pub initial_conversation: Vec<Value>,
@@ -59,13 +59,18 @@ pub struct SessionExposure {
 	pub state: ExposureState,
 }
 
-pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
+pub async fn simulate(
+	outside: &mut crate::OutsideTx,
+	execution: &Execution,
+	session_id: Uuid,
+	job: &Job,
+) -> Result<TestOutcome> {
 	let Job {
 		input,
 		profile,
 		tool_references,
 		limits,
-		context_window,
+
 		model_provider,
 		..
 	} = job;
@@ -89,54 +94,62 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			status = "stopped";
 			break;
 		}
-		let mut authority = execution.repository.begin_execution().await?;
-		authority.lock_identity().await?;
-		let current_draft = authority.draft(job.pinned_draft.id, false).await?;
-		authority
-			.authorize_draft(&current_draft, "agent_draft.test", true)
-			.await?;
-		if current_draft.archived || current_draft.revision != job.pinned_draft.revision {
-			return Err(Error::Conflict(
-				"draft revision changed during session".into(),
-			));
-		}
-		let entry = authority.validate_content(&job.pinned_draft).await?;
-		let snapshot = authority
-			.bindings(&job.pinned_draft, &entry)
-			.await?
-			.for_workbench_test();
-		let saved = admitted_session.scenario["binding_snapshot"].clone();
-		if saved != serde_json::to_value(&snapshot)? {
-			return Err(Error::Conflict(
-				"admitted test Binding graph changed".into(),
-			));
-		}
-		if let Some(pin) = profile {
-			let current = authority.profile(&pin.tenant, &pin.id).await?;
-			if !current.enabled
-				|| current.revision != pin.revision
-				|| current.rules != serde_json::to_value(&pin.rules)?
-			{
-				return Err(Error::Conflict(
-					"test profile changed during session".into(),
-				));
-			}
-		}
-		authority.commit().await?;
+		let admitted_saved = admitted_session.scenario["binding_snapshot"].clone();
+		let snapshot = crate::ports::registry::workbench::sandbox::execution::with_execution(
+			execution.repository.as_ref(),
+			outside,
+			|authority, _within| {
+				Box::pin(async move {
+					authority.lock_identity().await?;
+					let current_draft = authority.draft(job.pinned_draft.id, false).await?;
+					authority
+						.authorize_draft(&current_draft, "agent_draft.test", true)
+						.await?;
+					if current_draft.archived || current_draft.revision != job.pinned_draft.revision
+					{
+						return Err(Error::Conflict(
+							"draft revision changed during session".into(),
+						));
+					}
+					let entry = authority.validate_content(&job.pinned_draft).await?;
+					let snapshot = authority
+						.bindings(&job.pinned_draft, &entry)
+						.await?
+						.for_workbench_test();
+					if admitted_saved != serde_json::to_value(&snapshot)? {
+						return Err(Error::Conflict(
+							"admitted test Binding graph changed".into(),
+						));
+					}
+					if let Some(pin) = profile {
+						let current = authority.profile(&pin.tenant, &pin.id).await?;
+						if !current.enabled
+							|| current.revision != pin.revision
+							|| current.rules != serde_json::to_value(&pin.rules)?
+						{
+							return Err(Error::Conflict(
+								"test profile changed during session".into(),
+							));
+						}
+					}
+					Ok(snapshot)
+				})
+			},
+		)
+		.await?;
 		let discoverable = match &exposure {
 			Some(_) => deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?,
 			None => None,
 		};
-		if request
-			.fit_output(*context_window, job.request.max_output_tokens as usize)
-			.is_err() || exceeds_limits(&request, limits, *context_window, 0)
-		{
-			error = Some("test context exceeds configured input or model window limit".into());
+		if exceeds_limits(&request, limits, 0) {
+			error = Some("test context exceeds configured input limit".into());
 			break;
 		}
 		// A test still fails on tool-call arguments that did not parse, as before #1193.
 		let response = crate::model_calls::require_parsed_arguments(
-			model_provider.infer(request.clone(), &NoProgress).await?,
+			model_provider
+				.infer(outside, request.clone(), &NoProgress)
+				.await?,
 		)?;
 		input_tokens = input_tokens.saturating_add(response.input_tokens);
 		output_tokens = output_tokens.saturating_add(response.output_tokens);
@@ -184,7 +197,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						let mut next_data = data.clone();
 						next_data["conversation"] = json!(retained);
 						next.context = ModelContext::native_data(&next_data);
-						!exceeds_limits(&next, limits, *context_window, reserve)
+						!exceeds_limits(&next, limits, reserve)
 					};
 					discoverable.evaluate(binding, &call, &mut session.state, step, &fits)?
 				}
@@ -201,8 +214,13 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 					// meet a database error. Keep the model's tool-call message and
 					// its usage durable first, so settling does not lose them.
 					execution.repository.progress(session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
-					super::approval::ask(execution.repository.as_ref(), session_id, approval)
-						.await?
+					super::approval::ask(
+						execution.repository.as_ref(),
+						outside,
+						session_id,
+						approval,
+					)
+					.await?
 				}
 				Ok(None) => true,
 				Err(_) => false,
@@ -215,7 +233,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 				// Nothing is retained: the next request could not carry it.
 				missing = true;
 				let reason = format!(
-					"test context has no room for the {} result within the configured input or model window limit",
+					"test context has no room for the {} result within the configured input limit",
 					call.name
 				);
 				error = Some(reason.clone());
@@ -234,6 +252,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						transport: execution.transport.as_ref(),
 						approval: approval.as_ref().ok().and_then(Option::as_ref),
 					},
+					outside,
 					session_id,
 					profile.as_ref().expect("real rule requires profile"),
 					rule,
@@ -399,19 +418,10 @@ fn pinned_plugin_tool(pinned: &PluginTools, alias: &str) -> bool {
 
 /// Whether `request`, grown by `reserve` bytes, exceeds the session's input,
 /// model window or total token limits.
-fn exceeds_limits(
-	request: &ModelRequest,
-	limits: &TestLimits,
-	context_window: usize,
-	reserve: usize,
-) -> bool {
-	let estimated = request
-		.estimated_total_tokens()
-		.saturating_sub(request.max_output_tokens as usize)
-		.saturating_add(reserve);
+fn exceeds_limits(request: &ModelRequest, limits: &TestLimits, reserve: usize) -> bool {
 	request.model_input_body().map_or(true, |body| {
 		body.to_string().len().saturating_add(reserve) > limits.max_input_bytes as usize
-	}) || estimated >= context_window
+	})
 }
 
 /// A runtime deadline is classified from durable evidence, never inferred as a safe retry.

@@ -402,7 +402,11 @@ impl<'a> StreamAssembler<'a> {
 			self.assembled += size;
 			self.annotations.extend(annotations.iter().cloned());
 		}
-		let reason = choice.get("finish_reason").and_then(Value::as_str);
+		let reason = if choice["native_finish_reason"] == "model_context_window_exceeded" {
+			Some("model_context_window_exceeded")
+		} else {
+			choice.get("finish_reason").and_then(Value::as_str)
+		};
 		if let Some(finish_reason) = &self.finish_reason {
 			// A completed choice takes no further output, like a whole completion.
 			let delta = choice.get("delta");
@@ -416,18 +420,24 @@ impl<'a> StreamAssembler<'a> {
 						_ => true,
 					})
 			});
-			// OpenRouter repeats the terminal reason on its usage chunk and
-			// documents that second appearance as accounting, not a new
-			// terminal event. Accept it only while it repeats the same reason
-			// and carries no output; `native_finish_reason` and every other
-			// field of that chunk are ignored.
-			let repeats = reason.is_none_or(|reason| reason == finish_reason);
+			// OpenRouter may repeat "length" on its usage chunk and supply
+			// the more specific native reason on either chunk. Keep both
+			// the strongest stop reason and the terminal usage.
+			let repeats = reason.is_none_or(|reason| reason == finish_reason)
+				|| matches!(
+					(finish_reason.as_str(), reason),
+					("length", Some("model_context_window_exceeded"))
+						| ("model_context_window_exceeded", Some("length"))
+				);
 			if !repeats || output {
 				return Err(Error::upstream(
 					Service::ModelProvider,
 					"read provider stream",
 					"provider stream continued after its finish reason",
 				));
+			}
+			if reason == Some("model_context_window_exceeded") {
+				self.finish_reason = reason.map(str::to_owned);
 			}
 			return Ok(());
 		}

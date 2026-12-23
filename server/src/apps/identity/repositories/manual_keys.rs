@@ -1,13 +1,16 @@
 //! Crypto-only administration of an existing receiving record. The service
 //! retains current policy and catalog ownership locks before entering here.
 use super::super::serializers::manual_keys::{KeyChange, ReceivingKeyStatus};
-use crate::{Error, Result};
+use crate::{
+	Error, Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+};
 use aidash_application::ports::federation::inbound::ReceivingKeyOwner;
 use aidash_domain::nodes::keys::TrustedDeploymentKeys;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 fn selector(owner: &ReceivingKeyOwner) -> (&'static str, Condition) {
@@ -37,14 +40,26 @@ pub(crate) async fn control(
 		.columns(["source_keys", "keys_revision", "revision", "enabled"].map(Alias::new))
 		.from(Alias::new(table))
 		.cond_where(condition.clone());
-	if change.is_some() {
-		query.lock(LockType::Update);
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
+	let row = if change.is_some() {
+		let ReceivingKeyOwner::Registration {
+			node, source_node, ..
+		} = owner;
+		lock_order::query_optional(
+			tx,
+			LockResource::NodeRegistrations,
+			vec![LockKey::Text(format!("{node}:{source_node}"))],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
 		.await?
-		.ok_or_else(|| Error::NotFound("receiving record not found".into()))?;
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	}
+	.ok_or_else(|| Error::NotFound("receiving record not found".into()))?;
 	let row = QueryRow::from_backend_row(row).data;
 	let encoded: Option<String> = serde_json::from_value(row["source_keys"].clone())?;
 	let mut keys: TrustedDeploymentKeys = serde_json::from_str(&encoded.ok_or_else(|| {

@@ -1,6 +1,7 @@
 //! The Thread row locks of admission, deletion and writes (#1008).
 use crate::native_database::{DatabaseFixture, database};
 use aidash_server::{apps::workspaces::models::Thread, domain::NewTask, store::Store};
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use std::time::Duration;
@@ -96,11 +97,25 @@ async fn a_write_waiting_for_a_deletion_is_refused_when_it_commits(
 	Thread::lock_for_deletion(&mut *deletion, thread.id)
 		.await
 		.unwrap();
-	aidash_server::database::native::query(&format!(
-		"UPDATE threads SET deleted_at = CURRENT_TIMESTAMP WHERE id = '{}'",
-		thread.id
-	))
-	.execute(&mut *deletion)
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *deletion,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			thread.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("deleted_at"),
+					reinhardt::query::Expr::current_timestamp(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(thread.id)),
+				);
+		},
+	)
 	.await
 	.unwrap();
 	// Act: the write starts, waits for the deletion, which then commits.

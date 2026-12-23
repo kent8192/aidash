@@ -61,7 +61,15 @@ jobs:
       - name: Test the static checks
         if: steps.scope.outputs.mode == 'full'
         run: python3 -m unittest scripts/test_static_checks.py
-      - name: Check migrations, crate boundaries and file rules without a build or database
+      - name: Verify the offline Native cache protocol
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
+      - name: Check the transaction trial decisions and Work Queue fixture
+        if: steps.scope.outputs.mode == 'full'
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
+          python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
+      - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all
   gcp-infrastructure:
@@ -189,6 +197,51 @@ jobs:
           path: |
             web/test-results/
           if-no-files-found: ignore
+  runner-rust:
+    name: Runner Rust workspace
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path runner/Cargo.toml --locked
+      - name: Verify Runner and Guard CLI and workload mTLS
+        run: |
+          target=$(cargo metadata --manifest-path runner/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          python3 scripts/test-capability-controller.py --bin-dir "$target/debug"
+      - run: cargo clippy --manifest-path runner/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Check Pod helper on both Linux architectures
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo check --manifest-path runner/Cargo.toml --locked -p aidash-pod-helper \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+      - run: python3 -m unittest scripts/test_check_control_image.py
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The repository-root recipe, its TARGETARCH mapping and the bundled
+      # gVisor archive together, per architecture; no cluster is involved.
+      - name: Build the control image for both architectures and check its contents
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --target control -f runner/control.Dockerfile \
+              --output "type=local,dest=$RUNNER_TEMP/control-$arch" .
+          done
+          python3 scripts/check-control-image.py \
+            "amd64=$RUNNER_TEMP/control-amd64" "arm64=$RUNNER_TEMP/control-arm64"
+      - name: Start the Runner and node guard inside the image
+        run: |
+          docker buildx build --platform linux/amd64 --target control -f runner/control.Dockerfile \
+            --load -t aidash-control:ci .
+          for name in aidash-runner aidash-node-guard; do
+            docker run --rm --entrypoint "/opt/aidash/$name" aidash-control:ci --version
+            docker run --rm --entrypoint "/opt/aidash/$name" aidash-control:ci --capabilities \
+              | jq -e '.protocol_version and (.capabilities | length > 0)'
+          done
   isolated-runner:
     name: Isolated Runner integration tests
     needs: scope
@@ -225,6 +278,8 @@ jobs:
           scripts/build-test-postgres.sh
           export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/attachment-copy-profile.json"
           jq -n --arg storage "$RUNNER_TEMP/attachment-copy-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
+          export AIDASH_WORKER_SPOOL_DIR="$RUNNER_TEMP/attachment-copy-spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
+          mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           for attempt in {1..20}; do
             echo "Concurrent attachment copies, pass $attempt"
             cargo test --locked --test execution_authorization subnode_end_waits_for_a_call_in_progress -- --test-threads=4
@@ -236,15 +291,8 @@ jobs:
         if: failure()
         run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runner,runtime,recovery}.log || true
   rust-tests:
-    name: Rust tests (${{ matrix.partition }}, ${{ matrix.shard }}/2)
     needs: scope
     if: needs.scope.outputs.mode == 'full'
-    runs-on: ubuntu-latest
-    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
-    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
-    # with every reported case passing, after #1789 serialized the two-node
-    # conducted_scenarios fixtures. Allow both the same budget.
-    timeout-minutes: ${{ (matrix.partition == 'identity' || matrix.partition == 'collaboration') && 270 || 180 }}
     strategy:
       fail-fast: false
       matrix:
@@ -259,52 +307,9 @@ jobs:
             federation,
             knowledge-marketplace,
           ]
-        shard: [1, 2]
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Free runner disk for instrumented builds and test databases
-        run: scripts/free-ci-runner-disk.sh
-      - name: Install the native gRPC build prerequisite
-        run: scripts/install-ci-protoc.sh
-      - run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-        with:
-          shared-key: rust-coverage
-          key: ${{ matrix.partition }}-${{ matrix.shard }}
-          workspaces: ". -> target/llvm-cov"
-      - name: Install coverage tool
-        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
-      - name: Verify cross-crate coverage collection
-        if: matrix.partition == 'foundation' && matrix.shard == 1
-        run: python3 scripts/test_rust_test_partitions.py
-      - name: Test the selected partition with disposable services and collect LCOV
-        env:
-          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/measure-server-rustc.sh
-          SERVER_RSS_LOG: ${{ runner.temp }}/server-rss.log
-        run: |
-          # Stream high-water marks even if the VM dies before GNU time exits.
-          (
-            while sleep 15; do
-              for pid in $(pgrep -f '^([^ ]*/)?rustc --crate-name aidash_server ' || true); do
-                awk -v pid="$pid" '/^VmHWM:/ {print "aidash_server pid=" pid " peak RSS KiB=" $2}' "/proc/$pid/status" || true
-              done
-            done
-          ) &
-          monitor=$!
-          trap 'kill "$monitor" || true; if test -f "$SERVER_RSS_LOG"; then cat "$SERVER_RSS_LOG"; fi' EXIT
-          scripts/test-rust.sh --coverage --partition '${{ matrix.partition }}' --shard '${{ matrix.shard }}'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rust-coverage-${{ matrix.partition }}-${{ matrix.shard }}
-          path: coverage/rust-${{ matrix.partition }}-${{ matrix.shard }}.lcov
-          if-no-files-found: error
+    uses: ./.github/workflows/rust-partition.yml
+    with:
+      partition: ${{ matrix.partition }}
   rust-coverage:
     name: Rust coverage upload
     needs: [scope, rust-tests]
@@ -380,6 +385,8 @@ jobs:
           profile=$(mktemp -d)
           printf '{"admission":true,"storage":"%s/storage","outbound_origins":["https://example.com"]}' "$profile" > "$profile/profile.json"
           export AIDASH_CAPABILITY_PROFILE="$profile/profile.json"
+          export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
+          mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=2 RUST_MIN_STACK=8388608
           cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
@@ -595,7 +602,11 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_local_k8s_credentials.py
       - run: python3 -m unittest discover -s scripts -p test_ci_success_aggregate.py
       - run: python3 -m unittest discover -s scripts -p test_develop_red.py
+      - run: python3 -m unittest discover -s scripts -p test_measure_server_rustc.py
       - run: python3 -m unittest discover -s scripts -p test_e2e_coverage_gate.py
+      # kind rig storage that survives an engine restart, and its preflight (#1832).
+      - run: python3 -m unittest discover -s scripts -p test_kind_scratch_volumes.py
+      - run: python3 -m unittest discover -s scripts -p test_check_rig_scratch_storage.py
       # Fixed-task evaluator (#122): deterministic corpus, oracles and guard rails; no Docker or credentials.
       - run: python3 -m unittest discover -s scripts -p test_fixed_task_evaluation.py
       # Matched projection campaign import, statistical gates and shared limits (#181).
@@ -613,7 +624,27 @@ jobs:
           scripts/configure-ci-apt.sh
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
+      - name: Build guest binaries for Runner integration tests
+        run: |
+          cargo build --manifest-path runner/Cargo.toml --locked -p aidash-sandbox-tools -p aidash-pod-helper
+          cargo build --manifest-path crates/aidash-integrations/acp/Cargo.toml --locked --features process --bin aidash-acp
       - run: python3 -m pytest -q runner
+      - name: Publish staged files across separate tmpfs mounts
+        run: |
+          cleanup() {
+            for dir in /scratch-system/scratch /scratch-system; do
+              if mountpoint -q "$dir"; then sudo umount "$dir"; fi
+            done
+            sudo rmdir /scratch-system/scratch /scratch-system 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo mkdir -p /scratch-system
+          sudo mount -t tmpfs -o size=8m,mode=1777 tmpfs /scratch-system
+          sudo mkdir -p /scratch-system/scratch
+          sudo mount -t tmpfs -o size=1m,mode=1777 tmpfs /scratch-system/scratch
+          AIDASH_POD_UID=pod AIDASH_PROCESS_LIMIT=128 \
+            AIDASH_POD_HELPER="$PWD/runner/target/debug/aidash-pod-helper" \
+            python3 -I runner/crates/aidash-pod-helper/tests/test_exdev.py
       - name: Build and exercise the External Agent OAuth sign-in worker
         run: |
           docker build -f runner/acp.Dockerfile -t aidash-acp-smoke .
@@ -814,6 +845,7 @@ jobs:
         lint,
         rust-lint,
         collaboration-ui,
+        runner-rust,
         isolated-runner,
         rust-tests,
         rust-coverage,

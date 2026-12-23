@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Checks for measure-server-rustc.py against a made-up /proc."""
+
+import contextlib
+import importlib.util
+import io
+import pathlib
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).with_name("measure-server-rustc.py")
+SPEC = importlib.util.spec_from_file_location("measure_server_rustc", SCRIPT)
+measure = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(measure)
+
+
+class MeasureTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = pathlib.Path(directory.name)
+        (self.proc / "meminfo").write_text("MemTotal: 16000 kB\nMemAvailable:   900 kB\n")
+        self.process(10, ["/toolchain/bin/rustc", "--crate-name", "aidash_server", "--test"], 7000)
+        self.process(11, ["/toolchain/bin/rustc", "--crate-name", "aidash_domain"], 5000)
+        self.process(12, ["cargo-llvm-cov", "rustc", "--crate-name", "aidash_server"], 100)
+
+    def process(self, pid, argv, peak):
+        entry = self.proc / str(pid)
+        entry.mkdir()
+        (entry / "cmdline").write_bytes("\0".join([*argv, ""]).encode())
+        (entry / "status").write_text(f"Name:\trustc\nVmHWM:\t    {peak} kB\n")
+
+    def run_command(self, code, proc=None):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = measure.main([sys.executable, "-c", code], proc or self.proc, interval=0.1)
+        return status, output.getvalue()
+
+    def test_reports_only_the_server_compiler_and_keeps_the_exit_status(self):
+        status, output = self.run_command("import time; time.sleep(0.5); raise SystemExit(7)")
+        self.assertEqual(status, 7)
+        self.assertIn("aidash_server rustc pid=10 peak_rss_kib=7000 available_kib=900\n", output)
+        self.assertTrue(output.endswith("aidash_server rustc pid=10 highest_peak_rss_kib=7000\n"))
+        self.assertNotIn("pid=11", output)
+        self.assertNotIn("pid=12", output)
+
+    def test_a_killed_command_reports_the_shell_status_of_its_signal(self):
+        status, _ = self.run_command("import os; os.kill(os.getpid(), 9)")
+        self.assertEqual(status, 137)
+
+    def test_without_proc_the_command_only_runs(self):
+        status, output = self.run_command("import time; time.sleep(0.3)", self.proc / "missing")
+        self.assertEqual((status, output), (0, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

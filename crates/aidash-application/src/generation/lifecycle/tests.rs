@@ -120,7 +120,7 @@ impl Scope {
 		}
 		Ok(())
 	}
-	fn finish(&mut self, result: Result<Request>) -> Result<Request> {
+	fn finish<T>(&mut self, result: Result<T>) -> Result<T> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("finish".into());
 		state.active -= 1;
@@ -159,7 +159,12 @@ impl GenerationControls for Repository {
 	fn principal(&self) -> &Principal {
 		&self.principal
 	}
-	async fn visible_shared(&self, _tenant: &str, _id: Uuid) -> Result<bool> {
+	async fn visible_shared(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_tenant: &str,
+		_id: Uuid,
+	) -> Result<bool> {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("visible_shared".into());
 		match &state.silent {
@@ -170,18 +175,37 @@ impl GenerationControls for Repository {
 			None => Ok(state.shared_visible),
 		}
 	}
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn GenerationControlScope>> {
-		assert!(scope.tenant_name().is_some());
-		let mut state = self.state.lock().unwrap();
-		state.calls.push("begin".into());
-		state.active += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			effects: vec![],
-			job: None,
-			authority: None,
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationControlScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationControls::with_scope");
+			assert!(scope.tenant_name().is_some());
+			let mut control_scope = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push("begin".into());
+				state.active += 1;
+				Scope {
+					state: self.state.clone(),
+					effects: vec![],
+					job: None,
+					authority: None,
+					completed: false,
+				}
+			};
+			let result = work(&mut control_scope, std::marker::PhantomData).await;
+			control_scope.finish(result)
+		})
 	}
 	fn notify(&self) {
 		let mut state = self.state.lock().unwrap();
@@ -189,6 +213,18 @@ impl GenerationControls for Repository {
 		state.calls.push("notify".into());
 		state.notifications += 1;
 	}
+}
+async fn control(
+	repository: &dyn GenerationControls,
+	tenant: &str,
+	id: Uuid,
+	input: &Control,
+) -> Result<Request> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::control(outside, repository, tenant, id, input).await,
+	))
+	.await
 }
 #[async_trait]
 impl GenerationControlScope for Scope {
@@ -206,9 +242,6 @@ impl GenerationControlScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push("catalog.approve".into());
 		Ok(state.catalog)
-	}
-	async fn finish(mut self: Box<Self>, result: Result<Request>) -> Result<Request> {
-		Scope::finish(self.as_mut(), result)
 	}
 }
 #[async_trait]
