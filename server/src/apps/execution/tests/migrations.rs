@@ -767,6 +767,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0189_oauth_client_changes"),
 	("identity", "0190_retired_secret_resources"),
 	("identity", "0191_identity_restorations"),
+	("identity", "0200_time_zones"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1224,7 +1225,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0135_extraction_claims"]);
-	assert_eq!(head("identity"), ["0191_identity_restorations"]);
+	assert_eq!(head("identity"), ["0200_time_zones"]);
 	assert_eq!(head("execution"), ["0334_drive_job_staging_state"]);
 	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
 	assert_eq!(head("workspaces"), ["0156_queue_limit_tombstones"]);

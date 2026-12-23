@@ -1770,3 +1770,10 @@ revision, so a browser that still shows the older cap cannot write over it.
 Reversal deletes the cleared rows before it drops the column, because the older
 schema reads every row as a cap in force. That step is raw SQL: the table forces
 row security, and Reinhardt has no typed operation that opens Deployment Scope.
+
+`identity/0200_time_zones` (after `identity/0191_identity_restorations`, #1867)
+adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA
+zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled.
+A person's zone is recorded by their next sign-in in a browser; an absent Tenant
+default reads as UTC until the Tenant's creator records a zone in it or a Tenant
+Administrator sets one. Reversing it drops both columns and the zones in them.

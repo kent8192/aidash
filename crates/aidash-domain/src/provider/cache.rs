@@ -238,6 +238,8 @@ pub struct Snapshot {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub isolated_reading: bool,
 	pub compactions: u64,
+	#[serde(default, skip_serializing_if = "is_zero_u64")]
+	pub authorization_rewrites: u64,
 	pub generation: u64,
 	pub media_epoch: u64,
 	pub fallback: bool,
@@ -269,6 +271,10 @@ pub struct CacheDecision {
 	/// Whether this request carried breakpoints. A `markers` attempt can go
 	/// without them, as catch-up and media-deferral steps do.
 	pub breakpoints: bool,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+	*value == 0
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -757,6 +763,7 @@ mod tests {
 				}),
 				isolated_reading: true,
 				compactions: u64::MAX,
+				authorization_rewrites: u64::MAX,
 				generation: u64::MAX,
 				media_epoch: u64::MAX,
 				fallback: false,
@@ -805,10 +812,15 @@ mod tests {
 		legacy["snapshot"]
 			.as_object_mut()
 			.unwrap()
+			.remove("authorization_rewrites");
+		legacy["snapshot"]
+			.as_object_mut()
+			.unwrap()
 			.remove("isolated_reading");
 		legacy["snapshot"]["history"]["digest"] = serde_json::json!(digest);
 		let restored = serde_json::from_value::<Diagnostic>(legacy.clone()).unwrap();
 		assert!(restored.snapshot.media.is_none());
+		assert_eq!(restored.snapshot.authorization_rewrites, 0);
 		assert!(!restored.snapshot.isolated_reading);
 		assert_eq!(restored.snapshot.history, diagnostic.snapshot.history);
 		for invalid in ["AQI=", "invalid", &"A".repeat(44)] {

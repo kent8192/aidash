@@ -591,6 +591,7 @@ pub fn restore_summarized(context: &mut Context, journal: Vec<HistoryEntry>) -> 
 	revoked
 		.tool_call_ids
 		.extend(summary.dependencies.tool_call_ids);
+	context.record_authorization_rewrite();
 	Ok(())
 }
 

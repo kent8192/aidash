@@ -200,6 +200,7 @@ impl<'a> Wire<'a> {
 			window: self.probe.window,
 			isolated_reading: self.probe.isolated_reading,
 			compactions: self.probe.compactions,
+			authorization_rewrites: self.probe.authorization_rewrites,
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
 			fallback: self.probe.fallback,
@@ -290,6 +291,8 @@ fn compare(
 		Some(Cause::CompatibilityFallback)
 	} else if current.generation > old.generation {
 		Some(Cause::HeadRebase)
+	} else if current.authorization_rewrites > old.authorization_rewrites {
+		Some(Cause::Authorization)
 	} else if current.compactions > old.compactions || window_change {
 		Some(Cause::Compaction)
 	} else if journal.is_some() {
@@ -305,7 +308,10 @@ fn compare(
 	};
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
-	let media_rewrite = matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
+	let text_auth_rewrite = rewrite == Some(Cause::Authorization)
+		&& current.authorization_rewrites > old.authorization_rewrites;
+	let media_rewrite = (matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
+		&& !text_auth_rewrite)
 		|| rewrite == Some(Cause::CompatibilityFallback)
 			&& !rebuild
 			&& !summary_switch
@@ -317,6 +323,7 @@ fn compare(
 		Some(Cause::CompatibilityFallback) if summary_switch => 0,
 		Some(Cause::HeadRebase) => old.prologue.bytes,
 		Some(Cause::CompatibilityFallback) if rebuild || isolation_released => old.prologue.bytes,
+		Some(Cause::Authorization) if text_auth_rewrite => head,
 		Some(_) => stable + keep.map_or(0, |prefix| prefix.bytes),
 		None => stable + old.history.bytes,
 	};
@@ -351,6 +358,7 @@ fn compare(
 			Some(Cause::CompatibilityFallback) if rebuild || isolation_released => {
 				old.prologue != current.prologue
 			}
+			Some(Cause::Authorization) if text_auth_rewrite => head_changed,
 			Some(_) => {
 				head_changed
 					|| old.initial != current.initial
@@ -1986,6 +1994,283 @@ mod tests {
 			.sum();
 		assert!(total_bytes > budget);
 		assert_eq!(context.prefix_rewrites(), 0);
+	}
+
+	#[rstest]
+	fn restore_summarized_advances_authorization_rewrite_boundary() {
+		use aidash_domain::{
+			context::{
+				Context, ContextEvent, HistoryEntry,
+				summary::{
+					ExecutionSummary, SummaryContent, SummaryDependencies, SummaryProvider,
+					SummarySource,
+				},
+			},
+			projection::{ProjectionVersion, native::native_context},
+			provider::ToolCall,
+			registry::EntityRef,
+		};
+		let call = |id: &str| ToolCall {
+			id: id.into(),
+			name: "workspace_read".into(),
+			arguments: json!({"id": id}),
+		};
+		let absorbed = vec![
+			HistoryEntry::new(
+				1,
+				ContextEvent::Assistant {
+					provider_activity: vec![],
+					epoch: 1,
+					text: String::new(),
+					calls: vec!["c1".into()],
+					reasoning: None,
+				},
+			),
+			HistoryEntry::new(2, ContextEvent::tool(call("c1"), json!({"ok": true}))),
+		];
+		let summary = ExecutionSummary {
+			version: 1,
+			content: SummaryContent {
+				intent: "Complete task".into(),
+				constraints: vec![],
+				decisions: vec!["summary prose".into()],
+				unresolved: vec![],
+				resolved: vec![],
+				artifacts: vec![],
+				verification: vec![],
+			},
+			source: SummarySource {
+				from_seq: 1,
+				through_seq: 2,
+				absorbed: vec![[1, 2]],
+				entries_digest:
+					"sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+			},
+			previous: None,
+			dependencies: SummaryDependencies::default(),
+			policy_version: "1".into(),
+			provider: SummaryProvider {
+				model: EntityRef {
+					id: "fixture".into(),
+					version: "1".into(),
+				},
+				definition_digest:
+					"sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+			},
+			digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+				.into(),
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			execution_summary: Some(Box::new(summary)),
+			journal: aidash_domain::context::JournalCursor {
+				head: 4,
+				imported_through: 0,
+				inferred_through: 4,
+			},
+			..Default::default()
+		};
+		context.history.push(HistoryEntry::new(
+			3,
+			ContextEvent::Assistant {
+				provider_activity: vec![],
+				epoch: 2,
+				text: String::new(),
+				calls: vec!["c2".into()],
+				reasoning: None,
+			},
+		));
+		context.history.push(HistoryEntry::new(
+			4,
+			ContextEvent::tool(call("c2"), json!({"step": 2})),
+		));
+		let pinned = json!({"task": {"description": "Complete task"}});
+		let request_for = |ctx: &Context| ModelRequest {
+			instructions: "contract".into(),
+			context: ModelContext::Native(native_context(ctx, &pinned)),
+			..Default::default()
+		};
+		let before_req = request_for(&context);
+		let first = observe(
+			&probe("tenant-a", 1, None),
+			&before_req,
+			&before_req.input_body(),
+		);
+
+		aidash_application::context::restore_summarized(&mut context, absorbed).unwrap();
+		let after_req = request_for(&context);
+		let mut next = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		next.compactions = context.prefix_rewrites();
+		next.authorization_rewrites = context.authorization_rewrites;
+		next.strict = true;
+		let resumed = observe(&next, &after_req, &after_req.input_body());
+		let head = first.snapshot.instructions.bytes + first.snapshot.tools.bytes;
+		assert_eq!(resumed.evidence.cause, Cause::Authorization);
+		assert!(!resumed.evidence.violation);
+		assert_eq!(resumed.evidence.required_bytes, Some(head));
+		assert_eq!(resumed.evidence.preserved_bytes, Some(head));
+
+		// Combined with a compaction on the resume step, authorization still wins
+		// so dropping execution_summary from `initial` does not cause a violation.
+		let mut compacted_resume = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		compacted_resume.compactions = next.compactions + 1;
+		compacted_resume.authorization_rewrites = context.authorization_rewrites;
+		compacted_resume.strict = true;
+		let combined = observe(&compacted_resume, &after_req, &after_req.input_body());
+		assert_eq!(combined.evidence.cause, Cause::Authorization);
+		assert!(!combined.evidence.violation);
+
+		// Head changes are still violations during a text authorization rewrite.
+		let mut bad_head = after_req.clone();
+		bad_head.instructions = "mutated contract".into();
+		let mut head_probe = probe("tenant-a", 1, Some(first.snapshot));
+		head_probe.authorization_rewrites = context.authorization_rewrites;
+		let bad = observe(&head_probe, &bad_head, &bad_head.input_body());
+		assert!(bad.evidence.violation);
+		assert_eq!(bad.evidence.cause, Cause::UnexpectedHead);
+
+		// No lingering exemption once authorization_rewrites stops advancing.
+		let mut mutated = context.clone();
+		mutated.history[0].event = ContextEvent::tool(call("c1"), json!({"ok": false}));
+		let mutated_req = request_for(&mutated);
+		let mut follow_up = probe("tenant-a", 1, Some(resumed.snapshot));
+		follow_up.authorization_rewrites = context.authorization_rewrites;
+		let unexpected = observe(&follow_up, &mutated_req, &mutated_req.input_body());
+		assert!(unexpected.evidence.violation);
+		assert_eq!(unexpected.evidence.cause, Cause::UnexpectedHistory);
+	}
+
+	#[rstest]
+	fn withhold_reasoning_advances_authorization_rewrite_boundary() {
+		use aidash_domain::{
+			context::{Context, ContextEvent},
+			projection::{ProjectionVersion, native::native_context},
+			provider::{
+				ToolCall,
+				reasoning::{ChatTextField, Reasoning},
+			},
+		};
+		let call = |id: &str| ToolCall {
+			id: id.into(),
+			name: "workspace_read".into(),
+			arguments: json!({"id": id}),
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			..Default::default()
+		};
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 1,
+			text: String::new(),
+			calls: vec!["a".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "before".into(),
+			}),
+		});
+		context.push(ContextEvent::tool(call("a"), json!({"ok": true})));
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 2,
+			text: String::new(),
+			calls: vec!["b".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "quotes secret".into(),
+			}),
+		});
+		context.push(ContextEvent::tool(call("b"), json!({"ok": true})));
+		let pinned = json!({"task": {"description": "Complete task"}});
+		let request_for = |ctx: &Context| ModelRequest {
+			instructions: "contract".into(),
+			context: ModelContext::Native(native_context(ctx, &pinned)),
+			..Default::default()
+		};
+		let before_req = request_for(&context);
+		let first = observe(
+			&probe("tenant-a", 1, None),
+			&before_req,
+			&before_req.input_body(),
+		);
+
+		context.history[1].event = ContextEvent::tool(call("a"), ContextEvent::revoked_result("a"));
+		let before_rewrites = context.authorization_rewrites;
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, before_rewrites + 1);
+		// Calling again without new changes is idempotent.
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, before_rewrites + 1);
+		let after_req = request_for(&context);
+		let mut next = probe("tenant-a", 1, Some(first.snapshot));
+		next.compactions = context.prefix_rewrites();
+		next.authorization_rewrites = context.authorization_rewrites;
+		next.strict = true;
+		let redacted = observe(&next, &after_req, &after_req.input_body());
+		assert_eq!(redacted.evidence.cause, Cause::Authorization);
+		assert!(!redacted.evidence.violation);
+	}
+
+	#[rstest]
+	fn memory_recall_revocation_advances_authorization_rewrite_boundary() {
+		use aidash_domain::{
+			context::{Context, ContextEvent},
+			projection::{ProjectionVersion, native::native_context},
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			..Default::default()
+		};
+		context.push(ContextEvent::MemoryRecall {
+			sources: vec![],
+			documents: vec![],
+			content: Some(json!({
+				"status": "ready",
+				"facts": [
+					{"id": "a", "revision": 1, "text": "fact A", "evidence": []},
+					{"id": "b", "revision": 1, "text": "fact B", "evidence": []}
+				]
+			})),
+			legacy_unavailable: Default::default(),
+		});
+		let pinned = json!({"task": {"description": "Complete task"}});
+		let request_for = |ctx: &Context| ModelRequest {
+			instructions: "contract".into(),
+			context: ModelContext::Native(native_context(ctx, &pinned)),
+			..Default::default()
+		};
+		let before_req = request_for(&context);
+		let first = observe(
+			&probe("tenant-a", 1, None),
+			&before_req,
+			&before_req.input_body(),
+		);
+		let head = first.snapshot.instructions.bytes + first.snapshot.tools.bytes;
+
+		// Unchanged bytes keep Cause::NewInput with zero violation.
+		let mut unchanged = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		unchanged.strict = true;
+		let same = observe(&unchanged, &before_req, &before_req.input_body());
+		assert_eq!(same.evidence.cause, Cause::NewInput);
+		assert!(!same.evidence.violation);
+
+		// Revoking fact B and advancing authorization_rewrites yields Cause::Authorization.
+		if let ContextEvent::MemoryRecall { content, .. } = &mut context.history[0].event {
+			*content = Some(json!({
+				"status": "ready",
+				"facts": [{"id": "a", "revision": 1, "text": "fact A", "evidence": []}]
+			}));
+		}
+		context.record_authorization_rewrite();
+		let after_req = request_for(&context);
+		let mut revoked_probe = probe("tenant-a", 1, Some(same.snapshot));
+		revoked_probe.authorization_rewrites = context.authorization_rewrites;
+		revoked_probe.strict = true;
+		let revoked = observe(&revoked_probe, &after_req, &after_req.input_body());
+		assert_eq!(revoked.evidence.cause, Cause::Authorization);
+		assert!(!revoked.evidence.violation);
+		assert_eq!(revoked.evidence.required_bytes, Some(head));
+		assert_eq!(revoked.evidence.preserved_bytes, Some(head));
 	}
 
 	#[rstest]

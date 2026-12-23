@@ -148,6 +148,7 @@ impl Executor<'_> {
 			{
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
+				probe.authorization_rewrites = run.context.authorization_rewrites;
 				// A windowed call continues the main request's Run attachments.
 				probe.rebuild = cache::skill_rendering_changed(&probe.previous, &run.context);
 			}
