@@ -2551,7 +2551,7 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 				.from_subquery(source)
 				.on_conflict(
 					reinhardt::query::OnConflict::column("run_id")
-						.update_column("tenant")
+						.update_columns(["tenant"])
 						.to_owned(),
 				);
 		},
@@ -2559,19 +2559,34 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	.await
 	.unwrap();
 	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	sqlx::query("SET LOCAL lock_timeout = '200ms'")
+	aidash_server::database::native::query("SET LOCAL lock_timeout = '200ms'")
 		.execute(&mut *ending)
 		.await
 		.unwrap();
-	let past_sender = sqlx::query(end)
-		.bind(run.task_id)
-		.execute(&mut *ending)
-		.await;
+	let past_sender = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *ending,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			run.task_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "FAILED")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+		},
+	)
+	.await;
 	ending.rollback().await.unwrap();
 	sender.rollback().await.unwrap();
 	// Assert
 	assert!(past_worker.is_ok(), "{past_worker:?}");
 	let error = past_sender.expect_err("ending waits for the inbox sender");
-	assert!(error.to_string().contains("lock timeout"), "{error}");
+	assert!(error.has_database_code("55P03"), "{error:?}");
 	cleanup(f, &url, &schema).await;
 }

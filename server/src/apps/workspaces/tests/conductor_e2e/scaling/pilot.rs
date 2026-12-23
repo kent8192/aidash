@@ -156,7 +156,7 @@ async fn three_failed_samples_need_a_decision_and_a_persons_waiver_starts_the_re
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (0, 8), "{q}");
 	assert_eq!(told_conductor(&s, "needs a decision").await, 1);
 
-	let decide = |epoch: u64| {
+	let decide = async |epoch: u64| {
 		common::request(
 			&s.app,
 			&s.token,
@@ -164,6 +164,7 @@ async fn three_failed_samples_need_a_decision_and_a_persons_waiver_starts_the_re
 			&format!("/api/threads/{}/queues/{QUEUE}/pilot", s.thread),
 			json!({"epoch": epoch, "decision": "waive", "reason": "I read the failed pages."}),
 		)
+		.await
 	};
 	let epoch = q["pilot"]["epoch"].as_u64().unwrap();
 	let (status, refused) = decide(epoch + 1).await;

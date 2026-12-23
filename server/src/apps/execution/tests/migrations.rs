@@ -1986,27 +1986,35 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.unwrap();
 	assert_eq!(placement, (node.clone(), thread));
 	tx.rollback().await.unwrap();
+	// Write to the moved Thread in a transaction of its own.
+	let rename = async |db: &PgPool, commit: bool| {
+		let mut tx = aidash_server::database::native::Pool::from(db.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("title", "changed")
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
+		)
+		.await;
+		if commit {
+			tx.commit().await.unwrap();
+		} else {
+			tx.rollback().await.unwrap();
+		}
+		changed
+	};
 	// A staged destination cannot accept a local writer.
-	let mut staged = aidash_server::database::native::Pool::from(pool.clone())
-		.begin(&aidash_application::tenancy::TEST_FIXTURE)
-		.await
-		.unwrap();
-	let error = aidash_server::database::lock_order::execute_update_for_mode(
-		&mut *staged,
-		aidash_server::database::lock_order::LockResource::Threads,
-		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
-		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value("title", "changed")
-				.and_where(Expr::col("id").eq(Expr::value(thread)));
-		},
-	)
-	.await
-	.unwrap_err();
+	let error = rename(&pool, false).await.unwrap_err();
 	assert!(error.has_database_code("55000"), "{error:?}");
-	staged.rollback().await.unwrap();
 	let mut tx = aidash_server::database::native::Pool::from(source_pool.clone())
 		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
@@ -2067,15 +2075,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"default"
 	);
 	for db in [&source_pool, &pool] {
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
-			.await
-			.unwrap();
-		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
-		assert_eq!(
-			error.as_database_error().unwrap().code().as_deref(),
-			Some("55000")
-		);
-		tx.rollback().await.unwrap();
+		let error = rename(db, false).await.unwrap_err();
+		assert!(error.has_database_code("55000"), "{error:?}");
 	}
 	sqlx::query("DROP TRIGGER interrupt_switch ON node_names")
 		.execute(&source_pool)
@@ -2104,15 +2105,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"second"
 	);
 	for db in [&source_pool, &pool] {
-		let mut tx = aidash_server::database::scope::begin_fixture_deployment(db)
-			.await
-			.unwrap();
-		let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
-		assert_eq!(
-			error.as_database_error().unwrap().code().as_deref(),
-			Some("55000")
-		);
-		tx.rollback().await.unwrap();
+		let error = rename(db, false).await.unwrap_err();
+		assert!(error.has_database_code("55000"), "{error:?}");
 	}
 	sqlx::query("DROP TRIGGER interrupt_activation ON cell_node_copies")
 		.execute(&pool)
@@ -2331,12 +2325,9 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.await
 			.unwrap()
 	);
-	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
-	assert_eq!(
-		error.as_database_error().unwrap().code().as_deref(),
-		Some("55000")
-	);
 	tx.rollback().await.unwrap();
+	let error = rename(&pool, false).await.unwrap_err();
+	assert!(error.has_database_code("55000"), "{error:?}");
 	// Keep the Directory live while home is unavailable. A Node credential
 	// can be checked against the active copy. A home-only user cannot.
 	let offline = Query::insert()
@@ -2450,15 +2441,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.unwrap(),
 		"Changed at home"
 	);
-	assert_eq!(
-		sqlx::query(&update)
-			.execute(&mut *tx)
-			.await
-			.unwrap()
-			.rows_affected(),
-		1
-	);
-	tx.commit().await.unwrap();
+	tx.rollback().await.unwrap();
+	assert_eq!(rename(&pool, true).await.unwrap(), 1);
 	// This unrelated Cell has no configured endpoint and sorts before
 	// "second". The owner of the destination-only credential is still live.
 	let unrelated = Query::insert()
@@ -2587,17 +2571,10 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 				.unwrap(),
 			owned
 		);
-		if owned {
-			assert_eq!(
-				sqlx::query(&update)
-					.execute(&mut *tx)
-					.await
-					.unwrap()
-					.rows_affected(),
-				1
-			);
-		}
 		tx.rollback().await.unwrap();
+		if owned {
+			assert_eq!(rename(db, false).await.unwrap(), 1);
+		}
 	}
 	sqlx::query("INSERT INTO cell_directory_cells VALUES ('east-1')")
 		.execute(&pool)
@@ -15939,7 +15916,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		(rows[9].0, "read", true),
 		(rows[2].0, "publish", false),
 	] {
-		sqlx::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, $3, '{}', 'UNRECORDED', $4, 'acme')")
+		aidash_server::database::native::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, $3, '{}', 'UNRECORDED', $4, 'acme')")
 			.bind(format!("{run}:{tool}")).bind(run).bind(tool).bind(safe)
 			.execute(&mut *seed).await.unwrap();
 	}
