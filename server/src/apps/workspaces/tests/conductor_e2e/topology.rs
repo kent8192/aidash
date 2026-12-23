@@ -5113,7 +5113,7 @@ fn script_ocr_team(scenario: &Scenario) {
 		if called_tool_already(request) {
 			return Some(say("Done."));
 		}
-		match participant_id(&request["messages"].to_string()) {
+		match participant_id(&request["messages"].to_string()).as_deref() {
 			Some("feeder") => Some(call("pass", json!({"content": "Forwarded."}))),
 			Some("scribe") => Some(call("pass", json!({"content": "Transcribed."}))),
 			Some("reader" | "indexer") => Some(call("pass", json!({"content": "Verified."}))),
@@ -5142,7 +5142,7 @@ fn script_manifest_readers(scenario: &Scenario) {
 				.collect::<Vec<_>>()
 				.join(" ")
 		};
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("scribe" | "reader") if called_tool_already(request) => Some(say("Done.")),
 			Some("scribe") => {
 				let item = item_of(&messages).expect("a scribe works on an item");
@@ -5189,7 +5189,7 @@ fn first_requests(scenario: &Scenario, seat: &str, item: &str) -> Vec<String> {
 			!judges(request) && !offers_goal(request) && !called_tool_already(request)
 		})
 		.map(|request| request["messages"].to_string())
-		.filter(|text| participant_id(text) == Some(seat) && item_of(text) == Some(item))
+		.filter(|text| participant_id(text).as_deref() == Some(seat) && item_of(text) == Some(item))
 		.collect()
 }
 
@@ -5354,7 +5354,7 @@ async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
 		if offers_goal(request) {
 			return None;
 		}
-		if participant_id(&request["messages"].to_string()) == Some("worker") {
+		if participant_id(&request["messages"].to_string()).as_deref() == Some("worker") {
 			return Some(if called_tool_already(request) {
 				say("Manifest returned.")
 			} else {
@@ -5661,7 +5661,7 @@ async fn a_deferred_item_reads_the_manifest_after_a_reapply_and_a_restart(
 		.unwrap()
 		.iter()
 		.map(|request| request["messages"].to_string())
-		.filter(|text| participant_id(text) == Some("collector"))
+		.filter(|text| participant_id(text).as_deref() == Some("collector"))
 		.collect();
 	for n in 1..=DEFERRED {
 		assert!(
@@ -5698,7 +5698,7 @@ async fn an_item_keeps_the_revision_it_started_under_through_recovery(
 			let messages = request["messages"].to_string();
 			if !failed
 				&& !judges(request)
-				&& participant_id(&messages) == Some("scribe")
+				&& participant_id(&messages).as_deref() == Some("scribe")
 				&& item_of(&messages) == Some(target.as_str())
 			{
 				failed = true;

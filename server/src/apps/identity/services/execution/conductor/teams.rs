@@ -23,6 +23,7 @@ use aidash_domain::{
 	tool::ReceiptRefusal,
 	topology::team::{Notice, NoticePart, Work},
 };
+use reinhardt::db::orm::Model as _;
 use std::collections::BTreeSet;
 
 #[derive(Default, Serialize, Deserialize)]
