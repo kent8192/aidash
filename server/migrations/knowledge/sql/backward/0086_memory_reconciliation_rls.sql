@@ -1,0 +1,15 @@
+DROP POLICY tenant_isolation ON public.memory_verified_counter_evidence;
+ALTER TABLE public.memory_verified_counter_evidence NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.memory_verified_counter_evidence DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.memory_reconciliation_states;
+ALTER TABLE public.memory_reconciliation_states NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.memory_reconciliation_states DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.memory_fact_undo_pins;
+ALTER TABLE public.memory_fact_undo_pins NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.memory_fact_undo_pins DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.memory_fact_supersession_sources;
+ALTER TABLE public.memory_fact_supersession_sources NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.memory_fact_supersession_sources DISABLE ROW LEVEL SECURITY;
+DROP POLICY tenant_isolation ON public.memory_fact_supersessions;
+ALTER TABLE public.memory_fact_supersessions NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.memory_fact_supersessions DISABLE ROW LEVEL SECURITY;

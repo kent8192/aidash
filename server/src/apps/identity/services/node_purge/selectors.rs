@@ -39,6 +39,7 @@ impl Owners<'_> {
 			Bank => ("memory_banks", "id"),
 			MemoryDocument => ("memory_documents", "id"),
 			MemoryDistilledCandidate => ("memory_distilled_candidates", "id"),
+			MemoryFactSupersession => ("memory_fact_supersessions", "id"),
 			Unit => ("memory_units", "id"),
 			Entry => ("semantic_entries", "id"),
 			Grant => ("authorization_remote_grants", "id"),
