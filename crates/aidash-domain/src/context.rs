@@ -1512,8 +1512,16 @@ mod memory_recall_legacy_tests {
 		// Assert
 		assert!(matches!(event, ContextEvent::MemoryRecall { .. }));
 		assert_eq!(written, json!({"kind":"memory_recall","sources":[]}));
-		let schema = serde_json::to_string(&schemars::schema_for!(ContextEvent)).unwrap();
-		assert!(!schema.contains("unavailable"));
+		let schema = json!(schemars::schema_for!(ContextEvent));
+		let recall = schema["oneOf"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|variant| &variant["properties"])
+			.find(|fields| fields["kind"]["const"] == "memory_recall")
+			.unwrap();
+		assert!(recall["sources"].is_object());
+		assert!(recall["unavailable"].is_null());
 	}
 }
 
