@@ -158,6 +158,18 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 		BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 	);
 	assert_eq!(
+		map_context_failure(ContextRecoveryFailure::ContextRetryExhausted),
+		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+	);
+	assert_eq!(
+		map_context_failure(ContextRecoveryFailure::ModelContextWindowExceeded),
+		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+	);
+	assert_eq!(
+		map_context_failure(ContextRecoveryFailure::SourceTooLarge),
+		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
+	);
+	assert_eq!(
 		map_upstream_service(Service::ModelProvider),
 		BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable)
 	);

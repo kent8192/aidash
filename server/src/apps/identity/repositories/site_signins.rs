@@ -150,7 +150,7 @@ impl NativeRepository {
 			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
 			let exists = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?
+				.map_err(crate::Error::from)?
 				.iter()
 				.any(|r| r.id == row.id);
 			let record = Record::build()
@@ -196,7 +196,7 @@ impl NativeRepository {
 			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
 			let rows = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+				.map_err(crate::Error::from)?;
 			for id in ids {
 				let Some(row) = rows.iter().find(|r| r.id == id) else {
 					return Err(crate::Error::ForbiddenBecause(
@@ -294,7 +294,7 @@ impl Repository for NativeRepository {
 		run_scoped(&self.pool, tenant, async move |tx| {
 			list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))
+				.map_err(crate::Error::from)
 		})
 		.await
 	}
@@ -422,7 +422,7 @@ impl Repository for NativeRepository {
 			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
 			list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))
+				.map_err(crate::Error::from)
 		})
 		.await
 	}
@@ -459,7 +459,7 @@ impl Repository for NativeRepository {
 			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
 			let rows = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+				.map_err(crate::Error::from)?;
 			let Some(row) = rows.iter().find(|r| r.id == id) else {
 				return Err(crate::Error::ForbiddenBecause(
 					aidash_domain::forbidden::ForbiddenReason::PolicyDenied,

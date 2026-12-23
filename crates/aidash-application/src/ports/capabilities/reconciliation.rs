@@ -52,6 +52,16 @@ pub struct Loaded {
 	pub area: Area,
 	pub operation: Snapshot,
 }
+/// Work that borrows one [`OperationReconciliationScope`] and leaves the transaction with its scope.
+pub type OperationReconciliationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn OperationReconciliationScope,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
@@ -59,14 +69,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		&'o self,
 		outside: &'o mut OutsideTx,
 		snapshot: &'o Snapshot,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn OperationReconciliationScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: OperationReconciliationScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	async fn withdraw(&self, outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()>;
 	fn health_profile(&self) -> Result<HealthProfile>;

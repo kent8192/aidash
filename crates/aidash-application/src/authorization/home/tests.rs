@@ -1605,6 +1605,9 @@ async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

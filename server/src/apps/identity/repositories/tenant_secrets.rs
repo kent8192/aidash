@@ -22,7 +22,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	ColumnRef, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	ColumnRef, Expr, IntoIden, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -111,7 +111,7 @@ async fn named_in(
 		.map_err(reinhardt::core::exception::Error::from)?;
 	rows.into_iter()
 		.next()
-		.map(|r| contract(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.map(|r| contract(r).map_err(crate::Error::from))
 		.transpose()
 }
 async fn list_in(
@@ -126,7 +126,7 @@ async fn list_in(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	rows.into_iter()
-		.map(|r| contract(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.map(|r| contract(r).map_err(crate::Error::from))
 		.collect()
 }
 async fn by_id_in(
@@ -142,7 +142,7 @@ async fn by_id_in(
 		.map_err(reinhardt::core::exception::Error::from)?;
 	rows.into_iter()
 		.next()
-		.map(|r| contract(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.map(|r| contract(r).map_err(crate::Error::from))
 		.transpose()
 }
 async fn owned_in(
@@ -678,6 +678,34 @@ pub(crate) async fn active_hosts_in<E: reinhardt::db::orm::OrmExecutor>(
 		.filter(Record::field_owner().is_null())
 		.filter(Record::field_state().eq("active"))
 		.all_with_db(db)
+		.await
+		.map_err(failed)?;
+	Ok(rows.into_iter().next().map(|row| row.hosts))
+}
+
+/// The same, for the Tenant of the transaction's own scope.
+pub(crate) async fn active_hosts(
+	tx: &mut dyn TransactionExecutor,
+	name: &str,
+) -> Result<Option<Vec<String>>> {
+	let (sql, values) = Query::select()
+		.expr_as(crate::database::scope::tenant(), "tenant".into_iden())
+		.build(PostgresQueryBuilder);
+	let row = tx
+		.fetch_one(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?;
+	let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
+	let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
+	if tenant.is_empty() {
+		return Ok(None);
+	}
+	let rows = Record::objects()
+		.filter(Record::field_tenant().eq(&tenant))
+		.filter(Record::field_name().eq(name))
+		.filter(Record::field_owner().is_null())
+		.filter(Record::field_state().eq("active"))
+		.all_with_executor(tx)
 		.await
 		.map_err(failed)?;
 	Ok(rows.into_iter().next().map(|row| row.hosts))

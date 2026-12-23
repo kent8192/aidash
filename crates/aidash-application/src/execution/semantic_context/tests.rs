@@ -38,6 +38,22 @@ impl State {
 		Ok(())
 	}
 }
+/// The dependency journal, rolled back unless it committed.
+struct Dependencies {
+	state: Arc<Mutex<State>>,
+	committed: bool,
+}
+impl Drop for Dependencies {
+	fn drop(&mut self) {
+		if !self.committed {
+			self.state
+				.lock()
+				.unwrap()
+				.calls
+				.push("journal_rollback".into());
+		}
+	}
+}
 impl Drop for Scope {
 	fn drop(&mut self) {
 		self.0.lock().unwrap().calls.push("source_release".into());
@@ -206,6 +222,10 @@ impl RunSemanticScope for Scope {
 		entries: &[(Uuid, i64)],
 	) -> Result<()> {
 		self.0.lock().unwrap().record("journal_begin")?;
+		let mut dependencies = Dependencies {
+			state: self.0.clone(),
+			committed: false,
+		};
 		for &(entry, revision) in entries {
 			let pending = {
 				let mut state = self.0.lock().unwrap();
@@ -218,6 +238,7 @@ impl RunSemanticScope for Scope {
 			}
 		}
 		self.0.lock().unwrap().record("journal_commit")?;
+		dependencies.committed = true;
 		Ok(())
 	}
 }
@@ -359,14 +380,11 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 }
 #[rstest]
 #[tokio::test]
-async fn an_empty_task_and_no_inputs_keep_the_original_single_newline_query(
-	repository: Repository,
-	mut task: Task,
-) {
+async fn an_empty_task_and_no_inputs_send_an_empty_query(repository: Repository, mut task: Task) {
 	task.title.clear();
 	task.description.clear();
 	retrieve(&repository, &task, &[], 1, false).await.unwrap();
-	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some("\n"));
+	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some(""));
 }
 #[rstest]
 #[case::home("remote")]

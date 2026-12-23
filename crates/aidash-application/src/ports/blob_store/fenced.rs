@@ -607,7 +607,7 @@ mod tests {
 					"one",
 					first.digest,
 					first.size,
-					Some(first.generation),
+					first.generation,
 					Box::pin(std::io::Cursor::new(bytes[&first.digest].clone())),
 				)
 				.await
@@ -636,7 +636,7 @@ mod tests {
 							outside,
 							"one",
 							planned.digest,
-							Some(planned.generation),
+							planned.generation,
 							planned.size,
 						)
 						.await

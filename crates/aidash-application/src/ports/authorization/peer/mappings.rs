@@ -59,6 +59,26 @@ pub trait MappingAccess: Send {
 	fn environment(&mut self) -> &mut Value;
 	fn context(&mut self) -> &mut Value;
 }
+/// Work that borrows one [`MappingWrite`] and leaves the transaction with its scope.
+pub type MappingWriteWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn MappingWrite,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// What one authority of a mapped or same-Tenant subject does.
+pub type MappingAccessWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn MappingAccess,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait MappingRepository: Send + Sync {
 	fn deployment(&self) -> &DeploymentId;
@@ -67,14 +87,7 @@ pub trait MappingRepository: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		scope: &'o TenancyScope,
 		enabled: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn MappingWrite,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: MappingWriteWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn resolved(
 		&self,
@@ -90,14 +103,7 @@ pub trait MappingRepository: Send + Sync {
 		mapping: Mapping,
 		subject: String,
 		exclusive: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn MappingAccess,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: MappingAccessWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// An authority for a subject of the Tenant's own policy that holds no
 	/// credential: a Node of the same Tenant acting for one of its subjects.
@@ -107,13 +113,6 @@ pub trait MappingRepository: Send + Sync {
 		tenant: TenantName,
 		subject: String,
 		exclusive: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn MappingAccess,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: MappingAccessWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

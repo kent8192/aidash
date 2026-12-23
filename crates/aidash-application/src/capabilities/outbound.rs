@@ -74,11 +74,8 @@ pub async fn drive(
 			});
 			let mut waiting = false;
 			loop {
-				if check_withdrawn(outside, repository, &record, &mut waiting).await {
-					// Wait until the fetch has stopped before recording the outcome.
-					fetch.abort_and_join().await;
-					break Err(Error::Forbidden);
-				}
+				// A finished fetch goes straight to publication, which checks
+				// authority itself; only a pending one is watched.
 				if let Ok(finished) =
 					tokio::time::timeout(StdDuration::from_millis(200), fetch.join_next()).await
 				{
@@ -93,6 +90,11 @@ pub async fn drive(
 							"outbound timeout",
 						)
 					})?;
+				}
+				if check_withdrawn(outside, repository, &record, &mut waiting).await {
+					// Wait until the fetch has stopped before recording the outcome.
+					fetch.abort_and_join().await;
+					break Err(Error::Forbidden);
 				}
 			}
 		}

@@ -439,7 +439,7 @@ async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(reposit
 		vec![
 			"lock-record".to_owned(),
 			"commit".to_owned(),
-			format!("/v1/operations/{}/cancel", Uuid::from_u128(3)),
+			format!("/v2/document-jobs/{}/cancel", Uuid::from_u128(3)),
 		]
 	);
 	assert_eq!(state.record.data["original"], json!(file()));

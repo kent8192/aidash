@@ -90,6 +90,7 @@ impl Login {
 		Ok(())
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn drive(
 		mut self,
 		outside: &mut crate::OutsideTx,

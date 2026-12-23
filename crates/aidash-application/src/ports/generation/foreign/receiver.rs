@@ -29,6 +29,16 @@ pub trait ForeignGenerationReceiverScope: Send {
 	/// Keep the conditional QUEUED update in the same transaction as publication.
 	async fn mark_prepared(&mut self, id: Uuid) -> Result<()>;
 }
+/// What one scope of [`ForeignGenerationReceiver::with_scope`] does.
+pub type ForeignGenerationReceiverWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn ForeignGenerationReceiverScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait ForeignGenerationReceiver: Send + Sync {
 	fn node_id(&self) -> &str;
@@ -41,13 +51,6 @@ pub trait ForeignGenerationReceiver: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		source: String,
 		subject: String,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn ForeignGenerationReceiverScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: ForeignGenerationReceiverWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

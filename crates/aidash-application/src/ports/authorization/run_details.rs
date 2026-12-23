@@ -127,17 +127,20 @@ pub trait RunDetailsScope: Send {
 	-> Result<Option<aidash_domain::memory::Binding>>;
 	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>>;
 }
+/// Work that borrows one [`RunDetailsScope`] and leaves the transaction with its scope.
+pub type RunDetailsScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn RunDetailsScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunDetailsRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn RunDetailsScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: RunDetailsScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

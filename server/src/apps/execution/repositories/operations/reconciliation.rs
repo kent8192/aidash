@@ -288,8 +288,20 @@ impl OperationReconciliationRepository for Repository<'_> {
 		// The Run, its Subnode and the file write are checked in the transaction
 		// that asks for the Pod and again in the one that takes it.
 		let mut rounds = super::pods::Rounds::default();
-		let mut asked = None;
-		let (tenant, task_id, pod) = loop {
+		let context = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects.clone_from(&subjects);
+			let run = access
+				.rechecking(run_id)
+				.run_for_continued_use(run_id)
+				.await?;
+			Ok((run.task_id, run.thread_id, run.node.clone()))
+		})
+		.await?;
+		// While storage is held, neither a Pod is asked for nor, if the hold
+		// began during the wait for one, anything written to it.
+		let (tenant, task_id) = (snapshot.tenant.as_str(), context.0);
+		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
+		let pod = loop {
 			let attempt = Access::scoped(outside, self.store, &identity, async |access| {
 				access.subjects.clone_from(&subjects);
 				let mut check = access.rechecking(run_id);
@@ -302,18 +314,14 @@ impl OperationReconciliationRepository for Repository<'_> {
 				let area = sessions::for_run(&mut check, &run).await?;
 				drop(check);
 				sessions::authorize(access, &area, "file.write").await?;
-				let context = (run.task_id, run.thread_id, run.node.clone());
-				if asked.get_or_insert_with(|| context.clone()) != &context {
+				if (run.task_id, run.thread_id, run.node.clone()) != context {
 					return Err(crate::Error::Conflict(
 						"SCRATCH_CONTEXT_CHANGED: the Run changed while the Task Pod was placed. Retain the artifacts again.".into(),
 					));
 				}
-				let tenant = access.identity.tenant.clone();
-				let pod =
-					super::pods::tool_context(self.store, access, &run.metadata(), rounds.placed())
-						.await
-						.map_err(crate::Error::from)?;
-				Ok(pod.map(|pod| (tenant, run.task_id, pod)))
+				super::pods::tool_context(self.store, access, &run.metadata(), rounds.placed())
+					.await
+					.map_err(crate::Error::from)
 			})
 			.await;
 			if let std::ops::ControlFlow::Break(pod) =
@@ -323,7 +331,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			}
 		}?
 		.ok_or_else(|| aidash_application::Error::Conflict("Scratch Space is unavailable".into()))?;
-		super::pods::require_app_writable_storage(self.store, &tenant, task_id).await?;
+		super::pods::require_app_writable_storage(self.store, tenant, task_id).await?;
 		// Fixed when the job was admitted, so an edit goes back where the file came from.
 		let materials: Option<Vec<aidash_application::external_agent::ResolvedMaterial>> =
 			serde_json::from_value(snapshot.input["materials"].clone())?;

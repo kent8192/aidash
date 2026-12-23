@@ -100,6 +100,14 @@ pub trait HomeScope: Send {
 		key: &str,
 	) -> Result<Task>;
 }
+/// What one scope of [`HomeRepository::with_scope`] does.
+pub type HomeWork =
+	Box<dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static>;
+/// What one scope of [`HomeRepository::with_description`] does.
+pub type HomeDescriptionWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
+
 #[async_trait]
 pub trait HomeRepository: Send + Sync {
 	/// The address of the Node Home sends its requests as: the Node the
@@ -108,22 +116,13 @@ pub trait HomeRepository: Send + Sync {
 	fn identity(&self) -> Option<ExecutionPrincipal>;
 	/// Runs `work` inside a Home authority scope. Rejected effects retain
 	/// durable denial audit behavior; cancellation drops the physical transaction.
-	fn with_scope<'o>(
-		&'o self,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static,
-		>,
-	) -> BoxFuture<'o, Result<()>>;
+	fn with_scope<'o>(&'o self, work: HomeWork) -> BoxFuture<'o, Result<()>>;
 	/// Runs `work` inside a described grant lease scope.
 	fn with_description<'o>(
 		&'o self,
 		node: String,
 		grant: Uuid,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: HomeDescriptionWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Deserialize directly from bounded response bytes to preserve strict wire decoding.
 	async fn request<T: DeserializeOwned + Send>(

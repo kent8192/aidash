@@ -682,10 +682,6 @@ impl Source {
 	}
 }
 
-pub(crate) async fn access(f: &Federation, admitted: &Admitted) -> Result<Access> {
-	access_mode(f, admitted, false).await
-}
-
 // Authority RPCs distinguish a permanent denial from a transport outage while
 // never reflecting a peer's response body or internal error details.
 //
@@ -1078,100 +1074,117 @@ pub(crate) async fn task_models_for(
 	admitted: Admitted,
 	agent: aidash_domain::registry::EntityRef,
 ) -> Result<Vec<aidash_domain::federation::execution::TaskModelOption>> {
-	let mut access = access(&f, &admitted).await?;
-	let result = async {
-		let node = crate::apps::identity::repositories::nodes::get(
-			&mut *access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-		)
-		.await?;
-		let resource = access.resource(
-			"node",
-			node.name.as_str(),
-			json!({"label": node.label, "default":node.default}),
-		);
-		access.require(&resource, "federation.discover").await?;
-		let entry = catalog::readable(&mut access, &agent).await?;
-		if entry.kind != "agent" {
-			return Err(crate::Error::Forbidden);
-		}
-		let target = catalog::entry(&mut access, &agent, "agent.execute").await?;
-		crate::marketplace::check_pinned(&mut access, &target).await?;
-		if !target.config["model"].is_null() {
-			return Err(crate::Error::Forbidden);
-		}
-		let caller = access.subjects.clone();
-		access.subjects.push(aidash_domain::agent_subject(
-			&admitted.receiver.to_string(),
-			&agent.id,
-			&agent.version,
-		));
-		let mut options = Vec::new();
-		for entry in catalog::list_in(
-			&mut access,
-			&Search {
-				kind: Some("model".into()),
-				..Default::default()
-			},
-		)
-		.await?
-		{
-			let model = aidash_domain::registry::EntityRef {
-				id: entry.id.clone(),
-				version: entry.version.clone(),
-			};
-			let config = aidash_domain::model::ModelConfig::from_stored(entry.config)?;
-			if !aidash_domain::catalog::picker_id(&config.model_id) {
-				continue;
-			}
-			let selection = aidash_domain::TaskModel {
-				model: model.clone(),
-				reasoning_effort: None,
-			};
-			let usable: Result<()> = async {
-				use crate::apps::registry::repositories::bindings::{authorized, check_task_model};
-				check_task_model(
-					&f.store,
-					true,
-					&mut access,
-					&target,
-					Some(&selection),
-					&caller,
-				)
-				.await?;
-				authorized(
-					Some(&selection),
-					&mut access,
-					&target,
-					true,
-					f.store.provider_credentials.is_some(),
-				)
-				.await?;
-				Ok(())
-			}
-			.await;
-			match usable {
-				Ok(()) => (),
-				Err(
-					crate::Error::TaskModel(_)
-					| crate::Error::Forbidden
-					| crate::Error::ForbiddenBecause(_)
-					| crate::Error::AuthorityRefused(_),
-				) => continue,
-				Err(other) => return Err(other),
-			}
-			options.push(aidash_domain::federation::execution::TaskModelOption {
-				model,
-				name: entry.name,
-				openrouter_model_id: config.model_id,
-				pricing: None,
-			});
-		}
-		Ok(options)
-	}
-	.await;
-	let mut options = access.finish(result).await?;
+	let runtime = f.clone();
+	let mut options = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			let (runtime_for_work, admitted_for_work) = (runtime.clone(), admitted.clone());
+			with_access(
+				outside,
+				&runtime,
+				&admitted,
+				false,
+				move |access, _within| {
+					Box::pin(async move {
+						let (f, admitted) = (runtime_for_work, admitted_for_work);
+						let node = crate::apps::identity::repositories::nodes::get(
+							&mut *access.tx,
+							admitted.tenant.as_str(),
+							admitted.receiver.node.as_str(),
+						)
+						.await?;
+						let resource = access.resource(
+							"node",
+							node.name.as_str(),
+							json!({"label": node.label, "default":node.default}),
+						);
+						access.require(&resource, "federation.discover").await?;
+						let entry = catalog::readable(access, &agent).await?;
+						if entry.kind != "agent" {
+							return Err(crate::Error::Forbidden);
+						}
+						let target = catalog::entry(access, &agent, "agent.execute").await?;
+						crate::marketplace::check_pinned(access, &target).await?;
+						if !target.config["model"].is_null() {
+							return Err(crate::Error::Forbidden);
+						}
+						let caller = access.subjects.clone();
+						access.subjects.push(aidash_domain::agent_subject(
+							&admitted.receiver.to_string(),
+							&agent.id,
+							&agent.version,
+						));
+						let mut options = Vec::new();
+						for entry in catalog::list_in(
+							access,
+							&Search {
+								kind: Some("model".into()),
+								..Default::default()
+							},
+						)
+						.await?
+						{
+							let model = aidash_domain::registry::EntityRef {
+								id: entry.id.clone(),
+								version: entry.version.clone(),
+							};
+							let config =
+								aidash_domain::model::ModelConfig::from_stored(entry.config)?;
+							if !aidash_domain::catalog::picker_id(&config.model_id) {
+								continue;
+							}
+							let selection = aidash_domain::TaskModel {
+								model: model.clone(),
+								reasoning_effort: None,
+							};
+							let usable: Result<()> = async {
+								use crate::apps::registry::repositories::bindings::{
+									authorized, check_task_model,
+								};
+								check_task_model(
+									&f.store,
+									true,
+									access,
+									&target,
+									Some(&selection),
+									&caller,
+								)
+								.await?;
+								authorized(
+									Some(&selection),
+									access,
+									&target,
+									true,
+									f.store.provider_credentials.is_some(),
+								)
+								.await?;
+								Ok(())
+							}
+							.await;
+							match usable {
+								Ok(()) => (),
+								Err(
+									crate::Error::TaskModel(_)
+									| crate::Error::Forbidden
+									| crate::Error::ForbiddenBecause(_)
+									| crate::Error::AuthorityRefused(_),
+								) => continue,
+								Err(other) => return Err(other),
+							}
+							options.push(aidash_domain::federation::execution::TaskModelOption {
+								model,
+								name: entry.name,
+								openrouter_model_id: config.model_id,
+								pricing: None,
+							});
+						}
+						Ok(options)
+					})
+				},
+			)
+			.await
+		}),
+	)
+	.await?;
 	let mut released = std::collections::BTreeMap::new();
 	if !options.is_empty()
 		&& let Ok(catalog) = crate::apps::execution::services::management::OPENROUTER_CATALOG
@@ -1224,72 +1237,79 @@ pub(crate) async fn tools_discover_for(
 		DiscoveredTool, RemoteToolLists, ToolDiscovery, definition_key,
 	};
 	use aidash_domain::tool::{ALL_BUILTINS, builtin_reach};
-	let mut access = access(&f, &admitted).await?;
-	let result = async {
-		let node = crate::apps::identity::repositories::nodes::get(
-			&mut *access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-		)
-		.await?;
-		let resource = access.resource(
-			"node",
-			node.name.as_str(),
-			json!({"label":node.label,"default":node.default}),
-		);
-		access.require(&resource, "federation.discover").await?;
-		let lists = crate::apps::identity::repositories::node_registrations::get(
-			&mut *access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-		)
-		.await?
-		.map(|registration| (registration.tool_allowance, registration.tool_block));
-		let offered = |key: &str| {
-			lists.as_ref().is_none_or(|(allowance, block)| {
-				RemoteToolLists::discoverable(allowance, block, key)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			let admitted_for_work = admitted.clone();
+			with_access(outside, &f, &admitted, false, move |access, _within| {
+				Box::pin(async move {
+					let admitted = admitted_for_work;
+					let node = crate::apps::identity::repositories::nodes::get(
+						&mut *access.tx,
+						admitted.tenant.as_str(),
+						admitted.receiver.node.as_str(),
+					)
+					.await?;
+					let resource = access.resource(
+						"node",
+						node.name.as_str(),
+						json!({"label":node.label,"default":node.default}),
+					);
+					access.require(&resource, "federation.discover").await?;
+					let lists = crate::apps::identity::repositories::node_registrations::get(
+						&mut *access.tx,
+						admitted.tenant.as_str(),
+						admitted.receiver.node.as_str(),
+						&admitted.sender,
+					)
+					.await?
+					.map(|registration| (registration.tool_allowance, registration.tool_block));
+					let offered = |key: &str| {
+						lists.as_ref().is_none_or(|(allowance, block)| {
+							RemoteToolLists::discoverable(allowance, block, key)
+						})
+					};
+					let mut tools = vec![];
+					for name in ALL_BUILTINS {
+						let reach = builtin_reach(name).expect("every builtin has a Reach");
+						if reach.listable() && offered(name) {
+							tools.push(DiscoveredTool {
+								key: (*name).to_owned(),
+								reach,
+							});
+						}
+					}
+					// Registry tools the sender's authority may invoke here; a core descriptor is the
+					// builtin already listed.
+					let search = Search {
+						kind: Some("tool".into()),
+						..Search::default()
+					};
+					for entry in catalog::list_in(access, &search).await? {
+						if !access
+							.decide(&catalog::resource(access, &entry), "tool.invoke")
+							.await?
+						{
+							continue;
+						}
+						let Some(key) = definition_key(&entry.id, &entry.config) else {
+							continue;
+						};
+						if key.starts_with("registry:") && offered(&key) {
+							tools.push(DiscoveredTool {
+								key,
+								reach: aidash_domain::tool::ToolReach::ExternalServices,
+							});
+						}
+					}
+					tools.sort_by(|left, right| left.key.cmp(&right.key));
+					tools.dedup_by(|left, right| left.key == right.key);
+					Ok(ToolDiscovery { tools })
+				})
 			})
-		};
-		let mut tools = vec![];
-		for name in ALL_BUILTINS {
-			let reach = builtin_reach(name).expect("every builtin has a Reach");
-			if reach.listable() && offered(name) {
-				tools.push(DiscoveredTool {
-					key: (*name).to_owned(),
-					reach,
-				});
-			}
-		}
-		// Registry tools the sender's authority may invoke here; a core descriptor is the
-		// builtin already listed.
-		let search = Search {
-			kind: Some("tool".into()),
-			..Search::default()
-		};
-		for entry in catalog::list_in(&mut access, &search).await? {
-			if !access
-				.decide(&catalog::resource(&access, &entry), "tool.invoke")
-				.await?
-			{
-				continue;
-			}
-			let Some(key) = definition_key(&entry.id, &entry.config) else {
-				continue;
-			};
-			if key.starts_with("registry:") && offered(&key) {
-				tools.push(DiscoveredTool {
-					key,
-					reach: aidash_domain::tool::ToolReach::ExternalServices,
-				});
-			}
-		}
-		tools.sort_by(|left, right| left.key.cmp(&right.key));
-		tools.dedup_by(|left, right| left.key == right.key);
-		Ok(ToolDiscovery { tools })
-	}
-	.await;
-	access.finish(result).await
+			.await
+		},
+	))
+	.await
 }
 
 #[cfg(test)]

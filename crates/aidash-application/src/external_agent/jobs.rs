@@ -721,7 +721,6 @@ enum ExternalAgentPlan {
 		claude_api_key_gateway: bool,
 		gateway_target:
 			Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>,
-		gateway_required: bool,
 		/// The key is gone, but an earlier pass may have sent the job. Only the
 		/// Runner knows, so ask it instead of sending the job or giving up.
 		sent_without_key: bool,
@@ -801,13 +800,15 @@ pub(crate) async fn reconcile(
 			let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
 			let key_owner = gateway_key_owner(&operation.result);
 			let mut gateway_target = None;
-			let mut gateway_required = false;
 			let mut sent_without_key = false;
 			if let Some(recovery) = &replay {
 				if !recovery.submitted && !cancelling && claude_api_key_gateway {
-					gateway_target = scope
-						.external_agent_claude_gateway_target(key_owner)
-						.await?;
+					gateway_target =
+						match scope.external_agent_claude_gateway_target(key_owner).await {
+							Ok(target) => target,
+							Err(ref error) if is_secret_unavailable(error) => None,
+							Err(error) => return Err(error),
+						};
 					sent_without_key = gateway_target.is_none();
 				}
 			} else if login.is_none()
@@ -815,11 +816,7 @@ pub(crate) async fn reconcile(
 				&& operation.result["dispatch_pending"] == true
 				&& claude_api_key_gateway
 			{
-				gateway_required = true;
-				match scope
-					.external_agent_claude_gateway_target(key_owner)
-					.await
-				{
+				match scope.external_agent_claude_gateway_target(key_owner).await {
 					Ok(Some(target)) => {
 						if key_owner.is_none() {
 							operation.result[GATEWAY_KEY_OWNER] = json!(target.owner);
@@ -831,7 +828,6 @@ pub(crate) async fn reconcile(
 					Err(ref error) if is_secret_unavailable(error) => sent_without_key = true,
 					Err(error) => return Err(error),
 				}
-				}
 			}
 			Ok(ExternalAgentPlan::Active {
 				permission_wait: scope.external_agent_permission_wait_seconds(),
@@ -841,7 +837,6 @@ pub(crate) async fn reconcile(
 				declined,
 				claude_api_key_gateway,
 				gateway_target,
-				gateway_required,
 				sent_without_key,
 			})
 		})
@@ -894,12 +889,11 @@ pub(crate) async fn reconcile(
 			permission_wait,
 			claude_api_key_gateway,
 			gateway_target,
-			gateway_required,
 			sent_without_key,
 		} => {
 			let mut sent_without_key = sent_without_key;
 			let gateway = if let Some(target) = gateway_target {
-				match repository
+				let gateway = match repository
 					.check_external_agent_claude_gateway(
 						outside,
 						id,
@@ -916,44 +910,36 @@ pub(crate) async fn reconcile(
 								let Some((loaded, current_cancelling)) =
 									authorize_scope(scope, id, snapshot.run_id).await?
 								else {
-									return Ok(Some(None));
+									return Ok(None);
 								};
-								let mut operation = loaded.operation;
 								if !state_matches(
-									&operation,
+									&loaded.operation,
 									&expected_for_token,
 									current_cancelling,
 									cancelling,
 								) {
-									return Ok(Some(None));
-								}
-								let found = scope
-									.external_agent_claude_gateway_token(id, &target)
-									.await?;
-								if found.is_none() && gateway_required {
-									let before = operation.state.clone();
-									api_key_required(&mut operation);
-									persist(scope, &operation, &before).await?;
 									return Ok(None);
 								}
-								Ok(Some(found))
+								Ok(Some(
+									scope
+										.external_agent_claude_gateway_token(id, &target)
+										.await?,
+								))
 							})
 						})
 						.await?;
+						// The Operation changed meanwhile: the next pass reads it again.
 						let Some(gateway) = minted else {
 							return Ok(());
 						};
 						gateway
 					}
-					Err(ref error) if is_secret_unavailable(error) => {
-						if gateway_required {
-							// A missing key does not prove that nothing was sent.
-							sent_without_key = true;
-						}
-						None
-					}
+					Err(ref error) if is_secret_unavailable(error) => None,
 					Err(error) => return Err(error),
-				}
+				};
+				// A missing key does not prove that nothing was sent.
+				sent_without_key |= gateway.is_none();
+				gateway
 			} else {
 				None
 			};
@@ -1462,6 +1448,7 @@ pub(crate) async fn reconcile(
 /// Approval Mode and Approval Rules decide it. A request still waiting for the
 /// person is asked again on the next pass; the harness rejects it itself when
 /// it waits too long, when the job stops or when this server is unreachable.
+#[allow(clippy::too_many_arguments)]
 async fn answer_permissions(
 	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,

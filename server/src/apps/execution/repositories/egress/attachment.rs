@@ -112,14 +112,7 @@ pub(crate) async fn authorize<'a>(
 				let (value, _) = secrets
 					.connection_material(&scope.id, owner, resource, &prepared.definition)
 					.await
-					.map_err(|error| match error {
-						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-							Error::Invalid(
-								aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
-							)
-						}
-						other => other,
-					})?;
+					.map_err(connection_required)?;
 				(value, None)
 			} else {
 				let (value, _, secret) = secrets
@@ -152,6 +145,7 @@ pub(crate) async fn authorize<'a>(
 								&prepared,
 								value,
 								secret,
+								home,
 								Some(home_tx),
 								&mut tx,
 							)
@@ -167,7 +161,7 @@ pub(crate) async fn authorize<'a>(
 						.scoped_with(outside, &tenant, async |tx| {
 							authorize_commit(
 								store, &scope.id, id, run, service, method, path, query, &prepared,
-								value, secret, None, tx,
+								value, secret, None, None, tx,
 							)
 							.await
 						})
@@ -263,20 +257,10 @@ async fn authorize_prepare(
 	if destination == aidash_domain::keyless::Destination::Forbidden {
 		return Err(Error::Forbidden);
 	}
-	let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
-	let oauth_owner =
-		if let Some(_resource) = &definition.oauth_connection {
-			Some(secrets.connection_owner(tx, scope_id, run).await.map_err(
-				|error| match error {
-					Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-						Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
-					}
-					other => other,
-				},
-			)?)
-		} else {
-			None
-		};
+	let oauth_owner = match &definition.oauth_connection {
+		Some(_) => Some(connection_owner(store, home, scope_id, run, tx).await?),
+		None => None,
+	};
 	Ok(PreparedAttachment {
 		pin,
 		entry,
@@ -285,6 +269,29 @@ async fn authorize_prepare(
 		destination,
 		oauth_owner,
 	})
+}
+
+/// The person whose connection the Run may use.
+async fn connection_owner(
+	store: &Store,
+	home: Option<&Store>,
+	scope_id: &ScopeId,
+	run: Uuid,
+	tx: &mut Transaction,
+) -> Result<aidash_application::oauth_connections::Owner> {
+	ServiceSecrets::new(home.unwrap_or(store).clone())
+		.connection_owner(tx, scope_id, run)
+		.await
+		.map_err(connection_required)
+}
+
+fn connection_required(error: Error) -> Error {
+	match error {
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
+		}
+		other => other,
+	}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,6 +307,7 @@ async fn authorize_commit(
 	prepared: &PreparedAttachment,
 	value: secrecy::SecretString,
 	secret: Option<SecretIdentity>,
+	home: Option<&Store>,
 	mut home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
@@ -357,6 +365,14 @@ async fn authorize_commit(
 		&& approved_service(authority, scope_id, &prepared.pin).await? != entry
 	{
 		return Err(Error::Forbidden);
+	}
+	// The token was read for this person. The Run must still act for them.
+	if let Some(owner) = &prepared.oauth_owner
+		&& connection_owner(store, home, scope_id, run, tx).await? != *owner
+	{
+		return Err(Error::Invalid(
+			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
+		));
 	}
 	let definition = &prepared.definition;
 	if definition.oauth_connection.is_none() {

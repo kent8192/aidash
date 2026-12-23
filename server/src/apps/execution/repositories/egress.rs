@@ -714,6 +714,7 @@ impl ServiceSecrets {
 		let tenant = TenancyScope::tenant(&scope.id.tenant)?;
 		enum AdmitPlan {
 			Refused(ServiceRefusal),
+			Reconnect(String),
 			Ready {
 				entry: Box<Entry>,
 				definition: ExternalService,
@@ -769,12 +770,17 @@ impl ServiceSecrets {
 							definition.limits.map(|limits| (service, limits)),
 						)
 						.await?;
-						let oauth_owner = if !store.server_attaches_secrets()
-							&& definition.oauth_connection.is_some()
-						{
-							Some(self.connection_owner(tx, &scope.id, run).await?)
-						} else {
-							None
+						let oauth_owner = match &definition.oauth_connection {
+							Some(resource) if !store.server_attaches_secrets() => {
+								match self.connection_owner(tx, &scope.id, run).await {
+									Ok(owner) => Some(owner),
+									Err(error) if needs_connection(&error) => {
+										return Ok(AdmitPlan::Reconnect(resource.clone()));
+									}
+									Err(error) => return Err(error),
+								}
+							}
+							_ => None,
 						};
 						Ok(AdmitPlan::Ready {
 							entry,
@@ -784,17 +790,17 @@ impl ServiceSecrets {
 						})
 					})
 					.await?;
-				let AdmitPlan::Ready {
-					entry,
-					definition,
-					destination,
-					oauth_owner,
-				} = plan
-				else {
-					let AdmitPlan::Refused(refusal) = plan else {
-						unreachable!()
-					};
-					return Ok(ExternalAdmission::Refused(refusal));
+				let (entry, definition, destination, oauth_owner) = match plan {
+					AdmitPlan::Refused(refusal) => return Ok(ExternalAdmission::Refused(refusal)),
+					AdmitPlan::Reconnect(resource) => {
+						return Ok(ExternalAdmission::Reconnect { resource });
+					}
+					AdmitPlan::Ready {
+						entry,
+						definition,
+						destination,
+						oauth_owner,
+					} => (entry, definition, destination, oauth_owner),
 				};
 				let key = format!("{service}@{}", entry.version);
 				let (credential, route, secret) = if store.server_attaches_secrets() {
@@ -810,14 +816,7 @@ impl ServiceSecrets {
 						Ok((token, route)) => (token, route, None),
 						// Only a missing, refused or lapsed connection asks the person to
 						// reconnect; a database or broker outage stays an error.
-						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
-							return Ok(ExternalAdmission::Reconnect {
-								resource: resource.clone(),
-							});
-						}
-						Err(Error::Invalid(message))
-							if message == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
-						{
+						Err(error) if needs_connection(&error) => {
 							return Ok(ExternalAdmission::Reconnect {
 								resource: resource.clone(),
 							});
@@ -875,6 +874,26 @@ impl ServiceSecrets {
 							definition.limits.map(|limits| (service, limits)),
 						)
 						.await?;
+						// The credential belongs to the person the Run acted for when it
+						// was read. They must still be that person.
+						if let (Some(owner), Some(resource)) =
+							(&oauth_owner, &definition.oauth_connection)
+						{
+							match self.connection_owner(tx, &scope.id, run).await {
+								Ok(current) if current == *owner => {}
+								Ok(_) => {
+									return Ok(ExternalAdmission::Reconnect {
+										resource: resource.clone(),
+									});
+								}
+								Err(error) if needs_connection(&error) => {
+									return Ok(ExternalAdmission::Reconnect {
+										resource: resource.clone(),
+									});
+								}
+								Err(error) => return Err(error),
+							}
+						}
 
 						let id = Uuid::now_v7();
 						let created_at = Utc::now();
@@ -937,6 +956,16 @@ impl ServiceSecrets {
 			},
 		))
 		.await
+	}
+}
+
+/// Whether the person has to connect again: the connection is missing, refused
+/// or lapsed. A database or broker outage is not that.
+fn needs_connection(error: &Error) -> bool {
+	match error {
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => true,
+		Error::Invalid(message) => message == aidash_domain::oauth_connections::CONNECTION_REQUIRED,
+		_ => false,
 	}
 }
 

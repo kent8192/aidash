@@ -143,7 +143,7 @@ async fn list_in(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	rows.into_iter()
-		.map(|r| contract(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.map(|r| contract(r).map_err(crate::Error::from))
 		.collect()
 }
 async fn cancel_attempts_in(
@@ -305,7 +305,7 @@ impl NativeRepository {
 				554_001,
 			)
 			.await
-			.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+			.map_err(crate::Error::from)?;
 			if let Some(existing) = list_in(tx.as_mut(), &owner)
 				.await?
 				.into_iter()
@@ -378,7 +378,7 @@ impl NativeRepository {
 			let Some(existing) = lock_connection(tx.as_mut(), &owner, id).await? else {
 				return Err(crate::Error::NotFound("OAuth Connection".into()));
 			};
-			let mut row = contract(existing).map_err(|e| crate::Error::Conflict(e.to_string()))?;
+			let mut row = contract(existing).map_err(crate::Error::from)?;
 			cancel_attempts_in(tx.as_mut(), &owner, Some(&row.resource)).await?;
 			row.state = ConnectionState::NeedsReconnection;
 			row.updated_at = database_time(tx.as_mut()).await?;
@@ -408,7 +408,7 @@ impl NativeRepository {
 			if settled {
 				lock_registrations(tx.as_mut(), &tenant, &issuer, &redirect_uri)
 					.await
-					.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+					.map_err(crate::Error::from)?;
 			}
 			OAuthDynamicClient::objects()
 				.filter(OAuthDynamicClient::field_tenant().eq(tenant.as_str()))
@@ -433,7 +433,7 @@ impl NativeRepository {
 			// Lock order: AdvisoryOauthDynamic (440) -> DashboardIdentities (510) -> OauthDynamicClients (710).
 			lock_registrations(tx.as_mut(), &c.tenant, &c.issuer, &c.redirect_uri)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+				.map_err(crate::Error::from)?;
 			let existing = OAuthDynamicClient::objects()
 				.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
 				.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
@@ -1097,7 +1097,7 @@ impl OAuthAuthorization {
 		pool.atomic(&scope, async |tx| {
 			lock(tx, "pending".into(), 554_002)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+				.map_err(crate::Error::from)?;
 			let now = super::super::models::database_time(tx).await?;
 			Self::objects()
 				.filter(Self::field_expires_at().lte(now))
@@ -1310,7 +1310,7 @@ impl aidash_application::ports::registry::DefinitionLookup for ToolLookup {
 				&version,
 			)
 			.await
-			.map_err(|e| crate::Error::Conflict(e.to_string()))
+			.map_err(crate::Error::from)
 		})
 		.await
 	}

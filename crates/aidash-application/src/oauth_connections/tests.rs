@@ -34,12 +34,14 @@ struct Repo {
 	/// The next commit applies and then fails, as a connection lost before the
 	/// answer would.
 	lose_answer: Arc<AtomicBool>,
-	/// Scopes to open before one cannot be opened.
+	/// Reads of the connections to answer before one fails.
 	opens_before_failure: StdMutex<Option<usize>>,
 	/// A registration whose transaction ends only while the next caller waits
 	/// for the registration lock.
 	ending_registration: StdMutex<Option<DynamicClient>>,
 	unsettled_registrations: AtomicBool,
+	/// Another call commits a refresh just before the next claim.
+	overtake_claim: AtomicBool,
 }
 #[derive(Clone, Copy)]
 enum Registration {
@@ -104,7 +106,15 @@ impl Repository for Repo {
 		{
 			return Err(Error::Conflict("connection changed while updating".into()));
 		}
+		if self.refuse_commit.swap(false, Ordering::SeqCst) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			));
+		}
 		data.rows.insert(row.id, row.clone());
+		if self.lose_answer.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
 		Ok(())
 	}
 	async fn mark_disconnected_and_cancel(
@@ -155,6 +165,11 @@ impl Repository for Repo {
 		_lease_seconds: i64,
 	) -> Result<ClaimOutcome> {
 		let mut data = self.rows.lock().await;
+		if self.overtake_claim.swap(false, Ordering::SeqCst) {
+			let row = data.rows.get_mut(&connection_id).unwrap();
+			row.revision += 1;
+			row.access_expires_at = Some(Utc::now() + Duration::hours(1));
+		}
 		let row = data
 			.rows
 			.get(&connection_id)
@@ -307,6 +322,9 @@ impl Repository for Repo {
 		expected_generation: i64,
 		updated: Option<&OAuthConnection>,
 	) -> Result<()> {
+		if updated.is_some() && self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
 		let mut data = self.rows.lock().await;
 		let valid = data
 			.claims
@@ -783,6 +801,18 @@ async fn oauth_connections_discover_the_configured_url_and_store_the_canonical_r
 	);
 }
 #[tokio::test]
+async fn oauth_connections_use_a_refresh_that_overtook_the_claim() {
+	let f = Fixture::new();
+	f.connect().await;
+	let resource = "https://mcp.example/mcp";
+	f.service.invalidate(&f.owner, resource).await.unwrap();
+	f.repo.overtake_claim.store(true, Ordering::SeqCst);
+	let bearer = f.service.bearer(&f.owner, resource).await.unwrap();
+	assert_eq!(bearer.access_token.expose_secret(), "access-1");
+	assert!(!f.repo.overtake_claim.load(Ordering::SeqCst));
+	assert_eq!(f.oauth.refreshed.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
 async fn oauth_connections_owner_refresh_and_disconnect_lifecycle() {
 	let f = Fixture::new();
 	let id = f.connect().await;
@@ -875,16 +905,18 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 		.await;
 	assert!(refused.is_err_and(|error| error.is_forbidden()));
 	assert!(f.repo.rows.lock().await.rows.is_empty());
-	assert!(
-		f.secrets.0.lock().unwrap().is_empty(),
-		"the unused resource is deleted"
+	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
+	assert_eq!(
+		f.secrets.0.lock().unwrap().keys().collect::<Vec<_>>(),
+		[&client],
+		"only the registered client keeps a resource"
 	);
 
 	let begin = f.begin().await;
 	let id = begin.pending.connection;
 	f.repo.refuse_commit.store(true, Ordering::SeqCst);
 	if unreadable {
-		*f.repo.opens_before_failure.lock().unwrap() = Some(0);
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
 	}
 	let refused = f.service.complete(begin.pending, Some("code"), None).await;
 	assert!(refused.is_err_and(|error| error.is_forbidden()));
@@ -1022,8 +1054,11 @@ async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secr
 	assert_eq!(begun.is_ok(), stored);
 	let clients = f.repo.clients.lock().unwrap().clone();
 	assert_eq!(clients.len(), usize::from(stored));
+	// A begun connection holds a resource of its own.
+	let connections = f.repo.rows.lock().await.rows.len();
+	assert_eq!(connections, usize::from(stored));
 	let secrets = f.secrets.0.lock().unwrap();
-	assert_eq!(secrets.len(), clients.len());
+	assert_eq!(secrets.len(), clients.len() + connections);
 	for client in clients {
 		assert!(
 			secrets[&client.secret_resource]
@@ -1096,7 +1131,7 @@ async fn oauth_connections_revoke_only_a_grant_that_was_not_stored(
 		f.repo.fail_commit.store(true, Ordering::SeqCst);
 	}
 	if unreadable {
-		*f.repo.opens_before_failure.lock().unwrap() = Some(0);
+		*f.repo.opens_before_failure.lock().unwrap() = Some(1);
 	}
 	let outcome = f.service.complete(begin.pending, Some("code"), None).await;
 	assert_eq!(outcome.is_ok(), committed && !unreadable);
@@ -1264,7 +1299,16 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		revision: row.revision,
 		pin: row.pinned_version.clone(),
 	};
-	f.secrets
+	let ClaimOutcome::Acquired(claim) = f
+		.repo
+		.acquire_refresh_claim(&f.owner, id, row.revision, REFRESH_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("a new connection has no refresh in flight");
+	};
+	let intent_version = f
+		.secrets
 		.add_version(
 			TENANT,
 			&row.secret_resource,
@@ -1275,7 +1319,17 @@ async fn oauth_connections_delayed_cleanup_preserves_a_later_refresh_intent() {
 		)
 		.await
 		.unwrap();
-	f.service.prune(&row).await.unwrap();
+	f.repo
+		.mark_refresh_dispatched(&f.owner, claim, &intent_version)
+		.await
+		.unwrap();
+	assert!(!f.service.prune(&row).await.unwrap());
+	// The refresh was sent and its worker is gone.
+	f.repo
+		.mark_refresh_uncertain(&f.owner, claim, &intent_version)
+		.await
+		.unwrap();
+	assert!(!f.service.prune(&row).await.unwrap());
 	assert!(
 		matches!(f.service.bearer(&f.owner,"https://mcp.example/mcp").await,Err(Error::Invalid(code)) if code==domain::CONNECTION_REQUIRED)
 	);
@@ -1555,8 +1609,8 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 			.len(),
 		3
 	);
-	// An expired pin brings the route through refresh while the pass also
-	// considers this connection. Both use the same owner lock.
+	// An expired pin brings the route through refresh. Once the new pin is
+	// committed, a pass may delete the older versions while the route is minted.
 	f.repo
 		.rows
 		.lock()
@@ -1572,16 +1626,12 @@ async fn delayed_broker_cleanup_keeps_newer_rotation_receipts_until_a_pin_commit
 	tokio::pin!(route);
 	tokio::select! {
 		_ = calls.entered.notified() => {},
-		result = &mut route => panic!("route returned before releasing the owner lock: {}", result.is_ok()),
+		result = &mut route => panic!("the route was not held: {}", result.is_ok()),
 	}
-	let pass = f.service.prune_page(None);
-	tokio::pin!(pass);
-	assert!(futures_util::poll!(&mut pass).is_pending());
+	let pass = f.service.prune_page(None).await.unwrap();
+	assert_eq!((pass.cleaned, pass.failed), (1, 0));
 	calls.release.notify_one();
 	route.await.unwrap();
-	assert_eq!(pass.await.unwrap().failed, 0);
-	let pass = f.service.prune_page(None).await.unwrap();
-	assert_eq!(pass.failed, 0);
 	assert_eq!(f.service.prune_page(None).await.unwrap().cleaned, 0);
 	let pin = format!("{}/versions/101", row.secret_resource);
 	assert_eq!(f.repo.rows.lock().await.rows[&row.id].pinned_version, pin);

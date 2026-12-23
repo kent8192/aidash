@@ -150,7 +150,7 @@ impl HomeGenerationRepository for NativeHome {
 	fn with_saved<'o>(
 		&'o self,
 		outside: &'o mut aidash_application::OutsideTx,
-		record: Record,
+		record: &'o Record,
 		exclusive: bool,
 		work: Box<
 			dyn for<'s> FnOnce(

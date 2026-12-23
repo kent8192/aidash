@@ -2,10 +2,13 @@ use super::*;
 use serde_json::json;
 use std::sync::Mutex;
 
+/// The generation and owner token of each person's claim, by Tenant and person.
+type Claims = BTreeMap<(String, String), (i64, Option<Uuid>)>;
+
 #[derive(Clone, Default)]
 struct Memory {
 	rows: Arc<Mutex<Vec<SiteSignin>>>,
-	claims: Arc<Mutex<BTreeMap<(String, String), (i64, Option<Uuid>)>>>,
+	claims: Arc<Mutex<Claims>>,
 	// resource -> version number -> value
 	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
 	/// The caller's authority ended before the deletion.

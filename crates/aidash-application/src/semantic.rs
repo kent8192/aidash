@@ -70,7 +70,7 @@ pub async fn process(
 			Err(error) => return Err(error),
 		};
 	let phase = match prepared {
-		PreparedIndexOutcome::Ready(phase) => phase,
+		PreparedIndexOutcome::Ready(phase) => *phase,
 		PreparedIndexOutcome::Handled => return Ok(true),
 		PreparedIndexOutcome::Skipped => return Ok(false),
 	};
@@ -112,7 +112,7 @@ pub async fn process(
 }
 
 enum PreparedIndexOutcome {
-	Ready(PreparedIndex),
+	Ready(Box<PreparedIndex>),
 	Handled,
 	Skipped,
 }
@@ -305,13 +305,13 @@ async fn prepare_index(
 		Ok(_) => Some(scope.claim(id, INDEX_CLAIM_SECONDS).await?),
 		Err(_) => None,
 	};
-	Ok(PreparedIndexOutcome::Ready(PreparedIndex {
+	Ok(PreparedIndexOutcome::Ready(Box::new(PreparedIndex {
 		plan,
 		entry,
 		digest,
 		claim,
 		pending,
-	}))
+	})))
 }
 
 #[allow(clippy::too_many_arguments)]

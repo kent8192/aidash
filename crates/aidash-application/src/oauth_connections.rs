@@ -307,6 +307,21 @@ fn require_space(row: &OAuthConnection, space: Uuid) -> Result<()> {
 		Err(required())
 	}
 }
+/// Whether a call for `expected`, from `space`, may use this connection.
+fn admit(row: &OAuthConnection, expected: Option<Uuid>, space: Option<Uuid>) -> Result<()> {
+	if let Some(space) = space {
+		require_space(row, space)?;
+	}
+	if expected.is_some_and(|id| id != row.id) {
+		return Err(required());
+	}
+	Ok(())
+}
+/// Whether the access token outlasts the next call without a refresh.
+fn fresh(row: &OAuthConnection) -> bool {
+	row.access_expires_at
+		.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
+}
 fn required() -> Error {
 	Error::Invalid(domain::CONNECTION_REQUIRED.into())
 }
@@ -518,7 +533,6 @@ impl Service {
 			.await?
 			.into_iter()
 			.find(|r| r.resource == resource);
-		let new = existing.is_none();
 		let row = match existing {
 			Some(r) => r,
 			None => {
@@ -817,22 +831,18 @@ impl Service {
 		let calls = self.calls.as_ref().ok_or_else(unavailable)?;
 		let resource = domain::canonical_resource(resource)?;
 		let mut row = self.active_row(owner, &resource).await?;
-		if let aidash_capability::tenant_secret::SecretSubject::ScratchSpace { space, .. } =
-			&call.subject
+		let space = match &call.subject {
+			aidash_capability::tenant_secret::SecretSubject::ScratchSpace { space, .. } => {
+				Some(*space)
+			}
+			_ => None,
+		};
+		admit(&row, expected, space)?;
+		if !fresh(&row)
+			&& let Some(claim) = self
+				.acquire_refresh_claim_waiting(owner, &mut row, expected, space)
+				.await?
 		{
-			require_space(&row, *space)?;
-		}
-		if expected.is_some_and(|id| id != row.id) {
-			return Err(required());
-		}
-		if row
-			.access_expires_at
-			.is_some_and(|t| t <= Utc::now() + Duration::seconds(60))
-		{
-			let claim = self.acquire_refresh_claim_waiting(owner, &mut row).await?;
-			let Some(claim) = claim else {
-				return Err(unavailable());
-			};
 			if let Err(error) = self
 				.repository
 				.mark_refresh_dispatched(owner, claim, "broker")
@@ -886,8 +896,8 @@ impl Service {
 					}
 					return Err(required());
 				}
-				// Unknown broker refresh outcome: keep claim `uncertain` instead
-				// of silently re-sending a rotating refresh token.
+				// The broker may have stored the rotated pair: the next call
+				// asks it again for the same pin (ADR 0100).
 				Err(RefreshFailure::Ambiguous(_)) => {
 					let _ = self
 						.repository
@@ -1274,14 +1284,14 @@ impl Service {
 		intent_version: Option<&str>,
 	) -> Result<()> {
 		if self.calls.is_some() {
-			// Brokered refresh outcome is unknown; fail closed to reconnection.
-			row.state = ConnectionState::NeedsReconnection;
-			row.updated_at = Utc::now();
-			row.revision += 1;
-			self.repository
-				.resolve_uncertain_refresh(owner, row.id, generation, Some(row))
-				.await?;
-			return Ok(());
+			// A broker version seals the pin it replaced, so asking again for
+			// the old pin returns the same rotation. If the response was lost
+			// before a version was stored, the broker reports that the
+			// connection needs reconnection (ADR 0100).
+			return self
+				.repository
+				.resolve_uncertain_refresh(owner, row.id, generation, None)
+				.await;
 		}
 		let base = Intent {
 			connection: row.id,
@@ -1341,39 +1351,50 @@ impl Service {
 		}
 		Ok(row)
 	}
+	/// Claims the refresh of `row`. `None` means that it needs none any more:
+	/// another call refreshed it, or an interrupted refresh was recovered. The
+	/// connection can change while this waits, so `row` is read and admitted
+	/// again.
 	async fn acquire_refresh_claim_waiting(
 		&self,
 		owner: &Owner,
 		row: &mut OAuthConnection,
+		expected: Option<Uuid>,
+		space: Option<Uuid>,
 	) -> Result<Option<RefreshClaim>> {
 		for _ in 0..REFRESH_BUSY_RETRIES {
-			match self
+			let read = row.revision;
+			let outcome = self
 				.repository
-				.acquire_refresh_claim(owner, row.id, row.revision, REFRESH_LEASE_SECONDS)
-				.await?
-			{
-				ClaimOutcome::Acquired(claim) => return Ok(Some(claim)),
-				ClaimOutcome::Busy => {
+				.acquire_refresh_claim(owner, row.id, read, REFRESH_LEASE_SECONDS)
+				.await;
+			let mut stale = None;
+			match outcome {
+				Ok(ClaimOutcome::Acquired(claim)) => return Ok(Some(claim)),
+				// Another call may have committed since `row` was read.
+				Err(error @ Error::Conflict(_)) => stale = Some(error),
+				Err(error) => return Err(error),
+				Ok(ClaimOutcome::Busy) => {
 					tokio::time::sleep(std::time::Duration::from_millis(REFRESH_BUSY_MS)).await;
-					*row = self.active_row(owner, &row.resource).await?;
-					if row
-						.access_expires_at
-						.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
-					{
-						return Ok(None);
-					}
 				}
-				ClaimOutcome::Uncertain {
+				Ok(ClaimOutcome::Uncertain {
 					generation,
 					intent_version,
 					..
-				} => {
+				}) => {
 					self.recover_uncertain(owner, row, generation, intent_version.as_deref())
 						.await?;
-					if row.state != ConnectionState::Active {
-						return Err(required());
-					}
 				}
+			}
+			*row = self.active_row(owner, &row.resource).await?;
+			if let Some(error) = stale
+				&& row.revision == read
+			{
+				return Err(error);
+			}
+			admit(row, expected, space)?;
+			if fresh(row) {
+				return Ok(None);
 			}
 		}
 		Err(unavailable())
@@ -1412,13 +1433,8 @@ impl Service {
 		}
 		let resource = domain::canonical_resource(resource)?;
 		let mut row = self.active_row(owner, &resource).await?;
-		if let Some(space) = space {
-			require_space(&row, space)?;
-		}
-		if row
-			.access_expires_at
-			.is_none_or(|t| t > Utc::now() + Duration::seconds(60))
-		{
+		admit(&row, None, space)?;
+		if fresh(&row) {
 			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};
@@ -1427,7 +1443,10 @@ impl Service {
 				access_token: old.access_token.into(),
 			});
 		}
-		let Some(claim) = self.acquire_refresh_claim_waiting(owner, &mut row).await? else {
+		let Some(claim) = self
+			.acquire_refresh_claim_waiting(owner, &mut row, None, space)
+			.await?
+		else {
 			let Journal::Tokens(old) = self.read(&row, &row.pinned_version).await? else {
 				return Err(unavailable());
 			};

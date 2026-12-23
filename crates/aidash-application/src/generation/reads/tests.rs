@@ -209,6 +209,13 @@ async fn list(repository: &dyn GenerationReads, tenant: &str) -> Result<Vec<Requ
 	))
 	.await
 }
+async fn history(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Vec<History>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::history(outside, repository, tenant, id).await,
+	))
+	.await
+}
 async fn usage(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Usage> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
@@ -296,7 +303,7 @@ async fn subject_scan_skips_denied_rows_and_stops_after_200_visible_requests_und
 	);
 	let calls = repo.calls();
 	assert_eq!(&calls[..2], ["pages", "begin"]);
-	assert_eq!(&calls[calls.len() - 2..], ["finish", "pages.drop"]);
+	assert_eq!(&calls[calls.len() - 2..], ["pages.drop", "finish"]);
 	let state = repo.state.lock().unwrap();
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 1, 0));
 }
@@ -357,7 +364,7 @@ async fn page_failure_finishes_and_rolls_back_the_same_subject_scope() {
 	);
 	assert_eq!(
 		repo.calls(),
-		vec!["pages", "begin", "page:0", "finish", "pages.drop"]
+		vec!["pages", "begin", "page:0", "pages.drop", "finish"]
 	);
 	let state = repo.state.lock().unwrap();
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
@@ -376,7 +383,7 @@ async fn cancellation_releases_page_owner_and_subject_scope_without_success_audi
 	assert_eq!((state.active, state.commits, state.rollbacks), (0, 0, 1));
 	assert_eq!(
 		&state.calls[state.calls.len() - 2..],
-		["scope.drop", "pages.drop"]
+		["pages.drop", "scope.drop"]
 	);
 }
 async fn detail(repo: &Repository, tenant: &str, operation: &str) -> Result<()> {

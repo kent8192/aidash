@@ -1,5 +1,5 @@
 use super::*;
-use crate::tenancy::TenancyScope;
+use crate::{ports::authorization::peer::mappings::MappingWrite, tenancy::TenancyScope};
 use aidash_domain::nodes::DeploymentId;
 use async_trait::async_trait;
 use chrono::DateTime;

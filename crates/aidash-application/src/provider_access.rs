@@ -389,8 +389,8 @@ impl TenantAccess {
 				Error::Invalid("Provider Credential access has no resolved ID".into())
 			})?
 		} else {
-			self.repository
-				.bindings(&context.tenant)
+			outside
+				.exclusive(async || self.repository.bindings(&context.tenant).await)
 				.await?
 				.into_iter()
 				.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
@@ -404,7 +404,9 @@ impl TenantAccess {
 		{
 			return Err(Error::Forbidden);
 		}
-		let row = self.repository.get(&context.tenant, id).await?;
+		let row = outside
+			.exclusive(async || self.repository.get(&context.tenant, id).await)
+			.await?;
 		if row.tenant != context.tenant
 			|| row.provider != provider
 			|| row.base_url != provider.base_url()

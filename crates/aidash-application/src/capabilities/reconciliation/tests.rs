@@ -472,33 +472,32 @@ impl OperationReconciliationScope for Scope {
 	}
 	async fn external_agent_claude_gateway_target(
 		&mut self,
+		pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
 	) -> Result<Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>> {
-		Ok(Some(
-			crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget {
-				tenant: "acme".into(),
-				subject: "alice".into(),
-				timeout_seconds: 600,
-			},
-		))
+		let trace = self.repository.0.lock().unwrap();
+		Ok(match &trace.claude_gateway {
+			// The owner set no key.
+			None | Some(Ok(None)) => None,
+			Some(_) => Some(
+				crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget {
+					tenant: "acme".into(),
+					subject: "alice".into(),
+					owner: pinned
+						.unwrap_or(aidash_domain::external_agent::SecretOwnerScope::Personal),
+					timeout_seconds: 600,
+				},
+			),
+		})
 	}
 	async fn external_agent_claude_gateway_token(
 		&mut self,
 		operation: Uuid,
-		_pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
-	) -> Result<Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>> {
-		Ok(None)
-	}
-	async fn external_agent_claude_gateway_token(
-		&mut self,
-		_operation: Uuid,
 		_target: &crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		self.repository.call("external_agent_claude_gateway")?;
-		let trace = self.repository.0.lock().unwrap();
-		let owner = pinned.unwrap_or(aidash_domain::external_agent::SecretOwnerScope::Personal);
-		match &trace.claude_gateway {
-			Some(Ok(gateway)) => Ok(gateway.clone().map(|gateway| (gateway, owner))),
+		match &self.repository.0.lock().unwrap().claude_gateway {
+			Some(Ok(gateway)) => Ok(gateway.clone()),
 			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
 			None => Ok(None),
 		}

@@ -166,7 +166,7 @@ impl ForeignGenerationReceiver for Repository {
 			self.0.lock().unwrap().leases += 1;
 			let mut scope = Scope(self.0.clone());
 			let result = work(&mut scope, std::marker::PhantomData).await;
-			let outcome = if result.is_ok() {
+			if result.is_ok() {
 				match point(&self.0, "commit").await {
 					Ok(()) => {
 						self.0.lock().unwrap().committed += 1;
@@ -177,9 +177,7 @@ impl ForeignGenerationReceiver for Repository {
 			} else {
 				self.0.lock().unwrap().events.push("rollback".into());
 				result
-			};
-			self.0.lock().unwrap().leases -= 1;
-			outcome
+			}
 		})
 	}
 }

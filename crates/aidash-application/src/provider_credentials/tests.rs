@@ -780,7 +780,15 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	)
 	.await
 	.unwrap();
-	s.settle_failed_write(&refused).await;
+	let ClaimOutcome::Acquired(claim) = s
+		.repository
+		.acquire_claim("alpha", CLAIM_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("the rotation released its claim");
+	};
+	s.settle_failed_write(claim, &refused).await;
 	let state = store.state.lock().await;
 	let states: Vec<_> = (1..=3)
 		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
@@ -857,7 +865,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 	rows.sort();
 	// Leave an unpinned version on the first candidate, and simulate an outage.
 	let first = repo.0.lock().await.rows[&rows[0]].clone();
-	store
+	let uncommitted = store
 		.add_version(
 			&first.tenant,
 			&first.secret_resource,
@@ -865,7 +873,8 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 		)
 		.await
 		.unwrap();
-	*store.disable_failure.lock().await = Some("external outage".into());
+	// It follows the pinned version, so it is destroyed rather than disabled.
+	*store.destroy_failure.lock().await = Some(uncommitted);
 	let first_page = s.reconcile_page(None).await.unwrap();
 	assert_eq!(first_page.cleaned, 0);
 	assert_eq!(first_page.failed, 1);
@@ -883,7 +892,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 			.len(),
 		32
 	);
-	*store.disable_failure.lock().await = None;
+	*store.destroy_failure.lock().await = None;
 	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 0);
 }
 

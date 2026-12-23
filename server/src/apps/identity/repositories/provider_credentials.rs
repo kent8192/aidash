@@ -112,7 +112,7 @@ async fn get_in(
 		.into_iter()
 		.next()
 		.ok_or_else(|| crate::Error::NotFound("Provider Credential".into()))?;
-	contract(row).map_err(|e| crate::Error::Conflict(e.to_string()))
+	contract(row).map_err(crate::Error::from)
 }
 async fn bindings_in(
 	tx: &mut dyn TransactionExecutor,
@@ -125,7 +125,7 @@ async fn bindings_in(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	rows.into_iter()
-		.map(|r| binding(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.map(|r| binding(r).map_err(crate::Error::from))
 		.collect()
 }
 impl NativeRepository {
@@ -411,7 +411,7 @@ impl Repository for NativeRepository {
 		run_scoped(&self.pool, scope, async move |tx| {
 			list_in(tx.as_mut(), &tenant, offset, limit)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))
+				.map_err(crate::Error::from)
 		})
 		.await
 	}
