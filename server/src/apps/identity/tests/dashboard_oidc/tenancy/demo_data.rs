@@ -1189,7 +1189,7 @@ async fn bootstrap_fallback_waits_for_a_concurrent_host_access_reservation_spend
 	.unwrap();
 	// Commit the competing spend while fallback is waiting to grant, after
 	// an unlocked read would already have picked the first identity.
-	sqlx::query(
+	aidash_server::database::native::query(
 		"UPDATE demo_reservations SET spent_at = now(), spent_by = $1 WHERE tenant = $2 AND email = $3",
 	)
 	.bind(second)
