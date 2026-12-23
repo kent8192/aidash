@@ -874,7 +874,10 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(verdict.clone())
 	}
 	/// The visible completion message from an Entry Point the Conductor started.
-	async fn handoff_answer(&self, _task: Uuid) -> Result<Option<String>> {
+	async fn handoff_answer(
+		&self,
+		_task: Uuid,
+	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		Ok(None)
 	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary>;

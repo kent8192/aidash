@@ -3414,6 +3414,8 @@ impl Store {
 		}
 		finalization::terminal(tx, &t).await?;
 		let mut completion = completion.clone();
+		// Before anything reads it: the report is the Home's alone.
+		completion.begin_report();
 		// The completion's own failure is why the attempt ended. Work it left
 		// without a holder is a consequence of that.
 		let already_failed = completion.failed();
@@ -3441,6 +3443,7 @@ impl Store {
 			} else if completion.outcome_reason.is_none() {
 				completion.outcome_reason = Some(reason.clone());
 			}
+			completion.begin_report();
 		}
 		let impossible = completion.failed();
 		if t.parent_id.is_none()
@@ -3514,8 +3517,9 @@ impl Store {
 						handed_over: false,
 					})
 					.collect();
-			completion.text =
-				aidash_domain::unassigned::answer_with_abandoned(&completion.text, &given_up);
+			completion
+				.report
+				.extend(aidash_domain::unassigned::abandoned_report(&given_up));
 		}
 		let unresolved: bool = {
 			let query_bind_1 = id;
@@ -3574,10 +3578,13 @@ impl Store {
 			// Fold, which may still conflict. The transaction that ends the Fold
 			// does both.
 			awaits_fold = fold.pending && super::task_pods::fold::settles_item(tx, t.id).await?;
-			for child in &fold.failed_children {
-				completion.text.push_str("\n\n");
-				completion.text.push_str(child);
-			}
+			completion
+				.report
+				.extend(fold.failed_children.iter().cloned().map(|child| {
+					aidash_domain::agent_result::CompletionNotice::Files(
+						super::task_pods::fold::withheld_child(child),
+					)
+				}));
 			if !fold.failed_children.is_empty() {
 				completion.fold = Some(
 					aidash_domain::scratch::fold::FoldResult::Published

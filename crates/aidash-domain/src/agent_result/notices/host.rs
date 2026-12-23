@@ -2,7 +2,7 @@
 
 use super::super::notice::quoted;
 use super::super::{AgentNotice, Notify};
-use super::{ConductorNotice, PodNotice, QueueNotice, TeamNotice};
+use super::{CompletionNotice, ConductorNotice, PodNotice, QueueNotice, TeamNotice};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +12,7 @@ pub enum HostNotice {
 	Conductor(ConductorNotice),
 	Queue(QueueNotice),
 	Pod(PodNotice),
+	Completion(CompletionNotice),
 }
 
 impl Notify for HostNotice {
@@ -21,6 +22,7 @@ impl Notify for HostNotice {
 			Self::Conductor(notice) => notice.notice(),
 			Self::Queue(notice) => notice.notice(),
 			Self::Pod(notice) => notice.notice(),
+			Self::Completion(notice) => notice.notice(),
 		}
 	}
 }

@@ -1417,6 +1417,7 @@ async fn finish_script(c: &CoreFixture, task: Uuid, stdout: &str) {
 		outcome: None,
 		outcome_reason: None,
 		task_id: task,
+		report: Vec::new(),
 		verdict: None,
 		attachments: Vec::new(),
 		deliverable: Deliverable::default(),

@@ -5,6 +5,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod capability;
+mod completion;
 mod conductor;
 mod goal;
 mod host;
@@ -13,6 +14,7 @@ mod queue;
 mod team;
 
 pub use capability::CapabilityNotice;
+pub use completion::CompletionNotice;
 pub use conductor::{ConductorNotice, ConductorReply, RequestAuthor};
 pub use goal::GoalNotice;
 pub use host::{HostNotice, NoticeText, Said, Writer, render_quoted, render_texts};

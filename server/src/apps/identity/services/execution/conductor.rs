@@ -1123,7 +1123,7 @@ impl WorkerAuthority {
 		&self,
 		run: &aidash_domain::RunMetadata,
 		id: Uuid,
-	) -> Result<Option<String>> {
+	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Err(Error::ForbiddenBecause(
 				aidash_domain::ForbiddenReason::ActorNotAllowed,

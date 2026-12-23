@@ -1256,6 +1256,7 @@ mod tests {
 		let completion = aidash_domain::deliverable::Completion {
 			message_id: Uuid::new_v4(),
 			text: "done".into(),
+			report: vec![],
 			verdict: None,
 			outcome: None,
 			outcome_reason: None,

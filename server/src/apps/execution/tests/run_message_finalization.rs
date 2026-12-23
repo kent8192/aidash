@@ -1210,10 +1210,6 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 	if task_already_failed {
 		let reason = "Report publication failed.";
 		completion.harness_failure = Some(reason.into());
-		completion.text = format!(
-			"Aidash ended the Task as failed: {reason}\n\n{}",
-			completion.text
-		);
 	}
 	leased.context.final_completion = Some(Box::new(completion.clone()));
 	assert!(
@@ -1313,16 +1309,22 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.snapshot(&TEST_FIXTURE, run.thread_id)
 		.await
 		.unwrap();
-	// The Home names the abandoned child once, after the saved answer.
-	let answer = aidash_domain::unassigned::answer_with_abandoned(&completion.text, &abandoning);
+	// The Home names the abandoned child once, in the report beside the saved answer.
+	let abandoned: Vec<_> = aidash_domain::unassigned::abandoned_report(&abandoning)
+		.into_iter()
+		.collect();
+	assert_eq!(abandoned.len(), 1);
 	assert_eq!(
 		snapshot
 			.messages
-			.into_iter()
-			.filter(|message| message.completion.is_some())
-			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == answer)
+			.filter(|message| {
+				message.content == completion.text
+					&& message
+						.completion
+						.as_ref()
+						.is_some_and(|details| details.report.ends_with(&abandoned))
+			})
 			.count(),
 		1
 	);

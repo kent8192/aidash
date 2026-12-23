@@ -38,9 +38,17 @@ impl FoldResult {
 
 	/// This result once the children in `failed` are counted, each named with
 	/// its reason.
-	pub fn with_children(self, failed: &[String]) -> Self {
+	pub fn with_children(self, failed: &[(Uuid, String)]) -> Self {
 		match self {
-			Self::Published if !failed.is_empty() => Self::ParticipantFailed(failed.join("; ")),
+			Self::Published if !failed.is_empty() => Self::ParticipantFailed(
+				failed
+					.iter()
+					.map(|(child, reason)| {
+						format!("Child Task {child} did not hand over all its files: {reason}")
+					})
+					.collect::<Vec<_>>()
+					.join("; "),
+			),
 			own => own,
 		}
 	}

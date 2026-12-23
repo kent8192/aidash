@@ -467,9 +467,9 @@ async fn unresolved_publish_fails_a_task_without_a_goal_instead_of_erroring() {
 			.as_deref()
 			.is_some_and(|reason| reason.contains("reports/top.csv"))
 	);
+	// What Aidash says is not written into the Agent's words.
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion.text.contains("reports/top.csv"),
+		!completion.text.contains("Aidash ended the Task as failed"),
 		"{}",
 		completion.text
 	);
@@ -500,12 +500,22 @@ async fn unresolved_publish_fails_a_could_not_task_and_keeps_the_declaration() {
 		Some("The requested file is missing.")
 	);
 	let completion = fixture.run.context.final_completion.as_ref().unwrap();
-	assert!(completion.harness_failure.is_some());
+	let failure = completion.harness_failure.clone().unwrap();
+	let mut reported = completion.as_ref().clone();
+	reported.begin_report();
+	assert_eq!(
+		reported.report,
+		vec![
+			aidash_domain::agent_result::CompletionNotice::EndedFailed { reason: failure },
+			aidash_domain::agent_result::CompletionNotice::CouldNot {
+				reason: "The requested file is missing.".into()
+			},
+		]
+	);
+	// What Aidash says is not written into the Agent's words.
+	assert_eq!(reported.text, completion.text);
 	assert!(
-		completion.text.contains("Aidash ended the Task as failed")
-			&& completion
-				.text
-				.contains("The Agent could not complete the Task. The requested file is missing."),
+		!completion.text.contains("Aidash ended"),
 		"{}",
 		completion.text
 	);

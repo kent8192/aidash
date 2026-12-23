@@ -10,7 +10,7 @@ use crate::apps::execution::repositories::{
 };
 use crate::database::native::Transaction;
 use aidash_application::{scratch::space_base::LayerPatch, tenancy::TenancyScope};
-use aidash_domain::agent_result::{Notify, PodNotice};
+use aidash_domain::agent_result::{CompletionNotice, PodNotice};
 use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
 	capabilities::Digest,
@@ -451,14 +451,18 @@ pub(super) async fn consume_children(
 				&Query::update()
 					.table("messages")
 					.value_expr(
-						"content",
+						"completion",
 						Expr::cust_with_values(
-							"content || ?",
-							[Expr::value(format!("\n\n{}", notice.notice().render()))],
+							"jsonb_set(completion, '{report}', \
+							 COALESCE(completion -> 'report', '[]'::jsonb) || CAST(? AS jsonb))",
+							[Expr::value(serde_json::to_string(&[
+								CompletionNotice::Files(notice.clone()),
+							])?)],
 						),
 					)
 					.and_where(Expr::col("thread_id").in_subquery(thread))
 					.and_where(Expr::col("idempotency_key").in_subquery(key))
+					.and_where(Expr::col("completion").is_not_null())
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)
@@ -885,7 +889,12 @@ async fn start_locked(
 			child: child.task_id,
 		});
 	}
-	notices.extend(fold::take_failed_children(tx, layer.task_id).await?);
+	notices.extend(
+		fold::take_failed_children(tx, layer.task_id)
+			.await?
+			.into_iter()
+			.map(fold::withheld_child),
+	);
 	if current.id != previous || !waiting.is_empty() {
 		match observe(tx, &layer, pod.as_ref()).await? {
 			Observed::Pinned(notice) => notices.push(notice),

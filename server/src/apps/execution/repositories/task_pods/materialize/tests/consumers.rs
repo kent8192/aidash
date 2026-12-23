@@ -152,6 +152,15 @@ async fn assert_clean(rig: &Rig, blobs: &Counting, archive: &[u8]) {
 	assert_eq!(reservations(rig).await, 0, "no reservation is left");
 }
 
+/// What another Agent receives: the words as they are when Aidash reports nothing.
+fn received(completion: &Completion) -> String {
+	if completion.report.is_empty() {
+		completion.text.clone()
+	} else {
+		completion.delivery().render()
+	}
+}
+
 /// Complete `task` as its Run does; returns its Completion Message.
 async fn finish_task(store: Store, scope: TenancyScope, task: Uuid) -> (Uuid, String) {
 	let key = format!("complete-{task}");
@@ -169,7 +178,7 @@ async fn finish_task(store: Store, scope: TenancyScope, task: Uuid) -> (Uuid, St
 		)
 		.await
 		.unwrap();
-	(completion.message_id, answered.text)
+	(completion.message_id, received(&answered))
 }
 
 async fn complete(store: &Store, rig: &Rig, task: Uuid) -> (Uuid, String) {
@@ -220,7 +229,13 @@ async fn message(rig: &Rig, id: Uuid) -> String {
 		.pop()
 		.expect("the Completion Message is stored");
 	tx.commit().await.unwrap();
-	message.content
+	let completion = &message
+		.completion
+		.as_ref()
+		.expect("it is a Completion Message")
+		.0;
+	let task = serde_json::from_value(completion["task_id"].clone()).unwrap();
+	received(&message.into_completion(task).unwrap())
 }
 
 /// A completed child of `parent` whose result adds `path` to the current
@@ -454,11 +469,10 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 		text,
 		"the answer is what is stored"
 	);
+	assert!(text.contains("Aidash notice [fold_conflicts]"), "{text}");
 	for special in ["sym", "pipe"] {
 		assert!(
-			text.contains(&format!(
-				"Fold conflict: {dir}/{special} (unsupported_file_type)"
-			)),
+			text.contains(&format!("{dir}/{special} (unsupported_file_type)")),
 			"{text}"
 		);
 	}

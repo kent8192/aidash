@@ -1165,7 +1165,10 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
-	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
+	async fn handoff_answer(
+		&self,
+		task: Uuid,
+	) -> Result<Option<aidash_domain::deliverable::ReturnedWork>> {
 		self.0
 			.authority
 			.as_ref()

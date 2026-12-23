@@ -170,7 +170,8 @@ impl RetryFixture {
 			publication =
 				crate::apps::execution::repositories::store::Publication::by(run_id, false);
 		}
-		self.store
+		let completion = self
+			.store
 			.complete_from_run(
 				&self.scope,
 				task.id,
@@ -183,8 +184,8 @@ impl RetryFixture {
 			)
 			.await
 			.unwrap()
-			.1
-			.text
+			.1;
+		completion.delivery().render()
 	}
 }
 
@@ -676,7 +677,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	f.complete(&reader).await;
 
 	let item_text = f.complete(&item).await;
-	assert!(!item_text.contains("Fold conflict"), "{item_text}");
+	assert!(!item_text.contains("fold_conflicts"), "{item_text}");
 
 	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
 	let files = fold::load_base(

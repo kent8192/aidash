@@ -24,7 +24,9 @@ use crate::{
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::agent_result::{HostNotice, NoticeText, QueueNotice, TeamNotice, render_texts};
+use aidash_domain::agent_result::{
+	CompletionNotice, HostNotice, NoticeText, QueueNotice, TeamNotice, render_texts,
+};
 use aidash_domain::{
 	Run, RunControl,
 	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
@@ -1727,9 +1729,13 @@ async fn legacy_recovery_body(
 		return Ok(None);
 	};
 	let key = super::item_completion_key(task, attempts);
-	let content: Option<String> = native::query_scalar(
+	let message = native::query_as::<(String, serde_json::Value)>(
 		&Query::select()
 			.column(("messages", "content"))
+			.expr_as(
+				Expr::cust("COALESCE(messages.completion -> 'report', '[]'::jsonb)"),
+				Alias::new("report"),
+			)
 			.from(Alias::new("messages"))
 			.inner_join(
 				Alias::new("tasks"),
@@ -1740,12 +1746,19 @@ async fn legacy_recovery_body(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
+	.columns(&["content", "report"])
+	.fetch_optional(&mut *tx)
 	.await?;
-	Ok(content.map(|words| NoticeText::Work {
-		aidash: vec![HostNotice::Team(TeamNotice::ResultReference {
+	let Some((words, report)) = message else {
+		return Ok(None);
+	};
+	let report: Vec<CompletionNotice> = serde_json::from_value(report)?;
+	Ok(Some(NoticeText::Work {
+		aidash: std::iter::once(HostNotice::Team(TeamNotice::ResultReference {
 			delivery: delivery_id,
-		})],
+		}))
+		.chain(report.into_iter().map(HostNotice::Completion))
+		.collect(),
 		words: vec![aidash_domain::agent_result::Said {
 			by: aidash_domain::agent_result::Writer::Agent,
 			text: words,

@@ -150,18 +150,17 @@ pub fn decide_children(summary: &ChildTaskSummary, told: &BTreeSet<Uuid>) -> Chi
 	ChildrenDecision::AbandonAndWait(abandon)
 }
 
-/// What separates the model's answer from the names of the abandoned subtasks.
-const ABANDONED_PREFIX: &str =
-	"\n\nNobody was given these subtasks, so they were abandoned during this Run: ";
-
-/// The answer followed by the fixed sentence naming the abandoned Tasks. Only
-/// the Home calls this, once, with the set it committed (#1952): the answer is
-/// free text, so nobody can tell later which part of it was added.
-pub fn answer_with_abandoned(answer: &str, abandoned: &[UnassignedTask]) -> String {
-	if abandoned.is_empty() {
-		return answer.to_owned();
-	}
-	format!("{answer}{ABANDONED_PREFIX}{}.", title_list(abandoned))
+/// The report entry that names the abandoned Tasks. Only the Home calls this, once,
+/// with the set it committed (#1952).
+pub fn abandoned_report(abandoned: &[UnassignedTask]) -> Option<CompletionNotice> {
+	(!abandoned.is_empty()).then(|| CompletionNotice::Abandoned {
+		titles: abandoned
+			.iter()
+			.take(LIST_LIMIT)
+			.map(|task| task.title.clone())
+			.collect(),
+		more: abandoned.len().saturating_sub(LIST_LIMIT),
+	})
 }
 
 /// At most [`LIST_LIMIT`] quoted titles, then a count of the rest.

@@ -4,6 +4,7 @@ use crate::{
 	authorization::{access::Access, execution::conductor::work_queues::WorkQueueRuntime},
 	database::native,
 };
+use aidash_domain::deliverable::ReturnedWork;
 use aidash_domain::{
 	RunControl, RunMetadata, RunPhase, Task, TaskModel, TaskStatus, ThreadSnapshot,
 };
@@ -353,7 +354,10 @@ struct MemberTask {
 	task: Uuid,
 }
 
-pub(crate) async fn visible_return(access: &mut Access, task: &Task) -> Result<Option<String>> {
+pub(crate) async fn visible_return(
+	access: &mut Access,
+	task: &Task,
+) -> Result<Option<ReturnedWork>> {
 	let mut unconfirmed = false;
 	visible_return_checked(access, task, &mut unconfirmed).await
 }
@@ -362,7 +366,7 @@ async fn visible_return_checked(
 	access: &mut Access,
 	task: &Task,
 	unconfirmed: &mut bool,
-) -> Result<Option<String>> {
+) -> Result<Option<ReturnedWork>> {
 	let message: Option<aidash_domain::Message> = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -380,7 +384,13 @@ async fn visible_return_checked(
 		let outcome = access.message_visible(&message).await;
 		match access.classify_row(outcome).await? {
 			crate::authorization::access::RowVisibility::Visible => {
-				return Ok(Some(message.content));
+				return Ok(Some(ReturnedWork {
+					report: message
+						.completion
+						.map(|completion| completion.report)
+						.unwrap_or_default(),
+					answer: message.content,
+				}));
 			}
 			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,
 			crate::authorization::access::RowVisibility::Hidden => {}
@@ -443,7 +453,10 @@ async fn node_activity(
 				};
 				return Ok(NodeActivity {
 					state,
-					result: visible_return_checked(access, &task, unconfirmed).await?,
+					// The Card shows the peer's own words.
+					result: visible_return_checked(access, &task, unconfirmed)
+						.await?
+						.map(|work| work.answer),
 				});
 			}
 			crate::authorization::access::RowVisibility::Unconfirmed(_) => *unconfirmed = true,

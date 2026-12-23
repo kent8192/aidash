@@ -7304,8 +7304,11 @@ async fn settle_in_tx_inner(
 												rid,
 												Some(completion.text.clone()),
 											);
-											for notice in notices {
+											for mut notice in notices {
 												if notice.recipient.is_some() {
+													notice
+														.messages
+														.extend(completion.report_delivery());
 													prog.pending_notices.push(PendingItemNotice {
 														recipient: notice.recipient,
 														messages: notice.messages,
@@ -7447,10 +7450,13 @@ async fn settle_in_tx_inner(
 													None,
 													Some(completion.text.clone()),
 												);
-												for notice in pass_res.notices {
+												for mut notice in pass_res.notices {
 													if let Some(rec) = &notice.recipient
 														&& members.contains(rec)
 													{
+														notice
+															.messages
+															.extend(completion.report_delivery());
 														prog.pending_notices.push(
 															PendingItemNotice {
 																recipient: notice.recipient,
@@ -7744,8 +7750,7 @@ async fn settle_in_tx_inner(
 				if item.status == QueueItemStatus::Completed
 					&& let Some(pass) = &item.pass
 				{
-					content.push_str("\n\n");
-					content.push_str(&pass.content);
+					content.push(NoticeText::agent(pass.content.clone()));
 				}
 				let item = item.clone();
 				let pass = state
@@ -7792,7 +7797,7 @@ async fn settle_in_tx_inner(
 						NewMessage {
 							thread,
 							sender: "system",
-							content: &content,
+							content: &render_texts(&content),
 							key: Some(&pass_key),
 							publisher: pass_producer
 								.map_or(Publisher::System, Publisher::SystemRelay),
@@ -8312,15 +8317,17 @@ async fn settle_in_tx_inner(
 				)
 				.await?;
 			let item = state.runtime.queues[&queue_name].state.items[&item_id].clone();
-			let mut content = completion.text.clone();
-			if content.trim().is_empty() {
-				content = manifest_content(manifest)?;
-			}
+			let mut content = if completion.text.trim().is_empty() {
+				let mut content = manifest_content(manifest)?;
+				content.extend(completion.report_delivery());
+				content
+			} else {
+				vec![completion.delivery()]
+			};
 			if item.status == QueueItemStatus::Completed
 				&& let Some(pass) = &item.pass
 			{
-				content.push_str("\n\n");
-				content.push_str(&pass.content);
+				content.push(NoticeText::agent(pass.content.clone()));
 			}
 			let pass = state
 				.runtime
@@ -8366,7 +8373,7 @@ async fn settle_in_tx_inner(
 					NewMessage {
 						thread,
 						sender: "system",
-						content: &content,
+						content: &render_texts(&content),
 						key: Some(&pass_key),
 						publisher: pass_producer.map_or(Publisher::System, Publisher::SystemRelay),
 						cause: state.cause(),
@@ -11278,6 +11285,7 @@ mod tests {
 			deliverable: Default::default(),
 			// Words about a conflict, such as a quoted report, decide nothing.
 			text: "The other report said: Fold conflict: src/lib.rs".into(),
+			report: Vec::new(),
 			message_id: Uuid::new_v4(),
 			verdict: Some(judgment(Verdict::Met, "ok")),
 			outcome: Some(TaskOutcome::Done),

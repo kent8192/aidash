@@ -113,14 +113,14 @@ async fn end_stale_wait(
 	// The end of the hand-over was never read as a wake, so its answer goes
 	// with this turn.
 	if let Some(child) = run.recovery.handoff_task.take()
-		&& let Some(answer) = home.handoff_answer(child).await?
+		&& let Some(work) = home.handoff_answer(child).await?
 	{
 		run.context.push(ContextEvent::Evidence {
 			items: vec![EvidenceItem::new(
 				"thread_events",
 				None,
 				false,
-				json!([{"kind":"work_return","task_id":child,"answer":answer}]),
+				json!([work.event(child)]),
 			)],
 		});
 	}

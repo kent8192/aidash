@@ -4478,16 +4478,9 @@ impl<'a> Executor<'a> {
 						if let Some(declaration) = declaration {
 							completion.outcome = Some(declaration.outcome);
 							completion.outcome_reason = declaration.reason;
-							if could_not && let Some(reason) = &completion.outcome_reason {
-								completion.text = format!("The Agent could not complete the Task. {reason}\n\n{}", completion.text);
-							}
 						}
 						if let Some(reason) = harness_failure {
 							completion.harness_failure = Some(reason.clone());
-							completion.text = format!(
-								"Aidash ended the Task as failed: {reason}\n\n{}",
-								completion.text
-							);
 						}
 						self.environment.collect_deliverable(outside, run, &mut completion, &answer.attachments).await?;
 						if let Some(guard) = guard {
@@ -5746,7 +5739,7 @@ impl<'a> Executor<'a> {
 							})
 						});
 						if let Some(child) = ended_handoff {
-								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+								returned = home.handoff_answer(child).await?.map(|work| work.event(child));
 								run.recovery.handoff_task = None;
 							}
 						if team_was_out && !has_more {
