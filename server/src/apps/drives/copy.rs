@@ -349,9 +349,9 @@ async fn admit(
 	};
 
 	// Repeating a call with the same key returns its first result, so that record answers
-	// before any check can refuse. A key reused for another file goes on to the digest check.
-	if let Some(first) = sessions::written(access, input.idempotency_key, run.id).await?
-		&& names_source(store, &first, &input.drive)
+	// before any check can refuse.
+	if let Some(first) =
+		sessions::completed_copy(access, input.idempotency_key, &copy_call(run, input)).await?
 	{
 		return Ok(Admission::Answer(first));
 	}
@@ -445,7 +445,7 @@ async fn admit(
 		path,
 		entry.file.digest
 	]));
-	if let Some(cached) = sessions::cached_written(access, input.idempotency_key, &digest).await? {
+	if let Some(cached) = sessions::cached_copy(access, input.idempotency_key, &digest).await? {
 		return Ok(Admission::Answer(cached));
 	}
 	if check_storage_hold {
@@ -461,13 +461,15 @@ async fn admit(
 	})))
 }
 
-/// Whether a recorded copy is of the Drive file `asked` names.
-fn names_source(store: &Store, result: &Value, asked: &aidash_domain::drive::FileLocation) -> bool {
-	let source = &result["source"]["drive"];
-	let node = store.deployment.parse_tool_node(&asked.node).ok();
-	let path = aidash_domain::drive::path(&asked.path).ok();
-	node.is_some_and(|node| source["node"] == json!(node.as_str()))
-		&& path.is_some_and(|path| source["path"] == json!(path))
+fn copy_call(run: &Run, input: &Copy) -> crate::apps::execution::capabilities::sessions::CopyCall {
+	crate::apps::execution::capabilities::sessions::CopyCall {
+		run: run.id,
+		arguments: crate::registry::digest(&json!([
+			input.drive.node,
+			input.drive.path,
+			input.drive.version
+		])),
+	}
 }
 
 /// Admit the copy again now that its bytes are in place, and record its result.
@@ -501,11 +503,11 @@ async fn complete(
 		"media_type": copied.entry.file.media_type,
 		"source": {"drive": {"node": copied.node, "path": copied.entry.file.path, "version": copied.entry.file.added_in_version}},
 	});
-	sessions::cache_written(
+	sessions::cache_copy(
 		access,
 		input.idempotency_key,
 		&copied.digest,
-		run.id,
+		&copy_call(run, input),
 		&value,
 	)
 	.await?;

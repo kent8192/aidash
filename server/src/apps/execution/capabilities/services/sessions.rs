@@ -236,24 +236,29 @@ pub(crate) async fn cache(
 	.await
 	.map_err(Into::into)
 }
-/// Keep the result of a copy into `run`'s Scratch Space under `key`.
-pub(crate) async fn cache_written(
+/// A copy into a Run's Scratch Space: the Run, and the arguments it was called with.
+pub(crate) struct CopyCall {
+	pub run: Uuid,
+	pub arguments: String,
+}
+/// Keep the result of `call` under `key`.
+pub(crate) async fn cache_copy(
 	access: &mut Access,
 	key: Uuid,
 	digest: &str,
-	run: Uuid,
+	call: &CopyCall,
 	result: &Value,
 ) -> Result<()> {
 	cache(
 		access,
 		key,
 		digest,
-		&serde_json::json!({"run": run, "result": result}),
+		&serde_json::json!({"run": call.run, "arguments": call.arguments, "result": result}),
 	)
 	.await
 }
-/// What [`cache_written`] kept, for a call admitted with the same `digest`.
-pub(crate) async fn cached_written(
+/// What [`cache_copy`] kept, for a call admitted with the same `digest`.
+pub(crate) async fn cached_copy(
 	access: &mut Access,
 	key: Uuid,
 	digest: &str,
@@ -262,13 +267,20 @@ pub(crate) async fn cached_written(
 		.await?
 		.map(|mut record| record["result"].take()))
 }
-/// What an earlier attempt of `run`'s copy kept under `key`. A retry answers it before any
-/// check can refuse, since a refusal would say that nothing was written (ADR 0258). The caller
-/// still matches the source the result names against the one asked for.
-pub(crate) async fn written(access: &mut Access, key: Uuid, run: Uuid) -> Result<Option<Value>> {
+/// What an earlier attempt of `call` kept under `key`. A retry answers it before any check can
+/// refuse, since a refusal would say that nothing was written (ADR 0258). Another Run, or other
+/// arguments, find nothing here and go through every check.
+pub(crate) async fn completed_copy(
+	access: &mut Access,
+	key: Uuid,
+	call: &CopyCall,
+) -> Result<Option<Value>> {
 	let record = crate::apps::execution::repositories::sessions::recorded(access, key).await?;
 	Ok(record
-		.filter(|record| record["run"] == serde_json::json!(run))
+		.filter(|record| {
+			record["run"] == serde_json::json!(call.run)
+				&& record["arguments"] == serde_json::json!(call.arguments)
+		})
 		.map(|mut record| record["result"].take()))
 }
 #[cfg(test)]

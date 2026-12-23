@@ -1789,11 +1789,9 @@ impl WorkerAuthority {
 				let metadata = run.metadata();
 				let access = lease.access_mut();
 				// A repeat of a completed copy returns its first result before any check can
-				// refuse. A key reused for another attachment or path goes on to the digest check.
-				if let Some(first) = sessions::written(access, key, run.id).await?
-					&& first["source"]["attachment_id"] == json!(attachment_id)
-					&& input["path"].as_str().is_none_or(|path| first["path"] == json!(path))
-				{
+				// refuse.
+				let call = sessions::CopyCall { run: run.id, arguments: crate::registry::digest(&input) };
+				if let Some(first) = sessions::completed_copy(access, key, &call).await? {
 					return Ok(first);
 				}
 				subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
@@ -1917,7 +1915,7 @@ impl WorkerAuthority {
 					path,
 					record["sha256"]
 				]));
-				if let Some(cached) = sessions::cached_written(access, key, &digest).await? {
+				if let Some(cached) = sessions::cached_copy(access, key, &digest).await? {
 					return Ok(cached);
 				}
 				let tenant = access.identity.tenant.clone();
@@ -1961,7 +1959,7 @@ impl WorkerAuthority {
 					"digest":record["sha256"], "media_type":media_type,
 					"source":{"message_id":record["message_id"],"attachment_id":attachment_id},
 				});
-				sessions::cache_written(lease.access_mut(), key, &digest, run.id, &value).await?;
+				sessions::cache_copy(lease.access_mut(), key, &digest, &call, &value).await?;
 				Ok(value)
 			}
 			.await;
