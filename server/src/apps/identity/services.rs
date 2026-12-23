@@ -35,6 +35,7 @@ pub mod provider_authorizations;
 pub mod provider_credential_command;
 pub mod provider_credentials;
 pub(crate) mod receiving_keys;
+pub(crate) mod run_inputs;
 pub mod secret_store_recovery;
 pub mod sign_in;
 pub mod subject_credential_command;
@@ -44,6 +45,7 @@ pub mod tenant_purge;
 pub mod tenant_secret_readiness;
 pub mod tenant_secrets;
 pub mod tenants;
+pub mod time_zones;
 
 pub mod node_purge;
 pub mod remote_renewal;
@@ -57,6 +59,8 @@ pub(crate) mod manual_keys;
 pub(crate) mod memory_scope;
 pub mod oauth_clients;
 pub(crate) mod org_chart;
+pub mod reports;
+pub(crate) mod secret_authority;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;

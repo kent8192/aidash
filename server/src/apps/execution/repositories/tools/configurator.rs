@@ -480,12 +480,21 @@ fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 	Ok(())
 }
 
-pub(super) async fn execute(
-	f: &Federation,
-	run: &Run,
-	name: &str,
-	mut input: Value,
-) -> Result<Value> {
+/// Run one configuration tool on a task of its own. It sends whole requests
+/// through the Deployment's routes, and each route opens the `OutsideTx` root of
+/// its task, which the tool call that waits here already holds (ADR 0234).
+pub(super) async fn execute(f: &Federation, run: &Run, name: &str, input: Value) -> Result<Value> {
+	let (f, run, name) = (f.clone(), run.clone(), name.to_owned());
+	let done = crate::database::provider_io::try_isolated_task_scoped(async move {
+		perform(&f, &run, &name, input).await
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	done.apply_refusal_note();
+	done.value
+}
+
+async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Result<Value> {
 	let api = Api {
 		runtime: f,
 		caller: Caller::from_run(f, run).await?,

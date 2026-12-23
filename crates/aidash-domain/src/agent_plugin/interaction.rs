@@ -584,16 +584,16 @@ mod tests {
 			context: crate::provider::ModelContext::Sampling(crate::provider::SamplingContext {
 				sampling_messages: sample.messages,
 			}),
-			max_output_tokens: sample.max_tokens,
+			max_output_tokens: Some(sample.max_tokens),
 			..Default::default()
 		};
-		assert_eq!(request.max_output_tokens, 32);
+		assert_eq!(request.max_output_tokens, Some(32));
 		assert_eq!(
 			request.input_body(),
 			json!({"messages":[{"role":"system","content":"server instructions"},{"role":"user","content":"server question"},{"role":"assistant","content":"prior server answer"}]})
 		);
 		assert!(request.cache_identity().is_none());
-		assert!(request.estimated_total_tokens() > 32);
+		assert!(request.projection_bytes() > 32);
 	}
 
 	#[test]

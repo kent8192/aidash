@@ -27,6 +27,8 @@ use std::collections::BTreeSet;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedCapability {
+	/// Waits for a placement lock survive worker turnover.
+	PlacementWait,
 	/// `ToolCallState` carries the end of an admitted Tool Batch.
 	ToolBatchState,
 	/// `RecoveryState` remembers steps that ran with Degraded context (ADR 0059).
@@ -39,6 +41,8 @@ pub enum PersistedCapability {
 	ConnectionWait,
 	/// A Run can suspend on a durable operation or thread event.
 	EventWait,
+	/// An ascending wait page is still being drained.
+	WaitContinuation,
 	/// A saved completion names the Unassigned Tasks it abandons (#772).
 	UnassignedAbandonment,
 	/// Early abandonments must survive waits and worker recovery (#818).
@@ -49,20 +53,36 @@ pub enum PersistedCapability {
 	OutageRetryState,
 	/// An external delegation waits for a subscription reset or new input.
 	ExternalAgentAllowanceWait,
+	/// A Run waits for the Card Writer to settle held Card work (ADR 0227 §1).
+	SettleWait,
+	/// A Participant waits on a Conductor Request, or the Conductor counts
+	/// refused turn ends over open ones (ADR 0240).
+	ConductorRequests,
+	/// A Run can wait for a hold the Profile Coordinator owns (ADR 0252 §6).
+	ProfileHoldWait,
+	/// A provider saw this Run's Skill source envelopes without their integrity
+	/// pins (#2014), so a Worker that renders them pinned must not resume it.
+	PublicSkillRendering,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
+		Self::PlacementWait,
 		Self::ToolBatchState,
 		Self::DegradedContext,
 		Self::McpCallState,
 		Self::McpSentRound,
 		Self::ConnectionWait,
 		Self::EventWait,
+		Self::WaitContinuation,
 		Self::UnassignedAbandonment,
 		Self::EarlyUnassignedAbandonment,
 		Self::OutageWait,
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
+		Self::SettleWait,
+		Self::ConductorRequests,
+		Self::ProfileHoldWait,
+		Self::PublicSkillRendering,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -71,17 +91,23 @@ impl PersistedCapability {
 	}
 	pub fn name(self) -> &'static str {
 		match self {
+			Self::PlacementWait => "placement_wait",
 			Self::ToolBatchState => "tool_batch_state",
 			Self::DegradedContext => "degraded_context",
 			Self::McpCallState => "mcp_call_state",
 			Self::McpSentRound => "mcp_sent_round",
 			Self::ConnectionWait => "connection_wait",
+			Self::WaitContinuation => "wait_continuation",
 			Self::EventWait => "event_wait",
 			Self::UnassignedAbandonment => "unassigned_abandonment",
 			Self::EarlyUnassignedAbandonment => "early_unassigned_abandonment",
 			Self::OutageWait => "outage_wait",
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
+			Self::SettleWait => "settle_wait",
+			Self::ConductorRequests => "conductor_requests",
+			Self::ProfileHoldWait => "profile_hold_wait",
+			Self::PublicSkillRendering => "public_skill_rendering",
 		}
 	}
 }
@@ -135,6 +161,16 @@ impl RecoveryState {
 					.filter(|outage| outage.short_retries_exhausted)
 					.map(|_| PersistedCapability::OutageRetryState),
 			)
+			.chain(
+				self.wait_continuation
+					.as_ref()
+					.map(|_| PersistedCapability::WaitContinuation),
+			)
+			.chain(
+				self.placement
+					.as_ref()
+					.map(|_| PersistedCapability::PlacementWait),
+			)
 			.chain((!self.degraded.is_empty()).then_some(PersistedCapability::DegradedContext))
 			.chain(
 				self.thread_event_cursor
@@ -155,17 +191,26 @@ impl RecoveryState {
 					|| !self.connection_refusals.is_empty())
 				.then_some(PersistedCapability::ConnectionWait),
 			)
+			.chain(
+				(self.conductor_request.is_some() || self.conductor_refusals.is_some())
+					.then_some(PersistedCapability::ConductorRequests),
+			)
+			.chain(
+				self.public_skill_rendering
+					.then_some(PersistedCapability::PublicSkillRendering),
+			)
 	}
 }
 impl RunState {
 	/// Every `ToolCallState` a suspended or running state continues from.
-	fn tool_states(&self) -> Option<&ToolCallState> {
+	pub(super) fn tool_states(&self) -> Option<&ToolCallState> {
 		match self {
 			Self::ToolCall(s) => Some(s),
 			Self::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Operation { resume, .. }
 				| WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => Some(resume),
 				WaitingState::Timer {
 					resume: ResumeState::ToolCall(s),
@@ -180,6 +225,10 @@ impl RunState {
 					..
 				}
 				| WaitingState::Human {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => Some(s),
@@ -205,6 +254,8 @@ impl StateRequirements {
 			.chain(recovery.required_capabilities())
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. })).then_some(PersistedCapability::OutageWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ExternalAgentAllowance { .. })).then_some(PersistedCapability::ExternalAgentAllowanceWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Settle { .. })).then_some(PersistedCapability::SettleWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ProfileHold { .. })).then_some(PersistedCapability::ProfileHoldWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { .. } | WaitingState::TaskWait { .. })).then_some(PersistedCapability::EventWait))
 			.collect();
 		Self(needed.into_iter().map(|c| c.name().to_owned()).collect())

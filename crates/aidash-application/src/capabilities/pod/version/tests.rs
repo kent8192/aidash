@@ -1,21 +1,35 @@
 use super::*;
 use crate::ports::{
-	blob_store::{BlobStore, memory::MemoryBlobStore},
-	capabilities::execution_pod::{FileManifestRequest, FileReadRequest, FileSearchRequest},
+	blob_store::{
+		BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+		memory::MemoryBlobStore,
+	},
+	capabilities::execution_pod::{
+		FileManifestRequest, FileReadRequest, FileSearchRequest, SearchPosition,
+	},
 };
 use sha2::{Digest as _, Sha256};
 
 async fn tree(files: &[(&str, &str)]) -> StoredTree {
+	let files: Vec<_> = files
+		.iter()
+		.map(|(path, text)| (*path, text.as_bytes()))
+		.collect();
+	let (blobs, stored) = store(&files).await;
+	StoredTree::new(blobs, "tenant", stored)
+}
+
+async fn store(files: &[(&str, &[u8])]) -> (Arc<MemoryBlobStore>, BTreeMap<String, StoredFile>) {
 	let blobs = Arc::new(MemoryBlobStore::default());
 	let mut stored = BTreeMap::new();
 	for (path, text) in files {
-		let digest = Digest::from_bytes(Sha256::digest(text.as_bytes()).into());
+		let digest = Digest::from_bytes(Sha256::digest(text).into());
 		blobs
 			.put_if_absent(
 				"tenant",
 				digest,
 				text.len() as u64,
-				Box::pin(std::io::Cursor::new(text.as_bytes().to_vec())),
+				Box::pin(std::io::Cursor::new(text.to_vec())),
 			)
 			.await
 			.unwrap();
@@ -27,7 +41,7 @@ async fn tree(files: &[(&str, &str)]) -> StoredTree {
 			},
 		);
 	}
-	StoredTree::new(blobs, "tenant", stored)
+	(blobs, stored)
 }
 
 #[tokio::test]
@@ -187,4 +201,229 @@ async fn manifest_resumes_after_root_files_with_nested_ignore_rules() {
 			.collect::<Vec<_>>(),
 		["a/.gitignore", "a/file.txt", "a/keep.tmp"]
 	);
+}
+
+fn lines(pattern: &str, seconds: u64) -> FileSearchRequest {
+	FileSearchRequest {
+		scratch_space_id: "space".into(),
+		pattern: pattern.into(),
+		path: None,
+		glob: None,
+		regex: false,
+		max_results: 3,
+		after: None,
+		seconds,
+	}
+}
+
+/// A match counts only in a file that is text to its end, also when the rest
+/// is one line too long to search and characters lie across two reads.
+#[rstest::rstest]
+#[case::text(&[], true)]
+#[case::invalid(&[0xff], false)]
+#[case::cut_character(&[0xe3, 0x81], false)]
+#[case::binary(&[0], false)]
+#[tokio::test]
+async fn a_match_before_an_overlong_line_needs_the_whole_file_to_be_text(
+	#[case] end: &[u8],
+	#[case] found: bool,
+) {
+	let mut content = b"target\n".to_vec();
+	content.extend("\u{3042}".repeat(500_000).as_bytes());
+	content.extend(end);
+	let (blobs, stored) = store(&[("a.log", &content)]).await;
+	let tree = StoredTree::new(blobs, "tenant", stored);
+	for _ in 0..2 {
+		let page = tree.file_search(&lines("target", 60)).await.unwrap();
+		assert_eq!(page.matches.len(), usize::from(found));
+		assert_eq!(page.truncated, found, "the overlong line was not searched");
+		assert!(page.next.is_none());
+	}
+}
+
+/// How long the slow store takes for each 64 KiB.
+const READ: std::time::Duration = std::time::Duration::from_millis(100);
+
+struct Slow(Arc<MemoryBlobStore>, std::time::Duration);
+
+struct SlowReader {
+	inner: BlobReader,
+	wait: std::pin::Pin<Box<tokio::time::Sleep>>,
+	each: std::time::Duration,
+}
+
+impl tokio::io::AsyncRead for SlowReader {
+	fn poll_read(
+		mut self: std::pin::Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+		out: &mut tokio::io::ReadBuf<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::task::ready!(self.wait.as_mut().poll(cx));
+		let next = tokio::time::Instant::now() + self.each;
+		self.wait.as_mut().reset(next);
+		self.inner.as_mut().poll_read(cx, out)
+	}
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Slow {
+	async fn put_if_absent(
+		&self,
+		_: &str,
+		_: Digest,
+		_: u64,
+		_: BlobReader,
+	) -> crate::Result<PutResult> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn get(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		range: Option<std::ops::Range<u64>>,
+	) -> crate::Result<Option<BlobReader>> {
+		let inner = self.0.get(tenant, digest, range).await?;
+		Ok(inner.map(|inner| -> BlobReader {
+			Box::pin(SlowReader {
+				inner,
+				wait: Box::pin(tokio::time::sleep(self.1)),
+				each: self.1,
+			})
+		}))
+	}
+	async fn exists(&self, _: &str, _: Digest) -> crate::Result<bool> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn delete(&self, _: &str, _: Digest) -> crate::Result<()> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn delete_tenant(&self, _: &str) -> crate::Result<()> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn put_if_absent_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: &str,
+		_: Digest,
+		_: u64,
+		_: StorageGeneration,
+		_: BlobReader,
+	) -> crate::Result<PutResult> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn get_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: &str,
+		_: Digest,
+		_: StorageGeneration,
+		_: Option<std::ops::Range<u64>>,
+	) -> crate::Result<Option<BlobReader>> {
+		unreachable!("a stored tree reads by digest")
+	}
+	async fn exists_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: &str,
+		_: Digest,
+		_: StorageGeneration,
+	) -> crate::Result<bool> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn delete_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: &str,
+		_: Digest,
+		_: StorageGeneration,
+	) -> crate::Result<()> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn stage_stream_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: &str,
+		_: BlobReader,
+	) -> crate::Result<StagedBlob> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn publish_staged_at(
+		&self,
+		_: OutsideIo<'_>,
+		_: StagedBlob,
+		_: StorageGeneration,
+	) -> crate::Result<PutResult> {
+		unreachable!("a stored tree is only read")
+	}
+	async fn abort_staged_at(&self, _: OutsideIo<'_>, _: StagedBlob) -> crate::Result<()> {
+		unreachable!("a stored tree is only read")
+	}
+}
+
+/// Checking and searching a log the store streams slowly takes many pages.
+/// Each ends within its time, and together they give every match once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_stored_stream_is_searched_page_by_page_within_the_time() {
+	// About 3 MiB, one line in 4,000 matching, with an overlong line inside.
+	let filler = format!("{}\n", "x".repeat(99));
+	let mut content = String::new();
+	let mut expected = Vec::new();
+	for number in 1..=20_000_u64 {
+		if number == 9_000 {
+			content.push_str(&"y".repeat(1_100_000));
+			content.push('\n');
+		} else if number.is_multiple_of(4_000) {
+			content.push_str("slow-stream-target\n");
+			expected.push(("logs/a.log".to_owned(), number));
+		} else {
+			content.push_str(&filler);
+		}
+	}
+	expected.push(("logs/b.log".to_owned(), 1));
+	let (blobs, stored) = store(&[
+		("logs/a.log", content.as_bytes()),
+		("logs/b.log", b"slow-stream-target"),
+	])
+	.await;
+	let mut request = lines("slow-stream-target", 1);
+	let mut found = Vec::new();
+	let mut pages = 0;
+	loop {
+		pages += 1;
+		assert!(pages < 200, "the search makes progress");
+		// Every page is a request of its own over a new tree.
+		let tree = StoredTree::new(
+			Arc::new(Slow(blobs.clone(), READ)),
+			"tenant",
+			stored.clone(),
+		);
+		let started = tokio::time::Instant::now();
+		let page = tree.file_search(&request).await.unwrap();
+		assert!(
+			started.elapsed() <= std::time::Duration::from_millis(1_100),
+			"page {pages} took {:?}",
+			started.elapsed()
+		);
+		found.extend(
+			page.matches
+				.into_iter()
+				.map(|found| (found.path, found.line)),
+		);
+		let Some(next) = page.next else {
+			break;
+		};
+		assert!(page.truncated);
+		request.after = Some(next);
+	}
+	assert!(pages > 5, "the file does not fit one page");
+	assert_eq!(found, expected);
+}
+
+/// A store that answers nothing within the time is an error, not a page that
+/// ends where it began.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_read_nothing_is_an_error() {
+	let (blobs, stored) = store(&[("a.txt", b"target")]).await;
+	let tree = StoredTree::new(Arc::new(Slow(blobs, READ * 100)), "tenant", stored);
+	assert!(tree.file_search(&lines("target", 1)).await.is_err());
 }

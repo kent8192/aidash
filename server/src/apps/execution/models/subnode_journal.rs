@@ -71,7 +71,7 @@ pub struct JournalParticipant {
 
 use crate::{Error, Result};
 use aidash_domain::topology::{
-	journal::{self, Command, Decision, Event, State},
+	journal::{self, Command, Decision, Effect, Event, State},
 	team::Notice,
 };
 use reinhardt::db::{
@@ -81,7 +81,7 @@ use reinhardt::db::{
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
@@ -100,14 +100,20 @@ pub(crate) struct Stream {
 }
 
 pub(crate) enum Append {
-	Written(Event, Vec<Notice>),
+	Written(Event, Vec<Notice>, Vec<Effect>),
 	Replay(Event),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EffectPolicy {
+	Return,
+	RequireNone,
 }
 
 impl Stream {
 	pub(crate) async fn rows(&self, tx: &mut dyn TransactionExecutor) -> Result<Vec<JournalEvent>> {
 		let mut committed = self.committed(tx).await?;
-		let pending = batch::pending(tx, self).await?;
+		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
 		if let Some(first) = pending.first()
 			&& first.sequence != committed.last().map_or(1, |r| r.sequence + 1)
 		{
@@ -125,19 +131,153 @@ impl Stream {
 			.await
 			.map_err(framework)
 	}
+	pub(crate) async fn committed_range(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		min_sequence: i64,
+		max_sequence: i64,
+	) -> Result<Vec<JournalEvent>> {
+		if max_sequence < min_sequence {
+			return Ok(Vec::new());
+		}
+		let (sql, values) = Query::select()
+			.columns(
+				[
+					"subnode",
+					"tenant",
+					"node",
+					"card",
+					"sequence",
+					"management_subnode",
+					"dedup_key",
+					"event",
+				]
+				.map(Alias::new),
+			)
+			.from(Alias::new("subnode_journal_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+			.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+			.and_where(Expr::col("sequence").gte(Expr::value(min_sequence)))
+			.and_where(Expr::col("sequence").lte(Expr::value(max_sequence)))
+			.and_where(crate::database::native::committed_row(None))
+			.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+			.build(PostgresQueryBuilder);
+		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+		rows.into_iter()
+			.map(|row| {
+				let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+				serde_json::from_value(row.data).map_err(Error::from)
+			})
+			.collect()
+	}
+	pub(crate) async fn uncommitted_rows(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		committed_max: i64,
+		has_direct_appends: bool,
+	) -> Result<Vec<JournalEvent>> {
+		let mut rows = if has_direct_appends {
+			let (sql, values) = Query::select()
+				.columns(
+					[
+						"subnode",
+						"tenant",
+						"node",
+						"card",
+						"sequence",
+						"management_subnode",
+						"dedup_key",
+						"event",
+					]
+					.map(Alias::new),
+				)
+				.from(Alias::new("subnode_journal_events"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(Expr::col("subnode").eq(Expr::value(self.subnode)))
+				.and_where(Expr::col("sequence").gt(Expr::value(committed_max)))
+				.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+				.build(PostgresQueryBuilder);
+			tx.fetch_all(&sql, convert_values(values))
+				.await?
+				.into_iter()
+				.map(|row| {
+					let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+					serde_json::from_value(row.data).map_err(Error::from)
+				})
+				.collect::<Result<Vec<JournalEvent>>>()?
+		} else {
+			Vec::new()
+		};
+		let pending = batch::pending(tx, &self.tenant, &BTreeSet::from([self.subnode])).await?;
+		if let Some(first) = pending.first() {
+			let expected = rows
+				.last()
+				.map_or(committed_max + 1, |row| row.sequence + 1);
+			if first.sequence != expected {
+				return Err(batch::conflict());
+			}
+			rows.extend(pending);
+		}
+		Ok(rows)
+	}
+
+	/// Fetch one tenant's streams in sequence order. The pending suffix belongs
+	/// only to this transaction, up to its current savepoint cursor.
+	pub(crate) async fn rows_for(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subnodes: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = Self::stored_rows_for(tx, tenant, subnodes).await?;
+		for row in batch::pending(tx, tenant, subnodes).await? {
+			let rows = by_stream.entry(row.subnode).or_default();
+			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
+				return Err(batch::conflict());
+			}
+			rows.push(row);
+		}
+		Ok(by_stream)
+	}
+	pub(crate) async fn stored_rows_for(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subnodes: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
+		for row in JournalEvent::objects()
+			.filter(JournalEvent::field_tenant().eq(tenant.to_owned()))
+			.filter(JournalEvent::field_subnode().is_in(subnodes.iter().copied()))
+			.order_by(&["subnode", "sequence"])
+			.all_with_executor(tx)
+			.await
+			.map_err(framework)?
+		{
+			by_stream.entry(row.subnode).or_default().push(row);
+		}
+		Ok(by_stream)
+	}
 	pub(crate) fn decode(&self, rows: Vec<JournalEvent>) -> Result<Vec<Event>> {
+		self.decode_with_management(rows)
+			.map(|pairs| pairs.into_iter().map(|(event, _)| event).collect())
+	}
+	pub(crate) fn decode_with_management(
+		&self,
+		rows: Vec<JournalEvent>,
+	) -> Result<Vec<(Event, Option<Uuid>)>> {
 		rows.into_iter()
 			.map(|row| {
 				let event: Event = serde_json::from_value(row.event.0)?;
 				if i64::try_from(event.sequence).ok() != Some(row.sequence)
 					|| row.dedup_key != event.dedup_key
+					|| row.tenant != self.tenant
+					|| row.subnode != self.subnode
 					|| row.card != self.card
 					|| self.node != row.node
 					|| event.trace_id != row.card
 				{
 					return Err(Error::Internal("Inconsistent Subnode Journal row".into()));
 				}
-				Ok(event)
+				Ok((event, row.management_subnode))
 			})
 			.collect()
 	}
@@ -147,6 +287,37 @@ impl Stream {
 		tx: &mut dyn TransactionExecutor,
 		command: Command,
 		management_subnode: Option<Uuid>,
+	) -> Result<Append> {
+		self.append_checked(tx, command, management_subnode, EffectPolicy::Return)
+			.await
+	}
+
+	pub(crate) async fn append_checked(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
+	) -> Result<Append> {
+		self.append_checked_with_policy(
+			tx,
+			command,
+			management_subnode,
+			policy,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append_checked`] under an explicit admission policy, for the
+	/// changes only the Conductor Request contract admits (ADR 0240 §8).
+	pub(crate) async fn append_checked_with_policy(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
 	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
@@ -158,23 +329,49 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		let (event, notices) = match journal::decide(&before, command)
-			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+		// Legacy queue snapshots are replay-only. Recover an existing
+		// receipt before fencing a stale writer, without appending a refusal.
+		if prior.is_none()
+			&& let journal::Change::ItemsAdvanced(progress) = &command.change
+			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
 		{
-			Decision::Accepted { event, notices } => (event, notices),
-			Decision::Refused { event, .. } => (event, vec![]),
-			Decision::Duplicate => {
-				return events
-					.into_iter()
-					.find(|e| Some(&e.sequence) == prior)
-					.map(Append::Replay)
-					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
-			}
-		};
-		let mut after = before.clone();
-		after
-			.apply(&event)
-			.map_err(|reason| Error::Internal(format!("Invalid decided event: {reason:?}")))?;
+			return Err(Error::Conflict(
+				"Legacy queue snapshots are replay-only".into(),
+			));
+		}
+		let (event, notices, effects, after) =
+			match journal::decide_with(&before, command, admission)
+				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+			{
+				Decision::Accepted {
+					state,
+					event,
+					notices,
+					effects,
+				} => (event, notices, effects, *state),
+				Decision::Refused { event, .. } => {
+					let mut after = before.clone();
+					after.apply(&event).map_err(|reason| {
+						Error::Internal(format!("Invalid decided event: {reason:?}"))
+					})?;
+					(event, vec![], vec![], after)
+				}
+				Decision::Duplicate => {
+					return events
+						.into_iter()
+						.find(|e| Some(&e.sequence) == prior)
+						.map(Append::Replay)
+						.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+				}
+			};
+		// A caller may handle this error and commit other work. A staged or
+		// inserted receipt would suppress the effects on a same-key retry.
+		if matches!(policy, EffectPolicy::RequireNone) && !effects.is_empty() {
+			return Err(Error::Internal(format!(
+				"Subnode Journal change emitted {} effects without Store applier",
+				effects.len()
+			)));
+		}
 		let row = JournalEvent {
 			subnode: self.subnode,
 			tenant: self.tenant.clone(),
@@ -190,7 +387,7 @@ impl Stream {
 			batch::insert(tx, &row).await?;
 			self.project(tx, &before, &after).await?;
 		}
-		Ok(Append::Written(event, notices))
+		Ok(Append::Written(event, notices, effects))
 	}
 
 	async fn project(
@@ -267,8 +464,12 @@ impl Stream {
 					state
 						.queues
 						.get(name)
+						.filter(|q| state.stopped.is_none() && !q.state.stopped)
 						.and_then(|q| q.executions.get(id))
-						.is_some_and(|exec| exec.needs_follow_up(name))
+						.is_some_and(|exec| {
+							exec.needs_follow_up(name)
+								|| (exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+						})
 				};
 				if previous == current && follow_up(before) == follow_up(after) {
 					continue;

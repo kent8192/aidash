@@ -17,20 +17,27 @@ impl AgentTestProfile {
 		tenant: &str,
 		id: &str,
 	) -> Result<TestProfile> {
-		use reinhardt::query::{ColumnRef, LockType};
-		let (sql, values) = Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Share)
-			.build(PostgresQueryBuilder);
-		let row = tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or_else(|| Error::NotFound("test profile".into()))?;
+		use reinhardt::query::ColumnRef;
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::AgentTestProfiles,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{id}"
+			))],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("test profile".into()))?;
 		Ok(serde_json::from_value(
-			QueryRow::from_backend_row(row).data,
+			QueryRow::from_backend_row(row.into_inner()).data,
 		)?)
 	}
 
@@ -76,15 +83,22 @@ impl AgentTestProfile {
 		id: &str,
 		input: &ProfileInput,
 	) -> Result<TestProfile> {
-		let existing = Self::objects()
-			.filter(Self::field_tenant().eq(tenant))
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.into_iter()
-			.next();
+		let existing = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::AgentTestProfiles,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{id}"
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?;
 		if existing.as_ref().map_or(0, |row| row.revision) != input.expected_revision {
 			return Err(Error::Conflict("test profile changed".into()));
 		}

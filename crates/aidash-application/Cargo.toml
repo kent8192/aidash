@@ -10,6 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-proof.workspace = true
+aidash-runner-protocol.workspace = true
 hmac = "0.12"
 secrecy = { version = "0.10", features = ["serde"] }
 aidash-capability.workspace = true
@@ -34,9 +36,7 @@ subtle = "2"
 base64 = "0.22"
 
 regex = "1"
-fancy-regex = "0.17"
-ignore = "0.4"
-globset = "0.4"
+fancy-regex = "0.16"
 
 metrics.workspace = true
 

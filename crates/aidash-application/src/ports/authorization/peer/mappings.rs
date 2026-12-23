@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
-pub trait MappingWrite: Send + Sized {
+pub trait MappingWrite: Send {
 	async fn policy(&mut self, tenant: &str) -> Result<()>;
 	async fn credential_subject(&mut self, tenant: &str, id: Uuid) -> Result<Option<String>>;
 	/// Decides whether the writer may set `input`, whose credential acts as
@@ -39,7 +39,6 @@ pub trait MappingWrite: Send + Sized {
 	async fn insert(&mut self, tenant: &str, input: &PeerMappingInput) -> Result<Option<Mapping>>;
 	async fn update(&mut self, tenant: &str, input: &PeerMappingInput) -> Result<Option<Mapping>>;
 	async fn history(&mut self, mapping: &Mapping) -> Result<()>;
-	async fn commit(self) -> Result<()>;
 }
 #[async_trait]
 pub trait MappingAccess: Send {
@@ -60,12 +59,36 @@ pub trait MappingAccess: Send {
 	fn environment(&mut self) -> &mut Value;
 	fn context(&mut self) -> &mut Value;
 }
+/// Work that borrows one [`MappingWrite`] and leaves the transaction with its scope.
+pub type MappingWriteWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn MappingWrite,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// What one authority of a mapped or same-Tenant subject does.
+pub type MappingAccessWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn MappingAccess,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait MappingRepository: Send + Sync {
-	type Write: MappingWrite;
-	type Access: MappingAccess;
 	fn deployment(&self) -> &DeploymentId;
-	async fn begin_write(&self, scope: &TenancyScope, enabled: bool) -> Result<Self::Write>;
+	fn with_write<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		enabled: bool,
+		work: MappingWriteWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	async fn resolved(
 		&self,
 		tenant: &TenantName,
@@ -74,18 +97,22 @@ pub trait MappingRepository: Send + Sync {
 		subject: &str,
 	) -> Result<Option<Mapping>>;
 	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>>;
-	async fn begin_access(
-		&self,
-		mapping: &Mapping,
-		subject: &str,
+	fn with_access<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		mapping: Mapping,
+		subject: String,
 		exclusive: bool,
-	) -> Result<Self::Access>;
+		work: MappingAccessWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// An authority for a subject of the Tenant's own policy that holds no
 	/// credential: a Node of the same Tenant acting for one of its subjects.
-	async fn begin_subject(
-		&self,
-		tenant: &TenantName,
-		subject: &str,
+	fn with_subject<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		tenant: TenantName,
+		subject: String,
 		exclusive: bool,
-	) -> Result<Self::Access>;
+		work: MappingAccessWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

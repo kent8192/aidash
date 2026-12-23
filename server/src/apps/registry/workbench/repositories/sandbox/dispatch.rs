@@ -3,47 +3,78 @@ use super::{Repository, Scope};
 use crate::apps::registry::workbench::models::{AgentTestProfile, AgentTestSession};
 use crate::authorization::identity::Actor;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::sandbox::dispatch::{RealDispatchRepository, RealDispatchScope},
 };
 use aidash_domain::registry::{EntityRef, Entry, workbench::profile::TestProfile};
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
-		Ok(Box::new(Scope {
-			tx: self.store.pool.begin(&self.actor.tenancy()?).await?,
-			actor: self.actor.clone(),
-			tenant_actions: self.tenant_actions.clone(),
-			node_id: self.node_id.clone(),
-			ceilings: self.store.test_limit_ceilings,
-			tenant_secrets: self.store.tenant_secrets.clone(),
-			capabilities: self.store.capabilities.clone(),
-		}))
+	fn with_real<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.store.pool;
+		let actor = self.actor.clone();
+		let tenant_actions = self.tenant_actions.clone();
+		let node_id = self.node_id.clone();
+		let ceilings = self.store.test_limit_ceilings;
+		let tenant_secrets = self.store.tenant_secrets.clone();
+		let capabilities = self.store.capabilities.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						tx,
+						actor,
+						tenant_actions,
+						node_id,
+						ceilings,
+						tenant_secrets,
+						capabilities,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl RealDispatchScope for Scope {
+impl RealDispatchScope for Scope<'_> {
 	async fn lock_identity(&mut self) -> Result<()> {
 		if let Actor::Subject(identity) = &self.actor {
 			let policy = self.tx.pool().dashboard_policy();
 			identity
-				.lock_native(&mut self.tx, false, policy.as_ref())
+				.lock_native(self.tx, false, policy.as_ref())
 				.await?;
 		}
 		Ok(())
 	}
 	async fn profile(&mut self, tenant: &str, id: &str) -> Result<TestProfile> {
-		AgentTestProfile::locked(&mut self.tx, tenant, id)
+		AgentTestProfile::locked(self.tx, tenant, id)
 			.await
 			.map_err(Into::into)
 	}
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
 		crate::apps::registry::services::admission::definition(
-			&mut self.tx,
+			self.tx,
 			&reference.id,
 			&reference.version,
 		)
@@ -51,7 +82,7 @@ impl RealDispatchScope for Scope {
 		.map_err(Into::into)
 	}
 	async fn write_calls(&mut self, id: Uuid, calls: Value, running: bool) -> Result<()> {
-		AgentTestSession::calls(&mut self.tx, id, calls, running)
+		AgentTestSession::calls(self.tx, id, calls, running)
 			.await
 			.map_err(Into::into)
 	}
@@ -69,12 +100,5 @@ impl RealDispatchScope for Scope {
 			));
 		};
 		service.call_secret(tenant, name, endpoint, call).await
-	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
-		Box::new(self.tx)
-			.rollback()
-			.await
-			.map_err(crate::Error::from)
-			.map_err(Into::into)
 	}
 }
