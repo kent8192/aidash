@@ -42,7 +42,7 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
         export const requests=[];
         export async function sessionFetch(path,options){
           requests.push({path,options});
-          return requests.length<=6 ? new Response("UPLOAD_ASSEMBLING",{status:409}) : new Response(null,{status:204});
+          return requests.length<=6 ? new Response(requests.length===2?"UPLOAD_RESERVATION_CHANGED":"UPLOAD_ASSEMBLING",{status:409}) : new Response(null,{status:204});
         }`
                     : `
         export const attempts=[];
@@ -76,6 +76,8 @@ test("a slow assembly keeps its upload and permanent conflicts are not retried",
     ["UPLOAD_ASSEMBLING", true],
     ["UPLOAD_OFFSET_MISMATCH", true],
     ["UPLOAD_BUSY", true],
+    ["UPLOAD_RESERVATION_CHANGED", true],
+    ["BLOB_DELETING: the bytes are being removed; retry shortly", true],
     ["UPLOAD_CLAIMED", false],
     ["STORAGE_QUOTA", false],
   ]) {
