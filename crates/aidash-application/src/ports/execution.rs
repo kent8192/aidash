@@ -12,6 +12,7 @@ use aidash_domain::{
 	*,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -30,14 +31,21 @@ pub struct ThreadEvent {
 	pub duty_event: Option<serde_json::Value>,
 }
 
+impl ThreadEvent {
+	pub fn ends_wait_for(&self, task: Uuid) -> bool {
+		self.duty_event.is_none()
+			&& self.task_id == task
+			&& aidash_domain::WaitFilter::ENDING.contains(&self.status.as_str())
+	}
+}
+
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
-pub struct ThreadEvents {
-	/// The newest changes, oldest first. The store bounds how many it returns.
+pub struct WaitEvents {
 	pub events: Vec<ThreadEvent>,
-	/// How many older changes the bound left out. The Run's cursor moves past
-	/// them, so only this count tells the Agent that it was not told of them.
-	pub dropped: u64,
+	pub next_cursor: i64,
+	pub has_more: bool,
+	pub upper_bound_gen: i64,
 }
 
 /// Validated projection of the registered agent configuration used by execution.
@@ -57,9 +65,9 @@ pub struct ExecutionAgent {
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
 	pub harness_contract: aidash_domain::harness_contract::HarnessContract,
-	/// Pinned through the Run's Binding snapshot; `off` when the definition
-	/// names none (ADR 0019).
-	pub prompt_cache: aidash_domain::projection::PromptCache,
+	/// As pinned through the Run's Binding snapshot; `None` means enabled
+	/// (ADR 0115).
+	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -132,12 +140,45 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
-/// Work Queue progress of one Task Plan Task.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Work Queue progress of one Task Plan Task. `done` counts every item that
+/// ended; `completed`, `failed` and `cancelled` say how (#1902).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
+	#[serde(default)]
+	pub completed: u32,
+	#[serde(default)]
+	pub failed: u32,
+	#[serde(default)]
+	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
+}
+
+impl From<aidash_domain::settlement::QueueOutcomeCounts> for QueueProgress {
+	fn from(counts: aidash_domain::settlement::QueueOutcomeCounts) -> Self {
+		Self {
+			done: counts.done,
+			completed: counts.completed,
+			failed: counts.failed,
+			cancelled: counts.cancelled,
+			running: counts.running,
+			left: counts.left,
+		}
+	}
+}
+
+impl From<QueueProgress> for aidash_domain::settlement::QueueOutcomeCounts {
+	fn from(progress: QueueProgress) -> Self {
+		Self {
+			done: progress.done,
+			completed: progress.completed,
+			failed: progress.failed,
+			cancelled: progress.cancelled,
+			running: progress.running,
+			left: progress.left,
+		}
+	}
 }
 
 /// What one Task Plan Task is doing and for how long (#1418 decision 6).
@@ -154,7 +195,7 @@ pub struct PlanTaskActivity {
 }
 
 /// A Conductor's Task Plan as the wait logic and the wake results read it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlanActivity {
 	pub now: chrono::DateTime<chrono::Utc>,
 	/// Tasks the Conductor waits on: member Tasks of Running or Stopping plan Tasks,
@@ -163,6 +204,125 @@ pub struct PlanActivity {
 	/// Plan Tasks that are Ready with all dependencies met.
 	pub not_started: Vec<String>,
 	pub tasks: Vec<PlanTaskActivity>,
+	/// Set by [`ExecutionHome::plan_wake`], which reads it with the activity.
+	#[serde(flatten, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<PlanSettlement>,
+}
+
+fn is_zero(count: &usize) -> bool {
+	*count == 0
+}
+
+/// What has settled in the Conductor's work, under the names `task_plan_read`
+/// gives it, with the same counts for the same Run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanSettlement {
+	#[serde(rename = "settlement_rollup")]
+	pub rollup: aidash_domain::settlement::WorkRollupSnapshot,
+	pub deliverables: aidash_domain::settlement::DeliverableCounts,
+	/// The newest technical failures, at most [`PlanFailure::LIST_LIMIT`].
+	#[serde(rename = "failed_tasks", skip_serializing_if = "Vec::is_empty")]
+	pub failures: Vec<PlanFailure>,
+	/// How many older ones that limit left out.
+	#[serde(rename = "failed_tasks_omitted", skip_serializing_if = "is_zero")]
+	pub failures_omitted: usize,
+}
+
+/// The technical failure that ended one Task of the Conductor's work.
+///
+/// The Conductor's Run may use the whole cause on its own Node (ADR 0253 Section
+/// 2). The serialized form goes to the model, so it has the public code alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanFailure {
+	pub task_id: Uuid,
+	pub thread_id: Uuid,
+	#[serde(flatten)]
+	public: aidash_domain::settlement::PublicFailure,
+	#[serde(skip)]
+	cause: aidash_domain::settlement::FailureDisclosure,
+	#[serde(skip)]
+	retry_class: aidash_domain::settlement::RetryClass,
+}
+
+impl PlanFailure {
+	pub const LIST_LIMIT: usize = 20;
+
+	/// `retry_class` is the one of the whole settlement: a call that nobody
+	/// recorded keeps a failure with a person that its cause alone would retry.
+	pub fn new(
+		task_id: Uuid,
+		thread_id: Uuid,
+		failure: &aidash_domain::settlement::BoundaryFailure,
+		retry_class: aidash_domain::settlement::RetryClass,
+	) -> Self {
+		Self {
+			task_id,
+			thread_id,
+			public: failure.disclose_external_or_model(),
+			cause: failure.disclose_same_node_authorized(Some(thread_id), None, false),
+			retry_class,
+		}
+	}
+
+	/// Origin and code, for this Node only.
+	pub fn cause(&self) -> &aidash_domain::settlement::FailureDisclosure {
+		&self.cause
+	}
+
+	/// Who may retry the Task, as Reports and a Goal resume judge it. For this
+	/// Node only.
+	pub fn retry_class(&self) -> aidash_domain::settlement::RetryClass {
+		self.retry_class
+	}
+}
+
+/// What a gated wait asks the Card Writer to verify in the transaction that
+/// saves it (ADR 0240 §6, §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitGate {
+	/// A Conductor wait that leaves the Card's work to `tasks`, the Tasks it
+	/// waits on (none: whatever its Task still waits on). The Card Writer maps
+	/// them onto the Card-wide wait graph and evaluates the wait against the
+	/// Card's Conductor Request ledger.
+	ConductorAbandon {
+		wait: aidash_domain::conductor_wait::AbandoningWait,
+		tasks: Vec<Uuid>,
+	},
+	/// A Participant waits on the Conductor Request it opened.
+	Participant {
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	},
+}
+
+/// The outcome of a gated wait save.
+#[derive(Debug)]
+pub enum GatedSave {
+	/// The wait was saved, with the gate the Card Writer chose.
+	Saved,
+	/// The Card Writer refused the wait. Nothing was saved.
+	Denied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// The Participant need not wait: its reply already reached this Run or
+	/// the request closed. Nothing was saved; `note` tells the model why.
+	Resume { note: String },
+}
+
+/// Whether a Participant parked on its Conductor Request may resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConductorReplyGate {
+	/// The reply was delivered to this Run and is in its readable inputs.
+	Resume,
+	/// Keep waiting: for the decision, or for its delivery when
+	/// `pending_delivery`.
+	Wait { pending_delivery: bool },
+	/// The request closed without a reply for this Run; `note` says how.
+	Closed { note: String },
+}
+
+/// Owned progress writer used by the display-only inference progress flusher
+/// inside an isolated `TaskGroup` child (ADR 0234).
+#[async_trait]
+pub trait InferenceProgressWriter: Send + Sync {
+	async fn append(&self, batch: &[InferenceProgress]) -> Result<()>;
 }
 
 #[async_trait]
@@ -178,13 +338,74 @@ pub trait ExecutionStore: Send + Sync {
 		Ok(None)
 	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
-	/// Saving `model.completed` also closes the Run's pending Inference Attempt as
-	/// accepted, in the same transaction. When the stale-input check rejects the
-	/// save, the pending attempt is closed as discarded instead.
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Whether a Run waiting on a shared Outage may take its turn now.
+	async fn outage_turn(
+		&self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<crate::ports::activation::OutageTurn> {
+		Ok(crate::ports::activation::OutageTurn::Now)
+	}
+	/// Release the worker lease without changing the Run or emitting an event.
+	async fn release_lease(&self, _run: Uuid, _token: Uuid) -> Result<()> {
+		Ok(())
+	}
+	/// Save a wait the Card Writer verifies first, in the same transaction
+	/// (ADR 0240 §6). A store without Conductor Requests saves it unchecked.
+	/// The store may adjust the Participant gate it saves (`pending_delivery`).
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		gate: WaitGate,
+	) -> Result<GatedSave> {
+		let _ = gate;
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
+	/// Answering `Resume` records that the reply reached the Run's inputs.
+	async fn conductor_reply(
+		&self,
+		_run: &Run,
+		_request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<ConductorReplyGate> {
+		Ok(ConductorReplyGate::Resume)
+	}
+	/// Whether the Conductor may complete its Card now; `None` when it may.
+	/// The Card Writer checks again when the completion commits.
+	async fn conductor_completion_gate(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(None)
+	}
+	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
+	/// Inference Attempt as accepted, in the same transaction. When the
+	/// stale-input check rejects the save, the pending attempt is closed as
+	/// discarded instead.
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
+	/// How the shared outage ended that the Run waits for since a delegation used up
+	/// its account's allowance, or `None` when something else woke the Run. Reading it
+	/// changes nothing. Saving `execution.resumed` with the reason in the receipt ends
+	/// the wait, so a worker that stops before that save is woken again.
+	async fn external_agent_allowance_end(
+		&self,
+		_run: &Run,
+		_operation: Uuid,
+	) -> Result<Option<ExternalAgentSeatHoldState>> {
+		Ok(None)
+	}
 	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
 	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
 		Ok(false)
@@ -216,6 +437,16 @@ pub trait ExecutionStore: Send + Sync {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()>;
+	/// Owned progress writer so the display-only flusher can run in an isolated
+	/// `TaskGroup` child alongside inference (ADR 0234).
+	fn progress_writer(
+		&self,
+		_run: &Run,
+		_token: Uuid,
+		_attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		None
+	}
 	/// Close a pending attempt without an Accepted Response and record its marker.
 	/// Closing an attempt that already has an outcome changes nothing.
 	async fn finish_inference(
@@ -228,39 +459,81 @@ pub trait ExecutionStore: Send + Sync {
 	/// Persist inference inputs without ending the worker's current lease. Return
 	/// the updated Run revision so the response uses the same durable boundary.
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.sources_observed")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
 	}
 	/// Persist a step that ran with Degraded context without ending the
 	/// worker's lease, and emit `execution.semantic_degraded` (ADR 0059).
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_degraded")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
+		.await
 	}
 	/// Journal platform notices and publish the Run event without ending the lease.
 	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.memory_notice").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryNotice,
+		)
+		.await
+	}
+	/// Persist updated `MemoryRecall` hydration digests and authorization
+	/// rewrite counter without ending the lease.
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
+		)
+		.await
 	}
 	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_recovered")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticRecovered,
+		)
+		.await
 	}
-	/// Persist a newly pinned Estimate Snapshot without ending the worker's
-	/// lease, before the step relies on it, so a resumed step reuses it.
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned").await
+	/// Persist `RecoveryState::public_skill_rendering` without ending the
+	/// worker's lease, before a provider sees a Skill envelope without its pins,
+	/// so a Worker that renders them pinned can no longer lease the Run.
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SkillRenderingPinned,
+		)
+		.await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.plugin_tools_pinned")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
+		)
+		.await
 	}
 	/// A known MCP wire outcome or input answer, retaining the current lease.
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.mcp_checkpoint").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::McpCheckpoint,
+		)
+		.await
 	}
 	/// Publish a sampling completion and finish its attempt atomically.
 	async fn finish_sampling(
@@ -275,17 +548,6 @@ pub trait ExecutionStore: Send + Sync {
 		self.finish_inference(run, token, attempt, ProgressOutcome::Accepted)
 			.await?;
 		Ok(result)
-	}
-	/// The newest calibration samples of one key, newest first, at most
-	/// [`aidash_domain::provider::estimate::CALIBRATION_WINDOW`]. Samples are
-	/// Deployment-wide and carry no Run, Tenant or attempt identifiers. A
-	/// store without samples leaves every key on the byte estimate.
-	async fn calibration_samples(
-		&self,
-		_upstream_model: &str,
-		_projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Ok(Vec::new())
 	}
 	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
 	/// The Duty script this Run executes instead of asking a model (#1011,
@@ -329,6 +591,13 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// A placement attempt stopped before dispatch. Preserve that proof for
+	/// crash recovery without spending a Tool delivery retry.
+	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"placement journal unavailable".into(),
+		))
+	}
 	/// Record an undelivered attempt under the lease. The operation stays pending
 	/// until it succeeds or its Run stops.
 	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {
@@ -404,6 +673,13 @@ pub trait ExecutionStore: Send + Sync {
 		output: &Value,
 		agent_refusal: bool,
 	) -> Result<Value>;
+	async fn acknowledge_journal_query(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
+		Ok(())
+	}
 	async fn reconciliation_request(
 		&self,
 		run: &mut Run,
@@ -420,6 +696,35 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		dispatch: &UsageDispatch,
 	) -> Result<()>;
+	/// Best-effort diagnostic reads and writes use a different transaction
+	/// from dispatch and settlement. A missing adapter cannot certify a hit.
+	async fn previous_cache_request(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_purpose: aidash_domain::provider::usage::UsagePurpose,
+		_role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		Ok(aidash_domain::provider::cache::Previous::Gap)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		Ok(())
+	}
+	/// Optional owned future for running diagnostic witness persistence in an
+	/// isolated child task overlapping usage settlement (ADR 0234).
+	fn cache_diagnostic_task(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Option<std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>> {
+		None
+	}
 	/// Complete a dispatched Usage Record at most once. A record already marked
 	/// unknown by a later dispatch stays unchanged.
 	async fn complete_usage_record(
@@ -541,6 +846,13 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// The Conductor's Task Plan with what has settled in it, both from one state
+	/// of the plan and with the authority of its Run. Work it handed out without
+	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
+	/// or when the read took too long.
+	async fn plan_wake(&self) -> Result<Option<PlanActivity>> {
+		Ok(None)
+	}
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		Ok(Vec::new())
@@ -604,6 +916,7 @@ pub trait ExecutionHome: Send + Sync {
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
 	async fn response_message(
 		&self,
+		outside: &mut crate::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,
@@ -629,12 +942,19 @@ pub trait ExecutionTool: Send + Sync {
 	fn validate_input(&self, _input: &Value) -> Result<()> {
 		Ok(())
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value>;
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value>;
 	fn mcp_rounds(&self) -> bool {
 		false
 	}
 	async fn mcp_round(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
@@ -642,7 +962,7 @@ pub trait ExecutionTool: Send + Sync {
 		inputs: Option<Arc<dyn super::tools::PluginInputs>>,
 	) -> Result<aidash_domain::agent_plugin::interaction::ToolRound> {
 		let _ = (checkpoint, inputs);
-		self.invoke(run, input, key)
+		self.invoke(outside, run, input, key)
 			.await
 			.map(aidash_domain::agent_plugin::interaction::ToolRound::Complete)
 	}
@@ -657,17 +977,32 @@ pub trait ExecutionTool: Send + Sync {
 	/// Dispatch-time checks that `invoke` performs before execution. A Tool Batch
 	/// admits every call before dispatching any of them, while it holds the
 	/// Run's authority scope, so checks never wait behind a sibling's execution.
-	async fn admit(&self, _run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		Ok(input)
 	}
 	/// Execute an input returned by `admit`.
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
-		self.invoke(run, admitted, key).await
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
+		self.invoke(outside, run, admitted, key).await
 	}
 }
 #[async_trait]
 pub trait InferenceReservation: Send {
-	async fn settle(self: Box<Self>, response: &ModelResponse) -> Result<()>;
+	async fn settle(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()>;
 	/// Release a reservation the provider never charged: its request never
 	/// left this node, or the provider proved a Context Overflow before any
 	/// usage. A local charge is refunded whole; a dispatch a remote Home
@@ -695,6 +1030,10 @@ impl<'a> MediaRequest<'a> {
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
 	fn is_remote(&self) -> bool;
+	/// The step's authority lease, for children that read or write under it
+	/// (ADR 0010). Keep the value while such children start: it is what lets
+	/// them start beside the lease, and it covers no other transaction.
+	async fn share_lease(&self) -> crate::task_group::LentLease;
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()>;
 	async fn inference(&self) -> Result<()>;
 	async fn tool(
@@ -771,10 +1110,14 @@ pub trait ExecutionAuthority: Send + Sync {
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
 	) -> Result<bool>;
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
+	async fn model_media(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;
 	async fn admit_inference(
@@ -782,11 +1125,28 @@ pub trait ExecutionAuthority: Send + Sync {
 		token: Uuid,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
-	async fn suspend(&self) -> Result<()>;
-	/// While suspended for inference, briefly reacquire the authority boundary,
+	/// Drain any in-flight authority recheck and release the active
+	/// database transaction before external I/O or visibility waits.
+	async fn release(&self) -> Result<()>;
+	/// While released for inference, briefly acquire a fresh authority boundary,
 	/// authorize inference again, and release it. Failure means the Run may no
 	/// longer receive or publish provider output.
 	async fn recheck_inference(&self) -> Result<()>;
+	/// Build an owned `'static` future that polls authority while inference
+	/// runs and resolves with the first refusal error, so authority rechecks
+	/// run inside an isolated `TaskGroup` child (ADR 0234). `stop` ends only the
+	/// wait between two checks: a check that has started still gives its answer.
+	async fn watch_inference_refusal(
+		&self,
+		stop: tokio::sync::oneshot::Receiver<()>,
+	) -> Result<
+		std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::Error>> + Send + 'static>>,
+	> {
+		Ok(Box::pin(async move {
+			let _ = stop.await;
+			None
+		}))
+	}
 	async fn resume(&self) -> Result<()>;
 }
 #[async_trait]
@@ -794,6 +1154,11 @@ pub trait ExecutionVisibility: Send {
 	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
 	async fn resume(&mut self) -> Result<()>;
+	/// Expected Visibility Epoch propagated into parent-correlated child tasks
+	/// (Tool Batch, Decision Judge; ADR 0153, ADR 0234).
+	fn expected_epoch(&self) -> Option<crate::task_group::ExpectedVisibilityEpoch> {
+		None
+	}
 }
 /// Thread retrieval progress survives a later native-memory failure. The
 /// executor persists recovery of an earlier outage before propagating `result`.
@@ -831,6 +1196,107 @@ pub struct ExternalAgentFindingsInput {
 	pub evidence: Vec<crate::external_agent::findings::Evidence>,
 }
 
+/// Execution metadata returned for a direct External Agent seat attempt (ADR 0252).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatAttemptContext {
+	/// True when this Task carries a post-delivery `CorrectionRequest`.
+	pub has_correction_request: bool,
+	/// True when this Task belongs to a Work Queue item.
+	pub is_work_queue_item: bool,
+	/// Work Queue item output prefix (e.g. `queues/<queue>/<item_id>`), when applicable.
+	pub output_prefix: Option<String>,
+	/// Isolation scope key (item or request id) guarding session continuation across items.
+	pub continuation_scope: Option<String>,
+	/// Whether cross-Pod session restore is verified for the active Runner mode.
+	pub session_continuation_supported: bool,
+}
+
+/// Request to submit a host-driven ACP turn for a direct External Agent seat (ADR 0252).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobRequest {
+	pub seat: aidash_domain::external_agent::ExternalAgentSnapshot,
+	pub idempotency_key: String,
+	pub prompt: String,
+	pub continue_from_exchange: Option<Uuid>,
+	pub input_messages: Vec<Uuid>,
+	/// Optional Task Layer output prefix (e.g. `queues/<queue>/<item_id>`).
+	pub output_prefix: Option<String>,
+}
+
+/// Observed state of a direct External Agent seat ACP Operation (ADR 0252).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobStatus {
+	pub operation_id: Uuid,
+	pub state: String,
+	pub result: Value,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+	pub credential_generation: u64,
+	pub secret_scope: Option<aidash_domain::external_agent::SecretOwnerScope>,
+}
+
+/// What a seat holds in its team or Work Queue item. Nothing, outside a team.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatWork {
+	/// The Asks that wait for this seat, by request ID.
+	pub open_requests: std::collections::BTreeSet<String>,
+	/// A hand-off, or an Ask without an ID.
+	pub unkeyed: bool,
+}
+
+/// One answer of a direct External Agent seat, for one Ask or for the rest of its work.
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatReturn {
+	pub request_id: Option<String>,
+	pub text: String,
+	/// Files of this answer in the Run's Scratch Space.
+	pub files: Vec<String>,
+	/// The same key never delivers twice.
+	pub idempotency_key: String,
+}
+
+/// What the team did with an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAgentSeatReturned {
+	/// Delivered. The seat waits, because its team may ask it again.
+	Waiting,
+	/// Delivered, and the seat ends itself: it holds other work, or the team is done.
+	Delivered,
+	/// Nothing was waiting for this answer, or it has no route of this kind.
+	Refused,
+	/// The seat may not send for now.
+	Held,
+}
+
+/// Result of registering a standalone External Agent seat profile hold or reconciliation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldOutcome {
+	/// The failure was stale against a newer credential generation and may safely retry.
+	StaleGeneration,
+	/// Subscribed to a Coordinator-owned hold: a sign-in, a missing API key or a
+	/// shared allowance outage.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: aidash_domain::external_agent::ProfileHoldKind,
+	},
+	/// Parked on an operation-scoped human reconciliation request.
+	NeedsReconciliation { request_id: Uuid },
+	/// Complete the Task carrying the typed signal (used for Work Queue items
+	/// so PR 3 opens a non-destructive `ProfileHoldOpened` or item hold).
+	CompleteWithSignal,
+}
+
+/// What became of the hold a seat's Run subscribed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldState {
+	/// Nobody resolved it yet, or its request expired and waits for a person.
+	Open,
+	Released,
+	Declined {
+		reason: String,
+	},
+}
+
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
 /// around inference, and rechecks before provider output is accepted.
@@ -846,7 +1312,12 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn home(&self, run: &Run) -> Box<dyn ExecutionHome>;
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent>;
 	/// One bounded data recall at Run start; explicit memory providers opt out.
-	async fn run_start_memory(&self, _run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+	async fn run_start_memory(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<Option<StartMemory>> {
 		Ok(None)
 	}
 	/// The External services of the Run's Scratch Space that are usable now,
@@ -883,8 +1354,14 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
 	}
+	/// Process-wide disk-backed worker spool (ADR 0246). Defaults to disabled
+	/// so tests without a configured spool fall back cleanly to the Journal.
+	fn worker_spool(&self) -> Arc<crate::worker_budget::WorkerSpool> {
+		crate::worker_budget::WorkerSpool::disabled()
+	}
 	async fn collect_deliverable(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_completion: &mut aidash_domain::deliverable::Completion,
 		_attachments: &[String],
@@ -893,6 +1370,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn goal_evidence(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: &Run,
 		goal: Option<&str>,
 		_attachments: &[String],
@@ -911,6 +1389,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)
 	}
+	/// Current revision of the Run's pinned OpenRouter credential. Absence
+	/// withholds strict delivery evidence without blocking inference.
+	async fn delivery_credential(&self, _model: &ModelConfig) -> Option<(Uuid, i64)> {
+		None
+	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;
 	/// The approval Decider the Tenant chose for `run`, with the Agent Binding's
 	/// narrowing of its thresholds, and the ports its decisions use under the
@@ -924,7 +1407,13 @@ pub trait ExecutionEnvironment: Send + Sync {
 		Ok(None)
 	}
 	/// Recheck an accepted operation even when its poll tool is not model-visible.
-	async fn poll_operation(&self, _run: &Run, _operation: &str, _input: Value) -> Result<Value> {
+	async fn poll_operation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
 		))
@@ -953,6 +1442,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// during network I/O. `None` means the environment has no plugin support.
 	async fn pin_plugin_tools(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		Ok(None)
@@ -960,13 +1450,14 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// Re-list only a formerly unconnected server after consent, preserving existing pins.
 	async fn reconnect_plugin_tools(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_resource: &str,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		Ok(None)
 	}
 	/// Ends the Run's MCP sessions with its plugin servers. Their absence never fails a Run.
-	async fn close_plugin_sessions(&self, _run: Uuid) {}
+	async fn close_plugin_sessions(&self, _outside: &mut crate::OutsideTx, _run: Uuid) {}
 	/// Compile the ordered lifecycle plan from this Run's admitted declarations.
 	/// No unbound provider is collected simply because the host implements it.
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>>;
@@ -974,6 +1465,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// environment verifies that the handle still belongs to this exact plan.
 	async fn context_source(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		worker: Uuid,
@@ -1023,11 +1515,16 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize>;
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
 	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
 	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;
 	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()>;
+	/// Capture caller-side task-local context (`fair_share`, `labels`,
+	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
+	/// `ownership`, and exceptions unset (ADR 0234).
+	fn capture_task_scope(&self) -> Arc<dyn worker::TaskScope> {
+		Arc::from(worker::noop_task_scope())
+	}
 	/// Resolve when the Run is cancelled or an input newer than
 	/// `included_input_seq` is accepted. Observation errors never resolve it.
 	async fn wait_for_inference_interruption(
@@ -1035,6 +1532,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption>;
+	/// Owned `'static` interruption watcher for isolated `TaskGroup` children
+	/// (ADR 0234).
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	>;
 	/// Whether every source an adopted Execution Summary depends on is still
 	/// readable by the Run under current authority.
 	async fn summary_dependencies_current(
@@ -1042,6 +1548,80 @@ pub trait ExecutionEnvironment: Send + Sync {
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool>;
+	/// Inspect attempt metadata governing direct External Agent seat session
+	/// continuation and Task Layer export paths (ADR 0252).
+	async fn external_agent_seat_attempt_context(
+		&self,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		Ok(ExternalAgentSeatAttemptContext::default())
+	}
+	/// Read which Asks and other work wait for this seat now.
+	async fn external_agent_seat_work(&self, _run: &Run) -> Result<ExternalAgentSeatWork> {
+		Ok(ExternalAgentSeatWork::default())
+	}
+	/// Deliver one answer of a direct External Agent seat the way `work_return` does.
+	async fn external_agent_seat_return(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_answer: ExternalAgentSeatReturn,
+	) -> Result<ExternalAgentSeatReturned> {
+		Ok(ExternalAgentSeatReturned::Refused)
+	}
+	/// Submit a direct External Agent seat ACP job using the Run's admitted
+	/// `RunTarget::ExternalAgent` authority and ADR 0221 `Run Input`s.
+	async fn submit_external_agent_seat_job(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat execution is unavailable".into(),
+		))
+	}
+	/// Poll an admitted direct External Agent seat ACP job.
+	async fn poll_external_agent_seat_job(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat polling is unavailable".into(),
+		))
+	}
+	/// Read how the Run's own subscription to a profile hold was resolved. The
+	/// answer stays the same until the Run saves its next state, so a worker that
+	/// stops in between consumes it once.
+	async fn external_agent_seat_hold(
+		&self,
+		_run: &Run,
+		_hold_id: Uuid,
+		_hold_generation: u64,
+	) -> Result<ExternalAgentSeatHoldState> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat holds are unavailable".into(),
+		))
+	}
+	/// Whether the seat may go on after a person answered its reconciliation request.
+	/// A Work Queue item gives its slot back while it waits, so the queue has to let
+	/// it in again first. Asking again changes nothing.
+	async fn external_agent_seat_reconciled(&self, _run: &Run, _request_id: Uuid) -> Result<bool> {
+		Ok(true)
+	}
+	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
+	/// raised by a direct External Agent seat turn (ADR 0252).
+	async fn handle_external_agent_seat_signal(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+		_signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		_needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal)
+	}
 }
 
 pub mod media;

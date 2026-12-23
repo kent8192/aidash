@@ -1,8 +1,12 @@
-//! Run-shape-aware L0 Memory Index selection, budget allocation, and
-//! per-delivered-entry provenance tracking (ADR 0217 and ADR 0218).
-use super::documents::{IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef};
+//! Run-shape-aware L0 Memory Index selection, byte/line budget allocation, and
+//! per-delivered-entry provenance tracking (ADR 0241, ADR 0242, ADR 0245).
+use super::{
+	documents::{
+		INDEX_PATH, IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef, ScopeQuota,
+	},
+	synthesis::entry_path,
+};
 use crate::{
-	context::{bytes_within_tokens, estimated_tokens_for_bytes},
 	nodes::NodeName,
 	registry::bindings::{BindingSnapshot, memory_defaults},
 	tool::preinstalled::MemoryGroup,
@@ -12,11 +16,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub const TENANT_INDEX_PATH: &str = "INDEX.md";
-pub const NODE_INDEX_PATH: &str = "INDEX.md";
-pub const PERSONAL_INDEX_PATH: &str = "MEMORY.md";
-pub const PERSONAL_INDEX_FALLBACK_PATH: &str = "INDEX.md";
+pub const TENANT_INDEX_PATH: &str = INDEX_PATH;
+pub const NODE_INDEX_PATH: &str = INDEX_PATH;
+pub const PERSONAL_INDEX_PATH: &str = INDEX_PATH;
 pub const SHARE_INTENDED_REQUIREMENT: &str = "share_intended";
+pub const TRUNCATION_NOTE: &str = "Truncated in reverse priority (Personal -> Node -> Tenant) to fit the 60 KiB / 450-line L0 ceiling (25 KiB / 200-line per-scope cap); use memory_list, memory_grep, or memory_read for omitted entries.";
 
 /// Whether a Task opted into share-intended start mode (no Personal L0).
 pub fn task_requests_share_intended(requirements: &Value) -> bool {
@@ -69,14 +73,12 @@ pub enum RunMemoryShape {
 		duty_id: Uuid,
 		thread_generation: i64,
 	},
-	/// Remote Grant Run receiving only what the grant authorizes (ADR 0126).
+	/// Remote Grant Run receiving only the shared scopes its grant authorizes
+	/// (ADR 0126). A participant's Personal memory is never injected; the Run
+	/// reads it through the lookup tools (ADR 0241).
 	RemoteGrant {
-		home_node: String,
 		node: NodeName,
-		participant: String,
-		shared_authorized: bool,
 		node_authorized: bool,
-		share_intended: bool,
 	},
 }
 
@@ -115,29 +117,21 @@ impl RunMemoryShape {
 				}));
 			}
 			Self::RemoteGrant {
-				home_node,
 				node,
-				participant,
-				shared_authorized,
 				node_authorized,
-				share_intended,
 			} => {
-				if *shared_authorized {
-					out.push(MemoryScope::Tenant);
-					if *node_authorized {
-						out.push(MemoryScope::Node(node.clone()));
-					}
-				}
-				if !share_intended {
-					out.push(MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-						home_node: home_node.clone(),
-						participant: participant.clone(),
-					}));
+				out.push(MemoryScope::Tenant);
+				if *node_authorized {
+					out.push(MemoryScope::Node(node.clone()));
 				}
 			}
 		}
 		out
 	}
+}
+
+fn is_zero(v: &usize) -> bool {
+	*v == 0
 }
 
 /// Persisted in the Context Journal without body text so hydration rechecks
@@ -152,9 +146,11 @@ pub struct DeliveredDocument {
 	pub entry_indices: Vec<usize>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub truncated: bool,
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub omitted_count: usize,
 }
 
-/// One logical entry parsed from an L0 `INDEX.md` or `MEMORY.md` document.
+/// One logical entry parsed from an L0 `INDEX.md` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
 	/// 0-based index among all parsed entries in the immutable document revision.
@@ -167,6 +163,11 @@ impl IndexEntry {
 	pub fn matches_key(&self, key: &str) -> bool {
 		let trimmed = key.trim();
 		!trimmed.is_empty() && self.keys.contains(trimmed)
+	}
+
+	/// Physical lines, including the continuation lines of a list item.
+	fn lines(&self) -> usize {
+		self.text.split('\n').count()
 	}
 }
 
@@ -229,6 +230,11 @@ fn strip_bullet(line: &str) -> &str {
 }
 
 fn extract_entry_keys(text: &str) -> BTreeSet<String> {
+	// A generated row is keyed by the document it points at. Links and markers in
+	// its summary name other documents and never select their provenance.
+	if let Some(path) = entry_path(text.split('\n').next().unwrap_or("")) {
+		return BTreeSet::from([path.to_owned()]);
+	}
 	let mut keys = BTreeSet::new();
 	let trimmed_full = text.trim();
 	if !trimmed_full.is_empty() {
@@ -329,15 +335,19 @@ pub struct ScopedIndexCandidate {
 	pub path: String,
 	/// Authorized entries in original document order, each paired with its provenance.
 	pub entries: Vec<(IndexEntry, Vec<ProvenanceRef>)>,
+	/// Additional topics already omitted by Phase 2 when generating this scope's `INDEX.md`.
+	pub omitted_count: usize,
 }
 
-/// Result of deterministic L0 allocation and truncation.
+/// Result of deterministic L0 byte/line allocation and truncation.
 #[derive(Debug, Clone)]
 pub struct PackedL0 {
 	pub documents: Vec<DeliveredDocument>,
 	/// Aligned 1:1 with `documents`; contains ONLY delivered entries' provenance.
 	pub provenance_per_document: Vec<Vec<ProvenanceRef>>,
-	pub total_tokens: usize,
+	pub total_bytes: usize,
+	pub total_lines: usize,
+	pub omitted_count: usize,
 	pub truncated: bool,
 	pub content: Value,
 }
@@ -367,8 +377,8 @@ fn entries_bytes(entries: &[(IndexEntry, Vec<ProvenanceRef>)]) -> usize {
 }
 
 /// Pack authorized index candidates in fixed `Tenant` -> `Node` -> `Personal`
-/// order within `IndexAllocation::MAX_TOKENS` (1,500), truncating in reverse
-/// priority (`Personal`, then `Node`, then `Tenant`) and preserving top entries.
+/// order within the 60 KiB / 450-line total ceiling (25 KiB / 200-line per-scope
+/// cap), redistributing unused headroom and truncating in reverse priority.
 pub fn pack_l0_indexes(
 	candidates: Vec<ScopedIndexCandidate>,
 	allocation: IndexAllocation,
@@ -382,32 +392,42 @@ pub fn pack_l0_indexes(
 		slots[slot] = Some(candidate);
 	}
 	let requested = std::array::from_fn(|i| {
-		slots[i].as_ref().map_or(0, |c| {
-			estimated_tokens_for_bytes(entries_bytes(&c.entries) as u64)
-		})
+		slots[i]
+			.as_ref()
+			.map_or_else(ScopeQuota::default, |c| ScopeQuota {
+				bytes: entries_bytes(&c.entries),
+				lines: c.entries.iter().map(|(entry, _)| entry.lines()).sum(),
+			})
 	});
 	let budget = allocation.allocate(requested);
 	let mut documents = Vec::new();
 	let mut provenance_per_document = Vec::new();
 	let mut rendered_indexes = Vec::new();
-	let mut total_tokens = 0usize;
+	let mut total_bytes = 0usize;
+	let mut total_lines = 0usize;
+	let mut total_omitted = 0usize;
 	let mut truncated = budget.truncated;
 
 	for (i, slot) in slots.into_iter().enumerate() {
 		let Some(candidate) = slot else {
 			continue;
 		};
-		let cap = budget.tokens[i];
-		let cap_bytes = bytes_within_tokens(cap);
+		let cap = budget.scopes[i];
+		let cap_bytes = cap.bytes;
+		let cap_lines = cap.lines;
 		let mut text = String::new();
+		let mut lines = 0usize;
 		let mut entry_indices = Vec::new();
 		let mut provenance = Vec::new();
-		let mut scope_truncated = false;
+		let mut scope_truncated = candidate.omitted_count > 0;
+		let mut scope_omitted = candidate.omitted_count;
+		let total_entries = candidate.entries.len();
 
-		for (entry, entry_sources) in candidate.entries {
+		for (pos, (entry, entry_sources)) in candidate.entries.into_iter().enumerate() {
 			let sep = usize::from(!text.is_empty());
 			let needed = text.len() + sep + entry.text.len();
-			if needed <= cap_bytes {
+			if needed <= cap_bytes && lines + entry.lines() <= cap_lines {
+				lines += entry.lines();
 				if sep == 1 {
 					text.push('\n');
 				}
@@ -420,36 +440,50 @@ pub fn pack_l0_indexes(
 				}
 			} else {
 				scope_truncated = true;
-				if text.is_empty() && cap_bytes > 0 {
-					let end = entry
+				if text.is_empty() && cap_bytes > 0 && cap_lines > 0 {
+					// The first entry alone exceeds the scope, so deliver its start.
+					let head = entry
 						.text
-						.floor_char_boundary(cap_bytes.min(entry.text.len()));
+						.match_indices('\n')
+						.nth(cap_lines - 1)
+						.map_or(entry.text.as_str(), |(at, _)| &entry.text[..at]);
+					let end = head.floor_char_boundary(cap_bytes.min(head.len()));
 					if end > 0 {
-						text.push_str(&entry.text[..end]);
+						text.push_str(&head[..end]);
+						lines = text.split('\n').count();
 						entry_indices.push(entry.index);
 						for source in entry_sources {
 							if !provenance.contains(&source) {
 								provenance.push(source);
 							}
 						}
+						scope_omitted += total_entries - pos - 1;
+					} else {
+						scope_omitted += total_entries - pos;
 					}
+				} else {
+					scope_omitted += total_entries - pos;
 				}
 				break;
 			}
 		}
 		truncated |= scope_truncated;
+		total_omitted += scope_omitted;
 		if entry_indices.is_empty() {
 			continue;
 		}
-		let tokens = estimated_tokens_for_bytes(text.len() as u64);
-		total_tokens += tokens;
+		let bytes = text.len();
+		total_bytes += bytes;
+		total_lines += lines;
 		let label = scope_label(&candidate.scope);
 		rendered_indexes.push(json!({
 			"scope": label,
 			"path": candidate.path,
 			"revision": candidate.revision,
-			"tokens": tokens,
+			"bytes": bytes,
+			"lines": lines,
 			"truncated": scope_truncated,
+			"omitted_count": scope_omitted,
 			"text": text,
 		}));
 		documents.push(DeliveredDocument {
@@ -459,6 +493,7 @@ pub fn pack_l0_indexes(
 			path: candidate.path,
 			entry_indices,
 			truncated: scope_truncated,
+			omitted_count: scope_omitted,
 		});
 		provenance_per_document.push(provenance);
 	}
@@ -469,15 +504,16 @@ pub fn pack_l0_indexes(
 		let mut value = json!({
 			"status": "ready",
 			"format": "l0_index",
-			"total_tokens": total_tokens,
-			"budget_tokens": IndexAllocation::MAX_TOKENS,
+			"bytes": total_bytes,
+			"budget_bytes": IndexAllocation::MAX_BYTES,
+			"lines": total_lines,
+			"budget_lines": IndexAllocation::MAX_LINES,
 			"truncated": truncated,
+			"omitted_count": total_omitted,
 			"indexes": rendered_indexes,
 		});
 		if truncated {
-			value["truncation_note"] = json!(
-				"Truncated in reverse priority (Personal -> Node -> Tenant) to fit the 1,500-token L0 ceiling; use memory_list, memory_grep, or memory_read for additional entries."
-			);
+			value["truncation_note"] = json!(TRUNCATION_NOTE);
 		}
 		value
 	};
@@ -485,7 +521,9 @@ pub fn pack_l0_indexes(
 	PackedL0 {
 		documents,
 		provenance_per_document,
-		total_tokens,
+		total_bytes,
+		total_lines,
+		omitted_count: total_omitted,
 		truncated,
 		content,
 	}
@@ -566,41 +604,20 @@ mod tests {
 			]
 		);
 
-		let remote_participant_only = RunMemoryShape::RemoteGrant {
-			home_node: "dep/team".into(),
-			node: n.clone(),
-			participant: "p1".into(),
-			shared_authorized: false,
-			node_authorized: false,
-			share_intended: false,
-		};
-		assert_eq!(
-			remote_participant_only.scopes(),
-			vec![MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-				home_node: "dep/team".into(),
-				participant: "p1".into(),
-			})]
-		);
-
-		let remote_shared = RunMemoryShape::RemoteGrant {
-			home_node: "dep/team".into(),
-			node: n.clone(),
-			participant: "p1".into(),
-			shared_authorized: true,
-			node_authorized: true,
-			share_intended: false,
-		};
-		assert_eq!(
-			remote_shared.scopes(),
-			vec![
-				MemoryScope::Tenant,
-				MemoryScope::Node(n.clone()),
-				MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-					home_node: "dep/team".into(),
-					participant: "p1".into(),
-				}),
-			]
-		);
+		// A Remote Grant never carries a participant's Personal memory.
+		for (node_authorized, expected) in [
+			(false, vec![MemoryScope::Tenant]),
+			(
+				true,
+				vec![MemoryScope::Tenant, MemoryScope::Node(n.clone())],
+			),
+		] {
+			let remote = RunMemoryShape::RemoteGrant {
+				node: n.clone(),
+				node_authorized,
+			};
+			assert_eq!(remote.scopes(), expected);
+		}
 	}
 
 	#[test]
@@ -609,9 +626,16 @@ mod tests {
 		let pa = proof(1, Some(10));
 		let pb = proof(2, Some(20));
 		let doc_level = proof(99, None);
-		let tenant_body = format!("A\nB\n{}", "t".repeat(700));
-		let node_body = format!("- [Guide](ops/guide.md) — steps\n- {}", "n".repeat(600));
-		let personal_body = format!("- alpha: {}\n- beta: {}", "p".repeat(300), "q".repeat(300));
+		let tenant_body = format!("A\nB\n{}", "t".repeat(23 * 1024));
+		let node_body = format!(
+			"- [Guide](ops/guide.md) — steps\n- {}",
+			"n".repeat(21 * 1024)
+		);
+		let personal_body = format!(
+			"- alpha: {}\n- beta: {}",
+			"p".repeat(10 * 1024),
+			"q".repeat(10 * 1024)
+		);
 
 		let tenant_rows = vec![
 			(None, doc_level),
@@ -639,6 +663,7 @@ mod tests {
 				scope,
 				path: path.into(),
 				entries,
+				omitted_count: 0,
 			}
 		};
 
@@ -670,9 +695,24 @@ mod tests {
 			IndexAllocation::default(),
 		);
 
-		assert!(packed.total_tokens <= IndexAllocation::MAX_TOKENS);
+		assert!(packed.total_bytes <= IndexAllocation::MAX_BYTES);
+		assert!(packed.total_lines <= IndexAllocation::MAX_LINES);
+		assert_eq!(packed.omitted_count, 3);
 		assert!(packed.truncated);
 		assert!(packed.content["truncation_note"].is_string());
+		assert_eq!(packed.content["bytes"], json!(packed.total_bytes));
+		assert_eq!(
+			packed.content["budget_bytes"],
+			json!(IndexAllocation::MAX_BYTES)
+		);
+		assert_eq!(packed.content["lines"], json!(packed.total_lines));
+		assert_eq!(
+			packed.content["budget_lines"],
+			json!(IndexAllocation::MAX_LINES)
+		);
+		assert_eq!(packed.content["omitted_count"], json!(3));
+		assert!(packed.content.get("total_tokens").is_none());
+		assert!(packed.content.get("budget_tokens").is_none());
 		let scopes: Vec<_> = packed.documents.iter().map(|d| &d.scope).collect();
 		assert_eq!(
 			scopes,
@@ -700,7 +740,7 @@ mod tests {
 	#[test]
 	fn oversized_first_entry_clips_on_utf8_boundary_and_records_its_provenance() {
 		let p = proof(42, None);
-		let body = "あ".repeat(300); // 900 bytes > 400 Personal token cap
+		let body = "あ".repeat(9_000); // 27,000 bytes > 25 KiB (25,600 B) per-scope cap
 		let entries = parse_index_entries(&body)
 			.into_iter()
 			.map(|e| (e, vec![p]))
@@ -712,16 +752,97 @@ mod tests {
 				scope: MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
 				path: PERSONAL_INDEX_PATH.into(),
 				entries,
+				omitted_count: 0,
 			}],
 			IndexAllocation::default(),
 		);
-		assert_eq!(packed.total_tokens, 399); // 400 bytes rounds down to 133 chars * 3 bytes
+		// 25,600 bytes rounds down to 8,533 3-byte UTF-8 chars = 25,599 bytes.
+		assert_eq!(packed.total_bytes, 25_599);
+		assert_eq!(packed.total_lines, 1);
 		assert!(packed.truncated);
 		assert_eq!(packed.documents[0].entry_indices, vec![0]);
 		assert_eq!(packed.provenance_per_document[0], vec![p]);
 		assert_eq!(
 			packed.content["indexes"][0]["text"].as_str().unwrap().len(),
-			399
+			25_599
+		);
+	}
+
+	#[test]
+	fn pack_redistributes_headroom_and_enforces_per_scope_line_cap() {
+		let p = proof(7, None);
+		let body = (0..205)
+			.map(|i| format!("- [Topic {i}](topics/topic-{i}.md) — summary {i}"))
+			.collect::<Vec<_>>()
+			.join("\n");
+		let entries = parse_index_entries(&body)
+			.into_iter()
+			.map(|e| (e, vec![p]))
+			.collect();
+		let packed = pack_l0_indexes(
+			vec![ScopedIndexCandidate {
+				document_id: Uuid::from_u128(11),
+				revision: 1,
+				scope: MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+				path: INDEX_PATH.into(),
+				entries,
+				omitted_count: 2,
+			}],
+			IndexAllocation::default(),
+		);
+		assert_eq!(packed.total_lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(packed.documents[0].entry_indices.len(), 200);
+		assert!(packed.truncated);
+		// 5 entries dropped during packing + 2 already omitted by Phase 2.
+		assert_eq!(packed.omitted_count, 7);
+		assert_eq!(packed.content["indexes"][0]["omitted_count"], json!(7));
+	}
+
+	#[test]
+	fn continuation_lines_count_toward_the_line_budget() {
+		let p = proof(7, None);
+		let item = |name: &str, continuation: usize| {
+			format!("- {name}{}", "\n  more".repeat(continuation))
+		};
+		let pack = |body: &str| {
+			pack_l0_indexes(
+				vec![ScopedIndexCandidate {
+					document_id: Uuid::from_u128(12),
+					revision: 1,
+					scope: MemoryScope::Tenant,
+					path: INDEX_PATH.into(),
+					entries: parse_index_entries(body)
+						.into_iter()
+						.map(|e| (e, vec![p]))
+						.collect(),
+					omitted_count: 0,
+				}],
+				IndexAllocation::default(),
+			)
+		};
+		let text = |packed: &PackedL0| {
+			packed.content["indexes"][0]["text"]
+				.as_str()
+				.unwrap()
+				.to_owned()
+		};
+		// 100 lines fit. The next entry would pass line 200, so it is left out whole.
+		let packed = pack(&format!("{}\n{}", item("a", 99), item("b", 150)));
+		assert_eq!(packed.total_lines, 100);
+		assert_eq!(text(&packed).lines().count(), 100);
+		assert_eq!(packed.documents[0].entry_indices, vec![0]);
+		assert_eq!(packed.omitted_count, 1);
+		assert!(packed.truncated);
+		// One entry larger than the scope is clipped at the line ceiling.
+		let packed = pack(&item("a", 250));
+		assert_eq!(packed.total_lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(
+			text(&packed).lines().count(),
+			IndexAllocation::MAX_SCOPE_LINES
+		);
+		assert_eq!(
+			packed.content["lines"],
+			json!(IndexAllocation::MAX_SCOPE_LINES)
 		);
 	}
 
@@ -749,6 +870,23 @@ mod tests {
 			entry_provenance(&entries[3], &[(Some("custom-1".into()), proof(3, None))]).len(),
 			1
 		);
+		// Links and markers in a summary never select another row's provenance.
+		let row = &parse_index_entries(
+			"- [A](topics/a.md) — [Verified] see [B](topics/b.md) <!-- entry:topics/c.md -->",
+		)[0];
+		for (key, matched) in [
+			("topics/a.md", 1),
+			("topics/b.md", 0),
+			("topics/c.md", 0),
+			("A", 0),
+			("B", 0),
+		] {
+			assert_eq!(
+				entry_provenance(row, &[(Some(key.into()), proof(4, None))]).len(),
+				matched,
+				"{key}"
+			);
+		}
 	}
 
 	#[test]

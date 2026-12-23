@@ -17,14 +17,21 @@ async fn a_preview_starts_in_the_pod_with_the_run_credential() {
 	let runtime = Arc::new(Runtime::default());
 	let preview = Uuid::from_u128(5);
 	let run = Uuid::from_u128(9);
-	let host = start(
-		&context(runtime.clone()),
-		preview,
-		run,
-		"npm run dev",
-		8080,
-		"shared".into(),
-	)
+	let host = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			start(
+				outside,
+				&context(runtime.clone()),
+				preview,
+				run,
+				"npm run dev",
+				8080,
+				"shared".into(),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(host, "10.0.0.7");
@@ -43,7 +50,12 @@ async fn a_preview_starts_in_the_pod_with_the_run_credential() {
 #[tokio::test]
 async fn stopping_a_preview_stops_its_process() {
 	let runtime = Arc::new(Runtime::default());
-	stop(runtime.as_ref(), Uuid::from_u128(5)).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stop(outside, runtime.as_ref(), Uuid::from_u128(5)).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		*runtime.stopped.lock().unwrap(),
 		[Uuid::from_u128(5).to_string()]

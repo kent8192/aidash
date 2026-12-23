@@ -40,14 +40,6 @@ pub struct RunContextJournal {
 	pub erased_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub provider_activity_summary: Option<Json<Value>>,
-	#[field(null = true)]
-	pub maintenance_at: Option<DateTime<Utc>>,
-	#[field(null = true)]
-	pub archive_failures: Option<i32>,
-	#[field(null = true)]
-	pub purge_pending: Option<bool>,
-	#[field(null = true)]
-	pub erasure_pending: Option<bool>,
 }
 
 /// One original Context Journal event; `runs.context` may later truncate it.
@@ -127,22 +119,23 @@ impl RunContextJournal {
 	pub(crate) async fn require_events(
 		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		run: Uuid,
-		lock: reinhardt::query::LockType,
+		lock: crate::database::lock_order::LockMode,
 	) -> crate::Result<i64> {
+		use crate::database::lock_order::{self, LockKey, LockResource};
 		use aidash_domain::context::lifecycle::JournalState;
 		use reinhardt::db::orm::Model;
-		use reinhardt::query::{
-			Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-		};
-		let row = crate::database::native::query(
-			&Query::select()
+		use reinhardt::query::{Expr, ExprTrait, Query};
+		let row = lock_order::late::query_one(
+			tx,
+			LockResource::RunContextJournals,
+			vec![LockKey::Uuid(run)],
+			lock,
+			Query::select()
 				.columns(["journal_state", "last_seq"])
 				.from(Self::table_name())
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.lock(lock)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(tx)
 		.await?;
 		let state: JournalState = row.try_get("journal_state")?;
 		if state.expired() {
@@ -166,7 +159,8 @@ impl RunContextEvent {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		RunContextJournal::require_events(tx, run, reinhardt::query::LockType::Share).await?;
+		RunContextJournal::require_events(tx, run, crate::database::lock_order::LockMode::Share)
+			.await?;
 		let (sql, values) = Query::select()
 			.columns([Alias::new("seq"), Alias::new("event")])
 			.from(Alias::new(Self::table_name()))

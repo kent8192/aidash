@@ -1,4 +1,4 @@
-//! POSIX ERE subset for document search (ADR 0217).
+//! POSIX ERE subset for document search (ADR 0241).
 //!
 //! UTF-8 is preserved byte-for-byte, including width and combining characters.
 //! Optional case folding uses Unicode simple folding. POSIX named classes

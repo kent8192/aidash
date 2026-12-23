@@ -89,15 +89,6 @@ pub async fn open_conducted(
 	title: &str,
 	request: &str,
 	node: Option<&NodeName>,
-) -> Result<(Thread, Task)> {
-	open_conducted_with_requirements(scope, title, request, node, json!({})).await
-}
-
-pub async fn open_conducted_with_requirements(
-	scope: &mut dyn ConductedAdmission,
-	title: &str,
-	request: &str,
-	node: Option<&NodeName>,
 	requirements: serde_json::Value,
 ) -> Result<(Thread, Task)> {
 	let id = Uuid::new_v4();

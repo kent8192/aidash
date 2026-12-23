@@ -28,8 +28,8 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -71,36 +71,30 @@ impl Repository {
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
 	}
 }
-pub(crate) struct Scope {
+pub(crate) struct Scope<A = Box<Access>> {
 	pub(crate) runtime: Federation,
-	pub(crate) access: Box<Access>,
+	pub(crate) access: A,
 	/// The Remote Grant chain this scope acts under, if any (#654).
 	pub(crate) chain: Option<Vec<String>>,
 }
 pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> NativeResult<Option<BindingRow>> {
-	Ok({
-		let query_bind_1 = grant;
-		crate::database::native::query_as(
-			&Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("authorization_remote_execution"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("grant_id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						),
-					),
-				)
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?
-	})
+	let query = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("authorization_remote_execution"))
+		.and_where(Expr::col(Alias::new("grant_id")).eq(Expr::value(grant)))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_as(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+		vec![crate::database::lock_order::LockKey::Uuid(grant)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+	)
+	.await
 }
 #[async_trait]
-impl HomeScope for Scope {
+impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 	fn identity(&self) -> ExecutionPrincipal {
 		let id = &self.access.identity;
 		ExecutionPrincipal {
@@ -145,13 +139,22 @@ impl HomeScope for Scope {
 			.map_err(Into::into)
 	}
 	async fn control_task(&mut self, id: Uuid, lock: bool) -> Result<Option<Task>> {
-		let mut select = Query::select();
-		select
+		let select = Query::select()
 			.column(Asterisk)
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(id)));
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned();
 		if lock {
-			select.lock(LockType::Update);
+			return crate::database::lock_order::queries::query_optional_record(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
+			)
+			.await
+			.map_err(Into::into);
 		}
 		crate::database::query_as(&select.to_string(PostgresQueryBuilder))
 			.fetch_optional(&mut **self.access.tx)
@@ -222,27 +225,24 @@ impl HomeScope for Scope {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let task = self.access.task_read(bound.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
-		self.access
-			.require(
-				&self.access.resource(
-					"human_request",
-					format!(
-						"{}/human_requests/{}",
-						self.access.node_reference(),
-						request.id
-					),
-					resource.attributes,
-				),
-				"human.answer",
-			)
-			.await?;
+		let human = self.access.resource(
+			"human_request",
+			format!(
+				"{}/human_requests/{}",
+				self.access.node_reference(),
+				request.id
+			),
+			resource.attributes,
+		);
+		self.access.require(&human, "human.answer").await?;
+		let access = &mut *self.access;
 		let answered = super::remote_commands::humans::answer(
-			&mut **self.access.tx,
+			&mut **access.tx,
 			grant,
 			admission,
 			id,
 			response,
-			&self.access.identity.subject,
+			&access.identity.subject,
 		)
 		.await?;
 		if request.response.is_none() && self.is_human() {
@@ -702,6 +702,9 @@ impl HomeScope for Scope {
 				TaskStatus::Cancelled,
 				admission,
 				crate::store::TerminalRunMessageInputs::Keys(keys),
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::RequesterCancelled,
+				),
 			)
 			.await
 			.map_err(Into::into)
@@ -758,16 +761,9 @@ impl HomeScope for Scope {
 			.await
 			.map_err(Into::into)
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		(*self.access)
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
-	}
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	type Scope = Scope;
 	async fn node_address(&self, thread: Uuid) -> Result<String> {
 		Ok(self
 			.runtime
@@ -786,50 +782,112 @@ impl HomeRepository for Repository {
 			Some(Actor::DeploymentAdministrator) | None => None,
 		}
 	}
-	async fn begin(&self) -> Result<Scope> {
-		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(NativeError::Forbidden.into());
-		};
-		let access = if let Some(run) = &self.worker {
-			crate::apps::identity::services::execution::access_for_run(
-				&self.runtime.store,
-				run,
-				true,
-			)
-			.await?
-			.ok_or(NativeError::Forbidden)?
-		} else {
-			let mut access = Access::begin(&self.runtime.store, identity).await?;
-			if let Some(chain) = &self.chain {
-				// An onward hop acts under the grant's whole chain (#654), which
-				// starts at the person this access authenticates.
-				if chain.len() < 2 || chain.first() != Some(&identity.subject) {
-					return access
-						.finish::<Scope>(Err(NativeError::Forbidden))
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeScope,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'static,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let Some(Actor::Subject(identity)) = self.actor.clone() else {
+				return Err(NativeError::Forbidden.into());
+			};
+			let runtime = self.runtime.clone();
+			let worker = self.worker.clone();
+			let chain = self.chain.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					if let Some(run) = worker {
+						let runtime_for_work = runtime.clone();
+						let chain_for_work = chain.clone();
+						let outcome =
+							crate::apps::identity::services::execution::with_run_access_boxed(
+								outside,
+								&runtime.store,
+								&run,
+								move |access, _within| {
+									Box::pin(async move {
+										let mut scope = Scope {
+											runtime: runtime_for_work,
+											access,
+											chain: chain_for_work,
+										};
+										work(&mut scope).await.map_err(NativeError::from)
+									})
+								},
+							)
+							.await?;
+						outcome.ok_or(NativeError::Forbidden)
+					} else {
+						let store = runtime.store.clone();
+						let runtime_for_work = runtime.clone();
+						let chain_for_work = chain.clone();
+						let root = identity.subject.clone();
+						Access::scoped_boxed_exclusive(
+							outside,
+							&store,
+							&identity,
+							false,
+							move |access, _within| {
+								Box::pin(async move {
+									if let Some(chain) = &chain_for_work {
+										if chain.len() < 2 || chain.first() != Some(&root) {
+											return Err(NativeError::Forbidden);
+										}
+										access.subjects = chain.clone();
+									}
+									let mut scope = Scope {
+										runtime: runtime_for_work,
+										access,
+										chain: chain_for_work,
+									};
+									work(&mut scope).await.map_err(NativeError::from)
+								})
+							},
+						)
 						.await
-						.map_err(Into::into);
-				}
-				access.subjects = chain.clone();
-			}
-			access
-		};
-		Ok(Scope {
-			runtime: self.runtime.clone(),
-			access: Box::new(access),
-			chain: self.chain.clone(),
+					}
+				})
+			})
+			.await
+			.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+			output.apply_refusal_note();
+			output.value.map_err(Into::into)
 		})
 	}
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Scope, Description)> {
-		let (access, description) =
-			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
-		Ok((
-			Scope {
-				runtime: self.runtime.clone(),
-				access: Box::new(access),
-				chain: None,
-			},
-			description,
-		))
+	fn with_description<'o>(
+		&'o self,
+		node: String,
+		grant: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeScope,
+					Description,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let (mut access, description) =
+				crate::authorization::remote::description_lease(&self.runtime, &node, grant)
+					.await?;
+			let result = {
+				let mut scope = Scope {
+					runtime: self.runtime.clone(),
+					access: &mut access,
+					chain: None,
+				};
+				work(&mut scope, description)
+					.await
+					.map_err(NativeError::from)
+			};
+			access.finish(result).await.map_err(Into::into)
+		})
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
@@ -893,21 +951,23 @@ impl Scope {
 /// owner as explicit remote cancellation, without manufacturing Subject access.
 /// Revocation has already committed before this transport step; failures retry.
 pub(crate) async fn cancel_deleted_node_grant(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	node: &str,
 	id: Uuid,
 ) -> NativeResult<bool> {
-	cancel_grant(f, tenant, Some(node), id, false).await
+	cancel_grant(outside, f, tenant, Some(node), id, false).await
 }
 
 /// A planned replacement waits for the receiver's terminal proof.
 pub(crate) async fn stop_planned_grant(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
 ) -> NativeResult<bool> {
-	cancel_grant(f, tenant, None, id, false).await
+	cancel_grant(outside, f, tenant, None, id, false).await
 }
 
 /// A flow's stop (#1012, ADR 0143) cancels work the flow handed to another
@@ -918,27 +978,41 @@ pub(crate) async fn stop_planned_grant(
 /// cancel does (`aidash_application::authorization::home::control`), without
 /// waiting for the receiver's Run to end. A grant nothing was admitted for
 /// is only revoked.
-pub(crate) async fn cancel_flow_grant(f: &Federation, tenant: &str, id: Uuid) -> NativeResult<()> {
-	cancel_grant(f, tenant, None, id, true).await.map(|_| ())
+pub(crate) async fn cancel_flow_grant(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+) -> NativeResult<()> {
+	cancel_grant(outside, f, tenant, None, id, true)
+		.await
+		.map(|_| ())
 }
 
 /// A flow's stop revokes the grant of a Task that already ended, so no grant
 /// of the flow is left unrevoked (#1012). The work is over, so the receiver
 /// is not asked to cancel anything.
-pub(crate) async fn revoke_flow_grant(f: &Federation, tenant: &str, id: Uuid) -> NativeResult<()> {
+pub(crate) async fn revoke_flow_grant(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+) -> NativeResult<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::authorization::Authorization::load_with_mode(&mut tx, tenant, true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
-		&f.store,
-		tx.as_mut(),
-		tenant,
-		id,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::authorization::Authorization::load_with_mode(tx, tenant, true).await?;
+			crate::transactions::gate::read_in(tx).await?;
+			crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
+				&f.store,
+				tx.as_mut(),
+				tenant,
+				id,
+			)
+			.await
+		})
+		.await
 }
 
 /// Revokes grant `id` (of `node`, when one is named), asks the receiver to
@@ -946,6 +1020,7 @@ pub(crate) async fn revoke_flow_grant(f: &Federation, tenant: &str, id: Uuid) ->
 /// closes once the receiver's Run has ended, or, with `on_acknowledge`, as
 /// soon as the receiver accepted the cancel.
 async fn cancel_grant(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	node: Option<&str>,
@@ -953,50 +1028,61 @@ async fn cancel_grant(
 	on_acknowledge: bool,
 ) -> NativeResult<bool> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::authorization::Authorization::load_with_mode(&mut tx, tenant, true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let mut select = Query::select();
-	select
-		.column(Asterisk)
-		.from(Alias::new("authorization_remote_grants"))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())));
-	if let Some(node) = node {
-		select.and_where(
-			Expr::col("node")
-				.eq(Expr::value(node))
-				.or(Expr::col("node_id")
-					.eq(Expr::value(format!("{}/{}", f.config.deployment, node)))),
-		);
-	}
-	let grant: GrantRow = crate::database::native::query_as(
-		&select
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
-	if !grant.revoked {
-		crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
-			&f.store,
-			tx.as_mut(),
-			tenant,
-			id,
-		)
+	let (grant, bound) = f
+		.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::authorization::Authorization::load_with_mode(tx, tenant, true).await?;
+			crate::transactions::gate::read_in(tx).await?;
+			let mut select = Query::select();
+			select
+				.column(Asterisk)
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())));
+			if let Some(node) = node {
+				select.and_where(
+					Expr::col("node")
+						.eq(Expr::value(node))
+						.or(Expr::col("node_id")
+							.eq(Expr::value(format!("{}/{}", f.config.deployment, node)))),
+				);
+			}
+			let grant: GrantRow = crate::database::lock_order::queries::query_one_as(
+				&mut **tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				select,
+			)
+			.await?;
+			if !grant.revoked {
+				crate::apps::identity::repositories::remote_grants::persistence::revoke_for_node_in(
+					&f.store,
+					tx.as_mut(),
+					tenant,
+					id,
+				)
+				.await?;
+			}
+			let bound: Option<BindingRow> =
+				crate::database::lock_order::queries::query_optional_as(
+					&mut *tx,
+					crate::database::lock_order::LockResource::AuthorizationRemoteExecution,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Asterisk)
+						.from(Alias::new("authorization_remote_execution"))
+						.and_where(Expr::col("grant_id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await?;
+			Ok((grant, bound))
+		})
 		.await?;
-	}
-	let bound: Option<BindingRow> = crate::database::native::query_as(
-		&Query::select()
-			.column(Asterisk)
-			.from(Alias::new("authorization_remote_execution"))
-			.and_where(Expr::col("grant_id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	tx.commit().await?;
 	let Some(bound) = bound else { return Ok(true) };
 	if bound.task_id != grant.task_id {
 		return Err(NativeError::Forbidden);
@@ -1038,69 +1124,79 @@ async fn cancel_grant(
 	if !(on_acknowledge || ended) {
 		return Ok(false);
 	}
-	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::authorization::Authorization::load_with_mode(&mut tx, tenant, true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(grant.task_id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
-	// The matching remote Run is terminal even if the Task was reassigned.
-	super::remote_commands::humans::close_for_run(tx.as_mut(), id, bound.admission_id).await?;
-	// A historical grant must not cancel an independent later assignment.
-	if task.revision != bound.task_revision {
-		tx.commit().await?;
-		return Ok(true);
-	}
-	if !matches!(
-		task.status,
-		TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Abandoned
-	) {
-		let keys: Vec<String> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("idempotency_key"))
-				.from(Alias::new("remote_run_message_fences"))
-				.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-				.and_where(Expr::col("run_id").eq(Expr::value(bound.admission_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut *tx)
-		.await?;
-		let domain: Grant = grant.into();
-		let prepared = domain.prepared()?;
-		let owner = aidash_domain::agent_subject(
-			&domain.node_id,
-			&prepared.agent.id,
-			&prepared.agent.version,
-		);
-		let stopped = f
-			.store
-			.transition_remote_terminal_in(
-				&mut tx,
-				task.id,
-				task.revision,
-				&owner,
-				TaskStatus::Cancelled,
-				bound.admission_id,
-				crate::store::TerminalRunMessageInputs::Keys(&keys),
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::authorization::Authorization::load_with_mode(tx, tenant, true).await?;
+			crate::transactions::gate::read_in(tx).await?;
+			let task: Task = crate::database::lock_order::queries::query_one_record(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(grant.task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Asterisk)
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(grant.task_id)))
+					.to_owned(),
 			)
 			.await?;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("authorization_remote_execution"))
-				.value(Alias::new("task_revision"), stopped.revision)
-				.and_where(Expr::col("grant_id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-	}
-	tx.commit().await?;
-	Ok(true)
+			// The matching remote Run is terminal even if the Task was reassigned.
+			super::remote_commands::humans::close_for_run(tx.as_mut(), id, bound.admission_id)
+				.await?;
+			// A historical grant must not cancel an independent later assignment.
+			if task.revision != bound.task_revision {
+				return Ok(true);
+			}
+			if !matches!(
+				task.status,
+				TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Abandoned
+			) {
+				let keys: Vec<String> = crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("idempotency_key"))
+						.from(Alias::new("remote_run_message_fences"))
+						.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+						.and_where(Expr::col("run_id").eq(Expr::value(bound.admission_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_all(&mut **tx)
+				.await?;
+				let domain: Grant = grant.into();
+				let prepared = domain.prepared()?;
+				let owner = aidash_domain::agent_subject(
+					&domain.node_id,
+					&prepared.agent.id,
+					&prepared.agent.version,
+				);
+				let stopped = f
+					.store
+					.transition_remote_terminal_in(
+						tx,
+						task.id,
+						task.revision,
+						&owner,
+						TaskStatus::Cancelled,
+						bound.admission_id,
+						crate::store::TerminalRunMessageInputs::Keys(&keys),
+				// The grant this Run worked under was revoked.
+				&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+					aidash_domain::settlement::CancelReason::AuthorityRevoked,
+				),
+					)
+					.await?;
+				crate::database::native::query(
+					&Query::update()
+						.table(Alias::new("authorization_remote_execution"))
+						.value(Alias::new("task_revision"), stopped.revision)
+						.and_where(Expr::col("grant_id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+			}
+			Ok(true)
+		})
+		.await
 }

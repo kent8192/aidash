@@ -1,9 +1,12 @@
 //! Corrections share the registered model window with task and pinned Skill context.
-use crate::{Result, ports::execution::headroom::Definitions};
+use crate::{
+	Result,
+	ports::execution::headroom::{Definitions, PromptSources},
+};
 use aidash_domain::{RunMetadata, model::ModelConfig, registry::AgentConfig};
 use serde_json::{Value, json};
 
-pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize> {
+pub async fn request(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
 	let snapshot = scope.snapshot(run).await?;
 	let agent = AgentConfig::from_snapshot(&snapshot)?;
 	let mut sources = vec![];
@@ -49,9 +52,10 @@ pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize
 	Ok(available.saturating_sub(scope.pinned_headroom(run.id).await?))
 }
 
-pub async fn message_limit(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize> {
-	// Retain most of the window for task, thread observation and tool history.
-	Ok((request(scope, run).await? / 4).min(16_384))
+pub async fn message_limit(scope: &dyn PromptSources, run: &RunMetadata) -> Result<usize> {
+	// The ledger still needs room for a message reference and a catch-up
+	// summary when fixed instructions consume the entire planning quota.
+	Ok((request(scope, run).await? / 4).clamp(1024, 16_384))
 }
 
 pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<Vec<Vec<String>>> {

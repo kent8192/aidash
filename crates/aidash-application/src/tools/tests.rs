@@ -9,6 +9,31 @@ use async_trait::async_trait;
 use rstest::{fixture, rstest};
 use std::sync::Mutex;
 use uuid::Uuid;
+async fn invoke_tool(
+	tool: &Plugin,
+	ctx: &ToolContext<'_>,
+	transport: &dyn ToolTransport,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.invoke(outside, ctx, transport, input, key).await,
+	))
+	.await
+}
+async fn invoke_builtin(
+	builtin: &Builtin,
+	ctx: &ToolContext<'_>,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| builtin.invoke(outside, ctx, input, key).await,
+	))
+	.await
+}
 struct Operations {
 	proxy: Option<Value>,
 	task: Task,
@@ -42,6 +67,7 @@ impl ToolOperations for Operations {
 
 	async fn journal_query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		code: &str,
 		target_run: Option<Uuid>,
 		range: Option<(u64, u64)>,
@@ -60,7 +86,7 @@ impl ToolOperations for Operations {
 		Ok([
 			(1, "alpha secret".to_string()),
 			(2, "beta Needle".to_string()),
-			(3, "gamma needle".to_string()),
+			(3, format!("{}İgamma needle", "東💡".repeat(38_000))),
 			(4, "💡".repeat(10_000)),
 		]
 		.into_iter()
@@ -180,6 +206,7 @@ impl ToolOperations for Operations {
 	}
 	async fn message_with_files(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: &str,
 		content: &str,
 		files: &[String],
@@ -240,7 +267,7 @@ impl ToolOperations for Operations {
 		}))
 	}
 
-	async fn thread_search(&self, input: Value) -> Result<Value> {
+	async fn thread_search(&self, _outside: &mut crate::OutsideTx, input: Value) -> Result<Value> {
 		self.record("thread.search");
 		self.inputs.lock().unwrap().push(("search".into(), input));
 		Ok(json!({"matches":[]}))
@@ -267,6 +294,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_recall(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_query: &aidash_domain::memory::RecallQuery,
 		_reflect: bool,
@@ -276,6 +304,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		query: &aidash_domain::memory::SourceQuery,
 		_mode: crate::memory::SourceQueryMode,
@@ -304,7 +333,13 @@ impl ToolOperations for Operations {
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		panic!("unexpected tool effect: binding_specifications")
 	}
-	async fn conduct(&self, operation: &str, input: Value, key: &str) -> Result<Value> {
+	async fn conduct(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.record("conduct");
 		self.inputs.lock().unwrap().push((
 			key.to_owned(),
@@ -388,7 +423,7 @@ async fn builtin_retention_records_a_fact_without_an_unreviewed_marker(mut fixtu
 		false,
 		crate::test_support::builtin_entries(node),
 	)));
-	super::builtins()["memory_mutate"].invoke(&ToolContext { operations: &fixture.operations, run: &fixture.run }, json!({"changes":[{"operation":"add","id":Uuid::new_v4(),"content":{"text":"Recorded fact","kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[],"links":[]}}]}), "retain").await.unwrap();
+	invoke_builtin(&super::builtins()["memory_mutate"], &ToolContext { operations: &fixture.operations, run: &fixture.run }, json!({"changes":[{"operation":"add","id":Uuid::new_v4(),"content":{"text":"Recorded fact","kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[],"links":[]}}]}), "retain").await.unwrap();
 	assert_eq!(
 		fixture.operations.inputs.lock().unwrap()[0].1[0]["content"]["verification"],
 		"recorded"
@@ -409,17 +444,17 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 	fixture.run.context.binding_snapshot = Some(Box::new(builtin));
 	let tool = &super::builtins()["memory_recall"];
 	let query = json!({"text":"question","time":null,"kinds":[],"max_tokens":100});
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			query,
-			"recall",
-		)
-		.await
-		.unwrap();
+	let result = invoke_builtin(
+		tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		query,
+		"recall",
+	)
+	.await
+	.unwrap();
 	assert_eq!(result["error"]["kind"], "memory_unavailable");
 }
 
@@ -438,8 +473,7 @@ async fn memory_queries_resolve_nodes_on_the_executing_deployment(
 		run: &fixture.run,
 	};
 	input["node"] = json!(fixture.run.home_node);
-	let error = builtins()[tool]
-		.invoke(&ctx, input.clone(), "foreign")
+	let error = invoke_builtin(&builtins()[tool], &ctx, input.clone(), "foreign")
 		.await
 		.unwrap_err();
 	assert!(
@@ -449,7 +483,9 @@ async fn memory_queries_resolve_nodes_on_the_executing_deployment(
 	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 	input["node"] = json!("aidash://fixture/silent-owl-0civ1vjb");
-	let query = builtins()[tool].invoke(&ctx, input, "local").await.unwrap();
+	let query = invoke_builtin(&builtins()[tool], &ctx, input, "local")
+		.await
+		.unwrap();
 	assert_eq!(query["node"], "silent-owl-0civ1vjb");
 }
 
@@ -478,16 +514,16 @@ async fn memory_argument_errors_are_rejected_before_dispatch(
 	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
 		node, &agent, false, entries,
 	)));
-	let result = builtins()[tool]
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			input,
-			"invalid-memory-arguments",
-		)
-		.await;
+	let result = invoke_builtin(
+		&builtins()[tool],
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		input,
+		"invalid-memory-arguments",
+	)
+	.await;
 	let Err(Error::Invalid(message)) = result else {
 		panic!("expected a Rejected Call, got {result:?}");
 	};
@@ -504,12 +540,7 @@ async fn journal_query_forwards_the_requested_cell_and_bounded_range(fixture: Fi
 		run: &fixture.run,
 	};
 	let query = builtins().remove("journal_query").unwrap();
-	let result = query
-		.invoke(
-			&ctx,
-			json!({"code":"journal()","run_id":"00000000-0000-0000-0000-000000000001","journal_range":{"from_seq":4,"through_seq":9}}),
-			"cell-key",
-		)
+	let result = invoke_builtin(&query, &ctx, json!({"code":"journal()","run_id":"00000000-0000-0000-0000-000000000001","journal_range":{"from_seq":4,"through_seq":9}}), "cell-key")
 		.await
 		.unwrap();
 	assert_eq!(
@@ -517,14 +548,14 @@ async fn journal_query_forwards_the_requested_cell_and_bounded_range(fixture: Fi
 		json!({"code":"journal()","run_id":"00000000-0000-0000-0000-000000000001","range":[4,9],"key":"cell-key"})
 	);
 	assert!(
-		query
-			.invoke(
-				&ctx,
-				json!({"code":"journal()","journal_range":{"from_seq":9,"through_seq":4}}),
-				"bad"
-			)
-			.await
-			.is_err()
+		invoke_builtin(
+			&query,
+			&ctx,
+			json!({"code":"journal()","journal_range":{"from_seq":9,"through_seq":4}}),
+			"bad"
+		)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		query.contract().behavior.effect,
@@ -556,7 +587,7 @@ async fn subnode_task_rejects_a_reversed_journal_range(fixture: Fixture) {
 		run: &fixture.run,
 	};
 	let task = builtins().remove("subnode_task").unwrap();
-	assert!(task.invoke(&ctx, json!({
+	assert!(invoke_builtin(&task, &ctx, json!({
 		"subnode_id":"00000000-0000-0000-0000-000000000001", "title":"Search", "request":"Find evidence",
 		"journal_range":{"from_seq":9,"through_seq":4}
 	}), "reversed").await.is_err());
@@ -576,20 +607,45 @@ fn journal_tool_selection_uses_the_deployment_runner_configuration() {
 
 #[rstest]
 #[tokio::test]
+async fn journal_hit_seeks_to_the_match_in_one_bounded_read(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = invoke_builtin(&search, &ctx, json!({"query":"NEEDLE"}), "")
+		.await
+		.unwrap();
+	let hit = &result["results"][1];
+	assert_eq!(hit["seq"], 3);
+	assert!(hit["offset"].as_u64().is_some_and(|offset| offset > 76_000));
+	let page = invoke_builtin(
+		&builtins().remove("journal_read").unwrap(),
+		&ctx,
+		json!({"from_seq":hit["seq"],"through_seq":hit["seq"],"offset":hit["offset"],"max_chars":6}),
+		"",
+	)
+	.await
+	.unwrap();
+	assert_eq!(page["text"], "needle");
+}
+
+#[rstest]
+#[tokio::test]
 async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: Fixture) {
 	let ctx = ToolContext {
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
 	let search = builtins().remove("journal_search").unwrap();
-	let result = search
-		.invoke(
-			&ctx,
-			json!({"query":"NEEDLE","from_seq":2,"through_seq":2}),
-			"",
-		)
-		.await
-		.unwrap();
+	let result = invoke_builtin(
+		&search,
+		&ctx,
+		json!({"query":"NEEDLE","from_seq":2,"through_seq":2}),
+		"",
+	)
+	.await
+	.unwrap();
 	assert_eq!(result["results"].as_array().unwrap().len(), 1);
 	assert_eq!(result["results"][0]["seq"], 2);
 	assert!(
@@ -599,23 +655,23 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 			.contains("Needle")
 	);
 	let read = builtins().remove("journal_read").unwrap();
-	let page = read
-		.invoke(
-			&ctx,
-			json!({"from_seq":2,"through_seq":2,"max_chars":12}),
-			"",
-		)
-		.await
-		.unwrap();
+	let page = invoke_builtin(
+		&read,
+		&ctx,
+		json!({"from_seq":2,"through_seq":2,"max_chars":12}),
+		"",
+	)
+	.await
+	.unwrap();
 	let next = page["next_offset"].as_u64().unwrap();
-	let rest = read
-		.invoke(
-			&ctx,
-			json!({"from_seq":2,"through_seq":2,"offset":next}),
-			"",
-		)
-		.await
-		.unwrap();
+	let rest = invoke_builtin(
+		&read,
+		&ctx,
+		json!({"from_seq":2,"through_seq":2,"offset":next}),
+		"",
+	)
+	.await
+	.unwrap();
 	let text = format!(
 		"{}{}",
 		page["text"].as_str().unwrap(),
@@ -624,37 +680,34 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 	let line: Value = serde_json::from_str(text.trim()).unwrap();
 	assert_eq!(line["seq"], 2);
 	assert_eq!(line["text"], "beta Needle");
-	let bounded = read
-		.invoke(&ctx, json!({"from_seq":4,"through_seq":4}), "")
+	let bounded = invoke_builtin(&read, &ctx, json!({"from_seq":4,"through_seq":4}), "")
 		.await
 		.unwrap();
 	assert!(bounded["text"].as_str().unwrap().len() <= 16_000);
 	assert!(bounded["next_offset"].is_u64());
-	let first = search
-		.invoke(&ctx, json!({"query":"repeated"}), "")
+	let first = invoke_builtin(&search, &ctx, json!({"query":"repeated"}), "")
 		.await
 		.unwrap();
 	assert_eq!(first["results"].as_array().unwrap().len(), 20);
 	assert_eq!(first["next_cursor"], "20");
 	// Strict model outputs send an omitted cursor as "": the first page.
-	let blank = search
-		.invoke(&ctx, json!({"query":"repeated","cursor":""}), "")
+	let blank = invoke_builtin(&search, &ctx, json!({"query":"repeated","cursor":""}), "")
 		.await
 		.unwrap();
 	assert_eq!(blank, first);
-	let second = search
-		.invoke(
-			&ctx,
-			json!({"query":"repeated","cursor":first["next_cursor"]}),
-			"",
-		)
-		.await
-		.unwrap();
+	let second = invoke_builtin(
+		&search,
+		&ctx,
+		json!({"query":"repeated","cursor":first["next_cursor"]}),
+		"",
+	)
+	.await
+	.unwrap();
 	assert_eq!(second["results"].as_array().unwrap().len(), 5);
 	assert_eq!(second["results"][0]["seq"], 25);
 	assert!(second["next_cursor"].is_null());
 	assert!(
-		read.invoke(&ctx, json!({"from_seq":3,"through_seq":2}), "")
+		invoke_builtin(&read, &ctx, json!({"from_seq":3,"through_seq":2}), "")
 			.await
 			.is_err()
 	);
@@ -663,6 +716,7 @@ async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: F
 impl ToolTransport for Operations {
 	async fn invoke(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_config: &ToolConfig,
 		input: Value,
 		key: &str,
@@ -709,9 +763,8 @@ fn fixture() -> Fixture {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 
@@ -773,7 +826,7 @@ async fn strict_task_wait_with_no_trigger_waits_for_own_tasks(
 		operations: &fixture.operations,
 	};
 	assert_eq!(
-		wait.invoke(&ctx, input, "wait").await.unwrap(),
+		invoke_builtin(&wait, &ctx, input, "wait").await.unwrap(),
 		json!({"wait_seconds":300})
 	);
 }
@@ -794,8 +847,12 @@ async fn agent_discovery_ignores_blank_filters(
 		run: &fixture.run,
 		operations: &fixture.operations,
 	};
-	let search: Search =
-		serde_json::from_value(tool.invoke(&context, input, "discover").await.unwrap()).unwrap();
+	let search: Search = serde_json::from_value(
+		invoke_builtin(&tool, &context, input, "discover")
+			.await
+			.unwrap(),
+	)
+	.unwrap();
 	assert_eq!(search.query.as_deref(), expected_query);
 	assert!(search.capability.is_none());
 	assert!(search.language.is_none());
@@ -848,6 +905,26 @@ fn conducted_goal_can_omit_playbooks_but_cannot_name_an_empty_one() {
 	}
 }
 
+#[rstest::rstest]
+#[case::omitted("writer", Some("latest"))]
+#[case::latest("writer@latest", Some("latest"))]
+#[case::exact("writer@2.0.0-rc.1", Some("2.0.0-rc.1"))]
+#[case::empty_version("writer@", None)]
+#[case::no_id("@1.0.0", None)]
+fn subnode_tools_read_an_agent_reference(#[case] text: &str, #[case] version: Option<&str>) {
+	let reference = super::agent_reference(text);
+	match version {
+		Some(version) => {
+			let reference = reference.unwrap();
+			assert_eq!(
+				(reference.id.as_str(), reference.version.as_str()),
+				("writer", version)
+			);
+		}
+		None => assert!(matches!(reference, Err(Error::Invalid(_)))),
+	}
+}
+
 #[test]
 fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 	let tools = builtins();
@@ -877,12 +954,163 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 	}
 }
 
+#[test]
+fn legacy_goal_propose_1_1_0_uses_strict_nullable_saved_topology_in_responses() {
+	let spec: aidash_domain::provider::ToolSpec = serde_json::from_str(include_str!(
+		"../registry/system/legacy/goal_propose_1_1_0.json"
+	))
+	.unwrap();
+	let request = aidash_domain::provider::ModelRequest {
+		instructions: "Propose a Goal.".into(),
+		tools: vec![spec],
+		..Default::default()
+	};
+	let body =
+		aidash_domain::provider::responses::input_body(&request, std::iter::empty()).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "goal_propose");
+	assert_eq!(tool["strict"], true);
+	assert_eq!(
+		tool["parameters"]["required"],
+		json!(["goal", "saved_topology"])
+	);
+	let alternatives = tool["parameters"]["properties"]["saved_topology"]["anyOf"]
+		.as_array()
+		.expect("saved_topology must use anyOf with null");
+	assert!(
+		alternatives.iter().any(|branch| branch["type"] == "null"),
+		"{alternatives:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn goal_propose_invoke_rejects_empty_version_and_blank_goal_while_accepting_strict_nulls(
+	mut fixture: Fixture,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let tool = builtins().remove("goal_propose").unwrap();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"   "}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":""}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"2.x"}]}),
+		json!({"goal":"Review","saved_topology":{"id":"review","version":"1.2.3"}}),
+	] {
+		assert!(
+			matches!(
+				crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tool.invoke(outside, &context, invalid.clone(), "invalid")
+							.await
+					}
+				))
+				.await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	for valid in [
+		json!({"goal":"Review","playbooks":null}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+	] {
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, valid.clone(), "strict-null")
+					.await
+			},
+		))
+		.await
+		.unwrap_or_else(|error| panic!("{valid} failed: {error:?}"));
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
+
+	// 1.2.0 (`PLAYBOOK_VERSION`) rejects null/missing/latest version.
+	fixture.run.agent_version = aidash_domain::tool::conductor::PLAYBOOK_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"Review","playbooks":[{"id":"review"}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"latest"}]}),
+	] {
+		assert!(
+			matches!(
+				crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tool.invoke(outside, &context, invalid.clone(), "invalid-1-2-0")
+							.await
+					}
+				))
+				.await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+
+	// Legacy (`REGISTRY_VERSION`) rejects empty saved_topology and accepts null.
+	fixture.run.agent_version = aidash_domain::tool::conductor::REGISTRY_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert!(matches!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(
+					outside,
+					&context,
+					json!({"goal":"Review","saved_topology":{"id":"","version":""}}),
+					"invalid-legacy",
+				)
+				.await
+			}
+		))
+		.await,
+		Err(Error::Invalid(_))
+	));
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tool.invoke(
+				outside,
+				&context,
+				json!({"goal":"Review","saved_topology":null}),
+				"legacy-null",
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct", "conduct"]
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION,
+		ASK_VERIFICATION_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION,
+		REGISTRY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
@@ -936,15 +1164,26 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
+		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		(
+			VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			true,
+		),
+		(
+			DECISIONS_VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			false,
+		),
 	] {
 		fixture.run.agent_version = version.into();
 		let context = ToolContext {
 			run: &fixture.run,
 			operations: &fixture.operations,
 		};
-		let result = tools[operation]
-			.invoke(&context, input.clone(), "select")
-			.await;
+		let result = invoke_builtin(&tools[operation], &context, input.clone(), "select").await;
 		if allowed {
 			assert_eq!(
 				result.unwrap(),
@@ -957,7 +1196,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 10]);
 }
 
 #[test]
@@ -1013,7 +1252,9 @@ async fn thread_read_and_alias_route_current_empty_omitted_and_subnode_selectors
 		};
 		input[selector_key] = resolved;
 	}
-	let result = tool.invoke(&ctx, input, "read-key").await.unwrap();
+	let result = invoke_builtin(&tool, &ctx, input, "read-key")
+		.await
+		.unwrap();
 	assert_eq!(result["route"], expected_route, "{result}");
 	assert_eq!(
 		result["kind"],
@@ -1047,14 +1288,14 @@ async fn thread_read_and_alias_reject_non_uuid_selectors(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	let err = tool
-		.invoke(
-			&ctx,
-			json!({"kind": "message", "id": Uuid::new_v4(), selector_key: "not-a-uuid"}),
-			"bad-key",
-		)
-		.await
-		.unwrap_err();
+	let err = invoke_builtin(
+		&tool,
+		&ctx,
+		json!({"kind": "message", "id": Uuid::new_v4(), selector_key: "not-a-uuid"}),
+		"bad-key",
+	)
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(err, Error::Invalid(ref m) if m == "invalid thread id"),
 		"{err:?}"
@@ -1114,12 +1355,12 @@ async fn thread_search_refuses_retired_working_area_selectors(fixture: Fixture) 
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&ctx, json!({"image":image}), "key").await,
+		invoke_builtin(&tool, &ctx, json!({"image":image}), "key").await,
 		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 
-	tool.invoke(&ctx, json!({"query":"diagram"}), "key")
+	invoke_builtin(&tool, &ctx, json!({"query":"diagram"}), "key")
 		.await
 		.unwrap();
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
@@ -1138,15 +1379,20 @@ async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fix
 	let mixed = json!({"attachment_id":Uuid::from_u128(7),"message_id":Uuid::from_u128(8),"expected_digest":"d","path":"x.png"});
 
 	// Act
-	let accepted = tool.invoke(&ctx, json!({"image":selection}), "key").await;
-	let refused = tool.invoke(&ctx, json!({"image":mixed}), "key").await;
+	let accepted = invoke_builtin(&tool, &ctx, json!({"image":selection}), "key").await;
+	let refused = invoke_builtin(&tool, &ctx, json!({"image":mixed}), "key").await;
 
 	// Assert
 	assert!(accepted.is_ok());
 	assert!(matches!(refused, Err(Error::Invalid(_))));
 	assert!(matches!(
-		tool.invoke(&ctx, json!({"query":"text", "image":selection}), "key")
-			.await,
+		invoke_builtin(
+			&tool,
+			&ctx,
+			json!({"query":"text", "image":selection}),
+			"key"
+		)
+		.await,
 		Err(Error::Invalid(_))
 	));
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
@@ -1163,27 +1409,22 @@ async fn thread_message_passes_image_descriptions_for_its_own_files(fixture: Fix
 	};
 
 	// Act
-	let sent = tool
-		.invoke(
-			&context,
-			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"Sales by month"}}),
-			"call-1",
-		)
+	let sent = invoke_builtin(&tool, &context, json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"Sales by month"}}), "call-1")
 		.await;
-	let stray = tool
-		.invoke(
-			&context,
-			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"other.png":"Sales"}}),
-			"call-2",
-		)
-		.await;
-	let blank = tool
-		.invoke(
-			&context,
-			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"  "}}),
-			"call-3",
-		)
-		.await;
+	let stray = invoke_builtin(
+		&tool,
+		&context,
+		json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"other.png":"Sales"}}),
+		"call-2",
+	)
+	.await;
+	let blank = invoke_builtin(
+		&tool,
+		&context,
+		json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"  "}}),
+		"call-3",
+	)
+	.await;
 
 	// Assert
 	assert!(sent.is_ok());
@@ -1207,14 +1448,14 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_with_no_count_cap
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	let output = tool
-		.invoke(
-			&context,
-			json!({"content":"sharing", "files":["image.png"]}),
-			"call-1",
-		)
-		.await
-		.unwrap();
+	let output = invoke_builtin(
+		&tool,
+		&context,
+		json!({"content":"sharing", "files":["image.png"]}),
+		"call-1",
+	)
+	.await
+	.unwrap();
 	assert_eq!(output["sent"], true);
 	assert!(output.get("home_free_bytes").is_none(), "{output}");
 	assert_eq!(
@@ -1226,7 +1467,8 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_with_no_count_cap
 	);
 	// A ninth file is no reason to refuse: Tenant storage bounds a message's
 	// attachments (#1168 decision 12).
-	tool.invoke(
+	invoke_builtin(
+		&tool,
 		&context,
 		json!({"content":"many", "files":vec!["x";9]}),
 		"call-2",
@@ -1246,14 +1488,14 @@ async fn thread_message_shows_how_much_storage_the_receiving_home_has_left(fixtu
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	let output = tool
-		.invoke(
-			&context,
-			json!({"content":"to a limited Home", "files":["report.pdf"]}),
-			"call-1",
-		)
-		.await
-		.unwrap();
+	let output = invoke_builtin(
+		&tool,
+		&context,
+		json!({"content":"to a limited Home", "files":["report.pdf"]}),
+		"call-1",
+	)
+	.await
+	.unwrap();
 	assert_eq!(output, json!({"sent":true,"home_free_bytes":4096}));
 }
 #[rstest]
@@ -1273,17 +1515,17 @@ async fn denied_native_urls_never_reach_the_transport(fixture: Fixture, #[case] 
 		json!({"type":"object"}),
 	);
 	// Act
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({"url":url}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({"url":url}),
+		"key",
+	)
+	.await;
 	// Assert
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -1313,17 +1555,17 @@ async fn schema_rejection_precedes_every_tool_effect(fixture: Fixture) {
 		json!({"type":"object","required":["name"]}),
 	);
 	// Act
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
 	// Assert
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -1344,18 +1586,18 @@ async fn agent_delegation_retains_parent_and_durable_operation_keys(fixture: Fix
 		json!({"type":"object"}),
 	);
 	// Act
-	let output = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({"title":"Child","description":"Do the child task"}),
-			"invocation-1",
-		)
-		.await
-		.unwrap();
+	let output = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({"title":"Child","description":"Do the child task"}),
+		"invocation-1",
+	)
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
@@ -1382,17 +1624,17 @@ async fn the_child_writer_can_change_a_goal_without_delegating_again(fixture: Fi
 	let task_id = fixture.operations.task.id;
 	let goal = "Check that the three receipts match.";
 	let tool = builtins().remove("task_delegate").unwrap();
-	let output = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"task_id": task_id, "goal": goal}),
-			"child-goal",
-		)
-		.await
-		.unwrap();
+	let output = invoke_builtin(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"task_id": task_id, "goal": goal}),
+		"child-goal",
+	)
+	.await
+	.unwrap();
 	assert_eq!(output, json!({"task_id": task_id, "goal": goal}));
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["task.goal"]);
 	assert_eq!(
@@ -1407,16 +1649,16 @@ async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fi
 	// Arrange
 	let tool = builtins().remove("skill_read").unwrap();
 	// Act
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md"}),
-			"read-key",
-		)
-		.await;
+	let result = invoke_builtin(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md"}),
+		"read-key",
+	)
+	.await;
 	// Assert
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
@@ -1434,17 +1676,17 @@ async fn authorized_skill_chunks_use_scalar_offsets(mut fixture: Fixture) {
 	});
 	let tool = builtins().remove("skill_read").unwrap();
 	// Act
-	let output = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md","offset":1,"max_chars":1}),
-			"read-key",
-		)
-		.await
-		.unwrap();
+	let output = invoke_builtin(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"skill":{"id":"skill","version":"1.0.0"},"path":"SKILL.md","offset":1,"max_chars":1}),
+		"read-key",
+	)
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
@@ -1476,17 +1718,17 @@ async fn legacy_skill_pages_reconstruct_with_scalar_positions(
 	let mut offset = 0;
 	let mut combined = String::new();
 	loop {
-		let output = tool
-			.invoke(
-				&ToolContext {
-					operations: &fixture.operations,
-					run: &fixture.run,
-				},
-				json!({"skill":reference,"path":"SKILL.md","offset":offset,"max_chars":1}),
-				"read",
-			)
-			.await
-			.unwrap();
+		let output = invoke_builtin(
+			&tool,
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			json!({"skill":reference,"path":"SKILL.md","offset":offset,"max_chars":1}),
+			"read",
+		)
+		.await
+		.unwrap();
 		assert_eq!(output["offset"], offset);
 		assert_eq!(output["total_chars"], text.chars().count());
 		let chunk = output["text"].as_str().unwrap();
@@ -1535,16 +1777,16 @@ async fn native_memory_model_tool_cannot_attest_claim_verification(
 	if operation == "correct" {
 		change["expected_revision"] = json!(1);
 	}
-	let result = super::builtins()["memory_mutate"]
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			json!({"changes":[change]}),
-			"model-verification",
-		)
-		.await;
+	let result = invoke_builtin(
+		&super::builtins()["memory_mutate"],
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"changes":[change]}),
+		"model-verification",
+	)
+	.await;
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert!(
 		fixture.operations.calls.lock().unwrap().is_empty(),
@@ -1570,17 +1812,17 @@ async fn a_tool_that_names_a_tenant_secret_sends_its_value_to_its_own_endpoint(f
 	// Arrange
 	let tool = secret_tool(Some("search"));
 	// Act
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
 	// Assert: the value is resolved for exactly that endpoint, then handed to the transport.
 	assert!(result.is_ok());
 	assert_eq!(
@@ -1604,17 +1846,17 @@ async fn a_tool_that_names_a_tenant_secret_sends_its_value_to_its_own_endpoint(f
 #[rstest]
 #[tokio::test]
 async fn a_tool_without_a_tenant_secret_resolves_none(fixture: Fixture) {
-	let result = secret_tool(None)
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&secret_tool(None),
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
 	assert!(result.is_ok());
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
@@ -1624,17 +1866,17 @@ async fn a_tool_without_a_tenant_secret_resolves_none(fixture: Fixture) {
 #[rstest]
 #[tokio::test]
 async fn an_unavailable_tenant_secret_fails_the_call_before_any_request(fixture: Fixture) {
-	let result = secret_tool(Some("missing"))
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&secret_tool(Some("missing")),
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
 	assert!(
 		matches!(&result, Err(Error::Invalid(message)) if message == "secret_unavailable"),
 		"{result:?}"
@@ -1678,7 +1920,8 @@ async fn mcp_authentication_resolution_order(
 		secret_owner: Default::default(),
 	};
 	assert!(
-		tool.invoke(
+		invoke_tool(
+			&tool,
 			&ToolContext {
 				operations: &fixture.operations,
 				run: &fixture.run
@@ -1729,17 +1972,17 @@ async fn preinstalled_mcp_asks_before_cloud_sends_an_anonymous_call(
 		lifecycle: None,
 	})
 	.unwrap();
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"same-call",
-		)
-		.await;
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"same-call",
+	)
+	.await;
 	let mut expected = vec!["connection.resolve"];
 	if let Some(send) = expected_send {
 		assert_eq!(result.unwrap(), json!({}));
@@ -1788,18 +2031,18 @@ async fn personal_only_tools_never_use_an_ownerless_shared_secret(
 			secret_owner: aidash_domain::tool::SecretOwner::Personal,
 		}
 	};
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"personal-call",
-		)
-		.await
-		.unwrap();
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"personal-call",
+	)
+	.await
+	.unwrap();
 	if connected {
 		assert!(
 			fixture
@@ -1863,7 +2106,8 @@ async fn a_home_personal_call_returns_its_result_before_any_local_secret_or_tran
 	};
 	let tool = plugin(config, json!({"type":"object"}));
 	assert_eq!(
-		tool.invoke(
+		invoke_tool(
+			&tool,
 			&ToolContext {
 				operations: &fixture.operations,
 				run: &fixture.run
@@ -1925,8 +2169,7 @@ async fn connection_request_canonicalizes_consent_and_refuses_without_a_person(
 		run: &fixture.run,
 	};
 	assert!(
-		builtin
-			.invoke(&ctx, input.clone(), "connect")
+		invoke_builtin(&builtin, &ctx, input.clone(), "connect")
 			.await
 			.is_err()
 	);
@@ -1936,7 +2179,9 @@ async fn connection_request_canonicalizes_consent_and_refuses_without_a_person(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	let result = builtin.invoke(&ctx, input, "connect").await.unwrap();
+	let result = invoke_builtin(&builtin, &ctx, input, "connect")
+		.await
+		.unwrap();
 	assert!(result["human_request_id"].is_string());
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	let (_, request) = &inputs[0];
@@ -1967,17 +2212,17 @@ async fn non_oauth_mcp_endpoint_uses_existing_transport(
 		scopes: None,
 		secret_owner: Default::default(),
 	};
-	let result = tool
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			&fixture.operations,
-			json!({}),
-			"key",
-		)
-		.await;
+	let result = invoke_tool(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		&fixture.operations,
+		json!({}),
+		"key",
+	)
+	.await;
 	assert!(result.is_ok(), "{result:?}");
 	let calls = fixture.operations.calls.lock().unwrap();
 	assert!(!calls.contains(&"connection.resolve"));
@@ -2007,7 +2252,8 @@ async fn a_non_oauth_mcp_endpoint_sends_its_personal_secret_call_home(mut fixtur
 		json!({"type":"object"}),
 	);
 	assert_eq!(
-		tool.invoke(
+		invoke_tool(
+			&tool,
 			&ToolContext {
 				operations: &fixture.operations,
 				run: &fixture.run
@@ -2037,7 +2283,7 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		builtin.invoke(&ctx, form.clone(), "form").await,
+		invoke_builtin(&builtin, &ctx, form.clone(), "form").await,
 		Err(Error::Forbidden)
 	));
 	fixture.run.agent_id = "aidash.tenant-configurator".into();
@@ -2047,13 +2293,21 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	};
 	let mut invalid = form.clone();
 	invalid["hosts"] = json!(["localhost"]);
-	assert!(builtin.invoke(&ctx, invalid, "form").await.is_err());
+	assert!(
+		invoke_builtin(&builtin, &ctx, invalid, "form")
+			.await
+			.is_err()
+	);
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
-	let result = builtin.invoke(&ctx, form.clone(), "form").await.unwrap();
+	let result = invoke_builtin(&builtin, &ctx, form.clone(), "form")
+		.await
+		.unwrap();
 	assert!(result["human_request_id"].is_string());
 	let purge = json!({"kind":"purge","label":"Purge Node",
 		"target":{"type":"node","node":"aidash://fixture/silent-owl-0civ1vjb"}});
-	builtin.invoke(&ctx, purge, "purge").await.unwrap();
+	invoke_builtin(&builtin, &ctx, purge, "purge")
+		.await
+		.unwrap();
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(
 		inputs[1].1["prompt"]["target"]["node"],
@@ -2189,6 +2443,36 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
+/// `uncertain_call` belongs to human_request 1.2.0, which only the current
+/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+#[rstest]
+fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+	let tools = builtins();
+	let tool = &tools["human_request"];
+	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
+	let mut lost_call = plain.clone();
+	lost_call["uncertain_call"] = json!("run:1:0");
+	for (agent, version, allowed) in [
+		(ID, VERSION, true),
+		(ID, DECISIONS_VERSION, false),
+		("worker", VERSION, false),
+	] {
+		fixture.run.agent_id = agent.into();
+		fixture.run.agent_version = version.into();
+		let schema = super::conductor::invocation_schema(tool, &fixture.run);
+		assert!(
+			super::validate_arguments(schema, &plain).is_ok(),
+			"{agent}@{version}"
+		);
+		assert_eq!(
+			super::validate_arguments(schema, &lost_call).is_ok(),
+			allowed,
+			"{agent}@{version}"
+		);
+	}
+}
+
 #[test]
 fn a_blank_or_null_participant_asks_the_requester() {
 	use serde_json::json;
@@ -2209,6 +2493,17 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+	// A question about a lost call names exactly one call.
+	assert_eq!(super::uncertain_call(&json!({})).unwrap(), None);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": " "})).unwrap(),
+		None
+	);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": "run:1:0"})).unwrap(),
+		Some("run:1:0")
+	);
+	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
 #[rstest]
@@ -2244,7 +2539,9 @@ async fn queue_enqueue_accepts_optional_final_default_false(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&ctx, input, "enqueue-key").await.unwrap();
+	invoke_builtin(&tool, &ctx, input, "enqueue-key")
+		.await
+		.unwrap();
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs[0].0, "enqueue-key");
@@ -2268,7 +2565,7 @@ async fn queue_enqueue_rejects_non_boolean_final(fixture: Fixture, #[case] input
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&ctx, input, "enqueue-key").await,
+		invoke_builtin(&tool, &ctx, input, "enqueue-key").await,
 		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -2304,7 +2601,7 @@ async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixt
 	}});
 	for (key, input) in [("two-addresses", mixed), ("wrong-address", invalid)] {
 		let check = super::check_call_arguments("work_return", &spec.parameters, &input);
-		let call = tool.invoke(&ctx, input, key).await;
+		let call = invoke_builtin(&tool, &ctx, input, key).await;
 		assert!(
 			fixture.operations.calls.lock().unwrap().is_empty(),
 			"{key} reached team dispatch"
@@ -2322,7 +2619,9 @@ async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixt
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 	let reply = json!({"content":"Review","question":null,"request_id":"req-new","files":null,"result":null,"continue_work":null});
 	super::check_call_arguments("work_return", &spec.parameters, &reply).unwrap();
-	tool.invoke(&ctx, reply, "correct-address").await.unwrap();
+	invoke_builtin(&tool, &ctx, reply, "correct-address")
+		.await
+		.unwrap();
 	let calls = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(calls.len(), 1);
 	assert_eq!(
@@ -2363,7 +2662,9 @@ async fn work_return_accepts_optional_request_id(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&ctx, input, "return-key").await.unwrap();
+	invoke_builtin(&tool, &ctx, input, "return-key")
+		.await
+		.unwrap();
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"]);
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs[0].0, "return-key");
@@ -2387,7 +2688,7 @@ async fn work_return_rejects_invalid_request_id(fixture: Fixture, #[case] input:
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&ctx, input, "return-key").await,
+		invoke_builtin(&tool, &ctx, input, "return-key").await,
 		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -2426,7 +2727,7 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&worker_ctx, valid.clone(), "delivery-read-key")
+	invoke_builtin(&tool, &worker_ctx, valid.clone(), "delivery-read-key")
 		.await
 		.unwrap();
 	{
@@ -2443,8 +2744,7 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&conductor_ctx, valid, "delivery-read-cond")
-			.await,
+		invoke_builtin(&tool, &conductor_ctx, valid, "delivery-read-cond").await,
 		Err(Error::Forbidden)
 	));
 }
@@ -2499,7 +2799,7 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&worker_ctx, input.clone(), "decide-op-key")
+	invoke_builtin(&tool, &worker_ctx, input.clone(), "decide-op-key")
 		.await
 		.unwrap();
 	{
@@ -2516,7 +2816,7 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&conductor_ctx, input, "decide-cond-key").await,
+		invoke_builtin(&tool, &conductor_ctx, input, "decide-cond-key").await,
 		Err(Error::Forbidden)
 	));
 }
@@ -2539,7 +2839,7 @@ async fn queue_delivery_decide_rejects_invalid_inputs(fixture: Fixture, #[case] 
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&ctx, input, "decide-bad-key").await,
+		invoke_builtin(&tool, &ctx, input, "decide-bad-key").await,
 		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -2573,7 +2873,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&worker_ctx, without_recipients, "wave-worker")
+	invoke_builtin(&tool, &worker_ctx, without_recipients, "wave-worker")
 		.await
 		.unwrap();
 	{
@@ -2591,7 +2891,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 		operations: &fixture.operations,
 		run: &fixture.run,
 	};
-	tool.invoke(&conductor_ctx, with_recipients.clone(), "wave-cond")
+	invoke_builtin(&tool, &conductor_ctx, with_recipients.clone(), "wave-cond")
 		.await
 		.unwrap();
 
@@ -2601,7 +2901,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 		run: &fixture.run,
 	};
 	assert!(matches!(
-		tool.invoke(&prior_ctx, with_recipients, "wave-prior").await,
+		invoke_builtin(&tool, &prior_ctx, with_recipients, "wave-prior").await,
 		Err(Error::Forbidden)
 	));
 }
@@ -2659,8 +2959,12 @@ async fn topology_tools_validate_and_forward_optional_migration(
 		super::check_call_arguments(name, &spec, payload).unwrap();
 	}
 
-	tool.invoke(&ctx, null_migration, "mig-null").await.unwrap();
-	tool.invoke(&ctx, with_migration, "mig-full").await.unwrap();
+	invoke_builtin(&tool, &ctx, null_migration, "mig-null")
+		.await
+		.unwrap();
+	invoke_builtin(&tool, &ctx, with_migration, "mig-full")
+		.await
+		.unwrap();
 
 	let inputs = fixture.operations.inputs.lock().unwrap();
 	assert_eq!(inputs[0].1["operation"], name);
@@ -2721,7 +3025,7 @@ async fn topology_migration_rejects_invalid_or_approval_fields_and_is_absent_fro
 				Err(Error::Invalid(_))
 			));
 			assert!(matches!(
-				tool.invoke(&ctx, invalid, "bad-mig").await,
+				invoke_builtin(&tool, &ctx, invalid, "bad-mig").await,
 				Err(Error::Invalid(_))
 			));
 		}
@@ -2739,7 +3043,7 @@ async fn topology_migration_rejects_invalid_or_approval_fields_and_is_absent_fro
 		Err(Error::Invalid(_))
 	));
 	assert!(matches!(
-		plan_apply.invoke(&ctx, disallowed, "plan-mig").await,
+		invoke_builtin(&plan_apply, &ctx, disallowed, "plan-mig").await,
 		Err(Error::Invalid(_))
 	));
 	assert!(fixture.operations.calls.lock().unwrap().is_empty());
@@ -2768,10 +3072,10 @@ async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
 			"migration": {"id": "m1", "reason": "r", "evidence": "e", "mappings": []}
 		});
 		assert!(matches!(
-			tool.invoke(&ctx, with_migration, "legacy-mig").await,
+			invoke_builtin(&tool, &ctx, with_migration, "legacy-mig").await,
 			Err(Error::Invalid(_))
 		));
-		tool.invoke(&ctx, json!({"document": "{}"}), "legacy-ok")
+		invoke_builtin(&tool, &ctx, json!({"document": "{}"}), "legacy-ok")
 			.await
 			.unwrap();
 	}
@@ -2796,17 +3100,24 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		crate::test_support::builtin_entries(node),
 	);
 	let input = json!({"scope":"tenant"});
-	let result = tools["memory_list"]
-		.invoke(
-			&ToolContext {
-				operations: &fixture.operations,
-				run: &fixture.run,
-			},
-			input.clone(),
-			"unavailable",
-		)
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tools["memory_list"]
+				.invoke(
+					outside,
+					&ToolContext {
+						operations: &fixture.operations,
+						run: &fixture.run,
+					},
+					input.clone(),
+					"unavailable",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		result,
 		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
@@ -2831,7 +3142,11 @@ async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
 		),
 	] {
 		assert!(matches!(
-			tools[name].invoke(&ctx, input, "disabled").await,
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| { tools[name].invoke(outside, &ctx, input, "disabled").await }
+			))
+			.await,
 			Err(Error::Forbidden)
 		));
 	}
@@ -2856,7 +3171,12 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 		operations: &fixture.operations,
 	};
 	assert_eq!(
-		tool.invoke(&ctx, input.clone(), "normal").await.unwrap()["revision"],
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { tool.invoke(outside, &ctx, input.clone(), "normal").await }
+		))
+		.await
+		.unwrap()["revision"],
 		1
 	);
 	assert_eq!(
@@ -2876,14 +3196,21 @@ async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
 			fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
 		}
 		assert!(matches!(
-			tool.invoke(
-				&ToolContext {
-					run: &fixture.run,
-					operations: &fixture.operations
-				},
-				input.clone(),
-				"k"
-			)
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tool.invoke(
+						outside,
+						&ToolContext {
+							run: &fixture.run,
+							operations: &fixture.operations,
+						},
+						input.clone(),
+						"k",
+					)
+					.await
+				}
+			))
 			.await,
 			Err(Error::Forbidden)
 		));

@@ -1,4 +1,4 @@
-//! Release-owned JSON contracts for the document Memory providers (ADR 0217).
+//! Release-owned JSON contracts for the document Memory providers (ADR 0241).
 use aidash_domain::{
 	registry::{Entry, bindings::QualifiedRef},
 	tool::{preinstalled::MemoryGroup, providers::core_descriptor},
@@ -41,7 +41,7 @@ pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde
 			}),
 		),
 		"memory_amend" => (
-			"Incrementally amend memory. Use create at revision 0 or append_amendment with content. Use a stable section_id for replace_section, mark_superseded or propose_verification. Propose promote or modify with applicability and optional replacement content, or clear without content. Only a person can confirm. Re-read and re-evaluate on conflict.",
+			"Incrementally amend a topic Memory document (not INDEX.md, which is host-managed). Use create at revision 0 or append_amendment with content and optional one-line summary. Use a stable section_id for replace_section, mark_superseded or propose_verification. Propose promote or modify with applicability and optional replacement content, or clear without content. Only a person can confirm. Re-read and re-evaluate on conflict.",
 			vec![
 				"scope",
 				"path",
@@ -57,6 +57,7 @@ pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde
 				"reason":{"type":"string","minLength":1},
 				"section_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"},
 				"content":{"type":"string","minLength":1},
+				"summary":{"type":"string","minLength":1},
 				"proposal":{"type":"string","enum":["promote","modify","clear"]},
 				"applicability":{"type":"string","minLength":1}
 			}),

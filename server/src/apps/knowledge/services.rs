@@ -10,6 +10,7 @@ pub(crate) mod memory_learning;
 pub(crate) mod memory_lookup;
 pub(crate) mod memory_models;
 pub(crate) mod memory_promotion;
+pub(crate) mod memory_reconciliation;
 pub mod memory_recovery;
 pub mod native_memory;
 
@@ -29,6 +30,3 @@ pub(crate) mod remote_memory;
 pub(crate) mod remote_memory_models;
 
 pub(crate) mod memory_edit;
-
-#[cfg(test)]
-mod memory_acceptance_tests;

@@ -33,6 +33,7 @@ fn audio() -> MediaAttachment {
 }
 fn routes(formats: Vec<String>) -> MediaRouteEvidence {
 	MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: "approved-route".into(),
 		formats,
 		source: "saved evidence".into(),
@@ -55,14 +56,14 @@ fn model() -> ModelConfig {
 		reasoning_effort: None,
 		context_window: 128000,
 		compaction_threshold: None,
-		provider_max_output_tokens: 8192,
+		provider_max_output_tokens: Some(8192),
 		max_images_per_request: None,
 		modalities: vec!["text".into(), "image".into(), "audio".into()],
 		media_routes: vec![routes(vec!["image/png".into(), "mp3".into()])],
 		provider_route: None,
 		cost: json!({}),
 		cache_mode: None,
-		estimate_diagnostics: None,
+
 		reasoning_passback: None,
 	}
 }
@@ -204,6 +205,11 @@ fn parts(parts: &[ContentPart]) -> Vec<Value> {
 				media_type, base64, ..
 			} => json!({"image":media_type,"base64":base64}),
 			ContentPart::Audio { format, bytes } => json!({"audio":format,"bytes":bytes}),
+			ContentPart::Handle(handle) => json!({
+				"handle": handle.sha256,
+				"media_type": handle.media_type,
+				"size_bytes": handle.size_bytes,
+			}),
 		})
 		.collect()
 }
@@ -214,14 +220,9 @@ async fn selected_messages_are_all_authorized_before_ordered_attachment_bytes(
 	model: ModelConfig,
 ) {
 	scope.rows.insert(id(2), vec![audio()]);
-	let output = authorized(
-		&mut scope,
-		id(10),
-		&[(7, id(1), 128000), (9, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
+	let output = authorized(&mut scope, id(10), &[(7, id(1)), (9, id(2))], &model)
+		.await
+		.unwrap();
 	assert_eq!(output.through_seq, Some(9));
 	assert!(!output.has_more);
 	assert_eq!(
@@ -253,13 +254,7 @@ async fn later_message_denial_prevents_reading_any_attachment_bytes(
 ) {
 	scope.denied = Some(id(2));
 	assert!(matches!(
-		authorized(
-			&mut scope,
-			id(10),
-			&[(7, id(1), 128000), (9, id(2), 128000)],
-			&model,
-		)
-		.await,
+		authorized(&mut scope, id(10), &[(7, id(1)), (9, id(2))], &model,).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -283,14 +278,9 @@ async fn messages_without_media_still_advance_the_last_complete_sequence(
 	model: ModelConfig,
 ) {
 	scope.rows.clear();
-	let output = load(
-		&mut scope,
-		id(10),
-		&[(3, id(1), 128000), (8, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
+	let output = load(&mut scope, id(10), &[(3, id(1)), (8, id(2))], &model)
+		.await
+		.unwrap();
 	assert!(output.parts.is_empty());
 	assert_eq!(output.through_seq, Some(8));
 	assert!(!output.has_more);
@@ -307,7 +297,7 @@ async fn a_message_with_more_than_eight_attachments_is_not_refused_beforehand(
 ) {
 	// #1168 decision 12: no count or size is checked before the provider.
 	scope.rows.insert(id(1), vec![image(); 9]);
-	let output = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+	let output = load(&mut scope, id(10), &[(1, id(1))], &model)
 		.await
 		.unwrap();
 	assert_eq!(output.parts.len(), 18);
@@ -331,15 +321,10 @@ async fn immutable_attachment_integrity_is_required_even_after_a_complete_messag
 		corrupt.sha256 = "wrong".into();
 	}
 	scope.rows.insert(id(2), vec![corrupt]);
-	let error = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.err()
-	.unwrap();
+	let error = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.err()
+		.unwrap();
 	if length {
 		assert!(
 			matches!(error,Error::Invalid(ref message) if message=="run media input size changed")
@@ -350,26 +335,22 @@ async fn immutable_attachment_integrity_is_required_even_after_a_complete_messag
 	assert_eq!(scope.calls.last(), Some(&("attachments", id(2))));
 }
 #[rstest]
-#[case::unsupported_type(true)]
-#[case::bad_signature(false)]
+#[case::shown(true)]
+#[case::not_shown(false)]
 #[tokio::test]
-async fn media_type_and_signature_rejection_keep_the_domain_error(
+async fn a_bad_signature_keeps_the_domain_error(
 	mut scope: Scope,
-	model: ModelConfig,
-	#[case] unsupported: bool,
+	mut model: ModelConfig,
+	#[case] shown: bool,
 ) {
-	let bytes = if unsupported {
-		image().content
-	} else {
-		b"not an image".to_vec()
-	};
-	scope
-		.rows
-		.insert(id(1), vec![attachment("saved", "image/unsupported", bytes)]);
-	if !unsupported {
-		scope.rows.get_mut(&id(1)).unwrap()[0].media_type = "image/png".into();
+	if !shown {
+		model.modalities = vec!["text".into()];
 	}
-	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+	scope.rows.insert(
+		id(1),
+		vec![attachment("saved", "image/png", b"not an image".to_vec())],
+	);
+	let error = load(&mut scope, id(10), &[(1, id(1))], &model)
 		.await
 		.err()
 		.unwrap();
@@ -380,35 +361,29 @@ async fn media_type_and_signature_rejection_keep_the_domain_error(
 }
 #[rstest]
 #[tokio::test]
-async fn first_message_budget_failure_returns_the_existing_context_error(
+async fn first_message_is_delivered_even_without_local_headroom(
 	mut scope: Scope,
 	model: ModelConfig,
 ) {
-	let error = load(&mut scope, id(10), &[(1, id(1), 0)], &model)
+	let batch = load(&mut scope, id(10), &[(1, id(1))], &model)
 		.await
-		.err()
 		.unwrap();
-	assert!(
-		matches!(error,Error::Domain(aidash_domain::Error::Invalid(ref message)) if message.starts_with("model request exceeds context window:"))
-	);
+	assert_eq!(batch.through_seq, Some(1));
+	assert!(!batch.has_more);
 	assert_eq!(scope.calls, vec![("attachments", id(1))]);
 }
 #[rstest]
 #[tokio::test]
-async fn later_budget_failure_truncates_every_part_from_the_deferred_message(
+async fn later_message_is_deferred_whole_at_the_registered_image_cap(
 	mut scope: Scope,
-	model: ModelConfig,
+	mut model: ModelConfig,
 ) {
+	model.max_images_per_request = Some(1);
 	scope.rows.insert(id(1), vec![image()]);
-	scope.rows.insert(id(2), vec![audio()]);
-	let output = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 0)],
-		&model,
-	)
-	.await
-	.unwrap();
+	scope.rows.insert(id(2), vec![audio(), image()]);
+	let output = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.unwrap();
 	assert_eq!(output.through_seq, Some(1));
 	assert!(output.has_more);
 	assert_eq!(
@@ -433,7 +408,7 @@ async fn first_message_requires_a_current_approved_route(
 	} else {
 		model.media_routes.clear();
 	}
-	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+	let error = load(&mut scope, id(10), &[(1, id(1))], &model)
 		.await
 		.err()
 		.unwrap();
@@ -448,14 +423,9 @@ async fn separate_format_routes_cannot_authorize_one_combined_media_batch(
 	scope.rows.insert(id(1), vec![image()]);
 	scope.rows.insert(id(2), vec![audio()]);
 	model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["mp3".into()])];
-	let output = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
+	let output = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.unwrap();
 	assert_eq!(output.through_seq, Some(1));
 	assert!(output.has_more);
 	assert_eq!(output.parts.len(), 2);
@@ -465,15 +435,16 @@ async fn separate_format_routes_cannot_authorize_one_combined_media_batch(
 #[tokio::test]
 async fn even_deferred_messages_keep_the_original_authorization_preflight(
 	mut scope: Scope,
-	model: ModelConfig,
+	mut model: ModelConfig,
 ) {
+	model.max_images_per_request = Some(8);
 	scope.rows.insert(id(1), vec![image(); 8]);
 	scope.rows.insert(id(2), vec![image()]);
-	// The second message has no headroom left, so it waits for the next inference.
+	// The second message exceeds the image count cap, so it waits for the next inference.
 	let output = authorized(
 		&mut scope,
 		id(10),
-		&[(1, id(1), 128000), (2, id(2), 1), (3, id(3), 128000)],
+		&[(1, id(1)), (2, id(2)), (3, id(3))],
 		&model,
 	)
 	.await
@@ -498,15 +469,11 @@ async fn attachment_read_faults_retain_their_identity_without_partial_output(
 	model: ModelConfig,
 ) {
 	scope.fail = Some(id(2));
-	let Error::Port(error) = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.err()
-	.unwrap() else {
+	let Error::Port(error) = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.err()
+		.unwrap()
+	else {
 		panic!("expected adapter fault")
 	};
 	assert_eq!(
@@ -553,7 +520,11 @@ fn file_scope() -> FileScope {
 	}
 }
 async fn selected(scope: &mut FileScope, selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
-	super::selected(scope, MediaRequest::Selected(selections)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::selected(outside, scope, MediaRequest::Selected(selections)).await,
+	))
+	.await
 }
 
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
@@ -826,12 +797,11 @@ const PIXEL: [u8; 67] = [
 #[case::chat(false)]
 #[case::plan(true)]
 #[tokio::test]
-async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headroom(
+async fn human_attachments_defer_at_whole_message_boundaries_for_image_caps(
 	mut model: ModelConfig,
 	#[case] plan: bool,
 ) {
-	// Four PNGs fit. The Native framing on their escaped labels leaves no
-	// room for the second message's attachments.
+	model.max_images_per_request = Some(4);
 	if plan {
 		model.plan_connection = Some("chatgpt".into());
 	}
@@ -843,15 +813,9 @@ async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headr
 		]),
 		..Default::default()
 	};
-	let headroom = 41_000;
-	let batch = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), headroom), (2, id(2), headroom)],
-		&model,
-	)
-	.await
-	.unwrap();
+	let batch = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.unwrap();
 	assert_eq!(batch.through_seq, Some(1));
 	assert!(batch.has_more);
 	// Inspect the actual provider input, independently of the batching probe.
@@ -868,14 +832,8 @@ async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headr
 	} else {
 		request.input_body()
 	};
-	let images = request.content_parts.len() / 2;
-	let required = body.to_string().len() - images * PIXEL.len().div_ceil(3) * 4
-		+ images * 4097
-		+ aidash_domain::provider::estimate::FRAMING_RESERVE;
-	assert!(
-		required <= headroom,
-		"selected batch requires {required}, only {headroom} available"
-	);
+	assert_eq!(request.content_parts.len(), 8);
+	assert_eq!(body.to_string().matches("data:image/png").count(), 4);
 }
 
 #[rstest]
@@ -885,7 +843,7 @@ async fn chooses_a_common_route_and_only_renders_when_needed(
 	mut model: ModelConfig,
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
-	let batch = load(&mut scope, id(10), &[(7, id(1), 128000)], &model)
+	let batch = load(&mut scope, id(10), &[(7, id(1))], &model)
 		.await
 		.unwrap();
 	assert_eq!(parts(&batch.parts)[3]["audio"], "wav");
@@ -899,7 +857,7 @@ async fn chooses_a_common_route_and_only_renders_when_needed(
 	);
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into(), "mp3".into()])];
 	scope.calls.clear();
-	let batch = load(&mut scope, id(10), &[(7, id(1), 128000)], &model)
+	let batch = load(&mut scope, id(10), &[(7, id(1))], &model)
 		.await
 		.unwrap();
 	assert_eq!(parts(&batch.parts)[3]["audio"], "mp3");
@@ -913,9 +871,17 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 	mut model: ModelConfig,
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["wav".into()])];
-	assert!(matches!(
-		load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await,
-		Err(Error::MediaRouteUnavailable { .. })
+	let batch = load(&mut scope, id(10), &[(7, id(1))], &model)
+		.await
+		.unwrap();
+	// One route takes the image. The audio, which only the other takes, is
+	// named without its content.
+	let [ContentPart::Text(_), shown, ContentPart::Text(_)] = &batch.parts[..] else {
+		panic!("{:?}", parts(&batch.parts));
+	};
+	assert!(!matches!(
+		shown,
+		ContentPart::Text(_) | ContentPart::Audio { .. }
 	));
 	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
 }
@@ -923,11 +889,10 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 #[rstest]
 #[tokio::test]
 async fn a_rendition_over_8_mib_meets_no_byte_cap(mut scope: Scope, mut model: ModelConfig) {
-	// #1168 decision 12: only the request's headroom bounds a batch; a
-	// provider that refuses the size says so itself.
+	// Only the provider can reject this rendition for its payload size.
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
 	scope.wav_size = Some(8 * 1024 * 1024 + 1);
-	let result = load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await;
+	let result = load(&mut scope, id(10), &[(7, id(1))], &model).await;
 	assert!(
 		!matches!(&result, Err(Error::Invalid(message)) if message.contains("byte limit")),
 		"{:?}",
@@ -994,13 +959,12 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 fn page(source_digest: String) -> ModelMedia {
 	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
 		visual: None,
-		thread_attachment: None,
 		page_image: "c".repeat(64),
 		page: 3,
-		source_path: "references/book.pdf".into(),
+		origin: aidash_domain::media::PageImageOrigin::Reference {
+			path: "references/book.pdf".into(),
+		},
 		source_digest,
-		drive_entry: None,
-		reference_document: None,
 	})
 }
 
@@ -1008,6 +972,7 @@ fn page(source_digest: String) -> ModelMedia {
 #[tokio::test]
 async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_scope: FileScope) {
 	let source = file_scope.files[0].digest.clone();
+	file_scope.files[0].path = "references/book.pdf".into();
 	let output = selected(&mut file_scope, &[page(source)]).await.unwrap();
 	assert_eq!(
 		parts(&output),
@@ -1026,18 +991,24 @@ async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
 	let ModelMedia::PageImage(mut page) = page("b".repeat(64)) else {
 		unreachable!()
 	};
-	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
-		agent_id: "other".into(),
-		agent_version: "1.0.0".into(),
-	});
+	page.origin = aidash_domain::media::PageImageOrigin::ReferenceDocument {
+		path: "references/book.pdf".into(),
+		source: aidash_domain::media::ReferenceDocumentSource {
+			agent_id: "other".into(),
+			agent_version: "1.0.0".into(),
+		},
+	};
 	let error = selected(&mut file_scope, &[ModelMedia::PageImage(page.clone())])
 		.await
 		.unwrap_err();
 	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
-	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
-		agent_id: "research".into(),
-		agent_version: "1.0.0".into(),
-	});
+	page.origin = aidash_domain::media::PageImageOrigin::ReferenceDocument {
+		path: "references/book.pdf".into(),
+		source: aidash_domain::media::ReferenceDocumentSource {
+			agent_id: "research".into(),
+			agent_version: "1.0.0".into(),
+		},
+	};
 	// The right Agent version, but a page of an original none of its
 	// Reference Documents has.
 	let mut foreign = page.clone();
@@ -1085,22 +1056,18 @@ fn conversion_plans_choose_among_formats_not_files() {
 
 #[rstest]
 #[tokio::test]
-async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
+async fn per_step_media_memory_bytes_cap_is_retired_under_streaming_handles(
 	mut file_scope: FileScope,
 ) {
-	// Arrange: a file declared larger than one inference may hold.
-	file_scope.files[0].size = MEDIA_MEMORY_BYTES + 1;
+	// Arrange: a file declared larger than the retired 256 MiB per-step limit.
+	file_scope.files[0].size = 256 * 1024 * 1024 + 1;
 	let selections = [selection(&file_scope, id(1))];
 
-	// Act
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
+	// Act: per-step MEDIA_MEMORY_BYTES is retired by ADR 0246.
+	let parts = selected(&mut file_scope, &selections).await.unwrap();
 
-	// Assert
-	assert!(
-		matches!(&error, Error::Invalid(message) if message.starts_with("MEDIA_MEMORY")),
-		"{error:?}"
-	);
-	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+	// Assert: selection succeeds without MEDIA_MEMORY refusal.
+	assert_eq!(parts.len(), 2);
 }
 
 #[rstest]
@@ -1108,14 +1075,9 @@ async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
 async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut model: ModelConfig) {
 	model.max_images_per_request = Some(1);
 	scope.rows.insert(id(2), vec![image()]);
-	let batch = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
+	let batch = load(&mut scope, id(10), &[(1, id(1)), (2, id(2))], &model)
+		.await
+		.unwrap();
 	assert_eq!(batch.through_seq, Some(1));
 	assert!(batch.has_more);
 	assert_eq!(batch.references.len(), 2);
@@ -1127,4 +1089,144 @@ async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut mo
 		));
 	}
 	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
+}
+
+/// The same attachments through the metadata path, which reads no content.
+struct Metas(Scope);
+#[async_trait]
+impl MediaAttachments for Metas {
+	async fn attachments(&mut self, _: Uuid, _: Uuid) -> Result<Vec<MediaAttachment>> {
+		panic!("the metadata path reads no attachment content")
+	}
+	async fn attachment_metas(
+		&mut self,
+		thread: Uuid,
+		message: Uuid,
+	) -> Result<Option<Vec<crate::ports::execution::media::MediaAttachmentMeta>>> {
+		let rows = self.0.attachments(thread, message).await?;
+		Ok(Some(
+			rows.into_iter()
+				.map(|file| crate::ports::execution::media::MediaAttachmentMeta {
+					id: file.id,
+					filename: file.filename,
+					media_type: file.media_type,
+					sha256: file.sha256,
+					size_bytes: file.size_bytes,
+					header: file.content.into_iter().take(12).collect(),
+					source: aidash_domain::media::MediaSource::LegacyInlineAttachment {
+						attachment_id: file.id,
+						message_id: message,
+					},
+				})
+				.collect(),
+		))
+	}
+	async fn wav_rendition(&mut self, _: Uuid, _: &MediaAttachment) -> Result<Vec<u8>> {
+		panic!("nothing here converts")
+	}
+}
+
+#[derive(Clone, Copy)]
+enum Reads {
+	/// The model reads text alone.
+	Text,
+	/// Its one route takes audio alone.
+	AudioRoute,
+	/// Each route takes one of the two formats.
+	SeparateRoutes,
+	/// One route takes both.
+	Both,
+}
+
+/// Every attachment the model is not shown becomes a reference after the
+/// media, the message is delivered, and what a route takes is still shown.
+/// Each media reference keeps its own label and content (#1443).
+#[rstest]
+#[case::text(Reads::Text, &[])]
+#[case::audio_route(Reads::AudioRoute, &["saved.mp3"])]
+#[case::separate_routes(Reads::SeparateRoutes, &["saved.png"])]
+#[case::both(Reads::Both, &["saved.png", "saved.mp3"])]
+#[tokio::test]
+async fn what_the_model_is_not_shown_is_referenced_after_the_media(
+	mut scope: Scope,
+	mut model: ModelConfig,
+	#[case] reads: Reads,
+	#[case] shown: &[&str],
+	#[values(false, true)] handles: bool,
+) {
+	match reads {
+		Reads::Text => {
+			model.modalities = vec!["text".into()];
+			model.media_routes.clear();
+		}
+		Reads::AudioRoute => model.media_routes = vec![routes(vec!["mp3".into()])],
+		Reads::SeparateRoutes => {
+			model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["mp3".into()])];
+		}
+		Reads::Both => {}
+	}
+	let document = |name: &str, media_type: &str| attachment(name, media_type, b"{}".to_vec());
+	scope.rows.insert(
+		id(1),
+		vec![
+			document("manifest.json", "application/json"),
+			document("drawing.svg", "image/svg+xml"),
+			image(),
+			audio(),
+		],
+	);
+	scope.rows.insert(
+		id(2),
+		vec![document("late.bin", "application/octet-stream")],
+	);
+	let messages = [(7, id(1)), (9, id(2))];
+	let output = if handles {
+		load(&mut Metas(scope), id(10), &messages, &model).await
+	} else {
+		load(&mut scope, id(10), &messages, &model).await
+	}
+	.unwrap();
+	assert_eq!(output.through_seq, Some(9));
+	assert!(!output.has_more);
+	assert_eq!(output.references.len(), shown.len());
+	let (media, notices) = output.parts.split_at(shown.len() * 2);
+	for ((pair, (_, reference)), name) in media.chunks(2).zip(&output.references).zip(shown) {
+		assert_eq!(reference.name, *name);
+		assert!(
+			matches!(&pair[0], ContentPart::Text(label) if *label == format!("Run message 7 attachment: {name}"))
+		);
+		assert!(!matches!(pair[1], ContentPart::Text(_)));
+	}
+	let notices: Vec<_> = notices
+		.iter()
+		.map(|part| match part {
+			ContentPart::Text(text) => text.as_str(),
+			_ => panic!("only references follow the media"),
+		})
+		.collect();
+	let mut expected = vec![(7, "manifest.json"), (7, "drawing.svg")];
+	expected.extend(
+		["saved.png", "saved.mp3"]
+			.into_iter()
+			.filter(|name| !shown.contains(name))
+			.map(|name| (7, name)),
+	);
+	expected.push((9, "late.bin"));
+	assert_eq!(notices.len(), expected.len());
+	for (notice, (seq, name)) in notices.iter().zip(expected) {
+		assert!(
+			notice.starts_with(&format!("Run message {seq} attachment: {name:?} (")),
+			"{notice}"
+		);
+		assert!(
+			notice.contains(&format!("attachment_copy id={}", id(99))),
+			"{notice}"
+		);
+		let described = name.ends_with(".png") || name.ends_with(".svg");
+		assert_eq!(
+			notice.contains("Image Description"),
+			described && matches!(reads, Reads::Text),
+			"{notice}"
+		);
+	}
 }

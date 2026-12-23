@@ -1,5 +1,5 @@
 //! Persistence and fail-closed non-escalation inspection for opt-in Episode
-//! Promotion and deterministic Unshare (ADR 0218).
+//! Promotion and deterministic Unshare (ADR 0242).
 use super::{
 	external_memory,
 	memory_documents::{
@@ -10,11 +10,17 @@ use super::{
 };
 use crate::{
 	Error, Result,
-	apps::knowledge::models::memory_documents::{
-		MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
-		MemorySource,
+	apps::{
+		identity::models::{AuthorizationExecution, AuthorizationRunOutput},
+		knowledge::models::memory_documents::{
+			MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
+			MemorySource,
+		},
 	},
-	database::native::{self, Transaction as Tx},
+	database::{
+		lock_order,
+		native::{self, Transaction as Tx},
+	},
 };
 use aidash_domain::{
 	Run,
@@ -37,7 +43,7 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
 	query::{
-		Alias, BinOper, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
+		Alias, BinOper, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
 		QueryStatementBuilder, types::PgBinOper,
 	},
 };
@@ -45,7 +51,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
-const MAX_RUN_WALK: usize = 256;
+pub(crate) const MAX_RUN_WALK: usize = 256;
 
 fn json_text(column: &'static str, key: &'static str) -> reinhardt::query::SimpleExpr {
 	Expr::col(column).binary(
@@ -196,8 +202,12 @@ pub(crate) async fn load_source_context(
 	if !matches!(run.state, RunState::Completed(_)) {
 		thread_blocks.insert(PromotionBlockReason::NotCompleted);
 	}
-	let thread_row = native::query(
-		&Query::select()
+	let thread_row = lock_order::late::query_optional(
+		&mut **tx,
+		lock_order::LockResource::Threads,
+		vec![lock_order::LockKey::Uuid(thread_id)],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns([
 				"created_by",
 				"node_readable",
@@ -210,10 +220,8 @@ pub(crate) async fn load_source_context(
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
 			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("thread not found".into()))?;
 	let node_name: String = thread_row.try_get("node")?;
@@ -317,14 +325,13 @@ pub(crate) async fn load_source_context(
 		.as_ref()
 		.map(|s| s.source_revision)
 		.unwrap_or(source_revision);
-	if let Some(src) = &existing_source {
-		if src.do_not_relearn
+	if let Some(src) = &existing_source
+		&& (src.do_not_relearn
 			|| src.status == "revoked"
 			|| src.metadata.0["third_party_restricted"] == true
-			|| src.metadata.0["origin"]["third_party_restricted"] == true
-		{
-			thread_blocks.insert(PromotionBlockReason::SourceRevokedOrRestricted);
-		}
+			|| src.metadata.0["origin"]["third_party_restricted"] == true)
+	{
+		thread_blocks.insert(PromotionBlockReason::SourceRevokedOrRestricted);
 	}
 
 	let existing_episode = MemoryDocument::objects()
@@ -415,41 +422,47 @@ async fn check_provenance_source(
 	prov: &ProvenanceRef,
 ) -> Result<(bool, bool, bool)> {
 	// Returns (has_restricted, has_unavailable, exceeds_target_scope).
-	let row = native::query(
-		&Query::select()
-			.columns(["do_not_relearn", "status", "metadata"])
+	let row = lock_order::late::query_optional(
+		&mut **tx,
+		lock_order::LockResource::MemorySources,
+		vec![lock_order::LockKey::Uuid(prov.source_id)],
+		lock_order::LockMode::Share,
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		Query::select()
+			.columns(["do_not_relearn", "status", "scope_kind", "metadata"])
 			.from("memory_sources")
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(prov.source_id)))
 			.and_where(Expr::col("source_revision").eq(prov.source_revision))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok((false, true, false));
 	};
 	let do_not_relearn: bool = row.try_get("do_not_relearn")?;
 	let status: String = row.try_get("status")?;
+	let scope_kind: String = row.try_get("scope_kind")?;
 	let meta: Value = row.try_get("metadata")?;
 	let restricted =
 		meta["third_party_restricted"] == true || meta["origin"]["third_party_restricted"] == true;
 	let mut unavailable = do_not_relearn || status == "revoked";
 	let mut exceeds = false;
 	if let Some(grant_id) = prov.grant_id {
-		let grant = native::query(
-			&Query::select()
+		let grant = lock_order::late::query_optional(
+			&mut **tx,
+			lock_order::LockResource::MemorySharingGrants,
+			vec![lock_order::LockKey::Uuid(grant_id)],
+			lock_order::LockMode::Share,
+			Query::select()
 				.columns(["scope_kind", "node", "revoked_at"])
 				.from("memory_sharing_grants")
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(Expr::col("id").eq(Expr::value(grant_id)))
 				.and_where(Expr::col("source_id").eq(Expr::value(prov.source_id)))
 				.and_where(Expr::col("source_revision").eq(prov.source_revision))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_optional(&mut **tx)
 		.await?;
 		match grant {
 			None => unavailable = true,
@@ -469,6 +482,26 @@ async fn check_provenance_source(
 					_ => {}
 				}
 			}
+		}
+	} else {
+		// Ungranted inherited sources must stay within their own origin scope
+		// ceiling: e.g. Personal or Node-A memory cannot be promoted into a
+		// broader Tenant or different Node-B scope without an explicit grant.
+		let origin_node = meta["origin"]["scope"]["node"]
+			.as_str()
+			.or_else(|| meta["node"].as_str());
+		match target_scope {
+			MemoryScope::Tenant => {
+				if scope_kind != "tenant" {
+					exceeds = true;
+				}
+			}
+			MemoryScope::Node(target_node) => match scope_kind.as_str() {
+				"tenant" => {}
+				"node" if origin_node == Some(target_node.as_str()) => {}
+				_ => exceeds = true,
+			},
+			MemoryScope::Personal(_) => {}
 		}
 	}
 	let fences = MemoryRevocationFence::objects()
@@ -582,11 +615,28 @@ pub(crate) async fn inspect_run_dependencies(
 			if read_thread != source_thread_id {
 				blocked.insert(PromotionBlockReason::CrossThreadRead);
 			}
-			if resource_kind == "run" && visited.insert(resource_id) {
-				if visited.len() > MAX_RUN_WALK {
-					blocked.insert(PromotionBlockReason::TransitiveRunDependency);
-				} else {
-					queue.push_back(resource_id);
+			// A message or a task carries what the Runs that wrote it had read.
+			let mut producers = AuthorizationRunOutput::producers(
+				&mut **tx,
+				read_thread,
+				&resource_kind,
+				resource_id,
+			)
+			.await?;
+			match resource_kind.as_str() {
+				"run" => producers.push(resource_id),
+				"task" => producers.extend(
+					AuthorizationExecution::source_run_for_task(&mut **tx, resource_id).await?,
+				),
+				_ => {}
+			}
+			for producer in producers {
+				if visited.insert(producer) {
+					if visited.len() > MAX_RUN_WALK {
+						blocked.insert(PromotionBlockReason::TransitiveRunDependency);
+					} else {
+						queue.push_back(producer);
+					}
 				}
 			}
 		}
@@ -718,16 +768,18 @@ pub(crate) async fn inspect_run_dependencies(
 					serde_json::from_value(row.try_get::<Value>("scope")?)?;
 				let provs: Vec<ProvenanceRef> =
 					serde_json::from_value(row.try_get::<Value>("provenance")?)?;
-				let doc_row = native::query(
-					&Query::select()
+				let doc_row = lock_order::late::query_optional(
+					&mut **tx,
+					lock_order::LockResource::MemoryDocuments,
+					vec![lock_order::LockKey::Uuid(doc_id)],
+					lock_order::LockMode::Share,
+					Query::select()
 						.columns(["revoked", "metadata"])
 						.from("memory_documents")
 						.and_where(Expr::col("tenant").eq(tenant))
 						.and_where(Expr::col("id").eq(Expr::value(doc_id)))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_optional(&mut **tx)
 				.await?;
 				let (mut has_restricted, mut has_unavailable) = match doc_row {
 					None => (false, true),
@@ -824,6 +876,23 @@ pub(crate) async fn inspect_run_dependencies(
 			.has_external_invocation
 		{
 			blocked.insert(PromotionBlockReason::ExternalCallDependency);
+		}
+
+		// 9. App API Aidash data reads (fail-closed across personal -> Node/Tenant promotion).
+		let has_app_read = native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("app_run_reads")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("run_id").eq(Expr::value(cur_run_id)))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.is_some();
+		if has_app_read {
+			blocked.insert(PromotionBlockReason::AppDataRead);
 		}
 	}
 
@@ -973,11 +1042,12 @@ pub(crate) async fn write_promotion(
 		});
 		meta["topic"] = json!(phase2::topic(&meta));
 		personal_doc.metadata = meta.into();
-		let personal_refs = Sources::from([ProvenanceRef {
+		let mut personal_refs = input.inherited_provenance.clone();
+		personal_refs.insert(ProvenanceRef {
 			source_id,
 			source_revision,
 			grant_id: None,
-		}]);
+		});
 		if !phase2::admit(
 			tx,
 			input.tenant,
@@ -1254,10 +1324,36 @@ pub(crate) async fn load_grant_for_update(
 	tenant: &str,
 	grant_id: Uuid,
 ) -> Result<MemorySharingGrant> {
+	// Readers of shared text and withdrawals lock the source before its grants.
+	// Take the source first here too, or an Unshare and a read of the same
+	// document can wait for each other. A grant never moves to another source.
+	lock_order::late::query_all(
+		&mut **tx,
+		lock_order::LockResource::MemorySources,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::NoKeyUpdate,
+		Query::select()
+			.column("id")
+			.from("memory_sources")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(
+				Expr::col("id").in_subquery(
+					Query::select()
+						.column("source_id")
+						.from("memory_sharing_grants")
+						.and_where(Expr::col("tenant").eq(tenant))
+						.and_where(Expr::col("id").eq(Expr::value(grant_id)))
+						.to_owned(),
+				),
+			)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	fences::hold_exclusively(tx, tenant, "memory_sharing_grants", grant_id).await?;
 	MemorySharingGrant::objects()
 		.filter(MemorySharingGrant::field_tenant().eq(tenant))
 		.filter(MemorySharingGrant::field_id().eq(grant_id))
-		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?

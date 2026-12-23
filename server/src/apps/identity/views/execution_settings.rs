@@ -120,8 +120,13 @@ pub async fn configurator_thread(
 	Json(input): Json<super::super::serializers::execution_settings::ConfiguratorThread>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.configurator_thread(actor, origin, tenant, input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.configurator_thread(outside, actor, origin, tenant, input)
+					.await
+			},
+		))
+		.await,
 	)
 }

@@ -92,6 +92,19 @@ pub(crate) struct QueueLimitInput {
 	pub why_limit: Option<String>,
 }
 
+/// The exit a person takes from a Work Queue's Pilot Gate (ADR 0253).
+/// `epoch` is the gate state they decided about. Closing the queue is its own
+/// operation.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PilotDecisionInput {
+	pub(crate) epoch: u64,
+	/// `retry` starts a new round with a fresh sample. `waive` lets the queue
+	/// go on under its present configuration.
+	pub(crate) decision: String,
+	pub(crate) reason: String,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveTopology {
@@ -113,4 +126,27 @@ pub(crate) struct DraftPending {
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct DraftConflict {
 	pub error: String,
+}
+
+/// What a person wants corrected in the result of a closed Thread. The closed
+/// Thread stays closed; a new conducted Thread does the work.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorrectionInput {
+	/// What is wrong and how it should be. The new Thread starts from it.
+	pub(crate) reason: String,
+	/// The first line of the reason when absent.
+	#[serde(default)]
+	pub(crate) title: Option<String>,
+	#[serde(default)]
+	pub(crate) node: Option<aidash_domain::nodes::NodeName>,
+	#[serde(default)]
+	pub(crate) task_model: Option<aidash_domain::TaskModel>,
+	/// The Completion Message the selection was made from.
+	#[serde(default)]
+	pub(crate) completion_message_id: Option<Uuid>,
+	#[serde(default)]
+	pub(crate) deliverable_ids: Vec<aidash_domain::settlement::DeliverableId>,
+	#[serde(default)]
+	pub(crate) drive_versions: Vec<aidash_domain::deliverable::DriveVersionRef>,
 }

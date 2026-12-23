@@ -23,7 +23,11 @@ struct Counts {
 	key_registry_rows: usize,
 }
 
-async fn recover(execute: bool, cell: &str) -> Result<Counts> {
+async fn recover(
+	outside: &mut aidash_application::OutsideTx,
+	execute: bool,
+	cell: &str,
+) -> Result<Counts> {
 	let settings = crate::config::startup::load_settings()?;
 	let keys = settings
 		.provider_credentials
@@ -57,7 +61,7 @@ async fn recover(execute: bool, cell: &str) -> Result<Counts> {
 		.iter()
 		.map(|(resource, _)| resource.clone())
 		.collect();
-	let plans = unreadable_plan_connections(&pool, &lost_pins, &lost_resources).await?;
+	let plans = unreadable_plan_connections(outside, &pool, &lost_pins, &lost_resources).await?;
 	let plan_repository = Arc::new(PlanRepository {
 		pool: pool.clone(),
 		node: config.deployment.to_string(),
@@ -144,6 +148,7 @@ async fn recover(execute: bool, cell: &str) -> Result<Counts> {
 /// reconnect may have moved the pin while an unresolved grant remains under
 /// the old key. Preserve that uncertainty before deleting its ciphertext.
 async fn unreadable_plan_connections(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	lost_pins: &BTreeSet<String>,
 	lost_resources: &BTreeSet<String>,
@@ -174,32 +179,37 @@ async fn unreadable_plan_connections(
 		let scope = aidash_application::tenancy::TenancyScope::Deployment(
 			aidash_application::tenancy::DeploymentScopeReason::SecretStoreRecovery,
 		);
-		let mut tx = pool.begin(&scope).await?.into_executor().await?;
-		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		let page = rows
-			.into_iter()
-			.map(|row| {
-				let data = QueryRow::from_backend_row(row).data;
-				let id = data["id"]
-					.as_str()
-					.and_then(|id| id.parse::<uuid::Uuid>().ok())
-					.ok_or_else(|| Error::Invalid("unreadable Plan Connection id".into()))?;
-				let tenant = data["tenant"]
-					.as_str()
-					.ok_or_else(|| Error::Invalid("unreadable Plan Connection Tenant".into()))?
-					.to_owned();
-				Ok((
-					id,
-					tenant,
-					data["pinned_version"].as_str().map(str::to_owned),
-					data["secret_resource"]
-						.as_str()
-						.ok_or_else(|| Error::Invalid("unreadable Plan resource".into()))?
-						.to_owned(),
-				))
+		let page = pool
+			.scoped_with(outside, &scope, async |tx| {
+				let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+				rows.into_iter()
+					.map(|row| {
+						let data = QueryRow::from_backend_row(row).data;
+						let id = data["id"]
+							.as_str()
+							.and_then(|id| id.parse::<uuid::Uuid>().ok())
+							.ok_or_else(|| {
+								Error::Invalid("unreadable Plan Connection id".into())
+							})?;
+						let tenant = data["tenant"]
+							.as_str()
+							.ok_or_else(|| {
+								Error::Invalid("unreadable Plan Connection Tenant".into())
+							})?
+							.to_owned();
+						Ok((
+							id,
+							tenant,
+							data["pinned_version"].as_str().map(str::to_owned),
+							data["secret_resource"]
+								.as_str()
+								.ok_or_else(|| Error::Invalid("unreadable Plan resource".into()))?
+								.to_owned(),
+						))
+					})
+					.collect::<Result<Vec<_>>>()
 			})
-			.collect::<Result<Vec<_>>>()?;
+			.await?;
 		after = page.last().map(|(id, _, _, _)| *id);
 		let complete = page.len() < RECONCILIATION_BATCH_SIZE;
 		found.extend(
@@ -248,19 +258,22 @@ impl reinhardt::commands::CapabilityCommand for Command {
 		matches: &clap::ArgMatches,
 		_: &reinhardt::commands::CapabilityContext,
 	) -> reinhardt::commands::CommandResult<()> {
-		let result: Result<()> = async {
-			println!(
-				"{}",
-				serde_json::to_string(
-					&recover(
-						matches.get_flag("execute"),
-						matches.get_one::<String>("cell").expect("default Cell")
-					)
-					.await?
-				)?
-			);
-			Ok(())
-		}
+		let result: Result<()> = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				println!(
+					"{}",
+					serde_json::to_string(
+						&recover(
+							outside,
+							matches.get_flag("execute"),
+							matches.get_one::<String>("cell").expect("default Cell")
+						)
+						.await?
+					)?
+				);
+				Ok(())
+			}),
+		)
 		.await;
 		result.map_err(|error| reinhardt::commands::CommandError::ExecutionError(error.to_string()))
 	}

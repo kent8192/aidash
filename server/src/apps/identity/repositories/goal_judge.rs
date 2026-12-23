@@ -62,29 +62,3 @@ pub(crate) async fn set(
 	.await?;
 	Ok(())
 }
-
-/// If a Task is still unassigned, the fallback becomes known at admission.
-pub(crate) async fn validate_window(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	goal: Option<&str>,
-	working: Option<&EntityRef>,
-) -> Result<()> {
-	let Some(goal) = goal else {
-		return Ok(());
-	};
-	let selected = match read(tx, tenant).await? {
-		Some(reference) => registered(tx, &reference).await?,
-		None => None,
-	};
-	let model = match (selected, working) {
-		(Some(model), _) => Some(model),
-		(None, Some(working)) => registered(tx, working).await?,
-		(None, None) => None,
-	};
-	if let Some(model) = model {
-		let config = aidash_domain::model::ModelConfig::from_stored(model.config)?;
-		aidash_domain::goal::validate_goal_window(goal, config.context_window)?;
-	}
-	Ok(())
-}

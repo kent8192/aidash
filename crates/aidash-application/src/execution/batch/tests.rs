@@ -29,7 +29,13 @@ impl ExecutionTool for Fake {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		unreachable!("planning never dispatches")
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
@@ -279,9 +285,16 @@ fn memory_amend_batches_distinct_paths_and_stops_before_confirmation() {
 		let contract = contract.for_call(&edits[1].arguments);
 		let id = uuid::Uuid::new_v4();
 		let output = json!({"human_request_id":id});
-		let result =
-			crate::execution::FrameworkResult::decode(&contract, &output, &edits[1].arguments)
-				.unwrap();
-		assert!(matches!(result, crate::execution::FrameworkResult::Human(r) if r == id));
+		let result = crate::execution::decode_continuation(
+			&contract,
+			&output,
+			&edits[1].arguments,
+			aidash_domain::WaitReceipt::for_call(false, "memory_amend"),
+		)
+		.unwrap();
+		assert_eq!(
+			result,
+			aidash_domain::ToolContinuation::AwaitHuman { request_id: id }
+		);
 	}
 }

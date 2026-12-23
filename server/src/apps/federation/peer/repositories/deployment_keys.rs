@@ -33,26 +33,37 @@ impl DeploymentKeyStore for PostgresDeploymentKeys {
 }
 impl PostgresDeploymentKeys {
 	async fn read(&self) -> Result<Option<DeploymentKeyRollover>> {
-		let mut tx = self.pool.begin(&TenancyScope::NoTenant).await?;
-		let (sql, values) = Query::select()
-			.column(Alias::new("state"))
-			.from(Alias::new("deployment_key_rollovers"))
-			.and_where(Expr::col("deployment").eq(Expr::value(self.deployment.to_string())))
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_optional(&sql, convert_values(values)).await?;
-		let state = row
-			.map(|row| -> Result<DeploymentKeyRollover> {
-				let text: String = row
-					.get("state")
-					.map_err(reinhardt::core::exception::Error::from)?;
-				let state: DeploymentKeyRollover = serde_json::from_str(&text)
-					.map_err(|_| Error::Invalid("invalid stored Deployment Key schedule".into()))?;
-				state.validate(&self.deployment)?;
-				Ok(state)
+		let pool = self.pool.clone();
+		let deployment = self.deployment.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+					let (sql, values) = Query::select()
+						.column(Alias::new("state"))
+						.from(Alias::new("deployment_key_rollovers"))
+						.and_where(Expr::col("deployment").eq(Expr::value(deployment.to_string())))
+						.build(PostgresQueryBuilder);
+					let row = tx.fetch_optional(&sql, convert_values(values)).await?;
+					row.map(|row| -> Result<DeploymentKeyRollover> {
+						let text: String = row
+							.get("state")
+							.map_err(reinhardt::core::exception::Error::from)?;
+						let state: DeploymentKeyRollover =
+							serde_json::from_str(&text).map_err(|_| {
+								Error::Invalid("invalid stored Deployment Key schedule".into())
+							})?;
+						state.validate(&deployment)?;
+						Ok(state)
+					})
+					.transpose()
+				})
+				.await
 			})
-			.transpose()?;
-		tx.commit().await?;
-		Ok(state)
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 	async fn replace(
 		&self,
@@ -82,10 +93,21 @@ impl PostgresDeploymentKeys {
 				)
 				.build(PostgresQueryBuilder),
 		};
-		let mut tx = self.pool.begin(&TenancyScope::NoTenant).await?;
-		let changed = tx.execute(&sql, convert_values(values)).await?;
-		tx.commit().await?;
-		Ok(changed.rows_affected == 1)
+		let pool = self.pool.clone();
+		let params = convert_values(values);
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+					let changed = tx.execute(&sql, params).await?;
+					Ok(changed.rows_affected == 1)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 }
 

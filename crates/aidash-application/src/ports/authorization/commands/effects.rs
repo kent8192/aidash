@@ -6,6 +6,7 @@ use aidash_domain::{
 	deliverable::Completion,
 	policy::Resource,
 	registry::{EntityRef, Entry},
+	settlement::SettlementRecord,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub enum Effect<'a> {
 		next: TaskStatus,
 		through: Option<i64>,
 		reason: Option<&'static str>,
+		/// What the executing Node froze about the end (ADR 0253 Section 1).
+		settlement: Option<&'a SettlementRecord>,
 	},
 	ChildGoal {
 		child: Uuid,
@@ -49,6 +52,8 @@ pub enum Effect<'a> {
 		/// Unassigned children abandoned in the transaction that completes
 		/// the Task (#772).
 		abandon: &'a [Uuid],
+		/// What the executing Node froze about the end (ADR 0253 Section 1).
+		settlement: Option<&'a SettlementRecord>,
 	},
 	/// Abandon Unassigned children now, without completing the Task.
 	AbandonUnassigned {

@@ -16,8 +16,54 @@ use aidash_domain::{
 	policy::Resource,
 	registry::{EntityRef, Entry, Search},
 };
+use aidash_domain::{
+	federation::execution::settlement::SettlementVersion,
+	settlement::{SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn settlement_version(value: &Value) -> Result<SettlementVersion> {
+	value
+		.as_u64()
+		.and_then(|version| SettlementVersion::try_from(version).ok())
+		.ok_or_else(|| Error::Invalid("Unsupported completion settlement version".into()))
+}
+
+/// The settlement the executing Node froze, which its version has to carry and
+/// no other may. The Home still compares it with the attempt it knows.
+fn frozen_settlement(
+	data: &Value,
+	version: SettlementVersion,
+	task: Uuid,
+	run: Uuid,
+) -> Result<Option<SettlementRecord>> {
+	match (version, data.get("settlement")) {
+		(SettlementVersion::HomeOnly, None) => return Ok(None),
+		(SettlementVersion::HomeOnly, Some(_)) => {
+			return Err(Error::Invalid(
+				"This settlement version carries no settlement record".into(),
+			));
+		}
+		(SettlementVersion::Frozen, _) => {}
+	}
+	let record: SettlementRecord = serde_json::from_value(data["settlement"].clone())
+		.map_err(|_| Error::Invalid("Invalid v3 completion settlement record".into()))?;
+	let SettlementOutcome::RunAttempt {
+		task_id, run_id, ..
+	} = record.outcome()
+	else {
+		return Err(Error::Invalid(
+			"v3 completion settlement must be a RunAttempt".into(),
+		));
+	};
+	if *task_id != task || *run_id != run {
+		return Err(Error::Invalid(
+			"v3 completion settlement target mismatch".into(),
+		));
+	}
+	Ok(Some(record))
+}
 pub async fn execute(
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
@@ -441,6 +487,13 @@ pub async fn execute(
 				{
 					Some(aidash_domain::capabilities::sessions::QUEUE_LIMIT)
 				}
+				Some(value)
+					if input.operation == "run_message_terminal_transition"
+						&& next == TaskStatus::Failed
+						&& value == aidash_domain::goal::TaskOutcome::CouldNot.as_str() =>
+				{
+					Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+				}
 				Some(_) => return Err(Error::Invalid("invalid remote failure reason".into())),
 			};
 			let through = if input.operation == "run_message_terminal_transition" {
@@ -452,6 +505,20 @@ pub async fn execute(
 			} else {
 				None
 			};
+			let version = match data.get("settlement_version") {
+				None => SettlementVersion::HomeOnly,
+				Some(value) => settlement_version(value)?,
+			};
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
+			if let Some(record) = &settlement
+				&& !matches!(
+					TerminalTransition::from_settlement(record.clone())?.next_state(),
+					TerminalTargetState::RunAndTask { task_status, .. } if task_status == next
+				) {
+				return Err(Error::Invalid(
+					"The settlement does not end the Task that way".into(),
+				));
+			}
 			scope
 				.apply(
 					context(),
@@ -460,6 +527,7 @@ pub async fn execute(
 						next,
 						through,
 						reason,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?
@@ -505,11 +573,7 @@ pub async fn execute(
 				.value
 		}
 		"run_message_complete" => {
-			if data["settlement_version"] != 2 {
-				return Err(Error::Invalid(
-					"Unsupported completion settlement version".into(),
-				));
-			}
+			let version = settlement_version(&data["settlement_version"])?;
 			scope.require(&task_resource, "task.complete").await?;
 			let completion: aidash_domain::deliverable::Completion =
 				serde_json::from_value(data["completion"].clone())?;
@@ -524,6 +588,7 @@ pub async fn execute(
 					"Invalid completion settlement identity".into(),
 				));
 			}
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
 			let abandon = abandon_list(data)?;
 			require_abandonment(scope, &task, &abandon).await?;
 			let result = scope
@@ -533,6 +598,7 @@ pub async fn execute(
 						completion: &completion,
 						through,
 						abandon: &abandon,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?;
@@ -609,7 +675,9 @@ pub async fn execute(
 			track(scope, &result, input.grant_id, task.thread_id, "message").await?;
 			json!({"sent":true})
 		}
-		"run_message_delivery_capability" => json!({"protocol":2}),
+		"run_message_delivery_capability" => {
+			json!({"protocol":2,"settlement_version":SettlementVersion::Frozen})
+		}
 		"run_message_reserve" | "run_message_commit" | "run_message_delivery" => {
 			let run = scope.resource(
 				"run",
@@ -810,32 +878,53 @@ pub async fn onward(
 	}))
 }
 
+/// Work that borrows one [`HandOnScope`] and leaves the transaction with its scope.
+pub type HandOnScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn HandOnScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 /// The Home's side of [`hand_on`]. Every step takes its own short transaction,
 /// because handing on talks to the target Node.
-#[async_trait::async_trait]
 pub trait HandOnRepository: Send + Sync {
-	type Scope: HandOnScope;
-	/// A transaction of the Home as the chain's root person, deciding for every
-	/// subject of `chain`.
-	async fn begin(&self, chain: &[String]) -> Result<Self::Scope>;
+	/// Runs `work` inside a transaction of the Home as the chain's root person,
+	/// deciding for every subject of `chain`.
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		chain: &'o [String],
+		work: HandOnScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Prepares, or reuses, and activates this Home's Remote Grant of the child
 	/// for exactly `chain`.
-	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation>;
+	fn delegate<'o>(
+		&'o self,
+		chain: Vec<String>,
+		onward: &'o Onward,
+	) -> futures_util::future::BoxFuture<'o, Result<Delegation>>;
 	/// Saves `result` as the answer to a repeat of the asking grant's command.
-	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()>;
+	fn save_replay<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		grant: Uuid,
+		replay: &'o OnwardReplay,
+		result: &'o Value,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 
-/// One transaction of [`HandOnRepository::begin`].
+/// One transaction of [`HandOnRepository::with_scope`].
 #[async_trait::async_trait]
-pub trait HandOnScope: Send + Sized {
+pub trait HandOnScope: Send {
 	/// Whether `grant` still lives by the Home's one liveness rule.
 	async fn live(&mut self, grant: Uuid) -> Result<bool>;
 	async fn task_read(&mut self, id: Uuid) -> Result<aidash_domain::Task>;
 	async fn task_resource(&mut self, task: &aidash_domain::Task) -> Result<Resource>;
 	fn node_resource(&self, node: &str) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
-	/// Commits, or records the refusal and rolls back.
-	async fn finish(self, result: Result<()>) -> Result<()>;
 }
 
 /// Hands the child that [`onward`] checked on to its Node through a Remote
@@ -848,6 +937,7 @@ pub trait HandOnScope: Send + Sized {
 /// consent. The answer is saved for a repeat of the command.
 pub async fn hand_on<R: HandOnRepository>(
 	repository: &R,
+	outside: &mut crate::OutsideTx,
 	root: &str,
 	grant: Uuid,
 	chain: Vec<String>,
@@ -856,31 +946,35 @@ pub async fn hand_on<R: HandOnRepository>(
 	if chain.len() < 2 || chain.first().map(String::as_str) != Some(root) {
 		return Err(Error::Forbidden);
 	}
-	let mut scope = repository.begin(&chain).await?;
-	let checked = async {
-		if !scope.live(grant).await? {
-			return Err(Error::Forbidden);
-		}
-		let child = scope.task_read(onward.child).await?;
-		let resource = scope.task_resource(&child).await?;
-		scope.require(&resource, "task.delegate").await?;
-		let node = scope.node_resource(&onward.node);
-		scope.require(&node, "federation.execute").await
-	}
-	.await;
-	match checked {
-		Ok(()) => scope.finish(Ok(())).await?,
-		Err(error) => {
-			scope.finish(Err(error)).await?;
-			return Err(Error::Internal("hand-on scope accepted a refusal".into()));
-		}
-	}
+	let child_id = onward.child;
+	let node_name = onward.node.clone();
+	repository
+		.with_scope(
+			outside,
+			&chain,
+			Box::new(move |scope, _within| {
+				Box::pin(async move {
+					if !scope.live(grant).await? {
+						return Err(Error::Forbidden);
+					}
+					let child = scope.task_read(child_id).await?;
+					let resource = scope.task_resource(&child).await?;
+					scope.require(&resource, "task.delegate").await?;
+					let node = scope.node_resource(&node_name);
+					scope.require(&node, "federation.execute").await
+				})
+			}),
+		)
+		.await?;
 	let delegation = repository.delegate(chain, &onward).await?;
 	let result = serde_json::to_value(delegation)?;
 	// The child is handed on whether or not the answer is saved, so a failed
 	// save does not turn it into a refusal. Only a repeat of this command after
 	// the target claimed the child would then be refused, as before replays.
-	if let Err(error) = repository.save_replay(grant, &onward.replay, &result).await {
+	if let Err(error) = repository
+		.save_replay(outside, grant, &onward.replay, &result)
+		.await
+	{
 		tracing::warn!(%error, grant = %grant, child = %onward.child, "onward delegation replay not saved");
 	}
 	Ok(result)

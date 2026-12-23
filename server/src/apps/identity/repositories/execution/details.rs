@@ -6,21 +6,24 @@ use crate::{
 	store::Invocation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::authorization::run_details::{
-		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope, StintPage,
+		InspectionPage, RunDetailsRepository, RunDetailsScope, StintPage,
 	},
 };
 use aidash_domain::{
 	RawRun, RunInspection, RunMetadata, invocation::InvocationSummary, policy::Resource,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Details<'a> {
 	pub(crate) federation: &'a Federation,
@@ -28,61 +31,44 @@ pub(crate) struct Details<'a> {
 }
 struct Scope<'a> {
 	federation: &'a Federation,
-	access: Held<'a>,
+	access: &'a mut Access,
 	state_preload: bool,
-	// Both detail fields use the same authorized snapshot and transaction.
-	journal: Option<(Uuid, Option<Vec<aidash_domain::context::HistoryEntry>>)>,
 }
-
 impl Scope<'_> {
-	async fn archive(
-		&mut self,
-		id: Uuid,
-	) -> Result<Option<&[aidash_domain::context::HistoryEntry]>> {
-		if self.journal.as_ref().is_none_or(|(run, _)| *run != id) {
-			let entries = self
-				.federation
-				.store
-				.archived_entries(&mut **self.access.get().tx, id)
-				.await?;
-			self.journal = Some((id, entries));
-		}
-		Ok(self
-			.journal
-			.as_ref()
-			.and_then(|(_, entries)| entries.as_deref()))
+	fn access_mut(&mut self) -> &mut Access {
+		self.access
 	}
 }
-/// The authorization transaction a scope reads through: its own, which it
-/// finishes, or a caller's, which the caller goes on using and finishes.
-enum Held<'a> {
-	Own(Box<Access>),
-	Borrowed(&'a mut Access),
-}
-impl Held<'_> {
-	fn get(&mut self) -> &mut Access {
-		match self {
-			Self::Own(access) => access,
-			Self::Borrowed(access) => access,
-		}
-	}
-	async fn finish<T>(self, result: NativeResult<T>) -> NativeResult<T> {
-		match self {
-			Self::Own(access) => access.finish(result).await,
-			Self::Borrowed(_) => result,
-		}
-	}
-}
-#[async_trait]
 impl RunDetailsRepository for Details<'_> {
-	async fn begin(&self) -> Result<Box<dyn RunDetailsScope + '_>> {
-		let access = Access::begin(&self.federation.store, self.identity).await?;
-		Ok(Box::new(Scope {
-			federation: self.federation,
-			access: Held::Own(Box::new(access)),
-			state_preload: false,
-			journal: None,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RunDetailsScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let federation = self.federation;
+		let store = &federation.store;
+		let identity = self.identity;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, identity, false, move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						federation,
+						access,
+						state_preload: false,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			});
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 }
 /// Whether the subject of the caller's authorization transaction may see the
@@ -115,14 +101,13 @@ pub(crate) async fn visible_many_within_state(
 	let context = access.context.clone();
 	let mut scope = Scope {
 		federation,
-		access: Held::Borrowed(&mut *access),
+		access,
 		state_preload: true,
-		journal: None,
 	};
 	let result =
 		aidash_application::authorization::run_details::visible_many_counted_in(&mut scope, runs)
 			.await;
-	scope.access.get().context = context;
+	scope.access.context = context;
 	result
 }
 
@@ -135,12 +120,11 @@ async fn visible_within_mode(
 	let context = access.context.clone();
 	let mut scope = Scope {
 		federation,
-		access: Held::Borrowed(&mut *access),
+		access,
 		state_preload,
-		journal: None,
 	};
 	let result = aidash_application::authorization::run_details::visible_in(&mut scope, run).await;
-	scope.access.get().context = context;
+	scope.access.context = context;
 	result
 }
 /// Whether the caller may decline the call the Run is paused on: the Run's person under
@@ -196,13 +180,13 @@ impl RunDetailsScope for Scope<'_> {
 		self.federation.config.deployment.as_str()
 	}
 	fn set_context(&mut self, context: Value) {
-		self.access.get().context = context;
+		self.access_mut().context = context;
 	}
 	fn begin_run_check(&mut self) {
-		self.access.get().begin_row();
+		self.access_mut().begin_row();
 	}
 	fn take_run_silence(&mut self) -> Option<String> {
-		self.access.get().take_row_silence()
+		self.access_mut().take_row_silence()
 	}
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>> {
 		let result: NativeResult<Option<RawRun>> = async {
@@ -222,7 +206,7 @@ impl RunDetailsScope for Scope<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(&mut **self.access.get().tx)
+				.fetch_optional(&mut **self.access_mut().tx)
 				.await?
 			})
 		}
@@ -240,43 +224,73 @@ impl RunDetailsScope for Scope<'_> {
 			.to_string(PostgresQueryBuilder);
 		let result: NativeResult<Vec<RawRun>> = async {
 			aidash_server::database::query_as(&query)
-				.fetch_all(&mut **self.access.get().tx)
+				.fetch_all(&mut **self.access_mut().tx)
 				.await
 		}
 		.await;
 		result.map_err(Into::into)
 	}
 	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
-		self.access.get().thread(id).await.map_err(Into::into)
+		self.access_mut().thread(id).await.map_err(Into::into)
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
-		self.access
-			.get()
+		self.access_mut()
 			.require(resource, action)
 			.await
 			.map_err(Into::into)
 	}
 	async fn prepare_visible(&mut self, runs: &[RunInspection]) -> Result<()> {
 		if self.state_preload {
-			self.access.get().prepare_state_inspections(runs).await?;
+			self.access_mut().prepare_state_inspections(runs).await?;
 		}
 		Ok(())
 	}
+	async fn intervention(
+		&mut self,
+		id: Uuid,
+		local: bool,
+	) -> Result<Option<(aidash_domain::intervention::Summary, Option<String>)>> {
+		let tx = &mut **self.access_mut().tx;
+		let Some(summary) =
+			crate::apps::execution::repositories::interventions::summaries(tx, &[id])
+				.await?
+				.remove(&id)
+		else {
+			return Ok(None);
+		};
+		let detail = if local {
+			crate::database::native::query_scalar::<String>(
+				&Query::select()
+					.column("detail")
+					.from("run_interventions")
+					.and_where(
+						Expr::col("intervention_id").eq(Expr::value(summary.intervention_id)),
+					)
+					.and_where(Expr::col("state").eq("open"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(tx)
+			.await?
+			.filter(|s| !s.is_empty())
+		} else {
+			None
+		};
+		Ok(Some((summary, detail)))
+	}
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool> {
-		self.access.get().run_visible(run).await.map_err(Into::into)
+		self.access_mut().run_visible(run).await.map_err(Into::into)
 	}
 	async fn run_reads_block(
 		&mut self,
 		run: &RunInspection,
 	) -> Result<Option<aidash_domain::run_state::RunReadsBlock>> {
-		self.access
-			.get()
+		self.access_mut()
 			.run_reads_block(run)
 			.await
 			.map_err(Into::into)
 	}
 	async fn may_decline(&mut self, run: &RunInspection) -> Result<bool> {
-		may_decline_run(self.access.get(), run)
+		may_decline_run(self.access_mut(), run)
 			.await
 			.map_err(Into::into)
 	}
@@ -291,7 +305,7 @@ impl RunDetailsScope for Scope<'_> {
 			.order_by(&["id"])
 			.offset(offset as usize)
 			.limit(100)
-			.all_with_executor(&mut **self.access.get().tx)
+			.all_with_executor(&mut **self.access_mut().tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
@@ -310,7 +324,7 @@ impl RunDetailsScope for Scope<'_> {
 		if self.federation.store.capabilities.0.egress.is_none() {
 			return Ok(vec![]);
 		}
-		let access = self.access.get();
+		let access = self.access_mut();
 		let records = ScopeConnection::objects()
 			.filter(ScopeConnection::field_tenant().eq(access.identity.tenant.clone()))
 			.filter(ScopeConnection::field_node().eq(run.node.to_string()))
@@ -335,7 +349,7 @@ impl RunDetailsScope for Scope<'_> {
 			.collect())
 	}
 	async fn stints(&mut self, id: Uuid, page: &InspectionPage) -> Result<StintPage> {
-		let access = self.access.get();
+		let access = self.access_mut();
 		crate::apps::execution::repositories::model_calls::stints(
 			&mut **access.tx,
 			&access.identity.tenant,
@@ -346,16 +360,8 @@ impl RunDetailsScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn memory_notice_received(&mut self, id: Uuid) -> Result<bool> {
-		if let Some(entries) = self.archive(id).await? {
-			return Ok(entries.iter().any(|entry| {
-				matches!(
-					entry.event,
-					aidash_domain::context::ContextEvent::MemoryDeletionNotice { .. }
-				)
-			}));
-		}
 		crate::apps::execution::repositories::context_journal::has_memory_notice(
-			&mut **self.access.get().tx,
+			&mut **self.access_mut().tx,
 			id,
 		)
 		.await
@@ -366,29 +372,8 @@ impl RunDetailsScope for Scope<'_> {
 		id: Uuid,
 		offset: u64,
 	) -> Result<Vec<aidash_domain::tool::provider_tools::Activity>> {
-		if let Some(entries) = self.archive(id).await? {
-			use aidash_domain::{context::ContextEvent, tool::provider_tools::Activity};
-			return Ok(entries
-				.iter()
-				.rev()
-				.filter_map(|entry| match &entry.event {
-					ContextEvent::Assistant {
-						epoch,
-						provider_activity,
-						..
-					} if !provider_activity.is_empty() => Some(Activity::inspect(
-						entry.seq,
-						*epoch,
-						provider_activity.clone(),
-					)),
-					_ => None,
-				})
-				.skip(offset as usize)
-				.take(100)
-				.collect());
-		}
 		crate::apps::execution::models::context_journal::RunContextEvent::provider_activity_page(
-			&mut **self.access.get().tx,
+			&mut **self.access_mut().tx,
 			id,
 			offset,
 		)
@@ -416,7 +401,7 @@ impl RunDetailsScope for Scope<'_> {
 						.offset(offset)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_all(&mut **self.access.get().tx)
+				.fetch_all(&mut **self.access_mut().tx)
 				.await?
 			})
 		}
@@ -429,28 +414,13 @@ impl RunDetailsScope for Scope<'_> {
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_domain::memory::Binding>> {
-		crate::semantic::repositories::bindings::load(&mut self.access.get().tx, run)
+		crate::semantic::repositories::bindings::load(&mut self.access_mut().tx, run)
 			.await
 			.map_err(Into::into)
 	}
 	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>> {
 		self.federation
 			.run_media_input_routes(run)
-			.await
-			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<RunDetails>) -> Result<RunDetails> {
-		self.access
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
-	}
-	async fn finish_visible(
-		self: Box<Self>,
-		result: Result<RunInspection>,
-	) -> Result<RunInspection> {
-		self.access
-			.finish(result.map_err(Into::into))
 			.await
 			.map_err(Into::into)
 	}

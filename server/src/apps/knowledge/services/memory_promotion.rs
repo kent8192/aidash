@@ -1,4 +1,4 @@
-//! Host-owned opt-in Episode Promotion and deterministic Unshare service (ADR 0218).
+//! Host-owned opt-in Episode Promotion and deterministic Unshare service (ADR 0242).
 use crate::{
 	Error, Result,
 	apps::{
@@ -218,7 +218,7 @@ async fn collect_all_blocks(
 	}
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
-	let tx = access.tx.try_native_mut()?;
+	let tx = access.tx.native_mut();
 	let dep = repo::inspect_run_dependencies(
 		tx,
 		&tenant,
@@ -248,7 +248,7 @@ pub(crate) async fn preview(
 		let tenant = access.identity.tenant.clone();
 		let subject = access.identity.subject.clone();
 		let ctx = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::load_source_context(tx, &tenant, &subject, thread_id, input.source).await?
 		};
 		if !access.run_visible(ctx.run.metadata()).await? {
@@ -302,7 +302,7 @@ pub(crate) async fn promote(
 		access.require_thread(thread_id, "thread.read").await?;
 		let subject = access.identity.subject.clone();
 		let ctx = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::load_source_context(tx, &tenant, &subject, thread_id, input.source).await?
 		};
 		if !access.run_visible(ctx.run.metadata()).await? {
@@ -310,7 +310,7 @@ pub(crate) async fn promote(
 		}
 		let target_scope = input.target.resolve_scope(&ctx.node);
 		authorize_target(&mut access, store, &target_scope).await?;
-		// Host Non-Escalation Guard (ADR 0218 P0): unconditionally reject on any
+		// Host Non-Escalation Guard (ADR 0242 P0): unconditionally reject on any
 		// restricted/cross-scope/unverifiable read dependency. No confirmation bypass.
 		let (blocks, inherited) = collect_all_blocks(&mut access, &ctx, &target_scope).await?;
 		if !blocks.is_empty() {
@@ -323,7 +323,7 @@ pub(crate) async fn promote(
 			.filter(|s| !s.is_empty() && s.len() <= 256)
 			.unwrap_or(&title);
 		let outcome = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::write_promotion(
 				tx,
 				repo::PromotionWrite {
@@ -388,7 +388,7 @@ pub(crate) async fn list_grants(
 		}
 		let tenant = access.identity.tenant.clone();
 		let rows = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::list_grants(
 				tx,
 				&tenant,
@@ -442,7 +442,7 @@ pub(crate) async fn unshare(store: &Store, actor: Actor, grant_id: Uuid) -> Resu
 			return Err(Error::Forbidden);
 		}
 		let grant = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::load_grant_for_update(tx, &tenant, grant_id).await?
 		};
 		let allowed = authorize_grant_action(
@@ -457,7 +457,7 @@ pub(crate) async fn unshare(store: &Store, actor: Actor, grant_id: Uuid) -> Resu
 			return Err(Error::Forbidden);
 		}
 		let revoked_at = {
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			repo::unshare_in_tx(tx, &tenant, &grant).await?
 		};
 		Ok((grant, revoked_at))

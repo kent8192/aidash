@@ -1,0 +1,264 @@
+[
+  {
+    "id": "aidash.skill_list",
+    "version": "1.0.0",
+    "description": "List pinned Skill metadata. Select by UUID and origin because names can collide.",
+    "parameters": {
+      "type": "object",
+      "title": "SkillList",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "limit": {
+          "type": ["integer", "null"],
+          "format": "uint",
+          "minimum": 0
+        },
+        "cursor": {
+          "type": ["integer", "null"],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "aidash.skill_list",
+    "version": "1.1.0",
+    "description": "List pinned Skill metadata. Select by UUID and origin because names can collide.",
+    "parameters": {
+      "type": "object",
+      "title": "SkillList",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "limit": {
+          "type": ["integer", "null"],
+          "format": "uint",
+          "minimum": 0
+        },
+        "cursor": {
+          "type": ["integer", "null"],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "aidash.skill_load",
+    "version": "1.0.0",
+    "description": "Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.",
+    "parameters": {
+      "type": "object",
+      "title": "SkillLoad",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "required": ["skill_id", "expected_digest"],
+      "properties": {
+        "skill_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expected_digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "aidash.skill_load",
+    "version": "1.1.0",
+    "description": "Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.",
+    "parameters": {
+      "type": "object",
+      "title": "SkillLoad",
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "required": ["skill_id"],
+      "properties": {
+        "skill_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expected_digest": {
+          "type": ["string", "null"],
+          "description": "Leave this out: skill_id selects the Skill this Run pinned. A given digest must match it exactly."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "aidash.skill_read",
+    "version": "1.1.0",
+    "description": "Read a bounded pinned Skill file or an exact legacy Registry Skill.",
+    "parameters": {
+      "oneOf": [
+        {
+          "type": "object",
+          "title": "SkillRead",
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "required": ["skill_id", "digest", "path"],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "digest": {
+              "type": "string"
+            },
+            "offset": {
+              "type": ["integer", "null"],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Zero-based Unicode scalar-value position in the text file."
+            },
+            "skill_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "max_chars": {
+              "type": ["integer", "null"],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Maximum scalar values; encoded-byte resource limits apply independently."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["skill", "path"],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "skill": {
+              "type": "object",
+              "required": ["id", "version"],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "offset": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_chars": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 16000,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  {
+    "id": "aidash.skill_read",
+    "version": "1.2.0",
+    "description": "Read a bounded pinned Skill file or an exact legacy Registry Skill.",
+    "parameters": {
+      "oneOf": [
+        {
+          "type": "object",
+          "title": "SkillRead",
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "required": ["skill_id", "path"],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "digest": {
+              "type": ["string", "null"],
+              "description": "Leave this out: skill_id selects the Skill this Run pinned. A given digest must match it exactly."
+            },
+            "offset": {
+              "type": ["integer", "null"],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Zero-based Unicode scalar-value position in the text file."
+            },
+            "skill_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "max_chars": {
+              "type": ["integer", "null"],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Maximum scalar values; encoded-byte resource limits apply independently."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["skill", "path"],
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "skill": {
+              "type": "object",
+              "required": ["id", "version"],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "offset": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_chars": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 16000,
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+]

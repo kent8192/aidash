@@ -177,6 +177,7 @@ impl BindingSnapshot {
 					.members
 					.into_iter()
 					.filter(|r| binding.members.is_empty() || binding.members.contains(&r.id))
+					.map(|r| super::current_skill_tool(&self.agent.registry_deployment, r))
 				{
 					let kind = match definitions.get(&member).map(|d| d.definition.kind.as_str()) {
 						Some("tool") => BindingKind::Tool,
@@ -443,7 +444,6 @@ impl BindingSnapshot {
 			.collect::<std::result::Result<Vec<_>, _>>()?;
 		sources::validate_mounts(contexts)?;
 		sources::validate_dependencies(self)?;
-		sources::semantic_query_policy(self)?;
 		Ok(())
 	}
 }
