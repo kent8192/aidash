@@ -406,12 +406,9 @@ async fn handover(state: &mut RunBrowser, run: Uuid, input: &Value, key: &str) -
 		.expect("started by the caller")
 		.handed_over = true;
 	let answer_by = request.created_at + chrono::Duration::seconds(HANDOVER_SECONDS);
-	Ok(json!({
-		"human_request_id": request.id,
-		"kind": HANDOVER_REQUEST_KIND,
-		"handover_answer_by": answer_by.to_rfc3339(),
-		"message": "The person was asked to operate the browser. Do not use it until they answer.",
-	}))
+	Ok(serde_json::to_value(browser::HandoverReceipt::new(
+		request.id, answer_by,
+	))?)
 }
 
 /// What a model sees of a forwarded call: the text of the page, and a note where an image was.
