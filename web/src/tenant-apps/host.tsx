@@ -28,6 +28,8 @@ export type TenantAppHostProps = {
   locale: Locale;
   dashboardOrigin?: string;
   cookieDropped?: boolean;
+  /** A trial: the app may open pages here, but no dialog that creates something. */
+  readOnly?: boolean;
   onNavigate: (subPath: string) => void;
   onOpenTarget: (message: BridgeRouteMessage) => void;
   onBack?: () => void;
@@ -72,6 +74,7 @@ function TenantAppFrame({
   theme,
   locale,
   cookieDropped = false,
+  readOnly = false,
   onNavigate,
   onOpenTarget,
   onBack,
@@ -84,6 +87,8 @@ function TenantAppFrame({
   theme: Theme;
   locale: Locale;
   cookieDropped?: boolean;
+  /** A trial: the app may open pages here, but no dialog that creates something. */
+  readOnly?: boolean;
   onNavigate: (subPath: string) => void;
   onOpenTarget: (message: BridgeRouteMessage) => void;
   onBack?: () => void;
@@ -127,6 +132,7 @@ function TenantAppFrame({
 
   const handleOpen = (message: BridgeOpenMessage) => {
     if (opensPage(message)) onOpenTarget(message);
+    else if (readOnly) setNewTabError(copy.trialReadOnly);
     // A dialog the person is reading is theirs: the app cannot swap it.
     else setDutyRequest((shown) => shown ?? draftRequest(message, node));
   };
@@ -513,6 +519,7 @@ export function TenantAppHost(props: TenantAppHostProps) {
       theme={props.theme}
       locale={props.locale}
       cookieDropped={props.cookieDropped}
+      readOnly={props.readOnly}
       onNavigate={props.onNavigate}
       onOpenTarget={props.onOpenTarget}
       onBack={props.onBack}

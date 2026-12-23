@@ -46,6 +46,7 @@ import {
   PlacementForm,
   type PlacementFormSubmitValues,
 } from "./placement-form";
+import { TrialDialog, type OpenTrialInput } from "./trial";
 
 function podTone(status: AppPlacement["pod_status"]) {
   switch (status) {
@@ -77,6 +78,7 @@ export function TenantAppsAdminPage({
   onSelectServingVersion,
   onToggleAlwaysOn,
   onWithdrawVersion,
+  onTryVersion,
   onCreatePlacement,
   onUpdatePlacement,
   onDeletePlacement,
@@ -95,6 +97,12 @@ export function TenantAppsAdminPage({
     appId: string,
     version: string,
     reason?: string,
+  ) => Promise<void>;
+  /** Opens the trial and shows it. */
+  onTryVersion: (
+    app: TenantAppSummary,
+    version: AppVersion,
+    input: OpenTrialInput,
   ) => Promise<void>;
   onCreatePlacement: (values: PlacementFormSubmitValues) => Promise<void>;
   onUpdatePlacement: (
@@ -116,6 +124,7 @@ export function TenantAppsAdminPage({
   const [actionError, setActionError] = useState("");
   const [withdrawTarget, setWithdrawTarget] = useState<AppVersion | null>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
+  const [trialTarget, setTrialTarget] = useState<AppVersion | null>(null);
   const [placementDialog, setPlacementDialog] = useState<
     | { mode: "closed" }
     | { mode: "create" }
@@ -534,20 +543,35 @@ export function TenantAppsAdminPage({
                             )}
                           </div>
                           {selectedApp.source === "marketplace" &&
-                            version.approved &&
                             !version.withdrawn && (
-                              <Button
-                                type="button"
-                                variant="destructive"
-                                size="sm"
-                                disabled={busyAction}
-                                onClick={() => {
-                                  setWithdrawReason("");
-                                  setWithdrawTarget(version);
-                                }}
-                              >
-                                {copy.withdraw}
-                              </Button>
+                              <div className="flex items-center gap-1.5">
+                                {!isServing && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    aria-label={`${copy.trial}: v${version.version}`}
+                                    disabled={busyAction}
+                                    onClick={() => setTrialTarget(version)}
+                                  >
+                                    {copy.trial}
+                                  </Button>
+                                )}
+                                {version.approved && (
+                                  <Button
+                                    type="button"
+                                    variant="destructive"
+                                    size="sm"
+                                    disabled={busyAction}
+                                    onClick={() => {
+                                      setWithdrawReason("");
+                                      setWithdrawTarget(version);
+                                    }}
+                                  >
+                                    {copy.withdraw}
+                                  </Button>
+                                )}
+                              </div>
                             )}
                         </div>
                         <AppDeclaredEffects
@@ -564,6 +588,16 @@ export function TenantAppsAdminPage({
             </MainColumn>
           )}
         </div>
+      )}
+
+      {selectedApp && trialTarget && (
+        <TrialDialog
+          app={selectedApp}
+          version={trialTarget}
+          node={node}
+          open={(input) => onTryVersion(selectedApp, trialTarget, input)}
+          onClose={() => setTrialTarget(null)}
+        />
       )}
 
       <Dialog

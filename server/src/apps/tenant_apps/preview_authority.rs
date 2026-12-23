@@ -50,6 +50,14 @@ struct ResolvedAppVersion {
 }
 
 impl ResolvedAppVersion {
+	/// What the Viewer Token of one request may do.
+	fn effects_for(&self, method: &str) -> DeclaredEffects {
+		narrow_effects_for_method(
+			&self.effective_effects,
+			self.trial || is_read_only_method(method),
+		)
+	}
+
 	fn resolve_static(
 		&self,
 		builtins: &[BuiltinAppPackage],
@@ -335,8 +343,7 @@ pub async fn handle_app(
 		AppPodState::Failed { .. } => return Ok(Some(target(AppUpstream::Failed))),
 	};
 	let placement_scope = ctx.placement_spec.to_placement_scope()?;
-	let declared_effects =
-		narrow_effects_for_method(&version.effective_effects, read_only || version.trial);
+	let declared_effects = version.effects_for(method);
 	let claims = AppTokenClaims {
 		tenant: ctx.tenant.clone(),
 		subject: ctx.subject.clone(),
@@ -398,4 +405,44 @@ pub async fn handle_app_events(
 		declared_kinds,
 		allowed_nodes: ctx.readable_allowed_nodes,
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::serving_get(false, "GET", false)]
+	#[case::serving_post(false, "POST", true)]
+	#[case::trial_get(true, "GET", false)]
+	#[case::trial_post(true, "POST", false)]
+	fn a_trial_only_reads_whatever_the_method(
+		#[case] trial: bool,
+		#[case] method: &str,
+		#[case] writes: bool,
+	) {
+		let declared: Vec<DeclaredEffect> = serde_json::from_value(serde_json::json!([
+			"records:read",
+			"records:write",
+			"notify",
+			"events:emit"
+		]))
+		.unwrap();
+		let version = ResolvedAppVersion {
+			version_id: Uuid::nil(),
+			version: "1.0.0".into(),
+			static_dir: "static".into(),
+			effective_effects: DeclaredEffects::new(declared.clone()),
+			builtin_index: None,
+			stored_marketplace: None,
+			trial,
+		};
+		let expected = DeclaredEffects::new(if writes {
+			declared
+		} else {
+			vec![DeclaredEffect::RecordsRead]
+		});
+		assert_eq!(version.effects_for(method), expected);
+	}
 }

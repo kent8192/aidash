@@ -13,10 +13,10 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const TENANT: &str = "acme";
-const APP: &str = "acme.invoices";
+pub(super) const TENANT: &str = "acme";
+pub(super) const APP: &str = "acme.invoices";
 
-async fn call(
+pub(super) async fn call(
 	env: &TestEnv,
 	person: &BrowserPerson,
 	method: reqwest::Method,
@@ -38,7 +38,7 @@ async fn call(
 	(status, response.json().await.unwrap_or(Value::Null))
 }
 
-fn package(version: &str) -> Value {
+pub(super) fn package(version: &str) -> Value {
 	json!({
 		"manifest": {
 			"schema_version": 1, "id": APP, "version": version, "name": "Invoices",

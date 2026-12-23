@@ -1,6 +1,7 @@
 import { apiFetch } from "../transport";
 import type { TaskModelFields } from "../task-model";
 import type { DutyDraft, DutyDraftRequest } from "./duty-draft";
+import type { OpenTrialInput } from "./trial";
 import type {
   AppPlacement,
   AppTicketResponse,
@@ -64,6 +65,22 @@ export function selectServingVersion(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ version }),
+    },
+  );
+}
+
+/** Opens a version that is not in service, read-only, for this person alone. */
+export function openAppTrial(
+  appId: string,
+  version: string,
+  input: OpenTrialInput,
+): Promise<AppPlacement> {
+  return apiFetch<AppPlacement>(
+    `/api/tenant-apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/trial`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
     },
   );
 }

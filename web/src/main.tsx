@@ -1746,6 +1746,7 @@ function Dashboard({
                     channel={currentChannel}
                     focus={route.focus}
                     onOpenPlacement={openAppPlacement}
+                    theme={theme}
                   />
                 </Suspense>
               )}
