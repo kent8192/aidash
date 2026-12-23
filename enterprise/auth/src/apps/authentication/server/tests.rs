@@ -327,6 +327,7 @@ pub(super) async fn fixture(configure: impl FnOnce(&mut Authentication)) -> Fixt
 		last_valid_at: Some(Utc::now()),
 		restored_by: None,
 		withdrawn_restorations: Vec::new(),
+		withdrawn_before: None,
 	};
 	let mut tx = auth.store.scope().await.unwrap();
 	tx.save_account(&account).await.unwrap();

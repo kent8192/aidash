@@ -171,6 +171,7 @@ fn fixture(now: DateTime<Utc>) -> Fixture {
 				last_valid_at: Some(now),
 				restored_by: None,
 				withdrawn_restorations: Vec::new(),
+				withdrawn_before: None,
 			},
 		);
 	}

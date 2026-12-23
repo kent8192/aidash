@@ -39,12 +39,18 @@ pub struct ExternalIdentity {
 	/// The restoration that enabled the source last.
 	#[serde(default)]
 	pub restored_by: Option<Uuid>,
-	/// Restorations that no longer enable the source, the newest last.
+	/// The newest restorations that no longer enable the source, in order.
 	#[serde(default)]
 	pub withdrawn_restorations: Vec<Uuid>,
+	/// No restoration up to this one enables the source any more. It rises to
+	/// each entry that `withdrawn_restorations` drops.
+	#[serde(default)]
+	pub withdrawn_before: Option<Uuid>,
 }
-/// A product withdraws a restoration within minutes of asking for it, and asks
-/// for one per source at a time, so few can still arrive late.
+/// Withdrawn restorations kept by id. Restorations are version 7 UUIDs and a
+/// product has one open per source, so an entry that no longer fits is older
+/// than any restoration that may still be confirmed, and the bound
+/// `withdrawn_before` refuses it from then on.
 const WITHDRAWN_RESTORATIONS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProductSession {
@@ -130,7 +136,7 @@ impl ExternalIdentity {
 	/// Enables a disabled source. Returns whether it was disabled. A source that
 	/// is enabled keeps the restoration that enabled it.
 	pub fn restore(&mut self, restoration: Uuid) -> Result<bool, AccountError> {
-		if self.withdrawn_restorations.contains(&restoration) {
+		if self.is_withdrawn(restoration) {
 			return Err(AccountError::RestorationWithdrawn);
 		}
 		let disabled = self.status == IdentityStatus::Disabled;
@@ -139,6 +145,11 @@ impl ExternalIdentity {
 			self.restored_by = Some(restoration);
 		}
 		Ok(disabled)
+	}
+	fn is_withdrawn(&self, restoration: Uuid) -> bool {
+		self.withdrawn_before
+			.is_some_and(|bound| restoration <= bound)
+			|| self.withdrawn_restorations.contains(&restoration)
 	}
 	/// Refuses `restoration` from now on and disables the source again if that
 	/// restoration enabled it. Returns whether it did.
@@ -151,13 +162,16 @@ impl ExternalIdentity {
 				.ok_or(AccountError::EpochExhausted)?;
 			self.status = IdentityStatus::Disabled;
 		}
-		if !self.withdrawn_restorations.contains(&restoration) {
+		if !self.is_withdrawn(restoration) {
 			self.withdrawn_restorations.push(restoration);
+			self.withdrawn_restorations.sort_unstable();
 			let excess = self
 				.withdrawn_restorations
 				.len()
 				.saturating_sub(WITHDRAWN_RESTORATIONS);
-			self.withdrawn_restorations.drain(..excess);
+			if let Some(dropped) = self.withdrawn_restorations.drain(..excess).next_back() {
+				self.withdrawn_before = Some(dropped);
+			}
 		}
 		Ok(undo)
 	}
