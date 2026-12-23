@@ -1216,7 +1216,8 @@ impl Service {
 	async fn reconcile_candidate(&self, candidate: TenantSecret) -> Result<bool> {
 		self.settle_candidate(&candidate, false).await
 	}
-	/// `abandoned` says that the write behind a Pending record has ended.
+	/// `abandoned` says that the write behind `candidate` has failed. The
+	/// version it pins there is then the one the write stored.
 	async fn settle_candidate(&self, candidate: &TenantSecret, abandoned: bool) -> Result<bool> {
 		let mut scope = self.repository.begin(&candidate.tenant).await?;
 		let Some(mut row) = scope.by_id(candidate.id).await? else {
@@ -1240,6 +1241,7 @@ impl Service {
 					&row.tenant,
 					&row.secret_resource,
 					row.require_active()?,
+					candidate.pinned_version.as_deref().filter(|_| abandoned),
 				)
 				.await?;
 			}

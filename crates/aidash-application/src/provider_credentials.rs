@@ -223,25 +223,30 @@ pub fn not_empty() -> Error {
 /// names. The caller holds the record, so no write of the resource is under
 /// way. A version numbered after the pin was written for a change that never
 /// committed: its value was refused and is destroyed. An earlier one was
-/// replaced and is disabled.
+/// replaced and is disabled. `refused` names the version of a write that has
+/// just failed; it goes first and is destroyed whatever is pinned by now.
 pub(crate) async fn settle_versions(
 	store: &dyn Store,
 	tenant: &str,
 	resource: &str,
 	pinned: &str,
+	refused: Option<&str>,
 ) -> Result<()> {
 	let number = |version: &str| {
 		version
 			.rsplit_once("/versions/")
 			.and_then(|(_, number)| number.parse::<u64>().ok())
 	};
-	for version in store.versions(tenant, resource).await? {
+	let mut versions = store.versions(tenant, resource).await?;
+	versions.sort_by_key(|version| refused != Some(version.as_str()));
+	for version in versions {
 		if version == pinned {
 			continue;
 		}
-		if number(&version)
-			.zip(number(pinned))
-			.is_some_and(|(version, pinned)| version > pinned)
+		if refused == Some(version.as_str())
+			|| number(&version)
+				.zip(number(pinned))
+				.is_some_and(|(version, pinned)| version > pinned)
 		{
 			store.destroy(tenant, &version).await?;
 		} else {
@@ -918,7 +923,8 @@ impl Service {
 	async fn reconcile_candidate(&self, candidate: ProviderCredential) -> Result<bool> {
 		self.settle_candidate(&candidate, false).await
 	}
-	/// `abandoned` says that the write behind a Pending record has ended.
+	/// `abandoned` says that the write behind `candidate` has failed. The
+	/// version it pins there is then the one the write stored.
 	async fn settle_candidate(
 		&self,
 		candidate: &ProviderCredential,
@@ -926,6 +932,10 @@ impl Service {
 	) -> Result<bool> {
 		let mut scope = self.repository.begin(&candidate.tenant).await?;
 		let mut row = scope.get(candidate.id).await?;
+		let refused = candidate
+			.pinned_version
+			.as_deref()
+			.filter(|written| abandoned && row.pinned_version.as_deref() != Some(*written));
 		let mut cleaned = false;
 		match row.state {
 			State::Pending if abandoned || row.created_at <= Utc::now() - Duration::minutes(5) => {
@@ -948,6 +958,7 @@ impl Service {
 					&row.tenant,
 					&row.secret_resource,
 					row.require_active()?,
+					refused,
 				)
 				.await?;
 			}
@@ -957,7 +968,11 @@ impl Service {
 					.versions(&row.tenant, &row.secret_resource)
 					.await?
 				{
-					self.store.disable(&row.tenant, &version).await?;
+					if refused == Some(version.as_str()) {
+						self.store.destroy(&row.tenant, &version).await?;
+					} else {
+						self.store.disable(&row.tenant, &version).await?;
+					}
 				}
 			}
 			State::Deleted if row.pinned_version.is_some() => {

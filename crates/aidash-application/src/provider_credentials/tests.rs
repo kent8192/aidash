@@ -702,6 +702,37 @@ async fn a_failed_rotation_destroys_only_what_it_did_not_pin(
 	}
 }
 
+/// A later rotation can commit before a refused one is settled. The refused
+/// version then has a lower number than the pin, and is still destroyed.
+#[tokio::test]
+async fn a_refused_version_is_destroyed_after_a_later_rotation() {
+	let (s, repo, store) = service();
+	let first = create(&s, "alpha").await.provider_credential;
+	let resource = store.resource(first.id);
+	let mut refused = repo.0.lock().await.rows[&first.id].clone();
+	refused.pinned_version = Some(
+		store
+			.add_version("alpha", &resource, &"refused-key-5678".into())
+			.await
+			.unwrap(),
+	);
+	s.rotate(
+		"alpha",
+		first.id,
+		first.revision,
+		"replacement-key-5678".into(),
+		"actor",
+	)
+	.await
+	.unwrap();
+	s.settle_failed_write(&refused).await;
+	let state = store.state.lock().await;
+	let states: Vec<_> = (1..=3)
+		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
+		.collect();
+	assert_eq!(states, ["disabled", "destroyed", "enabled"]);
+}
+
 #[tokio::test]
 async fn committed_rotation_returns_metadata_and_reconciles_failed_old_version_cleanup() {
 	let (s, repo, store) = service();

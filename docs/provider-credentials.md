@@ -358,7 +358,9 @@ Creation persists `pending` before provider verification and secret storage.
 Rotation pins a verified new version before disabling the old one. If that
 post-commit disable fails, it returns the committed metadata with a cleanup
 warning; the PostgreSQL active-row inventory retains the reconciliation work.
-A rotation whose record is refused destroys its new version. The active row
+A rotation whose record is refused destroys its new version, also when a later
+rotation was pinned meanwhile. If that destruction fails and a later rotation is
+pinned, the reconciler only disables the refused version. The active row
 decides after an unanswered commit, so a version it pinned stays. The supervised
 reconciler retries unpinned versions. With background tasks
 disabled, cleanup remains pending until reconciliation resumes. Revocation
