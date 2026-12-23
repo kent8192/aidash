@@ -364,7 +364,16 @@ pub enum PodFault {
 	ScratchSpaceUnavailable,
 	SpaceBaseStagingStalled,
 	ExecutionPathRemoved,
+	// The patch grammar.
+	PatchGrammar,
+	DuplicatePatchPath {
+		path: String,
+	},
+	PatchDeleteOnlyRequired {
+		path: String,
+	},
 	// The Agent Browser.
+	BrowserUnavailable,
 	NotABrowserTool {
 		name: String,
 	},
@@ -1005,6 +1014,44 @@ impl PodFault {
 				statement!("The way this command was run no longer exists in this Deployment."),
 				FailsAgain,
 			),
+			Self::PatchGrammar => Row::new(
+				Invalid,
+				"INVALID_PATCH_GRAMMAR",
+				agent_code!("invalid_patch_grammar"),
+				statement!("The patch is not in the patch grammar, so nothing was applied."),
+				FailsAgain,
+			),
+			Self::DuplicatePatchPath { path } => Row::new(
+				Invalid,
+				"DUPLICATE_PATCH_PATH",
+				agent_code!("duplicate_patch_path"),
+				statement!(
+					"The patch names one path more than once, so nothing was applied. The path is quoted."
+				),
+				FailsAgain,
+			)
+			.quoting(QuoteAuthor::Node, path),
+			Self::PatchDeleteOnlyRequired { path } => Row::new(
+				Invalid,
+				format!(
+					"PATCH_DELETE_ONLY_REQUIRED: {path} cannot add or modify files during a storage write hold"
+				),
+				agent_code!("patch_delete_only_required"),
+				statement!(
+					"Storage writes are held, so only a patch that deletes files can be applied. The path it would write is quoted."
+				),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Node, path),
+			Self::BrowserUnavailable => Row::new(
+				Conflict,
+				"BROWSER_UNAVAILABLE: this Deployment gives Runs no browser credential",
+				agent_code!("browser_unavailable"),
+				statement!(
+					"This Deployment gives Runs no browser credential, so the browser did not start."
+				),
+				FailsAgain,
+			),
 			Self::NotABrowserTool { name } => Row::new(
 				Invalid,
 				format!("{name} is not a browser tool"),
@@ -1432,6 +1479,16 @@ impl fmt::Display for PodFault {
 impl Explain for PodFault {
 	fn explain(&self) -> Explanation {
 		explanation(self.row())
+	}
+}
+
+impl ReceiptRefusal {
+	/// The typed fault a refusal of this family carries.
+	pub fn pod_fault(&self) -> Option<&PodFault> {
+		match self {
+			Self::Pod(PodCause::Refused(fault)) => Some(fault),
+			Self::Pod(PodCause::Ended(_)) | Self::Team(_) | Self::DriveAccess => None,
+		}
 	}
 }
 

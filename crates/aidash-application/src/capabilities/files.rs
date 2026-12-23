@@ -807,12 +807,12 @@ async fn dispatch(
 				}
 			};
 			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
-			let pod = scope.pod(run).await?.ok_or_else(|| {
-				PodFault::RuntimeUnavailable {
+			let pod = scope
+				.pod(run)
+				.await?
+				.ok_or_else(|| PodFault::RuntimeUnavailable {
 					gap: RuntimeGap::NoIsolatedRunner,
-				}
-				.into()
-			})?;
+				})?;
 			let action = Action::PodCommand {
 				kind,
 				scratch_space_id: pod.scratch_space_id().to_owned(),

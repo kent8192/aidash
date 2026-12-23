@@ -1,4 +1,5 @@
 //! Runtime boundary for a running Task's fenced Execution Pod.
+use aidash_domain::capabilities::faults::RunnerAnswer;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -8,9 +9,8 @@ pub use aidash_runner_protocol::*;
 /// given one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitClass {
-	/// A definite answer: the Agent reads it, with this statement, and nothing
-	/// waits.
-	Agent(&'static str),
+	/// A definite answer: the Agent reads its typed fault and nothing waits.
+	Agent(RunnerAnswer),
 	/// The cause ends without anyone acting: the bounded retries, then the
 	/// Outage Wait of up to 24 hours.
 	EndsByItself,
@@ -39,48 +39,23 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 	fn wait_class(&self) -> WaitClass {
 		use ExecutionPodErrorCode::*;
 		match self {
-			InvalidPath => WaitClass::Agent(
-				"Allowed: a relative Scratch Space path without '..'. Example: notes/report.txt.",
-			),
-			FileNotFound => WaitClass::Agent(
-				"Allowed: an existing path in this Scratch Space. Example: run shell ls -la . and choose a listed name.",
-			),
-			InvalidRequest | RequestRejected | InvalidFileRequest => WaitClass::Agent(
-				"Allowed: the fields and limits in the tool schema. Example: for a file read start with offset 0 and max_bytes 65536.",
-			),
-			ScratchDiskFull => WaitClass::Agent(
-				"Allowed: a write that fits the remaining Scratch Space. Example: inspect du -sh ./build, remove unneeded files, then retry the same write.",
-			),
-			CommandConflict => WaitClass::Agent(
-				"Allowed: one argument set per operation ID. Example: poll the existing ID with shell_poll instead of resubmitting different work.",
-			),
-			CommandNotFound | NotBackground => WaitClass::Agent(
-				"Allowed: an operation ID from this Run of the required kind. Example: select an ID from process_list before polling or stopping it.",
-			),
-			CommandRefused => WaitClass::Agent(
-				"Allowed: a new command only while the Run is active. Example: check Run control, then submit the command again.",
-			),
-			PodProcessLimit => WaitClass::Agent(
-				"Allowed: fewer simultaneous processes than the limit above. Example: run make -j4 instead of make -j16.",
-			),
-			PythonUnavailable => WaitClass::Agent(
-				"Allowed: an interpreter installed in this Scratch Space. Example: run shell command command -v python3, then use code_interpreter.",
-			),
-			BrowserNotStarted => WaitClass::Agent(
-				"Allowed: browser calls after browser_start succeeds. Example: call browser_start, then retry the browser call.",
-			),
-			PythonResultInvalid => WaitClass::Agent(
-				"Allowed: a cell result that fits the output budget. Example: print at most 100 lines, then rerun the cell.",
-			),
-			FileHelperFailed => WaitClass::Agent(
-				"A write or patch may have taken effect. An apply_patch call with the same idempotency_key and patch applies it only if the volume holds no receipt of it.",
-			),
-			PatchReceiptUnavailable => {
-				WaitClass::Agent("Whether the patch was applied is not known.")
+			InvalidPath => WaitClass::Agent(RunnerAnswer::InvalidPath),
+			FileNotFound => WaitClass::Agent(RunnerAnswer::FileNotFound),
+			InvalidRequest | RequestRejected | InvalidFileRequest => {
+				WaitClass::Agent(RunnerAnswer::InvalidRequest)
 			}
-			PatchReceiptIncomplete => {
-				WaitClass::Agent("The files the patch names may be partly changed.")
-			}
+			ScratchDiskFull => WaitClass::Agent(RunnerAnswer::ScratchDiskFull),
+			CommandConflict => WaitClass::Agent(RunnerAnswer::CommandConflict),
+			CommandNotFound => WaitClass::Agent(RunnerAnswer::CommandNotFound),
+			NotBackground => WaitClass::Agent(RunnerAnswer::NotBackground),
+			CommandRefused => WaitClass::Agent(RunnerAnswer::CommandRefused),
+			PodProcessLimit => WaitClass::Agent(RunnerAnswer::PodProcessLimit),
+			PythonUnavailable => WaitClass::Agent(RunnerAnswer::PythonUnavailable),
+			BrowserNotStarted => WaitClass::Agent(RunnerAnswer::BrowserNotStarted),
+			PythonResultInvalid => WaitClass::Agent(RunnerAnswer::PythonResultInvalid),
+			FileHelperFailed => WaitClass::Agent(RunnerAnswer::FileHelperFailed),
+			PatchReceiptUnavailable => WaitClass::Agent(RunnerAnswer::PatchReceiptUnavailable),
+			PatchReceiptIncomplete => WaitClass::Agent(RunnerAnswer::PatchReceiptIncomplete),
 
 			ImageMissing
 			| ImageUnauthorized
