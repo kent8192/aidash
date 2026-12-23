@@ -704,10 +704,15 @@ fn verify_participant_read_back(
 		};
 		let op = resolve_operation(snapshot, &call.name);
 		// A rejected call changed nothing. A patch still says so when the files it was read
-		// from are gone or may differ (#2188).
-		let rejected = Recorded::read(result)
-			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
-		let files_differ = op == "apply_patch" && files_may_differ(result);
+		// from are gone or may differ (#2188). A copy whose last chunk may have taken its name
+		// is an error with no `data`, which `invalidates_read` reads as no change.
+		let status = Recorded::read(result).map(|recorded| recorded.status());
+		let rejected = status == Some(AgentStatus::Rejected);
+		let files_differ = match op.as_str() {
+			"apply_patch" => files_may_differ(result),
+			"attachment_copy" => status == Some(AgentStatus::Uncertain),
+			_ => false,
+		};
 		let result = payload(result);
 		if files_differ
 			|| (!rejected && invalidates_read(op.as_str(), &call.arguments, result, rel))
@@ -1453,6 +1458,21 @@ mod tests {
 				"{failure} must invalidate prior read"
 			);
 		}
+
+		// A write the Runner stopped midway may have taken the file's name.
+		let mut copied = entries.clone();
+		copied.push(tool_record(
+			3,
+			"attachment_copy",
+			json!({"path": "out.txt"}),
+			json!(AgentResult::uncertain(&PodEnd::WriteHelperFailed {
+				words: "exec dropped".into()
+			})),
+		));
+		assert!(
+			verify_participant_read_back(task_id, None, "out.txt", &file, &copied, &[]).is_none(),
+			"an unsettled copy must invalidate prior read"
+		);
 
 		let mut shell_invalidated = entries;
 		shell_invalidated.push(tool_record(
