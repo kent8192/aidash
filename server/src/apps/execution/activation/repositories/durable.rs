@@ -1,7 +1,13 @@
 //! Native obligation mutations retain triggers, publication epochs and lease fences.
 use super::Result;
 use crate::database::sweep;
-use crate::{Error, apps::execution::activation::models::RunActivations, store::Store};
+use crate::{
+	Error,
+	apps::execution::{
+		activation::models::RunActivations, repositories::store::run_state::RecoveryPosition,
+	},
+	store::Store,
+};
 use aidash_application::activation::ClaimAttempt;
 use aidash_application::ports::activation::{
 	AuditPass, CandidateRef, ReconcilePage, RecoveryCursor, RecoveryOutcome, StreamPosition,
@@ -36,15 +42,16 @@ pub(super) fn obligation(data: serde_json::Value) -> Result<Obligation> {
 		run_revision: record.run_revision,
 		state: record.state,
 		publication_epoch: record.publication_epoch,
+		reason: record.reason,
 	})
 }
 
-fn request_statement(id: Uuid, run_id: Uuid) -> reinhardt::query::InsertStatement {
+fn request_statement(id: Uuid, run_id: Uuid, reason: &str) -> reinhardt::query::InsertStatement {
 	let select = Query::select()
 		.expr(Expr::value(id))
 		.column(a("id"))
 		.column(a("revision"))
-		.expr(Expr::value("handoff"))
+		.expr(Expr::value(reason))
 		.column(a("tenant"))
 		.from(a("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run_id)))
@@ -69,7 +76,7 @@ pub async fn request_in(
 ) -> Result<Uuid> {
 	let id = Uuid::new_v4();
 	if crate::database::native::query(
-		&request_statement(id, run_id).to_string(PostgresQueryBuilder),
+		&request_statement(id, run_id, "handoff").to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
 	.await?
@@ -81,10 +88,39 @@ pub async fn request_in(
 	Ok(id)
 }
 
+/// Ask for every existing Run of `run_ids` in the caller's transaction, so an
+/// Outage change and the wakes it causes commit together.
+pub(crate) async fn request_many_in(
+	tx: &mut dyn TransactionExecutor,
+	run_ids: &[Uuid],
+	reason: &str,
+) -> Result<u64> {
+	if run_ids.is_empty() {
+		return Ok(0);
+	}
+	let select = Query::select()
+		.column(a("id"))
+		.column(a("revision"))
+		.expr(Expr::value(reason))
+		.column(a("tenant"))
+		.from(a("task_executions"))
+		.and_where(Expr::col("id").is_in(run_ids.iter().copied().map(Expr::value)))
+		.to_owned();
+	let (sql, values) = Query::insert()
+		.into_table(a("run_activations"))
+		.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
+		.from_subquery(select)
+		.build(PostgresQueryBuilder);
+	Ok(tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected)
+}
+
 /// Ask for the Run on the caller's transaction, whichever executor it uses.
 pub(crate) async fn request_native(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<Uuid> {
 	let id = Uuid::new_v4();
-	let (sql, values) = request_statement(id, run_id).build(PostgresQueryBuilder);
+	let (sql, values) = request_statement(id, run_id, "handoff").build(PostgresQueryBuilder);
 	if tx
 		.execute(&sql, convert_values(values))
 		.await?
@@ -622,10 +658,10 @@ pub(super) async fn discover_batch(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	seconds: i32,
-	cursor: &mut aidash_application::ports::activation::RecoveryCursor,
+	position: &mut RecoveryPosition,
 ) -> Result<aidash_application::ports::activation::DiscoveryBatch> {
 	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
-	let after = *cursor;
+	let after = *position;
 	let batch = sweep::bounded(store.pool.read_only_with(outside, &CLAIM, async |ro| {
 		let mut discovery = super::scheduling::Discovery {
 			tx: ro,
@@ -635,7 +671,8 @@ pub(super) async fn discover_batch(
 		Ok(aidash_application::activation::discover(
 			&mut discovery,
 			store.deployment.as_str(),
-			after,
+			after.cursor,
+			after.round,
 		)
 		.await?)
 	}))
@@ -644,7 +681,10 @@ pub(super) async fn discover_batch(
 		metrics::counter!("aidash_activation_discovery_false_positives_total")
 			.increment(batch.false_positives);
 	}
-	*cursor = batch.next_cursor;
+	*position = RecoveryPosition {
+		cursor: batch.next_cursor,
+		round: Some(batch.round),
+	};
 	Ok(batch)
 }
 
@@ -791,16 +831,24 @@ pub(crate) async fn recovery_pass(
 		if matches!(claimed, Ok(Some(_))) && used < batch.candidates.len() {
 			used -= 1;
 		}
-		*store.recovery_cursors.execution.lock().await =
-			resume_after(&batch.candidates, used, start, next, |candidate| {
-				(candidate.updated_at, candidate.id)
-			});
+		*store.recovery_cursors.execution.lock().await = RecoveryPosition {
+			cursor: resume_after(
+				&batch.candidates,
+				used,
+				// A new round began at the front, so the old position does
+				// not belong to it.
+				start.cursor.filter(|_| start.round == next.round),
+				next.cursor,
+				|candidate| (candidate.updated_at, candidate.id),
+			),
+			round: next.round,
+		};
 		if let Some((run, activation)) = claimed? {
 			return Ok(RecoveryPass::Claimed(run, activation));
 		}
 		unclaimable_due |= !batch.candidates.is_empty();
 		// A pass that began behind the front has not offered the front yet.
-		let untried = batch.more || start.is_some();
+		let untried = batch.more || start.cursor.is_some();
 		if batch.candidates.is_empty()
 			|| !untried
 			|| lookahead >= aidash_application::activation::DISCOVERY_LOOKAHEAD_PAGES
@@ -845,6 +893,7 @@ pub(super) async fn recover_outcome(
 				.execution
 				.lock()
 				.await
+				.cursor
 				.map(|(_, id)| id)
 				.unwrap_or_default();
 			sweep::observe("activation_recovery", subject, true);

@@ -2,7 +2,7 @@
 use super::operations::pods::{OutsideDone, context_under_lease, settle_file_context};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
-	services::{approvals, extraction, operations, sessions, skills},
+	services::{approvals, extraction, operations, sessions},
 };
 use crate::{
 	Error as NativeError, Result as NativeResult,
@@ -13,8 +13,11 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
-	capabilities::{extraction::OriginalSource as _, files::scratch_access_denied},
-	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, VerifiedFile},
+	capabilities::files::{
+		scratch_access_denied,
+		stored::{Attempt, StoredAnswer, StoredQuery},
+	},
+	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, SeatPart},
 };
 use aidash_domain::{
 	RunMetadata,
@@ -28,7 +31,6 @@ use reinhardt::query::{
 	QueryStatementBuilder as _,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use uuid::Uuid;
 pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
@@ -39,6 +41,8 @@ pub(crate) struct Scope<'a> {
 	/// What the owner of `access`'s transaction ran outside it for this call
 	/// before (ADR 0255 §4): the Task Pod it placed or the saved tree it read.
 	pub(crate) outside: Option<OutsideDone>,
+	/// The stored files it read for this call before, and for which query.
+	pub(crate) stored: Option<(String, StoredAnswer)>,
 }
 fn file_size(size: i64) -> Result<u64> {
 	u64::try_from(size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))
@@ -90,13 +94,6 @@ impl Scope<'_> {
 		}
 	}
 }
-struct Reader {
-	inner: Option<tokio::io::BufReader<aidash_application::ports::blob_store::BlobReader>>,
-	store: std::sync::Arc<dyn aidash_application::ports::blob_store::BlobStore>,
-	tenant: String,
-	digest: aidash_domain::capabilities::Digest,
-	size: u64,
-}
 /// The most one file call of this Run returns, from its pinned model's window
 /// (#1168 decision 9). A call outside a Run has no window and gets the floor.
 pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
@@ -112,91 +109,6 @@ fn missing() -> Error {
 
 pub(crate) mod reference_documents;
 
-/// A Reference Document text held for one search pass.
-struct TextReader {
-	bytes: Vec<u8>,
-	offset: usize,
-}
-
-#[async_trait]
-impl VerifiedFile for TextReader {
-	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
-		let start =
-			usize::try_from(offset).map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
-		if start > self.bytes.len() {
-			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
-		}
-		let end = self
-			.bytes
-			.len()
-			.min(start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX)));
-		Ok(self.bytes[start..end].to_vec())
-	}
-	async fn fill_buf(&mut self) -> Result<&[u8]> {
-		Ok(&self.bytes[self.offset..])
-	}
-	fn consume(&mut self, count: usize) {
-		self.offset = self.bytes.len().min(self.offset + count);
-	}
-}
-
-#[async_trait]
-impl VerifiedFile for Reader {
-	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
-		if offset > self.size {
-			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
-		}
-		let end = offset.saturating_add(limit).min(self.size);
-		if end == offset {
-			if self.size == 0
-				&& self.inner.is_none()
-				&& !self.store.exists(&self.tenant, self.digest).await?
-			{
-				return Err(Error::NotFound("file unavailable".into()));
-			}
-			return Ok(Vec::new());
-		}
-		let mut reader = self
-			.store
-			.get(&self.tenant, self.digest, Some(offset..end))
-			.await?
-			.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
-		let mut bytes = vec![];
-		reader.read_to_end(&mut bytes).await.map_err(|e| {
-			Error::upstream(
-				aidash_application::upstream::Service::BlobStore,
-				"read file",
-				e.to_string(),
-			)
-		})?;
-		if bytes.len() as u64 != end - offset {
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		Ok(bytes)
-	}
-	async fn fill_buf(&mut self) -> Result<&[u8]> {
-		if self.inner.is_none() {
-			let reader = self
-				.store
-				.get(&self.tenant, self.digest, None)
-				.await?
-				.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
-			self.inner = Some(tokio::io::BufReader::new(reader));
-		}
-		self.inner
-			.as_mut()
-			.expect("reader initialized")
-			.fill_buf()
-			.await
-			.map_err(NativeError::from)
-			.map_err(Into::into)
-	}
-	fn consume(&mut self, count: usize) {
-		if let Some(reader) = self.inner.as_mut() {
-			reader.consume(count);
-		}
-	}
-}
 #[async_trait]
 impl FileScopePort for Scope<'_> {
 	fn local_node(&self) -> &str {
@@ -346,7 +258,7 @@ impl FileScopePort for Scope<'_> {
 		source: &Material,
 		offset: u64,
 		limit: u64,
-	) -> Result<Vec<u8>> {
+	) -> Result<SeatPart> {
 		let store = self.store.ok_or_else(missing)?;
 		match source {
 			Material::Attachment {
@@ -359,30 +271,35 @@ impl FileScopePort for Scope<'_> {
 					.await?;
 				let size = file_size(row.size_bytes)?;
 				let tenant = self.access.identity.tenant.clone();
-				let mut source =
-					extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
-				if row.object_id.is_none() {
-					source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+				if row.object_id.is_some() {
+					return Ok(SeatPart::Stored {
+						tenant,
+						digest: row.sha256,
+						size,
+					});
 				}
-				let mut bytes = source.read_part(offset).await?;
-				bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-				Ok(bytes)
+				// Kept in the row before attachments were stored objects.
+				let content = row.content.ok_or(Error::Forbidden)?;
+				let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size);
+				source.legacy_content(content.clone())?;
+				let start = usize::try_from(offset)
+					.unwrap_or(usize::MAX)
+					.min(content.len());
+				let end = start
+					.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
+					.min(content.len());
+				Ok(SeatPart::Ready(content[start..end].to_vec()))
 			}
 			Material::Drive { node, path, .. } => {
 				let own = self.run.ok_or_else(missing)?;
 				let (grant, entry) =
 					crate::apps::drives::tools::seat_file(store, self.access, own, node, path)
 						.await?;
-				let end = offset
-					.saturating_add(limit)
-					.min(file_size(entry.file.size)?);
-				let mut bytes = Vec::new();
-				crate::apps::drives::transfer::open(store, &grant, &entry, Some(offset..end))
-					.await?
-					.read_to_end(&mut bytes)
-					.await
-					.map_err(NativeError::from)?;
-				Ok(bytes)
+				Ok(SeatPart::Stored {
+					tenant: grant.tenant,
+					size: file_size(entry.file.size)?,
+					digest: entry.file.digest,
+				})
 			}
 			Material::File { .. } | Material::Scratch { .. } => Err(missing()),
 		}
@@ -401,9 +318,18 @@ impl FileScopePort for Scope<'_> {
 		area: &mut Area,
 		input: Value,
 		_key: &str,
-	) -> Result<Value> {
+	) -> Result<Attempt<Value>> {
 		let store = self.store.ok_or_else(missing)?;
 		let run = self.run.ok_or_else(missing)?;
+		if let Action::Skill(name) = action {
+			return aidash_application::capabilities::skills::invoke(
+				self,
+				&run.metadata(),
+				name,
+				input,
+			)
+			.await;
+		}
 		let mut native: NativeArea = area.clone().into();
 		let result: NativeResult<Value> = async {
 			Ok(match action {
@@ -438,7 +364,7 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 				}
-				Action::Skill(name) => skills::invoke(store, self.access, run, name, input).await?,
+				Action::Skill(_) => unreachable!("answered above"),
 				Action::PodCommand {
 					kind,
 					scratch_space_id,
@@ -471,7 +397,7 @@ impl FileScopePort for Scope<'_> {
 		}
 		.await;
 		*area = native.into();
-		result.map_err(Into::into)
+		result.map(Attempt::Done).map_err(Into::into)
 	}
 	async fn output(&mut self, area: &Area, id: Uuid) -> Result<Option<(String, i64, String)>> {
 		let result: NativeResult<_> = async {
@@ -556,51 +482,19 @@ impl FileScopePort for Scope<'_> {
 			.map_err(Into::into)
 	}
 
-	async fn open(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
-		if file.scope == aidash_domain::capabilities::operations::FileScope::ReferenceDocuments {
-			let snapshot = self.binding_snapshot()?.clone();
-			let bytes = reference_documents::text(self.access, &snapshot, file).await?;
-			return Ok(Box::new(TextReader { bytes, offset: 0 }));
-		}
-		let row: FileEntry = file.clone().into();
-		let file = self
-			.store
-			.ok_or_else(missing)?
-			.capabilities
-			.verified(self.access, &row)
-			.await?;
-		let store = self
-			.store
-			.ok_or_else(missing)?
-			.capabilities
-			.blob_store()
-			.await?;
-		let digest = row
-			.digest
-			.parse()
-			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		Ok(Box::new(Reader {
-			inner: Some(tokio::io::BufReader::new(file)),
-			store,
-			tenant: self.access.identity.tenant.clone(),
-			digest,
-			size: row.size,
-		}))
+	async fn reference_document_text(&mut self, file: &MountedFile) -> Result<Vec<u8>> {
+		let snapshot = self.binding_snapshot()?.clone();
+		reference_documents::text(self.access, &snapshot, file)
+			.await
+			.map_err(Into::into)
 	}
-	async fn open_ranges(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
-		let row: FileEntry = file.clone().into();
-		let runtime = &self.store.ok_or_else(missing)?.capabilities;
-		runtime.validate_object(self.access, &row).await?;
-		Ok(Box::new(Reader {
-			inner: None,
-			store: runtime.blob_store().await?,
-			tenant: self.access.identity.tenant.clone(),
-			digest: row
-				.digest
-				.parse()
-				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
-			size: row.size,
-		}))
+
+	fn stored(&mut self, query: &StoredQuery) -> Result<Option<StoredAnswer>> {
+		Ok(self
+			.stored
+			.take()
+			.filter(|(key, _)| *key == query.key())
+			.map(|(_, answer)| answer))
 	}
 	async fn attachment_page(
 		&mut self,
@@ -633,7 +527,7 @@ impl FileScopePort for Scope<'_> {
 		let size = u64::try_from(row.size_bytes)
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		let tenant = self.access.identity.tenant.clone();
-		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
+		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size);
 		if row.object_id.is_none() {
 			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
 		}
@@ -675,7 +569,7 @@ impl FileScopePort for Scope<'_> {
 			.validate_object(self.access, &row)
 			.await?;
 		let tenant = self.access.identity.tenant.clone();
-		let source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
+		let source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size);
 		self.page(source, page).await
 	}
 	async fn render_reference_document_page(
@@ -693,8 +587,7 @@ impl FileScopePort for Scope<'_> {
 		let snapshot = self.binding_snapshot()?.clone();
 		let original = reference_documents::original(self.access, &snapshot, file).await?;
 		let tenant = self.access.identity.tenant.clone();
-		let source =
-			extraction::BlobSource::new(store, &tenant, &original.digest, original.size).await?;
+		let source = extraction::BlobSource::new(store, &tenant, &original.digest, original.size);
 		Ok(self
 			.page(source, page)
 			.await?

@@ -1043,6 +1043,7 @@ mod tests {
 						("reader".into(), binding.clone()),
 						("collector".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				})),
 				"apply".into(),
 			)

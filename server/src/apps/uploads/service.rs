@@ -10,17 +10,21 @@
 //! otherwise answers `UPLOAD_ASSEMBLING`. A consumer takes the assembled
 //! upload by naming it, under its own authority.
 use super::repository::{self as db, PARTS, Row, UPLOADS, col};
-use crate::apps::execution::repositories::capability_objects::{
-	self,
-	transfer::{self, Reservation, Stored},
+use crate::apps::execution::repositories::{
+	capability_objects::{
+		self,
+		transfer::{self, Reservation, Stored},
+	},
+	stored_files::StoredBlob,
 };
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
-	capabilities::multipart::{self, AppendRefusal, Metadata, SNIFF_BYTES, Span},
+	OutsideTx,
+	capabilities::multipart::{self, AppendRefusal, Metadata, Span},
 	ports::{
-		blob_store::{BlobStore, FencedBlobs as _, StorageGeneration},
-		uploads::UploadedFile,
+		blob_store::{FencedBlobs as _, StorageGeneration},
+		uploads::{UploadBytes, UploadedFile},
 	},
 };
 use chrono::{DateTime, Duration, Utc};
@@ -28,12 +32,12 @@ use reinhardt::query::{Expr, ExprTrait};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 /// The bytes copied at once while assembling. It bounds assembly memory,
 /// whatever the size of the file.
-const COPY_BYTES: usize = 1024 * 1024;
+const COPY_BYTES: u64 = 1024 * 1024;
 
 /// What the protocol reports about an upload.
 #[derive(Clone, Debug)]
@@ -258,7 +262,7 @@ impl PartPlan {
 		let started = Instant::now();
 		let stored = self
 			.hold
-			.put(Box::pin(std::io::Cursor::new(self.body.clone())))
+			.put_held(Box::pin(std::io::Cursor::new(self.body.clone())))
 			.await?;
 		Ok((stored, started.elapsed()))
 	}
@@ -327,55 +331,48 @@ pub(crate) async fn terminate(access: &mut Access, id: Uuid) -> Result<()> {
 }
 
 struct PartCopy<'a> {
-	blobs: &'a dyn BlobStore,
-	tenant: &'a str,
+	store: &'a Store,
+	outside: &'a mut OutsideTx,
 	file: &'a mut tokio::fs::File,
 	hash: Sha256,
 	remaining: u64,
 }
 
+/// One stored part and the digest its bytes must have.
+struct StoredPart {
+	blob: StoredBlob,
+	digest: String,
+}
+
 #[async_trait::async_trait]
 impl multipart::Assembly for PartCopy<'_> {
-	type Part = String;
+	type Part = StoredPart;
 
-	async fn copy(&mut self, digest: String) -> aidash_application::Result<u64> {
+	async fn copy(&mut self, mut part: StoredPart) -> aidash_application::Result<u64> {
 		let unavailable = || aidash_application::Error::Conflict("UPLOAD_PART_UNAVAILABLE".into());
-		let digest: aidash_domain::capabilities::Digest =
-			digest.parse().map_err(|_| unavailable())?;
+		let size = part.blob.size();
 		let mut part_hash = Sha256::new();
-		let mut reader = self
-			.blobs
-			.get(self.tenant, digest, None)
-			.await?
-			.ok_or_else(unavailable)?;
-		let mut buffer = vec![0; COPY_BYTES];
 		let mut copied = 0_u64;
-		loop {
-			let read = reader.read(&mut buffer).await.map_err(|error| {
-				aidash_application::Error::upstream(
-					aidash_application::upstream::Service::BlobStore,
-					"read part",
-					error.to_string(),
-				)
-			})?;
-			if read == 0 {
-				if part_hash.finalize().as_slice() != digest.as_bytes() {
-					return Err(unavailable());
-				}
-				return Ok(copied);
-			}
-			part_hash.update(&buffer[..read]);
+		while copied < size {
+			let bytes = part
+				.blob
+				.read_from(self.store, self.outside, copied, COPY_BYTES)
+				.await?
+				.filter(|bytes| !bytes.is_empty())
+				.ok_or_else(unavailable)?;
+			part_hash.update(&bytes);
 			self.remaining = self
 				.remaining
-				.checked_sub(read as u64)
+				.checked_sub(bytes.len() as u64)
 				.ok_or_else(unavailable)?;
-			self.file
-				.write_all(&buffer[..read])
-				.await
-				.map_err(Error::from)?;
-			self.hash.update(&buffer[..read]);
-			copied += read as u64;
+			self.file.write_all(&bytes).await.map_err(Error::from)?;
+			self.hash.update(&bytes);
+			copied += bytes.len() as u64;
 		}
+		if format!("{:x}", part_hash.finalize()) != part.digest {
+			return Err(unavailable());
+		}
+		Ok(copied)
 	}
 }
 
@@ -610,7 +607,9 @@ async fn assemble_once(
 		};
 
 	let started = Instant::now();
-	let spool = hold.during(copy_parts(store, tenant, &row, &parts)).await?;
+	let spool = hold
+		.during(copy_parts(store, outside, tenant, &row, &parts))
+		.await?;
 	let copy = started.elapsed();
 	let (stored, transport) = if let Some(mut file) = spool {
 		let sha256 = row.sha256.clone();
@@ -623,7 +622,7 @@ async fn assemble_once(
 			.during(async {
 				file.sync_all().await?;
 				file.rewind().await?;
-				hold.put(Box::pin(file)).await
+				hold.put(outside, Box::pin(file)).await
 			})
 			.await?;
 		(Some(stored), started.elapsed())
@@ -691,15 +690,15 @@ async fn assemble_once(
 
 async fn copy_parts(
 	store: &Store,
+	outside: &mut OutsideTx,
 	tenant: &str,
 	row: &Row,
 	parts: &[db::Part],
 ) -> Result<Option<tokio::fs::File>> {
-	let blobs = store.capabilities.blob_store().await?;
 	let mut file = store.capabilities.upload_spool().await?;
 	let mut copy = PartCopy {
-		blobs: blobs.as_ref(),
-		tenant,
+		store,
+		outside,
 		file: &mut file,
 		hash: Sha256::new(),
 		remaining: row.length as u64,
@@ -714,7 +713,10 @@ async fn copy_parts(
 						offset: part.offset as u64,
 						size: part.size as u64,
 					},
-					part.digest.clone(),
+					StoredPart {
+						blob: StoredBlob::new(tenant, &part.digest, part.size as u64),
+						digest: part.digest.clone(),
+					},
 				)
 			})
 			.collect(),
@@ -806,9 +808,9 @@ pub(crate) fn resume(store: &Store, tenant: String, id: Uuid) {
 	}
 }
 
-/// The person's assembled upload, locked until the caller's transaction ends,
-/// as a consumer takes it.
-pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Result<UploadedFile> {
+/// The person's assembled upload metadata, locked until the caller's
+/// transaction ends, without reading BlobStore bytes.
+pub(crate) async fn uploaded(access: &mut Access, id: Uuid) -> Result<UploadedFile> {
 	let row = load(access, id).await?;
 	let claim = row
 		.claim
@@ -824,7 +826,6 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 			media_type: row.media_type,
 			size: row.length as u64,
 			digest: String::new(),
-			prefix: Vec::new(),
 			claim,
 		});
 	}
@@ -835,34 +836,46 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 			Error::Conflict("UPLOAD_INCOMPLETE".into())
 		});
 	};
-	let length = row.length as u64;
-	let end = length.min(SNIFF_BYTES as u64);
-	let mut prefix = Vec::new();
-	if end > 0 {
-		let reader = store
-			.capabilities
-			.blob_store()
-			.await?
-			.get(
-				&access.identity.tenant,
-				digest
-					.parse()
-					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
-				Some(0..end),
-			)
-			.await?
-			.ok_or_else(unavailable)?;
-		reader.take(end).read_to_end(&mut prefix).await?;
-	}
 	Ok(UploadedFile {
 		id: row.id,
 		filename: row.filename,
 		media_type: row.media_type,
-		size: length,
+		size: row.length as u64,
 		digest,
-		prefix,
 		claim,
 	})
+}
+
+/// A finished upload's bytes, read between the transactions that take it.
+pub(crate) struct Bytes<'a> {
+	store: &'a Store,
+	outside: &'a mut OutsideTx,
+	blob: StoredBlob,
+}
+
+impl<'a> Bytes<'a> {
+	pub(crate) fn new(
+		store: &'a Store,
+		outside: &'a mut OutsideTx,
+		tenant: &str,
+		file: &UploadedFile,
+	) -> Self {
+		Self {
+			store,
+			outside,
+			blob: StoredBlob::new(tenant, &file.digest, file.size),
+		}
+	}
+}
+
+#[async_trait::async_trait]
+impl UploadBytes for Bytes<'_> {
+	async fn read(&mut self, offset: u64, limit: u64) -> aidash_application::Result<Vec<u8>> {
+		self.blob
+			.read_from(self.store, self.outside, offset, limit)
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("upload unavailable".into()))
+	}
 }
 
 /// Re-lock the same unexpired upload for publication after private PNG

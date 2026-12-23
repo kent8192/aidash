@@ -11,6 +11,8 @@ use aidash_runner_protocol::{
 	control::*,
 	task::{AllocationHealth, CapacityMetrics},
 };
+use anyhow::Context;
+use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -22,6 +24,36 @@ use std::{
 	time::Duration,
 };
 use uuid::Uuid;
+
+/// Keeps a Pod readable until the evidence of its time is saved.
+const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
+/// How long a Pod may take to end once its writer is known to be stopped. The
+/// monitor saves a later receipt.
+const STOPPED_WAIT: Duration = Duration::from_secs(10);
+const DELETE_WAIT: Duration = Duration::from_secs(70);
+
+/// Whom the time of an isolated Pod is charged to.
+pub(crate) struct Origin {
+	pub tenant: String,
+	/// Identifies the request that the Pod runs.
+	pub digest: String,
+}
+impl Origin {
+	/// Write it on the Pod, where a Runner that restarts right after the creation
+	/// still finds it.
+	pub(crate) fn mark(self, operation: Uuid, pod: &mut Pod) {
+		pod.metadata.annotations.get_or_insert_default().extend([
+			("aidash/area".into(), operation.to_string()),
+			("aidash/epoch".into(), "1".into()),
+			("aidash/tenant".into(), self.tenant),
+			("aidash/digest".into(), self.digest),
+		]);
+		pod.metadata
+			.finalizers
+			.get_or_insert_default()
+			.push(RECEIPT_FINALIZER.into());
+	}
+}
 
 pub(crate) struct Index {
 	_owner: File,
@@ -487,6 +519,7 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 	let entries = |v: &Value| v.as_array().map(Vec::len).unwrap_or_default();
 	let mut containers = Vec::new();
 	let mut last = None;
+	let over = over(pod);
 	for (spec, group) in [
 		("initContainers", "initContainerStatuses"),
 		("containers", "containerStatuses"),
@@ -499,6 +532,10 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 		for c in expected.as_array().into_iter().flatten() {
 			let name = c["name"].as_str()?;
 			let s = statuses.as_array()?.iter().find(|s| s["name"] == name)?;
+			// The kubelet ended the Pod before this container started.
+			if over && never_started(s) {
+				continue;
+			}
 			if s["restartCount"] != 0 {
 				return None;
 			}
@@ -528,6 +565,50 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 	}
 	r["digest"] = json!(allocation_digest(&r));
 	Some(r)
+}
+
+/// Whether the kubelet ended this Pod, so that no container can start any more.
+fn over(pod: &Value) -> bool {
+	matches!(
+		pod["status"]["phase"].as_str(),
+		Some("Failed" | "Succeeded")
+	)
+}
+
+/// Whether the status proves that this container never started. The kubelet
+/// also reports `ContainerStatusUnknown` for one that ran and that it lost.
+fn never_started(container: &Value) -> bool {
+	let absent = |field: &str| container["state"][field].is_null();
+	container["containerID"].as_str().is_none_or(str::is_empty)
+		&& container["restartCount"] == 0
+		&& container["started"] != true
+		&& container["lastState"]["terminated"].is_null()
+		&& absent("running")
+		&& container["state"]["terminated"]["reason"] != "ContainerStatusUnknown"
+}
+
+/// Whether Kubernetes gave up this Pod because its Node is gone. Nothing runs
+/// there any more, and nothing will report when its containers ended.
+pub(crate) fn node_lost(pod: &Value) -> bool {
+	pod["status"]["conditions"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.any(|c| {
+			c["type"] == "DisruptionTarget"
+				&& c["status"] == "True"
+				&& c["reason"] == "DeletionByPodGC"
+		})
+}
+
+/// Whether no container of a Pod that is being deleted ever started, or can still
+/// start: the scheduler skips the Pod, or its kubelet has ended it.
+fn never_ran(pod: &Value) -> bool {
+	let started = ["initContainerStatuses", "containerStatuses"]
+		.into_iter()
+		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
+		.any(|c| !never_started(c));
+	!started && (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty) || over(pod))
 }
 
 fn quarantine(v: &mut Value, reason: &str) {
@@ -564,6 +645,121 @@ impl Controller {
 		}
 	}
 
+	/// Record whose time an isolated Pod takes. `None` when nobody is charged.
+	pub(crate) async fn register_allocation(&self, pod: &Pod) -> anyhow::Result<Option<Uuid>> {
+		let meta = &pod.metadata;
+		if !meta
+			.finalizers
+			.iter()
+			.flatten()
+			.any(|held| held == RECEIPT_FINALIZER)
+		{
+			return Ok(None);
+		}
+		let id = identity(&json!(meta.uid))?;
+		let name = meta.name.as_deref().context("missing Pod name")?;
+		let noted = |key: &str| {
+			meta.annotations
+				.as_ref()
+				.and_then(|notes| notes.get(key))
+				.context("missing allocation origin")
+		};
+		let _lock = self.allocation_lock.lock().await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
+		confirm(&self.root, instance)?;
+		let path = self.allocation_path(id);
+		if !path.try_exists()? {
+			let record = json!({
+				"allocation_id": id,
+				"runner_instance": instance,
+				"pod_name": name,
+				"operation_id": name.strip_prefix("operation-"),
+				"tenant": noted("aidash/tenant")?,
+				"area_id": noted("aidash/area")?,
+				"epoch": noted("aidash/epoch")?.parse::<u64>()?,
+				"wire_digest": noted("aidash/digest")?,
+				"resource_version": meta.resource_version,
+				"finalizers": meta.finalizers,
+			});
+			save(&path, &record)?;
+		}
+		Ok(Some(id))
+	}
+
+	/// Whether the stop of a Pod's writer was proved before.
+	pub(crate) fn stop_recorded_for(&self, uid: &str) -> bool {
+		identity(&json!(uid))
+			.and_then(|id| read(&self.allocation_path(id)))
+			.is_ok_and(|record| record["writer_stopped"] == true)
+	}
+
+	/// Delete an isolated Pod. A Pod whose time is charged first gives its
+	/// receipt, so this also works before the monitor runs. `stopped` says that
+	/// its writer has proved to be stopped; the end of the Pod then only matters
+	/// for the receipt, which may come later.
+	pub(crate) async fn dispose(&self, pod: &Pod, stopped: bool) -> anyhow::Result<()> {
+		let name = pod.metadata.name.as_deref().context("missing Pod name")?;
+		let uid = pod.metadata.uid.as_deref().context("missing Pod UID")?;
+		let Some(id) = self.register_allocation(pod).await? else {
+			return self.kube.delete(name, uid, DELETE_WAIT).await;
+		};
+		{
+			let _lock = self.allocation_lock.lock().await;
+			let path = self.allocation_path(id);
+			let mut record = read(&path)?;
+			record["cleanup_ready"] = json!(true);
+			record["stop_requested"] = json!(true);
+			record["writer_stopped"] = json!(stopped || record["writer_stopped"] == true);
+			save(&path, &record)?;
+		}
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
+		let wait = if stopped { STOPPED_WAIT } else { DELETE_WAIT };
+		let deadline = tokio::time::Instant::now() + wait;
+		// The finalizer keeps the Pod, so this times out after the request was accepted.
+		let mut asked = self.kube.delete(name, uid, Duration::from_secs(1)).await;
+		loop {
+			let held = self
+				.kube
+				.get(name)
+				.await?
+				.filter(|held| held.metadata.uid.as_deref() == Some(uid));
+			if let Some(held) = &held
+				&& held.metadata.deletion_timestamp.is_none()
+			{
+				// Only a request without an answer is worth another try here.
+				if let Err(error) = &asked
+					&& !error.is::<tokio::time::error::Elapsed>()
+				{
+					return asked;
+				}
+				anyhow::ensure!(
+					tokio::time::Instant::now() < deadline,
+					"Kubernetes did not accept the Pod deletion"
+				);
+				asked = self.kube.delete(name, uid, Duration::from_secs(5)).await;
+				tokio::time::sleep(Duration::from_millis(250)).await;
+				continue;
+			}
+			if let Err(error) = self.observe_provider(id, instance).await {
+				tracing::warn!(%id, %error, "allocation provider unavailable");
+			}
+			if held.is_none() {
+				return Ok(());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				anyhow::ensure!(stopped, "the Pod has not ended");
+				return Ok(());
+			}
+			tokio::time::sleep(Duration::from_millis(250)).await;
+		}
+	}
+
 	async fn observe_provider(&self, id: Uuid, instance: Uuid) -> anyhow::Result<()> {
 		let path = self.allocation_path(id);
 		let previous = read(&path)?;
@@ -591,7 +787,7 @@ impl Controller {
 				.saturating_add(1)
 		);
 		if identity(&metadata["uid"]).ok() != Some(id) {
-			if v["receipt"].is_null() {
+			if v["receipt"].is_null() && v["unused"] != true {
 				v["pending_reason"] = json!("allocation provider identity/evidence lost");
 				v["evidence_lost"] = json!(true);
 			} else {
@@ -617,6 +813,7 @@ impl Controller {
 		if instant(start).is_some() {
 			v["started_at"] = start.clone();
 		}
+		let draining = !metadata["deletionTimestamp"].is_null();
 		let observed = provider_receipt(&v, &pod);
 		if !v["receipt"].is_null() && observed.as_ref() != Some(&v["receipt"]) {
 			quarantine(
@@ -630,24 +827,31 @@ impl Controller {
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");
-		} else if v["stop_requested"] == true
-			|| matches!(
-				pod["status"]["phase"].as_str(),
-				Some("Failed" | "Succeeded")
-			) {
+		} else if v["receipt"].is_null() && draining && never_ran(&pod) {
+			// Nothing ran, so there is nothing to charge and no receipt to deliver.
+			v["unused"] = json!(true);
+			v["acknowledged"] = json!(true);
+			v.as_object_mut()
+				.ok_or_else(invalid)?
+				.remove("pending_reason");
+		} else if draining && (node_lost(&pod) || over(&pod)) {
+			// The Pod's status is final, so waiting longer brings no evidence.
+			v["evidence_lost"] = json!(true);
+			v["pending_reason"] = json!("the Pod ended without the times of its containers");
+		} else if v["stop_requested"] == true || over(&pod) {
 			v["pending_reason"] = json!("provider start/stop evidence unavailable");
 		}
-		let draining = !metadata["deletionTimestamp"].is_null();
+		let lost = v["evidence_lost"] == true;
 		let cleanup = v["cleanup_ready"] == true
 			&& (v["idle_cleanup_ready"] != true
 				|| draining || v["stop_requested"] == true
 				|| !v["receipt"].is_null());
-		if cleanup {
+		if cleanup || lost {
 			v["stop_requested"] = json!(true);
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup {
+		if !cleanup && !lost {
 			return Ok(());
 		}
 		if !draining {
@@ -655,12 +859,12 @@ impl Controller {
 			self.kube
 				.delete(name, &id.to_string(), Duration::from_secs(2))
 				.await?;
-		} else if !v["receipt"].is_null() {
+		} else if lost || !v["receipt"].is_null() || v["unused"] == true {
 			let mut finalizers = metadata["finalizers"]
 				.as_array()
 				.cloned()
 				.unwrap_or_default();
-			finalizers.retain(|s| s != "aidash.dev/allocation-receipt");
+			finalizers.retain(|s| s != RECEIPT_FINALIZER);
 			let revision = metadata["resourceVersion"].as_str().ok_or_else(invalid)?;
 			self.kube
 				.patch(
@@ -680,6 +884,44 @@ impl Controller {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A container the kubelet never started leaves no evidence, and the one
+	/// that ran is still charged.
+	#[test]
+	fn a_receipt_covers_the_containers_that_ran() {
+		let status = |name: &str, id: &str, finished: Value| {
+			json!({"name": name, "containerID": id, "restartCount": 0,
+				"state": {"terminated": {"exitCode": 137, "finishedAt": finished}}})
+		};
+		let pod = |phase: &str| {
+			json!({
+				"spec": {"nodeName": "test", "containers": [{"name": "execution"}, {"name": "stage"}]},
+				"status": {
+					"phase": phase,
+					"startTime": "2026-12-01T00:00:00Z",
+					"containerStatuses": [
+						status("execution", "", Value::Null),
+						status("stage", "containerd://a", json!("2026-12-01T00:00:07Z")),
+					]
+				}
+			})
+		};
+		let receipt = provider_receipt(&json!({}), &pod("Failed")).unwrap();
+		assert_eq!(receipt["ended_at"], "2026-12-01T00:00:07Z");
+		assert_eq!(
+			receipt["evidence"]["containers"].as_array().unwrap().len(),
+			1
+		);
+		assert!(!never_ran(&pod("Failed")));
+		// The kubelet lost track of the other container, so its time is unknown.
+		let mut unknown = pod("Failed");
+		unknown["status"]["containerStatuses"][0]["state"]["terminated"]["reason"] =
+			json!("ContainerStatusUnknown");
+		assert!(provider_receipt(&json!({}), &unknown).is_none());
+		// The other container may still start.
+		assert!(provider_receipt(&json!({}), &pod("Running")).is_none());
+	}
+
 	#[test]
 	fn identity_and_activity_survive_restart() -> io::Result<()> {
 		let dir = tempfile::tempdir()?;

@@ -13,7 +13,8 @@ use aidash_application::{
 	},
 };
 use aidash_domain::{
-	RawRun, RunInspection, RunMetadata, invocation::InvocationSummary, policy::Resource,
+	RawRun, RunInspection, RunMetadata, context::lifecycle::JournalState,
+	invocation::InvocationSummary, policy::Resource,
 };
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
@@ -361,6 +362,14 @@ impl RunDetailsScope for Scope<'_> {
 	}
 	async fn memory_notice_received(&mut self, id: Uuid) -> Result<bool> {
 		crate::apps::execution::repositories::context_journal::has_memory_notice(
+			&mut **self.access_mut().tx,
+			id,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn journal_state(&mut self, id: Uuid) -> Result<Option<JournalState>> {
+		crate::apps::execution::repositories::context_journal::removed_state(
 			&mut **self.access_mut().tx,
 			id,
 		)

@@ -35,6 +35,7 @@ async fn identity_restore_accepts_host_clock_precision_at_the_orm_boundary(
 		.display_observed_at(None)
 		.display_erased_at(None)
 		.display_erased_by(None)
+		.time_zone(None)
 		.finish();
 	DashboardIdentity::objects()
 		.create_with_conn(&mut connection, &identity)
@@ -74,6 +75,7 @@ async fn display_retention_finds_only_a_live_session_with_its_own_idle_limit(
 		.display_observed_at(None)
 		.display_erased_at(None)
 		.display_erased_by(None)
+		.time_zone(None)
 		.finish();
 	DashboardIdentity::objects()
 		.create_with_conn(&mut connection, &identity)

@@ -485,7 +485,7 @@ fn is_declared_seat(state: &Saved, queue_name: &str, item_id: &str, who: &str) -
 		.queues
 		.get(queue_name)
 		.and_then(|q| q.executions.get(item_id))
-		.and_then(|exec| exec.document.as_ref())
+		.and_then(ItemExecution::pinned_document)
 		.unwrap_or(&state.document);
 	doc.participants.iter().any(|p| p.id() == who)
 }
@@ -2571,7 +2571,7 @@ pub(super) async fn legacy_recovery_cards(
 
 #[cfg(test)]
 mod tests {
-	use super::super::{WorkQueueRuntime, settled};
+	use super::super::{WorkQueueRuntime, fixtures, settled};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use aidash_domain::{
@@ -2612,7 +2612,7 @@ mod tests {
 	}
 
 	fn sample_exec_with_pending(recipient: &str) -> ItemExecution {
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["worker".to_owned()]));
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["worker".to_owned()]));
 		exec.phase = ItemPhase::Completed;
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some(recipient.to_owned()),
@@ -2655,17 +2655,7 @@ mod tests {
 		if let Participant::Agent { model, .. } = &mut changed_model.participants[2] {
 			*model = Some("different-model".into());
 		}
-		// The same check protects legacy Items and the Conductor's preview.
-		saved
-			.runtime
-			.queues
-			.get_mut("pages")
-			.unwrap()
-			.executions
-			.get_mut("p1")
-			.unwrap()
-			.document = None;
-		super::super::restore_pinned_documents(&mut saved);
+		// The same check protects the Conductor's preview.
 		for changed in [&removed, &other, &changed_model] {
 			let preview =
 				super::super::super::migration::preview(Some(&saved), &json!({}), changed, vec![]);
@@ -2712,9 +2702,9 @@ mod tests {
 		doc.threads[1]
 			.ask
 			.push(["worker".into(), "collector".into()]);
-		let mut item = ItemExecution::new("p1", 1, BTreeSet::from(["worker".into()]));
+		let mut item = ItemExecution::new("p1", BTreeSet::from(["worker".into()]));
 		item.phase = ItemPhase::Running;
-		item.document = Some(doc.clone());
+		fixtures::start(&mut item, fixtures::pin(&doc));
 		item.open_requests.push(OpenRequest {
 			request_id: "page-one".into(),
 			asker: "worker".into(),
@@ -3220,9 +3210,9 @@ mod tests {
 		q_rt.state.bind_child_task(item_id, child_task, None);
 		q_rt.state.record_success(item_id, None, None);
 		let delivery_id = Uuid::new_v4();
-		let mut exec = ItemExecution::new(item_id, 1, BTreeSet::from([member.into()]));
+		let mut exec = ItemExecution::new(item_id, BTreeSet::from([member.into()]));
 		exec.phase = ItemPhase::Completed;
-		exec.document = Some(doc);
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.push_event("complete", None, None, None, None, None, None);
 		exec.deliveries
 			.insert(delivery_id, Delivery::new(recipient.into(), None));
@@ -5611,7 +5601,6 @@ mod tests {
 			let q = saved.runtime.queues.get_mut("pages").unwrap();
 			assert_eq!(q.state.items["p2"].attempts, 1);
 			let p2_exec = q.executions.get_mut("p2").unwrap();
-			p2_exec.document = None;
 			p2_exec.push_event(
 				"deliver",
 				None,

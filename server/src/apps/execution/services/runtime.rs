@@ -158,11 +158,19 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
-		let activation = crate::bootstrap::activation_driver(
-			self.federation.clone(),
-			crate::activation::Settings::from_env()?,
-			true,
-		);
+		self.run_worker_with_settings(crate::activation::Settings::from_env()?, stopping)
+			.await
+	}
+
+	/// Run the activation publisher, terminal delivery, and one worker slot with
+	/// explicit activation settings instead of the environment's.
+	pub async fn run_worker_with_settings(
+		&self,
+		settings: crate::activation::Settings,
+		stopping: tokio::sync::watch::Receiver<bool>,
+	) -> Result<()> {
+		let activation =
+			crate::bootstrap::activation_driver(self.federation.clone(), settings, true);
 		crate::database::run_owner(crate::database::run_root(async move |outside| {
 			aidash_harness::execution::run_worker(
 				outside,

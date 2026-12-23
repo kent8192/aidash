@@ -217,31 +217,45 @@ async fn credential_list_paginates_authorized_rows_beyond_the_first_page(
 		supplied_keys: false,
 	});
 	// Seed metadata in chronological order: the first 200 records are denied.
-	let mut scope = service.repository.begin("alpha").await.unwrap();
 	let created_at = chrono::Utc::now();
+	let aidash_application::provider_credentials::ClaimOutcome::Acquired(claim) =
+		service.repository.acquire_claim("alpha", 60).await.unwrap()
+	else {
+		panic!("claim should be acquired");
+	};
 	for (index, id) in ids.iter().enumerate() {
-		scope
-			.insert(&ProviderCredential {
-				id: *id,
-				tenant: "alpha".into(),
-				provider: Provider::Openrouter,
-				base_url: Provider::Openrouter.base_url().into(),
-				secret_resource: format!("fake/{id}"),
-				pinned_version: Some(format!("fake/{id}/versions/1")),
-				fingerprint: "0123456789abcdef".into(),
-				last4: "test".into(),
-				key_digest: None,
-				key_origin: Default::default(),
-				state: State::Active,
-				created_at: created_at + chrono::Duration::milliseconds(index as i64),
-				rotated_at: None,
-				revoked_at: None,
-				revision: 1,
-			})
+		service
+			.repository
+			.insert_fenced(
+				"alpha",
+				claim,
+				ids.len(),
+				&ProviderCredential {
+					id: *id,
+					tenant: "alpha".into(),
+					provider: Provider::Openrouter,
+					base_url: Provider::Openrouter.base_url().into(),
+					secret_resource: format!("fake/{id}"),
+					pinned_version: Some(format!("fake/{id}/versions/1")),
+					fingerprint: "0123456789abcdef".into(),
+					last4: "test".into(),
+					key_digest: None,
+					key_origin: Default::default(),
+					state: State::Active,
+					created_at: created_at + chrono::Duration::milliseconds(index as i64),
+					rotated_at: None,
+					revoked_at: None,
+					revision: 1,
+				},
+			)
 			.await
 			.unwrap();
 	}
-	scope.commit().await.unwrap();
+	service
+		.repository
+		.release_claim("alpha", claim)
+		.await
+		.unwrap();
 	f.runtime.store.provider_credentials = Some(service);
 	f.context.set_singleton(f.runtime.clone());
 	let token = endpoint_fixtures::issued_credential(&f.runtime.store, "alpha", "alice").await;
@@ -444,9 +458,7 @@ async fn pasted_keys_follow_live_policy_and_record_their_origin(
 		.await
 		.unwrap();
 	assert_eq!(refused.status_code(), 403, "{}", refused.text());
-	let mut empty = service.repository.begin("beta").await.unwrap();
-	assert_eq!(empty.count().await.unwrap(), 0);
-	empty.commit().await.unwrap();
+	assert_eq!(service.repository.count("beta").await.unwrap(), 0);
 	// Neither may a Deployment Administrator paste into a Tenant (ADR 0102).
 	assert_eq!(
 		f.deployment_administrator
@@ -524,9 +536,7 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 		runtime: f.runtime.clone(),
 	};
 	let canary = "canary-provider-key-do-not-persist-a7f91234";
-	let mut empty = service.repository.begin("alpha").await.unwrap();
-	assert_eq!(empty.count().await.unwrap(), 0);
-	empty.commit().await.unwrap();
+	assert_eq!(service.repository.count("alpha").await.unwrap(), 0);
 	let alpha_token =
 		endpoint_fixtures::issued_credential(&f.runtime.store, "alpha", "alice").await;
 	// Completing an authorization is the Tenant Subject's act, never an Administrator's.
@@ -618,9 +628,7 @@ async fn lifecycle_api_uses_live_tenant_policy_and_never_persists_or_returns_key
 		.unwrap();
 	assert_eq!(pasted.status_code(), 409, "{}", pasted.text());
 	assert!(!pasted.text().contains(canary));
-	let mut unchanged = service.repository.begin("alpha").await.unwrap();
-	assert_eq!(unchanged.count().await.unwrap(), 1);
-	unchanged.commit().await.unwrap();
+	assert_eq!(service.repository.count("alpha").await.unwrap(), 1);
 	let disclosed = assert_json(
 		alpha_subject
 			.get(&format!("/api/tenants/alpha/provider-credentials/{id}"))
@@ -1840,10 +1848,8 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	))
 	.await
 	.unwrap();
-	let mut metadata = service.repository.begin("beta").await.unwrap();
-	let current = metadata.get(b.id).await.unwrap();
+	let current = service.repository.get("beta", b.id).await.unwrap();
 	let current_pin = current.require_active().unwrap().to_owned();
-	metadata.commit().await.unwrap();
 	{
 		let captured = mints.lock().unwrap();
 		assert_eq!(captured.len(), 2);
@@ -3193,9 +3199,16 @@ async fn recovery_loss_case(case: &ManageCase, f: EndpointFixture, partial: bool
 			.await
 			.unwrap()
 			.provider_credential;
-		let mut scope = known_service.repository.begin("gamma").await.unwrap();
-		unaffected = Some(serde_json::to_value(scope.get(gamma.id).await.unwrap()).unwrap());
-		scope.commit().await.unwrap();
+		unaffected = Some(
+			serde_json::to_value(
+				known_service
+					.repository
+					.get("gamma", gamma.id)
+					.await
+					.unwrap(),
+			)
+			.unwrap(),
+		);
 		let mut tx = f.database.begin_fixture().await;
 		known_before = Version::objects()
 			.all()
@@ -3297,14 +3310,12 @@ async fn recovery_loss_case(case: &ManageCase, f: EndpointFixture, partial: bool
 		}
 	}
 	for (tenant, id) in expected_revocations {
-		let mut scope = old_service.repository.begin(&tenant).await.unwrap();
-		let row = scope.get(id).await.unwrap();
+		let row = old_service.repository.get(&tenant, id).await.unwrap();
 		assert_eq!(row.state, State::Revoked);
 		assert_eq!(
 			row.revision,
 			if tenant == "alpha" && partial { 5 } else { 3 }
 		);
-		scope.commit().await.unwrap();
 	}
 	let mut tx = f.database.begin_fixture().await;
 	let remaining = Version::objects()
@@ -3367,18 +3378,20 @@ async fn recovery_loss_case(case: &ManageCase, f: EndpointFixture, partial: bool
 		before["credential_store_resources"]
 	);
 	if let Some(before) = unaffected {
-		let mut scope = old_service.repository.begin("gamma").await.unwrap();
 		assert_eq!(
 			serde_json::to_value(
-				scope
-					.get(serde_json::from_value(before["id"].clone()).unwrap())
+				old_service
+					.repository
+					.get(
+						"gamma",
+						serde_json::from_value(before["id"].clone()).unwrap(),
+					)
 					.await
 					.unwrap()
 			)
 			.unwrap(),
 			before
 		);
-		scope.commit().await.unwrap();
 	}
 	// Recovery never registers the replacement; ordinary startup now can.
 	let recovered = postgres_store(&f, &current, vec![]).await;
@@ -3572,7 +3585,11 @@ async fn native_cleanup_inventory_is_bounded_ordered_and_includes_revocations(
 	};
 	let mut expected = Vec::new();
 	for tenant in ["alpha", "beta"] {
-		let mut scope = repository.begin(tenant).await.unwrap();
+		let aidash_application::provider_credentials::ClaimOutcome::Acquired(claim) =
+			repository.acquire_claim(tenant, 60).await.unwrap()
+		else {
+			panic!("claim should be acquired");
+		};
 		for ordinal in 0..18 {
 			let id = Uuid::now_v7();
 			let state = [
@@ -3585,38 +3602,43 @@ async fn native_cleanup_inventory_is_bounded_ordered_and_includes_revocations(
 			if state != State::Deleted || cleanup_pending {
 				expected.push(id);
 			}
-			scope
-				.insert(&ProviderCredential {
-					id,
-					tenant: tenant.into(),
-					provider: Provider::Openrouter,
-					base_url: Provider::Openrouter.base_url().into(),
-					secret_resource: format!("fake/{id}"),
-					pinned_version: if state == State::Pending
-						|| (state == State::Deleted && !cleanup_pending)
-					{
-						None
-					} else {
-						Some(format!("fake/{id}/versions/1"))
+			repository
+				.insert_fenced(
+					tenant,
+					claim,
+					100,
+					&ProviderCredential {
+						id,
+						tenant: tenant.into(),
+						provider: Provider::Openrouter,
+						base_url: Provider::Openrouter.base_url().into(),
+						secret_resource: format!("fake/{id}"),
+						pinned_version: if state == State::Pending
+							|| (state == State::Deleted && !cleanup_pending)
+						{
+							None
+						} else {
+							Some(format!("fake/{id}/versions/1"))
+						},
+						fingerprint: "0123456789abcdef".into(),
+						last4: "test".into(),
+						key_digest: None,
+						key_origin: Default::default(),
+						state,
+						created_at: chrono::Utc::now(),
+						rotated_at: None,
+						revoked_at: if state == State::Revoked {
+							Some(chrono::Utc::now())
+						} else {
+							None
+						},
+						revision: 1,
 					},
-					fingerprint: "0123456789abcdef".into(),
-					last4: "test".into(),
-					key_digest: None,
-					key_origin: Default::default(),
-					state,
-					created_at: chrono::Utc::now(),
-					rotated_at: None,
-					revoked_at: if state == State::Revoked {
-						Some(chrono::Utc::now())
-					} else {
-						None
-					},
-					revision: 1,
-				})
+				)
 				.await
 				.unwrap();
 		}
-		scope.commit().await.unwrap();
+		repository.release_claim(tenant, claim).await.unwrap();
 	}
 	expected.sort();
 	let first = repository
@@ -3832,11 +3854,9 @@ async fn subject_mutations_return_committed_results_when_decision_audit_fails(
 	let deleted = response.json::<Value>().await.unwrap();
 	assert_eq!(deleted["state"], "deleted");
 	assert_eq!(deleted["revision"], 5);
-	let mut scope = service.repository.begin("alpha").await.unwrap();
-	let tombstone = scope.get(id).await.unwrap();
+	let tombstone = service.repository.get("alpha", id).await.unwrap();
 	assert_eq!(tombstone.pinned_version, None);
 	assert!(tombstone.require_active().is_err());
-	scope.commit().await.unwrap();
 	assert!(store.secrets.lock().unwrap().is_empty());
 	let mut tx = f.database.begin_fixture().await;
 	let decisions = AuthorizationDecision::objects()
@@ -3964,8 +3984,7 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 				matches!(error, aidash_server::Error::Invalid(ref message) if message == "Provider Credential validation rejected")
 			);
 		}
-		let mut scope = service.repository.begin("alpha").await.unwrap();
-		let rows = scope.list(0, 200).await.unwrap();
+		let rows = service.repository.list("alpha", 0, 200).await.unwrap();
 		let row = rows.iter().find(|row| !seen.contains(&row.id)).unwrap();
 		assert_eq!(
 			row.state,
@@ -3979,7 +3998,6 @@ async fn failed_subject_creates_preserve_the_operation_error_and_durable_allow_a
 		assert_eq!(row.pinned_version, None);
 		assert!(row.require_active().is_err());
 		seen.insert(row.id);
-		scope.commit().await.unwrap();
 		assert!(store.secrets.lock().unwrap().is_empty());
 		let mut tx = f.database.begin_fixture().await;
 		let decisions = AuthorizationDecision::objects()

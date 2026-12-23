@@ -9,9 +9,17 @@ fn a(name: &str) -> Alias {
 }
 
 pub(crate) type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
+/// Where the shared scan of due Runs stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryPosition {
+	pub cursor: RecoveryCursor,
+	/// When the scan was last at the front of the line (#1860).
+	pub round: Option<DateTime<Utc>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RecoveryCursors {
-	pub execution: tokio::sync::Mutex<RecoveryCursor>,
+	pub execution: tokio::sync::Mutex<RecoveryPosition>,
 	pub delivery: tokio::sync::Mutex<RecoveryCursor>,
 	/// Independent PK cursor for the 60-second safety-net full `WAITING` audit scan (ADR 0257 §2.4).
 	pub waiting_audit: tokio::sync::Mutex<Option<Uuid>>,

@@ -435,6 +435,17 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -494,6 +505,23 @@ impl ExecutionStore for RunStore {
 		request: aidash_domain::conductor_request::ConductorRequestId,
 	) -> Result<ConductorReplyGate> {
 		Store::conductor_reply(&self.store, &self.scope, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn outage_turn(
+		&self,
+		run: Uuid,
+		outage_id: &str,
+		now: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		self.store
+			.outage_turn(&self.scope, run, outage_id, now)
+			.await
+			.map_err(Into::into)
+	}
+	async fn release_lease(&self, run: Uuid, token: Uuid) -> Result<()> {
+		self.store
+			.release_lease(&self.scope, run, token)
 			.await
 			.map_err(Into::into)
 	}
@@ -1493,11 +1521,12 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_message_media(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		self.guard
-			.human_message_media(&self.federation.store, messages, model)
+			.human_message_media(outside, &self.federation.store, messages, model)
 			.await
 			.map_err(Into::into)
 	}
@@ -2059,7 +2088,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				config.harness_contract,
 			)
 			.map_err(aidash_application::Error::ProjectionRetired)?,
-			prompt_cache: config.prompt_cache.unwrap_or_default(),
+			prompt_cache: config.prompt_cache,
 		})
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {

@@ -242,7 +242,7 @@ Path('/opt/aidash').mkdir(exist_ok=True)
     write_private(directory / "runner-profile.json", json.dumps(profile, indent=2) + "\n")
     del profile["runner"]["node_guard"]
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
-    cache = {"cache_node": node, "node_cache": "/var/lib/aidash-node-cache/default-aidash"}
+    cache = {"cache_node": node, "node_cache": "/var/lib/aidash-node-cache/default/aidash"}
     if args.prepare_execution_pod_cache:
         write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:

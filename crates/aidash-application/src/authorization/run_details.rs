@@ -5,7 +5,7 @@ use crate::{
 		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
 	},
 };
-use aidash_domain::RunInspection;
+use aidash_domain::{RunInspection, context::lifecycle::JournalState};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -208,7 +208,26 @@ pub async fn inspect_in(
 		_ => None,
 	};
 	let offset = page.offset;
-	let invocations = scope.invocations(id, offset).await?;
+	let journal_state = scope.journal_state(id).await?;
+	let erased = journal_state == Some(JournalState::Erased);
+	if erased {
+		// The erasure still redacts these copies after its read fence.
+		run.context = None;
+		run.state = None;
+		run.state_error = None;
+		run.recovery = None;
+		run.metadata.causes.erase();
+	}
+	let invocations = if erased {
+		vec![]
+	} else {
+		scope.invocations(id, offset).await?
+	};
+	let provider_tool_activity = if journal_state.is_some() {
+		vec![]
+	} else {
+		scope.provider_tool_activity(id, offset).await?
+	};
 	let memory = scope.memory(&run.metadata).await?;
 	// Media input routes depend on the executable Binding snapshot.
 	let media_input_routes = if run.context.is_some() {
@@ -219,12 +238,15 @@ pub async fn inspect_in(
 	let (intervention, intervention_detail) = scope
 		.intervention(id, run.is_local(scope.node_id()))
 		.await?
-		.map_or((None, None), |(summary, detail)| (Some(summary), detail));
+		.map_or((None, None), |(summary, detail)| {
+			(Some(summary), detail.filter(|_| !erased))
+		});
 	Ok(RunDetails {
 		intervention,
 		intervention_detail,
 		memory_notice_received: scope.memory_notice_received(id).await?,
-		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,
+		journal_state,
+		provider_tool_activity,
 		egress_requests: scope.egress_requests(id, offset).await?,
 		egress_waits: scope.egress_waits(&run.metadata, offset).await?,
 		stints: scope.stints(id, &page).await?,

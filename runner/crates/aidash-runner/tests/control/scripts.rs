@@ -10,7 +10,7 @@ const TESTS: &str = "/v2/script-tests";
 fn golden() -> Value {
 	serde_json::from_str(include_str!("../../../../fixtures/script-launch.json")).unwrap()
 }
-fn frame(index: usize) -> String {
+pub(super) fn frame(index: usize) -> String {
 	golden()["frames"][index]["stdout"].as_str().unwrap().into()
 }
 fn sent(name: &str) -> (String, Value) {

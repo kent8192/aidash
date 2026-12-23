@@ -306,7 +306,7 @@ async fn without_deleted_facts(
 		|| !mutation
 			.changes
 			.iter()
-			.any(|change| matches!(change, Change::Add { .. }))
+			.any(|change| matches!(change, Change::Add { .. } | Change::Correct { .. }))
 	{
 		return Ok(mutation.clone());
 	}
@@ -314,8 +314,10 @@ async fn without_deleted_facts(
 		.changes
 		.iter()
 		.filter_map(|change| match change {
-			Change::Add { content, .. } => Some(deleted_text_digest(&content.text)),
-			_ => None,
+			Change::Add { content, .. } | Change::Correct { content, .. } => {
+				Some(deleted_text_digest(&content.text))
+			}
+			Change::Delete { .. } => None,
 		})
 		.collect();
 	let mut fences = BTreeMap::<String, Vec<Evidence>>::new();
@@ -336,17 +338,55 @@ async fn without_deleted_facts(
 			.or_default()
 			.extend(row.try_get::<Vec<Evidence>>("evidence")?);
 	}
-	let mut filtered = mutation.clone();
-	filtered.changes.retain(|change| match change {
-		Change::Add { content, .. } => !fences
+	if fences.is_empty() {
+		return Ok(mutation.clone());
+	}
+	let fenced = |content: &Content| {
+		fences
 			.get(&deleted_text_digest(&content.text))
 			.is_some_and(|sources| {
 				content
 					.evidence
 					.iter()
 					.any(|current| sources.iter().any(|old| same_source(current, old)))
-			}),
-		_ => true,
+			})
+	};
+	// A later part of the same result adds evidence to a fact with `Correct`.
+	// Its unit is missing, deleted or at an earlier revision when a person
+	// deleted that fact and an earlier change was left out here.
+	let suspects: BTreeMap<Uuid, i64> = mutation
+		.changes
+		.iter()
+		.rev()
+		.filter_map(|change| match change {
+			Change::Correct {
+				id,
+				expected_revision,
+				content,
+			} if fenced(content) => Some((*id, *expected_revision)),
+			_ => None,
+		})
+		.collect();
+	let mut masked: BTreeSet<Uuid> = suspects.keys().copied().collect();
+	if !masked.is_empty() {
+		use crate::apps::knowledge::models::memory_units::MemoryUnit;
+		use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
+		let current = MemoryUnit::objects()
+			.filter(MemoryUnit::field_id().is_in(masked.iter().copied().collect::<Vec<_>>()))
+			.all_with_executor(&mut **lease.tx())
+			.await
+			.map_err(FrameworkError::from)?;
+		for unit in current {
+			if !unit.deleted && suspects.get(&unit.id) == Some(&unit.revision) {
+				masked.remove(&unit.id);
+			}
+		}
+	}
+	let mut filtered = mutation.clone();
+	filtered.changes.retain(|change| match change {
+		Change::Add { content, .. } => !fenced(content),
+		Change::Correct { id, .. } => !masked.contains(id),
+		Change::Delete { .. } => true,
 	});
 	Ok(filtered)
 }

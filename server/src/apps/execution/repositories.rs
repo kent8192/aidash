@@ -118,6 +118,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
+	async fn release_lease(&self, run: &Run, token: Uuid) -> Result<()> {
+		self.store
+			.release_lease(&worker::claimed(), run.id, token)
+			.await
+			.map_err(Into::into)
+	}
 	async fn pause(
 		&self,
 		run: &Run,
@@ -194,6 +200,7 @@ pub(crate) mod capability_areas;
 pub(crate) mod sessions;
 
 pub(crate) mod files;
+pub(crate) mod stored_files;
 
 pub(crate) mod capacity_limits;
 pub(crate) mod goal_evidence;

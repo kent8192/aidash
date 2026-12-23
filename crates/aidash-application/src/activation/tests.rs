@@ -492,6 +492,8 @@ struct State {
 	lease_recovery_limit: Mutex<Option<u32>>,
 	/// The capability approval record a Run waits on, when one exists.
 	approval: Mutex<Option<Approval>>,
+	/// What the shared Outage answers a Run that asks for its turn.
+	outage_turn: Mutex<OutageTurn>,
 	/// Lease clocks by Run, kept apart from the Run as the database keeps them.
 	leases: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
 	/// Runs whose single-row lock probe returns `None` to simulate lock contention.
@@ -517,6 +519,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			run_revision: 7,
 			state: "pending".into(),
 			publication_epoch: 3,
+			reason: "handoff".into(),
 		})),
 		publications: Mutex::new(vec![]),
 		busy_obligation: Mutex::new(None),
@@ -540,6 +543,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		holds_recoveries: AtomicBool::new(false),
 		lease_recovery_limit: Mutex::new(None),
 		approval: Mutex::new(None),
+		outage_turn: Mutex::new(OutageTurn::Now),
 		leases: Mutex::default(),
 		locked_candidates: Mutex::default(),
 	}))
@@ -663,6 +667,10 @@ impl SchedulingScope for Scope {
 		} else {
 			*self.state.team_event.lock().unwrap()
 		})
+	}
+	async fn outage_turn(&mut self, _: Uuid, id: &str, _: DateTime<Utc>) -> Result<OutageTurn> {
+		self.state.record(format!("outage_turn:{id}"));
+		Ok(self.state.outage_turn.lock().unwrap().clone())
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");
@@ -1637,6 +1645,117 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 }
 
 #[rstest]
+#[case::turn_now(Some("outage-1"), OutageTurn::Now, 0)]
+#[case::representative_due(
+	Some("outage-1"),
+	OutageTurn::At {
+		due: DateTime::from_timestamp(1_791_072_060, 0).unwrap(),
+		kind: "Provider".into(),
+	},
+	60
+)]
+#[case::representative_retry_after_the_outage_bound(
+	Some("outage-1"),
+	OutageTurn::At {
+		due: DateTime::from_timestamp(1_991_072_060, 0).unwrap(),
+		kind: "Provider".into(),
+	},
+	24 * 3600
+)]
+#[case::not_turn_uses_safety_net(
+	Some("outage-1"),
+	OutageTurn::Wait { kind: "Provider".into() },
+	3600
+)]
+#[case::uncoordinated_uses_wake_at(None, OutageTurn::Now, 3600)]
+#[tokio::test]
+async fn outage_wait_due_checks_outage_turn_or_falls_back_to_wake_at(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] outage_id: Option<&str>,
+	#[case] turn: OutageTurn,
+	#[case] expected_seconds: i64,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Outage {
+			service: "Provider".into(),
+			started_at: now,
+			wake_at: now + chrono::Duration::seconds(3600),
+			cadence: aidash_domain::run_state::OutageCadence::PlanAllowance,
+			cause: Some("plan_allowance".into()),
+			asked: None,
+			outage_id: outage_id.map(str::to_owned),
+			resume: aidash_domain::ResumeState::Thinking(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	*repository.0.outage_turn.lock().unwrap() = turn;
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let expected = match expected_seconds {
+		60 => DateTime::from_timestamp(1_791_072_060, 0).unwrap(),
+		seconds => now + chrono::Duration::seconds(seconds),
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		Some(expected)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn futile_outage_claim_defers_without_leasing_the_run(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	let wake_at = now + chrono::Duration::hours(1);
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Outage {
+			service: "ChatGPT plan usage limit".into(),
+			started_at: now,
+			wake_at,
+			cadence: aidash_domain::run_state::OutageCadence::PlanAllowance,
+			cause: Some("plan_allowance".into()),
+			asked: None,
+			outage_id: Some("outage-1".into()),
+			resume: aidash_domain::ResumeState::Thinking(Default::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	*repository.0.run.lock().unwrap() = Some(row);
+	*repository.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let mut obligation = repository.0.obligation.lock().unwrap().take().unwrap();
+	obligation.reason = "outage".into();
+	let envelope = obligation.envelope(repository.node_id());
+	*repository.0.obligation.lock().unwrap() = Some(obligation);
+
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
+	assert!(matches!(result, Handoff::Recorded));
+	let events = repository.0.events.lock().unwrap();
+	assert!(!events.iter().any(|e| e == "lease"));
+	assert!(!events.iter().any(|e| e == "record_claim"));
+	assert!(events.iter().any(|e| e == "defer"));
+	assert_eq!(*repository.0.deferred.lock().unwrap(), vec![Some(wake_at)]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn sweep_busy_obligation_defers_without_ack_then_claims_the_same_delivery(
 	repository: Repository,
@@ -1851,79 +1970,77 @@ async fn locked_full_page_stops_when_next_scan_returns_only_already_seen_runs(
 		2
 	);
 }
+/// Offers one page per call, whatever the cursor is.
+struct PagedDiscovery {
+	pages: Vec<Vec<RawRun>>,
+	calls: usize,
+	earliest: Option<DateTime<Utc>>,
+}
+#[async_trait]
+impl DiscoveryScope for PagedDiscovery {
+	async fn now(&mut self) -> Result<DateTime<Utc>> {
+		Ok("2026-10-04T00:00:00Z".parse().unwrap())
+	}
+	async fn lease_until(&mut self, _: Uuid) -> Result<Option<DateTime<Utc>>> {
+		Ok(None)
+	}
+	async fn candidates(&mut self, _: RecoveryCursor) -> Result<Vec<RawRun>> {
+		let page = self.pages.get(self.calls).cloned().unwrap_or_default();
+		self.calls += 1;
+		Ok(page)
+	}
+	async fn earliest_future_wake(&mut self, _: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+		Ok(self.earliest)
+	}
+	async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
+		Ok(true)
+	}
+	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+	async fn input_after(
+		&mut self,
+		_: Uuid,
+		_: i64,
+		_: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+	async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
+		Ok(false)
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		_: Uuid,
+		_: Uuid,
+	) -> Result<Option<bool>> {
+		Ok(None)
+	}
+	async fn next_wait_event(
+		&mut self,
+		_: Uuid,
+		_: i64,
+		_: &aidash_domain::WaitFilter,
+	) -> Result<Option<DateTime<Utc>>> {
+		Ok(None)
+	}
+	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
+		Ok(None)
+	}
+	async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
-	struct PagedDiscovery {
-		pages: Vec<Vec<RawRun>>,
-		calls: usize,
-		earliest: Option<DateTime<Utc>>,
-	}
-	#[async_trait]
-	impl DiscoveryScope for PagedDiscovery {
-		async fn now(&mut self) -> Result<DateTime<Utc>> {
-			Ok("2026-10-04T00:00:00Z".parse().unwrap())
-		}
-		async fn lease_until(&mut self, _: Uuid) -> Result<Option<DateTime<Utc>>> {
-			Ok(None)
-		}
-		async fn candidates(&mut self, _: RecoveryCursor) -> Result<Vec<RawRun>> {
-			let page = self.pages.get(self.calls).cloned().unwrap_or_default();
-			self.calls += 1;
-			Ok(page)
-		}
-		async fn earliest_future_wake(
-			&mut self,
-			_: DateTime<Utc>,
-		) -> Result<Option<DateTime<Utc>>> {
-			Ok(self.earliest)
-		}
-		async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
-			Ok(true)
-		}
-		async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
-			Ok(false)
-		}
-		async fn input_after(
-			&mut self,
-			_: Uuid,
-			_: i64,
-			_: aidash_domain::run_input::InputWakeFilter,
-		) -> Result<bool> {
-			Ok(false)
-		}
-		async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
-			Ok(false)
-		}
-		async fn profile_hold_resolved(&mut self, _: Uuid, _: Uuid, _: u64) -> Result<bool> {
-			Ok(false)
-		}
-		async fn external_agent_allowance_released(
-			&mut self,
-			_: Uuid,
-			_: Uuid,
-		) -> Result<Option<bool>> {
-			Ok(None)
-		}
-		async fn next_wait_event(
-			&mut self,
-			_: Uuid,
-			_: i64,
-			_: &aidash_domain::WaitFilter,
-		) -> Result<Option<DateTime<Utc>>> {
-			Ok(None)
-		}
-		async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
-			Ok(None)
-		}
-		async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
-			Ok(false)
-		}
-	}
-
 	let future_run = |id: u128, mins: i64| {
 		let mut r = raw(now);
 		r.metadata.id = Uuid::from_u128(id);
@@ -1947,7 +2064,7 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 		earliest: Some(now + chrono::Duration::minutes(5)),
 	};
 
-	let batch = discover(&mut scope, repository.node_id(), None)
+	let batch = discover(&mut scope, repository.node_id(), None, None)
 		.await
 		.unwrap();
 	assert!(batch.candidates.is_empty());
@@ -2125,7 +2242,7 @@ async fn discover_merges_all_wake_deadline_sources(repository: Repository, now: 
 	};
 	let mut scope = DeadlineDiscovery { now, deadlines };
 
-	let batch = discover(&mut scope, repository.node_id(), None)
+	let batch = discover(&mut scope, repository.node_id(), None, None)
 		.await
 		.unwrap();
 
@@ -2314,4 +2431,81 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 		.unwrap();
 	assert_eq!(ordinary.candidates.len(), 1);
 	assert!(ordinary.missed.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_resumed_scan_passes_over_runs_that_changed_in_its_round(repository: Repository) {
+	let round: DateTime<Utc> = "2026-10-03T00:00:00Z".parse().unwrap();
+	let run = |id, minutes| {
+		let mut run = raw(round + chrono::Duration::minutes(minutes));
+		run.metadata.id = Uuid::from_u128(id);
+		run
+	};
+	// Runs 5 and 6 are due again after every step. Run 4 waits in front of the cursor.
+	let (older, waiting, busy, busy_too) = (run(4, -3), run(7, -1), run(5, 1), run(6, 2));
+	let position = Some((round - chrono::Duration::minutes(2), Uuid::from_u128(5)));
+	let ids = |batch: &DiscoveryBatch| -> Vec<Uuid> {
+		batch
+			.candidates
+			.iter()
+			.map(|candidate| candidate.id)
+			.collect()
+	};
+
+	// While older Runs follow the cursor, the round goes on with those alone.
+	let mut scope = PagedDiscovery {
+		pages: vec![vec![waiting.clone(), busy.clone(), busy_too.clone()]],
+		calls: 0,
+		earliest: None,
+	};
+	let batch = discover(&mut scope, repository.node_id(), position, Some(round))
+		.await
+		.unwrap();
+	assert_eq!(ids(&batch), [waiting.metadata.id]);
+	assert_eq!(batch.round, round);
+
+	// Then the next round begins at the front, with every due Run.
+	let mut scope = PagedDiscovery {
+		pages: vec![
+			vec![busy.clone(), busy_too.clone()],
+			vec![older.clone(), busy.clone(), busy_too.clone()],
+		],
+		calls: 0,
+		earliest: None,
+	};
+	let batch = discover(&mut scope, repository.node_id(), position, Some(round))
+		.await
+		.unwrap();
+	assert_eq!(
+		ids(&batch),
+		[older.metadata.id, busy.metadata.id, busy_too.metadata.id]
+	);
+	assert_eq!(batch.round, batch.now);
+}
+
+#[rstest]
+#[tokio::test]
+async fn full_pages_of_changed_runs_do_not_hide_the_front(repository: Repository) {
+	let round: DateTime<Utc> = "2026-10-03T00:00:00Z".parse().unwrap();
+	let page = |first: u128| -> Vec<RawRun> {
+		(first..first + RECONCILE_BATCH_SIZE as u128)
+			.map(|id| {
+				let mut run = raw(round + chrono::Duration::minutes(1));
+				run.metadata.id = Uuid::from_u128(id);
+				run
+			})
+			.collect()
+	};
+	let older = raw(round - chrono::Duration::minutes(1));
+	let mut scope = PagedDiscovery {
+		pages: vec![page(1_000), page(2_000), vec![older.clone()]],
+		calls: 0,
+		earliest: None,
+	};
+	let position = Some((round, Uuid::from_u128(900)));
+	let batch = discover(&mut scope, repository.node_id(), position, Some(round))
+		.await
+		.unwrap();
+	assert_eq!(batch.candidates[0].id, older.metadata.id);
 }

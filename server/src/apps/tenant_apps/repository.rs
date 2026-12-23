@@ -3,6 +3,8 @@
 use super::models::{
 	AppPinRow, AppPlacementChangeRow, AppPlacementRow, AppRecentOpenRow, AppServingVersionRow,
 };
+use crate::apps::execution::capabilities::models::CorePreviews;
+use crate::apps::registry::models::{Definition, states::DefinitionKind};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -19,7 +21,7 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
@@ -205,11 +207,6 @@ pub struct AppPreviewSession {
 	pub expires_at: DateTime<Utc>,
 }
 
-struct RegistryMetaRow {
-	metadata: Value,
-}
-crate::native_record!(RegistryMetaRow { metadata });
-
 struct PreviewAppRow {
 	id: Uuid,
 	tenant: String,
@@ -236,17 +233,6 @@ crate::native_record!(PreviewSessionRaw {
 	credential_id,
 	origin,
 	expires_at
-});
-
-struct BundledToolKeyRow {
-	id: String,
-	version: String,
-	metadata: Value,
-}
-crate::native_record!(BundledToolKeyRow {
-	id,
-	version,
-	metadata
 });
 
 fn decode_allowed_nodes(value: Option<Value>) -> Result<Option<BTreeSet<NodeName>>> {
@@ -547,6 +533,7 @@ pub async fn get_placement_for_update(
 		LockResource::AppPlacements,
 		vec![LockKey::Uuid(placement_id)],
 		LockMode::Update,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
 			.column("id")
 			.from("app_placements")
@@ -602,10 +589,11 @@ pub async fn delete_placement(
 	tenant: &str,
 	placement_id: Uuid,
 ) -> Result<bool> {
-	let (sql, values) = Query::delete()
-		.from_table(Alias::new(AppPlacementRow::table_name()))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(placement_id)))
+	let (sql, values) = AppPlacementRow::objects()
+		.filter(AppPlacementRow::field_tenant().eq(tenant.to_owned()))
+		.filter(AppPlacementRow::field_id().eq(placement_id))
+		.delete_query()
+		.map_err(framework)?
 		.build(PostgresQueryBuilder);
 	let deleted = tx
 		.execute(&sql, convert_values(values))
@@ -705,11 +693,12 @@ pub async fn clear_pin(
 	subject: &str,
 	placement_id: Uuid,
 ) -> Result<()> {
-	let (sql, values) = Query::delete()
-		.from_table(Alias::new(AppPinRow::table_name()))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("subject")).eq(Expr::value(subject)))
-		.and_where(Expr::col(Alias::new("placement_id")).eq(Expr::value(placement_id)))
+	let (sql, values) = AppPinRow::objects()
+		.filter(AppPinRow::field_tenant().eq(tenant.to_owned()))
+		.filter(AppPinRow::field_subject().eq(subject.to_owned()))
+		.filter(AppPinRow::field_placement_id().eq(placement_id))
+		.delete_query()
+		.map_err(framework)?
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values))
 		.await
@@ -818,23 +807,14 @@ pub async fn get_app_preview_label(
 	tenant: &str,
 	placement_id: Uuid,
 ) -> Result<Option<(Uuid, PreviewLabel)>> {
-	let query = Query::select()
-		.columns([
-			Alias::new("id"),
-			Alias::new("tenant"),
-			Alias::new("placement_id"),
-			Alias::new("label"),
-		])
-		.from(Alias::new("core_previews"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(APP_KIND)))
-		.and_where(Expr::col(Alias::new("placement_id")).eq(Expr::value(placement_id)))
-		.limit(1)
-		.to_string(PostgresQueryBuilder);
-	let row: Option<PreviewAppRow> = crate::database::native::query_as(&query)
-		.columns(&["id", "tenant", "placement_id", "label"])
-		.fetch_optional(&mut *tx)
-		.await?;
+	let row = CorePreviews::objects()
+		.filter(CorePreviews::field_tenant().eq(tenant.to_owned()))
+		.filter(CorePreviews::field_kind().eq(APP_KIND.to_owned()))
+		.filter(CorePreviews::field_placement_id().eq(Some(placement_id)))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop();
 	match row {
 		Some(row) => Ok(Some((row.id, PreviewLabel::parse(row.label)?))),
 		None => Ok(None),
@@ -904,21 +884,12 @@ pub async fn list_app_preview_labels(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<BTreeMap<Uuid, PreviewLabel>> {
-	let query = Query::select()
-		.columns([
-			Alias::new("id"),
-			Alias::new("tenant"),
-			Alias::new("placement_id"),
-			Alias::new("label"),
-		])
-		.from(Alias::new("core_previews"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value(APP_KIND)))
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<PreviewAppRow> = crate::database::native::query_as(&query)
-		.columns(&["id", "tenant", "placement_id", "label"])
-		.fetch_all(&mut *tx)
-		.await?;
+	let rows = CorePreviews::objects()
+		.filter(CorePreviews::field_tenant().eq(tenant.to_owned()))
+		.filter(CorePreviews::field_kind().eq(APP_KIND.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
 	let mut map = BTreeMap::new();
 	for row in rows {
 		if let Some(placement_id) = row.placement_id {
@@ -934,6 +905,7 @@ pub async fn resolve_app_preview_by_label(
 	pool: &crate::database::native::Pool,
 	label: &PreviewLabel,
 ) -> Result<Option<AppPreviewRecord>> {
+	// orm-query-exception: a scoped pool, which takes no ORM query, runs it
 	let query = Query::select()
 		.columns([
 			Alias::new("id"),
@@ -1057,20 +1029,15 @@ pub async fn list_all_app_versions(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<Vec<StoredAppVersion>> {
-	let query = Query::select()
-		.column(Alias::new("metadata"))
-		.from(Alias::new("registry"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("app")))
-		.order_by(Alias::new("id"), Order::Asc)
-		.order_by(Alias::new("version"), Order::Asc)
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<RegistryMetaRow> = crate::database::native::query_as(&query)
-		.columns(&["metadata"])
-		.fetch_all(&mut *tx)
-		.await?;
+	let rows = Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_kind().eq(DefinitionKind::App))
+		.order_by(&["id", "version"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
 	rows.into_iter()
-		.map(|row| StoredAppVersion::from_metadata(row.metadata))
+		.map(|row| StoredAppVersion::from_metadata(row.metadata.0))
 		.collect()
 }
 
@@ -1080,20 +1047,16 @@ pub async fn list_app_versions(
 	tenant: &str,
 	app_id: &str,
 ) -> Result<Vec<StoredAppVersion>> {
-	let query = Query::select()
-		.column(Alias::new("metadata"))
-		.from(Alias::new("registry"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("app")))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(app_id)))
-		.order_by(Alias::new("version"), Order::Asc)
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<RegistryMetaRow> = crate::database::native::query_as(&query)
-		.columns(&["metadata"])
-		.fetch_all(&mut *tx)
-		.await?;
+	let rows = Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_kind().eq(DefinitionKind::App))
+		.filter(Definition::field_id().eq(app_id.to_owned()))
+		.order_by(&["version"])
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
 	rows.into_iter()
-		.map(|row| StoredAppVersion::from_metadata(row.metadata))
+		.map(|row| StoredAppVersion::from_metadata(row.metadata.0))
 		.collect()
 }
 
@@ -1103,20 +1066,16 @@ pub async fn get_app_version(
 	app_id: &str,
 	version: &str,
 ) -> Result<Option<StoredAppVersion>> {
-	let query = Query::select()
-		.column(Alias::new("metadata"))
-		.from(Alias::new("registry"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("app")))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(app_id)))
-		.and_where(Expr::col(Alias::new("version")).eq(Expr::value(version)))
-		.limit(1)
-		.to_string(PostgresQueryBuilder);
-	let row: Option<RegistryMetaRow> = crate::database::native::query_as(&query)
-		.columns(&["metadata"])
-		.fetch_optional(&mut *tx)
-		.await?;
-	row.map(|row| StoredAppVersion::from_metadata(row.metadata))
+	Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_kind().eq(DefinitionKind::App))
+		.filter(Definition::field_id().eq(app_id.to_owned()))
+		.filter(Definition::field_version().eq(version.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| StoredAppVersion::from_metadata(row.metadata.0))
 		.transpose()
 }
 
@@ -1130,9 +1089,6 @@ pub async fn get_app_version_by_id(
 }
 
 /// Inserts or updates a `kind = 'app'` version row in `registry`.
-///
-/// Uses raw `Query` on `registry` directly until Stage 3 adds `DefinitionKind::App`
-/// to `server/src/apps/registry/models/states.rs`.
 pub async fn upsert_app_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1209,38 +1165,33 @@ pub async fn delete_bundled_script_tools(
 	app_id: &str,
 	app_version: &str,
 ) -> Result<usize> {
-	let query = Query::select()
-		.columns([
-			Alias::new("id"),
-			Alias::new("version"),
-			Alias::new("metadata"),
-		])
-		.from(Alias::new("registry"))
-		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-		.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("tool")))
-		.and_where(Expr::col(Alias::new("version")).eq(Expr::value(app_version)))
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<BundledToolKeyRow> = crate::database::native::query_as(&query)
-		.columns(&["id", "version", "metadata"])
-		.fetch_all(&mut *tx)
-		.await?;
+	let rows = Definition::objects()
+		.filter(Definition::field_tenant().eq(tenant.to_owned()))
+		.filter(Definition::field_kind().eq(DefinitionKind::Tool))
+		.filter(Definition::field_version().eq(app_version.to_owned()))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?;
 	let mut removed = 0;
 	for row in rows {
 		let bundled_id = row
 			.metadata
+			.0
 			.pointer("/config/transport/bundled_app/id")
 			.and_then(Value::as_str);
 		let bundled_version = row
 			.metadata
+			.0
 			.pointer("/config/transport/bundled_app/version")
 			.and_then(Value::as_str);
 		if bundled_id == Some(app_id) && bundled_version == Some(app_version) {
-			let (sql, values) = Query::delete()
-				.from_table(Alias::new("registry"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("tool")))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(row.id)))
-				.and_where(Expr::col(Alias::new("version")).eq(Expr::value(row.version)))
+			let (sql, values) = Definition::objects()
+				.filter(Definition::field_tenant().eq(tenant.to_owned()))
+				.filter(Definition::field_kind().eq(DefinitionKind::Tool))
+				.filter(Definition::field_id().eq(row.id))
+				.filter(Definition::field_version().eq(row.version))
+				.delete_query()
+				.map_err(framework)?
 				.build(PostgresQueryBuilder);
 			let count = tx
 				.execute(&sql, convert_values(values))

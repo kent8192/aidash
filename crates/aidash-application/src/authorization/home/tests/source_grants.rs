@@ -327,14 +327,6 @@ impl HomeScope for SourceSession {
 			Some((input.clone(), subject.into(), key.into()));
 		Ok(task())
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.repository.call(if result.is_ok() {
-			"commit"
-		} else {
-			"rollback_with_denial_audit"
-		});
-		result
-	}
 }
 #[async_trait]
 impl SourceAuthorityScope for SourceSession {
@@ -465,6 +457,14 @@ impl GrantScope for SourceSession {
 	async fn event(&mut self, _: Uuid, kind: &str, _: Value) -> Result<()> {
 		self.repository.call(kind);
 		Ok(())
+	}
+	async fn finish(self, result: Result<()>) -> Result<()> {
+		self.repository.call(if result.is_ok() {
+			"commit"
+		} else {
+			"rollback_with_denial_audit"
+		});
+		result
 	}
 }
 /// The receiving Node's address.

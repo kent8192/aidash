@@ -3,7 +3,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0335_script_tool_model_calls", "execution")
-		.add_dependency("execution", "0334_drive_job_staging_state")
+		.add_dependency("execution", "0335_journal_maintenance")
 		.atomic(true)
 		// The Script tool call a command credential belongs to. Its owner stays
 		// the Run, so a revoked Run ends the command's traffic too.
