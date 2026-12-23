@@ -90,6 +90,14 @@ If the commit reply is lost, reconcile with the writer using the original
 identity and receipt. A missing receipt alone cannot prove rollback. Never repeat an
 external effect on the strength of a database retry.
 
+No middleware holds an authority lease around a handler. The transaction that
+writes a change made by a Deployment Administrator locks and checks the grant
+first, so a grant that ended during the request refuses the write. A change
+that another service makes, such as restoring an identity in the common
+authentication service, is recorded in such a transaction before the call and
+confirmed in a second one after it. One that is not confirmed is withdrawn,
+from the record if the request itself cannot.
+
 Run the `MemoryScope` Read → Call → Write sequence from outside both
 transactions. Read and commit the inputs, call the provider, then open a
 fresh scope to recheck authority, sources and claim before publishing.
@@ -109,19 +117,40 @@ parent can release.
   Cancellation of the loan poisons that owner.
 - **Independent Audit** writes durable refusal evidence on its own
   connection under ADR 0220. Release it after that write even when the
-  business change rolls back.
+  business change rolls back. An authority whose answer is used only after its
+  transaction ended needs no such connection: its audit commits with that
+  transaction, or alone once a rollback has ended it. Only an authority that is
+  kept through an effect has to write its audit beside itself.
 - **Under-lease** permits bounded database work under a protected parent.
   Finish or roll back the inner work and release its connection before
-  returning to the parent.
+  returning to the parent. Work that must commit by itself, such as a Pod's
+  Egress credential, uses the control pool, so parents that fill the work pool
+  never wait for each other.
 - **Tool Batch** keeps [one authority lease](0010-tool-batches-share-one-authority-lease.md).
   Check and admit every call before dispatch. Budget the inner transactions
   at step admission and retain the shared locks until the slowest call and
-  its cleanup finish. An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
+  its cleanup finish. The step lends the lease to the calls: that lets them
+  start while it is open, and excuses no other transaction. The disposal hold
+  of each inner transaction keeps the lease, so the step cannot end it before
+  the last physical rollback, and a cancelled step leaves it to that rollback.
+  An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
   still stops new work at entry and withdrawal waits for admitted calls.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
   Specify the participating Cells and lock order before acquisition,
   budget all connections together and release them on success, failure
   and cancellation. Preserve coordinated commit and recovery across Nodes.
+  One plan names home, the Directory and every owner of an operation. It
+  reserves one connection per Cell from each process pool, takes the pools in
+  one order, and opens every transaction before the operation takes its first
+  lock. So an operation never waits for a connection while it holds a lock, and
+  two operations never each hold a part of what the other needs. A Cell takes
+  part once: a Directory that owns Nodes, or an owner that also keeps the
+  credential in use, shares one transaction. The owners commit by name, then
+  the Directory, then home. The operation reads the policy once without a lock
+  to name the Cells, and refuses when the locked policy names another. Work
+  outside this coordinator that needs a second Cell while it holds a
+  transaction never waits for that connection: it gets one at once or fails
+  with a retry.
 
 Two companion protocols must land before sealing the database APIs.
 
@@ -143,6 +172,25 @@ Two companion protocols must land before sealing the database APIs.
   expired claim must never silently authorize a second refresh: mark the
   refresh outcome uncertain/reconciliation-required and reconcile or require
   explicit recovery rather than re-sending a rotating refresh token.
+
+A write to the Secret Store happens with no transaction open, so its owner's
+claim can expire before the call arrives. The Store itself therefore refuses a
+late call. A resource lives once: deleting it retires its name, and every later
+create or write of that name fails. A cleanup that destroys versions one by one
+deletes the resource only while it is empty, so it cannot remove what a newer
+owner of the same record wrote. PostgreSQL decides both under the resource's
+row lock. For a Store outside the database, `retired_secret_names` records the
+name before the deletion. Later writes of it are refused, and a sweep deletes
+again what a write sent before the deletion left there. The record names no
+Tenant and is kept after the Tenant's purge; the pause between its sweeps
+doubles each time. A name whose deletion failed waits ten minutes, so failing
+names do not hold up the others.
+
+Limit work on a token with `OutsideTx::deadline`, never with a plain timeout.
+A deadline ends external I/O at once, but it waits for a transaction the task
+holds, also one that a credential source or Secret Store opened by itself
+inside an exchange. The database adapter reports each transaction from `BEGIN`
+until it ended, so no caller has to remember this.
 
 The sole ADR 0224 exception is the Drive personal index (#1908). Keep the
 requester's policy lease for consent protection and mark exactly one send
@@ -169,7 +217,10 @@ tasks, awaits completion of their rollback/disposal (including retaining the
 parent Tool Batch shared lease and blocking authority withdrawal or
 next-generation lease recovery per ADR 0010 / ADR 0121 until every admitted
 child's cleanup finishes), and only then releases the barrier or advances
-recovery. After sibling cleanup propagate a child panic with
+recovery. A child that registers with a supervisor of its own holds its
+caller's owner as well, including the owner of a worker step that runs on
+its caller's task, so a dropped step cannot leave that child unobserved.
+After sibling cleanup propagate a child panic with
 `resume_unwind`.
 
 Independent maintenance and keepalive tasks establish their own visibility.
@@ -177,7 +228,8 @@ Tool Batch, Decision and Cell children carry the parent's expected
 [Visibility Epoch](0153-visibility-is-checked-per-transaction-and-a-step-waits-for-its-connections-before-it-starts.md).
 Install a task-local check from that value in each child. Check every
 transaction and report staleness to the parent even if a child handles the
-error locally. Refuse stale adoption and resume from fresh state.
+error locally. Refuse an autocommit row stream there: it has no transaction to
+check. Refuse stale adoption and resume from fresh state.
 
 Set task locals per item, including when completion order differs from
 call order.

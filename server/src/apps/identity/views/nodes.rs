@@ -19,7 +19,12 @@ pub async fn list(
 	Path(tenant): Path<String>,
 	Query(page): Query<NodeList>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, tenant, page).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, tenant, page).await,
+		))
+		.await,
+	)
 }
 
 #[post(

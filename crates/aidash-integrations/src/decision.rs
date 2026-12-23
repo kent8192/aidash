@@ -228,7 +228,7 @@ impl DecisionProvider for RouteDecisionProvider {
 			provider_tools: vec![],
 			model: route.model.clone(),
 			operations: vec![Operation::Decision],
-			max_output_tokens: 0,
+			max_output_tokens: None,
 			cache_breakpoints: false,
 			call: Some(attempt),
 			hosts: route.hosts.clone(),

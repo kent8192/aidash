@@ -19,11 +19,13 @@ pub async fn provide_profile(#[inject] runtime: Federation) -> TestProfiles {
 impl TestProfiles {
 	pub(crate) async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		query: ProfileQuery,
 	) -> Result<Vec<ProfileSummary>> {
 		aidash_application::registry::workbench::profile::list(
 			&crate::bootstrap::workbench_profile_repository(&self.runtime, actor),
+			outside,
 			query,
 		)
 		.await

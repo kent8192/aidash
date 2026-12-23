@@ -3,7 +3,7 @@ use super::{index, jobs, repository as db, tools::MAINTENANCE};
 use crate::{Error, Result, store::Store};
 use aidash_application::{drive::Change, tenancy::TenancyScope};
 use chrono::Utc;
-use reinhardt::query::{Alias, Expr, ExprTrait, LockType, Query};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde::Deserialize;
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
@@ -26,10 +26,7 @@ pub(crate) async fn run(
 			}
 			sweep_at = tokio::time::Instant::now() + Duration::from_secs(60);
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(Duration::from_secs(2)) => {},
-		}
+		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())
 }
@@ -75,7 +72,7 @@ async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
 	for drive in drives {
 		store
 			.pool
-			.atomic(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
+			.scoped(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
 			.await?;
 	}
 	store
@@ -85,7 +82,7 @@ async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
 }
 
 async fn retain_drive(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	native: &mut crate::database::native::Transaction,
 	tenant: &str,
 	drive: Uuid,
 ) -> Result<()> {
@@ -94,6 +91,7 @@ async fn retain_drive(
 		drive::{BaseVersion, PublishBase},
 		policy::SubjectKind,
 	};
+	let tx = &mut **native;
 	let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 	let now = Utc::now();
 	#[derive(Deserialize)]
@@ -105,9 +103,17 @@ async fn retain_drive(
 	{
 		let query = db::select("drives", tenant)
 			.and_where(db::col("id").eq(Expr::value(drive)))
-			.lock(LockType::Update)
 			.to_owned();
-		let Some(drive) = db::rows::<db::Drive>(tx, &query).await?.pop() else {
+		let Some(drive) = crate::database::lock_order::queries::query_optional_model::<db::Drive>(
+			tx,
+			crate::database::lock_order::LockResource::Drives,
+			vec![crate::database::lock_order::LockKey::Uuid(drive)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
+		else {
 			return Ok(());
 		};
 		let mut query = db::snapshot(&drive, tenant, drive.head)?;
@@ -135,7 +141,7 @@ async fn retain_drive(
 				may_request_work: true,
 			};
 			db::publish(
-				tx,
+				native,
 				&drive,
 				&system,
 				&PublishBase::Paths(paths),
@@ -146,10 +152,12 @@ async fn retain_drive(
 					task_id: None,
 					run_id: None,
 					operation_id: None,
+					sources: None,
 				},
 			)
 			.await?;
 		}
+		let tx = &mut **native;
 		let historical = db::select("drive_entries", tenant)
 			.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
 			.and_where(db::col("path").like("private/%"))

@@ -202,6 +202,7 @@ fn durable_intake_outcomes_sources_and_modes_round_trip() {
 		EventSource::Watcher,
 		EventSource::Topic,
 		EventSource::Delayed,
+		EventSource::DataChange,
 	] {
 		assert_eq!(EventSource::parse(source.as_str()).unwrap(), source);
 	}
@@ -230,6 +231,11 @@ fn create_trigger_restricts_latest_per_key_to_topic_triggers() {
 			source_duty_id: Uuid::new_v4(),
 		},
 		TriggerKind::NodeEvent { from_node: None },
+		TriggerKind::DataChange {
+			node: node.clone(),
+			collection: "orders".into(),
+			filter: None,
+		},
 	] {
 		let trigger = CreateTrigger {
 			kind,
@@ -320,4 +326,98 @@ fn topic_and_event_key_trim_and_enforce_256_bytes() {
 	assert_eq!(normalize_event_key(Some(&max_key)).unwrap(), Some(max_key));
 	let too_long = "k".repeat(MAX_KEY_BYTES + 1);
 	assert!(normalize_event_key(Some(&too_long)).is_err());
+}
+
+#[rstest]
+fn data_change_trigger_validates_and_formats_event_description() {
+	let node = crate::nodes::NodeName::derived("coll-node").to_string();
+	let trigger: CreateTrigger = serde_json::from_value(serde_json::json!({
+		"kind": "data_change",
+		"node": node,
+		"collection": "orders",
+		"filter": {
+			"condition": {
+				"field": "status",
+				"value_type": "text",
+				"op": "exact",
+				"value": "paid"
+			}
+		}
+	}))
+	.unwrap();
+	assert_eq!(trigger.kind.as_str(), "data_change");
+	assert_eq!(
+		EventSource::from_trigger_kind(&trigger.kind),
+		EventSource::DataChange
+	);
+	assert!(trigger.validate().is_ok());
+
+	// Invalid collection name and missing value_type are rejected.
+	let bad_collection = TriggerKind::DataChange {
+		node: node.clone(),
+		collection: "Bad Name".into(),
+		filter: None,
+	};
+	assert!(bad_collection.validate().is_err());
+
+	let bad_node = TriggerKind::DataChange {
+		node: "not a node".into(),
+		collection: "orders".into(),
+		filter: None,
+	};
+	assert!(bad_node.validate().is_err());
+
+	let bad_filter = TriggerKind::DataChange {
+		node: node.clone(),
+		collection: "orders".into(),
+		filter: Some(crate::collections::FilterExpr::Condition(
+			crate::collections::FieldCondition {
+				field: crate::collections::FieldPath::parse("status").unwrap(),
+				value_type: None,
+				op: crate::collections::LookupOp::Exact,
+				value: Some(serde_json::json!("paid")),
+				values: None,
+				range: None,
+			},
+		)),
+	};
+	assert!(bad_filter.validate().is_err());
+
+	let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+		.unwrap()
+		.with_timezone(&Utc);
+	let event_id = Uuid::new_v4();
+	let event = DutyEvent {
+		id: Uuid::new_v4(),
+		duty_id: Uuid::new_v4(),
+		trigger_id: Uuid::new_v4(),
+		seq: 1,
+		source: EventSource::DataChange,
+		topic: None,
+		event_key: Some("record-7".into()),
+		event_id,
+		cause_task_id: None,
+		cause_duty_id: None,
+		chain_depth: 1,
+		redelivered_from: None,
+		attempts: 0,
+		next_retry_at: None,
+		received_at: now,
+		payload: serde_json::json!({"change_kind": "updated", "version": 2}),
+		payload_visible: true,
+		outcome: EventOutcome::Pending,
+		reason: None,
+		task_id: None,
+		router: None,
+	};
+	let desc = event_task_description("React to paid orders.", &event, &trigger.kind, None);
+	let (_, body) = desc.split_once("<event trust=\"data\">\n").unwrap();
+	let parsed: Value = serde_json::from_str(body.strip_suffix("\n</event>").unwrap()).unwrap();
+	assert_eq!(parsed["trigger"], "data_change");
+	assert_eq!(parsed["source"], "data_change");
+	assert_eq!(parsed["node"], node);
+	assert_eq!(parsed["collection"], "orders");
+	assert_eq!(parsed["key"], "record-7");
+	assert_eq!(parsed["event_id"], event_id.to_string());
+	assert_eq!(parsed["payload"]["version"], 2);
 }

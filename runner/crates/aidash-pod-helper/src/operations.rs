@@ -1,0 +1,285 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+	io::{Seek, SeekFrom},
+	os::unix::fs::FileTypeExt,
+	process::{Command, Stdio},
+};
+pub fn base() -> PathBuf {
+	"/scratch-system".into()
+}
+pub fn validate(id: &str) -> Result<()> {
+	let base = id.strip_suffix(".left").unwrap_or(id);
+	ensure!(
+		uuid::Uuid::parse_str(base)?.to_string() == base,
+		"canonical operation UUID required"
+	);
+	Ok(())
+}
+pub fn path(id: &str, suffix: &str) -> PathBuf {
+	let dir = if matches!(suffix, "stdout" | "stderr") {
+		"operation-output"
+	} else {
+		"operations"
+	};
+	base().join(dir).join(format!("{id}.{suffix}"))
+}
+pub fn claim(id: &str, owner: Option<&str>) -> Result<bool> {
+	validate(id)?;
+	let dir = base().join("operations");
+	mkdir(&dir)?;
+	let mut f = tempfile::NamedTempFile::new_in(&dir)?;
+	if let Some(uid) = owner {
+		f.write_all(uid.as_bytes())?
+	}
+	f.as_file().sync_all()?;
+	let target = path(id, "started");
+	match fs::hard_link(f.path(), &target) {
+		Ok(()) => {
+			File::open(dir)?.sync_all()?;
+			Ok(true)
+		}
+		Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+			let Some(uid) = owner else { return Ok(false) };
+			let mut data = vec![];
+			regular(&target)?.take(512).read_to_end(&mut data)?;
+			Ok(data == uid.as_bytes())
+		}
+		Err(e) => Err(e.into()),
+	}
+}
+pub fn start(pid: u32) -> Result<u64> {
+	#[cfg(target_os = "linux")]
+	{
+		Ok(fs::read_to_string(format!("/proc/{pid}/stat"))?
+			.rsplit_once(')')
+			.and_then(|(_, fields)| fields.split_whitespace().nth(19))
+			.context("missing process start time")?
+			.parse()?)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		bail!("cannot verify Linux process {pid} on this platform")
+	}
+}
+fn state(id: &str, stop: bool) -> Result<Value> {
+	let p = path(id, "running");
+	let absent = json!({"running":false});
+	if !p.try_exists()? && !stop {
+		return Ok(absent);
+	}
+	let marker: Value = serde_json::from_reader(regular(&p)?.take(8192))?;
+	let pid = u32::try_from(marker["pid"].as_u64().context("invalid pid")?)?;
+	ensure!(pid > 1 && pid <= i32::MAX as u32, "invalid pid");
+	if marker["pod_uid"] != env::var("AIDASH_POD_UID")? {
+		ensure!(!stop, "wrong pod");
+		return Ok(absent);
+	}
+	#[cfg(target_os = "linux")]
+	let fd = if stop {
+		Some(rustix::process::pidfd_open(
+			rustix::process::Pid::from_raw(pid as i32).context("pid")?,
+			rustix::process::PidfdFlags::empty(),
+		)?)
+	} else {
+		None
+	};
+	if !start(pid).is_ok_and(|s| marker["start_time"] == s) {
+		ensure!(!stop, "supervisor identity changed");
+		return Ok(absent);
+	}
+	#[cfg(target_os = "linux")]
+	if let Some(fd) = fd {
+		rustix::process::pidfd_send_signal(fd, rustix::process::Signal::USR1)?
+	}
+	#[cfg(not(target_os = "linux"))]
+	if stop {
+		bail!("stop requires pidfd")
+	}
+	Ok(json!({"running":true,"supervisor":marker}))
+}
+fn result(id: &str) -> Result<Value> {
+	let mut b = vec![];
+	regular(&path(id, "json"))?
+		.take(65537)
+		.read_to_end(&mut b)?;
+	ensure!(b.len() <= 65536, "command result exceeds the limit");
+	Ok(serde_json::from_slice(&b)?)
+}
+fn chunk(id: &str, stream: &str, offset: Option<u64>, limit: u64) -> Result<Value> {
+	ensure!(
+		matches!(stream, "stdout" | "stderr") && (1..=262144).contains(&limit),
+		"invalid operation output"
+	);
+	let mut f = regular(&path(id, stream))?;
+	f.lock_shared()?;
+	let size = f.metadata()?.len();
+	let offset = offset.unwrap_or_else(|| size.saturating_sub(limit));
+	f.seek(SeekFrom::Start(offset))?;
+	let mut data = vec![];
+	f.take(limit).read_to_end(&mut data)?;
+	let next = offset + data.len() as u64;
+	Ok(json!({"data":STANDARD.encode(data),"next_offset":next,"size":size,"eof":next>=size}))
+}
+fn batch(uid: &str, mut remaining: u64) -> Result<Value> {
+	pod(uid)?;
+	ensure!(remaining <= 4 << 20, "invalid Background output budget");
+	let mut out = json!({});
+	for (id, q) in input(4 << 20)?.as_object().context("invalid operations")? {
+		let read = (|| -> Result<Value> {
+			validate(id)?;
+			if q["claim"] == true && claim(id, Some(uid))? {
+				return Ok(json!({"claimed":true}));
+			}
+			let receipt = if path(id, "json").try_exists()? {
+				result(id)?
+			} else {
+				Value::Null
+			};
+			let mut row = state(id, false)?;
+			row["result"] = receipt;
+			row["output"] = json!({});
+			for stream in ["stdout", "stderr"] {
+				if remaining == 0 || !path(id, stream).try_exists()? {
+					continue;
+				}
+				let offset = q["offsets"][stream].as_u64().context("missing offset")?;
+				let data = chunk(id, stream, Some(offset), remaining.min(256 << 10))?;
+				remaining -= data["next_offset"].as_u64().unwrap() - offset;
+				row["output"][stream] = data;
+			}
+			Ok(row)
+		})();
+		out[id] = read.unwrap_or_else(|e| json!({"error":e.to_string()}));
+	}
+	Ok(out)
+}
+fn names(p: &Path) -> Result<Value> {
+	directory(p)?;
+	let mut entries = vec![];
+	for entry in fs::read_dir(p)?.take(4096).flatten() {
+		if let Ok(t) = entry.file_type()
+			&& !t.is_char_device()
+		{
+			entries.push((entry.file_name().to_string_lossy().into_owned(), t.is_dir()))
+		}
+	}
+	entries.sort();
+	Ok(json!(entries))
+}
+fn python(mode: &str, uid: &str) -> Result<Value> {
+	pod(uid)?;
+	let mut child = Command::new(env::current_exe()?)
+		.args([
+			"guest-exec",
+			mode,
+			"/scratch-system/image-root/rootfs",
+			".",
+			"python3",
+			"-c",
+			"import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)",
+		])
+		.stdout(Stdio::null())
+		.stderr(Stdio::null())
+		.spawn()?;
+	let start = Instant::now();
+	while start.elapsed() < Duration::from_secs(15) {
+		if let Some(status) = child.try_wait()? {
+			return Ok(json!({"available":status.success()}));
+		}
+		sleep(Duration::from_millis(20))
+	}
+	child.kill()?;
+	child.wait()?;
+	Ok(json!({"available":false}))
+}
+fn touch(id: &str) -> Result<()> {
+	File::options()
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.mode(0o600)
+		.custom_flags(libc::O_NOFOLLOW)
+		.open(path(id, "stop"))?;
+	Ok(())
+}
+pub fn run(args: &[&str]) -> Result<()> {
+	let v = match args {
+		["results", uid, budget] => batch(uid, budget.parse()?)?,
+		["room", uid] => {
+			pod(uid)?;
+			let v: Value = serde_json::from_reader(regular(&base().join("pod-usage.json"))?)?;
+			ensure!(
+				v["pod_uid"] == *uid
+					&& (0.0..=3.0)
+						.contains(&(now() - v["sampled_at"].as_f64().context("sample time")?)),
+				"no current sample for this allocation"
+			);
+			v
+		}
+		["foldscope"] => {
+			let mut v = json!({});
+			for (k, s) in [("root", ""), ("threads", "threads"), ("duties", "duties")] {
+				v[k] = names(&base().join("upper/work").join(s)).unwrap_or(json!([]))
+			}
+			v
+		}
+		["python-check", mode, uid] => python(mode, uid)?,
+		[op, id, rest @ ..] => {
+			validate(id)?;
+			match (*op, rest) {
+				("result" | "command-result", []) => result(id)?,
+				("running", []) => state(id, false)?,
+				("output" | "log", [stream, offset, n]) => chunk(
+					id,
+					stream,
+					if *offset == "tail" {
+						None
+					} else {
+						Some(offset.parse()?)
+					},
+					n.parse()?,
+				)?,
+				("claim", [] | [_] | [_, "recover"]) => {
+					let uid = env::var("AIDASH_POD_UID")?;
+					pod(rest.first().copied().unwrap_or(&uid))?;
+					let created = claim(id, Some(&uid))?;
+					if created || rest.len() == 1 {
+						touch(id)?
+					}
+					json!({"created":created})
+				}
+				("stop" | "forget", [] | [_]) => {
+					if let Some(uid) = rest.first() {
+						pod(uid)?
+					}
+					if *op == "stop" {
+						touch(id)?;
+						state(id, true)?;
+					} else {
+						for suffix in [
+							"started",
+							"running",
+							"running.new",
+							"new",
+							"json",
+							"stdout",
+							"stderr",
+						] {
+							if let Err(e) = fs::remove_file(path(id, suffix))
+								&& e.kind() != io::ErrorKind::NotFound
+							{
+								return Err(e.into());
+							}
+						}
+					}
+					return Ok(());
+				}
+				_ => bail!("invalid operation"),
+			}
+		}
+		_ => bail!("invalid arguments"),
+	};
+	println!("{v}");
+	Ok(())
+}

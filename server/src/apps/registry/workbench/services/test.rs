@@ -28,6 +28,7 @@ pub async fn provide_test(#[inject] runtime: Federation) -> BehavioralTests {
 impl BehavioralTests {
 	pub(crate) async fn answer_approval(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		input: crate::apps::registry::workbench::serializers::test::TestApprovalAnswer,
@@ -36,6 +37,7 @@ impl BehavioralTests {
 		use aidash_application::registry::workbench::sandbox::approval;
 		approval::answer(
 			&crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor),
+			outside,
 			id,
 			input.approval_id,
 			match input.choice {
@@ -46,10 +48,16 @@ impl BehavioralTests {
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn get_limits(&self, actor: Actor, id: Uuid) -> Result<TestLimits> {
+	pub(crate) async fn get_limits(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<TestLimits> {
 		Ok(
 			aidash_application::registry::workbench::sandbox::get_limits(
 				&crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor),
+				outside,
 				id,
 			)
 			.await?
@@ -58,6 +66,7 @@ impl BehavioralTests {
 	}
 	pub(crate) async fn set_limits(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		input: TestLimits,
@@ -65,6 +74,7 @@ impl BehavioralTests {
 		let repository = crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor);
 		let result = aidash_application::registry::workbench::sandbox::set_limits(
 			&repository,
+			outside,
 			tenant,
 			input.into(),
 		)
@@ -78,31 +88,47 @@ impl BehavioralTests {
 	/// A Tenant's limits and the Deployment's ceilings (#361).
 	pub(crate) async fn tenant_limits(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 	) -> Result<TenantTestLimits> {
 		aidash_domain::policy::identifier(&tenant)?;
 		let repository = crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor);
-		let result =
-			aidash_application::registry::workbench::sandbox::tenant_limits(&repository, tenant)
-				.await;
+		let result = aidash_application::registry::workbench::sandbox::tenant_limits(
+			&repository,
+			outside,
+			tenant,
+		)
+		.await;
 		repository
 			.tenant_actions
 			.record_denial(&self.runtime.store.pool)
 			.await?;
 		Ok(result?)
 	}
-	pub(crate) async fn sessions(&self, actor: Actor, id: Uuid) -> Result<Vec<TestSession>> {
+	pub(crate) async fn sessions(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<Vec<TestSession>> {
 		aidash_application::registry::workbench::sandbox::sessions(
 			&crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor),
+			outside,
 			id,
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn stop(&self, actor: Actor, id: Uuid) -> Result<TestSession> {
+	pub(crate) async fn stop(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<TestSession> {
 		aidash_application::registry::workbench::sandbox::stop(
 			&crate::bootstrap::workbench_sandbox_repository(&self.runtime, actor),
+			outside,
 			id,
 		)
 		.await

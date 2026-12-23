@@ -60,25 +60,91 @@ pub(crate) async fn authorize<'a>(
 	let run = scope.run_id.ok_or(Error::Forbidden)?;
 	let home = separate_home(&scope.id.tenant, &scope.id.node).await?;
 	let tenant = TenancyScope::tenant(&scope.id.tenant)?;
-	// At home the request and Catalog share a single transaction and pool slot.
-	let mut home_tx = match home {
-		Some(authority) => Some(authority.pool.begin(&tenant).await?),
-		None => None,
-	};
-	let mut tx = if home_tx.is_some() {
-		store.pool.begin_in_cell(&tenant).await?
-	} else {
-		store.pool.begin(&tenant).await?
-	};
-	let mut record = RequestRecord::objects()
-		.filter(RequestRecord::field_id().eq(id))
-		.filter(RequestRecord::field_tenant().eq(scope.id.tenant.clone()))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
+	let call = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| match home {
+			Some(authority) => {
+				authority
+					.pool
+					.scoped_with(outside, &tenant, async |home_tx| {
+						let mut tx = store.pool.begin_in_cell(&tenant).await?;
+						let call = authorize_in(
+							store,
+							&scope.id,
+							id,
+							run,
+							service,
+							method,
+							path,
+							query,
+							Some(authority),
+							Some(home_tx),
+							&mut tx,
+						)
+						.await?;
+						tx.commit().await?;
+						Ok(call)
+					})
+					.await
+			}
+			None => {
+				store
+					.pool
+					.scoped_with(outside, &tenant, async |tx| {
+						authorize_in(
+							store, &scope.id, id, run, service, method, path, query, None, None, tx,
+						)
+						.await
+					})
+					.await
+			}
+		},
+	))
+	.await?;
+	Ok(call)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_in(
+	store: &Store,
+	scope_id: &ScopeId,
+	id: Uuid,
+	run: Uuid,
+	service: &str,
+	method: &str,
+	path: &str,
+	query: Option<&str>,
+	home: Option<&Store>,
+	mut home_tx: Option<&mut Transaction>,
+	tx: &mut Transaction,
+) -> Result<AuthorizedCall> {
+	use reinhardt::query::ExprTrait as _;
+
+	let mut req_query = reinhardt::query::Query::select();
+	req_query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(scope_id.tenant.clone())),
+		);
+	let mut record = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		req_query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<RequestRecord>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)?;
 	let expires_at = record
 		.attachment_deadline
 		.take()
@@ -91,8 +157,8 @@ pub(crate) async fn authorize<'a>(
 		|| record.path != path
 		|| record.query_digest != digest
 		|| record.status != 0
-		|| revoked(&mut tx, &scope.id.tenant, run).await?
-		|| !space_services(&mut tx, &scope.id).await?.contains(service)
+		|| revoked(tx, &scope_id.tenant, run).await?
+		|| !space_services(tx, scope_id).await?.contains(service)
 	{
 		return Err(Error::Forbidden);
 	}
@@ -100,11 +166,11 @@ pub(crate) async fn authorize<'a>(
 		id: service.to_owned(),
 		version: record.service_version.clone().ok_or(Error::Forbidden)?,
 	};
-	let entry = approved_service(&mut tx, &scope.id, &pin).await?;
+	let entry = approved_service(tx, scope_id, &pin).await?;
 	// A live lease can still predate a withdrawal. A different definition
 	// under the same pin must never redirect the already admitted request.
-	if let Some(authority) = home_tx.as_mut()
-		&& approved_service(authority, &scope.id, &pin).await? != entry
+	if let Some(authority) = home_tx.as_deref_mut()
+		&& approved_service(authority, scope_id, &pin).await? != entry
 	{
 		return Err(Error::Forbidden);
 	}
@@ -124,10 +190,10 @@ pub(crate) async fn authorize<'a>(
 	let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
 	let value = if let Some(resource) = &definition.oauth_connection {
 		let (value, _) = secrets
-			.connection_material(&mut tx, &scope.id, run, resource, &definition)
+			.connection_material(tx, scope_id, run, resource, &definition)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::NotFound(_) => {
+				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 					Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
 				}
 				other => other,
@@ -136,7 +202,7 @@ pub(crate) async fn authorize<'a>(
 	} else {
 		let (value, _, secret) = secrets
 			.material(
-				&scope.id,
+				scope_id,
 				&format!("{service}@{}", entry.version),
 				&definition,
 			)
@@ -153,15 +219,11 @@ pub(crate) async fn authorize<'a>(
 	};
 	// The row lock serializes delivery with both replays and settlement.
 	// Commit the consumed deadline before any request can leave this process.
-	require_writable(&mut tx, &scope.id.tenant, &scope.id.node).await?;
+	require_writable(tx, &scope_id.tenant, &scope_id.node).await?;
 	RequestRecord::objects()
-		.save_with_executor(&mut *tx, &record)
+		.save_with_executor(&mut **tx, &record)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
-	tx.commit().await?;
-	if let Some(authority) = home_tx {
-		authority.commit().await?;
-	}
 	Ok(AuthorizedCall {
 		target,
 		expires_at,

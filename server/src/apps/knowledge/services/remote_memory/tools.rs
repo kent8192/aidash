@@ -9,7 +9,8 @@ use super::super::native_memory as memory;
 use crate::apps::knowledge::repositories::{
 	access::Lease, native_memory as repository, remote_memory_reads, units,
 };
-use crate::{Error, Result, database::native, store::Store};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+use crate::{Error, Result, store::Store};
 use aidash_domain::{
 	memory::{Change, Evidence, Recall, RecallQuery, Unit, Verification},
 	semantic::{
@@ -17,9 +18,7 @@ use aidash_domain::{
 		remote::{Binding as Semantic, NativeBinding, NativeContext, NativeRecall},
 	},
 };
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use uuid::Uuid;
 
 struct RecallSelection {
@@ -68,30 +67,41 @@ impl RecallSelection {
 }
 
 /// The grant's native binding, still current on the Home.
-async fn binding(store: &Store, lease: &mut Lease<'_>, grant: Uuid) -> Result<NativeBinding> {
-	let saved: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("semantic"))
-			.from(Alias::new("authorization_remote_grants"))
-			.and_where(Expr::col("id").eq(Expr::value(grant)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+pub(crate) async fn binding(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	grant: Uuid,
+	exclusive_thread: bool,
+) -> Result<NativeBinding> {
+	let mut query = Query::select();
+	query
+		.column(Alias::new("semantic"))
+		.from(Alias::new("authorization_remote_grants"))
+		.and_where(Expr::col("id").eq(Expr::value(grant)));
+	let saved: Option<serde_json::Value> = lock_order::scalar_optional(
+		lease.tx().as_mut(),
+		LockResource::AuthorizationRemoteGrants,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Share,
+		None,
+		query,
 	)
-	.scalar_optional(&mut **lease.tx())
 	.await?;
 	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
 	let binding = semantic
 		.native()
 		.ok_or_else(|| Error::Invalid("this Remote Grant carries no Home memory".into()))?
 		.clone();
-	let current = super::bind(
+	let current = super::bind_mode(
 		store.deployment.as_str(),
 		lease,
 		binding.participant.bank.thread,
 		&binding.selection,
 		binding.generation.as_ref(),
+		exclusive_thread,
 	)
-	.await?;
+	.await?
+	.pinned_by(&binding);
 	if current != binding {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}
@@ -119,12 +129,11 @@ pub(crate) async fn recall(
 	query: RecallQuery,
 	reflect: bool,
 ) -> Result<serde_json::Value> {
-	let binding = {
-		let mut lease = saved.open(store, Uuid::nil()).await?;
-		let found = binding(store, &mut lease, grant).await;
-		saved.drain(&mut lease);
-		lease.finish(found).await?
-	};
+	let binding = saved
+		.scoped(outside, store, Uuid::nil(), async |lease| {
+			binding(store, lease, grant, false).await
+		})
+		.await?;
 	if reflect {
 		// A reflection is the Agent's own synthesis over its participant bank.
 		let declared = binding
@@ -132,12 +141,11 @@ pub(crate) async fn recall(
 			.iter()
 			.find(|declared| declared.bank == *binding.write_bank())
 			.ok_or(Error::Forbidden)?;
-		{
-			let mut lease = saved.open(store, declared.bank.thread).await?;
-			let auth = units::authorize(&mut lease, &declared.bank, "memory.disclose").await;
-			saved.drain(&mut lease);
-			lease.finish(auth).await?;
-		}
+		saved
+			.scoped(outside, store, declared.bank.thread, async |lease| {
+				units::authorize(lease, &declared.bank, "memory.disclose").await
+			})
+			.await?;
 		let outcome = memory::operate_in(
 			store,
 			outside,
@@ -158,16 +166,12 @@ pub(crate) async fn recall(
 	for declared in binding.read_banks() {
 		let own = declared.bank == *binding.write_bank();
 		let read = async {
-			{
-				let mut lease = saved.open(store, declared.bank.thread).await?;
-				let auth = async {
-					units::authorize(&mut lease, &declared.bank, "memory.read").await?;
-					units::authorize(&mut lease, &declared.bank, "memory.disclose").await
-				}
-				.await;
-				saved.drain(&mut lease);
-				lease.finish(auth).await?;
-			}
+			saved
+				.scoped(outside, store, declared.bank.thread, async |lease| {
+					units::authorize(lease, &declared.bank, "memory.read").await?;
+					units::authorize(lease, &declared.bank, "memory.disclose").await
+				})
+				.await?;
 			memory::operate_in(
 				store,
 				outside,
@@ -188,7 +192,9 @@ pub(crate) async fn recall(
 		let outcome = match read {
 			Ok(outcome) => outcome,
 			// A published bank this chain may not read is left out; the Agent's own bank is not.
-			Err(Error::Forbidden | Error::Conflict(_)) if !own => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if !own => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let recall = match outcome {
@@ -219,14 +225,12 @@ pub(crate) async fn recall(
 		}
 	}
 	if !selected.units.is_empty() {
-		let mut lease = saved.open(store, binding.write_bank().thread).await?;
-		let recorded = async {
-			let capacity = remote_memory_reads::capacity(&mut lease, &binding).await?;
-			remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await
-		}
-		.await;
-		saved.drain(&mut lease);
-		lease.finish(recorded).await?;
+		saved
+			.scoped(outside, store, binding.write_bank().thread, async |lease| {
+				let capacity = remote_memory_reads::capacity(lease, &binding).await?;
+				remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await
+			})
+			.await?;
 	}
 	selected.finish()
 }
@@ -242,7 +246,7 @@ pub(crate) async fn mutate(
 	key: &str,
 	changes: &[Change],
 ) -> Result<Vec<Unit>> {
-	let binding = binding(store, lease, grant).await?;
+	let binding = binding(store, lease, grant, true).await?;
 	if !binding.writes_private_bank() {
 		return Err(Error::Forbidden);
 	}
@@ -253,9 +257,11 @@ pub(crate) async fn mutate(
 		changes: changes.to_vec(),
 	};
 	repository::lock_thread(lease, mutation.bank.thread, true).await?;
+	let held = memory::hold_mutation(lease, &mutation, None).await?;
 	memory::scope(store, lease, &mutation.bank, "memory.write").await?;
 	memory::bank_provider(lease, &mutation.bank, &mutation.provider).await?;
 	let policy = memory::policy(lease, &mutation.bank.tenant, &mutation.provider).await?;
+	let projection = held.preload_projection(lease, &mutation, &policy).await?;
 	let builtin = mutation.provider.id
 		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& mutation.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
@@ -279,7 +285,7 @@ pub(crate) async fn mutate(
 			}
 		}
 		if let Change::Correct { id, .. } | Change::Delete { id, .. } = change {
-			let existing = units::load(lease, *id, false)
+			let existing = units::load(lease, *id, true)
 				.await?
 				.ok_or(Error::Forbidden)?;
 			if existing.bank != mutation.bank || existing.content.verification != model_status {
@@ -288,7 +294,7 @@ pub(crate) async fn mutate(
 		}
 	}
 	memory::validate_direct_mutation(lease, &mutation, &policy).await?;
-	repository::mutate_by_agent(lease, &mutation, &policy.bounds).await
+	repository::mutate_by_agent(lease, &mutation, &policy.bounds, projection).await
 }
 
 #[cfg(test)]

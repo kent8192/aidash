@@ -124,7 +124,7 @@ impl Executor<'_> {
 		// The Decider is a provider call, so the step's authority transaction
 		// commits before it and resumes after (ADR 0224). The settlement below
 		// checks the approval again: a person's decision meanwhile stands.
-		guard.suspend().await?;
+		guard.release().await?;
 		let ruling = match &ports.recovery {
 			Some(recovery) => recovery.judge(outside, &gate, &judgement).await,
 			None => gate.judge_approval(outside, &judgement).await,

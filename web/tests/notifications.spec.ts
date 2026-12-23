@@ -403,3 +403,239 @@ test("recent updates and throttled requests survive a temporary state outage", a
   ).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("app notifications appear in the bell, mark read on click, and follow relative links", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const markedRead: string[] = [];
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as {
+      query: string;
+      variables?: { id?: string };
+    };
+    if (body.query.includes("markNotificationRead")) {
+      if (body.variables?.id) markedRead.push(body.variables.id);
+      return route.fulfill({ json: { data: { markNotificationRead: true } } });
+    }
+    return route.fulfill({
+      json: {
+        data: {
+          myNotifications: [
+            {
+              id: "app-note-1",
+              node: null,
+              title: "Reports App",
+              body: "KGI pace dropped below target.",
+              link: "/collaboration?channel=thread-two",
+              sourceKind: "viewer_token",
+              createdAt: new Date().toISOString(),
+              readAt: null,
+            },
+          ],
+        },
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const center = page.locator(".intent-notifications");
+  const row = center.getByRole("button", {
+    name: /App notice.*KGI pace dropped below target.*Reports App/,
+  });
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect.poll(() => markedRead).toEqual(["app-note-1"]);
+  await expect(page).toHaveURL(/\/collaboration\?channel=thread-two/);
+  expect(errors).toEqual([]);
+});
+
+test("app notifications stay empty when another user has none", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  await page.route("**/api/app", (route) =>
+    route.fulfill({ json: { data: { myNotifications: [] } } }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const center = page.locator(".intent-notifications");
+  await expect(center.getByText(/KGI pace dropped/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("App notice snapshots survive HTTP and GraphQL errors and reconcile reads from a second tab", async ({
+  page,
+  context,
+}) => {
+  let readAt: string | null = null;
+  const notice = {
+    id: "shared",
+    node: null,
+    title: "Reports",
+    body: "Shared update",
+    link: null,
+    sourceKind: "viewer_token",
+    createdAt: "2026-12-19T00:00:00Z",
+  };
+  const second = await context.newPage();
+  let failure: "http" | "graphql" | "denied" | undefined;
+  let polls = 0;
+  for (const tab of [page, second]) {
+    await tab.clock.install();
+    await setup(tab, { subject: true, withoutWork: true });
+    await tab.route("**/api/app", (route) => {
+      if (route.request().postData()?.includes("markNotificationRead")) {
+        readAt = new Date().toISOString();
+        return route.fulfill({
+          json: { data: { markNotificationRead: true } },
+        });
+      }
+      if (tab === page) polls++;
+      if (failure === "http")
+        return route.fulfill({ status: 503, json: { error: "unavailable" } });
+      if (failure === "denied")
+        return route.fulfill({
+          json: {
+            errors: [
+              { message: "Access denied", extensions: { code: "FORBIDDEN" } },
+            ],
+            data: null,
+          },
+        });
+      if (failure === "graphql")
+        return route.fulfill({
+          json: {
+            errors: [{ message: "unavailable" }],
+            data: { myNotifications: [] },
+          },
+        });
+      return route.fulfill({
+        json: { data: { myNotifications: [{ ...notice, readAt }] } },
+      });
+    });
+    await tab.goto("/collaboration?channel=thread-one");
+    await expect(
+      tab
+        .getByRole("button", { name: "Notifications", exact: true })
+        .locator(".bg-brand-mark"),
+    ).toBeVisible();
+  }
+  const bell = page.getByRole("button", { name: "Notifications", exact: true });
+  const dot = bell.locator(".bg-brand-mark");
+  async function nextPoll() {
+    const previous = polls;
+    await page.clock.fastForward(31_000);
+    await expect.poll(() => polls).toBeGreaterThan(previous);
+    await page.clock.runFor(500);
+  }
+  for (const outage of ["http", "graphql"] as const) {
+    failure = outage;
+    await nextPoll();
+    await expect(dot).toBeVisible();
+  }
+  failure = undefined;
+  await nextPoll();
+  await page.clock.runFor(2500);
+  await expect(page.locator(".intent-toast")).toHaveCount(0);
+  await second
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await second
+    .getByRole("button", { name: /App notice.*Shared update/ })
+    .click();
+  await expect.poll(() => readAt).not.toBeNull();
+  await nextPoll();
+  await expect(dot).toBeHidden();
+  await bell.click();
+  await expect(
+    page.getByRole("button", { name: /App notice.*Shared update/ }),
+  ).toBeVisible();
+  for (const outage of ["denied", "http"] as const) {
+    failure = outage;
+    await nextPoll();
+    await expect(
+      page.getByRole("button", { name: /App notice.*Shared update/ }),
+    ).toHaveCount(0);
+  }
+});
+
+test("reading App notices does not acknowledge a different subject's notices in the same Tenant", async ({
+  page,
+  context,
+}) => {
+  for (const subjectName of ["alice", "bob"]) {
+    const tab = subjectName === "alice" ? page : await context.newPage();
+    await setup(tab, { subject: true, subjectName, withoutWork: true });
+    await tab.route("**/api/app", (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            myNotifications: [
+              {
+                id: subjectName,
+                node: null,
+                title: "Reports",
+                body: "Notice for " + subjectName,
+                link: null,
+                sourceKind: "viewer_token",
+                createdAt: "2026-12-19T00:00:00Z",
+                readAt: null,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    await tab.goto("/collaboration?channel=thread-one");
+    const bell = tab.getByRole("button", {
+      name: "Notifications",
+      exact: true,
+    });
+    await expect(bell.locator(".bg-brand-mark")).toBeVisible();
+    await bell.click();
+    await expect(tab.locator(".intent-notifications")).toContainText(
+      "Notice for " + subjectName,
+    );
+  }
+});
+
+test("an App API Duty decision link opens the named takeover", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, tenantActions: ["duty.administer"] });
+  const duty = {
+    id: "weekly-review",
+    title: "Weekly review",
+    mission: "Review all updates",
+    agent: { id: "reporter", version: "1.0.0" },
+    trigger: null,
+    next_scheduled_at: null,
+    status: "stopped",
+    halt: "requester_left",
+    requester: "alice",
+    thread_deleted: true,
+    may_take_over: true,
+  };
+  await page.route("**/api/duties?scope=tenant", (route) =>
+    route.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/weekly-review", (route) =>
+    route.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.goto("/settings?view=schedules&duty=weekly-review");
+  await expect(page.getByText("Review all updates")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Take over and resume" }),
+  ).toBeVisible();
+});

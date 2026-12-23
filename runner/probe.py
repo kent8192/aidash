@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-# The trusted Runner (control.py) and the GCP image build (images.py) require
+# The trusted Runner and the GCP image build (images.py) require
 # this exact evidence contract; bump all three together when it changes.
 PROTOCOL = "aidash-admission-probe/2"
 

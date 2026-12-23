@@ -8,7 +8,6 @@ pub async fn admit<R: Send>(
 	request: &ModelRequest,
 ) -> Result<Option<R>> {
 	if repository.remote() {
-		repository.suspend().await?;
 		let reservation = repository
 			.admit_remote(
 				attempt,

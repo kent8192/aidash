@@ -32,39 +32,54 @@ async fn assert_question_closed(c: &CoreFixture, id: Uuid) {
 	);
 }
 
+/// The file that holds `digest`'s bytes now: the generation its writer stored
+/// it at, or else the generation fixtures write (ADR 0255 §1a).
 pub(super) fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 	let tenant = aidash_server::capabilities::objects::digest(b"acme");
-	c.root
+	let key = c
+		.root
 		.join("tenants")
 		.join(tenant)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest)
+		.join(digest);
+	std::fs::read_dir(&key)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|entry| entry.path())
+		.next()
+		.unwrap_or_else(|| key.join("g1"))
 }
 
 /// Holds the Thread row lock that Thread deletion, a Thread run and Task
 /// admission all take, and returns the holding connection's pid.
 pub(super) async fn hold_thread_lock(
-	pool: &sqlx::PgPool,
+	pool: &aidash_server::database::native::Pool,
 	thread: Uuid,
-) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
-	use reinhardt::query::{
-		Alias, Expr, IntoIden, LockType, PostgresQueryBuilder, Query, SimpleExpr,
-	};
-	let mut blocker = pool.begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let locked: Uuid = sqlx::query_scalar(&lock)
-		.fetch_one(&mut *blocker)
+) -> (aidash_server::database::native::Transaction, i32) {
+	use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
+	let mut blocker = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *blocker,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(locked, thread);
-	let pid: i32 = sqlx::query_scalar(
+	let pid: i32 = aidash_server::database::native::query_scalar(
 		&Query::select()
 			.expr(SimpleExpr::FunctionCall(
 				Alias::new("pg_backend_pid").into_iden(),
@@ -72,7 +87,7 @@ pub(super) async fn hold_thread_lock(
 			))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut *blocker)
+	.scalar_one(&mut *blocker)
 	.await
 	.unwrap();
 	(blocker, pid)

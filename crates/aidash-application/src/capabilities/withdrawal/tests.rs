@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Error, ports::capabilities::withdrawal::OperationWithdrawalScope};
+use crate::Error;
 use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot};
 use async_trait::async_trait;
 use futures_util::FutureExt;
@@ -62,9 +62,8 @@ fn repository() -> Repository {
 		settled_by_the_sweep: None,
 	})))
 }
-#[async_trait]
-impl OperationWithdrawalRepository for Repository {
-	async fn lock(&self, area: Uuid, operation: Uuid) -> Result<Box<dyn OperationWithdrawalScope>> {
+impl Repository {
+	fn lock_scope(&self, area: Uuid, operation: Uuid) -> Result<Scope> {
 		assert_eq!(area, Uuid::from_u128(2));
 		assert_eq!(operation, Uuid::from_u128(1));
 		{
@@ -75,7 +74,80 @@ impl OperationWithdrawalRepository for Repository {
 			}
 			state.alive += 1;
 		}
-		Ok(Box::new(Scope(self.0.clone())))
+		Ok(Scope(self.0.clone()))
+	}
+}
+#[async_trait]
+impl OperationWithdrawalRepository for Repository {
+	async fn prepare_withdrawal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		area: Uuid,
+		operation: Uuid,
+	) -> Result<Option<Snapshot>> {
+		let scope = self.lock_scope(area, operation)?;
+		let snapshot = scope.snapshot();
+		match plan_withdrawal(&snapshot) {
+			WithdrawalPlan::Skip => Ok(None),
+			WithdrawalPlan::Commit(change) => {
+				scope.commit(change).await?;
+				Ok((!snapshot.never_dispatched()).then_some(snapshot))
+			}
+			WithdrawalPlan::Cancel(snapshot) => {
+				scope.finish_read().await?;
+				Ok(Some(snapshot))
+			}
+		}
+	}
+	async fn finish_withdrawal(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		area: Uuid,
+		operation: Uuid,
+		reply: &Value,
+	) -> Result<()> {
+		let scope = self.lock_scope(area, operation)?;
+		let settled = scope.snapshot();
+		let stop = WriterStop::from_reply(reply);
+		if let Some(change) = withdrawal_outcome(&settled, reply, stop) {
+			scope.commit(change).await?;
+		}
+		Ok(())
+	}
+	async fn prepare_captured_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		area: Uuid,
+		operation: Uuid,
+	) -> Result<Option<Snapshot>> {
+		let scope = self.lock_scope(area, operation)?;
+		let snapshot = scope.snapshot();
+		match plan_captured_stop(&snapshot)? {
+			CapturedStopPlan::Skip => Ok(None),
+			CapturedStopPlan::Commit(change) => {
+				scope.commit(change).await?;
+				Ok(None)
+			}
+			CapturedStopPlan::Cancel(snapshot) => {
+				scope.finish_read().await?;
+				Ok(Some(snapshot))
+			}
+		}
+	}
+	async fn finish_captured_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		area: Uuid,
+		operation: Uuid,
+		expected: &Snapshot,
+		stop: WriterStop,
+	) -> Result<()> {
+		let scope = self.lock_scope(area, operation)?;
+		let current = scope.snapshot();
+		match captured_stop_outcome(expected, &current, stop) {
+			Some(change) => scope.commit(change).await,
+			None => scope.finish_read().await,
+		}
 	}
 	async fn cancel_bound(
 		&self,
@@ -122,15 +194,14 @@ impl OperationWithdrawalRepository for Repository {
 			.unwrap_or_else(|| json!({"termination_confirmed":state.stopped})))
 	}
 }
-#[async_trait]
-impl OperationWithdrawalScope for Scope {
-	async fn finish_read(self: Box<Self>) -> Result<()> {
+impl Scope {
+	async fn finish_read(self) -> Result<()> {
 		Ok(())
 	}
 	fn snapshot(&self) -> Snapshot {
 		self.0.lock().unwrap().snapshot.clone()
 	}
-	async fn commit(self: Box<Self>, change: Change) -> Result<()> {
+	async fn commit(self, change: Change) -> Result<()> {
 		{
 			let mut state = self.0.lock().unwrap();
 			state.calls.push("commit");

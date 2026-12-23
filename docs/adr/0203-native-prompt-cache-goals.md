@@ -102,3 +102,9 @@ Use deterministic structural checks in ordinary CI. Test the numerical targets t
 Compare fixed revisions with the same inputs, Agent definitions, tools, Skills, model versions, routes, budgets, concurrency and environment. Historical rig observations motivate the work but cannot establish a causal improvement. Quality must meet predeclared noninferiority criteria. Unauthorized access, data loss, missing required pages or false completion disqualify the candidate. Require total inference cost per verified completion at or below baseline and aim for a 30% reduction. When actual charges cannot be measured, leave the actual-cost verdict open. Evaluate cache rates, token efficiency and reference-price estimates independently. An estimate cannot establish actual savings.
 
 A safe, economical improvement can ship below a cache target. Keep the shortfall open and preserve its measured causes. Roll out by route and capability for new Runs only, with independent rollback controls. See the [implementation and evaluation plan](../evaluation/2026-12-15-native-prompt-cache.md) for the comparison and rollout sequence.
+
+## Implementation note, 2026-12-17
+
+New Native V5 Runs pin the Task assignment in the initial message. Step state carries the Task ID, revision, Goal, status and outcome fields together. Accepting a Goal appends the new state to history. Runs saved before this change retain their original rendering on resume.
+
+On routes without in-history delivery, a successful Skill load can change an instruction block. Record the compatibility rebuild when the mounted Skill revision advances with changed content or the matching Registry release receipt is followed by changed content for that same release. A repeated load with unchanged content does not justify a rebuild. Unexpected changes remain visible in diagnostics. A strict development check rejects the attempt before dispatch and preserves its diagnostic without terminating the worker.

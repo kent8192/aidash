@@ -51,7 +51,7 @@ pub struct ActingPerson {
 pub trait BrowserHost: Send + Sync {
 	/// The Execution Pod of the Run's Scratch Space with the Run's credentials. `None` when
 	/// this Deployment runs none.
-	async fn pod(&self) -> Result<Option<PodContext>>;
+	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<PodContext>>;
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
 	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::Forbidden`].
@@ -282,7 +282,7 @@ async fn ensure_started(
 	if state.browser.is_some() {
 		return Ok(());
 	}
-	let pod = state.host.pod().await?.ok_or_else(|| {
+	let pod = state.host.pod(outside).await?.ok_or_else(|| {
 		Error::Conflict("RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into())
 	})?;
 	if pod.browser_credential.is_empty() {
