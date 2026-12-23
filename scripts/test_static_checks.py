@@ -1555,6 +1555,30 @@ class FlattenedErrorTests(unittest.TestCase):
         self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
 
 
+class InsertValuesTests(unittest.TestCase):
+    def errors(self, source):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("src/store.rs", source).commit()
+        return static_checks.check_insert_values(tree.root)
+
+    def test_an_expression_cannot_be_an_insert_value(self):
+        [error] = self.errors(
+            "query.values_panic([\n\tExpr::value(id),\n\tExpr::current_timestamp(),\n]);\n"
+        )
+        self.assertTrue(error.startswith("src/store.rs:3:"), error)
+        self.assertIn("from_subquery", error)
+
+    def test_plain_values_and_selected_expressions_pass(self):
+        self.assertEqual(
+            self.errors(
+                "query.values_panic([Expr::value(id), Expr::val(1)]);\n"
+                "query.from_subquery(Query::select().expr(Expr::current_timestamp()).to_owned());\n"
+            ),
+            [],
+        )
+
+
 class TransientRetryTests(unittest.TestCase):
     def tree(self):
         tree = Tree()
