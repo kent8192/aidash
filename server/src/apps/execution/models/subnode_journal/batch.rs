@@ -6,8 +6,37 @@ use reinhardt::query::{IntoIden, SimpleExpr};
 use std::cell::RefCell;
 use std::future::Future;
 
+// A savepoint can restore any earlier head, including one from before a
+// flush. Keep that chain intact until the owning attempt ends. A zero head
+// is empty and the other heads are one-based indices into this attempt.
+struct Proposal {
+	previous: usize,
+	row: JournalEvent,
+}
+
 tokio::task_local! {
-	static ROWS: RefCell<Vec<JournalEvent>>;
+	static ROWS: RefCell<Vec<Proposal>>;
+}
+
+fn proposals(
+	mut head: usize,
+	include: impl Fn(&JournalEvent) -> bool,
+) -> Result<Vec<JournalEvent>> {
+	ROWS.with(|rows| {
+		let rows = rows.borrow();
+		let mut selected = Vec::new();
+		while head != 0 {
+			let proposal = rows
+				.get(head - 1)
+				.ok_or_else(|| Error::Internal("Invalid Subnode append cursor".into()))?;
+			if include(&proposal.row) {
+				selected.push(proposal.row.clone());
+			}
+			head = proposal.previous;
+		}
+		selected.reverse();
+		Ok(selected)
+	})
 }
 const CURSOR: &str = "aidash.subnode_append_cursor";
 use aidash_application::subnode_journal::SEQUENCE_CONFLICT;
@@ -23,19 +52,38 @@ pub(crate) fn conflicted(error: &Error) -> bool {
 	matches!(error,Error::ToolRetry{message,..} if message==SEQUENCE_CONFLICT)
 }
 
+/// Nested delivery may defer a business refusal. Neither a Journal race
+/// nor a transient database abort can be converted to a partial success.
+/// Only a sequence conflict is retried by the Journal loop.
+pub(crate) fn requires_rollback(error: &Error) -> bool {
+	conflicted(error)
+		|| error.is_transient_database()
+		|| matches!(
+			error,
+			Error::StaleInference
+				| Error::TransactionPending
+				| Error::PolicyBusy { .. }
+				| Error::RunLockContended
+		)
+}
+
 pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
 	ROWS.scope(RefCell::default(), future).await
 }
 /// Retry the operation that owns the transaction; each attempt gets a fresh batch.
+/// `retry!(outside; work)` also stops once `outside` may not open another
+/// transaction, because the last one ended without confirming its rollback.
 macro_rules! retry {
-	($work:expr) => {
+	(@while $usable:expr; $work:expr) => {
 		async {
 			let mut attempt = 0;
 			loop {
 				attempt += 1;
 				let result =
 					$crate::apps::execution::models::subnode_journal::batch::scope($work).await;
+				let usable: bool = $usable;
 				if attempt == aidash_application::subnode_journal::MAX_ATTEMPTS
+					|| !usable
 					|| !result.as_ref().is_err_and(
 						$crate::apps::execution::models::subnode_journal::batch::conflicted,
 					) {
@@ -44,9 +92,39 @@ macro_rules! retry {
 			}
 		}
 	};
+	($work:expr) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(@while true; $work)
+	};
+	($outside:expr; $work:expr) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(
+			@while $outside.is_usable(); $work
+		)
+	};
 }
 pub(crate) use retry;
 
+macro_rules! transaction_with {
+	($outside:expr, $pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!($outside; async {
+			use $crate::apps::execution::models::subnode_journal::batch;
+			$pool
+				.scoped_with($outside, $tenant, async |$tx| {
+					batch::begin(&mut **$tx).await?;
+					let result: $crate::Result<_> =
+						$crate::database::native::borrowed(async { $body }).await;
+					batch::finish(&mut **$tx, result).await
+				})
+				.await
+		})
+	};
+}
+pub(crate) use transaction_with;
+
+/// [`transaction_with!`] for the background owners that no task capability
+/// reaches yet: the Card Writer and the Card sweep. Sealing [`Pool::begin`]
+/// (#2202) removes it.
+///
+/// [`Pool::begin`]: crate::database::native::Pool::begin
 macro_rules! transaction {
 	($pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
 		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
@@ -54,9 +132,17 @@ macro_rules! transaction {
 			let mut owner = $pool.begin($tenant).await?;
 			batch::begin(&mut *owner).await?;
 			let $tx = &mut owner;
-			let result: $crate::Result<_> = async { $body }.await;
-			let value = result?;
-			batch::flush(&mut *owner).await?;
+			let result: $crate::Result<_> =
+				$crate::database::native::borrowed(async { $body }).await;
+			let value = match batch::finish(&mut *owner, result).await {
+				Ok(value) => value,
+				Err(cause) => {
+					if let Err(error) = owner.rollback().await {
+						tracing::warn!(%error, "rolling back a journal attempt failed");
+					}
+					return Err(cause);
+				}
+			};
 			owner.commit().await?;
 			Ok(value)
 		})
@@ -107,31 +193,34 @@ async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
 		})
 		.transpose()
 }
-pub(super) async fn pending(
+pub(crate) async fn pending(
 	tx: &mut dyn TransactionExecutor,
-	stream: &Stream,
+	tenant: &str,
+	subnodes: &BTreeSet<Uuid>,
 ) -> Result<Vec<JournalEvent>> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(Vec::new());
 	};
-	Ok(ROWS.with(|rows| {
-		rows.borrow()[..count]
-			.iter()
-			.filter(|r| r.tenant == stream.tenant && r.subnode == stream.subnode)
-			.cloned()
-			.collect()
-	}))
+	proposals(count, |row| {
+		row.tenant == tenant && subnodes.contains(&row.subnode)
+	})
 }
 pub(super) async fn stage(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<bool> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(false);
 	};
-	ROWS.with(|rows| {
+	let head = ROWS.with(|rows| {
 		let mut rows = rows.borrow_mut();
-		rows.truncate(count);
-		rows.push(row.clone());
-	});
-	set_cursor(tx, count + 1).await?;
+		if count > rows.len() {
+			return Err(Error::Internal("Invalid Subnode append cursor".into()));
+		}
+		rows.push(Proposal {
+			previous: count,
+			row: row.clone(),
+		});
+		Ok(rows.len())
+	})?;
+	set_cursor(tx, head).await?;
 	Ok(true)
 }
 
@@ -139,11 +228,7 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 	let Some(count) = cursor(tx).await? else {
 		return Ok(());
 	};
-	let rows = ROWS.with(|rows| {
-		let mut rows = rows.take();
-		rows.truncate(count);
-		rows
-	});
+	let rows = proposals(count, |_| true)?;
 	let mut streams = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
 	for row in rows {
 		streams.entry(row.subnode).or_default().push(row);
@@ -165,8 +250,8 @@ pub(crate) async fn flush(tx: &mut dyn TransactionExecutor) -> Result<()> {
 		let mut after = before.clone();
 		for row in rows {
 			let event: Event = serde_json::from_value(row.event.0.clone())?;
-			after
-				.apply(&event)
+			after = after
+				.appended(&event)
 				.map_err(|why| Error::Internal(format!("Invalid pending event: {why:?}")))?;
 			insert(tx, &row).await?;
 		}

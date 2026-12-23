@@ -8,11 +8,11 @@ use crate::apps::{
 		services::{authority, fault},
 	},
 };
-use crate::{Error, authorization::access::NativeAccess, federation::Federation};
+use crate::{Error, authorization::access::Access, federation::Federation};
 use aidash_application::{
 	Result,
 	ports::transactions::participation::{
-		ParticipantRepository, ParticipantScope, PendingParticipants,
+		ParticipantOps, ParticipantRepository, ParticipantScope, PendingParticipants,
 	},
 };
 use aidash_domain::{
@@ -24,6 +24,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -87,16 +88,16 @@ pub(crate) async fn require_live_participant(
 		.await
 }
 
-enum Transaction {
+enum Transaction<'a> {
 	Standalone(Box<dyn TransactionExecutor>),
-	Admitted(Box<NativeAccess>),
+	Admitted(&'a mut Access),
 }
 
-impl Transaction {
+impl Transaction<'_> {
 	fn executor(&mut self) -> &mut dyn TransactionExecutor {
 		match self {
 			Self::Standalone(tx) => tx.as_mut(),
-			Self::Admitted(access) => access.tx.as_mut(),
+			Self::Admitted(access) => access.tx.native_mut(),
 		}
 	}
 	/// An admitted rollback goes through the native transaction, whose lock epoch
@@ -112,8 +113,8 @@ impl Transaction {
 	}
 }
 
-struct Scope {
-	transaction: Transaction,
+struct Scope<'a> {
+	transaction: Transaction<'a>,
 	/// Interruptions applied mutations wrote; recorded once the transaction commits.
 	interruptions: Vec<ProgressOutcome>,
 }
@@ -133,7 +134,7 @@ fn status(row: AtomicParticipant) -> LocalStatus {
 }
 
 #[async_trait]
-impl ParticipantScope for Scope {
+impl ParticipantOps for Scope<'_> {
 	async fn now(&mut self) -> Result<DateTime<Utc>> {
 		// Deadline checks run after participant and gate locks may have waited, so they
 		// read the wall clock rather than the transaction's fixed start time.
@@ -247,6 +248,10 @@ impl ParticipantScope for Scope {
 		self.interruptions.extend(scope.1);
 		applied
 	}
+}
+
+#[async_trait]
+impl ParticipantScope for Scope<'static> {
 	async fn finish(self: Box<Self>, result: Result<LocalStatus>) -> Result<LocalStatus> {
 		let Scope {
 			transaction,
@@ -254,12 +259,12 @@ impl ParticipantScope for Scope {
 			..
 		} = *self;
 		let row = match transaction {
-			Transaction::Admitted(access) => (*access).finish(result.map_err(Into::into)).await?,
 			Transaction::Standalone(tx) => {
 				let row = result?;
 				tx.commit().await.map_err(Error::from)?;
 				row
 			}
+			Transaction::Admitted(_) => unreachable!("admitted scope is closure-scoped"),
 		};
 		inference::record_interruptions(&interruptions);
 		Ok(row)
@@ -269,7 +274,7 @@ impl ParticipantScope for Scope {
 			Transaction::Standalone(tx) => {
 				tx.rollback().await.map_err(Error::from).map_err(Into::into)
 			}
-			Transaction::Admitted(access) => access.rollback().await.map_err(Into::into),
+			Transaction::Admitted(_) => unreachable!("admitted scope is closure-scoped"),
 		}
 	}
 }
@@ -306,20 +311,36 @@ impl ParticipantRepository for Repository {
 			interruptions: Vec::new(),
 		}))
 	}
-	async fn admission(
+	async fn with_admission(
 		&self,
 		caller: &str,
 		share: &Share,
-	) -> Result<Option<Box<dyn ParticipantScope>>> {
-		let Some(access) =
-			authority::admission(&self.runtime, self.admitted.as_ref(), caller, share).await?
-		else {
-			return Ok(None);
-		};
-		Ok(Some(Box::new(Scope {
-			transaction: Transaction::Admitted(Box::new(access.into_native()?)),
-			interruptions: Vec::new(),
-		})))
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn ParticipantOps) -> BoxFuture<'s, Result<LocalStatus>>
+				+ Send,
+		>,
+	) -> Result<Option<LocalStatus>> {
+		let outcome = authority::with_admission(
+			&self.runtime,
+			self.admitted.as_ref(),
+			caller,
+			share,
+			move |access| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						transaction: Transaction::Admitted(access),
+						interruptions: Vec::new(),
+					};
+					let row = work(&mut scope).await.map_err(Error::from)?;
+					Ok((row, scope.interruptions))
+				})
+			},
+		)
+		.await?;
+		Ok(outcome.map(|(row, interruptions)| {
+			inference::record_interruptions(&interruptions);
+			row
+		}))
 	}
 	async fn pending(&self) -> Result<Box<dyn PendingParticipants>> {
 		let rows = plumbing(&self.runtime, async |tx| {

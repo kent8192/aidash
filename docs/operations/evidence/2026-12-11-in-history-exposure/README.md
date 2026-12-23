@@ -1,6 +1,8 @@
 # In-history exposure probe (#1487, ADR 0188)
 
-Status: owed. The probe has not been run against any live provider. Every route
+Status: `or-responses` was checked on 2026-12-22 and failed, see
+[the result](../2026-12-22-openrouter-responses-probes/README.md#in-history-exposure-1487).
+The other routes are owed: this probe has not been run against them. Every route
 in `IN_HISTORY_EXPOSURE_ROUTES` (`crates/aidash-domain/src/model.rs`) stays
 empty, so every Run keeps rebuilding the Request Head on each Load and Unload,
 until a route's arms pass.

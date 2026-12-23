@@ -306,8 +306,8 @@ async fn observe(database_url: &str) -> Result<Value, Error> {
 		"leases",
 		count(
 			&mut tx,
-			"task_executions",
-			Expr::col(Alias::new("lease_until")).gt(call("clock_timestamp", vec![])),
+			"run_leases",
+			Expr::col(Alias::new("until")).gt(call("clock_timestamp", vec![])),
 		)
 		.await?,
 	);

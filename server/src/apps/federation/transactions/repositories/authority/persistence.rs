@@ -47,10 +47,31 @@ pub(crate) async fn control(tx: &mut crate::database::native::Transaction) -> Re
 	Ok(())
 }
 
-pub(crate) async fn access(f: &Federation, origin: &Origin) -> Result<Access> {
-	let mut access = Access::begin(&f.store, &origin.identity()).await?;
-	control(&mut access.tx).await?;
-	Ok(access)
+pub(crate) async fn with_access_scoped<T: Send + 'static>(
+	f: &Federation,
+	origin: &Origin,
+	work: impl for<'a> FnOnce(&'a mut Access) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let store = f.store.clone();
+	let identity = origin.identity();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			Access::scoped_boxed_with(
+				outside,
+				&store,
+				&identity,
+				|access| Box::pin(async move { control(&mut access.tx).await }),
+				work,
+			)
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn bind(
@@ -177,32 +198,49 @@ pub(crate) async fn run(access: &mut Access, id: Uuid) -> Result<crate::domain::
 	.ok_or(Error::Forbidden)
 }
 
-pub(crate) async fn mapped(
+pub(crate) async fn with_mapped_scoped<T: Send + 'static>(
 	f: &Federation,
 	admitted: Option<&aidash_application::federation::inbound::Admitted>,
 	input: &Preflight,
-) -> Result<Access> {
+	work: impl for<'a> FnOnce(&'a mut Access) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
 	if aidash_domain::nodes::same_deployment(&input.coordinator, f.config.deployment.as_str()) {
-		return access(&f.using_control_pool(), &input.origin).await;
+		return with_access_scoped(&f.using_control_pool(), &input.origin, work).await;
 	}
-	let admitted = admitted.ok_or(Error::Forbidden)?;
+	let admitted = admitted.cloned().ok_or(Error::Forbidden)?;
 	let control_runtime = f.using_control_pool();
-	let mut access = match admitted.acting {
-		// A coordinator reserves, prepares and finishes as its Node. The subject
-		// is the one the submission's preflight bound, which its Tenant mapped.
-		Acting::Node => {
-			crate::apps::identity::services::peer::mapped_access(
-				&control_runtime,
-				&admitted.receiver.node,
-				&admitted.sender.to_string(),
-				&input.origin.subject,
-			)
-			.await?
-		}
-		_ => crate::authorization::peer::access(&control_runtime, admitted).await?,
-	};
-	control(&mut access.tx).await?;
-	Ok(access)
+	let origin_subject = input.origin.subject.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let setup = Box::pin(async move {
+				let mut access = match admitted.acting {
+					// A coordinator reserves, prepares and finishes as its Node. The subject
+					// is the one the submission's preflight bound, which its Tenant mapped.
+					Acting::Node => {
+						crate::apps::identity::services::peer::mapped_access(
+							&control_runtime,
+							&admitted.receiver.node,
+							&admitted.sender.to_string(),
+							&origin_subject,
+						)
+						.await?
+					}
+					_ => crate::authorization::peer::access(&control_runtime, &admitted).await?,
+				};
+				control(&mut access.tx).await?;
+				Ok(Some(access))
+			});
+			Access::scoped_boxed(outside, setup, move |access, _within| work(access))
+				.await
+				.map(|value| value.expect("mapped access always opens"))
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn settle(f: &Federation, id: Uuid, node: &str, outcome: &str) -> Result<()> {

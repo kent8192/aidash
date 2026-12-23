@@ -28,6 +28,7 @@ struct FixtureAccess;
 impl aidash_application::provider_access::ProviderAccess for FixtureAccess {
 	async fn resolve(
 		&self,
+		_: &mut OutsideTx,
 		_: &Context,
 		endpoint: &str,
 		_: &aidash_application::provider_access::Source,
@@ -40,6 +41,7 @@ impl aidash_application::provider_access::ProviderAccess for FixtureAccess {
 	}
 	async fn check(
 		&self,
+		_: &mut OutsideTx,
 		_: &Context,
 		_: &str,
 		_: &aidash_application::provider_access::Source,
@@ -119,13 +121,12 @@ async fn openrouter_gemini_sends_approved_dimensions_and_bearer_credentials(
 	}));
 	let mut config = configuration(endpoint);
 	config.dimensions = dimensions;
-	let result = embed(
-		&FixtureAccess,
-		&Context::default(),
-		&clients().unwrap(),
-		&config,
-		input_text,
-	)
+	let ctx = Context::default();
+	let cl = clients().unwrap();
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| embed(outside, &FixtureAccess, &ctx, &cl, &config, input_text).await,
+	))
 	.await
 	.unwrap();
 	assert_eq!(result.vector.len(), dimensions);
@@ -156,13 +157,13 @@ async fn keyless_embedding_sends_no_openrouter_fields() {
 	config.provider = "openai_compatible".into();
 	config.model = "local-embed".into();
 	config.dimensions = 3;
-	let result = embed(
-		&permitting(&endpoint),
-		&Context::default(),
-		&clients().unwrap(),
-		&config,
-		"text",
-	)
+	let access = permitting(&endpoint);
+	let ctx = Context::default();
+	let cl = clients().unwrap();
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| embed(outside, &access, &ctx, &cl, &config, "text").await,
+	))
 	.await
 	.unwrap();
 	assert_eq!(result.vector, vec![1.0, 0.0, 0.0]);
@@ -191,14 +192,14 @@ async fn openrouter_withholds_output_that_violates_the_approved_contract(#[case]
 	}));
 	let mut config = configuration(endpoint);
 	config.dimensions = 1;
+	let access = permitting(&config.endpoint);
+	let ctx = Context::default();
+	let cl = clients().unwrap();
 	assert!(matches!(
-		embed(
-			&permitting(&config.endpoint),
-			&Context::default(),
-			&clients().unwrap(),
-			&config,
-			"query"
-		)
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| { embed(outside, &access, &ctx, &cl, &config, "query").await }
+		))
 		.await,
 		Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::ProviderContract
@@ -257,13 +258,14 @@ async fn interrupted_response_body_is_an_outage_and_malformed_json_a_contract_vi
 		axum::serve(listener, app).await.unwrap();
 	}));
 	// Act
-	let result = embed(
-		&permitting(&endpoint),
-		&Context::default(),
-		&clients().unwrap(),
-		&configuration(endpoint),
-		"query",
-	)
+	let access = permitting(&endpoint);
+	let ctx = Context::default();
+	let cl = clients().unwrap();
+	let config = configuration(endpoint);
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| embed(outside, &access, &ctx, &cl, &config, "query").await,
+	))
 	.await;
 	// Assert
 	if matches!(body, Body::Interrupted) {
@@ -301,13 +303,12 @@ async fn image_embedding_sends_validated_image_as_openrouter_content() {
 		media_type: "image/png",
 		bytes: b"\x89PNG\r\n\x1a\n",
 	};
-	let result = embed_input(
-		&FixtureAccess,
-		&Context::default(),
-		&clients().unwrap(),
-		&config,
-		input,
-	)
+	let ctx = Context::default();
+	let cl = clients().unwrap();
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| embed_input(outside, &FixtureAccess, &ctx, &cl, &config, input).await,
+	))
 	.await
 	.unwrap();
 	assert_eq!(result.vector, vec![1.0]);
@@ -316,13 +317,12 @@ async fn image_embedding_sends_validated_image_as_openrouter_content() {
 		bytes: b"\x89PNG\r\n\x1a\n",
 	};
 	assert!(
-		embed_input(
-			&FixtureAccess,
-			&Context::default(),
-			&clients().unwrap(),
-			&config,
-			invalid
-		)
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				embed_input(outside, &FixtureAccess, &ctx, &cl, &config, invalid).await
+			}
+		))
 		.await
 		.is_err()
 	);
@@ -330,13 +330,12 @@ async fn image_embedding_sends_validated_image_as_openrouter_content() {
 		.inputs
 		.remove(&aidash_domain::semantic::EmbeddingInputKind::Image);
 	assert!(
-		embed_input(
-			&FixtureAccess,
-			&Context::default(),
-			&clients().unwrap(),
-			&config,
-			input
-		)
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				embed_input(outside, &FixtureAccess, &ctx, &cl, &config, input).await
+			}
+		))
 		.await
 		.is_err()
 	);
@@ -366,13 +365,12 @@ async fn described_image_sends_its_description_and_image_as_one_content() {
 	};
 
 	// Act
-	let result = embed_input(
-		&FixtureAccess,
-		&Context::default(),
-		&clients().unwrap(),
-		&config,
-		input,
-	)
+	let ctx = Context::default();
+	let cl = clients().unwrap();
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| embed_input(outside, &FixtureAccess, &ctx, &cl, &config, input).await,
+	))
 	.await;
 
 	// Assert
@@ -383,14 +381,84 @@ async fn described_image_sends_its_description_and_image_as_one_content() {
 		bytes: b"\x89PNG\r\n\x1a\n",
 	};
 	assert!(
-		embed_input(
-			&FixtureAccess,
-			&Context::default(),
-			&clients().unwrap(),
-			&config,
-			blank
-		)
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				embed_input(outside, &FixtureAccess, &ctx, &cl, &config, blank).await
+			}
+		))
 		.await
 		.is_err()
+	);
+}
+
+/// Records what an attempt did. Its first record outlasts the caller's deadline.
+#[derive(Default)]
+struct SlowRecord(std::sync::Mutex<Vec<&'static str>>);
+#[async_trait::async_trait]
+impl EmbeddingDispatch for SlowRecord {
+	async fn begin(&self, outside: Option<&mut OutsideTx>) -> Result<()> {
+		outside
+			.expect("the send has a capability")
+			.exclusive_disposing("dispatch record", async || {
+				tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+				self.0.lock().unwrap().push("begin");
+				(Ok(()), true)
+			})
+			.await
+	}
+	async fn withdraw(&self, _: Option<&mut OutsideTx>) -> Result<()> {
+		self.0.lock().unwrap().push("withdraw");
+		Ok(())
+	}
+	async fn received(&self, _: Option<&mut OutsideTx>, _: &[f32]) -> Result<()> {
+		self.0.lock().unwrap().push("received");
+		Ok(())
+	}
+}
+
+/// A dispatch record that waited past the deadline must not be followed by the
+/// paid request, and the attempt counts as never used (#2015).
+#[tokio::test]
+async fn an_expired_deadline_sends_nothing_and_takes_the_attempt_back() {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+	let mut config = configuration(endpoint.clone());
+	config.provider = "openai_compatible".into();
+	config.model = "local-embed".into();
+	config.dimensions = 3;
+	let record = SlowRecord::default();
+	let access = permitting(&endpoint);
+	let context = Context::default();
+	let clients = clients().unwrap();
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let prepared = prepare_embed_input(
+				outside,
+				&access,
+				&context,
+				&clients,
+				&config,
+				aidash_domain::semantic::EmbeddingInput::Text("text"),
+			)
+			.await
+			.unwrap();
+			let ended = outside
+				.deadline(std::time::Duration::from_millis(20))
+				.run(prepared.send(outside, Some(&record)))
+				.await;
+			assert!(outside.is_usable());
+			ended
+		},
+	))
+	.await;
+	assert!(ended.is_err());
+	assert_eq!(*record.0.lock().unwrap(), ["begin", "withdraw"]);
+	// Nobody connected, so no request was even started.
+	assert!(
+		tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+			.await
+			.is_err()
 	);
 }

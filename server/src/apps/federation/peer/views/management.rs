@@ -25,7 +25,12 @@ pub async fn discover(
 	Query(sender): Query<SendingNode>,
 	Json(query): Json<Search>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.discover(actor, sender.node, query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.discover(outside, actor, sender.node, query).await,
+		))
+		.await,
+	)
 }
 
 #[get("/.well-known/aidash", name = "identity", auth = "public")]

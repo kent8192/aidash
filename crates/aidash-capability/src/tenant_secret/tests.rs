@@ -73,7 +73,8 @@ fn provider_claims() -> Claims {
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 100,
+		output_limit: None,
+		max_output_tokens: Some(100),
 		cache_breakpoints: false,
 		hosts: vec![],
 	}

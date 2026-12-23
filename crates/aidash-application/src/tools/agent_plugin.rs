@@ -208,15 +208,17 @@ impl ExecutionTool for McpPluginTool {
 	}
 	async fn mcp_round(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
 		checkpoint: Option<&aidash_domain::agent_plugin::interaction::CallCheckpoint>,
 		inputs: Option<Arc<dyn crate::ports::tools::PluginInputs>>,
 	) -> Result<aidash_domain::agent_plugin::interaction::ToolRound> {
-		let admitted = self.admit(run, input).await?;
+		let admitted = self.admit(outside, run, input).await?;
 		self.sessions
 			.round(
+				outside,
 				run.id,
 				&self.server,
 				&self.config,
@@ -243,11 +245,22 @@ impl ExecutionTool for McpPluginTool {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
-		let admitted = self.admit(run, input).await?;
-		self.dispatch(run, admitted, key).await
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.dispatch(outside, run, admitted, key).await
 	}
-	async fn admit(&self, run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		if run.id != self.run || !self.pinned(run) || !self.declared(run)? {
 			return Err(Error::Conflict(
 				"plugin tool dispatch belongs to a different pinned Run".into(),
@@ -256,9 +269,16 @@ impl ExecutionTool for McpPluginTool {
 		validate_arguments(&self.tool.input_schema, &input)?;
 		Ok(input)
 	}
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.sessions
 			.call(
+				outside,
 				run.id,
 				&self.server,
 				&self.config,
@@ -326,11 +346,22 @@ impl ExecutionTool for StdioPluginTool {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
-		let admitted = self.admit(run, input).await?;
-		self.dispatch(run, admitted, key).await
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.dispatch(outside, run, admitted, key).await
 	}
-	async fn admit(&self, run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		if run.id != self.run || !pinned_in(run, &self.server, &self.tool) || !self.declared(run)? {
 			return Err(Error::Conflict(
 				"plugin tool dispatch belongs to a different pinned Run".into(),
@@ -339,9 +370,16 @@ impl ExecutionTool for StdioPluginTool {
 		validate_arguments(&self.tool.input_schema, &input)?;
 		Ok(input)
 	}
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.sessions
 			.call(
+				outside,
 				run.id,
 				&self.server,
 				&self.config,

@@ -89,7 +89,7 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 		.await
 		.unwrap()
 		.remove(0);
-	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let task = Task::objects()
 		.filter(Task::field_id().eq(execution.task))
 		.get_with_db(&mut app.database.lease.handle())

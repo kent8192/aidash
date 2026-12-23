@@ -29,7 +29,7 @@ pub async fn visible(scope: &mut dyn EventScope, event: &Event, node: &str) -> R
 	.await;
 	match result {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -101,7 +101,7 @@ async fn entries(
 		.await;
 		match checked {
 			Ok(entry) => output.push(entry),
-			Err(Error::Forbidden) if !single => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) if !single => {}
 			Err(error) => return Err(error),
 		}
 	}

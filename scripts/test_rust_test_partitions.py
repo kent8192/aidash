@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -55,6 +56,7 @@ else:
         with tempfile.TemporaryDirectory(prefix="aidash-coverage-contract-", dir="/tmp") as temporary:
             root = Path(temporary).resolve() / "fixture with spaces"
             root.mkdir()
+            shutil.copy(ROOT / "rust-toolchain.toml", root)
             sources = {
                 "Cargo.toml": '[workspace]\nmembers = ["business", "server"]\nresolver = "3"\n',
                 "business/Cargo.toml": '[package]\nname = "aidash-domain"\nversion = "0.0.0"\nedition = "2024"\n',
@@ -86,9 +88,12 @@ path = "src/apps/identity/tests/authorization.rs"
 name = "scoped_remote_execution"
 path = "src/apps/identity/tests/scoped_remote_execution.rs"
 """,
+                "server/src/main.rs": 'fn main() { println!("ready"); }\n',
                 "server/src/lib.rs": "pub fn permitted(value: u8) -> bool { aidash_domain::permitted(value) }\n",
                 "server/src/apps/identity/tests/scoped_remote_execution.rs": 'include!("authorization.rs");\n',
                 "server/src/apps/identity/tests/authorization.rs": """fn record(name: &str) {
+    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_aidash-server"))
+        .status().unwrap().success());
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().create(true).append(true)
         .open(std::env::var("AIDASH_SHARD_TRACE").unwrap()).unwrap();
@@ -218,6 +223,39 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             ])
             self.assertTrue(set(executed[0]).isdisjoint(executed[1]))
             self.assertTrue(all(shard_hits[0][line] + shard_hits[1][line] > 0 for line in shard_hits[0]))
+
+            # Recreate a fresh checkout's target for each consumer of one build.
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("test-rust.sh", "rust-test-partitions.py", "rust-test-shard.py", "rust-test-archive.py"):
+                shutil.copy(ROOT / "scripts" / name, scripts)
+            # This fixture has no database dependency.
+            postgres = scripts / "build-test-postgres.sh"
+            postgres.write_text("#!/bin/sh\nexit 0\n")
+            postgres.chmod(0o755)
+            env.pop(key)
+            env.pop("CARGO_BUILD_BUILD_DIR")
+            shared = root / "shared"
+            env["AIDASH_COVERAGE_TARGET_DIR"] = str(shared)
+            command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
+            subprocess.run([*command, "--build-archive"], cwd=root, env=env, check=True)
+            for attempt, shard in [(1, n) for n in PARTITIONS.SHARDS] + [(2, 1)]:
+                env["GITHUB_RUN_ATTEMPT"] = str(attempt)
+                if attempt == 2:
+                    (root / "rust-tests-identity.tar.gz").unlink()
+                    (root / "coverage" / "rust-identity-1.lcov").unlink()
+                shutil.rmtree(shared)
+                trace = root / f"shared-{attempt}-{shard}.log"
+                env["AIDASH_SHARD_TRACE"] = str(trace)
+                subprocess.run([*command, "--run-archive", "--shard", str(shard)],
+                               cwd=root, env=env, check=True)
+                self.assertCountEqual(trace.read_text().splitlines(), executed[shard - 1])
+                report = root / "coverage" / f"rust-identity-{shard}.lcov"
+                records = [r for r in report.read_text().split("end_of_record") if dependency in r]
+                self.assertEqual(len(records), 1)
+                self.assertEqual({line.split(",")[0]: int(line.split(",")[1])
+                                  for line in records[0].splitlines() if line.startswith("DA:")},
+                                 shard_hits[shard - 1])
 
 
 if __name__ == "__main__":

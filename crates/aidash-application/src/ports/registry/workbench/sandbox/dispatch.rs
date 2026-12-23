@@ -1,7 +1,8 @@
 //! Real-tool dispatch holds current session, draft, profile and identity leases through network I/O.
 use super::SandboxScope;
 use crate::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	tenant_secrets::{CallSecret, SecretCall},
 };
 use aidash_domain::{
@@ -12,7 +13,9 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait RealDispatchScope: SandboxScope {
@@ -20,7 +23,6 @@ pub trait RealDispatchScope: SandboxScope {
 	async fn profile(&mut self, tenant: &str, id: &str) -> Result<TestProfile>;
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry>;
 	async fn write_calls(&mut self, id: Uuid, calls: Value, running: bool) -> Result<()>;
-	async fn rollback(self: Box<Self>) -> Result<()>;
 	/// The profile Tenant's Tenant Secret, for a rule that names one, to be
 	/// sent to `endpoint`. `call` names the broker destination, methods and
 	/// Workbench subject. `secret_unavailable` when it is missing, deleted or
@@ -37,9 +39,46 @@ pub trait RealDispatchScope: SandboxScope {
 		))
 	}
 }
-#[async_trait]
+/// Work that borrows one [`RealDispatchScope`] and leaves the transaction with its scope.
+pub type RealDispatchScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn RealDispatchScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RealDispatchRepository: Send + Sync {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>>;
+	fn with_real<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: RealDispatchScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_real<'o, T: Send + 'static>(
+	repository: &'o dyn RealDispatchRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn RealDispatchScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_real(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("real dispatch scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("real dispatch scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("real dispatch scope lost its value".into()))
 }
 #[async_trait]
 pub trait PreparedRealRequest: Send {
