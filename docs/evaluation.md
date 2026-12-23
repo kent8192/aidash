@@ -300,15 +300,15 @@ the separate campaign report. No live-provider campaign was run for the
 
 `tests/evaluation/` is versioned with the code:
 
-| Path                           | Content                                                                                                        |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `corpus.toml`                  | Tasks, fixture models, fixture tools and matched comparisons (`fixed-task-corpus-v3`).                         |
-| `corpus-v1.toml`               | Archived `fixed-task-corpus-v1` for historical result validation.                                              |
-| `corpus-v2.toml`               | Archived `fixed-task-corpus-v2` for historical result validation.                                              |
-| `corpus-context-recovery.toml` | Live context-recovery variant of the five long-context tasks (`context-recovery-live-v3`).                     |
-| `snapshots/`                   | Controlled task inputs. They are embedded in the Task text.                                                    |
-| `oracles/`                     | Held-out checks. They are never sent to an Agent.                                                              |
-| `schema/*.schema.json`         | JSON Schemas of the experiment and result manifests.                                                           |
+| Path                           | Content                                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------------------ |
+| `corpus.toml`                  | Tasks, fixture models, fixture tools and matched comparisons (`fixed-task-corpus-v3`).     |
+| `corpus-v1.toml`               | Archived `fixed-task-corpus-v1` for historical result validation.                          |
+| `corpus-v2.toml`               | Archived `fixed-task-corpus-v2` for historical result validation.                          |
+| `corpus-context-recovery.toml` | Live context-recovery variant of the five long-context tasks (`context-recovery-live-v3`). |
+| `snapshots/`                   | Controlled task inputs. They are embedded in the Task text.                                |
+| `oracles/`                     | Held-out checks. They are never sent to an Agent.                                          |
+| `schema/*.schema.json`         | JSON Schemas of the experiment and result manifests.                                       |
 
 The corpus SHA-256 covers `corpus.toml` and every input and oracle file it
 references. Changing a task, an input,
