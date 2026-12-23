@@ -89,7 +89,7 @@ enum Decision {
 const READ_HOLD: &str = "A source or its read authority could not be verified.";
 fn unavailable(err: Error) -> Result<Decision> {
 	match err {
-		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
+		ref stale if evidence::is_stale(stale) => Ok(Decision::Changed),
 		Error::Forbidden
 		| Error::ForbiddenBecause(_)
 		| Error::NotFound(_)
@@ -397,6 +397,8 @@ pub(crate) enum JudgeStepOutcome {
 enum ApplyOutcome {
 	Applied,
 	DeferredSlotFull,
+	/// The files a paid verdict rests on cannot be read again yet.
+	DeferredUnread,
 }
 
 #[derive(Clone)]
@@ -1453,6 +1455,8 @@ enum LocalHandoff {
 		receipt: JudgeReceipt,
 		snapshot: evidence::Snapshot,
 	},
+	/// The evidence could not be read. No judgment was paid for.
+	Failure { error: String },
 }
 
 async fn drive_settlement_with_provider(
@@ -1516,6 +1520,22 @@ async fn drive_settlement_with_provider(
 				))
 				.await;
 				let plan = match collected {
+					// Nothing is decided and nothing is written. The item stays
+					// ready, with its lease and paid receipt if it has them, and
+					// a later evaluation reads the settled files.
+					Err(err) if evidence::is_stale(&err) => continue,
+					Err(err) if evidence::is_runner_outage(&err) => {
+						if candidate.receipt.is_some() {
+							continue;
+						}
+						// The item's own bounded backoff spaces the next tries.
+						ExecutionPlan::LocalFastPath((
+							candidate,
+							LocalHandoff::Failure {
+								error: err.to_string(),
+							},
+						))
+					}
 					Err(err) => match unavailable(err) {
 						Ok(decision) => ExecutionPlan::LocalFastPath((
 							candidate,
@@ -1587,6 +1607,22 @@ async fn drive_settlement_with_provider(
 									};
 								enqueue_judge_handoff(
 									outside, f, scope, &candidate, &payload, true, intent,
+								)
+								.await?;
+							}
+							LocalHandoff::Failure { error } => {
+								let payload = JudgeRequestPayload {
+									outcome: JudgeRequestOutcome::Failure { error },
+									evidence: None,
+								};
+								enqueue_judge_handoff(
+									outside,
+									f,
+									scope,
+									&candidate,
+									&payload,
+									false,
+									RetryIntent::CrashOrContentionRecovery,
 								)
 								.await?;
 							}
@@ -4552,6 +4588,14 @@ async fn apply_judgment_in_tx(
 		match current {
 			Ok(now) if now.fingerprint == before.fingerprint => decision,
 			Ok(_) => AppliedDecision::Changed,
+			// Keep the lease and the paid receipt: the evidence may prove
+			// unchanged once the checkpoint, the new Pod or the Runner has
+			// settled.
+			Err(err)
+				if is_paid && (evidence::is_stale(&err) || evidence::is_runner_outage(&err)) =>
+			{
+				return Ok(ApplyOutcome::DeferredUnread);
+			}
 			Err(err) => {
 				checked = unavailable(err)?;
 				AppliedDecision::from_decision(&checked)
@@ -5156,7 +5200,10 @@ pub(crate) async fn apply_next_card_judge_request(
 							.await?
 						}
 					};
-					if matches!(applied, ApplyOutcome::DeferredSlotFull) {
+					if matches!(
+						applied,
+						ApplyOutcome::DeferredSlotFull | ApplyOutcome::DeferredUnread
+					) {
 						access
 							.tx
 							.native_mut()

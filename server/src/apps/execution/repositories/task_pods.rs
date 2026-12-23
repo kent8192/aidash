@@ -1287,6 +1287,8 @@ pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
 mod publication;
+#[cfg(test)]
+pub(crate) use publication::fixtures as version_fixtures;
 mod snapshot;
 pub(crate) mod stint;
 mod unchanged;

@@ -1483,3 +1483,81 @@ async fn a_rebase_without_a_tree_stays_pinned_and_does_not_ask_again(
 	assert_eq!(after.restore, before.restore);
 	assert_eq!(failed.state, CheckpointState::Saved.as_str());
 }
+
+/// What `task`'s stored files are read from, as a judge asks.
+async fn saved_tree(rig: &Rig, task: Uuid) -> std::result::Result<view::SavedTree, view::Unserved> {
+	let layer = layer_row(rig, task).await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let tree = view::saved_tree(&mut tx, &layer).await.unwrap();
+	tx.commit().await.unwrap();
+	tree
+}
+
+/// A judge reads the files of a Stowed Task from its copy once their tree is
+/// built, and asks for that tree itself.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_stowed_task_is_judged_on_its_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let bytes = every_kind(&rig);
+	let (task, _, _) = stowed(&rig, &bytes, true).await;
+
+	let Err(view::Unserved::Pending(Some(request))) = saved_tree(&rig, task).await else {
+		panic!("the tree is not built yet");
+	};
+	request.ask(&rig.store).await.unwrap();
+	drain(&rig).await;
+
+	let tree = saved_tree(&rig, task).await.unwrap();
+	let mut asked: std::collections::BTreeSet<_> = visible(&rig).into_keys().collect();
+	asked.extend(["gone", "sym", "pipe"].map(|name| format!("{}/{name}", home(&rig))));
+	assert_eq!(
+		tree.digests(&rig.store, &asked).await.unwrap(),
+		Some(visible(&rig))
+	);
+}
+
+/// Only the newest copy counts: one being taken holds the read back, and an
+/// older one that is still retried does not.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_older_retry_does_not_hide_a_newer_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let bytes = every_kind(&rig);
+	let (task, layer, _) = placed_layer(&rig).await;
+	let now = lifecycle::clock(Utc::now());
+	let older = Uuid::new_v4();
+	rig.step(layer, Event::CopyNeeded { id: older }, now).await;
+	assert!(matches!(
+		saved_tree(&rig, task).await,
+		Err(view::Unserved::Pending(None))
+	));
+	let failed = Event::SaveFailed {
+		task_generation: rig.slot(layer).await.layer.task_generation,
+		checkpoint: CheckpointKey::Copy(older),
+		counted: true,
+	};
+	rig.step(layer, failed, now).await;
+
+	let newer = save_copy(&rig, layer, &bytes, true).await;
+	assert!(matches!(
+		saved_tree(&rig, task).await,
+		Err(view::Unserved::Pending(Some(_)))
+	));
+	request(&rig, layer, newer).await;
+	drain(&rig).await;
+	assert!(saved_tree(&rig, task).await.is_ok());
+
+	rig.step(layer, Event::CopyNeeded { id: Uuid::new_v4() }, now)
+		.await;
+	assert!(
+		matches!(
+			saved_tree(&rig, task).await,
+			Err(view::Unserved::Pending(None))
+		),
+		"a newer copy is being taken"
+	);
+}
