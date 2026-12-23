@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use std::collections::BTreeMap;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -94,7 +95,7 @@ impl Scope for Lease {
 	}
 	async fn save(&mut self, value: &TenantSecret, event: &str, _: &str) -> Result<()> {
 		if std::mem::take(&mut self.guard.refuse_save) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		self.data.rows.insert(value.id, value.clone());
 		self.data.events.push((event.into(), value.revision));
@@ -415,7 +416,13 @@ async fn a_refused_value_is_destroyed(#[case] exists: bool) {
 			"actor",
 		)
 		.await;
-	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	assert!(
+		matches!(
+			refused,
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
+		),
+		"{refused:?}"
+	);
 	let state = store.state.lock().await;
 	assert_eq!(state.len(), usize::from(exists));
 	assert!(
@@ -1624,4 +1631,19 @@ fn the_domain_header_rule_matches_the_broker(#[case] name: &str) {
 		aidash_capability::tenant_secret::header_valid(name),
 		"{name}"
 	);
+}
+
+#[tokio::test]
+async fn a_missing_fingerprint_key_is_a_server_fault() {
+	let (mut service, _, _) = service();
+	service.fingerprint_key = None;
+	let result = service
+		.put(
+			"alpha",
+			"search",
+			put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+			"actor",
+		)
+		.await;
+	assert!(matches!(result, Err(Error::Internal(_))));
 }
