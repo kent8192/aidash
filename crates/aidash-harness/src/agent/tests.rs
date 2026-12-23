@@ -1904,11 +1904,13 @@ impl ExecutionVisibility for Backend {
 }
 
 /// The grant of [`Backend::admit`]: dropping it unused gives it back.
-struct Permit(Backend);
+struct Permit(Option<Backend>);
 
 impl Drop for Permit {
 	fn drop(&mut self) {
-		self.0.record("provider.release");
+		if let Some(backend) = &self.0 {
+			backend.record("provider.release");
+		}
 	}
 }
 
@@ -1925,7 +1927,7 @@ impl ModelProvider for Backend {
 				aidash_application::recovery::ProviderAdmissionWait(wait),
 			)));
 		}
-		retry.hold_permit(Permit(self.clone()));
+		retry.hold_permit(Permit(Some(self.clone())));
 		Ok(())
 	}
 
@@ -1936,7 +1938,9 @@ impl ModelProvider for Backend {
 		progress: &dyn InferenceProgressSink,
 		retry: &mut aidash_application::model_calls::PlanRetry,
 	) -> Result<ModelResponse> {
-		std::mem::forget(retry.take_permit::<Permit>());
+		if let Some(mut permit) = retry.take_permit::<Permit>() {
+			permit.0 = None;
+		}
 		self.infer(outside, request, progress).await
 	}
 

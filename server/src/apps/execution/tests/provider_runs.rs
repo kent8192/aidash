@@ -398,7 +398,7 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 }
 
 /// The first Run reaches the provider. The second waits behind the same
-/// Retry-After and must not contribute a fictitious cache miss or unknown.
+/// Retry-After before a dispatch is recorded, so it leaves no Usage Record.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_local_provider_wait_does_not_count_as_a_dispatch(
@@ -452,19 +452,12 @@ async fn a_local_provider_wait_does_not_count_as_a_dispatch(
 		.fetch_all(s.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	assert_eq!(attempts.len(), 2);
-	let sent = attempts.iter().find(|a| a.0 == first.id).unwrap();
+	assert!(attempts.iter().all(|a| a.0 != second), "{attempts:?}");
+	let [sent] = attempts.as_slice() else {
+		panic!("only the first Run reached the provider: {attempts:?}");
+	};
+	assert_eq!(sent.0, first.id);
 	assert_ne!(sent.2.as_deref(), Some("not_dispatched"));
-	assert!(
-		attempts.contains(&(
-			second,
-			"rejected".into(),
-			Some("not_dispatched".into()),
-			None,
-			None
-		)),
-		"{attempts:?}"
-	);
 	s.cleanup().await;
 }
 
