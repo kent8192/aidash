@@ -76,15 +76,15 @@ impl Invocation {
 	) -> Result<bool> {
 		// An open row proves that nothing was sent only while its delivery is pending and
 		// no attempt before that one was dispatched.
-		let open = || {
-			Cond::all()
-				.add(Expr::col("status").is_in(["STARTED", "UNCERTAIN"]))
-				.add(
-					Cond::any()
-						.add(Expr::col("delivery_pending").eq(Expr::value(false)))
-						.add(Expr::col("uncertain_reason").is_not_null()),
-				)
-		};
+		let open = Cond::all()
+			.add(Expr::col("status").is_in(["STARTED", "UNCERTAIN"]))
+			.add(
+				Cond::any()
+					.add(Expr::col("delivery_pending").eq(Expr::value(false)))
+					.add(Expr::col("uncertain_reason").is_not_null()),
+			);
+		// A finished round counts too: the server received the call before it asked
+		// for input.
 		let finished = Cond::all()
 			.add(Expr::col("status").eq(Expr::value("COMPLETED")))
 			.add(Expr::cust("result->>'status' IS DISTINCT FROM 'rejected'"));
@@ -93,17 +93,13 @@ impl Invocation {
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.cond_where(
-				Cond::any()
+				Cond::all()
 					.add(
-						Cond::all()
+						Cond::any()
 							.add(Expr::col("idempotency_key").eq(Expr::value(key)))
-							.add(Cond::any().add(open()).add(finished)),
+							.add(Expr::col("idempotency_key").like(format!("{key}:mcp:%"))),
 					)
-					.add(
-						Cond::all()
-							.add(Expr::col("idempotency_key").like(format!("{key}:mcp:%")))
-							.add(open()),
-					),
+					.add(Cond::any().add(open).add(finished)),
 			)
 			.limit(1)
 			.to_string(PostgresQueryBuilder);

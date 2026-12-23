@@ -726,7 +726,7 @@ impl ExecutionStore for Bench {
 					.result
 					.as_ref()
 					.is_none_or(|result| result["status"] != "rejected");
-			(saved == key && (open || finished)) || (saved.starts_with(&rounds) && open)
+			(saved == key || saved.starts_with(&rounds)) && (open || finished)
 		}))
 	}
 	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {

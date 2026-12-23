@@ -644,7 +644,7 @@ impl<'a> Executor<'a> {
 		let dispatched: Vec<bool> = outcomes
 			.iter()
 			.zip(&calls[cursor..end])
-			.map(|(outcome, call)| {
+			.map(|(outcome, call)| -> Result<bool> {
 				let rejected = outcome.status == "COMPLETED"
 					&& outcome
 						.result

@@ -891,6 +891,95 @@ async fn a_refused_invocation_is_accepted_and_resume_starts_it_again(
 	cleanup(store, &url, &schema).await;
 }
 
+/// A refusal on a retry may say that nothing ran only when no earlier attempt was sent
+/// (ADR 0258).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_journal_keeps_that_an_earlier_attempt_was_dispatched(
+	#[future(awt)]
+	#[from(store)]
+	_store_fixture: StoreFixture,
+) {
+	// Arrange
+	let (store, url, schema) = _store_fixture.parts();
+	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
+	let agent = seed(&registry).await;
+	let w = store
+		.create_thread(&ACME, "alice", "Retries")
+		.await
+		.unwrap();
+	let task = store
+		.create_task(&ACME, w.id, &new_task(), "human", None)
+		.await
+		.unwrap();
+	common::local_run(&store, &ACME, &task, &agent).await;
+	let token = Uuid::new_v4();
+	let mut leased = store.lease_run(token, 30).await.unwrap().unwrap();
+	leased.state = aidash_domain::run_state::RunState::Thinking(Default::default());
+	let open = async |key: &str| {
+		store
+			.invocation_open(&ACME, &leased, token, key, "tool", &json!({}), true)
+			.await
+			.unwrap()
+			.1
+	};
+	let dispatched = async |key: &str| {
+		store
+			.invocation_dispatched(&ACME, &leased, key)
+			.await
+			.unwrap()
+	};
+	let not_delivered = async |key: &str| {
+		store
+			.invocation_not_delivered(&ACME, &leased, token, key)
+			.await
+			.unwrap();
+	};
+
+	// A call whose only attempt was not delivered sent nothing.
+	assert!(!dispatched("quiet").await);
+	assert!(open("quiet").await);
+	not_delivered("quiet").await;
+	assert!(!dispatched("quiet").await);
+	assert!(open("quiet").await);
+
+	// A row found open was perhaps sent, and no later attempt can take that back.
+	assert!(open("sent").await);
+	assert!(dispatched("sent").await);
+	assert!(!open("sent").await);
+	not_delivered("sent").await;
+	assert!(dispatched("sent").await);
+	assert!(!open("sent").await);
+	let refusal = aidash_domain::tool::AuthorityRefusal {
+		tool: "task_delegate".into(),
+		check: aidash_domain::tool::RefusalCheck::Policy,
+		action: Some("task.delegate".into()),
+		subject: None,
+		call: None,
+	};
+	store
+		.invocation_refused(&ACME, &leased, token, "sent", &refusal)
+		.await
+		.unwrap();
+	assert_eq!(invocation_status(&store, "sent").await.0, "STARTED");
+
+	// An MCP round that asked for input reached the server; a refused one did not.
+	for (call, round) in [
+		("asked", json!({"outcome":"input_required","data":{}})),
+		("refused", json!({"status":"rejected"})),
+	] {
+		let key = format!("{call}:mcp:round:0");
+		open(&key).await;
+		store
+			.invocation_finish(&ACME, &leased, token, &key, &round)
+			.await
+			.unwrap();
+	}
+	assert!(dispatched("asked").await);
+	assert!(!dispatched("refused").await);
+	cleanup(store, &url, &schema).await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_versions_and_authenticated_api(

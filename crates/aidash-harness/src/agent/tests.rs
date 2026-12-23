@@ -763,7 +763,7 @@ impl ExecutionStore for Backend {
 				&& result
 					.as_ref()
 					.is_none_or(|result| result["status"] != "rejected");
-			(saved == key && (open || finished)) || (saved.starts_with(&rounds) && open)
+			(saved == key || saved.starts_with(&rounds)) && (open || finished)
 		}))
 	}
 	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
