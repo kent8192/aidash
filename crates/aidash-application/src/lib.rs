@@ -376,6 +376,14 @@ impl Error {
 		}
 	}
 
+	/// The typed fault of a file or Pod tool call that was refused.
+	pub fn pod_fault(&self) -> Option<&aidash_domain::capabilities::faults::PodFault> {
+		match self {
+			Self::ToolRefused(refusal) => refusal.pod_fault(),
+			_ => None,
+		}
+	}
+
 	/// Whether a repository refused a change with this error. It then decided so
 	/// before it asked for a commit, so nothing was stored. After any other
 	/// error the commit may have taken effect.

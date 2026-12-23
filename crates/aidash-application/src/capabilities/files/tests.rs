@@ -1,6 +1,7 @@
 use super::*;
 use crate::capabilities::pod::tests::{Runtime, context};
 use crate::ports::capabilities::files::{Limits, VolumeIdentity};
+use aidash_domain::capabilities::faults::RunnerAnswer;
 use aidash_domain::{policy::Resource, registry::Entry};
 use std::sync::Arc;
 #[test]
@@ -65,6 +66,14 @@ impl PatchClaims for Claims {
 }
 
 /// Runs a deferred call with no transaction held, as the server does.
+/// The end a sent patch came to, before settlement writes its receipt.
+fn unsettled(completed: &CompletedPodFile) -> Option<&PodEnd> {
+	match &completed.result {
+		PodFileResult::Unsettled(end) => Some(end),
+		_ => None,
+	}
+}
+
 async fn run_outside(
 	call: Box<DeferredPodFile>,
 	run: &RunMetadata,
@@ -469,10 +478,7 @@ async fn a_page_too_small_for_the_next_character_fails_without_a_stalled_cursor(
 	)
 	.await
 	.unwrap_err();
-	assert_eq!(
-		error.to_string(),
-		"READ_BUDGET: max_bytes cannot contain the next UTF-8 character"
-	);
+	assert_eq!(error.pod_fault(), Some(&PodFault::ReadBudget));
 }
 #[tokio::test]
 async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_text() {
@@ -497,10 +503,7 @@ async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_t
 	)
 	.await
 	.unwrap_err();
-	assert_eq!(
-		error.to_string(),
-		"READ_BUDGET: max_bytes cannot contain the next UTF-8 character"
-	);
+	assert_eq!(error.pod_fault(), Some(&PodFault::ReadBudget));
 }
 #[tokio::test]
 async fn metadata_does_not_open_file_contents() {
@@ -543,7 +546,7 @@ async fn a_changed_manifest_invalidates_search_before_any_file_is_opened() {
 		limit: Some(1),
 	};
 	let error = search(&mut scope, &area, input).await.unwrap_err();
-	assert_eq!(error.to_string(), "STALE_CURSOR");
+	assert_eq!(error.pod_fault(), Some(&PodFault::StaleCursor));
 	assert_eq!(scope.opens, 0);
 }
 #[tokio::test]
@@ -603,7 +606,7 @@ async fn reference_search_starts_at_page_one_for_blank_cursors(#[case] source: &
 	input["cursor"] = json!("invalid!");
 	assert!(matches!(
 		invoke(&mut scope, &run, "file_search", input.clone(), "request").await,
-		Err(Error::Invalid(message)) if message == "INVALID_CURSOR"
+		Err(error) if error.pod_fault() == Some(&PodFault::InvalidCursor)
 	));
 
 	input["cursor"] = first["next_cursor"].clone();
@@ -617,7 +620,7 @@ async fn reference_search_starts_at_page_one_for_blank_cursors(#[case] source: &
 	input["query"] = json!("other");
 	assert!(matches!(
 		invoke(&mut scope, &run, "file_search", input, "request").await,
-		Err(Error::Conflict(message)) if message == "STALE_CURSOR"
+		Err(error) if error.pod_fault() == Some(&PodFault::StaleCursor)
 	));
 }
 
@@ -655,7 +658,7 @@ async fn an_empty_query_lists_every_path_only_in_path_mode() {
 	)
 	.await
 	.unwrap_err();
-	assert_eq!(refused.to_string(), "INVALID_SEARCH_BUDGET");
+	assert_eq!(refused.pod_fault(), Some(&PodFault::InvalidSearchBudget));
 }
 #[tokio::test]
 async fn a_search_out_of_time_returns_what_it_found_and_how_to_continue() {
@@ -720,7 +723,7 @@ async fn one_very_long_line_does_not_stop_a_search_of_everything_else() {
 	)
 	.await
 	.unwrap_err();
-	assert!(selected.to_string().contains("SEARCH_LINE_LIMIT"));
+	assert_eq!(selected.pod_fault(), Some(&PodFault::SearchLineLimit));
 }
 #[tokio::test]
 async fn a_full_page_is_returned_with_a_cursor_when_the_next_file_has_a_very_long_line() {
@@ -844,7 +847,7 @@ async fn a_revoked_reference_file_is_neither_read_nor_searched() {
 		.await
 		.unwrap_err();
 		assert!(
-			matches!(&refused, Error::NotFound(message) if message.contains("gone.md")),
+			matches!(refused.pod_fault(), Some(PodFault::ReferenceUnavailable { path }) if path.contains("gone.md")),
 			"{refused}"
 		);
 	}
@@ -1008,7 +1011,10 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 			}
 		))
 		.await,
-		Err(Error::NotFound(_))
+		Err(error) if matches!(
+			error.pod_fault(),
+			Some(PodFault::Runner { answer: RunnerAnswer::FileNotFound, .. })
+		)
 	));
 	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
 	assert_eq!(
@@ -1195,7 +1201,7 @@ async fn reference_reads_reject_old_area_selectors() {
 		input[field] = json!(Uuid::new_v4());
 		assert!(matches!(
 			invoke(&mut scope, &run, "file_read", input, "request").await,
-			Err(Error::Invalid(_))
+			Err(error) if matches!(error.pod_fault(), Some(PodFault::InputUnreadable { .. }))
 		));
 	}
 	assert_eq!(scope.opens, 0);
@@ -1231,7 +1237,9 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 	scope.area = None;
 	let result = invoke(&mut scope, &run, operation, json!({}), "request").await;
 	if withdrawal == "digest" {
-		assert!(matches!(result, Err(Error::Conflict(_))));
+		assert!(
+			matches!(result, Err(error) if error.pod_fault() == Some(&PodFault::BindingChanged))
+		);
 	} else {
 		assert!(matches!(result, Err(Error::Forbidden)));
 	}
@@ -1325,7 +1333,10 @@ async fn a_reference_document_is_read_in_ranges_by_its_file_id() {
 		"request",
 	)
 	.await;
-	assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+	assert!(
+		matches!(&unknown, Err(error) if error.pod_fault() == Some(&PodFault::FileUnavailable)),
+		"{unknown:?}"
+	);
 }
 
 #[tokio::test]
@@ -1339,7 +1350,10 @@ async fn a_reference_file_id_is_not_a_reference_document() {
 		"request",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::FileUnavailable)),
+		"{result:?}"
+	);
 }
 
 #[tokio::test]
@@ -1371,7 +1385,7 @@ async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document
 		"{pageless:?}"
 	);
 	assert!(
-		matches!(&changed, Err(Error::Conflict(message)) if message == "FILE_CHANGED"),
+		matches!(&changed, Err(error) if error.pod_fault() == Some(&PodFault::FileChanged)),
 		"{changed:?}"
 	);
 	assert!(scope.document_ranges.is_empty());
@@ -1469,7 +1483,10 @@ async fn a_reference_document_is_never_model_input() {
 		"request",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+	assert!(
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::ReferenceDocumentAsModelInput)),
+		"{result:?}"
+	);
 }
 
 #[tokio::test]
@@ -1535,7 +1552,7 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let reply = super::invoke(scope, run, name, input.clone(), "test").await;
 		if input["scope"] == "working" {
 			assert!(
-				matches!(reply, Err(Error::Invalid(message)) if message.contains("scratch") && message.contains("references"))
+				matches!(reply, Err(error) if error.pod_fault() == Some(&PodFault::UnsupportedSearchScope))
 			);
 			continue;
 		}
@@ -1621,22 +1638,22 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 #[rstest::rstest]
 #[case::with_another_selector(
 	json!({"file_id":Uuid::new_v4(),"representation":"page_image","page":1}),
-	"provide only the attachment_id selector"
+	PodFault::AttachmentSelectorNotAlone
 )]
 #[case::as_text(
 	json!({"representation":"text"}),
-	"use page_image to open an attachment by location"
+	PodFault::AttachmentNeedsPageImage
 )]
 #[tokio::test]
 async fn an_attachment_is_opened_only_as_one_page_image(
 	#[case] mut input: Value,
-	#[case] refusal: &str,
+	#[case] refusal: PodFault,
 ) {
 	let (mut scope, run) = attachment_fixture();
 	input["attachment_id"] = json!(Uuid::new_v4());
 	let result = invoke(&mut scope, &run, "file_read", input, "request").await;
 	assert!(
-		matches!(&result, Err(Error::Invalid(message)) if message == refusal),
+		matches!(&result, Err(error) if error.pod_fault() == Some(&refusal)),
 		"{result:?}"
 	);
 }
@@ -1716,21 +1733,22 @@ async fn a_scratch_read_names_what_moved_before_settlement() {
 		.settle(&mut scope, &run, "file_read", "test")
 		.await
 		.expect_err("a moved Pod is refused");
-	assert!(
-		matches!(&refused, Error::Conflict(message)
-			if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Execution Pod settings")
-			&& message.contains("Submit the read again")),
-		"{refused:?}"
+	assert_eq!(
+		refused.pod_fault(),
+		Some(&PodFault::ScratchContextChanged {
+			moved: Moved::PodSettings,
+			tool: "file_read".into(),
+		})
 	);
 }
 
 #[rstest::rstest]
-#[case::policy_changed(1, "SCRATCH_CONTEXT_CHANGED: the Tenant policy")]
-#[case::access_denied(0, "SCRATCH_ACCESS_DENIED: ")]
+#[case::policy_changed(1, "scratch_context_changed")]
+#[case::access_denied(0, "scratch_access_denied")]
 #[tokio::test]
 async fn a_scratch_read_distinguishes_policy_changes_from_denials(
 	#[case] revision: i64,
-	#[case] reason: &str,
+	#[case] code: &str,
 ) {
 	let (mut scope, run, completed) =
 		completed_scratch_call("file_read", json!({"path":"notes.md"})).await;
@@ -1740,7 +1758,17 @@ async fn a_scratch_read_distinguishes_policy_changes_from_denials(
 		.settle(&mut scope, &run, "file_read", "test")
 		.await
 		.expect_err("access was withdrawn");
-	assert!(refused.to_string().starts_with(reason), "{refused:?}");
+	let found = match &refused {
+		Error::ScratchAccessDenied(_) => "scratch_access_denied",
+		error => match error.pod_fault() {
+			Some(PodFault::ScratchContextChanged {
+				moved: Moved::TenantPolicy,
+				..
+			}) => "scratch_context_changed",
+			_ => "other",
+		},
+	};
+	assert_eq!(found, code, "{refused:?}");
 }
 
 #[tokio::test]
@@ -1754,16 +1782,25 @@ async fn a_scratch_patch_warns_that_the_write_may_have_happened() {
 	)
 	.await;
 	scope.area.as_mut().unwrap().epoch += 1;
-	let refused = completed
+	let envelope = completed
 		.settle(&mut scope, &run, "apply_patch", "test")
 		.await
-		.expect_err("the Area changed");
+		.expect("a sent patch is answered with a receipt");
+	// The patch was sent, so the recheck cannot answer that nothing ran.
+	assert_eq!(
+		envelope.result["status"], "uncertain",
+		"{}",
+		envelope.result
+	);
 	assert!(
-		matches!(&refused, Error::Conflict(message)
-		if message.starts_with("SCRATCH_CONTEXT_CHANGED: the Working Area")
-		&& message.contains("may already have been applied")
-		&& !message.contains("Submit the read again")),
-		"{refused:?}"
+		matches!(
+			serde_json::from_value(envelope.result["refusal"].clone()),
+			Ok(ReceiptRefusal::Pod(PodCause::Ended(
+				PodEnd::ResultWithheld { .. }
+			)))
+		),
+		"{}",
+		envelope.result
 	);
 }
 
@@ -1827,13 +1864,12 @@ async fn a_retried_patch_names_the_volume_it_was_sent_to() {
 	.unwrap() else {
 		panic!("expected Pod file operation");
 	};
-	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
-		panic!("the volume changed");
-	};
-	assert!(
-		matches!(&refused, Error::Conflict(message)
-			if message == "SCRATCH_VOLUME_CHANGED: The Scratch Space volume changed after the patch was sent. The current file content is what the volume holds now."),
-		"{refused:?}"
+	let completed = run_outside(call, &run, &scope.cache_entry)
+		.await
+		.expect("a sent patch is answered with a receipt");
+	assert_eq!(
+		unsettled(&completed),
+		Some(&PodEnd::VolumeChangedAfterPatch)
 	);
 	assert_eq!(runtime.patches.lock().unwrap()[0].claim_uid, "volume-0");
 }
@@ -1841,13 +1877,13 @@ async fn a_retried_patch_names_the_volume_it_was_sent_to() {
 /// What the Runner can no longer tell goes to the Agent, never into an Outage
 /// Wait (#2188).
 #[rstest::rstest]
-#[case::no_receipt("patch_receipt_unavailable", "PATCH_OUTCOME_UNCERTAIN: ")]
-#[case::helper_stopped_midway("patch_receipt_incomplete", "PATCH_OUTCOME_UNCERTAIN: ")]
-#[case::volume_changed("layer_gone", "SCRATCH_VOLUME_CHANGED: ")]
+#[case::no_receipt("patch_receipt_unavailable", Ok(PodEnd::PatchReceiptMissing))]
+#[case::helper_stopped_midway("patch_receipt_incomplete", Ok(PodEnd::PatchPartlyApplied))]
+#[case::volume_changed("layer_gone", Err(PodFault::VolumeChangedBeforePatch))]
 #[tokio::test]
 async fn an_unanswerable_patch_is_returned_to_the_agent(
 	#[case] code: &'static str,
-	#[case] expected: &str,
+	#[case] expected: Result<PodEnd, PodFault>,
 ) {
 	let runtime = Arc::new(Runtime::default());
 	*runtime.patch_refusal.lock().unwrap() = Some(code);
@@ -1867,13 +1903,11 @@ async fn an_unanswerable_patch_is_returned_to_the_agent(
 	.unwrap() else {
 		panic!("expected Pod file operation");
 	};
-	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
-		panic!("the patch has no answer");
-	};
-	assert!(
-		matches!(&refused, Error::Conflict(message) if message.starts_with(expected)),
-		"{refused:?}"
-	);
+	match (run_outside(call, &run, &scope.cache_entry).await, expected) {
+		(Ok(completed), Ok(end)) => assert_eq!(unsettled(&completed), Some(&end)),
+		(Err(refused), Err(fault)) => assert_eq!(refused.pod_fault(), Some(&fault)),
+		(_, expected) => panic!("expected {expected:?}"),
+	}
 }
 
 #[tokio::test]
@@ -2087,7 +2121,7 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 		"test",
 	)
 	.await;
-	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+	assert!(matches!(err, Err(error) if error.pod_fault() == Some(&PodFault::RunNotActive)));
 }
 
 /// A search meets the same moved Pod as a read (#1344): one call, its typed end

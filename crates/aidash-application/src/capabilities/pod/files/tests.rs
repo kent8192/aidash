@@ -59,12 +59,19 @@ async fn patch(
 	run_id: &str,
 	patch: String,
 	dispatch: PatchDispatch,
-) -> Result<Value> {
+) -> Result<PatchOutcome> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| super::patch(outside, context, run_id, patch, dispatch).await,
 	))
 	.await
+}
+
+fn applied(outcome: PatchOutcome) -> Value {
+	match outcome {
+		PatchOutcome::Applied(value) => value,
+		PatchOutcome::Unsettled(end) => panic!("the patch was not answered: {end:?}"),
+	}
 }
 
 async fn manifest_page(
@@ -161,14 +168,14 @@ async fn a_stopped_pod_is_started_once_and_the_read_repeated() {
 async fn a_manifest_refused_again_after_ensure_ends_the_call() {
 	let runtime = Arc::new(Runtime::default());
 	let pod = context(runtime.clone());
-	for (refusal, code) in [
-		(&runtime.stale, "TASK_POD_PLACEMENT_CHANGED"),
-		(&runtime.unavailable, "TASK_POD_UNAVAILABLE"),
+	for (refusal, fault) in [
+		(&runtime.stale, PodFault::TaskPodPlacementChanged),
+		(&runtime.unavailable, PodFault::TaskPodStopped),
 	] {
 		*refusal.lock().unwrap() = 2;
 		let result = snapshot_file(&pod, "catalog.txt").await;
 		assert!(
-			matches!(&result, Err(Error::Invalid(message)) if message.starts_with(code)),
+			matches!(&result, Err(error) if error.pod_fault() == Some(&fault)),
 			"{result:?}"
 		);
 	}
@@ -253,7 +260,7 @@ async fn a_line_search_refused_again_after_ensure_ends_the_call(#[case] mode: Se
 
 	let result = search(&pod, input, limits(32_768)).await;
 	assert!(
-		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_UNAVAILABLE")),
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::TaskPodStopped)),
 		"{result:?}"
 	);
 	assert_eq!(runtime.calls(), ["file_search", "ensure", "file_search"]);
@@ -328,7 +335,7 @@ async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	other.query = "fn other".into();
 	assert!(matches!(
 		search(&context, other, limits(32_768)).await,
-		Err(Error::Conflict(code)) if code == "STALE_CURSOR"
+		Err(error) if error.pod_fault() == Some(&PodFault::StaleCursor)
 	));
 }
 
@@ -484,7 +491,7 @@ async fn a_patch_reaches_the_runner_with_the_run() {
 	)
 	.await
 	.unwrap();
-	assert_eq!(result["changed"], json!(["a.txt"]));
+	assert_eq!(applied(result)["changed"], json!(["a.txt"]));
 	assert_eq!(runtime.patches.lock().unwrap()[0].run_id, "run");
 }
 
@@ -503,8 +510,11 @@ async fn a_patch_whose_helper_failed_on_a_running_pod_is_never_repeated() {
 	)
 	.await;
 	assert!(
-		matches!(&result, Err(Error::Conflict(message)) if message.starts_with("FILE_HELPER_FAILED")),
-		"{result:?}"
+		matches!(
+			result,
+			Ok(PatchOutcome::Unsettled(PodEnd::PatchHelperFailed { .. }))
+		),
+		"a helper that failed midway leaves the outcome unknown"
 	);
 	assert_eq!(runtime.calls(), ["file_patch"]);
 }
@@ -524,7 +534,7 @@ async fn a_patch_to_a_replaced_pod_starts_the_new_placement_and_is_applied_once(
 	)
 	.await
 	.unwrap();
-	assert_eq!(result["changed"], json!(["a.txt"]));
+	assert_eq!(applied(result)["changed"], json!(["a.txt"]));
 	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
 	assert_eq!(runtime.patches.lock().unwrap().len(), 1);
 }
@@ -541,14 +551,40 @@ async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() 
 		first_dispatch(),
 	)
 	.await;
-	// An Invalid result reaches the Agent as a tool answer; an outage would make the Run
+	// A refusal reaches the Agent as a tool answer; an outage would make the Run
 	// retry the same stale placement without end.
 	assert!(
-		matches!(&result, Err(Error::Invalid(message)) if message.starts_with("TASK_POD_PLACEMENT_CHANGED")),
-		"{result:?}"
+		matches!(&result, Err(error) if error.pod_fault() == Some(&PodFault::TaskPodPlacementChanged)),
+		"the stale placement is the Agent's answer"
 	);
 	assert_eq!(runtime.calls(), ["file_patch", "ensure", "file_patch"]);
 	assert!(runtime.patches.lock().unwrap().is_empty());
+}
+
+/// An earlier dispatch may have applied the patch, so this dispatch's refusal cannot say
+/// that nothing ran (#2188).
+#[tokio::test]
+async fn a_refused_repeat_of_a_sent_patch_is_not_answered_as_nothing_ran() {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.stale.lock().unwrap() = 2;
+	let context = context(runtime.clone());
+	let result = patch(
+		&context,
+		"run",
+		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
+		PatchDispatch {
+			sent_before: true,
+			..first_dispatch()
+		},
+	)
+	.await;
+	assert!(
+		matches!(
+			result,
+			Ok(PatchOutcome::Unsettled(PodEnd::ResultWithheld { .. }))
+		),
+		"the outcome of the first dispatch is unknown"
+	);
 }
 
 #[tokio::test]
