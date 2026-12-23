@@ -1,7 +1,13 @@
 //! Native obligation mutations retain triggers, publication epochs and lease fences.
 use super::Result;
 use crate::database::sweep;
-use crate::{Error, apps::execution::activation::models::RunActivations, store::Store};
+use crate::{
+	Error,
+	apps::execution::{
+		activation::models::RunActivations, repositories::store::run_state::RecoveryPosition,
+	},
+	store::Store,
+};
 use aidash_application::activation::ClaimAttempt;
 use aidash_application::ports::activation::{
 	AuditPass, CandidateRef, ReconcilePage, RecoveryCursor, RecoveryOutcome, StreamPosition,
@@ -652,10 +658,10 @@ pub(super) async fn discover_batch(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	seconds: i32,
-	cursor: &mut aidash_application::ports::activation::RecoveryCursor,
+	position: &mut RecoveryPosition,
 ) -> Result<aidash_application::ports::activation::DiscoveryBatch> {
 	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
-	let after = *cursor;
+	let after = *position;
 	let batch = sweep::bounded(store.pool.read_only_with(outside, &CLAIM, async |ro| {
 		let mut discovery = super::scheduling::Discovery {
 			tx: ro,
@@ -665,7 +671,8 @@ pub(super) async fn discover_batch(
 		Ok(aidash_application::activation::discover(
 			&mut discovery,
 			store.deployment.as_str(),
-			after,
+			after.cursor,
+			after.round,
 		)
 		.await?)
 	}))
@@ -674,7 +681,10 @@ pub(super) async fn discover_batch(
 		metrics::counter!("aidash_activation_discovery_false_positives_total")
 			.increment(batch.false_positives);
 	}
-	*cursor = batch.next_cursor;
+	*position = RecoveryPosition {
+		cursor: batch.next_cursor,
+		round: Some(batch.round),
+	};
 	Ok(batch)
 }
 
@@ -821,16 +831,24 @@ pub(crate) async fn recovery_pass(
 		if matches!(claimed, Ok(Some(_))) && used < batch.candidates.len() {
 			used -= 1;
 		}
-		*store.recovery_cursors.execution.lock().await =
-			resume_after(&batch.candidates, used, start, next, |candidate| {
-				(candidate.updated_at, candidate.id)
-			});
+		*store.recovery_cursors.execution.lock().await = RecoveryPosition {
+			cursor: resume_after(
+				&batch.candidates,
+				used,
+				// A new round began at the front, so the old position does
+				// not belong to it.
+				start.cursor.filter(|_| start.round == next.round),
+				next.cursor,
+				|candidate| (candidate.updated_at, candidate.id),
+			),
+			round: next.round,
+		};
 		if let Some((run, activation)) = claimed? {
 			return Ok(RecoveryPass::Claimed(run, activation));
 		}
 		unclaimable_due |= !batch.candidates.is_empty();
 		// A pass that began behind the front has not offered the front yet.
-		let untried = batch.more || start.is_some();
+		let untried = batch.more || start.cursor.is_some();
 		if batch.candidates.is_empty()
 			|| !untried
 			|| lookahead >= aidash_application::activation::DISCOVERY_LOOKAHEAD_PAGES
@@ -875,6 +893,7 @@ pub(super) async fn recover_outcome(
 				.execution
 				.lock()
 				.await
+				.cursor
 				.map(|(_, id)| id)
 				.unwrap_or_default();
 			sweep::observe("activation_recovery", subject, true);

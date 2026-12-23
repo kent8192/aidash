@@ -472,9 +472,11 @@ pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
 	mut cursor: RecoveryCursor,
+	round: Option<DateTime<Utc>>,
 ) -> Result<DiscoveryBatch> {
 	let now = scope.now().await?;
 	let resumed = cursor.is_some();
+	let mut round = round.filter(|_| resumed);
 	let mut seen = std::collections::HashSet::new();
 	let mut candidates = Vec::new();
 	let mut next_wake_at = None;
@@ -484,6 +486,7 @@ pub async fn discover(
 		node,
 		now,
 		&mut cursor,
+		round,
 		&mut seen,
 		&mut candidates,
 		&mut next_wake_at,
@@ -491,11 +494,13 @@ pub async fn discover(
 	)
 	.await?;
 	if candidates.is_empty() && resumed && cursor.is_none() {
+		round = None;
 		more = discover_pass(
 			scope,
 			node,
 			now,
 			&mut cursor,
+			round,
 			&mut seen,
 			&mut candidates,
 			&mut next_wake_at,
@@ -518,6 +523,7 @@ pub async fn discover(
 		next_wake_at: earliest_wake,
 		deadlines,
 		next_cursor: cursor,
+		round: round.unwrap_or(now),
 		more,
 		false_positives,
 	})
@@ -593,12 +599,14 @@ async fn discover_pass(
 	node: &str,
 	now: DateTime<Utc>,
 	cursor: &mut RecoveryCursor,
+	round: Option<DateTime<Utc>>,
 	seen: &mut std::collections::HashSet<Uuid>,
 	candidates: &mut Vec<CandidateRef>,
 	next_wake_at: &mut Option<DateTime<Utc>>,
 	false_positives: &mut u64,
 ) -> Result<bool> {
 	let mut lookahead_pages = 0usize;
+	let mut had_a_turn = false;
 	loop {
 		let rows = scope.candidates(*cursor).await?;
 		if rows.is_empty() {
@@ -609,6 +617,15 @@ async fn discover_pass(
 		let mut fresh = false;
 		for raw in rows {
 			let m = &raw.metadata;
+			// This Run changed after the round began, so it had its turn in it or came
+			// due meanwhile. A Run that is due again after every step would otherwise
+			// come up behind the cursor each time, and the scan would never return to
+			// the older Runs in front of it. The next round offers it (#1860).
+			if round.is_some_and(|round| m.updated_at > round) {
+				(fresh, had_a_turn) = (true, true);
+				*cursor = Some((m.updated_at, m.id));
+				continue;
+			}
 			if !seen.insert(m.id) {
 				continue;
 			}
@@ -649,6 +666,11 @@ async fn discover_pass(
 			return Ok(false);
 		}
 		if lookahead_pages >= DISCOVERY_LOOKAHEAD_PAGES {
+			if had_a_turn {
+				// Due Runs were passed over, so begin the next round now.
+				*cursor = None;
+				return Ok(false);
+			}
 			return Ok(true);
 		}
 		lookahead_pages += 1;

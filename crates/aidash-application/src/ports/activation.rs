@@ -75,6 +75,9 @@ pub struct DiscoveryBatch {
 	/// Individual future deadline sources for bounded idle sleeping.
 	pub deadlines: WakeDeadlines,
 	pub next_cursor: RecoveryCursor,
+	/// When the walk over the line that offered these candidates began at its front.
+	/// A pass that resumes at a cursor takes it along (#1860).
+	pub round: DateTime<Utc>,
 	/// The last page read was full, so candidates may follow it.
 	pub more: bool,
 	/// Rows admitted by Phase 1 SQL pre-filter but skipped as not due by domain `due()`.
