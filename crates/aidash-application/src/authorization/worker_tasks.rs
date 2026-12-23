@@ -1,6 +1,7 @@
 //! Worker effects retain their producer, delegated creator and admitted credential.
 use crate::authorization::visibility::provenance::ReadBlock;
 use crate::{Error, Result, ports::authorization::worker_tasks::WorkerTaskScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	NewTask, RunMetadata, Task,
 	federation::Delegation,
@@ -78,7 +79,7 @@ async fn subnode_members(
 			version: run.agent_version.clone(),
 		};
 		if !members.contains(&caller) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 	}
 	Ok(members)
@@ -117,7 +118,11 @@ pub async fn create_task(
 	let thread = scope.thread(run.thread_id).await?;
 	scope.require(&thread, "task.create").await?;
 	scope.related_tasks(run.thread_id, input).await?;
-	let creator = scope.subjects().last().ok_or(Error::Forbidden)?.clone();
+	let creator = scope
+		.subjects()
+		.last()
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::WrongScope))?
+		.clone();
 	let task = scope
 		.create_task(run.thread_id, input, &creator, key)
 		.await?;
@@ -152,7 +157,7 @@ pub async fn delegate(
 	// A Run delegates on its own Node, which a Tool transport may still name by
 	// the bare Deployment id.
 	if !run.is_local(scope.node_id()) || !aidash_domain::nodes::names_home(node, &run.home_node) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let node = run.home_node.as_str();
 	if let Some(members) = subnode_members(scope, run).await?

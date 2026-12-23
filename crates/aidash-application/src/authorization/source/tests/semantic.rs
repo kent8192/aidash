@@ -3,6 +3,7 @@ use crate::{
 	authorization::source::semantic as use_case,
 	ports::authorization::source::semantic::SemanticBindingScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	generation::remote::Ancestor,
 	registry::rules::digest,
@@ -264,7 +265,7 @@ async fn disclosure_permission_is_required_before_index_or_provider_reads() {
 			&request()
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(scope.base.calls.last().unwrap().0, "semantic.disclose");
 	assert!(scope.reads.is_empty());

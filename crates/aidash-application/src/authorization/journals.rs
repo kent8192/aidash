@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::journals::{GrantJournalScope, ReadJournalScope, ReadMembership},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	ThreadSnapshot,
 	provenance::{Content, ContentKind, Ledger, shows},
@@ -21,7 +22,7 @@ pub async fn track_snapshot(
 		(Some(run), None) => ReadMembership::Run(run),
 		(None, Some(grant)) => ReadMembership::RemoteGrant(grant),
 		(None, None) => return Ok(()),
-		(Some(_), Some(_)) => return Err(Error::Forbidden),
+		(Some(_), Some(_)) => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 	};
 	let mut sources: BTreeSet<(String, Uuid)> = snapshot
 		.tasks
@@ -168,7 +169,7 @@ pub async fn track_tasks(
 		(Some(run), None) => ReadMembership::Run(run),
 		(None, Some(grant)) => ReadMembership::RemoteGrant(grant),
 		(None, None) => return Ok(()),
-		(Some(_), Some(_)) => return Err(Error::Forbidden),
+		(Some(_), Some(_)) => return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope)),
 	};
 	let mut sources: Vec<(String, Uuid)> = tasks.iter().map(|id| ("task".into(), *id)).collect();
 	if let ReadMembership::Run(run) = membership {

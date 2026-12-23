@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::commands::Binding;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -176,7 +177,7 @@ async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] cha
 	}
 	assert!(matches!(
 		prepare(&mut scope, input(&data)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(scope.calls, vec!["binding"]);
 }
@@ -196,7 +197,10 @@ async fn fresh_mutations_cannot_replace_an_owner_or_change_terminal_tasks(
 	}
 	let result = prepare(&mut scope, input(&data)).await;
 	if change == "owner" {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	} else {
 		assert!(
 			matches!(result,Err(Error::Conflict(message)) if message=="remote task is terminal")

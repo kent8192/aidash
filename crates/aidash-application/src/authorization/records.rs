@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::authorization::records::{ChildSummaryScope, ThreadRecordScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	ChildTaskSummary, Message, TaskStatus, ThreadSnapshot,
 	media::AttachmentRecord,
@@ -39,10 +40,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !shows(ledger, &Content::new(ContentKind::Task, task.id))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.task_visible(&task).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			snapshot.tasks.push(task.clone());
 			json!(task)
@@ -54,10 +55,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !shows(ledger, &Content::new(ContentKind::Message, message.id))
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.message_visible(&message).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			let attachments = scope.message_attachments(thread_id, &[id]).await?;
 			snapshot.messages.push(message.clone());
@@ -82,7 +83,7 @@ pub async fn record(
 		}
 		"event" => {
 			if !scope.decide(&resource, "thread.events").await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 			}
 			let Some(event) = scope.event_record(thread_id, id).await? else {
 				return Err(scope.missing_record(kind, id).await?);
@@ -90,10 +91,10 @@ pub async fn record(
 			if let Some(ref ledger) = ledger
 				&& !crate::authorization::projection::event_shown_by_ledger(ledger, &event)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			if !scope.event_visible(&event).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 			}
 			snapshot.events.push(event.clone());
 			json!(event)
@@ -123,14 +124,14 @@ async fn visible_attachment(
 		ledger,
 		&Content::new(ContentKind::Message, attachment.message_id),
 	) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	let message = scope
 		.message_record(thread_id, attachment.message_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if !scope.message_visible(&message).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 	}
 	Ok(Some((attachment, message)))
 }

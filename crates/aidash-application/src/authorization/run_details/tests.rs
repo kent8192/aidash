@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	RawRun, RunControl, RunMetadata, RunPhase, context::Context, invocation::InvocationSummary,
 	policy::Resource,
@@ -145,7 +146,7 @@ impl RunDetailsScope for Scope {
 		assert_eq!(state.context, Some(json!({"current":true})));
 		state.record(action)?;
 		if state.deny {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}
@@ -324,7 +325,7 @@ async fn missing_or_invisible_runs_never_read_invocations_memory_or_routes(
 			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -352,7 +353,7 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 	));
 	assert!(matches!(
 		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -366,7 +367,7 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 			async |outside| inspect(&repository, outside, id(1), InspectionPage::default()).await
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -506,7 +507,7 @@ async fn visibility_alone_refuses_what_inspection_refuses(
 	}
 	assert!(matches!(
 		test_root(async |outside| visible(&repository, outside, id(1)).await).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
@@ -552,7 +553,7 @@ impl RunDetailsScope for Many {
 	async fn require(&mut self, resource: &Resource, _: &str) -> Result<()> {
 		assert_eq!(self.context.as_ref(), Some(&resource.attributes));
 		if resource.id == self.denied.to_string() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		Ok(())
 	}

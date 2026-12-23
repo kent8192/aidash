@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::authorization::tools::{AgentToolRepository, AgentToolScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	HumanRequest, RunControl, RunPhase, Task, TaskStatus,
 	policy::Resource,
@@ -48,7 +49,10 @@ async fn renamed_builtin_keeps_its_grant_resource_and_agent_flag(
 
 #[rstest]
 #[case::policy(Some(Error::Unauthorized), RefusalCheck::Policy)]
-#[case::catalog(Some(Error::Forbidden), RefusalCheck::Catalog)]
+#[case::catalog(
+	Some(Error::ForbiddenBecause(ForbiddenReason::NotVisible)),
+	RefusalCheck::Catalog
+)]
 #[tokio::test]
 async fn catalog_refusals_keep_policy_apart_from_catalog_approval(
 	mut repository: Repository,
@@ -311,7 +315,7 @@ async fn authorize(
 	});
 	let Some(contract) = contract else {
 		refresh(repository).await?;
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	};
 	super::authorize(repository, run, config, call, &contract).await
 }
@@ -580,7 +584,9 @@ impl AgentToolScope for Scope<'_> {
 		self.0.record(format!("catalog:{}:{action}", reference.id));
 		self.0.check("catalog")?;
 		match &self.0.catalog_denial {
-			Some(Error::Forbidden) => return Err(Error::Forbidden),
+			Some(Error::ForbiddenBecause(_)) => {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
+			}
 			// Any other denial stands for a Tenant policy denial met inside the Catalog check.
 			Some(_) => return Err(crate::authorization::catalog::policy_refusal(tool, action)),
 			None => {}
@@ -599,7 +605,7 @@ impl AgentToolScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		match self.0.outcomes.get(&(resource.id.clone(), action.into())) {
-			Some(Outcome::Forbidden) => Err(Error::Forbidden),
+			Some(Outcome::Forbidden) => Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied)),
 			Some(Outcome::Unauthorized) => Err(Error::Unauthorized),
 			Some(Outcome::Missing) => Err(Error::NotFound("saved tool".into())),
 			Some(Outcome::Fault) => Err(Error::Port(Box::new(std::io::Error::other(
@@ -623,7 +629,7 @@ impl AgentToolScope for Scope<'_> {
 		self.0.check("task_read")?;
 		if self.0.unreadable_task {
 			// A task that is missing or not visible answers alike.
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible));
 		}
 		Ok(Task {
 			id: key,
@@ -829,7 +835,7 @@ async fn unknown_builtin_is_denied_after_its_invoke_decision(
 ) {
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call("unknown", json!({}))).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(repository.calls(), Vec::<&str>::new());
 }
@@ -862,7 +868,7 @@ async fn unavailable_aliases_are_rejected_before_tool_authorization(
 ) {
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call(name, json!({}))).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.calls(), expected);
 }
@@ -1931,7 +1937,10 @@ fn remote_identifiers_enforce_the_admitted_scope(
 			format!("aidash://home/{kind}s/{}", id(key))
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+		));
 	}
 }
 
@@ -1967,7 +1976,7 @@ async fn invalid_explicit_task_id_is_forbidden_before_reading_a_task(
 ) {
 	assert!(matches!(
 		action(&repository, &run, "task.update", "task", "invalid").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert_eq!(repository.calls(), vec!["lease", "release"]);
 }
@@ -2009,7 +2018,7 @@ async fn explicit_remote_actions_cannot_escape_the_admitted_resource(
 	repository.remote = true;
 	assert!(matches!(
 		action(&repository, &run, "read", kind, &id(9).to_string()).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(
 		repository.calls(),
@@ -2026,7 +2035,7 @@ async fn remote_human_reads_are_denied_before_acquiring_or_refreshing_authority(
 	repository.remote = true;
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::LocalRunOnly))
 	));
 	assert!(repository.calls().is_empty());
 }
@@ -2064,7 +2073,7 @@ async fn a_missing_scoped_request_is_forbidden_without_constructing_a_resource(
 	repository.missing_request = true;
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	));
 	assert!(repository.decisions().is_empty());
 	assert!(!repository.calls().contains(&"human_resource".into()));
@@ -2081,7 +2090,7 @@ async fn human_request_denial_releases_authority_after_the_exact_read_decision(
 		.insert((id(9).to_string(), "human.read".into()), Outcome::Forbidden);
 	assert!(matches!(
 		human_read(&repository, &run, id(9)).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(repository.decisions()[0].1, "human.read");
 	assert_eq!(repository.calls().last().unwrap(), "release");
