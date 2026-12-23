@@ -114,7 +114,7 @@ async fn authorize_in(
 	path: &str,
 	query: Option<&str>,
 	home: Option<&Store>,
-	mut home_tx: Option<&mut Transaction>,
+	home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
 	use reinhardt::query::ExprTrait as _;
