@@ -74,6 +74,9 @@ pub struct ActiveSupersession {
 	/// Authority and effective time of the winner, as the verdict compared them.
 	pub winner_rank: (u8, DateTime<Utc>),
 	pub support_sources: Sources,
+	/// Facts that a person pinned against this verdict. It retires none of them,
+	/// also when it reaches one only as a duplicate of its loser.
+	pub protected: BTreeSet<Uuid>,
 }
 
 /// Counter-evidence attached to a Verified amendment that a person confirmed.
@@ -92,7 +95,7 @@ pub struct ActiveCounterEvidence {
 /// `Duplicate` verdicts join facts into classes, whichever pairs were compared.
 /// A `Supersede` verdict retires the whole class of its loser, because every
 /// member says the same thing. Between two members of one class it retires only
-/// the loser itself.
+/// the loser itself. A pinned fact stays, and then speaks for its class.
 #[derive(Debug, Default)]
 pub struct Verdicts {
 	/// The representative of each fact that belongs to a class.
@@ -139,10 +142,14 @@ impl Verdicts {
 			)
 		});
 		let mut retired = BTreeSet::new();
-		let mut retired_classes = BTreeSet::new();
 		let mut beats = BTreeMap::<Uuid, Vec<Uuid>>::new();
 		for edge in supersedes {
-			retired.insert(edge.loser_fact_id);
+			let mut retire = |id: Uuid| {
+				if !edge.protected.contains(&id) {
+					retired.insert(id);
+				}
+			};
+			retire(edge.loser_fact_id);
 			let (winner, loser) = (class[&edge.winner_fact_id], class[&edge.loser_fact_id]);
 			let mut seen = BTreeSet::new();
 			let mut stack = vec![loser];
@@ -153,15 +160,11 @@ impl Verdicts {
 			}
 			if !seen.contains(&winner) {
 				beats.entry(winner).or_default().push(loser);
-				retired_classes.insert(loser);
+				for (&id, _) in class.iter().filter(|(_, class)| **class == loser) {
+					retire(id);
+				}
 			}
 		}
-		retired.extend(
-			class
-				.iter()
-				.filter(|(_, class)| retired_classes.contains(class))
-				.map(|(id, _)| *id),
-		);
 
 		let mut ranks = BTreeMap::new();
 		for edge in edges {
@@ -170,7 +173,7 @@ impl Verdicts {
 		}
 		// The highest ranked member that is still in force speaks for its class.
 		let mut best = BTreeMap::<Uuid, Uuid>::new();
-		for (&id, &class) in class.iter().filter(|(id, _)| !retired.contains(id)) {
+		for (&id, &class) in class.iter().filter(|(id, _)| !retired.contains(*id)) {
 			let best = best.entry(class).or_insert(id);
 			if (ranks.get(&id), id) > (ranks.get(best), *best) {
 				*best = id;
@@ -1016,6 +1019,7 @@ mod tests {
 			kind,
 			winner_rank: (1, DateTime::from_timestamp(winner as i64, 0).unwrap()),
 			support_sources: Sources::new(),
+			protected: BTreeSet::new(),
 		}
 	}
 	#[test]
@@ -1108,6 +1112,17 @@ mod tests {
 		);
 		// The representative is in another topic, which holds the claim.
 		assert_eq!(body(&[1], vec![verdict(2, 1, Duplicate)]), "");
+		// A person undid the verdict against 1 and pinned it. A verdict against its
+		// duplicate retires only the duplicate, and 1 speaks for the class again.
+		let mut against_duplicate = verdict(3, 2, Supersede);
+		against_duplicate.protected = BTreeSet::from([Uuid::from_u128(1)]);
+		assert_eq!(
+			body(
+				&[1, 2, 3],
+				vec![verdict(2, 1, Duplicate), against_duplicate]
+			),
+			"- [Recorded, 1 independent] f1\n- [Recorded, 1 independent] f3\n"
+		);
 	}
 	#[test]
 	fn counter_evidence_follows_the_confirmed_wording_and_keeps_it() {

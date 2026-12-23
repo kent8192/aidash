@@ -196,12 +196,19 @@ impl<'a> Reader<'a> {
 			row.undone_at.is_none()
 				&& (shadow || !row.shadow)
 				&& (cols == self.target || (self.nodes.is_some() && cols.scope_kind == "node"))
-				&& !self.pins.iter().any(|pin| {
-					let pinned = pin.cols();
-					pin.fact_id == row.loser_fact_id && (pinned == cols || pinned == self.target)
-				})
+				&& !self
+					.pins_against(&cols)
+					.any(|pin| pin.fact_id == row.loser_fact_id)
 		});
 		Ok(rows)
+	}
+
+	/// The pins that protect facts from a verdict that was reached in `scope`.
+	fn pins_against(&self, scope: &ScopeCols) -> impl Iterator<Item = &UndoPinRow> {
+		self.pins.iter().filter(move |pin| {
+			let pinned = pin.cols();
+			pinned == *scope || pinned == self.target
+		})
 	}
 
 	/// Whether the text of an episode may be used in this scope.
@@ -335,6 +342,7 @@ pub(super) async fn load_active(
 		related.extend(next);
 	}
 	related.sort_by_key(|row| (row.created_at, row.id));
+	let mut pinned = BTreeSet::new();
 	for row in related {
 		let basis = reader.basis(tx, &row).await?;
 		active.undecided |= basis.admission == Admission::Undecided;
@@ -342,6 +350,13 @@ pub(super) async fn load_active(
 			continue;
 		}
 		active.rows.push(row.id);
+		let mut protected = BTreeSet::new();
+		for pin in reader.pins_against(&row.cols()) {
+			if reached.contains(&pin.fact_id) {
+				protected.insert(pin.fact_id);
+				pinned.insert(pin.id);
+			}
+		}
 		active.read.extend(&basis.refs);
 		active.supersessions.push(ActiveSupersession {
 			winner_fact_id: row.winner_fact_id,
@@ -349,8 +364,10 @@ pub(super) async fn load_active(
 			kind: VerdictKind::parse(&row.verdict_kind)?,
 			winner_rank: basis.winner_rank,
 			support_sources: basis.support,
+			protected,
 		});
 	}
+	active.rows.extend(pinned);
 
 	let verdicts = Verdicts::new(&active.supersessions);
 	for ce in counter {
@@ -474,15 +491,94 @@ async fn lock_topics<'t>(
 	Ok(())
 }
 
+/// The episodes of every fact that verdicts join to the seeds. A verdict acts on
+/// whole classes, so a change to one can bring back or replace a statement in a
+/// topic that the verdict does not name. A Tenant can learn the verdicts of its
+/// Nodes, so those scopes are followed together. The result may name more than a
+/// change reaches, but never less.
+async fn joined_episodes(
+	tx: &mut Tx,
+	tenant: &str,
+	target: &ScopeCols,
+	mut seeds: BTreeSet<Uuid>,
+) -> Result<BTreeSet<Uuid>> {
+	let shared = |cols: &ScopeCols| cols.scope_kind != "personal";
+	let mut rows = SupersessionRow::objects()
+		.filter(SupersessionRow::field_tenant().eq(tenant))
+		.order_by(&["created_at", "id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?;
+	rows.retain(|row| {
+		let cols = row.cols();
+		!row.shadow
+			&& row.undone_at.is_none()
+			&& (cols == *target || (shared(&cols) && shared(target)))
+	});
+	let mut episodes = BTreeSet::new();
+	loop {
+		let (next, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+			seeds.contains(&row.winner_fact_id) || seeds.contains(&row.loser_fact_id)
+		});
+		rows = rest;
+		if next.is_empty() {
+			return Ok(episodes);
+		}
+		for row in next {
+			seeds.extend([row.winner_fact_id, row.loser_fact_id]);
+			episodes.extend([row.winner_document_id, row.loser_document_id]);
+		}
+	}
+}
+
+/// Keep the publishers of these topics, and of every topic that a change to the
+/// verdicts on `seeds` reaches, out. Returns the episodes of the latter. A writer
+/// that joined more facts to them held the topic of one of these facts, so its
+/// verdicts are visible once that lock is granted.
+async fn lock_joined(
+	tx: &mut Tx,
+	tenant: &str,
+	scope: &MemoryScope,
+	topics: impl IntoIterator<Item = String>,
+	seeds: &BTreeSet<Uuid>,
+) -> Result<BTreeSet<Uuid>> {
+	let target = scope_cols(scope);
+	let mut held = BTreeSet::new();
+	let own = serde_json::to_string(scope)?;
+	let mut wanted: BTreeMap<(String, String), MemoryScope> = topics
+		.into_iter()
+		.map(|path| ((own.clone(), path), scope.clone()))
+		.collect();
+	loop {
+		let episodes = joined_episodes(tx, tenant, &target, seeds.clone()).await?;
+		for doc in documents(tx, tenant, episodes.iter().copied().collect()).await? {
+			let owner = super::scope(&doc)?;
+			wanted.insert((serde_json::to_string(&owner)?, root(&doc)), owner);
+		}
+		let mut grew = false;
+		for ((key, path), owner) in &wanted {
+			if held.insert((key.clone(), path.clone())) {
+				grew = true;
+				lock_topics(tx, tenant, owner, std::iter::once(path)).await?;
+			}
+		}
+		if !grew {
+			return Ok(episodes);
+		}
+	}
+}
+
 /// Have topics of this scope rebuilt. Each one names the episodes that bring it
-/// back when it has no live document. The caller holds [`lock_topics`].
+/// back when it has no live document. The topics of the `joined` episodes are
+/// rebuilt too, in whichever scope they are. The caller holds [`lock_joined`].
 async fn rebuild(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
 	topics: BTreeMap<String, BTreeSet<Uuid>>,
+	joined: BTreeSet<Uuid>,
 ) -> Result<()> {
-	let mut ids = BTreeSet::new();
+	let mut ids = joined;
 	for (path, episodes) in topics {
 		let mut q = scoped_query(&Job {
 			tenant: tenant.to_owned(),
@@ -526,7 +622,8 @@ async fn rebuild(
 pub(super) struct Reached {
 	/// Every verdict that names the source.
 	pub named: BTreeSet<Uuid>,
-	/// Episodes whose facts are no longer replaced.
+	/// Episodes with a fact that one of the lost verdicts replaced, directly or as
+	/// part of a class, and the episodes joined to them.
 	pub revived: BTreeSet<Uuid>,
 }
 
@@ -558,13 +655,17 @@ pub(super) async fn verdicts_on(
 			continue;
 		}
 		reached.named.insert(source.supersession_id);
-		if ProvenanceRole::parse(&source.role)? != ProvenanceRole::Loser {
+		// An erasure deletes every verdict that names the source.
+		if matches!(action, Kind::Erasure)
+			|| ProvenanceRole::parse(&source.role)? != ProvenanceRole::Loser
+		{
 			revoked.insert(source.supersession_id);
 		}
 	}
 	if revoked.is_empty() {
 		return Ok(reached);
 	}
+	let mut lost = vec![];
 	for row in SupersessionRow::objects()
 		.filter(SupersessionRow::field_tenant().eq(tenant))
 		.filter(SupersessionRow::field_id().is_in(revoked.into_iter().collect::<Vec<_>>()))
@@ -575,8 +676,12 @@ pub(super) async fn verdicts_on(
 		// Only the person who lost access stops reading the winner.
 		let concerned = reader.is_none() || subject(&row.scope()?) == reader;
 		if concerned && !row.shadow && row.undone_at.is_none() {
-			reached.revived.insert(row.loser_document_id);
+			lost.push((row.cols(), row.winner_fact_id, row.loser_fact_id));
 		}
+	}
+	for (cols, winner, loser) in lost {
+		let seeds = BTreeSet::from([winner, loser]);
+		(reached.revived).extend(joined_episodes(tx, tenant, &cols, seeds).await?);
 	}
 	Ok(reached)
 }
@@ -713,7 +818,10 @@ pub(crate) async fn persist_outcome(
 		.flat_map(|s| [s.winner_topic.clone(), s.loser_topic.clone()])
 		.chain(confirmations.values().map(|(_, path)| path.clone()))
 		.collect();
-	lock_topics(tx, tenant, scope, paths.iter()).await?;
+	let seeds: BTreeSet<Uuid> = (validated.supersessions.iter())
+		.flat_map(|s| [s.winner_fact_id, s.loser_fact_id])
+		.collect();
+	let joined = lock_joined(tx, tenant, scope, paths, &seeds).await?;
 
 	let reader = Reader::new(tx, tenant, scope).await?;
 	let mut topics = BTreeMap::<String, BTreeSet<Uuid>>::new();
@@ -862,7 +970,12 @@ pub(crate) async fn persist_outcome(
 	counts.unresolved = outcome.unresolved.len();
 	counts.deferred = outcome.deferred.len();
 	if !shadow {
-		rebuild(tx, tenant, scope, topics).await?;
+		let joined = if counts.supersessions > 0 {
+			joined
+		} else {
+			BTreeSet::new()
+		};
+		rebuild(tx, tenant, scope, topics, joined).await?;
 	}
 	Ok(counts)
 }
@@ -1006,7 +1119,7 @@ async fn hold_row(tx: &mut Tx, resource: LockResource, tenant: &str, id: Uuid) -
 
 /// Human-only Fact-level Undo: marks the supersession undone, pins the loser Fact
 /// so future paraphrased rivals cannot re-supersede it, and queues the
-/// deterministic rebuild of both topics.
+/// deterministic rebuild of every topic that the verdict reached.
 pub(crate) async fn undo_supersession(
 	tx: &mut Tx,
 	tenant: &str,
@@ -1022,8 +1135,9 @@ pub(crate) async fn undo_supersession(
 	] {
 		topics.entry(topic).or_default().insert(episode);
 	}
-	lock_topics(tx, tenant, &scope, topics.keys()).await?;
-	rebuild(tx, tenant, &scope, topics).await?;
+	let seeds = BTreeSet::from([found.winner_fact_id, found.loser_fact_id]);
+	let joined = lock_joined(tx, tenant, &scope, topics.keys().cloned(), &seeds).await?;
+	rebuild(tx, tenant, &scope, topics, joined).await?;
 	hold_row(
 		tx,
 		LockResource::MemoryFactSupersessions,
@@ -1072,16 +1186,27 @@ pub(crate) async fn undo_supersession(
 	Ok((sup, pin))
 }
 
-pub(crate) async fn clear_undo_pin(tx: &mut Tx, tenant: &str, pin_id: Uuid) -> Result<UndoPinRow> {
-	hold_row(tx, LockResource::MemoryFactUndoPins, tenant, pin_id).await?;
-	let mut pin = UndoPinRow::objects()
+async fn find_undo_pin(tx: &mut Tx, tenant: &str, id: Uuid) -> Result<UndoPinRow> {
+	UndoPinRow::objects()
 		.filter(UndoPinRow::field_tenant().eq(tenant))
-		.filter(UndoPinRow::field_id().eq(pin_id))
+		.filter(UndoPinRow::field_id().eq(id))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?
 		.pop()
-		.ok_or_else(|| Error::NotFound("memory fact undo pin not found".into()))?;
+		.ok_or_else(|| Error::NotFound("memory fact undo pin not found".into()))
+}
+
+/// End the protection of a fact. A verdict that the pin held back takes effect,
+/// so the topics it reaches are rebuilt.
+pub(crate) async fn clear_undo_pin(tx: &mut Tx, tenant: &str, pin_id: Uuid) -> Result<UndoPinRow> {
+	let found = find_undo_pin(tx, tenant, pin_id).await?;
+	let scope = found.scope()?;
+	let seeds = BTreeSet::from([found.fact_id]);
+	let joined = lock_joined(tx, tenant, &scope, [found.topic], &seeds).await?;
+	rebuild(tx, tenant, &scope, BTreeMap::new(), joined).await?;
+	hold_row(tx, LockResource::MemoryFactUndoPins, tenant, pin_id).await?;
+	let mut pin = find_undo_pin(tx, tenant, pin_id).await?;
 	if pin.cleared_at.is_none() {
 		pin.cleared_at = Some(Utc::now());
 		UndoPinRow::objects()
@@ -1125,7 +1250,7 @@ pub(crate) async fn acknowledge_counter_evidence(
 		let scope = scope(&doc)?;
 		let topics = BTreeMap::from([(root(&doc), BTreeSet::new())]);
 		lock_topics(tx, tenant, &scope, topics.keys()).await?;
-		rebuild(tx, tenant, &scope, topics).await?;
+		rebuild(tx, tenant, &scope, topics, BTreeSet::new()).await?;
 	}
 	hold_row(tx, LockResource::MemoryVerifiedCounterEvidence, tenant, id).await?;
 	let mut row = find_counter_evidence(tx, tenant, id).await?;

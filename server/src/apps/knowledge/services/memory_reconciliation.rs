@@ -308,18 +308,23 @@ pub(crate) async fn run_reconciliation_cycle(
 /// (strictly separated from deterministic `phase2::sweep` / `sweep_tenant`).
 pub(crate) async fn sweep(outside: &mut OutsideTx, store: &Store) -> Result<usize> {
 	let routes = dreaming::claim_reconciliations(outside, store, MAX_SWEEP_SCOPES as u64).await?;
-	let tenants: Vec<String> = routes.iter().map(|route| route.tenant.clone()).collect();
 	// Each scope waits for its provider, so each one runs on a capability root of
 	// its own (ADR 0234).
 	let outcomes =
 		crate::database::provider_io::map_isolated_roots(routes, MAX_SWEEP_SCOPES, |route| {
 			let store = store.clone();
-			move |outside| Box::pin(async move { reconcile(outside, &store, &route).await })
+			move |outside| {
+				Box::pin(async move {
+					let outcome = reconcile(outside, &store, &route).await;
+					(route.tenant, outcome)
+				})
+			}
 		})
 		.await;
 	let mut reconciled = 0;
-	for (outcome, tenant) in outcomes.into_iter().zip(tenants) {
-		match outcome.map_err(|error| Error::Internal(error.to_string()))? {
+	for outcome in outcomes {
+		let (tenant, outcome) = outcome.map_err(|error| Error::Internal(error.to_string()))?;
+		match outcome {
 			Ok(count) => reconciled += count,
 			// The scope waits for its next turn.
 			Err(

@@ -2,7 +2,8 @@
 //! transaction is open while the provider answers (ADR 0224).
 use super::{
 	super::memory_learning::{
-		dreaming::{self, Allowance, AuthorizedDuty},
+		AuthorizedDuty,
+		dreaming::{self, Allowance},
 		duty_provider,
 	},
 	Principal,

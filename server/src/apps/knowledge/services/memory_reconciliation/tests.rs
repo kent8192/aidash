@@ -252,6 +252,17 @@ fn supersede(winner: Uuid, loser: Uuid) -> ModelDecision {
 	}
 }
 
+fn duplicate(winner: Uuid, loser: Uuid) -> ModelDecision {
+	ModelDecision::Duplicate {
+		canonical_fact_id: winner,
+		duplicate_fact_id: loser,
+		reason_code: ReasonCode::SemanticDuplicate,
+		confidence_millionths: 950_000,
+		mutually_equivalent: true,
+		loser_conditions: vec![],
+	}
+}
+
 fn alice() -> MemoryScope {
 	MemoryScope::Personal(PersonalOwner::Subject("alice".into()))
 }
@@ -581,6 +592,107 @@ async fn human_undo_restores_fact_and_fact_pin_blocks_paraphrased_resupersession
 	assert_eq!(cleared.fact_id, old);
 	let counts = cycle(&fx.store, &scope, false, &rival, None).await;
 	assert_eq!((rival.calls(), counts.supersessions), (2, 1));
+}
+
+/// Three topics hold an old statement, its paraphrase and what replaced both.
+/// The verdict names only the old statement.
+#[rstest]
+#[case::lost_basis(false)]
+#[case::undone(true)]
+#[tokio::test]
+async fn a_verdict_rebuilds_every_topic_that_its_class_reaches(
+	#[future] database: DatabaseFixture,
+	#[case] undo: bool,
+) {
+	let fx = setup(database.await).await;
+	let scope = alice();
+	let (_, _, old) = learned(&fx.store, "topics/auth.md", "Timeout is 30 seconds", 0).await;
+	let (_, _, same) = learned(&fx.store, "topics/http.md", "Wait 30 s at most", 5).await;
+	let (new_src, _, new) = learned(&fx.store, "topics/new.md", "Timeout is 60 seconds", 10).await;
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+
+	let judge = StubJudge::new(vec![duplicate(same, old), supersede(new, old)]);
+	let counts = cycle(&fx.store, &scope, false, &judge, None).await;
+	assert_eq!(counts.supersessions, 2);
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	for path in ["topics/auth.md", "topics/http.md"] {
+		assert!(
+			load_live_topic_body(&fx.store, &scope, path)
+				.await
+				.is_none(),
+			"{path} keeps a replaced statement"
+		);
+	}
+
+	if undo {
+		let id = supersessions(&fx.store, &fx.alice)
+			.await
+			.into_iter()
+			.find(|view| view.winner_fact_id == new)
+			.unwrap()
+			.id;
+		rooted(async |outside| undo_supersession(outside, &fx.store, fx.alice.clone(), id).await)
+			.await
+			.unwrap();
+	} else {
+		withdraw(&fx.store, new_src, SourceRevocationKind::Deletion).await;
+	}
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	let body = load_live_topic_body(&fx.store, &scope, "topics/http.md")
+		.await
+		.expect("the topic of the representative comes back");
+	assert!(body.contains("Wait 30 s at most"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_undo_protects_the_fact_from_a_verdict_against_its_duplicate(
+	#[future] database: DatabaseFixture,
+) {
+	let fx = setup(database.await).await;
+	let scope = alice();
+	let (_, _, same) = learned(&fx.store, "topics/http.md", "Wait 30 s at most", 0).await;
+	let (_, _, kept) = learned(&fx.store, "topics/auth.md", "Timeout is 30 seconds", 5).await;
+	let (_, _, new) = learned(&fx.store, "topics/new.md", "Timeout is 60 seconds", 10).await;
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	let judge = StubJudge::new(vec![
+		duplicate(kept, same),
+		supersede(new, kept),
+		supersede(new, same),
+	]);
+	let counts = cycle(&fx.store, &scope, false, &judge, None).await;
+	assert_eq!(counts.supersessions, 3);
+
+	let id = supersessions(&fx.store, &fx.alice)
+		.await
+		.into_iter()
+		.find(|view| view.winner_fact_id == new && view.loser_fact_id == kept)
+		.unwrap()
+		.id;
+	let undone =
+		rooted(async |outside| undo_supersession(outside, &fx.store, fx.alice.clone(), id).await)
+			.await
+			.unwrap();
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	assert!(
+		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
+			.await
+			.expect("a pinned fact stays in its topic")
+			.contains("Timeout is 30 seconds")
+	);
+
+	// Without the pin, the verdict against the duplicate reaches it again.
+	rooted(async |outside| {
+		clear_undo_pin(outside, &fx.store, fx.alice.clone(), undone.pin_id).await
+	})
+	.await
+	.unwrap();
+	phase2::sweep_tenant(&fx.store.pool, TENANT).await.unwrap();
+	assert!(
+		load_live_topic_body(&fx.store, &scope, "topics/auth.md")
+			.await
+			.is_none()
+	);
 }
 
 #[rstest]
