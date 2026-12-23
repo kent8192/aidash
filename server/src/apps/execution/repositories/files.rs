@@ -1,6 +1,7 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
 use super::operations::pods::{OutsideDone, context_under_lease, settle_file_context};
 use crate::apps::execution::capabilities::{
+	models::CoreRequest,
 	serializers::contracts::{Area as NativeArea, FileEntry},
 	services::{approvals, extraction, operations, sessions, skills},
 };
@@ -27,6 +28,7 @@ use aidash_domain::{
 	policy::Resource,
 };
 use async_trait::async_trait;
+use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, IntoValue as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
@@ -787,29 +789,16 @@ impl PatchClaims for RequestPatchClaims<'_> {
 			claim,
 			volume: Some(volume.clone()),
 		};
-		let request = [
-			Expr::col("tenant").eq(Expr::value(self.tenant)),
-			Expr::col("principal").eq(Expr::value(self.principal)),
-			Expr::col("key").eq(Expr::value(key)),
-			Expr::col("digest").eq(Expr::value(digest)),
-		];
-		// orm-query-exception: the ORM updates by filter only on an `OrmExecutor`
-		let mut update = Query::update();
-		update
+		// orm-query-exception: the row count of the condition on `result` reports that another dispatch recorded first.
+		let update = Query::update()
 			.table(Alias::new("core_requests"))
 			.value(Alias::new("result"), recorded.row().into_value())
-			.and_where(Expr::col("result").eq(unrecorded.row().into_value()));
-		// orm-query-exception: it reads back what the guarded UPDATE above did not change
-		let mut select = Query::select();
-		select
-			.column(Alias::new("result"))
-			.from(Alias::new("core_requests"));
-		for condition in request {
-			update.and_where(condition.clone());
-			select.and_where(condition);
-		}
-		let update = update.to_string(PostgresQueryBuilder);
-		let select = select.to_string(PostgresQueryBuilder);
+			.and_where(Expr::col("tenant").eq(Expr::value(self.tenant)))
+			.and_where(Expr::col("principal").eq(Expr::value(self.principal)))
+			.and_where(Expr::col("key").eq(Expr::value(key)))
+			.and_where(Expr::col("digest").eq(Expr::value(digest)))
+			.and_where(Expr::col("result").eq(unrecorded.row().into_value()))
+			.to_string(PostgresQueryBuilder);
 		let scope = TenancyScope::tenant(self.tenant)?;
 		let held = self
 			.store
@@ -823,9 +812,18 @@ impl PatchClaims for RequestPatchClaims<'_> {
 					return Ok(volume.clone());
 				}
 				// Another dispatch of this claim recorded its volume first.
-				let row = crate::database::native::query_scalar::<Value>(&select)
-					.scalar_optional(&mut *tx)
-					.await?;
+				let row = CoreRequest::objects()
+					.filter(CoreRequest::field_tenant().eq(self.tenant))
+					.filter(CoreRequest::field_principal().eq(self.principal))
+					.filter(CoreRequest::field_key().eq(key))
+					.filter(CoreRequest::field_digest().eq(digest))
+					.all_with_db(&mut *tx)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(NativeError::from)?
+					.into_iter()
+					.next()
+					.map(|request| request.result.0);
 				match row
 					.as_ref()
 					.map(PendingPatch::from_row)

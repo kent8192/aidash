@@ -1,6 +1,8 @@
 //! Remove an item's evidence from the replay source of its stream. Only texts
 //! change. Every identity and transition stays, so the stream still replays.
 use super::{Change, ItemExecutionProgress, Outcome, PendingNode, Route};
+use crate::agent_result::NoticeText;
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 const REDACTED: &str = "[erased]";
@@ -51,13 +53,13 @@ impl ErasedItem {
 					..
 				},
 				..
-			}
-			| Change::QueueDelivered {
+			} if self.is(queue, item) => self.results.push(text.clone()),
+			Change::QueueDelivered {
 				queue,
 				item,
-				content: text,
+				content,
 				..
-			} if self.is(queue, item) => self.results.push(text.clone()),
+			} if self.is(queue, item) => self.results.extend(written(content)),
 			Change::Settled {
 				queue,
 				item,
@@ -112,41 +114,104 @@ impl ErasedItem {
 	}
 
 	/// Remove the item's results from a text that belongs to other work.
-	fn quoted(&self, text: &mut String) -> bool {
-		let mut changed = false;
-		for result in &self.results {
-			if text.contains(result.as_str()) {
-				*text = text.replace(result.as_str(), REDACTED);
-				changed = true;
-			}
-		}
-		changed
+	fn quoted(&self, text: &mut impl Erasable) -> bool {
+		text.remove_quotes(&self.results)
 	}
 
-	fn quoted_in<'a>(&self, texts: impl IntoIterator<Item = &'a mut String>) -> bool {
+	fn quoted_in<'a, T: Erasable + 'a>(&self, texts: impl IntoIterator<Item = &'a mut T>) -> bool {
 		texts
 			.into_iter()
 			.fold(false, |changed, text| self.quoted(text) || changed)
 	}
 }
 
-fn redact(text: &mut String) -> bool {
-	if text.is_empty() || text == REDACTED {
-		return false;
-	}
-	*text = REDACTED.into();
-	true
+/// A text that a journal holds: plain words, or a part of a delivery.
+trait Erasable {
+	/// Remove the whole text.
+	fn redact(&mut self) -> bool;
+	/// Remove the results that the text quotes.
+	fn remove_quotes(&mut self, results: &[String]) -> bool;
 }
 
-fn redact_all<'a>(texts: impl IntoIterator<Item = &'a mut String>) -> bool {
+impl Erasable for String {
+	fn redact(&mut self) -> bool {
+		if self.is_empty() || self == REDACTED {
+			return false;
+		}
+		*self = REDACTED.into();
+		true
+	}
+
+	fn remove_quotes(&mut self, results: &[String]) -> bool {
+		let mut changed = false;
+		for result in results {
+			if self.contains(result.as_str()) {
+				*self = self.replace(result.as_str(), REDACTED);
+				changed = true;
+			}
+		}
+		changed
+	}
+}
+
+impl Erasable for NoticeText {
+	fn redact(&mut self) -> bool {
+		let erased = NoticeText::unrecorded(REDACTED);
+		if *self == erased || self.render().is_empty() {
+			return false;
+		}
+		*self = erased;
+		true
+	}
+
+	fn remove_quotes(&mut self, results: &[String]) -> bool {
+		let changed = match self {
+			Self::Words(said) => said.text.remove_quotes(results),
+			Self::Aidash(_) => false,
+			Self::Work { words, .. } => words.iter_mut().fold(false, |changed, said| {
+				said.text.remove_quotes(results) || changed
+			}),
+		};
+		// A notice of Aidash that holds a result in a field of its own goes as a whole.
+		let held = serde_json::to_value(&*self).map_or(true, |value| holds(&value, results));
+		(held && self.redact()) || changed
+	}
+}
+
+fn holds(value: &Value, results: &[String]) -> bool {
+	match value {
+		Value::String(text) => results.iter().any(|result| text.contains(result.as_str())),
+		Value::Array(values) => values.iter().any(|value| holds(value, results)),
+		Value::Object(fields) => fields.values().any(|value| holds(value, results)),
+		Value::Null | Value::Bool(_) | Value::Number(_) => false,
+	}
+}
+
+/// The words of a delivery that somebody wrote, without what Aidash says.
+fn written(parts: &[NoticeText]) -> impl Iterator<Item = String> {
+	parts
+		.iter()
+		.flat_map(|part| match part {
+			NoticeText::Words(said) => std::slice::from_ref(said),
+			NoticeText::Aidash(_) => &[],
+			NoticeText::Work { words, .. } => words.as_slice(),
+		})
+		.map(|said| said.text.clone())
+}
+
+fn redact(text: &mut impl Erasable) -> bool {
+	text.redact()
+}
+
+fn redact_all<'a, T: Erasable + 'a>(texts: impl IntoIterator<Item = &'a mut T>) -> bool {
 	texts
 		.into_iter()
 		.fold(false, |changed, text| redact(text) || changed)
 }
 
-/// Every text of an execution. The pattern names each field, so that a new one
-/// has to be classified here.
-fn texts(exec: &mut ItemExecutionProgress) -> Vec<&mut String> {
+/// Every text of an execution, plain words and delivery parts. The pattern names
+/// each field, so that a new one has to be classified here.
+fn texts(exec: &mut ItemExecutionProgress) -> (Vec<&mut String>, Vec<&mut NoticeText>) {
 	let ItemExecutionProgress {
 		deliveries,
 		carried_texts,
@@ -180,26 +245,27 @@ fn texts(exec: &mut ItemExecutionProgress) -> Vec<&mut String> {
 		evidence_history: _,
 	} = exec;
 	let mut texts = Vec::new();
+	let mut notices = Vec::new();
 	texts.extend(
 		deliveries
 			.values_mut()
 			.flat_map(|delivery| &mut delivery.decisions)
 			.filter_map(|decision| decision.explanation.as_mut()),
 	);
-	texts.extend(
+	notices.extend(
 		carried_texts
 			.values_mut()
 			.flatten()
 			.chain(outcome_warnings)
 			.map(|carried| &mut carried.text),
 	);
-	texts.extend(work.texts_mut());
-	texts.extend(held_outside.texts_mut());
-	texts.extend(initial_work.iter_mut().flat_map(|work| work.texts_mut()));
+	notices.extend(work.texts_mut());
+	notices.extend(held_outside.texts_mut());
+	notices.extend(initial_work.iter_mut().flat_map(|work| work.texts_mut()));
 	texts.extend(participant_outputs.values_mut());
 	texts.extend(routed_replies.values_mut().map(|reply| &mut reply.text));
 	texts.extend(readings.iter_mut().map(|reading| &mut reading.text));
-	texts.extend(
+	notices.extend(
 		deferred_notices
 			.iter_mut()
 			.chain(pending_notices)
@@ -207,10 +273,11 @@ fn texts(exec: &mut ItemExecutionProgress) -> Vec<&mut String> {
 	);
 	if let Some(pass) = pending_cross_queue {
 		texts.push(&mut pass.summary);
-		texts.extend(pass.work.texts_mut());
+		notices.extend(pass.report.as_mut());
+		notices.extend(pass.work.texts_mut());
 	}
 	texts.extend(history.iter_mut().filter_map(|event| event.reason.as_mut()));
-	texts
+	(texts, notices)
 }
 
 impl Change {
@@ -225,9 +292,13 @@ impl Change {
 						if erased.is(queue, item) {
 							changed |= !exec.evidence_history.is_empty();
 							exec.evidence_history.clear();
-							changed |= redact_all(texts(exec));
+							let (words, notices) = texts(exec);
+							changed |= redact_all(words);
+							changed |= redact_all(notices);
 						} else {
-							changed |= erased.quoted_in(texts(exec));
+							let (words, notices) = texts(exec);
+							changed |= erased.quoted_in(words);
+							changed |= erased.quoted_in(notices);
 						}
 					}
 				}
@@ -275,10 +346,16 @@ impl Change {
 			Self::QueueDelivered {
 				queue,
 				item,
-				content: text,
+				content,
 				..
+			} => {
+				if erased.is(queue, item) {
+					redact_all(content)
+				} else {
+					erased.quoted_in(content)
+				}
 			}
-			| Self::JudgeFailed {
+			Self::JudgeFailed {
 				queue,
 				item,
 				error: text,
@@ -363,9 +440,11 @@ impl Change {
 				| Route::Asked { text, .. }
 				| Route::Passed { text, .. }
 				| Route::Answered { text, .. }
-				| Route::Note { text, .. }
-				| Route::HostReturned { text, .. } => erased.quoted(text),
-				Route::NoteRead { .. } | Route::NodeBound { .. } => false,
+				| Route::Note { text, .. } => erased.quoted(text),
+				// A returned Completion Message is named, not copied.
+				Route::NoteRead { .. } | Route::NodeBound { .. } | Route::HostReturned { .. } => {
+					false
+				}
 			},
 			Self::NodeQuestionAnswered { text, .. }
 			| Self::Woken {
@@ -380,7 +459,7 @@ impl Change {
 				delivery: Some(delivery),
 				..
 			} => match delivery.as_mut() {
-				PendingNode::Notice { content, .. } => erased.quoted(content),
+				PendingNode::Notice { content, .. } => erased.quoted_in(content),
 				PendingNode::Dispatch { .. } => false,
 			},
 			// The Conductor may quote a result in a document or a handover.
