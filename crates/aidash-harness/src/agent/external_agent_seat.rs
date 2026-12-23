@@ -1514,7 +1514,9 @@ mod tests {
 
 	#[test]
 	fn a_withdrawn_ask_is_neither_answered_nor_mixed_into_other_work() {
-		let inputs = vec![ask(1, "gone", "MARKER-GONE"), input(2, "k2", "context")];
+		// Context for the team is read on the next turn and starts none.
+		let key = format!("{}k2", aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
+		let inputs = vec![ask(1, "gone", "MARKER-GONE"), input(2, &key, "context")];
 		let survey = Survey::new(work(&[], false), inputs.clone(), None);
 		assert_eq!(survey.next(None), None);
 		assert!(!survey.waits_for_an_ask());
