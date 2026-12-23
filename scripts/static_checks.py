@@ -6232,61 +6232,123 @@ def _is_pair(code, start, first, second):
 
 
 def _orm_result_reads(query, text, code):
-    """(offset, column) of each `try_get` on a row this query returned."""
-    # The statement that holds the query names its result, or reads it itself.
-    line = max(code.rfind(edge, 0, query.start) for edge in ";{}") + 1
-    end = query.end
-    depth = 0
-    while end < query.scope_end:
-        depth += (code[end] in "([{") - (code[end] in ")]}")
-        if code[end] == ";" and depth <= 0 or depth < 0 and code[end] == "}":
-            break
-        end += 1
-    rows = set()
+    """(offset, column) of each `try_get` on a row this query returned.
 
-    def binds(pattern):
+    Follows only what is certain: a name bound to the result, and a loop or
+    closure over that name. Anything else may be the row of another query.
+    """
+    line = max(code.rfind(edge, 0, query.start) for edge in ";{}") + 1
+    scopes = []  # (name, start, end, kind); the last start decides.
+
+    def names(pattern):
         return {name for name in re.findall(r"\b[a-z_]\w*\b", pattern) if name not in {"mut", "ref", "_"}}
 
-    def closures(start, stop):
-        for closure in re.compile(r"\|([^|(){};]*)\|").finditer(code, start, stop):
-            rows.update(binds(closure[1].split(":")[0]))
+    def kind(name, at):
+        around = [scope for scope in scopes if scope[0] == name and scope[1] <= at < scope[2]]
+        return max(around, key=lambda scope: scope[1])[3] if around else None
 
-    closures(query.end, end)
-    bound = re.match(r"\s*(?:(?:if|while)\s+)?let\s+([^=]*?)(?::[^=]+)?=", code[line:query.start])
-    if bound:
-        rows |= binds(bound[1])
-    if query.variable:
-        rows.add(query.variable)
-    for read in ORM_TRY_GET.finditer(text, query.end, end):
-        if read[1] in rows:
-            yield read.start(2), read[2]
-    if not rows:
-        return
-    step = re.compile(r"\blet\s+([^=;]*?)(?::[^=;]+)?=(?!=)|\bfor\s+([^;{}]*?)\s+in\b|" + ORM_TRY_GET.pattern)
-    for event in step.finditer(text, end, query.scope_end):
-        if code[event.start()] == " ":
-            continue
-        if event[4]:
-            if event[3] in rows:
-                yield event.start(4), event[4]
-            continue
-        names = binds(event[1] if event[1] is not None else event[2])
-        source_end = event.end()
+    def source_end(at, conditional):
+        """Where the expression of a `let` or `for` at `at` ends."""
         depth = 0
-        while source_end < query.scope_end:
-            character = code[source_end]
-            if depth == 0 and (character == ";" or character == "{" or code.startswith("else", source_end)):
-                break
-            depth += (character in "([{") - (character in ")]}")
+        for index in range(at, query.scope_end):
+            if depth == 0 and (
+                code[index] == ";" or conditional and (code[index] == "{" or code.startswith("&&", index))
+            ):
+                return index
+            depth += (code[index] in "([{") - (code[index] in ")]}")
             if depth < 0:
-                break
-            source_end += 1
-        source = code[event.end():source_end]
-        if any(re.search(rf"(?<![\w.]){row}\b", source) for row in rows):
-            rows |= names
-            closures(event.end(), source_end)
+                return index
+        return query.scope_end
+
+    def result(start, end):
+        """What the expression gives: rows of this query, the query itself, or neither."""
+        source = code[start:end]
+        if "try_get" in source:
+            return None
+        if start <= query.start < end:
+            return "row" if re.search(r"\bfetch\w*", source) else "query"
+        if ORM_QUERY_START.search(source):
+            return None
+        used = re.match(r"\s*(?:&\s*)?(?:mut\s+)?(\w+)\b", source)
+        if used and kind(used[1], start) == "row":
+            return "row"
+        if re.search(r"\bfetch\w*", source) and any(
+            kind(use[0], start + use.start()) == "query" for use in re.finditer(r"(?<![\w.])[a-z_]\w*", source)
+        ):
+            return "row"
+        return None
+
+    def iterates(at):
+        """Whether the closure at `at` gets the rows of the chain it is an argument of."""
+        opened, depth = [], 0
+        for index in range(at - 1, line - 1, -1):
+            if depth == 0 and code[index] in "([{;":
+                if code[index] != "(":
+                    break
+                opened.append(index)
+                continue
+            depth += (code[index] in ")]}") - (code[index] in "([{")
+        if not opened:
+            return False
+        method = re.search(r"\.\s*\w+\s*$", code[:opened[0]])
+        start = method.start() if method else None
+        while start is not None:
+            before = code[:start].rstrip()
+            if before.endswith("?"):
+                start = len(before) - 1
+            elif step := re.search(r"\.\s*await$", before):
+                start = step.start()
+            elif before.endswith(")"):
+                depth, index = 0, len(before) - 1
+                while index >= line:
+                    depth += (code[index] in ")]}") - (code[index] in "([{")
+                    if not depth:
+                        break
+                    index -= 1
+                call = re.search(r"(?:\.\s*)?\b[\w:]+\s*(?:::\s*<[^()]*>\s*)?$", code[:index])
+                if not call or "try_get" in code[index:len(before)]:
+                    return False
+                if index <= query.start < len(before):
+                    return call[0].lstrip(". ").startswith("fetch")
+                if not call[0].startswith("."):
+                    return False
+                start = call.start()
+            else:
+                base = re.search(r"(?<![\w.])[a-z_]\w*$", before)
+                return bool(base) and kind(base[0], base.start()) == "row"
+        return False
+
+    events = re.compile(
+        r"(?P<cond>(?:\b(?:if|while)|&&)\s+)?\blet\s+(?P<let>[^=;]*?)(?::(?!:)[^=;]+)?=(?!=)"
+        r"|\bfor\s+(?P<for>[^;{}]*?)\s+in\b"
+        r"|(?<![|\w)])\s*\|(?P<closure>[^|(){};]*(?:\([^|(){};]*\)[^|(){};]*)?)\|(?!\|)"
+        r"|(?P<arm>[^,;{}=>|]*)=>"
+    )
+    for event in events.finditer(code, line, query.scope_end):
+        after = event.end()
+        if event["let"] is not None or event["for"] is not None:
+            loop = event["for"] is not None
+            conditional = loop or event["cond"] is not None
+            end = source_end(after, conditional)
+            opening = code.find("{", end, query.scope_end) if conditional else -1
+            stop = _bracketed(code, opening)[0] if opening >= 0 else _block_end(code, end, query.scope_end)
+            pattern, given = event["for"] if loop else event["let"], result(after, end)
+        elif event["closure"] is not None:
+            pattern = re.sub(r":[^,|]*", "", event["closure"])
+            end, stop, depth = after, query.scope_end, 0
+            for index in range(after, query.scope_end):
+                depth += (code[index] in "([{") - (code[index] in ")]}")
+                if depth < 0 or depth == 0 and code[index] in ",;":
+                    stop = index
+                    break
+            given = "row" if iterates(event.start("closure") - 1) else None
         else:
-            rows -= names
+            pattern, given, end = event["arm"], None, after
+            stop = _block_end(code, after, query.scope_end)
+        scopes.extend((name, end, stop, given) for name in names(pattern))
+    for read in ORM_TRY_GET.finditer(text, query.end, query.scope_end):
+        if kind(read[1], read.start()) == "row":
+            yield read.start(2), read[2]
 
 
 def _orm_identity(query, text, code):
@@ -6346,7 +6408,12 @@ def _scan_orm_queries(root):
                 for argument in _arguments(text, code, call.start)[1:]
                 for alias in ORM_STRING.findall(text[slice(*argument)])
             }
-            reads = [(at, None, column) for at, column in _orm_result_reads(query, text, code) if column not in produced]
+            for call in query.calls:
+                produced.update(re.findall(r"\bAS\s+(\w+)", text[call.start:call.end], re.IGNORECASE))
+            # A subquery returns no row to the program.
+            named = query.start >= covered and any(misnamed.get(table) for table in tables.values())
+            returned = _orm_result_reads(query, text, code) if named else []
+            reads = [(at, None, column) for at, column in returned if column not in produced]
             for at, qualifier, column in [*_orm_column_references(query, text, code), *reads]:
                 if found := wrong(qualifier, column):
                     line = text.count("\n", 0, at) + 1

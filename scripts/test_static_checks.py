@@ -4368,6 +4368,7 @@ class OrmQueryTests(unittest.TestCase):
 
     def test_reads_only_the_rows_a_query_returned(self):
         valid = 'Query::select().column("entry_id").from("authorization_catalog").lock(LockType::Share)'
+        other = 'Query::select().expr_as(Expr::col("id"), "entry_key").from("other")'
         good = {
             "a later function": f"""\
                 fn sql() -> String {{ {valid}.to_string(B) }}
@@ -4379,6 +4380,54 @@ class OrmQueryTests(unittest.TestCase):
                     let row = other(tx).await?;
                     row.try_get("entry_key")
                 }}
+            """,
+            "a row found by a value of this one": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    let id: String = row.try_get("entry_id")?;
+                    let other = tx.fetch_one(&{other}.and_where(Expr::col("id").eq(id.clone())).to_string(B)).await?;
+                    other.try_get("entry_key")
+                }}
+            """,
+            "a closure over other rows": f"""\
+                async fn f() {{
+                    let a = tx.fetch_all(&{valid}.to_string(B)).await?;
+                    let ids = a.iter().map(|row| row.try_get("entry_id")).collect();
+                    let b = tx.fetch_all(&{other}.to_string(B)).await?;
+                    b.iter().map(|row| row.try_get("entry_key")).collect()
+                }}
+            """,
+            "a sibling match arm": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    match load(tx).await? {{ Some(row) => row.try_get("entry_key"), None => row.try_get("entry_id") }}
+                }}
+            """,
+            "a let chain": f"""\
+                async fn f() {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_id")?; }}
+                    if let Some(row) = load(tx).await? && row.try_get::<bool>("enabled")? {{ row.try_get("entry_key")?; }}
+                }}
+            """,
+            "a row after the loop": f"""\
+                async fn f(row: Row) {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_id")?; }}
+                    row.try_get("entry_key")
+                }}
+            """,
+            "an outer statement": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&Query::select().expr_as(Expr::col("id"), "entry_key").from("other")
+                        .and_where(Expr::col("id").in_subquery({valid}.to_owned())).to_string(B)).await?;
+                    row.try_get("entry_key")
+                }}
+            """,
+            "a written alias": """\
+                async fn f() {
+                    let row = tx.fetch_one(&Query::select().expr(Expr::cust("entry_id AS entry_key"))
+                        .from("authorization_catalog").lock(LockType::Share).to_string(B)).await?;
+                    row.try_get("entry_key")
+                }
             """,
         }
         for case, body in good.items():
@@ -4401,6 +4450,24 @@ class OrmQueryTests(unittest.TestCase):
                 async fn f() {{
                     let found = tx.fetch_optional(&{valid}.to_string(B)).await?;
                     if let Some(row) = found {{ return row.try_get("entry_key"); }}
+                }}
+            """,
+            "a loop over the result": f"""\
+                async fn f() {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_key")?; }}
+                }}
+            """,
+            "a closure over a name": f"""\
+                async fn f() {{
+                    let query = {valid};
+                    let rows = native::query(&query.to_string(B)).fetch_all(tx).await?;
+                    rows.iter().filter(|r| ok(r)).map(|row| {{ let id = row.try_get("entry_key")?; Ok(id) }}).collect()
+                }}
+            """,
+            "the outer name in a condition": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    if row.try_get::<bool>("enabled")? {{ let other = load(tx).await?; return row.try_get("entry_key"); }}
                 }}
             """,
         }
