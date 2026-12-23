@@ -330,6 +330,25 @@ fn a_transport_types_its_own_failures(
 	assert_eq!(result.explanation().unwrap().code().as_str(), code);
 }
 
+#[rstest]
+#[case::mcp_tool_error(
+	json!({"is_error": true, "content": []}),
+	"The tool reported an error, which is quoted here."
+)]
+#[case::unnamed_error(
+	json!({"error": "no"}),
+	"The tool's service did not complete the call; its report is quoted here."
+)]
+fn a_transports_own_text_quotes_the_receipt(#[case] receipt: Value, #[case] message: &str) {
+	let result = AgentResult::from_transport(receipt.clone());
+
+	let explanation = result.explanation().unwrap();
+	assert_eq!(explanation.message().as_str(), message);
+	assert_eq!(explanation.quotes().len(), 1);
+	assert_eq!(explanation.quotes()[0].author(), &QuoteAuthor::Service);
+	assert_eq!(explanation.quotes()[0].text(), receipt.to_string());
+}
+
 fn status_refusal(status: u16, change_may_have_started: bool) -> OutsideRefusal {
 	OutsideRefusal::ServiceStatus {
 		status,

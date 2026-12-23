@@ -1,6 +1,7 @@
-use super::external_agent::{self, Admission};
+use super::external_agent::{self, Admission, Job};
 use super::mcp::McpFailure;
-use super::{Ended, OutsideRefusal, outbound};
+use super::outbound::{self, Outbound};
+use super::{Ended, OutsideRefusal};
 use crate::agent_result::{AgentResult, AgentStatus, Explain};
 use crate::tool::ReceiptRefusal;
 use rstest::rstest;
@@ -211,113 +212,193 @@ fn a_refusal_raised_as_an_error_is_found_again() {
 }
 
 #[rstest]
-#[case(McpFailure::InputOverlap, "MCP_INPUT_OVERLAP", "mcp_input_overlap")]
-#[case(McpFailure::InputClosed, "MCP_INPUT_CLOSED", "mcp_input_closed")]
-#[case(McpFailure::InputDenied, "MCP_INPUT_DENIED", "mcp_input_denied")]
+#[case(
+	McpFailure::InputOverlap,
+	"MCP_INPUT_OVERLAP",
+	"mcp_input_overlap",
+	"The MCP server asked for an input while another one was still open."
+)]
+#[case(
+	McpFailure::InputClosed,
+	"MCP_INPUT_CLOSED",
+	"mcp_input_closed",
+	"The call ended before the input the MCP server asked for was delivered."
+)]
+#[case(
+	McpFailure::InputDenied,
+	"MCP_INPUT_DENIED",
+	"mcp_input_denied",
+	"A request for input from the MCP server was not granted."
+)]
 #[case(
 	McpFailure::InputIncomplete,
 	"MCP_INPUT_INCOMPLETE",
-	"mcp_input_incomplete"
+	"mcp_input_incomplete",
+	"The MCP server's requests for input were not all answered."
 )]
-#[case(McpFailure::InputInvalid, "MCP_INPUT_INVALID", "mcp_input_invalid")]
+#[case(
+	McpFailure::InputInvalid,
+	"MCP_INPUT_INVALID",
+	"mcp_input_invalid",
+	"The MCP server's request for input was not valid."
+)]
 #[case(
 	McpFailure::InputUnsupported,
 	"MCP_INPUT_UNSUPPORTED",
-	"mcp_input_unsupported"
+	"mcp_input_unsupported",
+	"The MCP server asked for a kind of input that Aidash does not give."
 )]
-#[case(McpFailure::InputStale, "MCP_INPUT_STALE", "mcp_input_stale")]
+#[case(
+	McpFailure::InputStale,
+	"MCP_INPUT_STALE",
+	"mcp_input_stale",
+	"An answer arrived for a request for input that was no longer open."
+)]
 #[case(
 	McpFailure::TasksUnsupported,
 	"MCP_TASKS_UNSUPPORTED",
-	"mcp_tasks_unsupported"
+	"mcp_tasks_unsupported",
+	"The MCP server answered with a task, which Aidash does not support."
 )]
 #[case(
 	McpFailure::ContinuationLimit,
 	"MCP_CONTINUATION_LIMIT",
-	"mcp_continuation_limit"
+	"mcp_continuation_limit",
+	"The MCP server asked for input more times than one call allows."
 )]
-#[case(McpFailure::CallOverlap, "MCP_CALL_OVERLAP", "mcp_call_overlap")]
+#[case(
+	McpFailure::CallOverlap,
+	"MCP_CALL_OVERLAP",
+	"mcp_call_overlap",
+	"Another call to the MCP server was still open."
+)]
 #[case(
 	McpFailure::SamplingInvalid,
 	"MCP_SAMPLING_INVALID",
-	"mcp_sampling_invalid"
+	"mcp_sampling_invalid",
+	"The MCP server's sampling request was not valid."
 )]
 #[case(
 	McpFailure::SamplingTargetInvalid,
 	"MCP_SAMPLING_TARGET_INVALID",
-	"mcp_sampling_target_invalid"
+	"mcp_sampling_target_invalid",
+	"Sampling is given to the MCP servers of Agent Plugins only."
 )]
 #[case(
 	McpFailure::SamplingExpired,
 	"MCP_SAMPLING_EXPIRED",
-	"mcp_sampling_expired"
+	"mcp_sampling_expired",
+	"The approval for the MCP server's sampling request expired."
 )]
 #[case(
 	McpFailure::SamplingRefused,
 	"MCP_SAMPLING_REFUSED",
-	"mcp_sampling_refused"
+	"mcp_sampling_refused",
+	"The MCP server's sampling request was refused."
 )]
 #[case(
 	McpFailure::SamplingOutcomeUnknown,
 	"MCP_SAMPLING_OUTCOME_UNKNOWN",
-	"mcp_sampling_outcome_unknown"
+	"mcp_sampling_outcome_unknown",
+	"Whether the model call for the MCP server's sampling ran is unknown."
 )]
 #[case(
 	McpFailure::SamplingCancelled,
 	"MCP_SAMPLING_CANCELLED",
-	"mcp_sampling_cancelled"
+	"mcp_sampling_cancelled",
+	"The model call for the MCP server's sampling was interrupted."
 )]
 #[case(
 	McpFailure::SamplingFailed,
 	"MCP_SAMPLING_FAILED",
-	"mcp_sampling_failed"
+	"mcp_sampling_failed",
+	"The model call for the MCP server's sampling request failed."
 )]
 #[case(
 	McpFailure::ElicitationInvalid,
 	"MCP_ELICITATION_INVALID",
-	"mcp_elicitation_invalid"
+	"mcp_elicitation_invalid",
+	"The MCP server's request for a person's answer was not valid."
 )]
 #[case(
 	McpFailure::ElicitationUrlUnsupported,
 	"MCP_ELICITATION_URL_UNSUPPORTED",
-	"mcp_elicitation_url_unsupported"
+	"mcp_elicitation_url_unsupported",
+	"The MCP server asked for a person to open a URL, which Aidash does not support."
 )]
 #[case(
 	McpFailure::ElicitationAnswerInvalid,
 	"MCP_ELICITATION_ANSWER_INVALID",
-	"mcp_elicitation_answer_invalid"
+	"mcp_elicitation_answer_invalid",
+	"The answer did not match the form the MCP server asked for."
 )]
 #[case(
 	McpFailure::InferenceJournalUnavailable,
 	"MCP_INFERENCE_JOURNAL_UNAVAILABLE",
-	"mcp_inference_journal_unavailable"
+	"mcp_inference_journal_unavailable",
+	"Sampling for the MCP server is not available here."
 )]
-fn an_mcp_failure_keeps_its_wire_name_and_code(
-	#[case] failure: McpFailure,
+fn an_mcp_failure_keeps_its_wire_name_code_and_text(
+	#[case] value: McpFailure,
 	#[case] wire: &str,
 	#[case] code: &str,
+	#[case] message: &str,
 ) {
-	assert_eq!(failure.wire(), wire);
-	assert_eq!(failure.explain().code().as_str(), code);
+	assert_eq!(value.wire(), wire);
+	let explanation = value.explain();
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.message().as_str(), message);
 }
 
 #[rstest]
-#[case(Admission::DirectionRequired, "external_agent_direction_required")]
-#[case(Admission::ArgumentsInvalid, "external_agent_arguments_invalid")]
-#[case(Admission::PromptRequired, "external_agent_prompt_required")]
-#[case(Admission::MaterialKind, "external_agent_material_kind")]
-#[case(Admission::MaterialLimits, "external_agent_material_limits")]
-#[case(Admission::JobTooLarge, "external_agent_job_too_large")]
+#[case(
+	Admission::DirectionRequired,
+	"external_agent_direction_required",
+	"External Agent delegation needs an explicit direction from the requester or an Agent Instruction for the selected harness. No job was started."
+)]
+#[case(
+	Admission::ArgumentsInvalid,
+	"external_agent_arguments_invalid",
+	"The delegation arguments could not be read. No job was started."
+)]
+#[case(
+	Admission::PromptRequired,
+	"external_agent_prompt_required",
+	"The delegation has no prompt. No job was started."
+)]
+#[case(
+	Admission::MaterialKind,
+	"external_agent_material_kind",
+	"External Agent materials are of kind file or scratch. No job was started."
+)]
+#[case(
+	Admission::MaterialLimits,
+	"external_agent_material_limits",
+	"The selected materials exceed the workspace limits or repeat a file. No job was started."
+)]
+#[case(
+	Admission::JobTooLarge,
+	"external_agent_job_too_large",
+	"The job exceeds the Runner's size limit. No job was started."
+)]
 #[case(
 	Admission::ContinuedMaterialChanged,
-	"external_agent_continued_material_changed"
+	"external_agent_continued_material_changed",
+	"A material of the continued exchange has changed since it was sent. No job was started."
 )]
-#[case(Admission::RunnerUnavailable, "external_agent_runner_unavailable")]
-fn a_delegation_refused_before_a_job_keeps_its_code(
-	#[case] admission: Admission,
+#[case(
+	Admission::RunnerUnavailable,
+	"external_agent_runner_unavailable",
+	"The Runner does not run External Agent jobs. No job was started."
+)]
+fn a_delegation_refused_before_a_job_keeps_its_code_and_text(
+	#[case] value: Admission,
 	#[case] code: &str,
+	#[case] message: &str,
 ) {
-	assert_eq!(admission.explain().code().as_str(), code);
+	let explanation = value.explain();
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.message().as_str(), message);
 }
 
 #[rstest]
@@ -406,4 +487,146 @@ fn an_outbound_record_that_fetched_nothing_says_why(
 
 	assert_eq!(result.status(), status);
 	assert_eq!(result.explanation().unwrap().code().as_str(), code);
+}
+
+#[rstest]
+#[case(
+	Job::Cancelled,
+	"external_agent_cancelled",
+	"The External Agent's turn was cancelled."
+)]
+#[case(
+	Job::Failed,
+	"external_agent_failed",
+	"The External Agent's job failed."
+)]
+#[case(
+	Job::MaterialChanged,
+	"external_agent_material_changed",
+	"A material changed while it was sent, so the job was not started."
+)]
+#[case(
+	Job::Uncertain,
+	"external_agent_outcome_unknown",
+	"Whether the External Agent's work took place is unknown."
+)]
+#[case(
+	Job::AuthenticationRequired,
+	"external_agent_authentication_required",
+	"The External Agent's account is not signed in."
+)]
+#[case(
+	Job::SignedInAgain,
+	"external_agent_signed_in_again",
+	"The account signed in again after this work started."
+)]
+#[case(
+	Job::SignInBusy,
+	"external_agent_sign_in_busy",
+	"Another task is already asking for this sign-in."
+)]
+#[case(
+	Job::AllowanceExhausted,
+	"external_agent_allowance_exhausted",
+	"The External Agent's account has no allowance left."
+)]
+#[case(
+	Job::RateLimited,
+	"external_agent_rate_limited",
+	"The External Agent's service limited the rate of requests."
+)]
+#[case(
+	Job::ApiKeyRejected,
+	"external_agent_api_key_rejected",
+	"The External Agent's service rejected the API key."
+)]
+#[case(
+	Job::ApiKeyRequired,
+	"external_agent_api_key_required",
+	"The External Agent needs an active secret named 'anthropic_api_key' that permits api.anthropic.com, and none is in place. No job was started."
+)]
+#[case(
+	Job::Unknown,
+	"external_agent_unknown_status",
+	"The job's status is not one Aidash knows; its record is quoted here."
+)]
+fn an_unfinished_job_keeps_its_code_and_text(
+	#[case] value: Job,
+	#[case] code: &str,
+	#[case] message: &str,
+) {
+	let explanation = value.explain();
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.message().as_str(), message);
+}
+
+#[rstest]
+#[case(
+	Outbound::Denied,
+	"outbound_denied",
+	"The approval for this outbound read was denied. Nothing was fetched."
+)]
+#[case(
+	Outbound::ApprovalExpired,
+	"outbound_approval_expired",
+	"The approval for this outbound read expired. Nothing was fetched."
+)]
+#[case(
+	Outbound::ApprovalRevoked,
+	"outbound_approval_revoked",
+	"The approval for this outbound read was revoked. Nothing was fetched."
+)]
+#[case(
+	Outbound::Blocked,
+	"outbound_blocked",
+	"This outbound read was blocked and nothing was fetched."
+)]
+#[case(
+	Outbound::HomeDeclined,
+	"outbound_home_declined",
+	"The Home's person declined this outbound read. Nothing was fetched."
+)]
+#[case(
+	Outbound::HomeExpired,
+	"outbound_home_expired",
+	"The Home's person did not answer this outbound read in time. Nothing was fetched."
+)]
+#[case(
+	Outbound::Refused,
+	"outbound_refused",
+	"This outbound read was refused; the reason is quoted here."
+)]
+#[case(
+	Outbound::EffectUnknown,
+	"outbound_effect_unknown",
+	"Whether the fetch happened is unknown."
+)]
+#[case(
+	Outbound::ResponseLimit,
+	"outbound_response_limit",
+	"The response was larger than the limit, so it was not kept."
+)]
+#[case(
+	Outbound::Stopped,
+	"outbound_stopped",
+	"The fetch stopped before it finished."
+)]
+#[case(
+	Outbound::AuthorityWithdrawn,
+	"outbound_authority_withdrawn",
+	"The authority for the fetch was withdrawn before it finished."
+)]
+#[case(
+	Outbound::Unknown,
+	"outbound_outcome_unknown",
+	"The outcome of this outbound read is unknown; its record is quoted here."
+)]
+fn an_unfetched_outbound_read_keeps_its_code_and_text(
+	#[case] value: Outbound,
+	#[case] code: &str,
+	#[case] message: &str,
+) {
+	let explanation = value.explain();
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.message().as_str(), message);
 }
