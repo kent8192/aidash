@@ -168,7 +168,7 @@ impl ApprovalReviewScope for ReviewScope<'_> {
 		.await
 		{
 			Ok(revision) => revision,
-			Err(crate::Error::Forbidden) => return Ok(None),
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error.into()),
 		};
 		if revision.tenant != self.tenant()

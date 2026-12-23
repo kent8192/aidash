@@ -204,6 +204,19 @@ export function sortedItemHistory(
   return [...history].sort((a, b) => a.seq - b.seq);
 }
 
+/**
+ * Whether the queue waits out an outage. `waiting_outage` counts every waiting
+ * item, also one that waits for a sign-in, an API key or a person's decision.
+ */
+export function waitsOutOutage(summary?: WorkQueueSummary): boolean {
+  if (!summary) return false;
+  return (
+    !!summary.outage_hold ||
+    !!summary.profile_holds?.some((hold) => hold.kind === "allowance_outage") ||
+    summary.items.some((item) => item.status === "waiting_outage")
+  );
+}
+
 export function resolveSelectedQueue(
   selectedQueue: string,
   doc: Topology,
@@ -222,6 +235,17 @@ export function resolveSelectedItem(
 ): ManifestEntry | undefined {
   if (!selectedItemId || !summary) return undefined;
   return summary.items.find((item) => item.item_id === selectedItemId);
+}
+
+// Older clients can display the server's plain-English wait reason verbatim.
+export function queueWaitReason(
+  t: (key: string) => string,
+  reason: string,
+): string {
+  return reason ===
+    "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically."
+    ? t("wqPlacementWait")
+    : reason;
 }
 
 export function translateItemLabel(

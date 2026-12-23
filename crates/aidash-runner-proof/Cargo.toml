@@ -1,0 +1,18 @@
+[package]
+name = "aidash-runner-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+license = "Apache-2.0"
+
+# Several workspaces build this crate by path, so it inherits nothing.
+[lints.clippy]
+# Domain names remain explicit when types are imported independently.
+module_name_repetitions = "allow"
+
+[dependencies]
+aidash-runner-protocol = { path = "../aidash-runner-protocol" }
+hmac = "0.12"
+serde_json = "1"
+sha2 = "0.10"

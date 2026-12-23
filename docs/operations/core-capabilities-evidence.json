@@ -394,7 +394,7 @@
           "source": "server/src/apps/execution/capabilities/services/limits.rs"
         }
       ],
-      "admission_probe": "runner/probe.py and runner/node_guard.py: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
+      "admission_probe": "runner/probe.py and runner/crates/aidash-node-guard: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
     },
     "AT18": {
       "description": "Runner startup, Shell, Python and package-build processes contain no inherited infrastructure/service secrets. Agent code cannot call the privileged runner control API or bypass egress policy.",
@@ -412,7 +412,7 @@
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         }
       ],
-      "admission_probe": "runner/probe.py and runner/node_guard.py: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
+      "admission_probe": "runner/probe.py and runner/crates/aidash-node-guard: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
     },
     "AT19": {
       "description": "A permitted Agent-initiated share completes without unnecessary human approval and records explicit sender, recipient, files and authority. Denied disclosure/receipt is blocked.",
@@ -625,10 +625,6 @@
         {
           "name": "lifecycle_tests::interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_objects",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
-        },
-        {
-          "name": "publication_storage_tests::stale_and_rejected_receipts_cannot_starve_new_terminal_payload_acknowledgement",
-          "source": "server/src/apps/execution/capabilities/tests/core_capabilities/publication_storage.rs"
         },
         {
           "name": "remote_human_continuations_survive_retries_and_restart_without_a_shadow_run",

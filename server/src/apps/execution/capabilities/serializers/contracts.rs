@@ -118,6 +118,7 @@ pub enum CapabilityResult {
 	Runtime(RuntimeResult),
 	Patch(PatchResult),
 	Skills(SkillListResult),
+	SkillLoad(SkillLoadOutcome),
 	Skill(SkillReadResult),
 	Outbound(OutboundResult),
 	/// Scratch Space reads and searches, saves, copies and Background
@@ -205,32 +206,10 @@ pub struct PatchResult {
 	pub digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillListResult {
-	pub skills: Vec<super::skills::SkillMetadata>,
-	pub next_cursor: Option<usize>,
-	pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillInventoryEntry {
-	pub path: String,
-	pub digest: String,
-	pub size: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-pub struct SkillReadResult {
-	pub skill: super::skills::SkillMetadata,
-	pub path: Option<String>,
-	pub content: Option<String>,
-	pub digest: Option<String>,
-	pub encoding: Option<String>,
-	pub metadata: Option<FileEntry>,
-	pub next_offset: Option<usize>,
-	pub truncated: bool,
-	pub files: Option<Vec<SkillInventoryEntry>>,
-}
+pub use aidash_domain::capabilities::skills::{
+	PublicSkillFileEntry as SkillInventoryEntry, SkillListOutcome as SkillListResult,
+	SkillLoadOutcome, SkillReadOutcome as SkillReadResult,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct OutboundResult {

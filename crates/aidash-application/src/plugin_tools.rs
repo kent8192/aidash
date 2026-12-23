@@ -13,9 +13,9 @@ use aidash_domain::{
 	registry::bindings::{AgentBindings, BindingSnapshot},
 	tool::providers::reserved_aliases,
 };
-use futures_util::{StreamExt, stream};
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	sync::Arc,
 	time::Duration,
 };
 use tokio::time::timeout;
@@ -44,104 +44,82 @@ pub type Listings = BTreeMap<(PluginName, ServerName), Listing>;
 /// Lists every remote server of the Agent's plugins and decides which tools the Run pins. A server
 /// that times out, is refused or fails is left out with a typed cause, never a URL or a body.
 pub async fn pin_for_run(
-	sessions: &dyn PluginSessions,
+	outside: &mut crate::OutsideTx,
+	sessions: &Arc<dyn PluginSessions>,
 	run: Uuid,
 	snapshot: &BindingSnapshot,
 ) -> Result<PluginTools> {
 	let agent = agent_bindings(snapshot)?;
-	let listed = list_servers(sessions, run, &agent).await;
+	let listed = list_servers(outside, sessions, run, &agent).await;
 	pin_listed(snapshot, &listed)
 }
 
 /// The network half of [`pin_for_run`]: every remote server of the Agent's plugins, listed within
 /// its own deadline, and, where `sessions` runs them, every stdio server within
-/// its own. A server that did not answer in time reports so.
+/// its own. Each server runs in its own isolated child `OutsideTx` root so
+/// concurrent listings never share a task boundary (ADR 0234).
 pub async fn list_servers(
-	sessions: &dyn PluginSessions,
+	outside: &mut crate::OutsideTx,
+	sessions: &Arc<dyn PluginSessions>,
 	run: Uuid,
 	agent: &AgentBindings,
 ) -> Listings {
-	let (mut listed, stdio) = tokio::join!(
-		list_remote(sessions, run, agent),
-		list_stdio(sessions, run, agent)
-	);
-	listed.extend(stdio);
-	listed
-}
-
-async fn list_stdio(sessions: &dyn PluginSessions, run: Uuid, agent: &AgentBindings) -> Listings {
-	let Some(stdio) = sessions.stdio() else {
-		return Listings::new();
-	};
-	let stdio = stdio.as_ref();
-	let servers: Vec<_> = agent
-		.agent_plugins
-		.iter()
-		.flat_map(|plugin| {
-			plugin.servers.iter().filter_map(move |(name, server)| {
-				let McpServer::Stdio(config) = server else {
-					return None;
-				};
-				let server = PluginServer {
-					plugin: plugin.name.clone(),
-					digest: plugin.digest.clone(),
-					server: name.clone(),
-				};
-				Some((server, config.clone()))
-			})
-		})
-		.collect();
-	let parallelism = servers.len().max(1);
-	stream::iter(servers)
-		.map(|(server, config)| async move {
-			let listing =
-				match timeout(STDIO_SERVER_TIMEOUT, stdio.list(run, &server, &config)).await {
-					Ok(Ok(tools)) => Listing::Listed(tools),
-					Ok(Err(Error::Invalid(cause))) => Listing::Unavailable(cause),
-					Ok(Err(error)) => Listing::Unavailable(cause(&error)),
-					Err(_) => Listing::Unavailable(format!(
-						"{TIMEOUT}: stdio MCP server listing exceeded {} seconds",
-						STDIO_SERVER_TIMEOUT.as_secs()
-					)),
-				};
-			(key(&server), listing)
-		})
-		.buffer_unordered(parallelism)
-		.collect()
-		.await
-}
-
-async fn list_remote(sessions: &dyn PluginSessions, run: Uuid, agent: &AgentBindings) -> Listings {
-	let servers: Vec<_> = agent
-		.agent_plugins
-		.iter()
-		.flat_map(|plugin| {
-			plugin
-				.servers
-				.iter()
-				.filter_map(|(name, server)| match server {
-					McpServer::Remote(config) => Some((
-						PluginServer {
-							plugin: plugin.name.clone(),
-							digest: plugin.digest.clone(),
-							server: name.clone(),
-						},
-						config.clone(),
-					)),
-					McpServer::Stdio(_) => None,
-				})
-		})
-		.collect();
-	let parallelism = servers.len().max(1);
-	stream::iter(servers)
-		.map(|(server, config)| async move {
-			let answer = list_one(sessions, run, &server, &config, None).await;
-			let listing = remote_listing(answer, &config);
-			(key(&server), listing)
-		})
-		.buffer_unordered(parallelism)
-		.collect()
-		.await
+	let mut group = crate::TaskGroup::new();
+	for plugin in &agent.agent_plugins {
+		for (name, server) in &plugin.servers {
+			let server_id = PluginServer {
+				plugin: plugin.name.clone(),
+				digest: plugin.digest.clone(),
+				server: name.clone(),
+			};
+			match server {
+				McpServer::Remote(config) => {
+					let sessions = Arc::clone(sessions);
+					let config = config.clone();
+					group.spawn_root(outside, move |child| {
+						Box::pin(async move {
+							let answer =
+								list_one(child, sessions.as_ref(), run, &server_id, &config, None)
+									.await;
+							let listing = remote_listing(answer, &config);
+							(key(&server_id), listing)
+						})
+					});
+				}
+				McpServer::Stdio(config) => {
+					let Some(stdio) = sessions.stdio() else {
+						continue;
+					};
+					let config = config.clone();
+					group.spawn_root(outside, move |child| {
+						Box::pin(async move {
+							let listing = match timeout(
+								STDIO_SERVER_TIMEOUT,
+								stdio.list(child, run, &server_id, &config),
+							)
+							.await
+							{
+								Ok(Ok(tools)) => Listing::Listed(tools),
+								Ok(Err(Error::Invalid(cause))) => Listing::Unavailable(cause),
+								Ok(Err(error)) => Listing::Unavailable(cause(&error)),
+								Err(_) => Listing::Unavailable(format!(
+									"{TIMEOUT}: stdio MCP server listing exceeded {} seconds",
+									STDIO_SERVER_TIMEOUT.as_secs()
+								)),
+							};
+							(key(&server_id), listing)
+						})
+					});
+				}
+			}
+		}
+	}
+	let mut listings = Listings::new();
+	for output in group.join_all_ordered().await {
+		let (id, listing) = output.value;
+		listings.insert(id, listing);
+	}
+	listings
 }
 
 /// Reduce a remote listing to the same causes for Run starts and attach-time listings.
@@ -158,13 +136,16 @@ fn remote_listing(
 }
 
 async fn list_one(
+	outside: &mut crate::OutsideTx,
 	sessions: &dyn PluginSessions,
 	run: Uuid,
 	server: &PluginServer,
 	config: &RemoteServer,
 	auth: Option<&CallSecret>,
 ) -> Result<Vec<aidash_domain::agent_plugin::ListedTool>> {
-	timeout(SERVER_TIMEOUT, sessions.list(run, server, config, auth))
+	outside
+		.deadline(SERVER_TIMEOUT)
+		.run(sessions.list(outside, run, server, config, auth))
 		.await
 		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
 }
@@ -173,14 +154,15 @@ async fn list_one(
 /// declare Read-only tools (ADR 0073, amended 2026-11-16). `auth` is that person's OAuth
 /// Connection or personal secret. The listing ends its session before returning.
 pub async fn list_for_attach(
+	outside: &mut crate::OutsideTx,
 	sessions: &dyn PluginSessions,
 	server: &PluginServer,
 	config: &RemoteServer,
 	auth: Option<&CallSecret>,
 ) -> Result<AttachListing> {
 	let listing = Uuid::new_v4();
-	let answer = list_one(sessions, listing, server, config, auth).await;
-	sessions.close(listing).await;
+	let answer = list_one(outside, sessions, listing, server, config, auth).await;
+	sessions.close(outside, listing).await;
 	if matches!(&answer, Err(Error::Port(source)) if source.is::<crate::ports::tools::McpSessionMemoryShort>())
 	{
 		return answer.map(|tools| AttachListing::from(Listing::Listed(tools)));
@@ -271,7 +253,8 @@ pub fn pin_listed(snapshot: &BindingSnapshot, listed: &Listings) -> Result<Plugi
 /// Consent admits tools only from formerly unconnected servers of this resource.
 /// Existing pins, their digests and settings remain untouched.
 pub async fn reconnect_for_run(
-	sessions: &dyn PluginSessions,
+	outside: &mut crate::OutsideTx,
+	sessions: &Arc<dyn PluginSessions>,
 	run: Uuid,
 	snapshot: &BindingSnapshot,
 	pinned: &PluginTools,
@@ -303,7 +286,7 @@ pub async fn reconnect_for_run(
 	agent
 		.agent_plugins
 		.retain(|plugin| !plugin.servers.is_empty());
-	let listed = list_servers(sessions, run, &agent).await;
+	let listed = list_servers(outside, sessions, run, &agent).await;
 	let taken: BTreeSet<String> = reserved_aliases()
 		.into_iter()
 		.map(str::to_owned)
@@ -351,7 +334,7 @@ fn connection_cause(error: &Error, endpoint: &str) -> Option<ConnectionCause> {
 
 fn cause(error: &Error) -> String {
 	match error {
-		Error::Forbidden => "forbidden".into(),
+		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden".into(),
 		// The server's named secret is missing, deleted, not for its host, or the definition
 		// requires the person's own and they have none: nothing was sent.
 		Error::Invalid(code)
