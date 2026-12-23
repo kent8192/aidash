@@ -277,7 +277,7 @@ pub(super) async fn freed_by_parts(
 		.from(Alias::new(PARTS))
 		.and_where(part("tenant").eq(Expr::value(tenant)))
 		.and_where(part("upload_id").eq(Expr::value(upload)));
-	for table in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
+	for (table, digest) in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
 		let mut owner = Query::select();
 		owner
 			.expr(Expr::value(1))
@@ -287,7 +287,7 @@ pub(super) async fn freed_by_parts(
 					.equals((Alias::new(PARTS), Alias::new("tenant"))),
 			)
 			.and_where(
-				Expr::col((Alias::new("owner"), Alias::new("digest")))
+				Expr::col((Alias::new("owner"), Alias::new(digest)))
 					.equals((Alias::new(PARTS), Alias::new("digest"))),
 			);
 		if table == PARTS {

@@ -1763,6 +1763,18 @@ before the upload until the publication. `core_blob_uploads` accepts the
 purpose `drive_job`, whose `owner_id` is the job. Raw SQL is used only for the
 forced Tenant row policy.
 
+`execution/0335_journal_maintenance` (after
+`execution/0334_drive_job_staging_state`, #1972) adds what the maintenance of
+Context Journals has to remember: when to look at a journal again, how often
+archiving failed, and whether events or an erasure are still to be cleaned up.
+`core_blob_uploads` accepts the purpose `journal_archive`, and a journal counts as
+an owner of the blob that its `archive_digest` names. Reversing it needs every
+archive upload to have ended, because the older purpose check refuses such rows.
+`identity/0201_journal_retention` (after
+`identity/0199_provider_credential_claims_state`) adds the Tenant's archive mode
+and retention days. Absent values read as `disabled` and 365 days. Both use typed
+operations only.
+
 `identity/0187_plan_refresh_claims` and its state-only companion
 `identity/0188_plan_refresh_claims_state` add
 `plan_connection_refresh_claims`, one row per Plan Connection that leases a

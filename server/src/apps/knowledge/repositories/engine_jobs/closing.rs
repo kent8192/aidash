@@ -15,7 +15,10 @@ use std::{
 	ops::RangeInclusive,
 };
 
-use crate::apps::knowledge::services::memory_models::Models;
+use crate::apps::{
+	execution::models::context_journal::RunContextJournal,
+	knowledge::services::memory_models::Models,
+};
 use aidash_application::memory::{
 	dreaming::{PARALLELISM, Slice, slices},
 	log_admission,
@@ -81,6 +84,24 @@ async fn events(
 	let mut entries = Vec::new();
 	let mut times = BTreeMap::new();
 	let mut after = 0i64;
+	let guard = match deadline {
+		Some(deadline) => Some(
+			deadline
+				.begin_lock("engine_job_closing_journal", lease.tx().as_mut())
+				.await?,
+		),
+		None => None,
+	};
+	let held = RunContextJournal::require_events(lease.tx().as_mut(), run, LockMode::Share).await;
+	let held = match guard {
+		Some(guard) => guard.settle(lease.tx().as_mut(), held).await,
+		None => held,
+	};
+	match held {
+		// An erased journal has nothing left to learn from.
+		Err(Error::JournalExpired) => return Ok((entries, times)),
+		held => held?,
+	};
 	loop {
 		let mut query = Query::select();
 		query
@@ -813,7 +834,8 @@ async fn prepare(
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
 	if !policy.learn_from_runs {
-		return Ok(());
+		// Nothing will be extracted, so retention does not wait for it.
+		return Store::journal_not_extracted(lease.tx().as_mut(), id).await;
 	}
 	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {

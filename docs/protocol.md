@@ -278,13 +278,62 @@ events. Message-read and inference coverage, semantic and authorization read
 journals, and pending execution state are kept outside the projection, so
 compaction cannot make an unread source look read or forget a revoked
 dependency. The journal is internal. Its lifecycle and highest committed sequence
-survive removal of the raw events (ADR 0243). Terminal Runs close the journal.
-Active Runs, unfinished Subnode ranges and unsettled Work Queue checks retain
-their evidence. For an Expired or Erased journal, Journal Query, journal_search
-and journal_read return a non-retryable `journal_expired` error. Execution
-inspection returns HTTP 410 with code `journal_expired` when provider activity
-is no longer available. For retained events the inspection API returns each history event
-with its `seq`, the `journal` cursor and any `execution_summary`.
+(`last_seq`) survive removal of the raw events (ADR 0243). A late worker
+cannot import the projection again after removal.
+
+| Journal state | Storage and access                                                                                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Active        | PostgreSQL keeps all events for active, paused and resumable Runs.                                                                                                                                 |
+| Closed        | A completed, failed or cancelled Run keeps events through the seven-day debugging grace period. Unfinished Subnode ranges and unsettled Work Queue proofs block removal even at the hard deadline. |
+| Archived      | A compressed, verified copy in the Tenant's blob store serves authorized reads. PostgreSQL events are pruned in batches.                                                                           |
+| Expired       | Raw events are unavailable. Finalized proofs, Memory Episodes, extraction outcome and sequence metadata remain.                                                                                    |
+| Erased        | Explicit erasure permanently denies access and removes the journal and its derivatives.                                                                                                            |
+
+Tenant Administrators use `PUT /api/tenants/{tenant}/execution-settings`.
+Omitting either setting preserves it. The `journal_archive` values are
+`disabled` (default), `optional` and `mandatory`. `journal_archive_days` allows
+1 to 365 days from archive publication (default 365). A change applies to
+existing archives too. Every read checks the retention, and maintenance
+enforces it.
+
+After grace, pending or partial Phase 1 extraction waits until the hard TTL
+(14 days after closing). At that deadline the removal outcome is
+`unextracted_expired`. Cancelled Runs and Runs that end while Dreaming is disabled
+get `not_applicable` and do not wait. Maintenance handles up to two Runs at a time through Database
+fair share and deletes at most 128 events per transaction. With archiving
+disabled, eligible journals expire directly. Otherwise the server compresses
+each Run as gzip JSONL, stages it in the blob store without an open transaction
+(ADR 0255), reads it back, and checks its SHA-256 and size before it publishes
+the archive. An archive counts toward the Tenant's storage quota until its bytes
+are collected. Failures are logged and retried with exponential backoff. Only
+optional archiving may expire a journal without an archive, and only at the hard
+TTL. With mandatory archiving PostgreSQL keeps the events until an archive is
+published.
+
+Journal Query, `journal_search` and `journal_read` apply the same Read authority
+and Subnode range to archived events. The server downloads the archive without an
+open transaction and checks the authority and the archive again before it returns
+anything. Expired and Erased journals return a non-retryable `journal_expired`.
+Execution inspection reads PostgreSQL only: once the events have left it, the
+response names the state in `journal_state` (`Archived`, `Expired` or `Erased`)
+and leaves `provider_tool_activity` empty. Everything else in it stays available.
+
+Explicit erasure takes precedence over active work and retention. The server first
+commits the Erased state as a read fence, for the Run and for every Run that read
+it or received a range of its journal. It then stops the ones that still work,
+removes their context, cached closing requests, model progress, tool inputs and
+results, External Agent reports, goal verdicts and queue evidence, and withdraws the
+memory that was learned from them, with its versions. In the Subnode Journal it also
+removes what the texts of other work quote from the erased queue item, except where
+that text is also the name of an item. Messages and
+Files that a Run published belong to their Thread and stay. A tool operation can
+outlast its Run while its Runner stops it. Its input and result go when it ends, and
+the rest does not wait for that. The events and the archive go last.
+Interrupted cleanup resumes from the durable fence, and no late writer can put the
+content back.
+
+The inspection API returns each history event with its `seq`, the `journal`
+cursor and any `execution_summary`.
 
 Every Agent uses Context Recovery. An immutable `context_policy` can override
 the defaults for the Native pipeline.

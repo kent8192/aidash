@@ -1,8 +1,10 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
+mod erasure;
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
 use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use chrono::{DateTime, Utc};
+pub use erasure::ErasedItem;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
