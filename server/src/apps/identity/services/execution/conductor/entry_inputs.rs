@@ -236,13 +236,21 @@ async fn check_queued(
 		.as_ref()
 		.ok_or_else(|| Error::Internal("An applied Topology has no Journal stream".into()))?;
 	let agent = work_queues::resolve_participant_ref(&state.document, entry)?;
-	let node = aidash_domain::nodes::NodeName::parse(&stream.node)
-		.map_err(|_| Error::Internal("A Journal stream names no Node".into()))?;
-	let subject =
-		aidash_domain::qualified_agent(&f.config.deployment.node(node), &agent.id, &agent.version);
 	let mut chain = access.subjects.clone();
-	if chain.last() != Some(&subject) {
-		chain.push(subject);
+	// An external Agent reads as its requester: its admission adds no subject.
+	let external = state
+		.document
+		.participants
+		.iter()
+		.any(|p| p.id() == entry && matches!(p, Participant::ExternalAgent { .. }));
+	if !external {
+		let node = aidash_domain::nodes::NodeName::parse(&stream.node)
+			.map_err(|_| Error::Internal("A Journal stream names no Node".into()))?;
+		let node = f.config.deployment.node(node);
+		let subject = aidash_domain::qualified_agent(&node, &agent.id, &agent.version);
+		if chain.last() != Some(&subject) {
+			chain.push(subject);
+		}
 	}
 	let context = json!({"thread_id":stream.subnode});
 	Ok(check(access, entry, chain, context, inputs).await)

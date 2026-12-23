@@ -5518,6 +5518,58 @@ async fn dependent_task_plan_entry_with_queued_entry_point_admits_confirmed_inpu
 	}
 }
 
+/// A Duty script runs in the one persistent Entry Point, also when a Work Queue
+/// member is named before it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_script_starts_in_the_persistent_entry_point(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_, msg_id) = confirm_threadlist_result(&scenario).await;
+	let mut topology = ocrsource_topology(true, "research@1.0.0", 2);
+	topology["entry_points"] = json!(["scribe", "feeder"]);
+	append_ocrsource(&scenario, &topology, msg_id);
+	script_ocr_team(&scenario);
+	let subnode = started_ocrsource(&scenario, &["fulltext"]).await;
+	let root = scenario.until(RunPhase::Waiting).await;
+
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let started = authority
+		.start_subnode_script(&scenario.runtime, &root, subnode, "script")
+		.await
+		.unwrap();
+	drop(authority);
+
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let feeder: Uuid = sqlx::query_scalar(
+		"SELECT t.id FROM tasks t JOIN threads th ON th.id = t.thread_id
+		 WHERE (t.thread_id = $1 OR th.card_thread_id = $1) AND t.title = 'feeder'",
+	)
+	.bind(subnode)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(started["task_id"], json!(feeder), "{started}");
+}
+
 /// The Subnode keeps its confirmed inputs when its Topology is applied again
 /// without the plan, so an item that starts after that and after a restart
 /// still works from the manifest (ADR 0260).
