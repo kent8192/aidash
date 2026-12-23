@@ -401,7 +401,7 @@ mod tests {
 		let d = File::open(temp.path())?;
 		let state = temp.path().join("state");
 		fs::write(temp.path().join("a"), b"old")?;
-		let mut q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
+		let q = json!({"run_id":"r","claim_id":"00000000-0000-0000-0000-000000000001","apply":true,"patch":"*** Begin Patch\n*** Delete File: a\n*** Update File: missing\n@@\n-old\n+new\n*** End Patch"});
 		assert!(patch::apply(&d, &state, &q).is_err());
 		assert_eq!(
 			error(patch::apply(&d, &state, &q).unwrap_err())["code"],
