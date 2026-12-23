@@ -1,5 +1,5 @@
 //! Audit queries preserve inspection, draft sharing and catalog policy on one native transaction.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	identity::Principal,
 	policy::{Decision, Evaluation},
@@ -12,6 +12,8 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait AuditScope: Send {
@@ -28,13 +30,51 @@ pub trait AuditScope: Send {
 		tenant: &str,
 		reference: &EntityRef,
 	) -> Result<Vec<CatalogChange>>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 #[async_trait]
 pub trait AuditRepository: Send + Sync {
 	fn principal(&self) -> Principal;
-	async fn begin(&self) -> Result<Box<dyn AuditScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// This is a separately authorized incident read after the audit transaction has committed.
-	async fn incidents(&self, reference: &EntityRef) -> Result<Vec<Uuid>>;
-	async fn incident_events(&self, id: Uuid) -> Result<Vec<IncidentChange>>;
+	async fn incidents(&self, outside: &mut OutsideTx, reference: &EntityRef) -> Result<Vec<Uuid>>;
+	async fn incident_events(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+	) -> Result<Vec<IncidentChange>>;
+}
+
+pub async fn with_audit<'o, T: Send + 'static>(
+	repository: &'o dyn AuditRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn AuditScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("audit scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("audit scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("audit scope lost its value".into()))
 }

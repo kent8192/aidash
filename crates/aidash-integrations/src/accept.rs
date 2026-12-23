@@ -77,10 +77,7 @@ impl AcceptFailures {
 				} else {
 					RETRY_AFTER
 				};
-				tokio::select! {
-					_ = tokio::time::sleep(delay) => {},
-					_ = stopping.changed() => {},
-				}
+				let _ = tokio::time::timeout(delay, stopping.changed()).await;
 				None
 			}
 		}

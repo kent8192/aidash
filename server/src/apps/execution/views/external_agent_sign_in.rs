@@ -18,8 +18,11 @@ pub async fn challenge(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(sign_in::challenge(&runtime, actor, id).await)
-		.map(|response| response.with_header("Cache-Control", "no-store"))
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| sign_in::challenge(outside, &runtime, actor, id).await,
+	))
+	.await;
+	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
 }
 
 #[post(
@@ -33,6 +36,9 @@ pub async fn callback(
 	Path(id): Path<Uuid>,
 	Json(input): Json<CallbackInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(sign_in::deliver_callback(&runtime, actor, id, input).await)
-		.map(|response| response.with_header("Cache-Control", "no-store"))
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| sign_in::deliver_callback(outside, &runtime, actor, id, input).await,
+	))
+	.await;
+	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
 }

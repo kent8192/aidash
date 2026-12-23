@@ -1,7 +1,7 @@
 //! Explicit Built-in Memory queries use the same Node and source gates.
 use super::{
-	Lease, MEMORY_READ_ATTEMPTS, Outcome, Rejoin, bank_provider, policy, repository, request_id,
-	retry_cycle, scope,
+	MEMORY_READ_ATTEMPTS, Outcome, Rejoin, SavedLease, bank_provider, policy, repository,
+	request_id, retry_cycle, scope,
 };
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::memory::{Engine, SourceQueryMode};
@@ -19,20 +19,22 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 use crate::apps::knowledge::repositories::{
+	access::Lease,
 	bindings, memory_reads,
-	memory_scope::{Phases, Scope},
+	memory_scope::{NativePhases, Scope},
 };
-use crate::apps::knowledge::services::memory_models::Models;
+use crate::apps::knowledge::services::memory_models::{Models, PreparedModels};
 
 const MAX_NODE_BANKS: usize = 256;
 
-/// A Run's source query leaves the database for its query embeddings and
-/// delivers each bank against the snapshot it read (ADR 0224). A Unit that
-/// changed in between makes delivery or the recorded reads conflict; the
-/// query then runs again from new snapshots.
+/// A Run's source query runs Read/Call/Write phases outside any database
+/// transaction across embeddings (ADR 0234). A Unit that changed in between
+/// makes delivery or the recorded reads conflict; the query then runs again
+/// from new snapshots.
 pub(crate) async fn run_source_query(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &Run,
 	key: &str,
 	query: SourceQuery,
@@ -40,10 +42,8 @@ pub(crate) async fn run_source_query(
 ) -> Result<serde_json::Value> {
 	let mut attempt = 1;
 	loop {
-		match run_source_query_once(store, lease, run, key, query.clone(), mode).await {
-			Err(Error::Conflict(_)) if !lease.is_away() && attempt < MEMORY_READ_ATTEMPTS => {
-				attempt += 1
-			}
+		match run_source_query_once(store, outside, saved, run, key, query.clone(), mode).await {
+			Err(Error::Conflict(_)) if attempt < MEMORY_READ_ATTEMPTS => attempt += 1,
 			result => return result,
 		}
 	}
@@ -51,7 +51,8 @@ pub(crate) async fn run_source_query(
 
 async fn run_source_query_once(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &Run,
 	key: &str,
 	query: SourceQuery,
@@ -60,57 +61,81 @@ async fn run_source_query_once(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let binding = bindings::for_run(store, lease, run)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	if binding.provider.id != memory_defaults::MEMORY_ID
-		|| binding.provider.version != memory_defaults::VERSION
-	{
-		return Err(Error::Forbidden);
-	}
-	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
-	query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
-	if query.max_tokens == 0 {
-		return Ok(serde_json::to_value(Outcome::Recall(Recall::NoSpace))?);
-	}
+	// The binding below ranks after the Thread its bank belongs to.
+	repository::lock_thread(lease, run.thread_id, false).await?;
+	let Some((binding, policy, readable, cycle)) = saved
+		.scoped(outside, store, run.thread_id, async |lease| {
+			let binding = bindings::for_run(store, lease, run)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if binding.provider.id != memory_defaults::MEMORY_ID
+				|| binding.provider.version != memory_defaults::VERSION
+			{
+				return Err(Error::Forbidden);
+			}
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+				&mut **lease.tx(),
+				&binding.bank.tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
+			query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
+			if query.max_tokens == 0 {
+				return Ok(None);
+			}
 
-	let origin = NodeAddress::parse(&binding.bank.home)?;
-	let target = query.node.as_ref().unwrap_or(&origin.node);
-	let access = lease.access().ok_or(Error::Forbidden)?;
-	if access.identity.tenant != binding.bank.tenant {
-		return Err(Error::Forbidden);
-	}
-	access.use_node(target.clone()).await?;
-	let home = store.deployment.node(target.clone()).to_string();
-	let mut banks = node_banks(lease, &binding.bank.tenant, &home, &query).await?;
-	if origin.node == *target
-		&& query
-			.source
-			.thread
-			.is_none_or(|thread| thread == binding.bank.thread)
-	{
-		banks.retain(|bank| bank != &binding.bank);
-		banks.insert(0, binding.bank.clone());
-	}
-	let mut readable = Vec::new();
-	for bank in banks {
-		let result = async {
-			repository::lock_thread(lease, bank.thread, false).await?;
-			scope(store, lease, &bank, "memory.read").await?;
-			bank_provider(lease, &bank, &binding.provider).await
-		}
-		.await;
-		match result {
-			Ok(()) => readable.push(bank),
-			Err(Error::Forbidden | Error::NotFound(_) | Error::Conflict(_)) => {}
-			Err(error) => return Err(error),
-		}
-	}
+			let origin = NodeAddress::parse(&binding.bank.home)?;
+			let target = query.node.as_ref().unwrap_or(&origin.node);
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			if access.identity.tenant != binding.bank.tenant {
+				return Err(Error::Forbidden);
+			}
+			access.use_node(target.clone()).await?;
+			let home = store.deployment.node(target.clone()).to_string();
+			let mut banks = node_banks(lease, &binding.bank.tenant, &home, &query).await?;
+			if origin.node == *target
+				&& query
+					.source
+					.thread
+					.is_none_or(|thread| thread == binding.bank.thread)
+			{
+				banks.retain(|bank| bank != &binding.bank);
+				banks.insert(0, binding.bank.clone());
+			}
+			let mut readable = Vec::new();
+			for bank in banks {
+				let result = async {
+					repository::lock_thread(lease, bank.thread, false).await?;
+					scope(store, lease, &bank, "memory.read").await?;
+					bank_provider(lease, &bank, &binding.provider).await
+				}
+				.await;
+				match result {
+					Ok(()) => readable.push(bank),
+					Err(
+						Error::Forbidden
+						| Error::ForbiddenBecause(_)
+						| Error::NotFound(_)
+						| Error::Conflict(_),
+					) => {}
+					Err(error) => return Err(error),
+				}
+			}
+			let cycle = retry_cycle(lease, Some(run.id)).await?;
+			Ok(Some((binding, policy, readable, cycle)))
+		})
+		.await?
+	else {
+		return Ok(serde_json::to_value(Outcome::Recall(Recall::NoSpace))?);
+	};
 
 	let mut ranked = Vec::new();
 	let mut no_space = false;
 	let mut unavailable = false;
-	let cycle = retry_cycle(lease, Some(run.id)).await?;
 	let semantic = mode == SourceQueryMode::Semantic;
 	// Validate the shared model allowance before any embedding. REPL
 	// queries are processed one bank at a time to bound retained candidates.
@@ -123,39 +148,45 @@ async fn run_source_query_once(
 				&format!("source-query:{key}:{}:{:?}", bank.thread, bank.participant),
 			)?;
 			let prepared = async {
-				let models = query_models(
-					store, lease, &binding, bank, &policy, run.id, cycle, operation, &query, mode,
-				)
-				.await?;
-				let engine = Engine {
-					provider: &binding.provider,
-					policy: &policy,
-					models: &models,
+				let Some((models, candidates)) = saved
+					.scoped(outside, store, bank.thread, async |lease| {
+						repository::lock_thread(lease, bank.thread, false).await?;
+						scope(store, lease, bank, "memory.read").await?;
+						bank_provider(lease, bank, &binding.provider).await?;
+						let models = query_models(
+							store, lease, &binding, bank, &policy, run.id, operation, &query, mode,
+						)
+						.await?;
+						let engine = Engine {
+							provider: &binding.provider,
+							policy: &policy,
+							models: models.models(),
+						};
+						let candidates = engine
+							.source_query_candidates(
+								&mut Scope {
+									store,
+									lease,
+									models: models.models(),
+									delivered: &mut Vec::new(),
+									start_keyword_scores: None,
+									reopened: false,
+								},
+								bank,
+								&query,
+								mode,
+							)
+							.await?;
+						Ok::<_, Error>(candidates.map(|candidates| (models, candidates)))
+					})
+					.await?
+				else {
+					return Ok(None);
 				};
-				let rejoin = Rejoin {
-					store,
-					bank,
-					provider: &binding.provider,
-					permission: "memory.read",
-					writes: false,
-					policy: &policy,
-				};
-				let candidates = engine
-					.source_query_candidates(
-						&mut Scope {
-							store,
-							lease,
-							models: &models,
-							delivered: &mut Vec::new(),
-							start_keyword_scores: None,
-							phases: Some(Phases::reading(&rejoin)),
-						},
-						bank,
-						&query,
-						mode,
-					)
-					.await?;
-				Ok::<_, Error>(candidates.map(|candidates| (models, candidates)))
+				let mut models = models.resolve_origins(outside).await?;
+				models.work_run = Some(run.id);
+				models.cycle = cycle;
+				Ok(Some((models, candidates)))
 			}
 			.await;
 			match prepared {
@@ -171,7 +202,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -184,25 +216,25 @@ async fn run_source_query_once(
 			};
 			let rejoin = Rejoin {
 				store,
+				saved,
 				bank,
 				provider: &binding.provider,
 				permission: "memory.read",
 				writes: false,
+				sources: &[],
 				policy: &policy,
 			};
+			let mut delivered = Vec::new();
+			let mut phases = NativePhases {
+				store,
+				models: &models,
+				open: &rejoin,
+				delivered: &mut delivered,
+				start_keyword_scores: None,
+				reopened: false,
+			};
 			let selected = engine
-				.query_sources(
-					&mut Scope {
-						store,
-						lease,
-						models: &models,
-						delivered: &mut Vec::new(),
-						start_keyword_scores: None,
-						phases: Some(Phases::reading(&rejoin)),
-					},
-					bank,
-					candidates,
-				)
+				.query_sources(outside, &mut phases, bank, candidates)
 				.await
 				.map_err(Error::from);
 			match selected {
@@ -219,7 +251,8 @@ async fn run_source_query_once(
 				Err(Error::SemanticUnavailable | Error::RemoteSemantic(_)) if semantic => {
 					unavailable = true;
 				}
-				Err(Error::Forbidden | Error::Conflict(_)) if bank != &binding.bank => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if bank != &binding.bank => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -229,31 +262,40 @@ async fn run_source_query_once(
 	let mut selected: Vec<Unit> = Vec::new();
 	let mut expired = Vec::new();
 	let mut payload = serde_json::Value::Null;
-	for (_, _, unit) in ranked {
-		if selected.len() == policy.bounds.max_results {
-			break;
-		}
-		let prior_citations = expired.len();
-		expired.extend(
-			memory_reads::expired_citations(lease, &unit, policy.bounds.max_graph_visits).await?,
-		);
-		selected.push(unit);
-		let mut next = serde_json::to_value(Outcome::Recall(Recall::Ready {
-			units: selected.clone(),
-		}))?;
-		if !expired.is_empty() {
-			next["expired_sources"] = serde_json::to_value(&expired)?;
-		}
-		if serde_json::to_vec(&next)?.len() > query.max_tokens {
-			selected.pop();
-			expired.truncate(prior_citations);
-			no_space = true;
-		} else {
-			payload = next;
-		}
-	}
-	if !selected.is_empty() {
-		memory_reads::record(lease, run.id, &selected).await?;
+	if let Some(payload) = saved
+		.scoped(outside, store, run.thread_id, async |lease| {
+			for (_, _, unit) in ranked {
+				if selected.len() == policy.bounds.max_results {
+					break;
+				}
+				let prior_citations = expired.len();
+				expired.extend(
+					memory_reads::expired_citations(lease, &unit, policy.bounds.max_graph_visits)
+						.await?,
+				);
+				selected.push(unit);
+				let mut next = serde_json::to_value(Outcome::Recall(Recall::Ready {
+					units: selected.clone(),
+				}))?;
+				if !expired.is_empty() {
+					next["expired_sources"] = serde_json::to_value(&expired)?;
+				}
+				if serde_json::to_vec(&next)?.len() > query.max_tokens {
+					selected.pop();
+					expired.truncate(prior_citations);
+					no_space = true;
+				} else {
+					payload = next;
+				}
+			}
+			if !selected.is_empty() {
+				memory_reads::record(lease, run.id, &selected).await?;
+				return Ok(Some(payload));
+			}
+			Ok(None)
+		})
+		.await?
+	{
 		return Ok(payload);
 	}
 	if unavailable {
@@ -383,17 +425,16 @@ async fn query_models(
 	bank: &Bank,
 	policy: &Policy,
 	run: Uuid,
-	cycle: i32,
 	operation: Uuid,
 	query: &SourceQuery,
 	mode: SourceQueryMode,
-) -> Result<Models> {
+) -> Result<PreparedModels> {
 	let digest = content_digest(&serde_json::to_string(&(
 		mode == SourceQueryMode::Semantic,
 		bank,
 		query,
 	))?);
-	let mut models = Models::resolve_node_query(
+	Models::resolve_node_query(
 		store,
 		lease,
 		binding.provider.clone(),
@@ -403,8 +444,5 @@ async fn query_models(
 		digest,
 		run,
 	)
-	.await?;
-	models.work_run = Some(run);
-	models.cycle = cycle;
-	Ok(models)
+	.await
 }

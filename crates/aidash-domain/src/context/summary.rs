@@ -230,7 +230,6 @@ impl SummaryContent {
 		intent: &str,
 		previous: Option<&ExecutionSummary>,
 		absorbed: &[HistoryEntry],
-		_max_tokens: u32,
 	) -> Result<Self, Rejection> {
 		let draft: SummaryDraft =
 			serde_json::from_str(text.trim()).map_err(|_| Rejection::Malformed)?;

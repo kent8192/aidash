@@ -61,37 +61,16 @@ pub trait SemanticSearchScope: Send {
 		}
 		Ok(None)
 	}
-	/// `cycle` is the claimed attempt's Retry Cycle, which bounds the Home's
-	/// memory model retries for this operation (ADR 0057).
-	async fn native_context(
-		&mut self,
-		_: &str,
-		binding: &aidash_domain::semantic::remote::Binding,
-		_: &Operation,
-		_: i32,
-		_: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		if binding.native().is_some() {
-			return Err(crate::Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::Configuration,
-			));
-		}
-		Ok(None)
-	}
-	/// Commit the description lease before the query embedding (ADR 0224).
-	async fn leave(&mut self) -> Result<()> {
-		Ok(())
-	}
-	/// Come back after the embedding with the authority checked again.
-	async fn reenter(&mut self) -> Result<()> {
-		Ok(())
-	}
 	/// Finish the original credential transaction and durable audit before a fresh authority lease.
 	async fn finish(self, result: Result<Receipt>) -> Result<Receipt>;
+	/// Commit and release a short Read phase before external provider I/O (ADR 0234).
+	async fn finish_phase<T: Send>(self, result: Result<T>) -> Result<T>;
 }
 #[async_trait]
 pub trait SemanticSearchRepository: Send + Sync {
-	type Scope: SemanticSearchScope;
+	type Scope<'a>: SemanticSearchScope + 'a
+	where
+		Self: 'a;
 	fn home_node_id(&self) -> &str;
 	/// The address of the Home Node the search arrived at.
 	fn home_address(&self) -> &str;
@@ -103,8 +82,34 @@ pub trait SemanticSearchRepository: Send + Sync {
 	/// as memory-retrieval maintenance; the Home makes the call (ADR 0006).
 	fn embedding(&self, tenant: &str) -> Box<dyn EmbeddingProvider + '_>;
 	fn vector(&self) -> &dyn VectorIndex;
-	/// Reconstruct current original-credential authority and retain all source locks.
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Self::Scope, Description)>;
+	/// Reconstruct current original-credential authority and retain all source
+	/// locks for the lifetime of the returned scope.
+	async fn description<'a>(
+		&'a self,
+		outside: &'a mut crate::OutsideTx,
+		node: &str,
+		grant: Uuid,
+	) -> Result<(Self::Scope<'a>, Description)>;
+	/// Recall native Home memory outside any database transaction (ADR 0234).
+	/// `cycle` is the claimed attempt's Retry Cycle (ADR 0057).
+	#[allow(clippy::too_many_arguments)]
+	async fn native_context(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_node: &str,
+		_grant: Uuid,
+		binding: &aidash_domain::semantic::remote::Binding,
+		_operation: &Operation,
+		_cycle: i32,
+		_budget: usize,
+	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
+		if binding.native().is_some() {
+			return Err(crate::Error::RemoteSemantic(
+				aidash_domain::semantic::Failure::Configuration,
+			));
+		}
+		Ok(None)
+	}
 	/// Preserve the current peer check and typed bounded response under the same source lease.
 	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool>;
 	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>>;

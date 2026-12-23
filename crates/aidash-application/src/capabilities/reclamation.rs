@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		reclamation::{ReclamationRepository, ReclamationScope},
+		reclamation::{PendingReferenceRelease, ReclamationRepository, ReclamationScope},
 		runner::RunnerTransport,
 	},
 };
@@ -12,21 +12,6 @@ use aidash_domain::capabilities::{
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-#[derive(PartialEq)]
-struct PendingReferenceRelease {
-	revision: i64,
-	instance: Value,
-	operation: Uuid,
-	dispatch_pending: bool,
-	original: Value,
-}
-
-fn reference_removing(record: &Record, expired: bool) -> bool {
-	record.kind == "reference"
-		&& (record.state == "revoked"
-			|| (expired && matches!(record.state.as_str(), "uploading" | "extracting" | "failed")))
-}
 
 fn pending_reference_release(
 	record: &Record,
@@ -46,71 +31,99 @@ fn pending_reference_release(
 		operation,
 		dispatch_pending: record.data["dispatch_pending"] == true,
 		original: record.data["original"].clone(),
+		document_job: record.data["document_job"].clone(),
 	}))
 }
 
+pub async fn reclaim_or_prepare_in(
+	scope: &mut dyn ReclamationScope,
+	id: Uuid,
+) -> Result<(bool, Option<PendingReferenceRelease>)> {
+	let loaded = scope.load(id).await?;
+	let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
+	if let Some(release) = pending_reference_release(&loaded, expired)? {
+		return Ok((true, Some(release)));
+	}
+	let changed = reclaim_loaded(scope, loaded).await?;
+	Ok((changed, None))
+}
+
+pub async fn finish_reference_release_in(
+	scope: &mut dyn ReclamationScope,
+	id: Uuid,
+	pending: &PendingReferenceRelease,
+	undispatched_absent: bool,
+) -> Result<bool> {
+	let mut loaded = scope.load(id).await?;
+	let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
+	if pending_reference_release(&loaded, expired)?.as_ref() != Some(pending) {
+		return Ok(false);
+	}
+	if undispatched_absent {
+		// This committed intent was never submitted to the runner, so a
+		// verified absence is terminal and needs no acknowledgement.
+		loaded.data["dispatch_pending"] = json!(false);
+	}
+	loaded.data["runner_released"] = json!(true);
+	reclaim_loaded(scope, loaded).await
+}
+
+fn reference_removing(record: &Record, expired: bool) -> bool {
+	record.kind == "reference"
+		&& (record.state == "revoked"
+			|| (expired && matches!(record.state.as_str(), "uploading" | "extracting" | "failed")))
+}
+
 pub async fn reclaim(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = repository.begin().await?;
-	let mut release = None;
-	let result = async {
-		let loaded = scope.load(id).await?;
-		let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
-		release = pending_reference_release(&loaded, expired)?;
-		if release.is_some() {
-			return Ok(true);
-		}
-		reclaim_loaded(&mut *scope, loaded).await
-	}
-	.await;
-	scope.finish(result).await?;
-	let Some(pending) = release else {
+	let Some(pending) = repository.reclaim_or_prepare(outside, id).await? else {
 		return Ok(());
 	};
 
-	let observed = runner
-		.request(
-			"POST",
-			&format!("/v1/operations/{}/cancel", pending.operation),
-			None,
-		)
-		.await?;
-	let undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-	if observed["termination_confirmed"] != true && !undispatched_absent {
-		return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-	}
-	if !undispatched_absent {
-		let original: FileEntry = serde_json::from_value(pending.original.clone())?;
-		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
-		runner
-			.request(
-				"POST",
-				&format!("/v1/operations/{}/ack", pending.operation),
-				Some(&json!({"digest": digest})),
-			)
+	let path = super::extraction::path(pending.operation);
+	let mut undispatched_absent = false;
+	if !pending.document_job.is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies
+		// settles it; work the Runner still holds, or a Runner refusing until
+		// its drain, keeps the row and its bytes.
+		if runner.request(outside, "GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+	} else {
+		let body = super::extraction::cancel_body(&json!({
+			"instance": pending.instance,
+			"document_job": pending.document_job,
+		}))?;
+		let observed = runner
+			.request(outside, "POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
+		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
+		if observed["termination_confirmed"] != true && !undispatched_absent {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		if !undispatched_absent && observed["acknowledged"] != true {
+			let receipt = super::extraction::verify(pending.operation, observed)?;
+			let proof = super::extraction::proof(
+				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+			);
+			if runner
+				.request(outside, "POST", &format!("{path}/ack"), Some(&proof))
+				.await?["acknowledged"]
+				!= true
+			{
+				return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+			}
+		}
 	}
 
-	let mut scope = repository.begin().await?;
-	let result = async {
-		let mut loaded = scope.load(id).await?;
-		let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
-		if pending_reference_release(&loaded, expired)?.as_ref() != Some(&pending) {
-			return Ok(false);
-		}
-		if undispatched_absent {
-			// This committed intent was never submitted to the runner, so a
-			// verified absence is terminal and needs no acknowledgement.
-			loaded.data["dispatch_pending"] = json!(false);
-		}
-		loaded.data["runner_released"] = json!(true);
-		reclaim_loaded(&mut *scope, loaded).await
-	}
-	.await;
-	scope.finish(result).await
+	repository
+		.finish_reference_release(outside, id, &pending, undispatched_absent)
+		.await
 }
 
 async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) -> Result<bool> {
@@ -239,18 +252,18 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 	}
 	Ok(true)
 }
-async fn working_objects(repository: &dyn ReclamationRepository, cursor: &mut Uuid) -> Result<()> {
+async fn working_objects(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReclamationRepository,
+	cursor: &mut Uuid,
+) -> Result<()> {
 	let ids = repository.working(*cursor).await?;
 	if ids.is_empty() {
 		*cursor = Uuid::nil();
 	}
 	for id in ids {
 		*cursor = id;
-		let mut scope = repository.begin().await?;
-		if let Some(tenant) = scope.working_tenant(id).await? {
-			scope.erase(&tenant, id).await?;
-		}
-		scope.finish(Ok(true)).await?;
+		repository.reclaim_working(outside, id).await?;
 	}
 	Ok(())
 }
@@ -261,18 +274,21 @@ pub struct Cursor {
 	working: Uuid,
 }
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	cursor: &mut Cursor,
 ) -> Result<()> {
-	if let Err(error) = working_objects(repository, &mut cursor.working).await {
+	if let Err(error) = working_objects(outside, repository, &mut cursor.working).await {
 		tracing::warn!(%error,"superseded working bytes reclamation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.journal(&mut cursor.journal).await {
 		tracing::warn!(%error, "Journal kernel reclamation pending");
 	}
-	if let Err(error) = repository.orphans().await {
+	if let Err(error) = repository.orphans(outside).await {
 		tracing::warn!(%error,"object ownership reconciliation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.expire_previews().await {
 		tracing::warn!(%error,"preview ticket and session expiry pending");
@@ -283,8 +299,9 @@ pub async fn sweep(
 	}
 	for id in ids {
 		cursor.records = id;
-		if let Err(error) = Box::pin(reclaim(repository, runner, id)).await {
+		if let Err(error) = Box::pin(reclaim(outside, repository, runner, id)).await {
 			tracing::warn!(%id,%error,"retained object reconciliation pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

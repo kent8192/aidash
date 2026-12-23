@@ -174,15 +174,54 @@ impl GenerationReads for Repository {
 			subject: matches!(self.principal, Principal::Subject { .. }),
 		}))
 	}
-	async fn begin_subject(&self) -> Result<Box<dyn GenerationReadScope>> {
-		let mut state = self.state.lock().unwrap();
-		state.calls.push("begin".into());
-		state.active += 1;
-		Ok(Box::new(Scope {
-			state: self.state.clone(),
-			completed: false,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationReadScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("GenerationReads::with_scope");
+			let mut scope = {
+				let mut state = self.state.lock().unwrap();
+				state.calls.push("begin".into());
+				state.active += 1;
+				Scope {
+					state: self.state.clone(),
+					completed: false,
+				}
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			scope.finish(result)
+		})
 	}
+}
+async fn list(repository: &dyn GenerationReads, tenant: &str) -> Result<Vec<Request>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(outside, repository, tenant).await,
+	))
+	.await
+}
+async fn usage(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Usage> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::usage(outside, repository, tenant, id).await,
+	))
+	.await
+}
+async fn specification(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Spec> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::specification(outside, repository, tenant, id).await,
+	))
+	.await
 }
 #[async_trait]
 impl GenerationVisibility for Scope {
@@ -234,24 +273,6 @@ impl GenerationReadScope for Scope {
 	async fn specification(&mut self, _tenant: &str, _id: Uuid) -> Result<Value> {
 		self.point("specification")?;
 		Ok(self.state.lock().unwrap().document.clone())
-	}
-	async fn finish_requests(
-		mut self: Box<Self>,
-		result: Result<Vec<Request>>,
-	) -> Result<Vec<Request>> {
-		self.finish(result)
-	}
-	async fn finish_history(
-		mut self: Box<Self>,
-		result: Result<Vec<History>>,
-	) -> Result<Vec<History>> {
-		self.finish(result)
-	}
-	async fn finish_usage(mut self: Box<Self>, result: Result<Usage>) -> Result<Usage> {
-		self.finish(result)
-	}
-	async fn finish_specification(mut self: Box<Self>, result: Result<Spec>) -> Result<Spec> {
-		self.finish(result)
 	}
 }
 

@@ -1,5 +1,5 @@
 //! Resuming a Run borrows one transaction through grant locking, mutation, audit and commit.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RawRun, RunInspection,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
@@ -7,6 +7,7 @@ use aidash_domain::{
 	run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
@@ -45,10 +46,20 @@ pub trait RunControlScope: Send {
 		call: &str,
 		rest_of_run: bool,
 	) -> Result<RunInspection>;
-	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection>;
 }
-#[async_trait]
 pub trait RunControlRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn RunControlScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RunControlScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
+	fn committed(&self, _run: &RunInspection) {}
 	fn notify(&self);
 }

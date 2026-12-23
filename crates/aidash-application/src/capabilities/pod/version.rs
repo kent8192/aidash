@@ -266,45 +266,57 @@ impl StoredTree {
 impl crate::ports::capabilities::execution_pod::ExecutionPodRuntime for StoredTree {
 	async fn ensure(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_settings: &crate::ports::capabilities::execution_pod::ExecutionPodSettings,
 	) -> Result<crate::ports::capabilities::execution_pod::PodReceipt> {
 		Err(refused("a stored tree has no Pod"))
 	}
 	async fn execute(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::CommandRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::CommandResult> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn result(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation_id: &str,
 	) -> Result<crate::ports::capabilities::execution_pod::CommandResult> {
 		Err(refused("a stored tree runs no commands"))
 	}
-	async fn cancel_waiting(&self, _scratch_space_id: &str, _run_id: &str) -> Result<()> {
+	async fn cancel_waiting(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_scratch_space_id: &str,
+		_run_id: &str,
+	) -> Result<()> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn backgrounds(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_scratch_space_id: &str,
 	) -> Result<crate::ports::capabilities::execution_pod::BackgroundProcesses> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn stop_background(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation_id: &str,
 	) -> Result<crate::ports::capabilities::execution_pod::CommandResult> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn python_start(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::PythonStartRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::PythonSession> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn stop_run(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_scratch_space_id: &str,
 		_run_id: &str,
 		_reason: crate::ports::capabilities::execution_pod::RunStopReason,
@@ -313,79 +325,113 @@ impl crate::ports::capabilities::execution_pod::ExecutionPodRuntime for StoredTr
 	}
 	async fn background_log(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::LogRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::LogChunk> {
 		Err(refused("a stored tree runs no commands"))
 	}
-	async fn file_read(&self, request: &FileReadRequest) -> Result<FileChunk> {
+	async fn file_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileReadRequest,
+	) -> Result<FileChunk> {
 		StoredTree::file_read(self, request).await
 	}
-	async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult> {
+	async fn file_search(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileSearchRequest,
+	) -> Result<FileSearchResult> {
 		StoredTree::file_search(self, request).await
 	}
 	async fn file_patch(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::FilePatchRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::FilePatchResult> {
 		Err(refused("a stored tree is read-only"))
 	}
 	async fn file_write(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::FileWriteRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::FileWriteResult> {
 		Err(refused("a stored tree is read-only"))
 	}
-	async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
+	async fn file_manifest(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &FileManifestRequest,
+	) -> Result<FileManifestResult> {
 		StoredTree::file_manifest(self, request)
 	}
 	async fn preview_start(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::PreviewStartRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::PreviewTarget> {
 		Err(refused("a stored tree runs no commands"))
 	}
-	async fn preview_stop(&self, _operation_id: &str) -> Result<()> {
+	async fn preview_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation_id: &str,
+	) -> Result<()> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn mcp_start(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::McpStartRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::McpSession> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn mcp_call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::McpCallRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::McpCallResult> {
 		Err(refused("a stored tree runs no commands"))
 	}
-	async fn mcp_stop(&self, _operation_id: &str) -> Result<()> {
+	async fn mcp_stop(&self, _outside: &mut crate::OutsideTx, _operation_id: &str) -> Result<()> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn python_cell(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_request: &crate::ports::capabilities::execution_pod::CommandRequest,
 	) -> Result<crate::ports::capabilities::execution_pod::CommandResult> {
 		Err(refused("a stored tree runs no commands"))
 	}
-	async fn python_stop(&self, _scratch_space_id: &str, _run_id: &str) -> Result<()> {
+	async fn python_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_scratch_space_id: &str,
+		_run_id: &str,
+	) -> Result<()> {
 		Err(refused("a stored tree runs no commands"))
 	}
 	async fn change_log(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_scratch_space_id: &str,
 		_offset: u64,
 		_limit: u32,
 	) -> Result<crate::ports::capabilities::execution_pod::ChangeLogChunk> {
 		Err(refused("a stored tree has no change log"))
 	}
-	async fn viewer_heartbeat(&self, _scratch_space_id: &str, _viewer_id: &str) -> Result<()> {
+	async fn viewer_heartbeat(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_scratch_space_id: &str,
+		_viewer_id: &str,
+	) -> Result<()> {
 		Err(refused("a stored tree has no viewers"))
 	}
-	async fn stop(&self, _scratch_space_id: &str) -> Result<()> {
+	async fn stop(&self, _outside: &mut crate::OutsideTx, _scratch_space_id: &str) -> Result<()> {
 		Err(refused("a stored tree has no Pod"))
 	}
-	async fn delete(&self, _scratch_space_id: &str) -> Result<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _scratch_space_id: &str) -> Result<()> {
 		Err(refused("a stored tree is read-only"))
 	}
 }

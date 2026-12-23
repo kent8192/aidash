@@ -1,10 +1,11 @@
 //! Local Task lifecycle lock order. The caller may already own a worker Run or
 //! a Journal. Never queue behind an earlier resource in that transaction.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Error, Result, database::native};
 use aidash_domain::Task;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	ColumnRef, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait as _, IntoIden as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
@@ -31,16 +32,6 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 				("threads", "node"),
 			])
 			.from("threads")
-			.inner_join(
-				"tenants",
-				Expr::col(("tenants", "name")).equals(("threads", "tenant")),
-			)
-			.inner_join(
-				"node_names",
-				Expr::col(("node_names", "tenant"))
-					.equals(("threads", "tenant"))
-					.and(Expr::col(("node_names", "name")).equals(("threads", "node"))),
-			)
 			.and_where(
 				Expr::col(("threads", "id")).in_subquery(
 					Query::select()
@@ -50,44 +41,57 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 						.to_owned(),
 				),
 			)
-			.lock(LockType::KeyShare)
-			.lock_tables(["threads"])
-			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("task".into()))?;
 	let thread: Uuid = location.try_get("id")?;
-	// Only the scoped security-definer function can lock Directory rows as a worker.
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"public.aidash_lock_event_keys(?, ?, ?)".into(),
-				vec![
-					Expr::value(location.try_get::<String>("tenant")?).into(),
-					Expr::value(location.try_get::<String>("node")?).into(),
-					Expr::value(thread).into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	if location.try_get::<bool>("conducted")? {
+	let tenant: String = location.try_get("tenant")?;
+	let node: String = location.try_get("node")?;
+	let conducted: bool = location.try_get("conducted")?;
+	// Lock conducted Threads at Share before event_keys takes KeyShare on the
+	// same row, avoiding a KeyShare -> Share mode upgrade.
+	if conducted {
 		lock_conducted(tx, thread).await?;
 	}
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	// Only the scoped security-definer function can lock Directory rows as a worker.
+	lock_order::lock_event_keys(tx, &tenant, Some(&node), Some(thread)).await?;
+	if !conducted {
+		let now_conducted: bool = native::query_scalar(
+			&Query::select()
+				.column("conducted")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await?;
+		if now_conducted {
+			return Err(Error::TransactionPending);
+		}
+	}
+	let mut task_query = Query::select();
+	task_query
+		.column(ColumnRef::Asterisk)
+		.from("tasks")
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	let row = crate::database::contention::row(
+		"tasks",
+		id,
+		lock_order::query_one(
+			tx,
+			LockResource::Tasks,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			task_query,
+		),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
+	let task: Task = serde_json::from_value(
+		reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+	)?;
 	if task.thread_id != thread {
 		return Err(Error::TransactionPending);
 	}
@@ -127,23 +131,34 @@ pub(crate) async fn active(
 	Ok(locked)
 }
 
+/// Locks the inbox head of every Run of `task`, as gate_remote_task_terminal
+/// does when the Task ends (execution 0315), so no input is admitted past
+/// that check. Senders lock the same head before they insert an input.
+/// Inbox heads are leaf locks: this waits, and only NOWAIT locks follow it.
 /// Local admission participates even when no Run exists yet. There is no
 /// task_id FK on task_executions (a peer's Home can live in another Cell).
-pub(crate) async fn runs(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
-	// gate_remote_task_terminal takes UPDATE, including for terminal Runs.
-	native::query_scalar::<Uuid>(
+pub(crate) async fn run_inboxes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
+	task_inboxes(tx, &[task]).await
+}
+
+/// [`run_inboxes`] for every one of `tasks`, whose Runs share one key order.
+pub(crate) async fn task_inboxes(tx: &mut dyn TransactionExecutor, tasks: &[Uuid]) -> Result<()> {
+	if tasks.is_empty() {
+		return Ok(());
+	}
+	let runs = native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
 			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.order_by("tenant", Order::Asc)
+			.and_where(Expr::col("task_id").is_in(tasks.iter().copied().map(Expr::value)))
 			.order_by("id", Order::Asc)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(&mut *tx)
 	.await?;
+	for run in runs {
+		crate::apps::execution::models::RunInbox::lock_ordered(&mut *tx, run).await?;
+	}
 	Ok(())
 }
 
@@ -181,18 +196,18 @@ pub(super) async fn wakes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Resul
 		);
 	}
 	for target in targets {
-		let acquired = native::query_scalar::<bool>(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"pg_try_advisory_xact_lock(hashtextextended(?, ?))".into(),
-					vec![
-						Expr::value(format!("aidash:thread-wait:{target}")).into(),
-						Expr::value(71_500_644_i64).into(),
-					],
-				))
-				.to_string(PostgresQueryBuilder),
+		let acquired = lock_order::try_advisory_xact(
+			tx,
+			LockResource::AdvisoryThreadWait,
+			LockKey::Uuid(target),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![
+					Expr::value(format!("aidash:thread-wait:{target}")).into(),
+					Expr::value(71_500_644_i64).into(),
+				],
+			)],
 		)
-		.scalar_one(&mut *tx)
 		.await?;
 		if !acquired {
 			return Err(advisory_busy("Task wake"));
@@ -202,7 +217,7 @@ pub(super) async fn wakes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Resul
 }
 
 pub(crate) async fn terminal(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<()> {
-	runs(tx, task.id).await?;
+	run_inboxes(tx, task.id).await?;
 	after_runs(tx, task).await
 }
 
@@ -211,75 +226,84 @@ pub(crate) async fn terminal(tx: &mut dyn TransactionExecutor, task: &Task) -> R
 pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<()> {
 	// A remote completion consumes the exact input receipts while the Home
 	// Task is protected. Never wait behind an acknowledgement after Fold.
-	native::query_scalar::<Uuid>(
-		&Query::select()
-			.column("run_id")
-			.from("remote_run_message_fences")
-			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.order_by("idempotency_key", Order::Asc)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	let mut fence_query = Query::select();
+	fence_query
+		.column("run_id")
+		.from("remote_run_message_fences")
+		.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+		.order_by("idempotency_key", Order::Asc);
+	lock_order::scalar_all::<Uuid>(
+		tx,
+		LockResource::RemoteRunMessageFences,
+		vec![LockKey::Uuid(task.id)],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		fence_query,
 	)
-	.scalar_all(&mut *tx)
 	.await?;
 	wakes(tx, task.id).await?;
 	super::super::task_pods::lock_for_finalization(tx, task).await
 }
 
-/// The statement trigger on task INSERT takes this schema-wide key. Take
-/// it before the parent row, even when the caller already owns a Card.
-pub(super) async fn hierarchy(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	use reinhardt::query::IntoIden as _;
-	let acquired = native::query_scalar::<bool>(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![
-					Expr::value(70_721_021_i32).into(),
-					SimpleExpr::FunctionCall(
-						"hashtext".into_iden(),
-						vec![Expr::value("public").into()],
-					),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
-	if !acquired {
-		return Err(advisory_busy("Task hierarchy"));
-	}
-	// The insert trigger locks conducted Threads even for child Tasks.
+/// A new Task's conducted Thread must stay open until the insert commits.
+/// guard_conducted_task_write shares the row; take it first, without
+/// waiting. The trigger takes the Thread hierarchy key only for an INSERT
+/// with both a parent and dependencies (execution 0315).
+pub(super) async fn insert_target(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let conducted = native::query_scalar::<bool>(
 		&Query::select()
 			.column("conducted")
 			.from("threads")
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.lock(LockType::KeyShare)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	if conducted == Some(true) {
-		lock_conducted(tx, thread).await?;
+	match conducted {
+		Some(true) => lock_conducted(tx, thread).await?,
+		Some(false) => {
+			let mut query = Query::select();
+			query
+				.column("conducted")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+			let locked = lock_order::scalar_optional::<bool>(
+				tx,
+				LockResource::Threads,
+				vec![LockKey::Uuid(thread)],
+				LockMode::KeyShare,
+				Some(NonBlocking::Nowait),
+				query,
+			)
+			.await?;
+			if locked == Some(true) {
+				return Err(Error::TransactionPending);
+			}
+		}
+		None => {}
 	}
 	Ok(())
 }
 
 async fn lock_conducted(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	// guard_conducted_task_write and close_conducted_thread (0074).
-	native::query(
-		&Query::select()
-			.column("id")
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	// guard_conducted_task_write (execution 0315) shares the row.
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from("threads")
+		.and_where(Expr::col("id").eq(Expr::value(thread)));
+	crate::database::contention::row(
+		"threads",
+		thread,
+		lock_order::query_one(
+			tx,
+			LockResource::Threads,
+			vec![LockKey::Uuid(thread)],
+			LockMode::Share,
+			Some(NonBlocking::Nowait),
+			query,
+		),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	Ok(())
 }

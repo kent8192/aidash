@@ -32,6 +32,7 @@ impl AccessFixture {
 impl ProviderAccess for AccessFixture {
 	async fn resolve(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
@@ -49,7 +50,13 @@ impl ProviderAccess for AccessFixture {
 			keyless: None,
 		})
 	}
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()> {
+	async fn check(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()> {
 		assert_eq!(endpoint, Provider::Openrouter.base_url());
 		assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
 		assert!(context.is_decision());
@@ -131,7 +138,12 @@ async fn request_planning_splits_only_under_provider_capacity_and_preserves_all_
 	assert_eq!(plan.len(), 4);
 	let mut coverage = BTreeMap::new();
 	for batch in &plan {
-		client.prepare(0, batch, Uuid::now_v7()).await.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| client.prepare(outside, 0, batch, Uuid::now_v7()).await,
+		))
+		.await
+		.unwrap();
 		let payload: Value = serde_json::from_slice(&batch.body).unwrap();
 		assert_eq!(payload["state"], state);
 		assert_eq!(payload["model"], "typesafe/jev-1.13");
@@ -155,7 +167,12 @@ async fn requests_exceed_legacy_size_and_question_caps_without_truncation() {
 	assert_eq!(plan.len(), 1);
 	assert!(plan[0].body.len() > 1_048_576);
 	assert_eq!(plan[0].questions.len(), 1100);
-	client.prepare(0, &plan[0], Uuid::now_v7()).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| client.prepare(outside, 0, &plan[0], Uuid::now_v7()).await,
+	))
+	.await
+	.unwrap();
 	let payload: Value = serde_json::from_slice(&plan[0].body).unwrap();
 	assert_eq!(payload["state"], state);
 	assert!(
@@ -288,7 +305,14 @@ async fn each_attempt_checks_before_reservation_and_resolves_its_credential_only
 	let attempts = [Uuid::now_v7(), Uuid::now_v7()];
 	let mut transports = vec![];
 	for (request, attempt) in requests.iter().zip(attempts) {
-		transports.push(client.prepare(0, request, attempt).await.unwrap());
+		transports.push(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| client.prepare(outside, 0, request, attempt).await,
+			))
+			.await
+			.unwrap(),
+		);
 	}
 	// Preparing checks the binding without minting a short-lived call credential,
 	// which a reservation wait could outlive.
@@ -296,7 +320,13 @@ async fn each_attempt_checks_before_reservation_and_resolves_its_credential_only
 	assert_eq!(access.resolutions.load(Ordering::SeqCst), 0);
 	assert!(received.lock().unwrap().is_empty());
 	for (transport, request) in transports.into_iter().zip(&requests) {
-		let answers = transport.dispatch().await.unwrap();
+		let answers =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| transport.dispatch(outside).await,
+			))
+			.await
+			.unwrap();
 		assert_eq!(answers.len(), request.questions.len());
 		assert!(answers.values().all(|p| *p == Probability::half()));
 	}
@@ -305,16 +335,28 @@ async fn each_attempt_checks_before_reservation_and_resolves_its_credential_only
 	for (scope, attempt) in access.scopes.lock().unwrap().iter().zip(attempts) {
 		assert!(scope.is_decision());
 		let inference = scope.inference.as_ref().unwrap();
-		assert_eq!(inference.max_output_tokens, 0);
+		assert_eq!(inference.max_output_tokens, None);
 		assert_eq!(inference.call, Some(attempt));
 	}
 	// Revocation after preparation fails the dispatch before any request.
-	let late = client
-		.prepare(0, &requests[2], Uuid::now_v7())
-		.await
-		.unwrap();
+	let late = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			client
+				.prepare(outside, 0, &requests[2], Uuid::now_v7())
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	access.available.store(false, Ordering::SeqCst);
-	let error = late.dispatch().await.unwrap_err();
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| late.dispatch(outside).await,
+		))
+		.await
+		.unwrap_err();
 	assert!(matches!(error, DispatchError::ProviderFailure(_)));
 	assert!(
 		!error
@@ -323,8 +365,15 @@ async fn each_attempt_checks_before_reservation_and_resolves_its_credential_only
 	);
 	// A revoked or unbound credential fails preparation, so no attempt is
 	// reserved and no request is sent.
-	let error = client
-		.prepare(0, &requests[2], Uuid::now_v7())
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				client
+					.prepare(outside, 0, &requests[2], Uuid::now_v7())
+					.await
+			},
+		))
 		.await
 		.err()
 		.unwrap()
@@ -359,13 +408,15 @@ async fn exact_http_bytes_auth_large_response_and_safe_provider_errors() {
 		.unwrap()
 		.remove(0);
 	assert_eq!(
-		client
-			.prepare(0, &request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
-			.await
-			.unwrap()["q0"],
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+				prepared.dispatch(outside).await
+			}
+		))
+		.await
+		.unwrap()["q0"],
 		Probability::half()
 	);
 	let router = Router::new().route(
@@ -374,11 +425,14 @@ async fn exact_http_bytes_auth_large_response_and_safe_provider_errors() {
 	);
 	let (endpoint, _server) = server(router).await;
 	let client = provider(&endpoint, None);
-	let error = client
-		.prepare(0, &request, Uuid::now_v7())
-		.await
-		.unwrap()
-		.dispatch()
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+				prepared.dispatch(outside).await
+			},
+		))
 		.await
 		.unwrap_err()
 		.to_string();
@@ -419,13 +473,15 @@ async fn redirects_and_failures_do_not_create_unreserved_requests() {
 	let client = provider(&endpoint, None);
 	let request = client.plan(0, &json!({}), &questions(1)).unwrap().remove(0);
 	assert!(
-		client
-			.prepare(0, &request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+				prepared.dispatch(outside).await
+			}
+		))
+		.await
+		.is_err()
 	);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -447,12 +503,14 @@ async fn successful_http_with_invalid_answers_is_a_contract_violation() {
 		let client = provider(&endpoint, None);
 		let request = client.plan(0, &json!({}), &questions(1)).unwrap().remove(0);
 		assert!(matches!(
-			client
-				.prepare(0, &request, Uuid::now_v7())
-				.await
-				.unwrap()
-				.dispatch()
-				.await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+					prepared.dispatch(outside).await
+				}
+			))
+			.await,
 			Err(DispatchError::InvalidAnswers)
 		));
 	}
@@ -464,7 +522,14 @@ async fn prepared_body_cannot_change_the_model_or_question_map() {
 	let mut body: Value = serde_json::from_slice(&request.body).unwrap();
 	body["model"] = "jev-latest".into();
 	request.body = serde_json::to_vec(&body).unwrap();
-	assert!(client.prepare(0, &request, Uuid::now_v7()).await.is_err());
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| client.prepare(outside, 0, &request, Uuid::now_v7()).await
+		))
+		.await
+		.is_err()
+	);
 }
 #[test]
 fn answered_responses_report_the_served_model_and_numeric_usage_for_the_attempt_trace() {
@@ -605,12 +670,14 @@ async fn a_decisions_route_names_its_hosts_and_is_answered_only_by_them() {
 			.body
 	);
 	let dispatch = || async {
-		client
-			.prepare(1, &request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
-			.await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				let prepared = client.prepare(outside, 1, &request, Uuid::now_v7()).await?;
+				prepared.dispatch(outside).await
+			},
+		))
+		.await
 	};
 	assert_eq!(dispatch().await.unwrap()["q0"].value(), 0.25);
 	*host.lock().unwrap() = "Cloudflare";
@@ -650,11 +717,14 @@ async fn refusals_are_told_apart_from_a_route_being_unavailable() {
 		(529, false),
 	] {
 		status.store(code, Ordering::SeqCst);
-		let result = client
-			.prepare(1, &request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client.prepare(outside, 1, &request, Uuid::now_v7()).await?;
+					prepared.dispatch(outside).await
+				},
+			))
 			.await;
 		match result {
 			Err(DispatchError::Refused(returned)) => {
@@ -796,11 +866,16 @@ async fn an_approval_request_asks_the_block_questions_of_the_pending_call_on_eac
 				json!({"type":"noul","instructions":question.description})
 			);
 		}
-		let answers = client
-			.prepare(index, request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
+		let answers =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client
+						.prepare(outside, index, request, Uuid::now_v7())
+						.await?;
+					prepared.dispatch(outside).await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(
@@ -833,11 +908,14 @@ async fn oversized_valid_decision_responses_are_refused_with_or_without_content_
 			.plan(0, &json!({"goal":"authorized"}), &questions(1))
 			.unwrap()
 			.remove(0);
-		let error = client
-			.prepare(0, &request, Uuid::now_v7())
-			.await
-			.unwrap()
-			.dispatch()
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+					prepared.dispatch(outside).await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(matches!(error, DispatchError::InvalidAnswers), "{error}");
@@ -901,11 +979,17 @@ async fn physical_dispatch_retains_verified_provider_facts_even_when_answers_are
 			serde_json::to_string(&response).unwrap()
 		};
 		*payload.lock().unwrap() = (status, wire);
-		let result = client
-			.prepare(1, &request, Uuid::new_v4())
-			.await
-			.unwrap()
-			.dispatch_reported()
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					let prepared = client
+						.prepare(outside, 1, &request, Uuid::new_v4())
+						.await
+						.unwrap();
+					prepared.dispatch_reported(outside).await
+				},
+			))
 			.await;
 		match case {
 			0 | 3 | 5 | 6 => assert!(result.result.is_ok()),
@@ -988,13 +1072,15 @@ async fn strict_zero_data_retention_pins_a_system_one_body_to_strict_routes() {
 		.plan(0, &json!({"goal":"authorized"}), &questions(1))
 		.unwrap()
 		.remove(0);
-	client
-		.prepare(0, &request, Uuid::now_v7())
-		.await
-		.unwrap()
-		.dispatch()
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let prepared = client.prepare(outside, 0, &request, Uuid::now_v7()).await?;
+			prepared.dispatch(outside).await
+		},
+	))
+	.await
+	.unwrap();
 	// `kept` is Safety Retention, so only the strict route is listed.
 	assert_eq!(
 		bodies.lock().unwrap()[0]["provider"],

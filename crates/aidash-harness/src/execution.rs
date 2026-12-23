@@ -9,11 +9,14 @@ use aidash_application::{
 			worker::{TaskScope, WorkerLeases, WorkerStep},
 		},
 	},
+	recovery::{ExecutionFailure, StepFailure},
 	repeats::{Repeats, Report},
 	task_group::{AdmittedRun, ChildContext, RunDrains},
 };
+use futures_util::FutureExt as _;
 use std::{
 	future::Future,
+	panic::{AssertUnwindSafe, resume_unwind},
 	sync::{Arc, Mutex},
 	time::Duration,
 };
@@ -54,14 +57,47 @@ async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) 
 	}
 }
 
+/// Renew the lease every third of its duration until a renewal reports it lost
+/// (`Ok`) or fails permanently (`Err`).
+async fn heartbeat(
+	leases: Arc<dyn WorkerLeases>,
+	run: Uuid,
+	token: Uuid,
+	seconds: i32,
+) -> Result<()> {
+	let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
+	heartbeat.tick().await;
+	loop {
+		heartbeat.tick().await;
+		if !renew(leases.as_ref(), run, token, seconds).await? {
+			return Ok(());
+		}
+	}
+}
+
 /// Losing the lease cancels the in-flight operation before any recovery or finish write.
-/// Runs `work` and lease renewal in separate isolated tasks via `TaskGroup` and joins the
-/// loser before returning (ADR 0234, #1967).
+///
+/// `work` and the heartbeat run in separate isolated tasks (ADR 0234, ADR 0255
+/// section 4), so a step that blocks or stalls its own task cannot stop
+/// renewals, and a renewal waiting on a row lock the step holds cannot stop the
+/// step from committing and releasing it.
+///
+/// - Lease loss, a permanent renewal error or a panic ends the heartbeat and
+///   aborts the step. An ended heartbeat decides the outcome even when the step
+///   finished at the same moment.
+/// - The loser is joined, and the Run's drain supervisor, which owns every
+///   isolated task the step and the renewals started, is drained before this
+///   returns or a panic goes on. Recovery and settlement therefore never
+///   overlap a renewal, a progress write or the physical rollback of one.
 async fn keepalive<T>(
 	outside: &mut OutsideTx,
 	admitted: AdmittedRun,
 	task_scope: Box<dyn TaskScope>,
-	work: impl Future<Output = Result<T>> + Send + 'static,
+	work: impl for<'a> FnOnce(
+		&'a mut OutsideTx,
+	) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+	+ Send
+	+ 'static,
 	leases: Arc<dyn WorkerLeases>,
 	run: Uuid,
 	token: Uuid,
@@ -71,54 +107,58 @@ where
 	T: Send + 'static,
 {
 	enum Race<T> {
-		Completed(Result<T>, timings::Snapshot),
-		Lost,
-		Failed(Error),
+		Completed(Result<T>),
+		HeartbeatEnded,
 	}
 	let supervisor = admitted.supervisor().clone();
+	let step_times = timings::share();
+	let (started, running) = tokio::sync::oneshot::channel();
+	let ended = Arc::new(Mutex::new(None));
 	let mut group = TaskGroup::new();
 	if group
-		.try_spawn_with_context(
+		.try_spawn_root_with_context(
 			outside,
 			ChildContext::new().abort_under(supervisor.clone()),
-			async move {
-				let slot = Arc::new(Mutex::new(None));
-				let out = slot.clone();
-				task_scope
-					.run(Box::pin(async move {
-						let (result, snapshot) = timings::capture(work).await;
-						*out.lock()
-							.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
-					}))
-					.await;
-				let (result, snapshot) = slot
-					.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.take()
-					.expect("keepalive work task completed without storing outcome");
-				Race::Completed(result, snapshot)
+			move |child| {
+				Box::pin(async move {
+					// Start the step only once the heartbeat runs: a step that
+					// blocks its worker thread could otherwise keep the freshly
+					// spawned heartbeat from its first poll.
+					let _ = running.await;
+					let slot = Arc::new(Mutex::new(None));
+					let out = slot.clone();
+					task_scope
+						.run(Box::pin(async {
+							let result = step_times.during(work(child)).await;
+							*out.lock()
+								.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+						}))
+						.await;
+					let result = slot
+						.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner)
+						.take()
+						.expect("keepalive work task completed without storing outcome");
+					Race::Completed(result)
+				})
 			},
 		)
 		.is_err()
 	{
 		return Ok(Completion::Lost);
 	}
+	let heartbeat_ended = ended.clone();
 	if group
 		.try_spawn_with_context(
 			outside,
 			ChildContext::new().abort_under(supervisor),
 			async move {
-				let mut heartbeat =
-					tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
-				heartbeat.tick().await;
-				loop {
-					heartbeat.tick().await;
-					match renew(leases.as_ref(), run, token, seconds).await {
-						Ok(true) => {}
-						Ok(false) => return Race::Lost,
-						Err(error) => return Race::Failed(error),
-					}
-				}
+				let _ = started.send(());
+				let result = heartbeat(leases, run, token, seconds).await;
+				*heartbeat_ended
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+				Race::HeartbeatEnded
 			},
 		)
 		.is_err()
@@ -127,19 +167,25 @@ where
 		admitted.drain_if_current().await;
 		return Ok(Completion::Lost);
 	}
-	let Some(winner) = group.join_first_unless_draining().await else {
-		admitted.drain_if_current().await;
+	let winner = AssertUnwindSafe(group.join_first_unless_draining())
+		.catch_unwind()
+		.await;
+	admitted.drain_if_current().await;
+	let winner = winner.unwrap_or_else(|panic| resume_unwind(panic));
+	let ended = ended
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take();
+	if let Some(ended) = ended {
+		return ended.map(|()| Completion::Lost);
+	}
+	let Some(winner) = winner else {
 		return Ok(Completion::Lost);
 	};
-	admitted.drain_if_current().await;
 	winner.apply_refusal_note();
 	match winner.value {
-		Race::Completed(result, snapshot) => {
-			timings::merge(snapshot);
-			Ok(Completion::Completed(result))
-		}
-		Race::Lost => Ok(Completion::Lost),
-		Race::Failed(error) => Err(error),
+		Race::Completed(result) => Ok(Completion::Completed(result)),
+		Race::HeartbeatEnded => unreachable!("an ended heartbeat stores its result first"),
 	}
 }
 
@@ -217,24 +263,25 @@ async fn advance_step(
 	let run = scope.metadata().id;
 	let isolated = scope.lease_recoveries() > 0;
 	let task_scope = scope.capture_task_scope();
-	let work = async move {
-		scope.rebind_visibility();
-		let result = step_with_gate(gate, isolated, async {
-			if isolated {
-				// Charged only after the gate is held: a claim that merely waited
-				// behind another Isolated Step does not count toward the bound.
-				scope.charge_isolated_step(token).await?;
-			}
-			worker::advance(scope.as_mut(), token).await
-		})
-		.await;
-		Ok((scope, result))
-	};
 	let Completion::Completed(outcome) = keepalive(
 		outside,
 		admitted,
 		task_scope,
-		work,
+		move |child| {
+			Box::pin(async move {
+				scope.rebind_visibility();
+				let result = step_with_gate(gate, isolated, async {
+					if isolated {
+						// Charged only after the gate is held: a claim that merely waited
+						// behind another Isolated Step does not count toward the bound.
+						scope.charge_isolated_step(token).await?;
+					}
+					worker::advance(child, scope.as_mut(), token).await
+				})
+				.await;
+				Ok((scope, result))
+			})
+		},
 		leases.clone(),
 		run,
 		token,
@@ -297,9 +344,12 @@ async fn advance_step(
 			}
 		}
 		let failure = if lease_lost {
-			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+			ExecutionFailure::DatabaseUnavailable.into()
 		} else {
-			scope.classify_failure(error)
+			StepFailure {
+				boundary: aidash_application::settlement_mappers::map_application_error(&error),
+				failure: scope.classify_failure(error),
+			}
 		};
 		if crate::recovery::recover(scope.recovery_store(), token, failure, chrono::Utc::now())
 			.await?
@@ -330,13 +380,21 @@ pub async fn failure_once(
 	};
 	let task_scope = scope.capture_task_scope();
 	refusal_note::within(async {
-		let work = async move {
-			scope.rebind_visibility();
-			let result = terminal::deliver(scope.as_mut()).await;
-			Ok((scope, result))
-		};
 		if let Completion::Completed(outcome) = keepalive(
-			outside, admitted, task_scope, work, leases, run, token, seconds,
+			outside,
+			admitted,
+			task_scope,
+			move |_child| {
+				Box::pin(async move {
+					scope.rebind_visibility();
+					let result = terminal::deliver(scope.as_mut()).await;
+					Ok((scope, result))
+				})
+			},
+			leases,
+			run,
+			token,
+			seconds,
 		)
 		.await?
 		{
@@ -355,7 +413,7 @@ async fn terminal_once(
 	leases: Arc<dyn WorkerLeases>,
 	seconds: i32,
 ) -> Result<bool> {
-	if failure_once(outside, repository, leases, seconds).await? {
+	if failure_once(outside, repository, leases.clone(), seconds).await? {
 		return Ok(true);
 	}
 	terminal::pending(repository).await
@@ -369,7 +427,11 @@ pub async fn deliver_terminal_until(
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
 	while !*stopping.borrow() && stopping.has_changed().is_ok() {
-		match terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await {
+		let delivered = terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await;
+		if !outside.is_usable() {
+			return delivered.map(drop);
+		}
+		match delivered {
 			Ok(true) => continue,
 			Ok(false) => {}
 			// An Atomic Transaction committed mid-delivery (ADR 0153); the claim's
@@ -451,12 +513,19 @@ pub async fn run_worker(
 		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 		return Err(Error::Conflict(error.to_string()));
 	}
-	let result =
-		aidash_application::task_group::run_under_drain_slot(outside, &slot_drain, move |child| {
-			Box::pin(activation.worker(child, repository, stopping))
-		})
-		.await
-		.unwrap_or(Ok(()));
+	let result = aidash_application::task_group::run_loop_under_drain_slot(
+		outside,
+		&slot_drain,
+		move |child| {
+			Box::pin(
+				activation
+					.clone()
+					.worker(child, repository.clone(), stopping.clone()),
+			)
+		},
+	)
+	.await
+	.unwrap_or(Ok(()));
 	background.abort_and_join().await;
 	RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
 	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;

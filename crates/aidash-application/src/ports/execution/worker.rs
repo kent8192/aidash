@@ -14,24 +14,47 @@ use uuid::Uuid;
 /// step or terminal delivery retains logging labels, fair-share accounting, and
 /// audit batching across the task boundary (ADR 0234).
 pub trait TaskScope: Send + Sync {
-	fn run(
+	fn run<'a>(
 		&self,
-		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 struct NoopTaskScope;
 impl TaskScope for NoopTaskScope {
-	fn run(
+	fn run<'a>(
 		&self,
-		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
 		work
 	}
 }
 
 pub fn noop_task_scope() -> Box<dyn TaskScope> {
 	Box::new(NoopTaskScope)
+}
+
+/// Run `work` inside a captured [`TaskScope`] so isolated child tasks inherit
+/// the caller's task scope (fair share, logging label, audit batching) while
+/// leaving ownership relaxations and exceptions unset (ADR 0234).
+pub async fn run_in_task_scope<T: Send>(
+	scope: Arc<dyn TaskScope>,
+	work: impl Future<Output = T> + Send,
+) -> T {
+	let slot = Arc::new(std::sync::Mutex::new(None));
+	let target = Arc::clone(&slot);
+	scope
+		.run(Box::pin(async move {
+			let value = work.await;
+			*target
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+		}))
+		.await;
+	slot.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take()
+		.expect("TaskScope::run must poll the wrapped future to completion")
 }
 
 #[async_trait]
@@ -83,7 +106,7 @@ pub trait WorkerStep: Send {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
 	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
 	async fn admit(&mut self) -> Result<()>;
-	async fn invoke(&mut self, token: Uuid) -> Result<()>;
+	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;
 	/// Called after authority has ended and ordinary visibility has resumed.

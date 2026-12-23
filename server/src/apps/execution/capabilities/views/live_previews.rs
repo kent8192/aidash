@@ -21,7 +21,12 @@ pub async fn live_preview(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::live_preview(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::live_preview(outside, service.runtime.clone(), actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -34,7 +39,14 @@ pub async fn live_preview_stop(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::live_preview_stop(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::live_preview_stop(outside, service.runtime.clone(), actor, id).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -58,9 +70,14 @@ pub async fn live_ticket(
 		.map(str::to_owned)
 		.unwrap_or_else(|| service.runtime.config.dashboard_origin.clone());
 	crate::http::json(
-		api::preview_live_ticket(service.runtime.clone(), actor, input, origin)
-			.await
-			.map(PreviewTicket::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::preview_live_ticket(outside, service.runtime.clone(), actor, input, origin)
+					.await
+					.map(PreviewTicket::from)
+			},
+		))
+		.await,
 	)
 }
 
@@ -84,9 +101,14 @@ pub async fn handover_ticket(
 		.map(str::to_owned)
 		.unwrap_or_else(|| service.runtime.config.dashboard_origin.clone());
 	crate::http::json(
-		api::handover_ticket(service.runtime.clone(), actor, id, origin)
-			.await
-			.map(PreviewTicket::from),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::handover_ticket(outside, service.runtime.clone(), actor, id, origin)
+					.await
+					.map(PreviewTicket::from)
+			},
+		))
+		.await,
 	)
 }
 
@@ -100,7 +122,14 @@ pub async fn preview_limits(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::preview_limits(service.runtime.clone(), actor, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::preview_limits(outside, service.runtime.clone(), actor, tenant).await
+			},
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -122,5 +151,12 @@ pub async fn set_preview_limits(
 			"tenant mismatch".into(),
 		)));
 	}
-	crate::http::json(api::set_preview_limits(service.runtime.clone(), actor, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::set_preview_limits(outside, service.runtime.clone(), actor, input).await
+			},
+		))
+		.await,
+	)
 }

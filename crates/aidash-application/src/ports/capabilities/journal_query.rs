@@ -26,7 +26,13 @@ pub struct Session {
 /// Implementations serialize admission for each Run through the entire call.
 #[async_trait]
 pub trait JournalSessions: Send {
+	async fn create(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		run: Uuid,
+		instance: &str,
+	) -> Result<Uuid>;
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>>;
-	async fn stop(&mut self, session: Uuid) -> Result<bool>;
+	async fn stop(&mut self, outside: &mut crate::OutsideTx, session: Uuid) -> Result<bool>;
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()>;
 }
