@@ -256,6 +256,13 @@ impl<'a> Executor<'a> {
 					};
 				return refused(CallError::Refused(message), false);
 			}
+			Err(
+				Error::ToolRefused(refusal)
+				| Error::Domain(aidash_domain::Error::ToolRefused(refusal)),
+			) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, ?refusal, "tool call refused");
+				return Ok(Err(boundary::classified(&*refusal, phase, false)));
+			}
 			// Both refuse the call before it takes effect and name what the model
 			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
 			Err(error @ Error::StaleTaskPodRead) => {
@@ -273,7 +280,7 @@ impl<'a> Executor<'a> {
 				return refused(CallError::InputUnreadable(error.to_string()), false);
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			// An absent row and a hidden one read alike (ADR 0255), so the words of the check
+			// An absent row and a hidden one read alike (ADR 0258), so the words of the check
 			// go to the log only.
 			Err(Error::NotFound(message)) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
