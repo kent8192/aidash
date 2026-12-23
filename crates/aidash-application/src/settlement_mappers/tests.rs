@@ -1,5 +1,6 @@
 use super::*;
 use crate::ports::capabilities::execution_pod::RunnerRefusal;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::settlement::RetryClass;
 use std::collections::BTreeSet;
 
@@ -270,7 +271,7 @@ fn every_origin_keeps_its_own_code() {
 			RetryClass::SameGoalEligible,
 		),
 		(
-			Error::Forbidden,
+			Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
 			"authority.denied",
 			RetryClass::RequiresHuman,
 		),
