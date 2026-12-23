@@ -5269,7 +5269,7 @@ mod tests {
 		let err = find_external_item_request(&state, "expert", None)
 			.err()
 			.expect("ambiguous unkeyed return must refuse");
-		assert!(matches!(err, Error::Refused(_)));
+		assert!(matches!(err, Error::ToolRefused(_)));
 
 		let targeted = find_external_item_request(&state, "expert", Some("req-2"))
 			.unwrap()

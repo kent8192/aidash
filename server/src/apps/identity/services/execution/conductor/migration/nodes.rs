@@ -2049,7 +2049,7 @@ mod tests {
 				&input
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		saved
 			.change(

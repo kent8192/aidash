@@ -667,7 +667,7 @@ mod tests {
 		]);
 		let refused = group(&ledger, &resolves, &contradictory).unwrap_err();
 		assert!(
-			matches!(&refused, Error::Refused(text) if text.contains("pages/page-1 (attempt 1) has contradictory dispositions")),
+			matches!(&refused, Error::ToolRefused(refusal) if format!("{refusal:?}").contains("pages/page-1 (attempt 1) has contradictory dispositions")),
 			"{refused:?}"
 		);
 		// An unnamed request of a migrating attempt continues by default, so it
@@ -675,7 +675,7 @@ mod tests {
 		let partial = BTreeMap::from([(second, Disposition::MigrateItem)]);
 		assert!(matches!(
 			group(&ledger, &resolves, &partial),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		// The same disposition on both groups them; another item stays apart.
@@ -726,7 +726,7 @@ mod tests {
 
 		let refused = resolution(vec![first]).dry_run(&ledger).unwrap_err();
 		assert!(
-			matches!(&refused, Error::Refused(text) if text.contains(&second.to_string())),
+			matches!(&refused, Error::ToolRefused(refusal) if format!("{refusal:?}").contains(&second.to_string())),
 			"{refused:?}"
 		);
 		// Another item's request is not part of the move.

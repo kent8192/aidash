@@ -844,10 +844,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.team_call(f, &root, "topology_apply", apply.clone(), "apply-early")
 		.await
 		.unwrap_err();
-	assert!(
-		format!("{early:?}").contains("Agree the Goal with the requester first."),
-		"{early:?}"
-	);
+	assert!(format!("{early:?}").contains("GoalNotAgreed"), "{early:?}");
 	authority
 		.team_call(
 			f,
@@ -870,7 +867,7 @@ async fn team_operations_need_the_goal_then_the_team_and_a_retried_key_replays(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{none:?}").contains("Create the team before handing work over."),
+		format!("{none:?}").contains("HandoffWithoutTeam"),
 		"{none:?}"
 	);
 	let first = authority
@@ -1361,19 +1358,17 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 		})
 		.await;
 	assert!(
-		result_of(&scenario, 2).contains(
-			"Name the Topology Request message behind this change or supply a migration with new evidence."
-		),
+		result_of(&scenario, 2).contains("change_without_request_or_evidence"),
 		"{}",
 		result_of(&scenario, 2)
 	);
 	assert!(
-		result_of(&scenario, 3).contains("Write a new why for"),
+		result_of(&scenario, 3).contains("why_not_rewritten"),
 		"{}",
 		result_of(&scenario, 3)
 	);
 	assert!(
-		result_of(&scenario, 4).contains("The Topology Request is unavailable in this Card."),
+		result_of(&scenario, 4).contains("topology_request_unavailable"),
 		"{}",
 		result_of(&scenario, 4)
 	);

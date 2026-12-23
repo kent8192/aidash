@@ -794,12 +794,17 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 			)
 			.await;
 			if hidden == Hidden::SenderThread {
-				let Err(Error::Refused(message)) = result else {
+				let Err(Error::ToolRefused(refusal)) = result else {
 					panic!("expected sender Thread refusal, got {result:?}");
 				};
 				assert_eq!(
-					message,
-					"Cannot hand work to b@1.0.0: the recipient cannot read the sender's Thread."
+					*refusal,
+					aidash_domain::coordination::team::TeamToolRefusal::RecipientDependencyUnreadable {
+						words: "recipient b@1.0.0; the sender's Thread".into(),
+					}
+					.refused()
+					.as_ref()
+					.clone()
 				);
 			} else if hidden != Hidden::Nothing {
 				let source = if redact_thread {
@@ -807,14 +812,19 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 				} else {
 					format!("Thread `{source_thread}`")
 				};
-				let Err(Error::Refused(message)) = result else {
+				let Err(Error::ToolRefused(refusal)) = result else {
 					panic!("expected handoff refusal, got {result:?}");
 				};
 				assert_eq!(
-					message,
-					format!(
-						"Cannot hand work to b@1.0.0: the recipient cannot read a Built-in Memory fact that member Run `{member}` recalled (its source: {source}). This recipient can never be handed work in this Run: choose a recipient that does not refuse, or finish and report."
-					)
+					*refusal,
+					aidash_domain::coordination::team::TeamToolRefusal::RecipientMemoryUnreadable {
+						words: format!(
+							"recipient b@1.0.0; member Run {member} recalled (its source: {source})"
+						),
+					}
+					.refused()
+					.as_ref()
+					.clone()
 				);
 			} else {
 				result.unwrap();

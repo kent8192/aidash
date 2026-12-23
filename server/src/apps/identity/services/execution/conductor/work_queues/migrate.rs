@@ -802,9 +802,9 @@ mod tests {
 
 		// Only a person settles an Uncertain Call, and the item waits for that.
 		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
-		assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
+		assert!(matches!(refused, Error::ToolRefused(_)), "{refused:?}");
 		assert!(
-			refused.to_string().contains("uncertain_call=\"k1\""),
+			format!("{refused:?}").contains("uncertain_call=\"k1\""),
 			"{refused}"
 		);
 		let confirmed = BTreeMap::from([(

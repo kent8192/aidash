@@ -1311,7 +1311,7 @@ mod tests {
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		assert!(matches!(
 			require_proposed_mappings(&mut access, &run, &json!({"request": msg.id})).await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		assert!(matches!(
 			require_proposed_mappings(
@@ -1324,7 +1324,7 @@ mod tests {
 				})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		assert!(matches!(
 			require_proposed_mappings(
@@ -1336,7 +1336,7 @@ mod tests {
 				})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		let mut selected = sample_move_plan("m-select", &piece_id, "b");
@@ -1347,7 +1347,7 @@ mod tests {
 				&json!({"request": msg.id, "migration": selected})
 			)
 			.await,
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		selected["mappings"][0]["destinations"][0]["instruction"] = json!("Take over");

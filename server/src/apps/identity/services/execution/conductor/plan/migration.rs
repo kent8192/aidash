@@ -173,14 +173,14 @@ mod tests {
 		// Missing previous team is refused.
 		assert!(matches!(
 			check_task("draft", None, &new_doc, &valid),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		// Missing destination holder is refused without mutating state.
 		let bad_dest = move_plan("mig-1", "a stalled on draft", &piece_id, "missing");
 		assert!(matches!(
 			check_task("draft", Some(&saved), &new_doc, &bad_dest),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		// select_holder is refused until resolved to explicit piece IDs.
@@ -189,7 +189,7 @@ mod tests {
 		with_selector.mappings[0].select_holder = Some("a".into());
 		assert!(matches!(
 			check_task("draft", Some(&saved), &new_doc, &with_selector),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 
 		// Duplicate migration ID is rejected with Conflict; same reorganization with same evidence is refused.
@@ -213,7 +213,7 @@ mod tests {
 		let repeated_reorg = move_plan("mig-2", "a stalled on draft", &piece_id, "b");
 		assert!(matches!(
 			check_task("draft", Some(&saved), &new_doc, &repeated_reorg),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 		let fresh_evidence = move_plan("mig-2", "new failure observed", &piece_id, "b");
 		assert!(check_task("draft", Some(&saved), &new_doc, &fresh_evidence).is_ok());
@@ -222,7 +222,7 @@ mod tests {
 		saved.state.stopped = Some("stopped".into());
 		assert!(matches!(
 			check_task("draft", Some(&saved), &new_doc, &fresh_evidence),
-			Err(Error::Refused(_))
+			Err(Error::ToolRefused(_))
 		));
 	}
 }
