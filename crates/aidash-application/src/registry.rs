@@ -7,7 +7,7 @@ use aidash_domain::{
 	context::source::SourceDeclaration,
 	model::{CacheMode, ModelConfig},
 	registry::{
-		EntityRef, Entry, Search,
+		Entry, Search,
 		fields::{self, OnRegister},
 	},
 	tool::ToolConfig,
