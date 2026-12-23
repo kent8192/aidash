@@ -345,6 +345,12 @@ pub enum PodFault {
 		code: String,
 		words: String,
 	},
+	InvalidShellLimit {
+		maximum_seconds: u64,
+	},
+	ShellCommandTooLong {
+		maximum_bytes: u64,
+	},
 	InvalidBackgroundOptions,
 	IdempotencyConflict,
 	BackgroundTimeLimitRequired,
@@ -916,6 +922,28 @@ impl PodFault {
 				answer.same_call(),
 			)
 			.quoting(QuoteAuthor::Service, words),
+			Self::InvalidShellLimit { maximum_seconds } => Row::new(
+				Invalid,
+				"INVALID_SHELL_LIMIT",
+				agent_code!("invalid_shell_limit"),
+				statement!(
+					"command is not empty, and timeout_seconds is between 1 and {maximum}.",
+					maximum = *maximum_seconds
+				),
+				FailsAgain,
+			),
+			Self::ShellCommandTooLong { maximum_bytes } => Row::new(
+				Invalid,
+				format!(
+					"INVALID_SHELL_LIMIT: command exceeds {maximum_bytes} bytes (Linux MAX_ARG_STRLEN is 128 KiB)"
+				),
+				agent_code!("invalid_shell_limit"),
+				statement!(
+					"command is longer than {maximum} bytes. A script file in the Scratch Space holds a longer program.",
+					maximum = *maximum_bytes
+				),
+				FailsAgain,
+			),
 			Self::InvalidBackgroundOptions => Row::new(
 				Invalid,
 				"INVALID_BACKGROUND_OPTIONS",
@@ -1206,6 +1234,9 @@ pub enum PodEnd {
 	ResultWithheld {
 		words: String,
 	},
+	/// A storage quota keeps the operation's result from being saved. The operation is
+	/// still open and is reconciled again.
+	PublicationBlocked,
 }
 
 /// What became of a call that may have changed something.
@@ -1359,6 +1390,15 @@ impl PodEnd {
 				Unknown,
 			)
 			.quoting(QuoteAuthor::Node, words),
+			Self::PublicationBlocked => Row::new(
+				Conflict,
+				"STORAGE_QUOTA: Storage quota prevents saving this result. Restore capacity to reconcile the same operation; prior files remain intact.",
+				agent_code!("storage_quota_blocked"),
+				statement!(
+					"A storage quota prevents saving the result of this operation. The same operation is reconciled again once there is space, and earlier files are intact."
+				),
+				MaySucceed,
+			),
 		}
 	}
 
@@ -1379,7 +1419,8 @@ impl PodEnd {
 			| Self::PodInterrupted
 			| Self::AuthorityWithdrawn
 			| Self::PatchHelperFailed { .. }
-			| Self::ResultWithheld { .. } => EndStatus::Uncertain,
+			| Self::ResultWithheld { .. }
+			| Self::PublicationBlocked => EndStatus::Uncertain,
 		}
 	}
 
@@ -1444,6 +1485,7 @@ impl PodCause {
 			"POD_INTERRUPTED" => PodEnd::PodInterrupted,
 			"CANCELLED" => PodEnd::CommandCancelled,
 			AUTHORITY_WITHDRAWN => PodEnd::AuthorityWithdrawn,
+			"STORAGE_QUOTA" => PodEnd::PublicationBlocked,
 			other => {
 				return Self::Refused(match other {
 					"RUN_NOT_ACTIVE" => PodFault::RunNotActive,
@@ -1452,6 +1494,7 @@ impl PodCause {
 					"SCRATCH_SPACE_UNAVAILABLE" => PodFault::ScratchSpaceUnavailable,
 					"SPACE_BASE_STAGING_STALLED" => PodFault::SpaceBaseStagingStalled,
 					"EXECUTION_PATH_REMOVED" => PodFault::ExecutionPathRemoved,
+					"TASK_POD_PLACEMENT_CHANGED" => PodFault::TaskPodPlacementChanged,
 					"SCRATCH_ACCESS_DENIED" => PodFault::ScratchAccessDenied { check: words },
 					"FORBIDDEN" => PodFault::AccessRefused { words },
 					"NOT_FOUND" => PodFault::NotFoundElsewhere { words },
@@ -1607,6 +1650,8 @@ pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 	// replay-safe unknown.
 	let unsaid = if replay_safe { Ran::Yes } else { Ran::Unknown };
 	let ran = match status {
+		// A blocked publication leaves the operation open whatever its state says.
+		_ if matches!(cause, PodCause::Ended(PodEnd::PublicationBlocked)) => Ran::Unknown,
 		Some("uncertain") => Ran::Unknown,
 		Some("refused") if receipt.get(PART_COMMITTED) == Some(&Value::Bool(true)) => Ran::Yes,
 		Some("refused") => Ran::No,

@@ -1,5 +1,5 @@
 //! Immutable mounted inputs and operation admission constraints are independent of storage.
-use crate::{Error, Result};
+use crate::{Error, Result, capabilities::faults::PodFault};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -65,12 +65,16 @@ impl ShellRequest {
 	pub fn seconds(&self, limits: AdmissionLimits) -> Result<u64> {
 		let seconds = self.timeout_seconds.unwrap_or(limits.operation_seconds);
 		if self.command.len() > COMMAND_BYTES {
-			return Err(Error::Invalid(format!(
-				"INVALID_SHELL_LIMIT: command exceeds {COMMAND_BYTES} bytes (Linux MAX_ARG_STRLEN is 128 KiB)"
-			)));
+			return Err(PodFault::ShellCommandTooLong {
+				maximum_bytes: COMMAND_BYTES as u64,
+			}
+			.into());
 		}
 		if self.command.is_empty() || seconds == 0 || seconds > limits.maximum_seconds {
-			return Err(Error::Invalid("INVALID_SHELL_LIMIT".into()));
+			return Err(PodFault::InvalidShellLimit {
+				maximum_seconds: limits.maximum_seconds,
+			}
+			.into());
 		}
 		Ok(seconds)
 	}
