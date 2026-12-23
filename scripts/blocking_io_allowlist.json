@@ -53,13 +53,6 @@
     },
     {
       "path": "server/src/apps/knowledge/services/memory_recovery.rs",
-      "site": "backup_to",
-      "count": 1,
-      "category": "legacy-followup",
-      "reason": "Legacy local-disk Memory Recovery subsystem (FileRecovery / scheduled backups) is synchronous by design and also calls sync helpers (atomic_write, recovery::read); converting it is a separate subsystem change outside ADR 0255 PR 1B."
-    },
-    {
-      "path": "server/src/apps/knowledge/services/memory_recovery.rs",
       "site": "prune",
       "count": 3,
       "category": "legacy-followup",

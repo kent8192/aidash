@@ -420,7 +420,7 @@ async fn write_archive(
 		units,
 	};
 	let archives = directory.join(if spool.is_some() { "spool" } else { "archives" });
-	std::fs::create_dir_all(&archives)?;
+	tokio::fs::create_dir_all(&archives).await?;
 	if spool.is_none()
 		&& prune(lease, &archives, store.deployment.as_str(), epoch, now).await? >= MAX_ARCHIVES
 	{
