@@ -9,7 +9,10 @@ pub mod logs;
 pub mod model;
 pub mod tools;
 
+use super::aidash_data::audit_refusal;
 use super::repository::WriteKey;
+use crate::authorization::identity::SubjectIdentity;
+use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppApiErrorCode, AppCallerKind, AppCallerScope};
 use aidash_domain::digest::{Sha256Writer, write_canonical_value};
@@ -49,6 +52,32 @@ fn refuse_inline(scope: &AppCallerScope, what: &str) -> Result<()> {
 		)));
 	}
 	Ok(())
+}
+
+/// The caller's version does not declare what it asks for, so nobody approved it.
+const UNDECLARED: Error =
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::CapabilityUnapproved);
+
+/// Records in the read audit that the caller asked for what its version does not
+/// declare, as Records, Aidash data and notices do.
+async fn audited(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	(kind, node): (&str, &str),
+	declared: Result<()>,
+) -> Result<()> {
+	if declared.as_ref().is_err_and(Error::is_forbidden) {
+		audit_refusal(
+			&f.store,
+			identity,
+			scope.app_version_id,
+			(kind, node),
+			"undeclared_effect",
+		)
+		.await;
+	}
+	declared
 }
 
 fn node_of(scope: &AppCallerScope, raw: &str) -> Result<NodeName> {

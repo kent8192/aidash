@@ -51,7 +51,7 @@ Every Aidash Tenant App is a self-contained directory packaged with `app.json`, 
 - `entry`: safe relative `.ts` path present in `files` (default `server.ts`), exporting `export default { fetch(request: Request): Promise<Response> | Response }`.
 - `static_dir`: safe relative directory (default `static`). Files under `static/` must never shadow `_aidash` or `__aidash`.
 - **Forbidden files:** symlinks, `..` traversal paths, duplicate paths, and any `.graphql` / `.gql` / `.graphqls` files. Keep GraphQL query strings inside `.ts` modules (for example `api/queries.ts`).
-- `declared_effects`: subset of `records:read`, `records:write`, `aidash:tasks`, `aidash:runs`, `aidash:people`, `aidash:duties`, `aidash:decisions`, `aidash:spend`, `aidash:settings`, `notify`, `model:<name>`.
+- `declared_effects`: subset of `records:read`, `records:write`, `aidash:tasks`, `aidash:runs`, `aidash:people`, `aidash:duties`, `aidash:decisions`, `aidash:spend`, `aidash:settings`, `notify`, `events:emit`, `model:<name>`.
 - `bundled_tools`: optional Python (`.py`) or Deno (`.ts`) Script tools bundled inside the package (`shell` is forbidden). Each needs `examples` (one or more `{ name, input, expected_output }` or `{ name, input, expected_error }`), which run when the version is registered, and may set `input_schema`, `output_schema`, `dependencies` and `replay` (omitted: `read_only` without write effects, else `unsafe`). It is registered as the Script tool `<app id>.<tool>@<app version>`. Bundled tools cannot declare `external:<service>` or `agent:<name|policy>`, and their Declared Effects are unioned with the app's effects in Approval Review.
 - `duty_templates`: optional `{ id, version, path }` entries, each naming a JSON file of the package (section 5).
 - `cdn_dependencies`: must use HTTPS on the Deployment CDN allowlist (for example `cdn.jsdelivr.net`), pin an exact version in the URL, and include a valid Subresource Integrity (`sha256-`/`sha384-`/`sha512-`) digest.
@@ -77,7 +77,7 @@ The Preview Gateway serves reserved paths under `/_aidash/`:
 
 ## 4. Security & Data Access Rules
 
-- `GET` and `HEAD` requests receive a **read-only** Viewer Token; mutations require `POST`/`PUT`/`PATCH`/`DELETE` with `Sec-Fetch-Site: same-origin`.
+- `GET` and `HEAD` requests receive a **read-only** Viewer Token, which also refuses notices, events, models and Agents; mutations require `POST`/`PUT`/`PATCH`/`DELETE` with `Sec-Fetch-Site: same-origin`.
 - Read Placement settings live from the App API (`query { placementSettings { placementId node name settings } }`), never from query strings or browser `postMessage`.
 - All App API calls go to `${AIDASH_API_URL ?? "http://api.aidash.internal/"}api/app` with `Authorization: Bearer <viewerToken>` and JSON body `{ query, variables }`.
 - Collection record updates use **RFC 7396 JSON Merge Patch** with optimistic concurrency (`expectedVersion`), keeping data compatible across app version upgrades and rollbacks.

@@ -52,6 +52,7 @@ const sampleApps = [
           "records:write",
           "aidash:tasks",
           "notify",
+          "events:emit",
         ],
         bundled_tools: [
           {
@@ -629,5 +630,6 @@ test("Approval Review displays unified Declared Effects and bundled Script tools
   await expect(page.getByText("Declared Effects").first()).toBeVisible();
   await expect(page.getByText("records:write").first()).toBeVisible();
   await expect(page.getByText("aidash:tasks").first()).toBeVisible();
+  await expect(page.getByText("events:emit").first()).toBeVisible();
   await expect(page.getByText("acme/invoice-board.export_csv")).toBeVisible();
 });

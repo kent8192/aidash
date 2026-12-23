@@ -110,6 +110,35 @@ pub async fn audit_denial(
 		.await;
 }
 
+/// [`audit_denial`] under the policy revision that holds now.
+pub async fn audit_refusal(
+	store: &Store,
+	identity: &SubjectIdentity,
+	app_version_id: Option<Uuid>,
+	(kind, node): (&str, &str),
+	reason: &str,
+) {
+	let policy_revision = match open_app_access(store, identity).await {
+		Ok(access) => {
+			let revision = access.snapshot.revision;
+			let _ = access.finish(Ok(())).await;
+			revision
+		}
+		Err(_) => 0,
+	};
+	audit_denial(
+		store,
+		&identity.tenant,
+		policy_revision,
+		&identity.subject,
+		app_version_id,
+		kind,
+		node,
+		reason,
+	)
+	.await;
+}
+
 /// Records a Drive entry read dependency in `drive_run_reads` (projected as
 /// `"drive_file"` by `AuthorizationRunRead::for_run`) so single-file privacy
 /// or producer withdrawal hides the calling Run's outputs (#1866 d4, d14).

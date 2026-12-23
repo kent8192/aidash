@@ -44,14 +44,18 @@ fn a_script_asks_only_the_models_it_declares(
 fn inline_code_reaches_neither_models_nor_agents_nor_events() {
 	assert!(model::require_declared(&inline(), "fast").is_err());
 	assert!(agents::require_declared(&inline(), "writer").is_err());
-	assert!(events::require_effects(&inline()).is_err());
+	assert!(events::require_declared(&inline()).is_err());
 }
 
 #[rstest]
-fn a_pure_script_sends_no_event() {
-	assert!(events::require_effects(&script(&[])).is_err());
-	assert!(events::require_effects(&script(&["records:read"])).is_ok());
-	assert!(events::require_effects(&AppCallerScope::browser_session()).is_ok());
+#[case::nothing(&[], false)]
+#[case::another_effect(&["records:write", "notify"], false)]
+#[case::the_effect(&["events:emit"], true)]
+fn a_script_sends_events_only_when_it_declares_them(
+	#[case] effects: &[&str],
+	#[case] allowed: bool,
+) {
+	assert_eq!(events::require_declared(&script(effects)).is_ok(), allowed);
 }
 
 #[rstest]

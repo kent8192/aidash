@@ -688,6 +688,11 @@ test("groupDeclaredEffects, allUnifiedEffects, and hasWriteEffect handle unified
   assert.deepEqual(grouped.models, ["model:gpt-5"]);
   assert.deepEqual(grouped.agents, ["agent:triage"]);
   assert.deepEqual(grouped.other, ["custom:flag"]);
+
+  const sender = groupDeclaredEffects(["records:read", "events:emit"]);
+  assert.deepEqual(sender.events, ["events:emit"]);
+  assert.deepEqual(sender.other, []);
+  assert.equal(hasWriteEffect(sender), true);
   assert.equal(grouped.bundledTools.length, 2);
   assert.equal(
     grouped.bundledTools[0].qualifiedName,

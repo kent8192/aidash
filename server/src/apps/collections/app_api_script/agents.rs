@@ -1,6 +1,6 @@
 //! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
 //! of the caller's Task. It is no Participant of the Card.
-use super::{keyed_id, node_of, refuse_inline};
+use super::{UNDECLARED, audited, keyed_id, node_of, refuse_inline};
 use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::capabilities::services::endpoints::run_of_task;
 use crate::apps::execution::repositories::tools::script::{
@@ -87,9 +87,7 @@ pub(super) fn require_declared(scope: &AppCallerScope, target: &str) -> Result<(
 		.as_ref()
 		.is_some_and(|effects| !effects.allows_agent(target))
 	{
-		return Err(Error::Invalid(format!(
-			"declared effect 'agent:{target}' is required"
-		)));
+		return Err(UNDECLARED);
 	}
 	Ok(())
 }
@@ -206,6 +204,10 @@ async fn dispatch(
 	input: &ScriptAgentCallInput,
 	event_key: Option<String>,
 ) -> Result<AgentCall> {
+	if let Some(asked) = input.agent.as_ref().or(input.policy_id.as_ref()) {
+		let declared = require_declared(scope, asked);
+		audited(f, identity, scope, ("agent", &input.node), declared).await?;
+	}
 	let target = target(scope, input)?;
 	let node = node_of(scope, &input.node)?;
 	let output_schema = input

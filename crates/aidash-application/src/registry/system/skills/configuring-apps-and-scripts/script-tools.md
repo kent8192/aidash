@@ -37,6 +37,7 @@ Script tools and Tenant Apps share one Declared Effects list:
 | `aidash:spend`         | Read spend and Budget usage in view                                                  | Allowed                                         |
 | `aidash:settings`      | Read allowlisted viewer, Tenant, and Node settings                                   | Allowed                                         |
 | `notify`               | Send a notice to the acting person's bell (no recipient parameter)                   | Allowed                                         |
+| `events:emit`          | Send, schedule, and cancel events on a topic (`aidash.events`)                       | Allowed                                         |
 | `external:<service>`   | Call an approved External service at `http://services.aidash.internal/<service>/...` | **Disallowed**                                  |
 | `model:<name>`         | Call a named catalog-approved model via `aidash.model.generate` (no default model)   | Allowed (checked vs Node approvals at run time) |
 | `agent:<name\|policy>` | Run or start an approved Registry Agent or Generated Agent via `aidash.agent`        | **Disallowed**                                  |
@@ -47,7 +48,7 @@ Name a model or a Registry Agent by its id (`agent:reviewer`, any approved versi
 
 Declare `replay` explicitly when registering a Script tool with `tool_add`:
 
-- `"read_only"` — Changes nothing; safe to retry and exempt from per-call approval. It cannot stand beside `records:write`, `notify`, or `agent:<name|policy>`: registration refuses that.
+- `"read_only"` — Changes nothing; safe to retry and exempt from per-call approval. It cannot stand beside `records:write`, `notify`, `events:emit`, or `agent:<name|policy>`: registration refuses that.
 - `"idempotent"` — Carries and honors an idempotency key so retries after an uncertain outcome cannot duplicate effects.
 - `"unsafe"` — Side effects are not deduplicated; an uncertain outcome stops for human reconciliation instead of silent replay.
 

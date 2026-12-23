@@ -20,7 +20,7 @@ REPORTS_JS_PATH = APP_DIR / "static" / "reports.js"
 ALLOWED_CDN_HOSTS = frozenset(
     {"cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com"}
 )
-ALLOWED_EFFECTS = frozenset({"records:read", "records:write", "notify"})
+ALLOWED_EFFECTS = frozenset({"records:read", "records:write", "notify", "events:emit"})
 AIDASH_DATA_KINDS = frozenset(
     {"tasks", "runs", "drive", "people", "duties", "decisions", "spend", "settings"}
 )
@@ -372,6 +372,7 @@ class ReportsManifestTest(unittest.TestCase):
             "aidash:spend",
             "aidash:settings",
             "notify",
+            "events:emit",
         ]
         self.assertEqual(self.manifest["declared_effects"], expected_effects)
 
@@ -395,6 +396,15 @@ class ReportsManifestTest(unittest.TestCase):
         self.assertIn("notify", tools["report-router"]["declared_effects"])
         self.assertNotIn("notify", tools["measure-throughput"]["declared_effects"])
         self.assertEqual(tools["report-clock"]["declared_effects"], [])
+
+        # A call without its effect is refused only when a Duty fires.
+        calls = {"notify": "notify", "emitEvent": "events:emit", "cancelEvent": "events:emit"}
+        for name, tool in tools.items():
+            source = (APP_DIR / tool["entry"]).read_text(encoding="utf-8")
+            for call, effect in calls.items():
+                if re.search(rf"\b{call}\(\w+: \$", source):
+                    with self.subTest(tool=name, call=call):
+                        self.assertIn(effect, tool["declared_effects"])
 
         for name, tool in tools.items():
             with self.subTest(tool=name):

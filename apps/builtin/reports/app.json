@@ -17,7 +17,8 @@
     "aidash:decisions",
     "aidash:spend",
     "aidash:settings",
-    "notify"
+    "notify",
+    "events:emit"
   ],
   "bundled_tools": [
     {
@@ -35,7 +36,8 @@
         "aidash:decisions",
         "aidash:spend",
         "aidash:settings",
-        "notify"
+        "notify",
+        "events:emit"
       ],
       "input_schema": {
         "type": "object",

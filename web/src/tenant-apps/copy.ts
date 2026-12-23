@@ -58,6 +58,7 @@ export const tenantAppsCopy = {
     effectsAidashData: "Aidash データ",
     effectsNotify: "通知",
     effectsNotifyHint: "実行した本人のみに通知します（宛先は指定できません）。",
+    effectsEvents: "イベント送信",
     effectsExternal: "外部サービス",
     effectsModels: "モデル",
     effectsAgents: "Agent",
@@ -197,6 +198,7 @@ export const tenantAppsCopy = {
     effectsNotify: "Notify",
     effectsNotifyHint:
       "Sends notices only to the acting viewer (no recipient parameter).",
+    effectsEvents: "Sends events",
     effectsExternal: "External services",
     effectsModels: "Models",
     effectsAgents: "Agents",

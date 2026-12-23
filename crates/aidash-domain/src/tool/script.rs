@@ -278,6 +278,7 @@ pub fn validate_bundled_effects(effects: &DeclaredEffects) -> Result<()> {
 			| DeclaredEffect::RecordsWrite
 			| DeclaredEffect::Aidash(_)
 			| DeclaredEffect::Notify
+			| DeclaredEffect::EventsEmit
 			| DeclaredEffect::Model(_) => {}
 		}
 	}
@@ -292,7 +293,10 @@ pub fn validate_replay(replay: ScriptReplay, effects: &DeclaredEffects) -> Resul
 		return Ok(());
 	}
 	let writes = effects.iter().find(|effect| match effect {
-		DeclaredEffect::RecordsWrite | DeclaredEffect::Notify | DeclaredEffect::Agent(_) => true,
+		DeclaredEffect::RecordsWrite
+		| DeclaredEffect::Notify
+		| DeclaredEffect::EventsEmit
+		| DeclaredEffect::Agent(_) => true,
 		// A model call changes nothing, and what a service does is the
 		// author's own claim, as for HTTP and MCP tools.
 		DeclaredEffect::RecordsRead

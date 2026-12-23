@@ -48,6 +48,7 @@ function EffectsGroupRows({
     grouped.records.length === 0 &&
     grouped.aidashData.length === 0 &&
     !grouped.notify &&
+    grouped.events.length === 0 &&
     grouped.external.length === 0 &&
     grouped.models.length === 0 &&
     grouped.agents.length === 0 &&
@@ -78,6 +79,11 @@ function EffectsGroupRows({
           </dd>
         </div>
       )}
+      <EffectChips
+        label={copy.effectsEvents}
+        values={grouped.events}
+        tone="warning"
+      />
       <EffectChips
         label={copy.effectsExternal}
         values={grouped.external}
