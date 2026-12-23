@@ -1119,6 +1119,12 @@ fn every_runner_answer_is_found_by_its_own_code() {
 	"The Scratch Space is full, so the file write did not finish."
 )]
 #[case(
+	PodEnd::PreviewNotServing { stop_reason: "start_failed".into(), startup_log: words() },
+	FaultKind::Conflict, "preview_not_serving", EndStatus::Failed, MAY,
+	"PREVIEW_NOT_SERVING: start_failed",
+	"The Live preview is not serving. Its command may have run. The stop reason and the end of its startup log are quoted."
+)]
+#[case(
 	PodEnd::ResultWithheld { words: words() },
 	FaultKind::Conflict, "result_withheld", EndStatus::Uncertain, UNKNOWN, "words",
 	"The call ran, but its result could not be recorded or shown. The reason is quoted."

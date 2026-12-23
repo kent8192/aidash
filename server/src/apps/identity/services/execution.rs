@@ -971,6 +971,66 @@ mod image_search_tests {
 	}
 }
 
+/// What a Live preview start answers when it is refused after it stopped the running
+/// preview. Part of the call is done, so it cannot say that nothing ran.
+fn refused_after_replacement(error: Error) -> Result<Value> {
+	use aidash_domain::agent_result::PART_COMMITTED;
+	use aidash_domain::capabilities::faults::PodFault;
+	let refusal = match error {
+		Error::ToolRefused(refusal) => refusal,
+		Error::Invalid(words) => Box::new(PodFault::InvalidElsewhere { words }.refusal()),
+		error => return Err(error),
+	};
+	Ok(json!({"status": "refused", PART_COMMITTED: true, "refusal": refusal}))
+}
+
+/// The Agent's answer to a start: one whose preview is not serving failed.
+fn answered_start(started: Value) -> Value {
+	use aidash_domain::capabilities::faults::PodEnd;
+	if started["status"]["state"] != "stopped" {
+		return started;
+	}
+	let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+	PodEnd::PreviewNotServing {
+		stop_reason: text(&started["status"]["stop_reason"]),
+		startup_log: text(&started["startup_log"]),
+	}
+	.receipt(&text(&started["status"]["id"]))
+}
+
+#[cfg(test)]
+mod live_preview_answers {
+	use super::*;
+	use aidash_domain::agent_result::AgentStatus;
+	use aidash_domain::tool::ReceiptRefusal;
+
+	fn status(receipt: &Value) -> AgentStatus {
+		aidash_domain::agent_result::Recorded::read(&json!(
+			ReceiptRefusal::result(receipt).expect("a typed receipt")
+		))
+		.expect("a result")
+		.status()
+	}
+
+	#[test]
+	fn a_start_that_is_not_serving_is_failed() {
+		let answer = answered_start(json!({
+			"status": {"id": Uuid::nil(), "state": "stopped", "stop_reason": "start_failed"},
+			"startup_log": "address already in use",
+		}));
+		assert_eq!(status(&answer), AgentStatus::Failed);
+		let running = json!({"status": {"state": "running"}, "startup_log": ""});
+		assert_eq!(answered_start(running.clone()), running);
+	}
+
+	#[test]
+	fn a_refusal_after_the_replacement_is_not_answered_as_nothing_ran() {
+		let answer = refused_after_replacement(Error::Invalid("words".into())).unwrap();
+		assert_eq!(status(&answer), AgentStatus::Failed);
+		assert_eq!(answered_start(answer.clone()), answer);
+	}
+}
+
 fn attachment_copy_ids(input: &Value) -> Result<(Uuid, Uuid)> {
 	use aidash_domain::capabilities::faults::PodFault;
 	let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
@@ -3679,7 +3739,8 @@ impl WorkerAuthority {
 			access.finish(result.map_err(Into::into)).await?
 		};
 		let input: aidash_application::preview::live::Start = serde_json::from_value(input)?;
-		self.live_preview_start(outside, store, run, input).await
+		let started = self.live_preview_start(outside, store, run, input).await?;
+		Ok(answered_start(started))
 	}
 
 	/// Start the Run's Live preview from a request that passed admission. Once
@@ -3692,7 +3753,6 @@ impl WorkerAuthority {
 		input: aidash_application::preview::live::Start,
 	) -> Result<Value> {
 		use crate::apps::execution::repositories::live_previews as previews;
-		use aidash_domain::agent_result::PART_COMMITTED;
 		use aidash_domain::capabilities::faults::{PodFault, RuntimeGap};
 		use aidash_domain::preview::live::{StopReason, admit_start};
 		let domain = store.preview_domain.clone();
@@ -3706,6 +3766,13 @@ impl WorkerAuthority {
 			return Err(PodFault::PreviewUnavailable.into());
 		}
 		admit_start(&input.command, input.port)?;
+		let preview_tenant = self.access.read().await.identity().tenant.clone();
+		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+			store,
+			&preview_tenant,
+			run.task_id,
+		)
+		.await?;
 		// Starting another replaces the Run's Live preview before a new row exists.
 		let previous = {
 			let outer = self.access.read().await;
@@ -3744,14 +3811,7 @@ impl WorkerAuthority {
 				access.finish(result).await?;
 			}
 		}
-		let preview_tenant = self.access.read().await.identity().tenant.clone();
-		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-			store,
-			&preview_tenant,
-			run.task_id,
-		)
-		.await?;
-		let pending = {
+		let recorded = {
 			let outer = self.access.read().await;
 			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let result = async {
@@ -3765,7 +3825,11 @@ impl WorkerAuthority {
 				previews::prepare(store, &mut access, run, domain.clone(), input.clone()).await
 			}
 			.await;
-			access.finish(result).await?
+			access.finish(result).await
+		};
+		let pending = match recorded {
+			Err(error) if replaces => return refused_after_replacement(error),
+			recorded => recorded?,
 		};
 		let mut refused = false;
 		let mut rounds = OutsideRounds::default();
@@ -3851,14 +3915,7 @@ impl WorkerAuthority {
 			}
 		}
 		let (pod, working_directory) = match accepted {
-			// The running preview is already stopped, so this cannot say that nothing ran.
-			Err(Error::ToolRefused(refusal)) if replaces => {
-				return Ok(json!({
-					"status": "refused",
-					PART_COMMITTED: true,
-					"refusal": refusal,
-				}));
-			}
+			Err(error) if replaces => return refused_after_replacement(error),
 			accepted => accepted?,
 		};
 		let dispatched = match aidash_application::capabilities::pod::previews::start(

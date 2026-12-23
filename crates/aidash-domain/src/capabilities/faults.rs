@@ -1369,6 +1369,12 @@ pub enum PodEnd {
 	WriteDiskFull {
 		words: String,
 	},
+	/// A Live preview start whose preview is not serving: the Web server never accepted
+	/// connections, or the preview was stopped while it started.
+	PreviewNotServing {
+		stop_reason: String,
+		startup_log: String,
+	},
 	/// The call ran, and then its result could not be recorded or disclosed.
 	ResultWithheld {
 		words: String,
@@ -1538,6 +1544,22 @@ impl PodEnd {
 				MaySucceed,
 			)
 			.quoting(QuoteAuthor::Service, words),
+			Self::PreviewNotServing {
+				stop_reason,
+				startup_log,
+			} => Row::new(
+				Conflict,
+				format!("PREVIEW_NOT_SERVING: {stop_reason}"),
+				agent_code!("preview_not_serving"),
+				statement!(
+					"The Live preview is not serving. Its command may have run. The stop reason and the end of its startup log are quoted."
+				),
+				MaySucceed,
+			)
+			.quoting(
+				QuoteAuthor::Service,
+				&format!("stop_reason: {stop_reason}\n{startup_log}"),
+			),
 			Self::ResultWithheld { words } => Row::new(
 				Conflict,
 				words.clone(),
@@ -1569,7 +1591,8 @@ impl PodEnd {
 			| Self::BrowserError { .. }
 			| Self::BrowserReportedError
 			| Self::PatchDiskFull { .. }
-			| Self::WriteDiskFull { .. } => EndStatus::Failed,
+			| Self::WriteDiskFull { .. }
+			| Self::PreviewNotServing { .. } => EndStatus::Failed,
 			Self::VolumeChangedAfterPatch
 			| Self::PatchClaimChanged
 			| Self::PatchPartlyApplied
