@@ -508,16 +508,9 @@ fn entry_vec(resource: LockResource, keys: Vec<LockKey>, mode: LockMode) -> Vec<
 		.collect()
 }
 
-/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker.
-/// The SQL gateway functions in 0285_gateway_row_locks.sql take blocking row locks.
-pub(crate) async fn gateway_found(
-	tx: &mut dyn TransactionExecutor,
-	lock: GatewayLock,
-) -> Result<bool> {
-	found(tx, lock, true).await
-}
-
-/// [`gateway_found`] for a row its caller may have found late.
+/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker,
+/// for a row its caller may have found late. The SQL gateway functions in
+/// 0285_gateway_row_locks.sql take blocking row locks.
 pub(crate) async fn gateway_found_late(
 	tx: &mut dyn TransactionExecutor,
 	lock: GatewayLock,

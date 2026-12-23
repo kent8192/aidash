@@ -8,11 +8,7 @@ use crate::authorization::{
 	identity::{Actor, HttpSession, SubjectIdentity},
 };
 use crate::{Error, Result, store::Store};
-use aidash_application::{
-	OutsideTx,
-	outside_tx::Within,
-	tenancy::{DeploymentScopeReason, TenancyScope},
-};
+use aidash_application::{OutsideTx, outside_tx::Within, tenancy::TenancyScope};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::marker::PhantomData;

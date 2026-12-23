@@ -1,17 +1,16 @@
-//! Tenant-controlled reach of built-in cross-Run memory.
+//! Who may read a bank, and the Duty whose memory crosses its Threads.
 mod requester;
 use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::Bank;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 pub(crate) use requester::may_read;
 use uuid::Uuid;
 
 /// The Duty that owns the requesting Run's Task, if any. A Duty's facts cross
-/// every Thread of that Duty even where the Tenant keeps memory per Thread.
+/// every Thread of that Duty.
 pub(crate) async fn run_duty(
 	lease: &mut super::access::Lease<'_>,
 	run: &aidash_domain::RunMetadata,

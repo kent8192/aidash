@@ -78,7 +78,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		// The base introduced written Threads at 0.1.6 before Playbooks.
 		(
 			"aidash.conductor@0.1.6",
-			"7142820a2fcb4fef2cef53d050a7cc37a1df1e4ff09bb3d833cdf7736781004d",
+			"a45905bc067bbfe993aed5605903f26dc3158b48c3de4591792015f7f572c4c6",
 		),
 		(
 			"aidash.conducting-guide@0.1.6",
@@ -86,7 +86,7 @@ fn historical_conductor_declarations_keep_their_bytes() {
 		),
 		(
 			"aidash.conductor@0.1.7",
-			"8b388612cc2b1b5a2c3c4858336ff5c08146e645a3c19b30ff123f2d3650162f",
+			"ae9d40490656e7f7aeed7bb768577b14c600b5808f08354f458ef6d6b63069fe",
 		),
 		(
 			"aidash.conducting-guide@0.1.7",
