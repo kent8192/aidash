@@ -4977,7 +4977,9 @@ mod tests {
 		let resource = reader.thread(thread).await.unwrap();
 		assert!(matches!(
 			reader.require(&resource, "thread.events").await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied
+			))
 		));
 		// Abandon the proof before its normal finish_borrow boundary.
 		drop(reader);

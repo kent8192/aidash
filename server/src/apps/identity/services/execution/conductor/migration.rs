@@ -91,7 +91,9 @@ pub(super) fn preview(
 				.ok_or_else(|| Error::ToolRefused(MigrationRefusal::WithoutTopology.refused()))?;
 			let mut work = current.runtime.work.clone();
 			let plan = parse(input)?
-				.ok_or(Error::Forbidden)?
+				.ok_or_else(|| {
+					Error::Internal("a migration that is present parsed as absent".into())
+				})?
 				.resolve(&pieces)
 				.map_err(|words| {
 					Error::ToolRefused(
@@ -185,11 +187,12 @@ impl Handoff {
 		let mut routes: BTreeMap<String, BTreeSet<Uuid>> = BTreeMap::new();
 		for mapping in &record.plan.mappings {
 			for destination in &mapping.destinations {
-				let target = runtime
-					.members
-					.get(&destination.holder)
-					.ok_or(Error::Forbidden)?;
-				let receiver = target.run.ok_or(Error::Forbidden)?;
+				let target = runtime.members.get(&destination.holder).ok_or_else(|| {
+					Error::Internal("a migration destination is not a team member".into())
+				})?;
+				let receiver = target.run.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 				let task = goals::task(&mut **access.tx, target.task, false).await?;
 				let chain = recipient_subjects(access, receiver).await?;
 				check_handoff_visibility(
@@ -205,7 +208,9 @@ impl Handoff {
 					if !mapping.sources.contains(&source.id) {
 						continue;
 					}
-					let old = self.sources.get(&source.holder).ok_or(Error::Forbidden)?;
+					let old = self.sources.get(&source.holder).ok_or_else(|| {
+						Error::Internal("a migration source has no recorded Run".into())
+					})?;
 					if old.id != receiver {
 						check_handoff_visibility(
 							access,

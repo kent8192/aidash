@@ -1410,7 +1410,7 @@ async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: 
 			&scope,
 			old.id,
 			old.delivery,
-			&Error::Forbidden,
+			&Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
 			false,
 		)
 		.await
@@ -2291,7 +2291,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(agent_err, Error::Forbidden), "{agent_err:?}");
+	assert!(agent_err.is_forbidden(), "{agent_err:?}");
 
 	// Untrusted/mismatched durable request_digest is refused.
 	let bad_digest_err = run_recovery_cli(

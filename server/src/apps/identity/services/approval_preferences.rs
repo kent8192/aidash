@@ -691,7 +691,9 @@ impl ApprovalPreferences {
 		identifier(&tenant)?;
 		self.with_session(outside, actor, origin, async |access| {
 			if access.identity.tenant != tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let node = access_node(access, node.as_ref()).await?;
 			view_decider(&mut *access.tx, &tenant, &node).await
@@ -708,7 +710,9 @@ impl ApprovalPreferences {
 		work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
 	) -> Result<T> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		super::configurator::mapping(&identity, origin.as_ref())?;
 		identity.check_binding(&self.runtime.store.pool).await?;

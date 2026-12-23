@@ -203,7 +203,9 @@ impl Scope for NativeScope<'_> {
 	}
 	async fn save_client(&mut self, row: &OAuthClient, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut value = serde_json::to_value(row)?;
 		// The application does not see who holds the client. Keep it.
@@ -308,7 +310,9 @@ impl Scope for NativeScope<'_> {
 	}
 	async fn save_ceiling(&mut self, row: &ScopeCeiling, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let record: CeilingRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
@@ -347,14 +351,19 @@ impl Scope for NativeScope<'_> {
 	) -> Result<()> {
 		use crate::apps::execution::models::HumanRequest;
 		let tx = &mut *self.tx;
-		let row = HumanRequest::read_in(tx, request, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let row =
+			HumanRequest::read_in(tx, request, false)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 		let row = HumanRequest::lock_setting(tx, request, row.run_id).await?;
 		let form: aidash_domain::setting_requests::Form = serde_json::from_str(&row.prompt)?;
 		if !matches!(form,aidash_domain::setting_requests::Form::Secret{oauth_client:Some(id),..} if id==client)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		HumanRequest::record_answer(
 			tx,

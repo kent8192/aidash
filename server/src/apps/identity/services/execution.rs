@@ -263,7 +263,9 @@ pub(crate) async fn required_access_for_run(
 ) -> Result<Access> {
 	access_for_run(store, run, durable_audit)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))
 }
 
 /// [`access_for_run`] for a pass that writes the Card `root` next. The Card's
@@ -1156,7 +1158,9 @@ impl WorkerAuthority {
 			.context
 			.binding_snapshot
 			.as_ref()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		// capability_search/describe/load reconstruct specifications from the pin.
 		// Apply current Tenant switches even when the alias was already loaded.
 		let disabled = {
@@ -1230,7 +1234,9 @@ impl WorkerAuthority {
 				.scoped_boxed(outside, store, run.thread_id, move |lease, _| {
 					Box::pin(async move {
 						crate::apps::workspaces::repositories::team_search::search(
-							lease.access().ok_or(Error::Forbidden)?,
+							lease.access().ok_or_else(|| {
+								Error::Internal("the saved lease holds no authority".into())
+							})?,
 							run,
 							input,
 						)
@@ -1298,7 +1304,9 @@ impl WorkerAuthority {
 					if let Some(reference) = &reference {
 						aidash_application::generation::embedding::require_reference_policy(
 							&mut crate::bootstrap::generation_embedding_authority_scope(
-								lease.access().ok_or(Error::Forbidden)?,
+								lease.access().ok_or_else(|| {
+									Error::Internal("the saved lease holds no authority".into())
+								})?,
 							),
 							store.deployment.as_str(),
 							reference,
@@ -1390,7 +1398,7 @@ impl WorkerAuthority {
 						};
 						let prepared =
 							crate::apps::registry::services::knowledge::prepare_reference_image_context(
-								lease.access().ok_or(Error::Forbidden)?,
+								lease.access().ok_or_else(|| Error::Internal("the saved lease holds no authority".into()))?,
 								store,
 								run,
 								embedded,
@@ -1412,7 +1420,7 @@ impl WorkerAuthority {
 						Box::pin(async move {
 							let finished =
 								crate::apps::registry::services::knowledge::finish_reference_image_context(
-									lease.access().ok_or(Error::Forbidden)?,
+									lease.access().ok_or_else(|| Error::Internal("the saved lease holds no authority".into()))?,
 									store,
 									run,
 									config,
@@ -1425,7 +1433,7 @@ impl WorkerAuthority {
 								let current =
 									reference_query_image(store, lease, run, attachment, max_bytes)
 										.await?
-										.ok_or(Error::Forbidden)?;
+										.ok_or(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 								if current.media_type != content.media_type
 									|| current.bytes != content.bytes
 								{
@@ -1800,7 +1808,7 @@ impl WorkerAuthority {
 				let record = match &remote_attachment {
 					Some((record, _)) => {
 						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted));
 						}
 						record.clone()
 					}
@@ -1838,15 +1846,15 @@ impl WorkerAuthority {
 				).fetch_optional(&mut **access.tx).await?.is_some();
 				if exchange {
 					if pod.runtime.execution_fence().is_none_or(|fence| fence.task_id != run.task_id) {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged));
 					}
 				} else {
 					let space_id =
-						Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
+						Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Internal("a Pod names a Scratch Space that is not an identifier".into()))?;
 					let tenant = access.identity.tenant.clone();
 					let space = scratch::read(&mut **access.tx, &tenant, space_id)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 					let Some(readers) = scratch::copy_audience(access, &space).await? else {
 						return Ok(copy_would_disclose());
 					};
@@ -2159,7 +2167,9 @@ impl WorkerAuthority {
 		use futures_util::TryFutureExt as _;
 		use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 		if !run.is_local(store.deployment.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		let arguments: aidash_application::web_request::Input =
 			serde_json::from_value(input.clone()).map_err(|error| {
@@ -2197,7 +2207,9 @@ impl WorkerAuthority {
 				.context
 				.binding_snapshot
 				.as_ref()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			if web_request_effect(&arguments.method) != aidash_domain::tool::ToolEffect::ReadOnly {
 				let binding = snapshot.operation(WEB_REQUEST_OPERATION)?;
 				let node = access.catalog_node().await?;
@@ -2273,7 +2285,7 @@ impl WorkerAuthority {
 			{
 				bytes = bytes
 					.checked_add(chunk.len() as u64)
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| Error::Internal("the received byte count overflowed".into()))?;
 				if bytes - charged >= aidash_integrations::egress::BATCH_BYTES {
 					let previous = std::mem::replace(&mut charged, bytes);
 					post_web_traffic(store, &tenant, run.id, Direction::Received, previous, bytes)
@@ -2365,7 +2377,9 @@ impl WorkerAuthority {
 				|| ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
 					!= Some(target)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let mut report = findings_source(&mut access, run.thread_id, target).await?;
 			if let Some(findings) = findings {
@@ -2490,7 +2504,9 @@ impl WorkerAuthority {
 			if serde_json::to_value(files)? != observed["files"]
 				|| !access.run_reads_visible(run.id).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 			Ok(())
 		}
@@ -2510,7 +2526,9 @@ impl WorkerAuthority {
 		outside.assert_current_task("WorkerAuthority::external_agent");
 		use aidash_domain::external_agent::{POLL, TOOL};
 		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		// A Scratch material is snapshotted from the Task Pod, placed with this
 		// lease released (ADR 0255 §4).
@@ -2538,7 +2556,9 @@ impl WorkerAuthority {
 								|| operation.kind != TOOL
 								|| operation.principal != access.identity.subject
 							{
-								return Err(Error::Forbidden);
+								return Err(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::WrongScope,
+								));
 							}
 							return Ok((
 								Vec::new(),
@@ -2806,7 +2826,9 @@ impl WorkerAuthority {
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
 		use aidash_application::ports::execution::ExternalAgentSeatReturned as Returned;
 		if !run.context.is_external_agent_seat() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		let mut access = Access::under_lease(self.access.read().await.active_ref()?).await?;
 		let in_team = conductor::teams::in_team(&mut access, run).await;
@@ -2912,7 +2934,7 @@ impl WorkerAuthority {
 					&mut outer,
 					store,
 					run,
-					|| Error::Forbidden,
+					|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged),
 					external_agent_materials::scratch_files(outside, &pod, &roots),
 				)
 				.await?;
@@ -3033,9 +3055,16 @@ impl WorkerAuthority {
 				|| operation.kind != aidash_domain::external_agent::TOOL
 				|| operation.principal != access.identity.subject
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
-			let seat = run.context.external_agent_seat().ok_or(Error::Forbidden)?;
+			let seat = run
+				.context
+				.external_agent_seat()
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let profile = match operation.input.get("profile_key") {
 				Some(value) if !value.is_null() => serde_json::from_value(value.clone())?,
 				_ => aidash_domain::external_agent::AcpProfileKey::new(
@@ -3268,7 +3297,9 @@ impl WorkerAuthority {
 	) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 		Box::pin(async move {
 			if !run.is_local(store.deployment.as_str()) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::LocalRunOnly,
+				));
 			}
 			let mut outer = self.access.write().await;
 			let was_active = outer.is_active();
@@ -3299,7 +3330,11 @@ impl WorkerAuthority {
 							&mut outer,
 							store,
 							run,
-							|| Error::Forbidden,
+							|| {
+								Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::AuthorityChanged,
+								)
+							},
 							async { Ok(call.embed(outside).await.map_err(Error::from)) },
 						)
 						.await?;
@@ -3361,7 +3396,9 @@ impl WorkerAuthority {
 				if fresh.identity.subject != identity.subject
 					|| fresh.identity.tenant != identity.tenant
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				crate::apps::drives::tools::invoke(outside, store, fresh, run, name, input, key)
 					.await
@@ -3449,7 +3486,9 @@ impl WorkerAuthority {
 			outer.release().await?;
 			let (fresh, _) = super::peer::admission::worker_lease(remote, &run.metadata())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			outer.install(fresh);
 			return Ok(());
 		}
@@ -3477,7 +3516,9 @@ impl WorkerAuthority {
 				.context
 				.binding_snapshot
 				.as_deref()
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
 				.operation(tool)?;
 			catalog::entry(outer, &binding.identity.local(), "registry.read").await?;
 		}
@@ -3619,7 +3660,9 @@ impl WorkerAuthority {
 			|| refreshed.identity.subject != identity.subject
 			|| refreshed.subjects != subjects
 		{
-			return Err(authority_gone_after_effect(Error::Forbidden));
+			return Err(authority_gone_after_effect(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			)));
 		}
 		if refreshed.snapshot.revision != policy_revision {
 			return Err(policy_changed());
@@ -4354,7 +4397,11 @@ impl WorkerAuthority {
 			)
 			.await?
 			{
-				return access.finish(Err(Error::Forbidden)).await;
+				return access
+					.finish(Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					)))
+					.await;
 			}
 			access.lists = true;
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
@@ -4394,7 +4441,11 @@ impl WorkerAuthority {
 			)
 			.await?
 			{
-				return access.finish(Err(Error::Forbidden)).await;
+				return access
+					.finish(Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					)))
+					.await;
 			}
 			access.lists = true;
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
@@ -4563,7 +4614,9 @@ impl WorkerAuthority {
 		let creator =
 			aidash_domain::agent_subject(&node_address, &run.agent_id, &run.agent_version);
 		if lease.subjects.last() != Some(&creator) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let resource = lease.node_resource(&run.node).await?;
 		let evaluation = lease.evaluation(
@@ -4583,7 +4636,9 @@ impl WorkerAuthority {
 					Some(aidash_domain::identity::tenant_administration::SUBNODE_CREATE),
 				),
 			);
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		lease.set_node(run.node.clone());
 		let snapshot = run
@@ -4716,7 +4771,9 @@ impl WorkerAuthority {
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let subnode = record.domain(lease.tx.native_mut()).await?;
 		let is_creator = subnode.creator_run_id == run.id;
 		let is_member = subnode.thread_id == run.thread_id
@@ -4724,13 +4781,19 @@ impl WorkerAuthority {
 				member.agent_id == run.agent_id && member.agent_version == run.agent_version
 			});
 		if !is_creator && !is_member {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		if matches!(command, Command::Task { .. } | Command::Dissolve { .. }) && !is_creator {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		if matches!(command, Command::Message { .. }) && !is_member {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let creator = crate::apps::execution::models::RunInput::read_run(
 			&mut **lease.tx,
@@ -4749,7 +4812,12 @@ impl WorkerAuthority {
 		}
 		let candidate = match command {
 			Command::Add { agent, .. } => Some((agent, Some("subnode_add_member"))),
-			Command::Task { .. } => Some((subnode.leader.as_ref().ok_or(Error::Forbidden)?, None)),
+			Command::Task { .. } => Some((
+				subnode.leader.as_ref().ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?,
+				None,
+			)),
 			_ => None,
 		};
 		if let Some((candidate, tool)) = candidate {
@@ -4811,7 +4879,12 @@ impl WorkerAuthority {
 			candidate_authority,
 			message_limit,
 		};
-		let locked = scope.lock(subnode.id).await?.ok_or(Error::Forbidden)?;
+		let locked = scope
+			.lock(subnode.id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let creator = locked.creator_run_id == run.id;
 		let member = locked.thread_id == run.thread_id
 			&& locked.members.iter().any(|member| {
@@ -4821,7 +4894,9 @@ impl WorkerAuthority {
 			&& !creator
 			|| (matches!(command, Command::Message { .. }) && !member)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		let fingerprint = crate::registry::digest(&serde_json::to_value(command)?);
 		if let Some(previous) = SubnodeOperationReceipt::replay(
@@ -5067,7 +5142,9 @@ impl WorkerAuthority {
 		let mut slot = self.access.write().await;
 		let access = slot.active_mut()?;
 		if access.read_run != Some(run.id) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		conductor::teams::node_input_admission(access, run).await
 	}
@@ -5180,11 +5257,9 @@ impl WorkerAuthority {
 		call: &ToolCall,
 		contract: &aidash_domain::tool::ToolContract,
 	) -> aidash_application::Result<()> {
-		let snapshot = run
-			.context
-			.binding_snapshot
-			.as_deref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let snapshot = run.context.binding_snapshot.as_deref().ok_or(
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+		)?;
 		let agent = AgentConfig::from_snapshot(snapshot)?;
 		aidash_application::authorization::tools::authorize(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, run),
@@ -5206,7 +5281,9 @@ impl WorkerAuthority {
 	) -> Result<Delegation> {
 		let mut slot = self.access.write().await;
 		if !run.is_local(f.config.deployment.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			));
 		}
 		// A missing task and one the Run may not see read the same, as for a local delegation.
 		let not_visible =
@@ -5381,7 +5458,9 @@ struct SnapshotAuthority {
 impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority {
 	async fn refresh(&self, run: &Run) -> aidash_application::Result<()> {
 		if run.id != self.run.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 
 		aidash_application::authorization::tools::refresh(
@@ -5397,12 +5476,16 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		binding: &aidash_domain::registry::bindings::ResolvedBinding,
 	) -> aidash_application::Result<()> {
 		if run.id != self.run.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut slot = self.access.write().await;
 		let access = slot.active_mut()?;
 		if binding.identity.registry_deployment != access.node_id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let current = catalog::entry(access, &binding.identity.local(), "registry.read").await?;
 		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
@@ -5426,12 +5509,16 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		binding: &aidash_domain::registry::bindings::ResolvedBinding,
 	) -> aidash_application::Result<()> {
 		if run.id != self.run.id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut slot = self.access.write().await;
 		let access = slot.active_mut()?;
 		if binding.identity.registry_deployment != access.node_id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
 			catalog::metadata(access, &binding.identity.local()).await?,
@@ -5455,7 +5542,9 @@ impl Guard {
 			) => Ok(agent),
 			aidash_application::authorization::execution::guard::AuthorizedRunTarget::External(
 				_,
-			) => Err(Error::Forbidden),
+			) => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 		}
 	}
 
@@ -5564,7 +5653,9 @@ impl Guard {
 				if !was_active {
 					outer.release().await?;
 				}
-				return Err(refused.map_or_else(Error::from, |_| Error::Forbidden));
+				return Err(refused.map_or_else(Error::from, |_| {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
+				}));
 			}
 		};
 		outer.release().await?;
@@ -5667,7 +5758,9 @@ impl Guard {
 		.await?;
 		if self.remote.is_none() {
 			let mut slot = self.access.write().await;
-			let access = slot.take().await.ok_or(Error::Forbidden)?;
+			let access = slot.take().await.ok_or_else(|| {
+				Error::Internal("the worker authority slot is already empty".into())
+			})?;
 			let access = Self::require_node_inputs(f, access, &self.run.metadata(), parent).await?;
 			slot.install(access);
 		}
@@ -5686,11 +5779,15 @@ impl Guard {
 					super::peer::parent::require(f, access, admission, prepared).await
 				}
 				Ok(None) => Ok(access),
-				Err(error) => Err(access
-					.reject_worker(error)
-					.await
-					.err()
-					.unwrap_or(Error::Forbidden)),
+				Err(error) => {
+					Err(access
+						.reject_worker(error)
+						.await
+						.err()
+						.unwrap_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::AuthorityChanged,
+						)))
+				}
 			}
 		})
 	}
@@ -5996,7 +6093,9 @@ impl Guard {
 			let home = crate::federation::Home::new(remote.clone(), self.run.clone());
 			let request = home.human_request_by_id(id).await?;
 			if request.run_id != self.run.id || request.thread_id != self.run.thread_id {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			return Ok(());
 		}

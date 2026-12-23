@@ -45,7 +45,9 @@ pub(crate) async fn thread_search(
 	let limit = input["limit"].as_u64().map(|value| value as usize);
 	let max_tokens = input["max_tokens"].as_u64().map(|value| value as usize);
 	let mut result = if enabled {
-		let spec = spec.as_ref().ok_or(Error::Forbidden)?;
+		let spec = spec
+			.as_ref()
+			.ok_or_else(|| Error::Internal("enabled memory has no index specification".into()))?;
 		let search = crate::apps::knowledge::serializers::contracts::Search {
 			query: input["query"].as_str().unwrap_or_default().to_owned(),
 

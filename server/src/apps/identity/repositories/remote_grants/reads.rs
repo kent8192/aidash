@@ -225,7 +225,9 @@ impl SourceReadScope for Scope<'_> {
 		self.access
 			.dependency_frontier
 			.as_mut()
-			.ok_or(NativeError::Forbidden)?
+			.ok_or_else(|| {
+				NativeError::Internal("the producer access has no dependency frontier".into())
+			})?
 			.push(Reference::Admission {
 				node_id: node.into(),
 				home_node,

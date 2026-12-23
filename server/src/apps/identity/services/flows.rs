@@ -264,7 +264,9 @@ impl TenantAdministrations {
 				allowed = access.decide(&resource, NODE_ADMINISTER).await?;
 			}
 			if !allowed {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			Ok(())
 		})

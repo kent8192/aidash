@@ -927,9 +927,13 @@ async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_me
 	changed["data"] = json!(STANDARD.encode(vec![0; bytes.len()]));
 	let (status, body) = send("chunks", changed).await;
 	assert_eq!(status, 409, "{body}");
-	let (status, replayed) = send("chunks", chunk).await;
+	let (status, replayed) = send("chunks", chunk.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, first);
+	let mut unsupported = chunk.clone();
+	unsupported["tool"] = json!("web_search");
+	let (status, body) = send("chunks", unsupported).await;
+	assert_eq!(status, 400, "{body}");
 	let (status, stored) = send("commit", open.clone()).await;
 	assert_eq!(status, 200, "{stored}");
 	assert_eq!(stored["state"], "committed");

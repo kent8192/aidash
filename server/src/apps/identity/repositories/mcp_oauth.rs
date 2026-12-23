@@ -408,7 +408,9 @@ pub(crate) async fn consent(
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let allow = match input.decision.as_str() {
 		"allow" => true,
@@ -1065,7 +1067,9 @@ pub(crate) async fn revoke_client(f: &Federation, headers: &HeaderMap, id: Uuid)
 	let config = required_config(f)?;
 	let session = oidc::browser_session_from_headers(f, headers).await?;
 	if !oidc::csrf_allowed(config, headers, &session, &http::Method::DELETE) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let query = Query::update()
 		.table(table("dashboard_sessions"))

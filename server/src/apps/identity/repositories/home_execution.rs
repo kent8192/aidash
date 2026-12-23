@@ -50,7 +50,9 @@ impl Repository {
 	/// The Node a Thread of the acting subject's Tenant belongs to.
 	async fn thread_node(&self, thread: Uuid) -> NativeResult<aidash_domain::nodes::NodeName> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(NativeError::Forbidden);
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let name: String = self
 			.runtime
@@ -166,11 +168,13 @@ impl HomeScope for Scope {
 		grant: Uuid,
 		admission: Uuid,
 	) -> Result<Vec<aidash_domain::HumanRequest>> {
-		let binding = binding(&mut self.access, grant)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = binding(&mut self.access, grant).await?.ok_or(
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		)?;
 		if binding.admission_id != admission {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let task = self.access.task_read(binding.task_id).await?;
 		let routed = super::remote_commands::humans::asking_run(&mut **self.access.tx, task.id)
@@ -183,7 +187,9 @@ impl HomeScope for Scope {
 			super::remote_commands::humans::read(&mut **self.access.tx, grant, false).await?
 		{
 			if request.run_id != admission || request.thread_id != task.thread_id {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			if routed && (request.kind != "APPROVAL_REQUIRED" || !requester) {
 				continue;
@@ -216,13 +222,12 @@ impl HomeScope for Scope {
 		response: Value,
 	) -> Result<aidash_domain::HumanRequest> {
 		let requests = self.human_requests(grant, admission).await?;
-		let request = requests
-			.into_iter()
-			.find(|r| r.id == id)
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let bound = binding(&mut self.access, grant)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let request = requests.into_iter().find(|r| r.id == id).ok_or(
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		)?;
+		let bound = binding(&mut self.access, grant).await?.ok_or(
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+		)?;
 		let task = self.access.task_read(bound.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
 		self.access
@@ -794,7 +799,10 @@ impl HomeRepository for Repository {
 	}
 	async fn begin(&self) -> Result<Scope> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(NativeError::Forbidden.into());
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)
+			.into());
 		};
 		let access = if let Some(run) = &self.worker {
 			crate::apps::identity::services::execution::required_access_for_run(
@@ -810,7 +818,9 @@ impl HomeRepository for Repository {
 				// starts at the person this access authenticates.
 				if chain.len() < 2 || chain.first() != Some(&identity.subject) {
 					return access
-						.finish::<Scope>(Err(NativeError::Forbidden))
+						.finish::<Scope>(Err(NativeError::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::WrongScope,
+						)))
 						.await
 						.map_err(Into::into);
 				}
@@ -846,7 +856,10 @@ impl HomeRepository for Repository {
 		// Home calls as the Node the Thread belongs to, for the Tenant of the
 		// subject that acts.
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(NativeError::Forbidden.into());
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)
+			.into());
 		};
 		crate::authorization::peer::authority_request_keeping_not_found(
 			&self.runtime,
@@ -867,7 +880,10 @@ impl HomeRepository for Repository {
 				.await;
 		}
 		let Some(actor) = self.actor.clone() else {
-			return Err(NativeError::Forbidden.into());
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)
+			.into());
 		};
 		crate::authorization::remote::RemoteGrants {
 			runtime: self.runtime.clone(),
@@ -1032,7 +1048,9 @@ async fn cancel_grant(
 		.await?;
 	let Some(bound) = bound else { return Ok(true) };
 	if bound.task_id != grant.task_id {
-		return Err(NativeError::Forbidden);
+		return Err(NativeError::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let response: aidash_domain::federation::execution::admission::Activation =
 		crate::authorization::peer::authority_request(
@@ -1054,7 +1072,9 @@ async fn cancel_grant(
 		|| response.admission_id != bound.admission_id
 		|| response.run_id != bound.admission_id
 	{
-		return Err(NativeError::Forbidden);
+		return Err(NativeError::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	use aidash_domain::federation::execution::admission::{
 		RemoteExecutionControlState, RemoteExecutionPhase,

@@ -351,7 +351,9 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 				&invalid
 			)
 			.await,
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
 		));
 		rejected.rollback().await.unwrap();
 	}
@@ -369,7 +371,9 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 				&[("task".into(), parent)]
 			)
 			.await,
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
 		));
 	}
 	broad.rollback().await.unwrap();

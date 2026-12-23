@@ -265,5 +265,5 @@ async fn memory_lookup_refuses_revoked_explicit_revision_and_live_disable(
 		ere,
 	)
 	.await;
-	assert!(matches!(data, Err(Error::Forbidden)));
+	assert!(data.is_err_and(|error| error.is_forbidden()));
 }

@@ -237,7 +237,9 @@ impl Scope for NativeScope<'_> {
 	}
 	async fn save(&mut self, value: &ProviderCredential, event: &str, actor: &str) -> Result<()> {
 		if value.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		self.changed = true;
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
@@ -741,7 +743,9 @@ pub(crate) async fn pinned_credential_id(
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop();
 	match pin {
-		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden),
+		Some(pin) if pin.tenant != tenant => Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 		Some(pin) => Ok(Some(pin.provider_credential_id)),
 		None => Ok(None),
 	}
@@ -782,7 +786,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<String> {
 		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		super::data_protection::current(outside, &self.store, context)
 			.await?
@@ -816,7 +822,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<aidash_application::provider_access::Access> {
 		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self
@@ -870,7 +878,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	) -> Result<()> {
 		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self
@@ -1113,7 +1123,9 @@ pub(crate) async fn admit_thread_with_preloaded(
 			&& let Some(provider) = spec.embedding.provider_credential
 		{
 			if index.tenant != tenant {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			aidash_domain::provider_credentials::validate_source(
 				&spec.embedding.endpoint,

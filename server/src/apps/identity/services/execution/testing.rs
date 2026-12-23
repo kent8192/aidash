@@ -199,7 +199,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
@@ -265,7 +267,9 @@ impl super::StepAuthority {
 				| "report_invalid_input"
 				| "request_reply"
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		{
 			let mut slot = self.0.access.write().await;
@@ -690,8 +694,16 @@ pub async fn replace_projected_topology(
 				.scoped_with(outside, &scope, async |tx| {
 					let mut saved = conductor::journal::read(&mut **tx, thread)
 						.await?
-						.ok_or(Error::Forbidden)?;
-					let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
+					let mut applied = saved.state.topology.clone().ok_or_else(|| {
+						Error::Internal(
+							"the queue journal the test helper stages is missing".into(),
+						)
+					})?;
 					applied.document = document;
 					applied.links = links;
 					let key = format!("graph-revision-{}", saved.revision + 1);
@@ -728,7 +740,11 @@ pub async fn stage_queue_correction(
 				.scoped_with(outside, &scope, async |tx| {
 					let mut saved = conductor::journal::read(&mut **tx, thread)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
 					journal_item_phase(
 						&f.store,
 						&mut **tx,
@@ -743,7 +759,11 @@ pub async fn stage_queue_correction(
 						.runtime
 						.queues
 						.get_mut(queue)
-						.ok_or(Error::Forbidden)?
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?
 						.update_progress(item, |progress| {
 							for name in &progress.entries {
 								progress.pending_notices.push(PendingItemNotice {
@@ -755,7 +775,11 @@ pub async fn stage_queue_correction(
 								});
 							}
 						})
-						.ok_or(Error::Forbidden)?;
+						.ok_or_else(|| {
+							Error::Internal(
+								"the queue journal the test helper stages is missing".into(),
+							)
+						})?;
 					saved.persist_in(&mut **tx, thread).await
 				})
 				.await
@@ -780,7 +804,9 @@ pub async fn recheck_admitting_run(
 		&parent_run.metadata(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
 	// The scope ends with an error, so a refusal rolls back as it does in `require`.
@@ -794,7 +820,9 @@ pub async fn recheck_admitting_run(
 					parent::check_in(f, owner, parent_run.id, Some(prepared)).await
 				{
 					failure = Some(refused);
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				if owner.subjects != subjects
 					|| owner.context != context

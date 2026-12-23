@@ -94,7 +94,9 @@ async fn create(
 		.disabled_at
 		.is_some()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	use reinhardt::query::ExprTrait;
 	let created =
@@ -114,7 +116,9 @@ async fn create(
 	.await?
 	.ok_or(Error::Unauthorized)?;
 	if account.disabled_at.is_some() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	}
 	let now = database_time(tx).await?;
 	match link {

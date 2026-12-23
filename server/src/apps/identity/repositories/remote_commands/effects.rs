@@ -35,7 +35,9 @@ impl Scope<'_> {
 			request.kind.as_str(),
 			"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION"
 		) {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Invalid(
+				"this kind of human request cannot be sent to another Node".into(),
+			));
 		}
 		let sender =
 			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
@@ -88,7 +90,9 @@ impl Scope<'_> {
 		)
 		.await?;
 		if id.is_none() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		super::humans::close_for_run(&mut **self.access.tx, grant, admission).await
 	}
@@ -102,7 +106,10 @@ impl RemoteCommandEffects for Scope<'_> {
 		list: bool,
 	) -> Result<()> {
 		let (entry, action) = super::connections::authorization(
-			self.bindings.ok_or(aidash_application::Error::Forbidden)?,
+			self.bindings
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?,
 			call,
 			list,
 		)?;
@@ -129,7 +136,10 @@ impl RemoteCommandEffects for Scope<'_> {
 		list: bool,
 	) -> Result<Value> {
 		super::connections::unowned(
-			self.bindings.ok_or(aidash_application::Error::Forbidden)?,
+			self.bindings
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?,
 			call,
 			list,
 		)
@@ -241,10 +251,17 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					call,
 					list,
 				} => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self
+						.access
+						.read_grant
+						.ok_or(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?;
 					let value = super::connections::execute(
 						store,
-						self.bindings.ok_or(crate::Error::Forbidden)?,
+						self.bindings.ok_or(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?,
 						grant,
 						admission,
 						person,
@@ -255,7 +272,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(value, None)
 				}
 				Effect::HumanRequest { kind, prompt } => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self
+						.access
+						.read_grant
+						.ok_or(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?;
 					let request = super::humans::create(
 						&mut **self.access.tx,
 						grant,
@@ -339,7 +361,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						next,
 						aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
 					) {
-						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+						let grant =
+							self.access
+								.read_grant
+								.ok_or(crate::Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::NotGranted,
+								))?;
 						self.close_run_questions(task.id, grant, admission).await?;
 					}
 					let mut value = if let Some(seq) = through {
@@ -442,7 +469,12 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					abandon,
 					settlement,
 				} => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self
+						.access
+						.read_grant
+						.ok_or(crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))?;
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
 						.complete_remote_in(
@@ -688,10 +720,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		let request = requests
 			.into_iter()
 			.find(|r| r.id == id && r.run_id == admission)
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let binding = crate::authorization::remote::execution::binding(self.access, grant)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let task = self.access.task_read(binding.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
 		self.access
@@ -810,17 +846,27 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		operation: &str,
 		mut input: Value,
 	) -> Result<Value> {
-		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let pin = self
+			.bindings
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		let binding = pin.operation(operation)?;
 		let agent = pin
 			.definitions
 			.iter()
 			.find(|entry| entry.identity == pin.agent)
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or_else(|| {
+				aidash_application::Error::Internal(
+					"the pinned bindings lack their own Agent definition".into(),
+				)
+			})?;
 		let config: aidash_domain::registry::bindings::AgentBindings =
 			serde_json::from_value(agent.definition.config.clone())?;
 		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 		binding.narrow.apply(&mut input)?;
 		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;

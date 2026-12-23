@@ -440,7 +440,9 @@ impl Scope for NativeScope {
 	}
 	async fn save(&mut self, row: &OAuthConnection) -> Result<()> {
 		if row.tenant != self.owner.tenant || row.subject != self.owner.subject {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		self.changed = true;
 		let exists = self.list().await?.iter().any(|r| r.id == row.id);
@@ -482,13 +484,17 @@ impl Scope for NativeScope {
 			.await
 			.map_err(crate::Error::from)?;
 		if result.rows_affected != 1 {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		if !self.list().await?.iter().any(|r| r.id == id) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Record::objects()
 			.delete_with_executor(self.tx.as_mut(), id)
@@ -670,7 +676,9 @@ pub async fn answer_pending(
 		let run_id: Uuid = serde_json::from_value(value["run_id"].clone())?;
 		let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), run_id, None)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| {
+				Error::Internal("the run of a pending connection request is missing".into())
+			})?;
 		let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
 		let response = serde_json::json!({"connected":!expired});
 		let (sql, values) = Query::update()
@@ -693,7 +701,9 @@ pub async fn answer_pending(
 			.iter()
 			.find(|grant| grant.run_id == run_id)
 			.map(|grant| grant.thread_id)
-			.ok_or(Error::Forbidden)?;
+			.ok_or_else(|| {
+				Error::Internal("a pending connection request's run has no execution grant".into())
+			})?;
 		crate::apps::execution::models::event_records::append_run(
 			tx.as_mut(),
 			run_id,

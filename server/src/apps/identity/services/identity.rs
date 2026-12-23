@@ -78,14 +78,30 @@ pub(crate) async fn require_live_subject(
 /// Validate the delegation chain before checking each Node's current state.
 pub(crate) fn subject_nodes<'a>(snapshot: &'a Snapshot, subject: &str) -> Result<Vec<&'a str>> {
 	if !enabled(snapshot, subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let mut nodes = Vec::new();
 	let mut current = Some(subject);
 	while let Some(id) = current {
-		let subject = snapshot.bundle.subjects.get(id).ok_or(Error::Forbidden)?;
+		let subject = snapshot
+			.bundle
+			.subjects
+			.get(id)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			))?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User {
-			nodes.push(subject.node.as_ref().ok_or(Error::Forbidden)?.as_str());
+			nodes.push(
+				subject
+					.node
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))?
+					.as_str(),
+			);
 		}
 		current = subject.delegated_by.as_deref();
 	}
@@ -254,7 +270,9 @@ impl Actor {
 	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
 		match self {
 			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			)),
 		}
 	}
 }
@@ -288,7 +306,9 @@ impl SubjectIdentity {
 			if persist {
 				Self::retire_binding(pool, id).await?;
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -422,7 +442,9 @@ impl SubjectIdentity {
 		if owners.iter().any(|owner| *owner != node)
 			|| (!owners.is_empty() && self.http_session.is_some())
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let local_bearer = !owners.is_empty();
 		if read && local_bearer {
@@ -667,7 +689,9 @@ pub(crate) fn validate_dashboard_status(validity: Option<IdentityValidity>) -> R
 	use aidash_domain::identity::authority::DashboardStatusFailure;
 	aidash_domain::identity::authority::dashboard_status(validity, Utc::now(), reports_status)
 		.map_err(|reason| match reason {
-			DashboardStatusFailure::Forbidden => Error::Forbidden,
+			DashboardStatusFailure::Forbidden => {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ActorNotAllowed)
+			}
 			DashboardStatusFailure::Unavailable => Error::IdentityStatusUnavailable,
 		})
 }
@@ -687,7 +711,9 @@ pub(crate) fn validate_local_status(
 	if policy.is_some_and(|policy| policy.authority.is_some()) {
 		return match validity {
 			Some((_, _, None)) => Ok(()),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			)),
 		};
 	}
 	validate_dashboard_status(validity)
@@ -726,6 +752,8 @@ pub(crate) fn require_dashboard_mapping(
 	match policy {
 		Some(policy) => policy.require_mapping(issuer, tenant).map_err(Into::into),
 		None if admits_identity(None, issuer) => Ok(()),
-		None => Err(Error::Forbidden),
+		None => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
