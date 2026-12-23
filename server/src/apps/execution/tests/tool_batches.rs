@@ -2147,6 +2147,325 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	b.close().await;
 }
 
+/// Names as `gpt-6-luna` returned them in #2143: the entity's own name again,
+/// spelling variants of it, a blank and one real alias.
+fn unnormalized_entities() -> Value {
+	json!([{
+		"name":" Kestrel","category":"device",
+		"aliases":["Kestrel","KESTREL ","","Common  Kestrel","common kestrel"]
+	}])
+}
+
+/// A Run that read the Batching file and a message posted after it, both
+/// waiting for Memory Extraction.
+struct Unlearned {
+	thread: Uuid,
+	run: Run,
+	read_seq: i64,
+	message: Uuid,
+}
+
+const RUN_FACT: &str = "The calibration threshold for Kestrel is 37 millivolts.";
+const MESSAGE_FACT: &str = "The inspection interval for Kestrel is eleven months.";
+
+impl Unlearned {
+	async fn new(b: &Batching) -> Self {
+		let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+		b.enable_hosted_memory(task.thread_id).await;
+		let run = b.delegate(b.task).await;
+		let (read_seq, _) = read_and_close(b, run.id).await;
+		let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let message = post_memory_source(b, &b.token, task.thread_id, MESSAGE_FACT).await;
+		Self {
+			thread: task.thread_id,
+			run,
+			read_seq,
+			message,
+		}
+	}
+
+	/// Script the answers to both extractions, each with one fact about
+	/// `entities` and optionally one whose time range is inverted. `hold`
+	/// keeps the answer of one extraction back until the gate is released.
+	fn script(&self, b: &Batching, inverted: bool, hold: Option<Extraction>) {
+		let facts = |text: &str, evidence: Value| {
+			let mut facts = vec![json!({
+				"text":text,"kind":"world","learning":"fact","occurred":null,
+				"entities":unnormalized_entities(),"evidence":[evidence]
+			})];
+			if inverted {
+				let mut fact = facts[0].clone();
+				fact["text"] = json!("Kestrel was inspected backwards.");
+				fact["occurred"] =
+					json!({"start":"2026-01-02T00:00:00Z","end":"2026-01-01T00:00:00Z"});
+				facts.push(fact);
+			}
+			facts
+		};
+		let citation = json!({"from_seq":self.read_seq,"through_seq":self.read_seq});
+		for (extraction, answer, conditions) in [
+			(
+				Some(Extraction::Closing),
+				json!({"facts":facts(RUN_FACT, citation),"more":false}),
+				json!(["eligible_tool_results"]),
+			),
+			(
+				Some(Extraction::VersionedSource),
+				json!({"facts":facts(MESSAGE_FACT, json!(0)),"causal":[]}),
+				json!(["versioned_source mode", MESSAGE_FACT]),
+			),
+			// The Run's Completion Message holds nothing to learn.
+			(
+				None,
+				json!({"facts":[],"causal":[]}),
+				json!(["versioned_source mode", self.run.task_id]),
+			),
+		] {
+			let mut response = json!({
+				"role":"assistant",
+				"content":answer.to_string(),
+				"when_request_contains":conditions
+			});
+			if hold.is_some() && hold == extraction {
+				response["hold"] = json!(true);
+			}
+			b.responses.lock().unwrap().push_back(response);
+		}
+	}
+
+	/// The id, state and dropped fact count of an extraction's job.
+	async fn job(&self, pool: &sqlx::PgPool, extraction: Extraction) -> (Uuid, String, i32) {
+		let source = match extraction {
+			Extraction::Closing => self.run.id,
+			Extraction::VersionedSource => self.message,
+		};
+		sqlx::query_as(
+			"SELECT id, state, dropped_facts FROM memory_engine_jobs \
+			 WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1 \
+			 OR input->>'kind' = 'versioned_source' AND input->'source'->>'id' = $1",
+		)
+		.bind(source.to_string())
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	}
+
+	/// The status of an extraction's source and the metadata of its Episode.
+	async fn episode(
+		&self,
+		pool: &sqlx::PgPool,
+		extraction: Extraction,
+	) -> (String, Option<Value>) {
+		let (kind, path, id) = match extraction {
+			Extraction::Closing => ("run", ["origin", "origin_run_id"], self.run.id),
+			Extraction::VersionedSource => ("message", ["source", "id"], self.message),
+		};
+		sqlx::query_as(
+			"SELECT s.status, d.metadata FROM memory_sources s LEFT JOIN ( \
+			 memory_document_sources ds JOIN memory_documents d ON d.id = ds.document_id \
+			 AND d.revision = ds.document_revision AND d.doc_kind = 'episode' \
+			 ) ON ds.source_id = s.id AND ds.source_revision = s.source_revision \
+			 WHERE s.source_kind = $1 AND s.metadata #>> $2 = $3",
+		)
+		.bind(kind)
+		.bind(path.map(str::to_owned).to_vec())
+		.bind(id.to_string())
+		.fetch_one(pool)
+		.await
+		.unwrap()
+	}
+}
+
+/// The two callers of extraction admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extraction {
+	Closing,
+	VersionedSource,
+}
+
+/// #2143: names the host can repair cost neither a fact nor the Episode. A
+/// fact it cannot repair is dropped alone, logged with its reason, and leaves
+/// the source `partial` without an Episode (ADR 0243).
+#[rstest::rstest]
+#[case::repairable_names(false)]
+#[case::with_an_unrepairable_fact(true)]
+#[tokio::test]
+async fn unnormalized_entity_names_do_not_withhold_an_episode(
+	#[case] inverted: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	#[derive(Clone, Default)]
+	struct Log(Arc<Mutex<Vec<u8>>>);
+	impl std::io::Write for Log {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	// Arrange
+	let b = Batching::with_files(runtime, scripted_model, 1, &[RUN_FACT.to_owned()]).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let unlearned = Unlearned::new(&b).await;
+	unlearned.script(&b, inverted, None);
+	let log = Log::default();
+	let writer = log.clone();
+	let capture = tracing::subscriber::set_default(
+		tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_env_filter("aidash_application::memory=debug")
+			.with_writer(move || writer.clone())
+			.finish(),
+	);
+
+	// Act
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	drop(capture);
+
+	// Assert
+	let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+	let home = json!(unlearned.run.home_node);
+	let units = bank_units(&b, unlearned.thread, &home).await;
+	let mut texts: Vec<_> = units
+		.iter()
+		.map(|unit| unit["content"]["text"].as_str().unwrap())
+		.collect();
+	texts.sort();
+	assert_eq!(texts, [RUN_FACT, MESSAGE_FACT]);
+	for unit in &units {
+		assert_eq!(
+			unit["content"]["entities"],
+			json!([{"name":"Kestrel","category":"device","aliases":["Common Kestrel"]}])
+		);
+	}
+	for (extraction, mode) in [
+		(Extraction::Closing, "mode=ClosingExtraction"),
+		(Extraction::VersionedSource, "mode=VersionedSource"),
+	] {
+		let (_, state, dropped) = unlearned.job(&pool, extraction).await;
+		assert_eq!((state.as_str(), dropped), ("complete", i32::from(inverted)));
+		let (status, episode) = unlearned.episode(&pool, extraction).await;
+		let logged = |text: &str| {
+			log.lines()
+				.any(|line| line.contains(mode) && line.contains(text))
+		};
+		assert!(
+			logged("dropped_empty_aliases=1 deduped_aliases=3"),
+			"{extraction:?}: {log}"
+		);
+		assert_eq!(
+			logged("fact=1 reason=memory time range ends before it starts"),
+			inverted,
+			"{extraction:?}: {log}"
+		);
+		if inverted {
+			assert_eq!(status, "partial", "{extraction:?}");
+			assert!(episode.is_none(), "{extraction:?}: {episode:?}");
+		} else {
+			assert_eq!(status, "complete", "{extraction:?}");
+			let episode = episode.expect("a complete source publishes its Episode");
+			assert_eq!(episode["aliases"], json!(["Common Kestrel", "Kestrel"]));
+			assert_eq!(episode["domain"], json!(["device"]));
+		}
+	}
+	let log = log.to_lowercase();
+	assert!(!log.contains("kestrel"), "names are Tenant memory: {log}");
+	b.close().await;
+}
+
+/// #2143: a saved attempt keeps the names as the model wrote them, and a job
+/// that lost its worker repairs them on replay without another model call.
+#[rstest::rstest]
+#[case::closing(Extraction::Closing)]
+#[case::versioned_source(Extraction::VersionedSource)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_attempt_with_unnormalized_entity_names_replays(
+	#[case] extraction: Extraction,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	// Arrange
+	let b = Batching::with_files(runtime, scripted_model, 1, &[RUN_FACT.to_owned()]).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let unlearned = Unlearned::new(&b).await;
+	unlearned.script(&b, false, Some(extraction));
+	let (probe, fact) = match extraction {
+		Extraction::Closing => ("eligible_tool_results", RUN_FACT),
+		Extraction::VersionedSource => ("versioned_source mode", MESSAGE_FACT),
+	};
+	let calls = || {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.map(Value::to_string)
+			.filter(|request| request.contains(probe) && request.contains(fact))
+			.count()
+	};
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("the extraction must call its model");
+	let (job, state, _) = unlearned.job(&pool, extraction).await;
+	assert_eq!(state, "running");
+	// Another worker takes the job over while the model answers.
+	sqlx::query("UPDATE memory_engine_jobs SET claim = $2 WHERE id = $1")
+		.bind(job)
+		.bind(Uuid::now_v7())
+		.execute(&pool)
+		.await
+		.unwrap();
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(unlearned.job(&pool, extraction).await.1, "running");
+	let saved: Vec<Value> = sqlx::query_scalar(
+		"SELECT output FROM memory_model_attempts WHERE state = 'complete' \
+		 AND output->'output'->'facts'->0->>'text' = $1",
+	)
+	.bind(fact)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(saved.len(), 1);
+	assert_eq!(
+		saved[0]["output"]["facts"][0]["entities"],
+		unnormalized_entities()
+	);
+	let sent = calls();
+
+	// Act
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+		.bind(job)
+		.execute(&pool)
+		.await
+		.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+
+	// Assert
+	assert_eq!(calls(), sent, "a replay sends no provider request");
+	let (_, state, dropped) = unlearned.job(&pool, extraction).await;
+	assert_eq!((state.as_str(), dropped), ("complete", 0));
+	let (status, episode) = unlearned.episode(&pool, extraction).await;
+	assert_eq!(status, "complete");
+	assert_eq!(
+		episode.expect("the replay publishes the Episode")["aliases"],
+		json!(["Common Kestrel", "Kestrel"])
+	);
+	b.close().await;
+}
+
 /// The visible Units of a Thread's Built-in Memory bank, as the API lists them.
 async fn bank_units(b: &Batching, thread: Uuid, home: &Value) -> Vec<Value> {
 	let (status, listed) = common::post(

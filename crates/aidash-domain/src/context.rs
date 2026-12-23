@@ -198,6 +198,19 @@ pub struct Context {
 	/// has never been sent. Such an append cannot exempt an earlier prefix.
 	#[serde(default, skip_serializing_if = "is_zero_u32")]
 	pub intake_compactions: u32,
+	/// Counts authorization- or confidentiality-driven rewrites of sent text
+	/// history (such as revoked summary restoration, withheld reasoning, or
+	/// changed `MemoryRecall` hydration). Advanced only when model-visible
+	/// history actually changes so ADR 0203 `CacheProbe` records
+	/// `Cause::Authorization` instead of `Cause::UnexpectedHistory`.
+	#[serde(default, skip_serializing_if = "is_zero_u64")]
+	pub authorization_rewrites: u64,
+	/// Canonical SHA-256 digests of the last hydrated `MemoryRecall` payload
+	/// sent per Context Journal sequence. Stores no memory text; detects when
+	/// rehydration changes bytes after `content` is skipped on persistence
+	/// (#852, #2024).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub memory_recall_digests: BTreeMap<u64, String>,
 	// Execution proof stays out of provider context and survives Jev history
 	// compaction, which may remove the tool events that established it.
 	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -324,6 +337,10 @@ struct StoredContext {
 	compactions: u32,
 	#[serde(default)]
 	intake_compactions: u32,
+	#[serde(default)]
+	authorization_rewrites: u64,
+	#[serde(default)]
+	memory_recall_digests: BTreeMap<u64, String>,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(default)]
@@ -488,6 +505,8 @@ impl<'de> Deserialize<'de> for Context {
 			usage: stored.usage,
 			compactions: stored.compactions,
 			intake_compactions: stored.intake_compactions,
+			authorization_rewrites: stored.authorization_rewrites,
+			memory_recall_digests: stored.memory_recall_digests,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
@@ -513,6 +532,12 @@ impl<'de> Deserialize<'de> for Context {
 impl Context {
 	pub fn prefix_rewrites(&self) -> u64 {
 		u64::from(self.compactions.saturating_sub(self.intake_compactions))
+	}
+
+	/// Record an authorization- or confidentiality-driven rewrite of sent text
+	/// history so ADR 0203 `CacheProbe` classifies it as `Cause::Authorization`.
+	pub fn record_authorization_rewrite(&mut self) {
+		self.authorization_rewrites = self.authorization_rewrites.saturating_add(1);
 	}
 
 	/// Install a new Run's immutable rendering policy with its capabilities.
@@ -606,21 +631,32 @@ impl Context {
 			})
 			.map(|entry| entry.seq)
 			.min();
+		let mut changed = false;
 		if let Some(seq) = earliest {
-			self.reasoning_withheld_from_seq = Some(
+			let updated = Some(
 				self.reasoning_withheld_from_seq
 					.map_or(seq, |kept| kept.min(seq)),
 			);
-		}
-		let Some(from) = self.reasoning_withheld_from_seq else {
-			return;
-		};
-		for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
-			if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
-				&& let Some(recorded) = reasoning.as_ref()
-			{
-				*reasoning = recorded.withheld();
+			if updated != self.reasoning_withheld_from_seq {
+				self.reasoning_withheld_from_seq = updated;
+				changed = true;
 			}
+		}
+		if let Some(from) = self.reasoning_withheld_from_seq {
+			for entry in self.history.iter_mut().filter(|entry| entry.seq >= from) {
+				if let ContextEvent::Assistant { reasoning, .. } = &mut entry.event
+					&& let Some(recorded) = reasoning.as_ref()
+				{
+					let withheld = recorded.withheld();
+					if withheld != *reasoning {
+						*reasoning = withheld;
+						changed = true;
+					}
+				}
+			}
+		}
+		if changed {
+			self.record_authorization_rewrite();
 		}
 	}
 
@@ -666,6 +702,7 @@ impl Context {
 		isolated.legacy_summary.clear();
 		isolated.execution_summary = None;
 		isolated.revoked_summary_dependencies = None;
+		isolated.memory_recall_digests.clear();
 		isolated.run_message_summary.clear();
 		isolated.run_message_summary_seq = 0;
 		isolated.history =
@@ -1491,6 +1528,10 @@ fn is_zero_u32(value: &u32) -> bool {
 	*value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+	*value == 0
+}
+
 #[cfg(test)]
 mod memory_recall_legacy_tests {
 	use super::ContextEvent;
@@ -1522,6 +1563,94 @@ mod memory_recall_legacy_tests {
 			.unwrap();
 		assert!(recall["sources"].is_object());
 		assert!(recall["unavailable"].is_null());
+	}
+
+	#[rstest]
+	fn authorization_rewrite_fields_default_omitted_and_roundtrip() {
+		use super::Context;
+		let default = Context::default();
+		let encoded = serde_json::to_value(&default).unwrap();
+		assert!(encoded.get("authorization_rewrites").is_none());
+		assert!(encoded.get("memory_recall_digests").is_none());
+		let decoded: Context = serde_json::from_value(encoded).unwrap();
+		assert_eq!(decoded.authorization_rewrites, 0);
+		assert!(decoded.memory_recall_digests.is_empty());
+
+		let mut changed = default;
+		changed.record_authorization_rewrite();
+		changed.memory_recall_digests.insert(1, "sha256:abc".into());
+		let stored = serde_json::to_value(&changed).unwrap();
+		assert_eq!(stored["authorization_rewrites"], json!(1));
+		assert_eq!(stored["memory_recall_digests"], json!({"1": "sha256:abc"}));
+		let roundtripped: Context = serde_json::from_value(stored).unwrap();
+		assert_eq!(roundtripped.authorization_rewrites, 1);
+		assert_eq!(
+			roundtripped
+				.memory_recall_digests
+				.get(&1)
+				.map(String::as_str),
+			Some("sha256:abc")
+		);
+	}
+
+	#[rstest]
+	fn withhold_reasoning_advances_counter_only_when_state_changes() {
+		use super::{Context, ContextEvent};
+		use crate::provider::{
+			ToolCall,
+			reasoning::{ChatTextField, Reasoning},
+		};
+		let call = |id: &str| ToolCall {
+			id: id.into(),
+			name: "workspace_read".into(),
+			arguments: json!({"id": id}),
+		};
+		let mut context = Context::default();
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 1,
+			text: String::new(),
+			calls: vec!["a".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "before".into(),
+			}),
+		});
+		context.push(ContextEvent::tool(call("a"), json!({"ok": true})));
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 0);
+
+		context.history[1].event = ContextEvent::tool(call("a"), ContextEvent::revoked_result("a"));
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 2,
+			text: String::new(),
+			calls: vec!["b".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 1);
+
+		// A newly added turn with reasoning after the withheld mark also advances once.
+		context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: 3,
+			text: String::new(),
+			calls: vec!["c".into()],
+			reasoning: Some(Reasoning::ChatText {
+				field: ChatTextField::ReasoningContent,
+				text: "later secret".into(),
+			}),
+		});
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
+		context.withhold_reasoning_after_withheld_results();
+		assert_eq!(context.authorization_rewrites, 2);
 	}
 }
 

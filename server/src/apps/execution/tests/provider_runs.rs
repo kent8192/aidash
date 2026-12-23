@@ -776,6 +776,189 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	common::cleanup(f, &url, &schema).await;
 }
 
+/// A person chooses the model of a Task whose Agent names none. The Run sends
+/// cache breakpoints when that model takes them, runs plainly when it does not,
+/// and records which it was (ADR 0115). Nothing is written into the definition.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_model_run_records_how_its_prompt_cache_was_resolved(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let server = MockServiceWorker::new();
+	server.start().await;
+	server.handle(rest::post("/v1/chat/completions").respond(completion()));
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	f.store.cache_salt = Some(
+		aidash_integrations::inference::CacheSaltKeys::new(
+			&[aidash_integrations::inference::CacheSaltKey {
+				version: 1,
+				secret: "provider-runs-cache-salt".into(),
+			}],
+			1,
+		)
+		.unwrap(),
+	);
+	let openrouter = crate::tenant_openrouter::install(&mut f);
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	openrouter.connect("acme").await;
+	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entry = |id: &str, kind: &str, config: Value| -> aidash_server::registry::Entry {
+		serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,
+			"name":{"en":id},"description":{"en":"prompt cache fixture"},"config":config}))
+		.unwrap()
+	};
+	let authorization = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	};
+	let node = common::default_node(&f.store, "acme").await;
+	let keyless = json!({"provider":"openai_compatible","model_id":"local/model",
+		"endpoint":format!("{}/v1", server.url())});
+	// One API for every model, so that only the resolution differs.
+	let granted = |model_id: &str| {
+		json!({"provider":"openrouter","model_id":model_id,"wire_api":"chat",
+			"endpoint":"https://openrouter.ai/api/v1","provider_credential":"openrouter"})
+	};
+	for (id, mut config) in [
+		("claude-model", granted("anthropic/claude-haiku-5.5")),
+		("gemini-model", granted("google/gemini-3.8-flash")),
+		("keyless-model", keyless),
+	] {
+		config["context_window"] = json!(128000);
+		config["provider_max_output_tokens"] = json!(4096);
+		config["modalities"] = json!(["text"]);
+		config["cost"] = json!({});
+		let model = f
+			.registry
+			.register(&tenant, entry(id, "model", config))
+			.await
+			.unwrap();
+		// An Agent without a model does not carry its approval to one.
+		let reference = aidash_domain::registry::EntityRef {
+			id: model.id,
+			version: model.version,
+		};
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&reference,
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
+	}
+	let agent = |id: &str, prompt_cache: Option<&str>| {
+		let mut config =
+			json!({"model":null,"instructions":"Answer","bindings":[],"remove_default":[]});
+		if let Some(value) = prompt_cache {
+			config["prompt_cache"] = json!(value);
+		}
+		entry(id, "agent", config)
+	};
+	for (id, prompt_cache) in [("cached", None), ("opted-out", Some("off"))] {
+		let stored = f
+			.registry
+			.register(&tenant, agent(id, prompt_cache))
+			.await
+			.unwrap();
+		assert_eq!(
+			stored.config.get("prompt_cache"),
+			prompt_cache.map(|value| json!(value)).as_ref()
+		);
+		common::approve_agent(&f, "acme", &stored).await;
+	}
+	let refused = f
+		.registry
+		.register(&tenant, agent("explicit", Some("explicit")))
+		.await
+		.unwrap_err();
+	assert!(
+		refused.to_string().contains("omit prompt_cache"),
+		"{refused}"
+	);
+
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	for (agent, model, resolution, markers) in [
+		("cached", "claude-model", "markers", true),
+		("cached", "gemini-model", "provider_automatic", false),
+		("cached", "keyless-model", "unsupported", false),
+		("opted-out", "claude-model", "off", false),
+	] {
+		let context = format!("{agent} on {model}");
+		let sent = server.calls_to("/v1/chat/completions").count();
+		let (status, opened) = common::post(
+			&app,
+			&token,
+			"/api/threads",
+			json!({"title":context,"request":"Reply","target_kind":"node",
+				"target":{"id":node.node,"version":"1"},
+				"task_model":{"model":{"id":model,"version":"1.0.0"}}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{context}: {opened}");
+		let task = &opened["task"];
+		let (status, claimed) = common::post(
+			&app,
+			&token,
+			&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
+			json!({"revision":task["revision"],"agent":{"id":agent,"version":"1.0.0"}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{context}: {claimed}");
+		let runs = finish(&f, &worker).await;
+		let run = runs
+			.iter()
+			.find(|run| json!(run.task_id) == task["id"])
+			.unwrap();
+		assert_eq!(run.phase(), RunPhase::Completed, "{context}: {run:?}");
+
+		let calls = server.calls_to("/v1/chat/completions").all();
+		assert_eq!(calls.len(), sent + 1, "{context}");
+		let body: Value = calls[sent].body_json().unwrap();
+		assert_eq!(
+			body.to_string().contains("cache_control"),
+			markers,
+			"{context}: {body}"
+		);
+		// The opt-out keeps the salt and the Sticky-routing id.
+		assert!(body.to_string().contains("aidash-cache-scope:v1:"));
+		assert_eq!(
+			body.get("session_id").is_some(),
+			model != "keyless-model",
+			"{context}"
+		);
+		let sql = Query::select()
+			.column(Alias::new("body"))
+			.from(Alias::new("cache_diagnostics"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder);
+		let diagnostics: Vec<Value> = sqlx::query_scalar(&sql)
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(diagnostics.len(), 1, "{context}");
+		assert_eq!(
+			diagnostics[0]["evidence"]["prompt_cache"],
+			json!({"resolution":resolution,"breakpoints":markers}),
+			"{context}"
+		);
+	}
+	common::cleanup(f, &url, &schema).await;
+}
+
 /// A Run calls the API its model's registration pinned (ADR 0251): a family at
 /// parity goes to `/responses`, with its cache breakpoints, and any other to
 /// `/chat/completions`. Naming the API of a probed family changes neither.
