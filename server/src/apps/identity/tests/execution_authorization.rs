@@ -9958,7 +9958,12 @@ async fn human_request_after_the_subnode_ended_is_refused(
 		.unwrap();
 	let outcome = asked.as_ref().map(|request| request.id);
 	assert!(
-		matches!(asked, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			asked,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a request after the end must be refused: {outcome:?}, rows {requests}"
 	);
 	assert_eq!(requests, 0, "no request may be recorded");
@@ -10012,7 +10017,12 @@ async fn sampling_approval_after_the_subnode_ended_is_refused(
 			.await
 			.unwrap();
 	assert!(
-		matches!(asked, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			asked,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a sampling approval after the end must be refused: {asked:?}, rows {records}"
 	);
 	assert_eq!(records, 0, "no approval may be recorded");
@@ -10049,7 +10059,12 @@ async fn live_preview_start_after_the_subnode_ended_is_refused(
 		.await
 		.unwrap();
 	assert!(
-		matches!(started, Err(aidash_server::Error::Forbidden)),
+		matches!(
+			started,
+			Err(aidash_server::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged
+			))
+		),
 		"a start after the end must be refused: {started:?}, rows {rows}"
 	);
 	assert_eq!(rows, 0, "no Live preview row may be recorded");
