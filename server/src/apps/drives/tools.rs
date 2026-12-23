@@ -588,13 +588,11 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		return Err(because(DriveReason::FileSearchLimit));
 	}
 	let matcher = match input.mode {
-		SearchMode::Regex => Some(
-			regex::Regex::new(&input.query).map_err(|error| {
-				raise(DriveRefusal::PatternInvalid {
-					detail: error.to_string(),
-				})
-			})?,
-		),
+		SearchMode::Regex => Some(regex::Regex::new(&input.query).map_err(|error| {
+			raise(DriveRefusal::PatternInvalid {
+				detail: error.to_string(),
+			})
+		})?),
 		_ => None,
 	};
 	let query = crate::registry::digest(&json!([input.query, input.mode, input.path, input.glob]));

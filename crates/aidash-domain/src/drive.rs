@@ -20,9 +20,7 @@ pub fn path(value: &str) -> Result<&str> {
 		|| value == "private"
 		|| value.starts_with("private/") && value.split('/').count() < 3
 	{
-		return Err(Error::Invalid(
-			"invalid Drive file path".into(),
-		));
+		return Err(Error::Invalid("invalid Drive file path".into()));
 	}
 	Ok(value)
 }

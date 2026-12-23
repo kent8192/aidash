@@ -383,7 +383,10 @@ mod tests {
 		#[case] status: &str,
 		#[case] may_have_run: bool,
 	) {
-		receipt["refusal"] = serde_json::to_value(ReceiptRefusal::Data(DataRefusal::Drive(crate::drive::refusal::DriveRefusal::Access))).unwrap();
+		receipt["refusal"] = serde_json::to_value(ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Access,
+		)))
+		.unwrap();
 		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
 		assert_eq!(result["status"], status);
 		assert_eq!(result["error"]["may_have_run"], may_have_run);
@@ -391,7 +394,9 @@ mod tests {
 
 	#[rstest]
 	fn a_typed_refusal_shows_its_own_sentence_as_an_error() {
-		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(crate::drive::refusal::DriveRefusal::Access));
+		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Access,
+		));
 		let message = refusal.message();
 		assert_eq!(
 			crate::Error::ToolRefused(Box::new(refusal)).to_string(),

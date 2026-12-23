@@ -77,11 +77,9 @@ impl CopyPhases for Script {
 	}
 	async fn complete(&mut self, _: &(), _: u64) -> Result<Value> {
 		self.ran.push("complete");
-		self.completion
-			.clone()
-			.ok_or_else(|| {
-				super::super::tools::because(aidash_domain::drive::refusal::DriveReason::RunNotActive)
-			})
+		self.completion.clone().ok_or_else(|| {
+			super::super::tools::because(aidash_domain::drive::refusal::DriveReason::RunNotActive)
+		})
 	}
 	fn destination(&self, _: &()) -> String {
 		"shared/drive/a.txt".into()
