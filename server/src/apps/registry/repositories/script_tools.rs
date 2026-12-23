@@ -481,7 +481,7 @@ async fn lock_idempotency_key(
 		input.tool_version,
 		key,
 	))?;
-	lock_order::advisory_xact_late(
+	lock_order::queries::advisory_xact_late(
 		tx,
 		LockResource::AdvisoryScriptToolCall,
 		LockKey::Text(lock_key.clone()),

@@ -336,8 +336,8 @@ async fn server_requests_through_tcp() {
 			path = &query;
 		}
 		match scenario {
-			// The corpus quiesces a Pod whose command and cell have ended.
-			"layer_quiesce" => {
+			// The script takes a slot of the command and the cell, which have ended.
+			"script_run" => {
 				let result = request("command_result");
 				let path = result["path"].as_str().unwrap();
 				for operation in ["command_submit", "python_cell"] {
