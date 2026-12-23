@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
-import { taskCreate } from "../generated/aidash";
+import { taskCreate, threadCorrect, threadGet } from "../generated/aidash";
 import { useI18n } from "../ui";
 
 type DriveVersion = { drive_id: string; version: number; paths: string[] };
@@ -21,7 +21,7 @@ export function DeliverableCorrection({
   const client = useQueryClient();
   const [selected, setSelected] = useState(0);
   const [sending, setSending] = useState(false);
-  const [created, setCreated] = useState(false);
+  const [created, setCreated] = useState<{ thread?: string } | null>(null);
   const [error, setError] = useState("");
   const previous = useRef<{ body: string; key: string } | null>(null);
   const version = versions[selected];
@@ -49,33 +49,46 @@ export function DeliverableCorrection({
             );
             return;
           }
-          const input = {
-            title: ja ? "成果物の修正" : "Correct deliverable",
-            description,
-            requirements: {
-              corrects_deliverable: {
-                completion_message_id: completion,
-                drive_versions: [{ ...version, paths }],
-              },
-            },
-            parent_id: null,
+          const source = {
+            completion_message_id: completion,
+            drive_versions: [{ ...version, paths }],
           };
-          const body = JSON.stringify(input);
-          const key =
-            previous.current?.body === body
-              ? previous.current.key
-              : crypto.randomUUID();
-          previous.current = { body, key };
           setSending(true);
-          setCreated(false);
+          setCreated(null);
           setError("");
           try {
-            await taskCreate(thread, input, {
-              headers: { "Idempotency-Key": key },
-            });
+            const { tasks } = await threadGet(thread);
+            const root = tasks
+              .filter((task) => task.parent_id == null)
+              .sort((a, b) => a.created_at.localeCompare(b.created_at))
+              .at(-1);
+            if (root?.status === "COMPLETED") {
+              // The Thread met its Goal and stays closed. A new one corrects it.
+              const opened = await threadCorrect(thread, {
+                ...source,
+                reason: description,
+              });
+              setCreated({ thread: opened.id });
+            } else {
+              const input = {
+                title: ja ? "成果物の修正" : "Correct deliverable",
+                description,
+                requirements: { corrects_deliverable: source },
+                parent_id: root?.id ?? null,
+              };
+              const body = JSON.stringify(input);
+              const key =
+                previous.current?.body === body
+                  ? previous.current.key
+                  : crypto.randomUUID();
+              previous.current = { body, key };
+              await taskCreate(thread, input, {
+                headers: { "Idempotency-Key": key },
+              });
+              setCreated({});
+            }
             form.reset();
             setSelected(0);
-            setCreated(true);
             previous.current = null;
             await client.invalidateQueries({ queryKey: ["thread", thread] });
           } catch (reason) {
@@ -127,7 +140,20 @@ export function DeliverableCorrection({
         </Button>
         {created && (
           <p role="status">
-            {ja ? "修正 Task を作成しました。" : "Correction task created."}
+            {created.thread ? (
+              <a
+                className="underline"
+                href={`/collaboration?channel=${encodeURIComponent(created.thread)}`}
+              >
+                {ja
+                  ? "新しい Thread で修正を始めました。"
+                  : "A new Thread corrects it."}
+              </a>
+            ) : ja ? (
+              "修正 Task を作成しました。"
+            ) : (
+              "Correction task created."
+            )}
           </p>
         )}
         {error && <p role="alert">{error}</p>}

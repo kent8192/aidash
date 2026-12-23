@@ -12,9 +12,11 @@ use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
 };
+use aidash_domain::settlement::{PilotGate, PilotGateConfig, QueueId};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event, State},
 	team::Notice,
+	work_queue::PilotOccasion,
 };
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{JoinType, Order, TableRef};
@@ -584,6 +586,7 @@ fn saved_from_state(
 						role_prompt: b.role_prompt.clone(),
 						returned: m.returned,
 						receives_node_inputs: m.receives_node_inputs,
+						external_agent: b.external_agent.clone(),
 					},
 				)
 			})
@@ -615,6 +618,7 @@ fn saved_from_state(
 					role_prompt: b.role_prompt.clone(),
 					returned: m.returned,
 					receives_node_inputs: m.receives_node_inputs,
+					external_agent: b.external_agent.clone(),
 				},
 			);
 		}
@@ -746,6 +750,7 @@ impl Saved {
 							allowance: m.allowance.clone(),
 							model: m.model.clone(),
 							role_prompt: m.role_prompt.clone(),
+							external_agent: m.external_agent.clone(),
 						},
 					),
 				)
@@ -813,6 +818,11 @@ impl Saved {
 		Some((i64::try_from(seq).ok()?, key, self.state.trace_id?))
 	}
 
+	/// Append one change and journal what it means to the Pilot Gate of each
+	/// Work Queue (ADR 0253 Section 4). Every change of a team passes here, so
+	/// a queue cannot move without its gate.
+	// The arguments are one Journal append record plus its two policies.
+	#[allow(clippy::too_many_arguments)]
 	async fn append_raw(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
@@ -821,6 +831,148 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
+	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
+		let held = self.held_queues();
+		let before = self.state.sequence;
+		let appended = self
+			.append_once(&mut *tx, change, key, sender_task, at, policy, admission)
+			.await?;
+		// A replayed command was observed when it was written.
+		if self.state.sequence > before {
+			self.observe_gates(tx, &appended.0.change, &held, at)
+				.await?;
+		}
+		Ok(appended)
+	}
+
+	fn held_queues(&self) -> BTreeSet<String> {
+		self.state
+			.queues
+			.iter()
+			.filter(|(_, queue)| queue.state.circuit_breaker.hold.is_some())
+			.map(|(name, _)| name.clone())
+			.collect()
+	}
+
+	async fn observe_gates(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: &Change,
+		held: &BTreeSet<String>,
+		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<()> {
+		if matches!(
+			change,
+			Change::Refused(_) | Change::PilotGateRecorded { .. } | Change::Evaluated { .. }
+		) {
+			return Ok(());
+		}
+		let enqueued = match change {
+			Change::Enqueued { queue, .. }
+			| Change::QueuePassEnqueued { queue, .. }
+			| Change::QueuePassAdmitted { queue, .. } => Some(queue.as_str()),
+			_ => None,
+		};
+		let names: Vec<String> = self
+			.state
+			.queues
+			.iter()
+			.filter(|(name, queue)| {
+				queue.state.pilot_gate.is_some() || enqueued == Some(name.as_str())
+			})
+			.map(|(name, _)| name.clone())
+			.collect();
+		for name in names {
+			let occasion = PilotOccasion {
+				enqueued: enqueued == Some(name.as_str()),
+				reopened: held.contains(&name)
+					&& self.state.queues[&name]
+						.state
+						.circuit_breaker
+						.hold
+						.is_none(),
+			};
+			self.observe_gate(&mut *tx, &name, occasion, at).await?;
+		}
+		Ok(())
+	}
+
+	/// Bring the Pilot Gate of one queue in line with its rows and the time.
+	pub(super) async fn observe_gate(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		name: &str,
+		occasion: PilotOccasion,
+		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<()> {
+		// An ended team records no more changes and starts nothing either.
+		if self.state.stopped.is_some() || self.state.orphaned_by.is_some() {
+			return Ok(());
+		}
+		let (Some(stream), Some(queue)) = (&self.stream, self.state.queues.get(name)) else {
+			return Ok(());
+		};
+		let gate = QueueId::new(stream.tenant.clone(), stream.subnode, name)?;
+		let known = queue
+			.state
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::endpoints);
+		// A queue that left the document drains with the endpoints it had.
+		let Some(endpoints) =
+			work_queues::pilot::endpoints(&self.state, name)?.or_else(|| known.cloned())
+		else {
+			return Ok(());
+		};
+		let events = queue
+			.observe_pilot(&gate, PilotGateConfig::default(), &endpoints, occasion, at)
+			.map_err(|refusal| {
+				Error::Internal(format!("Pilot Gate of Work Queue {name:?}: {refusal}"))
+			})?;
+		if events.is_empty() {
+			return Ok(());
+		}
+		let key = format!("pilot-gate:{name}:{}", self.state.sequence);
+		let recorded = Change::PilotGateRecorded {
+			queue: name.to_owned(),
+			gate,
+			events,
+		};
+		let (event, ..) = self
+			.append_once(
+				tx,
+				recorded,
+				key,
+				None,
+				at,
+				EffectPolicy::RequireNone,
+				Default::default(),
+			)
+			.await?;
+		if let Change::Refused(reason) = event.change {
+			return Err(Error::Conflict(format!(
+				"Pilot Gate transition refused: {reason:?}"
+			)));
+		}
+		// The dispatcher reads the runtime copy.
+		if let Some(runtime) = self.runtime.queues.get_mut(name) {
+			let gate = &self.state.queues[name].state.pilot_gate;
+			runtime.state.pilot_gate.clone_from(gate);
+		}
+		Ok(())
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn append_once(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let stream = self
 			.stream
@@ -837,14 +989,39 @@ impl Saved {
 			change,
 		};
 		match stream
-			.append_checked(tx, command, self.subnode.map(|s| s.0), policy)
+			.append_checked_with_policy(tx, command, self.subnode.map(|s| s.0), policy, admission)
 			.await?
 		{
 			Append::Written(event, notices, effects) => {
 				let previous_work = self.state.work.clone();
-				self.state
-					.apply(&event)
-					.map_err(|why| Error::Internal(format!("Invalid committed change: {why:?}")))?;
+				let next =
+					self.state.clone().appended(&event).map_err(|why| {
+						Error::Internal(format!("Invalid committed change: {why:?}"))
+					})?;
+				// An item with a Task is settled where that Task ends.
+				let ended = self.state.ended_unstarted(&next);
+				if !ended.is_empty() {
+					let parent = matches!(
+						&event.change,
+						Change::Stopped {
+							scope: journal::Stop::Parent,
+							..
+						} | Change::GuardedStop {
+							scope: journal::Stop::Parent,
+							..
+						}
+					);
+					crate::apps::execution::repositories::settlement::terminal::end_unstarted_items_in(
+						&mut *tx,
+						&stream.tenant,
+						stream.subnode,
+						&ended,
+						parent,
+						event.at,
+					)
+					.await?;
+				}
+				self.state = next;
 				// A wake, cost or Run binding can be interleaved with item routing.
 				// Only transitions that actually changed shared work may refresh it.
 				if changed(&self.state.work, &previous_work)? {
@@ -898,8 +1075,37 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		self.append_with_policy(
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append`] under an explicit admission policy (ADR 0240 §8).
+	pub(crate) async fn append_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
+	) -> Result<(Event, Vec<Notice>)> {
 		let (event, notices, _) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::RequireNone)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::RequireNone,
+				admission,
+			)
 			.await?;
 		Ok((event, notices))
 	}
@@ -912,6 +1118,33 @@ impl Saved {
 		key: String,
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<(Event, Vec<Notice>)> {
+		self.append_in_with_policy(
+			store,
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append_in`] under an explicit admission policy, for the changes
+	/// only the Conductor Request contract admits (ADR 0240 §8).
+	// The arguments are one Journal append record plus its admission policy;
+	// a wrapper struct would only rename them at each call site.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn append_in_with_policy(
+		&mut self,
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>)> {
 		let change = match change {
 			Change::Stopped {
@@ -936,7 +1169,15 @@ impl Saved {
 			other => other,
 		};
 		let (event, notices, effects) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::Return,
+				admission,
+			)
 			.await?;
 		if effects.is_empty() {
 			return Ok((event, notices));
@@ -1088,7 +1329,7 @@ pub(crate) async fn record_spend(
 	for (index, notice) in notices.into_iter().enumerate() {
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		let conductor = RunInput::inbox_receiver(tx, id).await?;
+		let conductor = RunInput::read_run(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");
@@ -1588,6 +1829,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

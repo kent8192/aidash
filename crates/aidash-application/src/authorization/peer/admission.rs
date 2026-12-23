@@ -60,9 +60,10 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -100,21 +101,31 @@ pub fn validate_receiver(
 	Ok(())
 }
 
+/// What the receiver's policy may read about the Home Task it decides for.
+pub fn describe_task(context: &mut serde_json::Value, description: &Description) {
+	context["source_thread_id"] = json!(description.task.thread_id);
+	context["source_task_id"] = json!(description.task.id);
+	context["source_task_revision"] = json!(description.task.revision);
+	context["named_topology_participant"] = json!(
+		description
+			.node_handoff
+			.as_ref()
+			.is_some_and(|route| route.agent.is_some())
+	);
+}
+
+/// The resource ID a receiver's policy decides the Home Task's Thread by.
+pub fn home_thread(source: &str, description: &Description) -> String {
+	format!("{source}/threads/{}", description.task.thread_id)
+}
+
 /// Evaluate the receiver's policy and current bindings under its own mapped authority.
 pub async fn check_receiver<S: PeerReceiverScope>(
 	scope: &mut S,
 	source: &str,
 	description: &Description,
 ) -> Result<()> {
-	scope.context()["source_thread_id"] = json!(description.task.thread_id);
-	scope.context()["source_task_id"] = json!(description.task.id);
-	scope.context()["source_task_revision"] = json!(description.task.revision);
-	scope.context()["named_topology_participant"] = json!(
-		description
-			.node_handoff
-			.as_ref()
-			.is_some_and(|route| route.agent.is_some())
-	);
+	describe_task(scope.context(), description);
 	let mut input = InspectInput {
 		task_model: description.inspection.task_model.clone(),
 		tool_request: None,
@@ -152,11 +163,7 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 	if !fresh.satisfies(&description.inspection) {
 		return Err(Error::Forbidden);
 	};
-	let thread = scope.resource(
-		"thread",
-		&format!("{source}/threads/{}", description.task.thread_id),
-		json!({}),
-	);
+	let thread = scope.resource("thread", &home_thread(source, description), json!({}));
 	scope.require(&thread, "thread.read").await?;
 	if !description.semantic.disabled() {
 		if fresh.semantic_memory != VERSION {
@@ -472,12 +479,14 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	};
 	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
 	let result = async {
+		// Take the admission/activation advisory lock before reading the admission row
+		// so activate() follows admit()'s AdvisoryPeerAdmission -> AuthorizationRemoteAdmissions order.
+		scope.lock_activation(source, &description).await?;
 		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::Forbidden);
 		};
 		scope.bind_foreign(&description, id, true).await?;
-		scope.lock_activation(source, &description).await?;
 		scope.insert_run(source, id, &description).await?;
 		let run = scope
 			.activation_run(id)
@@ -559,21 +568,28 @@ pub async fn control<R: PeerAdmissionRepository>(
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) = worker_lease(repository, &run.metadata)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let (scope, _) =
+			worker_lease(repository, &run.metadata)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -581,7 +597,13 @@ pub async fn control<R: PeerAdmissionRepository>(
 				.get(&scope.identity().subject)
 				.is_none_or(|s| s.kind != SubjectKind::User)
 		{
-			return finish(scope, Err(Error::Forbidden)).await;
+			return finish(
+				scope,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)),
+			)
+			.await;
 		}
 		finish(scope, Ok(())).await?
 	};

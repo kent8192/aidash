@@ -10,15 +10,17 @@ use crate::{
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Result,
-	ports::capabilities::outbound::{
-		AuthorizedRun, FetchPolicy, OutboundRepository, OutboundScope,
-	},
+	OutsideTx, Result,
+	ports::capabilities::outbound::{FetchPolicy, OutboundRepository},
+	tenancy::{DeploymentScopeReason, TenancyScope},
 };
-use aidash_domain::capabilities::records::Record;
+use aidash_domain::capabilities::{
+	outbound::{attempted, completed},
+	records::Record,
+};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -29,16 +31,20 @@ use uuid::Uuid;
 /// The outbound loop reaches every Tenant's capability operations.
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-pub(crate) struct Repository<'a> {
-	pub(crate) store: &'a Store,
+pub(crate) struct Repository {
+	pub(crate) store: Store,
 }
-struct Scope<'a> {
-	store: &'a Store,
-	access: Access,
+fn identity_for(record: &Record) -> NativeResult<SubjectIdentity> {
+	Ok(SubjectIdentity {
+		http_session: None,
+		credential_id: serde_json::from_value(record.data["credential_id"].clone())?,
+		tenant: record.tenant.clone(),
+		subject: record.owner.clone(),
+	})
 }
 
 #[async_trait]
-impl OutboundRepository for Repository<'_> {
+impl OutboundRepository for Repository {
 	fn fetch_policy(&self) -> FetchPolicy {
 		FetchPolicy {
 			origins: self.store.capabilities.0.outbound_origins.clone(),
@@ -106,18 +112,71 @@ impl OutboundRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn begin(&self, record: &Record) -> Result<Box<dyn OutboundScope + '_>> {
-		let identity = SubjectIdentity {
-			http_session: None,
-			credential_id: serde_json::from_value(record.data["credential_id"].clone())?,
-			tenant: record.tenant.clone(),
-			subject: record.owner.clone(),
-		};
-		let access = Access::begin(self.store, &identity).await?;
-		Ok(Box::new(Scope {
-			store: self.store,
-			access,
-		}))
+	async fn check_withdrawn(&self, outside: &mut OutsideTx, record: &Record) -> Result<()> {
+		let identity = identity_for(record)?;
+		Access::scoped(outside, &self.store, &identity, async |access| {
+			let current = domain(records::get(access, record.id, "outbound").await?);
+			approvals::authorize(&self.store, access, &native(&current)).await?;
+			Ok(())
+		})
+		.await
+		.map_err(Into::into)
+	}
+	async fn admit_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		snapshot: &Record,
+		now: DateTime<Utc>,
+		deadline: DateTime<Utc>,
+	) -> Result<Option<Record>> {
+		let identity = identity_for(snapshot)?;
+		Access::scoped(outside, &self.store, &identity, async |access| {
+			let mut record = domain(records::get(access, snapshot.id, "outbound").await?);
+			if record.state != "approved" {
+				return Ok(None);
+			}
+			attempted(&mut record, now, deadline);
+			approvals::authorize(&self.store, access, &native(&record)).await?;
+			let mut current = native(&record);
+			records::update(access, &mut current).await?;
+			record.revision = current.revision;
+			Ok(Some(record))
+		})
+		.await
+		.map_err(Into::into)
+	}
+	async fn complete_attempt(
+		&self,
+		outside: &mut OutsideTx,
+		record: &Record,
+		status: u16,
+		bytes: &[u8],
+		final_url: &str,
+	) -> Result<()> {
+		let identity = identity_for(record)?;
+		Access::scoped(outside, &self.store, &identity, async |access| {
+			let mut record = domain(records::get(access, record.id, "outbound").await?);
+			let run = approvals::authorize(&self.store, access, &native(&record)).await?;
+			let (file_id, digest) = self
+				.store
+				.capabilities
+				.put(access, record.area_id, "network_output", bytes)
+				.await?;
+			completed(&mut record, file_id, digest, status, bytes, final_url);
+			let mut current = native(&record);
+			records::update(access, &mut current).await?;
+			self.store
+				.event(
+					&mut access.tx,
+					Some(run.thread_id),
+					"capability.outbound_completed",
+					json!({"operation_id":record.id,"run_id":run.id,"http_status":status}),
+				)
+				.await?;
+			Ok(())
+		})
+		.await
+		.map_err(Into::into)
 	}
 	async fn fail(&self, id: Uuid, message: &str) -> Result<()> {
 		let result: NativeResult<()> = async {
@@ -153,53 +212,5 @@ impl OutboundRepository for Repository<'_> {
 		}
 		.await;
 		result.map_err(Into::into)
-	}
-}
-#[async_trait]
-impl OutboundScope for Scope<'_> {
-	async fn load(&mut self, id: Uuid) -> Result<Record> {
-		records::get(&mut self.access, id, "outbound")
-			.await
-			.map(domain)
-			.map_err(Into::into)
-	}
-	async fn authorize(&mut self, record: &Record) -> Result<AuthorizedRun> {
-		let run = approvals::authorize(self.store, &mut self.access, &native(record)).await?;
-		Ok(AuthorizedRun {
-			id: run.id,
-			thread_id: run.thread_id,
-		})
-	}
-	async fn update(&mut self, record: &mut Record) -> Result<()> {
-		let mut current = native(record);
-		records::update(&mut self.access, &mut current).await?;
-		record.revision = current.revision;
-		Ok(())
-	}
-	async fn put(&mut self, area: Option<Uuid>, bytes: &[u8]) -> Result<(Uuid, String)> {
-		self.store
-			.capabilities
-			.put(&mut self.access, area, "network_output", bytes)
-			.await
-			.map_err(Into::into)
-	}
-	async fn event(&mut self, run: &AuthorizedRun, id: Uuid, status: u16) -> Result<()> {
-		self.store
-			.event(
-				&mut self.access.tx,
-				Some(run.thread_id),
-				"capability.outbound_completed",
-				json!({"operation_id":id,"run_id":run.id,"http_status":status}),
-			)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<Option<Record>>) -> Result<Option<Record>> {
-		let Scope { access, .. } = *self;
-		access
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
 	}
 }

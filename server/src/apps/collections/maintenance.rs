@@ -10,7 +10,10 @@
 //! 3. Superseded record versions older than `collection.retention_days`,
 //!    always preserving the current/latest version of every live record.
 use super::models::{CollectionRow, RecordRow};
-use crate::database::native;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native,
+};
 use crate::store::Store;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -18,7 +21,8 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -98,6 +102,37 @@ async fn delete_where_collection(
 	Ok(())
 }
 
+/// The next batch of expired rows of `table`, oldest first.
+fn expired(table: &str, tenant: &str, now: DateTime<Utc>) -> SelectStatement {
+	Query::select()
+		.column("id")
+		.from(Alias::new(table))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("purge_after").lte(Expr::value(now)))
+		.order_by("purge_after", Order::Asc)
+		.order_by("id", Order::Asc)
+		.limit(BATCH_LIMIT)
+		.to_owned()
+}
+
+/// The rows of an [`expired`] query, locked until they are gone.
+async fn lock_expired(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	query: SelectStatement,
+) -> Result<Vec<Uuid>> {
+	lock_order::locked_ids(
+		tx,
+		resource,
+		vec![LockKey::All],
+		LockMode::Update,
+		None,
+		query,
+		"id",
+	)
+	.await
+}
+
 async fn purge_expired_collections(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -109,14 +144,7 @@ async fn purge_expired_collections(
 	// 2. Expired collections with cyclic references can both be purged once
 	//    neither has live incoming references.
 	// 3. Up to 256 blocked collections never starve newer purgeable ones.
-	let (select_sql, select_vals) = Query::select()
-		.columns([
-			(Alias::new("c"), Alias::new("id")),
-			(Alias::new("c"), Alias::new("node")),
-		])
-		.from_as(Alias::new("collections"), Alias::new("c"))
-		.and_where(Expr::col((Alias::new("c"), Alias::new("tenant"))).eq(tenant.to_owned()))
-		.and_where(Expr::col((Alias::new("c"), Alias::new("purge_after"))).lte(Expr::value(now)))
+	let query = expired("collections", tenant, now)
 		.and_where(Expr::not(Expr::exists(
 			Query::select()
 				.expr(Expr::value(1_i32))
@@ -136,19 +164,19 @@ async fn purge_expired_collections(
 				)
 				.and_where(
 					Expr::col((Alias::new("cr"), Alias::new("tenant")))
-						.equals((Alias::new("c"), Alias::new("tenant"))),
+						.equals((Alias::new("collections"), Alias::new("tenant"))),
 				)
 				.and_where(
 					Expr::col((Alias::new("cr"), Alias::new("node")))
-						.equals((Alias::new("c"), Alias::new("node"))),
+						.equals((Alias::new("collections"), Alias::new("node"))),
 				)
 				.and_where(
 					Expr::col((Alias::new("cr"), Alias::new("target_collection_id")))
-						.equals((Alias::new("c"), Alias::new("id"))),
+						.equals((Alias::new("collections"), Alias::new("id"))),
 				)
 				.and_where(
 					Expr::col((Alias::new("cr"), Alias::new("collection_id")))
-						.ne(Expr::col((Alias::new("c"), Alias::new("id")))),
+						.ne(Expr::col((Alias::new("collections"), Alias::new("id")))),
 				)
 				.and_where(
 					Expr::col((Alias::new("src"), Alias::new("purge_after")))
@@ -158,27 +186,21 @@ async fn purge_expired_collections(
 				)
 				.to_owned(),
 		)))
-		.order_by(
-			(Alias::new("c"), Alias::new("purge_after")),
-			reinhardt::query::Order::Asc,
-		)
-		.order_by(
-			(Alias::new("c"), Alias::new("id")),
-			reinhardt::query::Order::Asc,
-		)
-		.limit(BATCH_LIMIT)
-		.lock(reinhardt::query::LockType::Update)
-		.build(PostgresQueryBuilder);
-	let rows = tx
-		.fetch_all(&select_sql, convert_values(select_vals))
-		.await
-		.map_err(framework)?;
-	let mut expired: Vec<(Uuid, String)> = Vec::with_capacity(rows.len());
-	for row in rows {
-		let id: Uuid = row.get("id").map_err(framework)?;
-		let node: String = row.get("node").map_err(framework)?;
-		expired.push((id, node));
+		.to_owned();
+	let ids = lock_expired(&mut *tx, LockResource::Collections, query).await?;
+	if ids.is_empty() {
+		return Ok(());
 	}
+	let expired: Vec<(Uuid, String)> = CollectionRow::objects()
+		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
+		.filter(CollectionRow::field_id().is_in(ids))
+		.order_by(&["purge_after", "id"])
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?
+		.into_iter()
+		.map(|row| (row.id, row.node))
+		.collect();
 	// Remove unique-value rows before rules (collection_unique_values.rule_id
 	// references collection_rules with NO ACTION FK), and remove outgoing rules
 	// on all selected expired collections before deleting collections so cyclic
@@ -230,12 +252,15 @@ async fn purge_expired_records(
 	tenant: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	let query = expired("collection_records", tenant, now);
+	let ids = lock_expired(&mut *tx, LockResource::CollectionRecords, query).await?;
+	if ids.is_empty() {
+		return Ok(());
+	}
 	let expired = RecordRow::objects()
 		.filter(RecordRow::field_tenant().eq(tenant.to_owned()))
-		.filter(RecordRow::field_purge_after().lte(Some(now)))
+		.filter(RecordRow::field_id().is_in(ids))
 		.order_by(&["purge_after", "id"])
-		.limit(BATCH_LIMIT as usize)
-		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(framework)?;

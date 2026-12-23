@@ -62,9 +62,14 @@ impl ScopedCancellationRepository for Repository {
 		self.record("local_grant")?;
 		Ok(self.local)
 	}
-	async fn save_receiver(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_receiver(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, id(5));
-		assert_eq!(event, "execution.cancelled");
+		assert_eq!(event, aidash_domain::run_state::RunEventKind::Cancelled);
 		self.record("save")?;
 		self.saved.lock().unwrap().push(run.clone());
 		Ok(())

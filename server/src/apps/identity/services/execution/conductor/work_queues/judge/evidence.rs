@@ -7,6 +7,7 @@ use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	goal::{Judgment, Verdict},
 	registry::rules::digest,
+	settlement::Sha256Digest,
 	topology::EvidenceRequirement as Requirement,
 };
 use aidash_domain::{
@@ -51,6 +52,40 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
 
+/// The files changed since they were read, or are still being saved.
+pub(super) fn is_stale(error: &Error) -> bool {
+	matches!(error, Error::Conflict(message) if message == STALE_MANIFEST)
+}
+
+/// The Runner could not answer for a live Pod's files.
+pub(super) fn is_runner_outage(error: &Error) -> bool {
+	matches!(error, Error::Upstream(failure)
+		if failure.service == aidash_application::upstream::Service::Runner)
+}
+
+/// `data` without where each verified file was read. The same bytes are the
+/// same evidence whether a Pod served them or, once it stopped, its copy.
+fn by_content(data: &Value) -> Value {
+	let mut data = data.clone();
+	for (list, file) in [
+		("/aidash_item_evidence/checks", "/observation/file"),
+		("/aidash_item_evidence/verified_read_backs", "/file"),
+	] {
+		for entry in data
+			.pointer_mut(list)
+			.and_then(Value::as_array_mut)
+			.into_iter()
+			.flatten()
+		{
+			if let Some(file) = entry.pointer_mut(file).and_then(Value::as_object_mut) {
+				file.remove("version");
+				file.remove("source");
+			}
+		}
+	}
+	data
+}
+
 pub(super) struct Snapshot {
 	pub data: Value,
 	pub history: Value,
@@ -59,6 +94,13 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+	/// Digest of what the judge was shown.
+	pub fn digest(&self) -> Sha256Digest {
+		Sha256Digest::of(&[
+			self.data.to_string().as_bytes(),
+			self.history.to_string().as_bytes(),
+		])
+	}
 	pub fn refusal(&self) -> Option<Judgment> {
 		(!self.failures.is_empty()).then(|| Judgment {
 			verdict: Verdict::NotYet,
@@ -164,14 +206,14 @@ async fn submitted_file(
 	path: &str,
 	named: Option<&str>,
 	read: bool,
-	manifests: &storage::LivePodManifests,
+	files: &storage::FetchedFiles,
 ) -> Result<Option<Value>> {
 	let mut verified = None;
 	for (name, run) in runs {
 		if named.is_some_and(|id| id != name) {
 			continue;
 		}
-		match storage::check(f, access, run, path, read && named.is_some(), manifests).await? {
+		match storage::check(f, access, run, path, read && named.is_some(), files).await? {
 			storage::Check::Verified(record) => {
 				if verified
 					.as_ref()
@@ -224,15 +266,14 @@ fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
 	}
 }
 
-/// Prefetch live Pod file manifests outside any database transaction or judge lock.
+/// Read the candidate's file evidence, from live Pods and saved trees, outside any database
+/// transaction or judge lock.
 pub(super) async fn prefetch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
-) -> Result<storage::LivePodManifests> {
-	if f.store.capabilities.0.runner.is_none() {
-		return Ok(storage::LivePodManifests::default());
-	}
+) -> Result<storage::FetchedFiles> {
 	let mut runs = BTreeMap::new();
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
@@ -262,43 +303,57 @@ pub(super) async fn prefetch(
 		}
 	}
 	if paths_by_run.is_empty() {
-		return Ok(storage::LivePodManifests::default());
+		return Ok(storage::FetchedFiles::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let plan_result = async {
-		let mut targets = Vec::new();
-		for (name, paths) in &paths_by_run {
-			if let Some(run) = runs.get(name) {
-				targets.extend(storage::plan_live_pod_targets(f, &mut access, run, paths).await?);
+	let targets = crate::authorization::execution::with_run_access(
+		outside,
+		&f.store,
+		&creator.metadata(),
+		true,
+		async |access| {
+			let mut targets = Vec::new();
+			for (name, paths) in &paths_by_run {
+				if let Some(run) = runs.get(name) {
+					targets.extend(storage::plan_files(f, access, run, paths).await?);
+				}
 			}
-		}
-		Ok(targets)
-	}
-	.await;
-	let targets = access.finish(plan_result).await?;
-	storage::fetch_live_pod_manifests(f, targets).await
+			Ok(targets)
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	storage::fetch_files(outside, f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
 /// reads even if a previous collection allowed the same Run. No Run history leaves this service.
 pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
-	let manifests = prefetch(f, scope, c).await?;
+	let files = prefetch(outside, f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let result =
-		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &manifests)).await;
-	access.finish(result).await
+	// This reads the evidence and writes nothing, so it leaves the Card free.
+	let metadata = creator.metadata();
+	Access::scoped_with_setup(
+		outside,
+		async || {
+			super::super::during_pass(
+				nonblocking_lock,
+				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+			)
+			.await
+		},
+		async |access| {
+			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)
 }
 
 pub(super) async fn assemble(
@@ -306,7 +361,7 @@ pub(super) async fn assemble(
 	scope: &TenancyScope,
 	access: &mut Access,
 	c: &JudgeCandidate,
-	manifests: &storage::LivePodManifests,
+	files: &storage::FetchedFiles,
 ) -> Result<Snapshot> {
 	let exec = &c.exec;
 	let mut runs = BTreeMap::new();
@@ -406,7 +461,7 @@ pub(super) async fn assemble(
 	let mut read_backs = Vec::new();
 	let (paths, remaining) = read_back_paths(&runs, &c.output_dir);
 	for (name, path) in paths {
-		match storage::check(f, access, &runs[name.as_str()], &path, true, manifests).await {
+		match storage::check(f, access, &runs[name.as_str()], &path, true, files).await {
 			Ok(storage::Check::Verified(file)) => {
 				read_backs.push(json!({"participant":name,"file":file}))
 			}
@@ -414,9 +469,8 @@ pub(super) async fn assemble(
 			Ok(storage::Check::Stale) => {
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
-			Ok(storage::Check::Unavailable) | Err(Error::Forbidden | Error::NotFound(_)) => {
-				packet.omitted += 1
-			}
+			Ok(storage::Check::Unavailable)
+			| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
 			Err(e) => return Err(e),
 		}
 	}
@@ -436,7 +490,7 @@ pub(super) async fn assemble(
 					&absolute,
 					participant.as_deref(),
 					read,
-					manifests,
+					files,
 				)
 				.await?;
 				(
@@ -530,7 +584,7 @@ pub(super) async fn assemble(
         "aidash_deliverable_record":packet.deliverable,"aidash_captured_shell_results":packet.commands,
         "aidash_item_evidence":metadata});
 	let fingerprint = digest(&json!([
-		data,
+		by_content(&data),
 		packet.digest,
 		exec.evidence_requirements,
 		packet.failures
@@ -547,6 +601,36 @@ pub(super) async fn assemble(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_same_bytes_are_the_same_evidence_from_a_pod_and_from_its_copy() {
+		let data = |version: &str, source: &str, digest: &str| {
+			let file =
+				json!({"path": "out.txt", "version": version, "source": source, "digest": digest});
+			json!({
+				"transcript": {"first_readings": [{"participant": "reader", "source": "task_pod"}]},
+				"aidash_item_evidence": {
+					"checks": [
+						{"requirement": {}, "satisfied": true, "observation": {"file": file, "participant": "reader"}},
+						{"requirement": {}, "satisfied": false, "observation": null},
+					],
+					"verified_read_backs": [{"participant": "reader", "file": file}],
+				},
+			})
+		};
+		let pod = by_content(&data("pod:1:1:a", "task_pod", "a"));
+		assert_eq!(pod, by_content(&data("v2:a", "task_layer", "a")));
+		assert_ne!(pod, by_content(&data("v2:b", "task_layer", "b")));
+	}
+
+	#[test]
+	fn only_a_runner_that_does_not_answer_is_an_outage() {
+		use aidash_application::upstream::Service;
+		let failed = |service| Error::upstream(service, "file_manifest", "connection reset");
+		assert!(is_runner_outage(&failed(Service::Runner)));
+		assert!(!is_runner_outage(&failed(Service::ModelProvider)));
+		assert!(!is_runner_outage(&Error::OrchestrationUnavailable));
+	}
 
 	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {

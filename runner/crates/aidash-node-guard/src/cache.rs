@@ -1,18 +1,7 @@
-//! The Python and Rust guards share the lock, pins, and install journal during rollout.
+//! Guard processes share the lock, pins, and install journal.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt, io::BufRead};
-
-#[derive(Debug)]
-pub struct CacheFull(String);
-
-impl fmt::Display for CacheFull {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "node cache full: {}", self.0)
-	}
-}
-
-impl std::error::Error for CacheFull {}
+use std::{collections::HashSet, io::BufRead};
 
 fn run_copy(cmd: &mut Command, seconds: u64) -> Result<()> {
 	let mut err = tempfile::tempfile()?;
@@ -34,7 +23,7 @@ fn run_copy(cmd: &mut Command, seconds: u64) -> Result<()> {
 			let text = String::from_utf8_lossy(&line);
 			let lower = text.to_ascii_lowercase();
 			if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
-				return Err(CacheFull(text.trim().to_owned()).into());
+				return Err(GuardError::CacheFull(text.trim().to_owned()));
 			}
 			line.clear();
 		}
@@ -102,9 +91,9 @@ struct Cache {
 fn finish_image_copy(copied: Result<()>, unmounted: Result<()>) -> Result<()> {
 	if let Err(unmount_err) = unmounted {
 		return match copied {
-			Err(copy_err) => bail!(
-				"image source unmount failed ({unmount_err:#}) after copy error ({copy_err:#})"
-			),
+			Err(copy_err) => {
+				bail!("image source unmount failed ({unmount_err}) after copy error ({copy_err})")
+			}
 			Ok(()) => Err(unmount_err),
 		};
 	}
@@ -377,7 +366,7 @@ impl Cache {
 			fs::create_dir(&work)?;
 			let mut consumed = 0u64;
 			let mut buffer = vec![0u8; 1 << 20];
-			// preserve_order keeps the wire order used by Python files.values().
+			// preserve_order keeps the wire order of the manifest.
 			for (name, expected) in paths {
 				let mut length = [0; 8];
 				stream.read_exact(&mut length)?;
@@ -487,8 +476,8 @@ mod tests {
 				})
 				.expect_err(label);
 			assert!(
-				err.downcast_ref::<CacheFull>().is_some(),
-				"{label}: expected CacheFull, got {err:#}"
+				err.is_cache_full(),
+				"{label}: expected CacheFull, got {err}"
 			);
 			assert_eq!(
 				exit_status_for_error(&["node-cache", "image"], &err),
@@ -510,7 +499,7 @@ mod tests {
 			})
 			.expect_err("permission denied");
 		assert!(
-			other_err.downcast_ref::<CacheFull>().is_none(),
+			!other_err.is_cache_full(),
 			"non-capacity failure must not map to CacheFull"
 		);
 		assert_eq!(
@@ -534,16 +523,16 @@ mod tests {
 					"echo 'cp: error writing a: No space left on device' >&2; exit 1",
 				]);
 				let copied = cache.copy_image_into(1024, cmd, 30);
-				let unmounted: Result<()> = Err(anyhow::anyhow!("unmount busy"));
+				let unmounted: Result<()> = Err(GuardError::msg("unmount busy"));
 				finish_image_copy(copied, unmounted)
 			})
 			.expect_err("unmount failure must propagate");
-		assert!(both_failed.downcast_ref::<CacheFull>().is_none());
+		assert!(!both_failed.is_cache_full());
 		assert_eq!(
 			exit_status_for_error(&["node-cache", "image"], &both_failed),
 			1
 		);
-		let msg = format!("{both_failed:#}");
+		let msg = both_failed.to_string();
 		assert!(
 			msg.contains("unmount busy") && msg.contains("No space left on device"),
 			"{msg}"
@@ -561,7 +550,7 @@ mod tests {
 				finish_image_copy(copied, Ok(()))
 			})
 			.expect_err("copy capacity failure");
-		assert!(clean_unmount_full.downcast_ref::<CacheFull>().is_some());
+		assert!(clean_unmount_full.is_cache_full());
 		assert_eq!(
 			exit_status_for_error(&["node-cache", "image"], &clean_unmount_full),
 			75

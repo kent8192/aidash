@@ -12,10 +12,13 @@
 //!   SHA-256 BEFORE returning (zero bytes sent externally on corruption).
 //! - Execution authority is rechecked on initial send, 401 refresh retry,
 //!   history replay, and worker restart.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result, apps::execution::repositories::operations::pods, database::native, store::Store,
+};
 use aidash_application::{
 	ports::{
 		blob_store::BlobReader,
+		capabilities::{execution_pod::ManifestFile, pod_operations::PodContext},
 		execution::media::{MediaOpener, OpenedMedia},
 	},
 	tenancy::TenancyScope,
@@ -92,60 +95,30 @@ impl StoreMediaOpener {
 		scratch_path: &str,
 		reservation: Option<&mut SpoolReservation>,
 	) -> Result<OpenedMedia> {
-		let pod = self.pod_context().await?;
-		let file =
-			aidash_application::capabilities::pod::files::snapshot_file(&pod, scratch_path).await?;
+		let (store, run, tenant) = (self.store.clone(), self.run.clone(), self.tenant.clone());
+		let path = scratch_path.to_owned();
+		// The provider call that sends `handle` holds this task's capability.
+		let (pod, file) = on_own_root(move |outside| {
+			Box::pin(async move {
+				let pod = pod_context(outside, &store, &run, &tenant).await?;
+				let file = aidash_application::capabilities::pod::files::snapshot_file(
+					outside, &pod, &path,
+				)
+				.await?;
+				Ok((pod, file))
+			})
+		})
+		.await?;
 		if file.size != handle.size_bytes || file.sha256 != handle.sha256 {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
-		let mut spool_file = self
+		let spool_file = self
 			.spool_file(handle, "scratch_verify", reservation)
 			.await?;
-		let mut writer = tokio::io::BufWriter::with_capacity(
-			64 * 1024,
-			tokio::fs::OpenOptions::new()
-				.write(true)
-				.create_new(true)
-				.open(spool_file.path())
-				.await
-				.map_err(|e| spool_file.map_io_error(e))?,
-		);
-		let mut hasher = Sha256::new();
-		let mut offset = 0u64;
-		while offset < file.size {
-			let block =
-				aidash_application::capabilities::pod::files::read_part(&pod, &file, offset)
-					.await?;
-			offset = offset
-				.checked_add(block.len() as u64)
-				.filter(|&total| total <= handle.size_bytes)
-				.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-			hasher.update(&block);
-			writer
-				.write_all(&block)
-				.await
-				.map_err(|e| spool_file.map_io_error(e))?;
-		}
-		let actual_sha = format!("{:x}", hasher.finalize());
-		if offset != handle.size_bytes || actual_sha != handle.sha256 {
-			// Dropping `spool_file` immediately unlinks the temp file and releases quota.
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		writer
-			.flush()
-			.await
-			.map_err(|e| spool_file.map_io_error(e))?;
-		drop(writer);
-		spool_file.set_written_bytes(offset);
-		let verified_file = tokio::fs::File::open(spool_file.path())
-			.await
-			.map_err(|e| spool_file.map_io_error(e))?;
-		Ok(OpenedMedia {
-			reader: Box::pin(verified_file),
-			size_bytes: offset,
-			sha256: actual_sha,
-			_guard: Some(Box::new(spool_file)),
+		on_own_root(move |outside| {
+			Box::pin(async move { copy_scratch(outside, &pod, &file, spool_file).await })
 		})
+		.await
 	}
 
 	/// A spool file for `handle`: from the request's reservation when it has
@@ -315,39 +288,120 @@ impl StoreMediaOpener {
 			}
 		}
 	}
+}
 
-	async fn pod_context(
-		&self,
-	) -> Result<aidash_application::ports::capabilities::pod_operations::PodContext> {
-		let mut tx = self.store.pool.begin(&self.tenancy()?).await?;
-		let subject: Option<String> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("root_subject"))
-				.from(Alias::new("authorization_execution"))
-				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(self.run.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		let subject = subject.ok_or(Error::Forbidden)?;
-		let mut access = crate::apps::identity::services::access::Access::begin_subject(
-			&self.store,
-			&self.tenant,
+/// Run `work` on a child task that has its own capability.
+async fn on_own_root<T: Send + 'static>(
+	work: impl for<'a> FnOnce(
+		&'a mut aidash_application::OutsideTx,
+	) -> futures_util::future::BoxFuture<'a, Result<T>>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	crate::database::provider_io::try_isolated_root(work)
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+}
+
+/// The Pod of the Run's Scratch Space, placed with no transaction open if it
+/// has none (ADR 0255 §4).
+async fn pod_context(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &Run,
+	tenant: &str,
+) -> Result<PodContext> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let subject = store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let subject: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("root_subject"))
+					.from(Alias::new("authorization_execution"))
+					.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			Ok(subject)
+		})
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let mut rounds = pods::Rounds::default();
+	loop {
+		let attempt = crate::apps::identity::services::access::Access::scoped_subject(
+			outside,
+			store,
+			tenant,
 			&subject,
 			false,
+			async |access| {
+				pods::tool_context(store, access, &run.metadata(), rounds.placed())
+					.await
+					.map_err(Error::from)
+			},
 		)
-		.await?;
-		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
-			&self.store,
-			&mut access,
-			&self.run.metadata(),
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("Execution Pod".into()))?;
-		access.finish(Ok(())).await?;
-		Ok(pod)
+		.await;
+		if let std::ops::ControlFlow::Break(pod) = rounds.settle(outside, store, attempt).await {
+			return pod?.ok_or_else(|| Error::NotFound("Execution Pod".into()));
+		}
 	}
+}
+
+/// Copy a Scratch Space file into `spool_file`, refusing bytes that differ
+/// from what the manifest listed.
+async fn copy_scratch(
+	outside: &mut aidash_application::OutsideTx,
+	pod: &PodContext,
+	file: &ManifestFile,
+	mut spool_file: SpoolFile,
+) -> Result<OpenedMedia> {
+	let mut writer = tokio::io::BufWriter::with_capacity(
+		64 * 1024,
+		tokio::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(spool_file.path())
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?,
+	);
+	let mut hasher = Sha256::new();
+	let mut offset = 0u64;
+	while offset < file.size {
+		let block =
+			aidash_application::capabilities::pod::files::read_part(outside, pod, file, offset)
+				.await?;
+		offset = offset
+			.checked_add(block.len() as u64)
+			.filter(|&total| total <= file.size)
+			.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		hasher.update(&block);
+		writer
+			.write_all(&block)
+			.await
+			.map_err(|e| spool_file.map_io_error(e))?;
+	}
+	let actual_sha = format!("{:x}", hasher.finalize());
+	if offset != file.size || actual_sha != file.sha256 {
+		// Dropping `spool_file` immediately unlinks the temp file and releases quota.
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	writer
+		.flush()
+		.await
+		.map_err(|e| spool_file.map_io_error(e))?;
+	drop(writer);
+	spool_file.set_written_bytes(offset);
+	let verified_file = tokio::fs::File::open(spool_file.path())
+		.await
+		.map_err(|e| spool_file.map_io_error(e))?;
+	Ok(OpenedMedia {
+		reader: Box::pin(verified_file),
+		size_bytes: offset,
+		sha256: actual_sha,
+		_guard: Some(Box::new(spool_file)),
+	})
 }
 
 #[async_trait]

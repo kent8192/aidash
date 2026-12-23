@@ -28,7 +28,7 @@ pub fn describe_scratch_paths(
 				.into();
 			}
 			if reference.id == "aidash.shell" {
-				"Task Pod commands run with /bin/sh -c. Use POSIX shell syntax, for example: mkdir -p skills/a/references skills/b/references. Explicitly select an installed interpreter when you need its extensions. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+				"Task Pod commands run with Bash when the image has /bin/bash, and with /bin/sh otherwise. Use POSIX shell syntax for a command that must work in any image, or explicitly select an installed interpreter when its behavior matters. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 			} else {
 				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 			}
@@ -703,7 +703,11 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "task_plan_reject"
 		| "task_plan_observe"
 		| "team_stop"
+		| "request_reply"
 		| "queue_resume"
+		| "taint_confirm"
+		| "taint_waive"
+		| "pilot_decide"
 		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
@@ -847,6 +851,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		super::preinstalled::MEMORY_AMEND => {
+			behavior.concurrency = Concurrency::MemoryEdit;
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
 			behavior.effect = ToolEffect::Idempotent;
@@ -1085,7 +1090,15 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "queue_resume"
+		"task_plan_confirm"
+		| "task_plan_reject"
+		| "team_stop"
+		| "request_reply"
+		| "queue_resume"
+		| "taint_confirm"
+		| "taint_waive"
+		| "pilot_decide"
+		| "report_invalid_input"
 		| "playbook_draft" => behavior.effect = ToolEffect::Idempotent,
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
@@ -1095,7 +1108,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 		}
 		"write_note" | "queue_delivery_decide" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "queue_enqueue" => {
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "conductor_ask"
+		| "queue_enqueue" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
@@ -1234,16 +1248,22 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_plan_reject",
 	"task_plan_observe",
 	"team_stop",
+	"request_reply",
 	"queue_resume",
+	"taint_confirm",
+	"taint_waive",
+	"pilot_decide",
 	"ask",
 	"pass",
 	"work_return",
 	"write_note",
 	"topology_request",
+	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
+	"report_invalid_input",
 	"work_handoff",
 	"aidash_api_catalog",
 	"tenant_overview",
@@ -1538,17 +1558,23 @@ mod tests {
 				"task_plan_reject",
 				"task_plan_observe",
 				"team_stop",
+				"request_reply",
 				"queue_resume",
+				"taint_confirm",
+				"taint_waive",
+				"pilot_decide",
 				"work_handoff",
 				"ask",
 				"pass",
 				"write_note",
 				"work_return",
 				"topology_request",
+				"conductor_ask",
 				"queue_enqueue",
 				"queue_delivery_read",
 				"queue_delivery_decide",
-				"queue_wave_read"
+				"queue_wave_read",
+				"report_invalid_input"
 			])
 		);
 		for name in ["queue_delivery_read", "queue_wave_read"] {

@@ -100,16 +100,24 @@ async fn receipt(
 	id: Uuid,
 	tenant: &str,
 ) -> Result<Option<Receipt>> {
-	crate::database::native::query_as(
-		&Query::select()
+	// Purge reads a receipt after it locked the Runs, and an absent receipt left
+	// no lock behind.
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(id)];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
+	crate::database::lock_order::queries::query_optional_as(
+		tx,
+		resource,
+		keys,
+		crate::database::lock_order::LockMode::Share,
+		behavior,
+		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("tenant").eq(tenant))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
 	.await
 }
 /// Caller holds current Tenant policy before capacity/receiving-owner locks.
@@ -226,17 +234,24 @@ async fn project(
 	{
 		return Err(blocked());
 	}
-	let raw: Option<aidash_domain::run_state::RawRun> = crate::database::query_as(
-		&Query::select()
-			.column(Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(record.id)))
-			.and_where(Expr::col("tenant").eq(record.tenant.clone()))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
+	let keys = vec![crate::database::lock_order::LockKey::Uuid(record.id)];
+	let resource = crate::database::lock_order::LockResource::TaskExecutions;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
+	let raw: Option<aidash_domain::run_state::RawRun> =
+		crate::database::lock_order::queries::query_optional_record(
+			&mut *tx,
+			resource,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			Query::select()
+				.column(Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(record.id)))
+				.and_where(Expr::col("tenant").eq(record.tenant.clone()))
+				.to_owned(),
+		)
+		.await?;
 	let (
 		phase,
 		control,
@@ -338,18 +353,67 @@ pub(crate) async fn purge_in(
 	node: &str,
 	capture: bool,
 ) -> Result<Vec<String>> {
-	let records: Vec<Record> = crate::database::native::query_as(
-		&Query::select()
+	let records: Vec<Record> = crate::database::lock_order::queries::query_all_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(Asterisk)
 			.from(Alias::new("authorization_remote_admissions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("node").eq(node))
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		Some("id"),
 	)
-	.fetch_all(&mut *tx)
 	.await?;
+	// Pre-lock receipts (1030) before runs (1720) in ascending ID order so
+	// multiple admissions in one purge never invert 1720 -> 1030.
+	if !records.is_empty() {
+		let ids: Vec<Uuid> = records.iter().map(|record| record.id).collect();
+		crate::database::lock_order::query_all(
+			&mut *tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts,
+			ids.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(TABLE))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_owned(),
+			None,
+			Some("id"),
+		)
+		.await?;
+		crate::database::lock_order::query_all(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			ids.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.order_by(Alias::new("id"), Order::Asc)
+				.to_owned(),
+			None,
+			Some("id"),
+		)
+		.await?;
+	}
 	let mut sources = Vec::new();
 	for record in records {
 		let activation = project(tx, deployment, &record).await?;
@@ -372,17 +436,26 @@ pub(crate) async fn sources_in(
 	tenant: &str,
 	node: &str,
 ) -> Result<Vec<String>> {
-	let saved: Vec<Receipt> = crate::database::native::query_as(
-		&Query::select()
+	let keys = vec![crate::database::lock_order::LockKey::Text(format!(
+		"{tenant}:{node}"
+	))];
+	let resource = crate::database::lock_order::LockResource::AuthorizationRemoteTerminalReceipts;
+	let behavior = crate::database::lock_order::late_in(&mut *tx, resource, &keys).await?;
+	let saved: Vec<Receipt> = crate::database::lock_order::queries::query_all_as(
+		&mut *tx,
+		resource,
+		keys,
+		crate::database::lock_order::LockMode::Share,
+		behavior,
+		Query::select()
 			.column(Asterisk)
 			.from(Alias::new(TABLE))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("node").eq(node))
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		Some("id"),
 	)
-	.fetch_all(&mut *tx)
 	.await?;
 	saved
 		.into_iter()

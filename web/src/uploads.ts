@@ -118,6 +118,9 @@ export type UploadProgress = (sent: number, total: number) => void;
 const ASSEMBLY_POLL_MS = 2000;
 /** Server errors in a row after which waiting for an assembly stops. */
 const ASSEMBLY_SERVER_TRIES = 5;
+/** 409 codes that clear by asking again. */
+const PASSING_CONFLICT =
+  /\b(?:UPLOAD_ASSEMBLING|UPLOAD_BUSY|UPLOAD_RESERVATION_CHANGED|BLOB_DELETING)\b/;
 
 /**
  * Waits until the server assembled every part of upload `id` into one file
@@ -140,10 +143,11 @@ export async function whenAssembled(id: string, length: number) {
     });
     if (response.status === 204) return;
     const text = await response.text().catch(() => "");
-    // Still assembling, held by another request, or the request rate.
+    // Still assembling, held by another request, a lease that changed hands,
+    // or the request rate.
     const waiting =
       response.status === 429 ||
-      (response.status === 409 && /UPLOAD_ASSEMBLING|UPLOAD_BUSY/.test(text));
+      (response.status === 409 && PASSING_CONFLICT.test(text));
     // A passing server error is tried a few times, not for ever.
     const passing =
       response.status >= 500 && ++failures < ASSEMBLY_SERVER_TRIES;
@@ -200,16 +204,14 @@ async function sendFile(
       onShouldRetry: (error) => {
         const response = error.originalResponse;
         const status = response?.getStatus() ?? 0;
-        if (
-          status === 409 &&
-          /\bobject_storage_full\b/.test(response?.getBody() ?? "")
-        )
-          return false;
+        if (status === 409) {
+          return (
+            PASSING_CONFLICT.test(response?.getBody() ?? "") ||
+            /\bUPLOAD_OFFSET_MISMATCH\b/.test(response?.getBody() ?? "")
+          );
+        }
         return (
-          status === 429 ||
-          status === 409 ||
-          status === 423 ||
-          !(status >= 400 && status < 500)
+          status === 429 || status === 423 || !(status >= 400 && status < 500)
         );
       },
       onProgress: onProgress ?? null,

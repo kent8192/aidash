@@ -52,6 +52,10 @@ def compression_opt_out(credential, model, route, verified_ms, expires_ms):
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 ```
 
+Set `wire_api` in the model definition before computing the digest. A new
+definition that omits it and carries `compression_opt_out` is registered with
+`chat`, the value this example assumes.
+
 The digest binds the administrator's verification to the exact settings. It
 does not query the account. Repeat the check and register a new model version
 when account settings, credentials, routes or the wire API change. Existing

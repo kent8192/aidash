@@ -10,6 +10,7 @@
 //! is expired ([`RunLease::take`]); a renewal extends it only while it still
 //! names the worker ([`RunLease::renew`]). Whichever commits first wins and
 //! the other matches no row.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
@@ -17,8 +18,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockBehavior, LockType, OnConflict, PostgresQueryBuilder,
-	Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, IntoIden, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -74,18 +75,24 @@ impl RunLease {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<bool> {
-		let (sql, values) = Query::select()
-			.expr_as(
-				Expr::col("until").lte(Expr::current_timestamp()),
-				Alias::new("expired"),
-			)
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.build(PostgresQueryBuilder);
-		if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-			return Ok(row.get("expired").map_err(FrameworkError::from)?);
+		let expired: Option<bool> = lock_order::scalar_optional(
+			tx,
+			LockResource::RunLeases,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::SkipLocked),
+			Query::select()
+				.expr_as(
+					Expr::col("until").lte(Expr::current_timestamp()),
+					Alias::new("expired"),
+				)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.await?;
+		if let Some(expired) = expired {
+			return Ok(expired);
 		}
 		// SKIP LOCKED and an absent lease both produce an empty result.
 		Ok(Self::deadline(tx, run).await?.is_none())

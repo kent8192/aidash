@@ -1,16 +1,18 @@
 //! Persistent allocation identity, receipt delivery, and constant-cost activity reads.
-use crate::canonical::allocation_digest;
 use crate::{
-	Controller, Failure, Reply, bad,
+	Controller, Failure, Reply, bad, conflict,
 	journal::{mkdir, read, save},
+	refusal::unwritten,
+	task_pods::Placed,
 	unavailable,
 };
-use aidash_runner_protocol::control::*;
-use axum::{
-	Json,
-	http::StatusCode,
-	response::{IntoResponse, Response},
+use aidash_runner_proof::allocation_digest;
+use aidash_runner_protocol::{
+	control::*,
+	task::{AllocationHealth, CapacityMetrics},
 };
+use anyhow::Context;
+use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -22,6 +24,36 @@ use std::{
 	time::Duration,
 };
 use uuid::Uuid;
+
+/// Keeps a Pod readable until the evidence of its time is saved.
+const RECEIPT_FINALIZER: &str = "aidash.dev/allocation-receipt";
+/// How long a Pod may take to end once its writer is known to be stopped. The
+/// monitor saves a later receipt.
+const STOPPED_WAIT: Duration = Duration::from_secs(10);
+const DELETE_WAIT: Duration = Duration::from_secs(70);
+
+/// Whom the time of an isolated Pod is charged to.
+pub(crate) struct Origin {
+	pub tenant: String,
+	/// Identifies the request that the Pod runs.
+	pub digest: String,
+}
+impl Origin {
+	/// Write it on the Pod, where a Runner that restarts right after the creation
+	/// still finds it.
+	pub(crate) fn mark(self, operation: Uuid, pod: &mut Pod) {
+		pod.metadata.annotations.get_or_insert_default().extend([
+			("aidash/area".into(), operation.to_string()),
+			("aidash/epoch".into(), "1".into()),
+			("aidash/tenant".into(), self.tenant),
+			("aidash/digest".into(), self.digest),
+		]);
+		pod.metadata
+			.finalizers
+			.get_or_insert_default()
+			.push(RECEIPT_FINALIZER.into());
+	}
+}
 
 pub(crate) struct Index {
 	_owner: File,
@@ -64,27 +96,6 @@ fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 		.collect::<io::Result<Vec<_>>>()?;
 	entries.sort();
 	Ok(entries)
-}
-
-fn tasks(root: &Path) -> io::Result<Vec<(PathBuf, Value)>> {
-	let mut result = Vec::new();
-	for dir in files(&root.join("task-pods"))? {
-		let marker = dir.join("placement.json");
-		if !dir.is_dir() || !marker.try_exists()? {
-			continue;
-		}
-		let binding = read(&marker)?;
-		let pod = binding["pod_id"].as_str().ok_or_else(invalid)?;
-		if dir.file_name().and_then(|s| s.to_str()) != Some(pod) {
-			return Err(invalid());
-		}
-		let generation = binding["pod_generation"].as_u64().ok_or_else(invalid)?;
-		result.push((
-			dir.join(format!("task-{pod}-{generation}")),
-			binding["scratch_space_id"].clone(),
-		));
-	}
-	Ok(result)
 }
 
 fn legacy(path: &Path) -> bool {
@@ -250,10 +261,7 @@ fn initialize(root: &Path) -> io::Result<Index> {
 }
 
 fn mismatch() -> Failure {
-	let mut failure = bad();
-	failure.0 = StatusCode::CONFLICT;
-	failure.1.message = "allocation receipt identity mismatch".into();
-	failure
+	conflict("allocation receipt identity mismatch")
 }
 
 fn receipt(record: &Value, id: Uuid, instance: Uuid) -> Reply<Option<AllocationReceipt>> {
@@ -376,7 +384,7 @@ impl Controller {
 			return Err(mismatch());
 		}
 		record["acknowledged"] = json!(true);
-		save(&path, &record).map_err(|_| unavailable())?;
+		save(&path, &record).map_err(unwritten)?;
 		Ok(AllocationAcknowledgement {
 			instance,
 			allocation_id: id,
@@ -385,57 +393,117 @@ impl Controller {
 		})
 	}
 
-	pub(crate) async fn allocations(&self) -> Reply<Response> {
+	/// The Task Pods in Kubernetes whose start this Runner proved or saw fail.
+	pub(crate) async fn allocation_health(&self) -> Reply<Vec<AllocationHealth>> {
 		let mut rows = Vec::new();
 		let now = chrono::Utc::now().timestamp();
-		for (dir, space) in tasks(&self.root).map_err(|_| unavailable())? {
-			let mut records = files(&dir.join("execution-v2-spaces")).map_err(|_| unavailable())?;
-			if records.is_empty() {
-				let key = dir
-					.file_name()
-					.and_then(|s| s.to_str())
-					.ok_or_else(unavailable)?;
-				let pod = crate::execution_pod::pod_name(&json!({"scratch_space_id":key}))?;
-				let current = self
-					.root
-					.join("execution-v2-spaces")
-					.join(format!("{pod}.json"));
-				if current.try_exists().map_err(|_| unavailable())? {
-					records.push(current);
-				}
-			}
-			for file in records {
-				if file.extension().is_none_or(|x| x != "json") {
-					continue;
-				}
-				let v = read(&file).map_err(|_| unavailable())?;
-				let problem = ["startup_problem", "image_fallback", "crash_action"]
-					.into_iter()
-					.filter(|k| {
-						*k != "crash_action"
-							|| v[*k]["cause"] == "broken_system"
-							|| v[*k]["at"].as_f64().unwrap_or_default() > (now - 3600) as f64
-					})
-					.map(|k| &v[k])
-					.find(|x| x.is_object())
-					.unwrap_or(&Value::Null);
-				let stopped = v["admitted"] == false
-					&& v["unconfirmed_stop"] == false
-					&& v["stopped_at"].is_number();
-				let uid = [
-					&v["admitted_pod_uid"],
-					if stopped { &Value::Null } else { &v["pod_uid"] },
-					&problem["uid"],
-					&problem["failed_uid"],
-				]
+		let text = |v: &Value| v.as_str().map(str::to_owned);
+		for Placed { placement, .. } in self.placed_pods().await? {
+			let v = self.space_record(&placement)?;
+			let problem = ["startup_problem", "image_fallback", "crash_action"]
 				.into_iter()
-				.find(|x| x.is_string());
-				if uid.is_some() || !problem["cause"].is_null() {
-					rows.push(json!({"scratch_space_id":space,"pod_uid":uid,"cause":problem["cause"],"asked":problem["asked"],"detail":problem["detail"]}));
-				}
+				.filter(|k| {
+					*k != "crash_action"
+						|| v[*k]["cause"] == "broken_system"
+						|| v[*k]["at"].as_f64().unwrap_or_default() > (now - 3600) as f64
+				})
+				.map(|k| &v[k])
+				.find(|x| x.is_object())
+				.unwrap_or(&Value::Null);
+			let stopped = v["admitted"] == false
+				&& v["unconfirmed_stop"] == false
+				&& v["stopped_at"].is_number();
+			let pod_uid = [
+				&v["admitted_pod_uid"],
+				if stopped { &Value::Null } else { &v["pod_uid"] },
+				&problem["uid"],
+				&problem["failed_uid"],
+			]
+			.into_iter()
+			.find_map(text);
+			let cause = text(&problem["cause"]);
+			if pod_uid.is_none() && cause.is_none() {
+				continue;
+			}
+			rows.push(AllocationHealth {
+				scratch_space_id: identity(&placement["scratch_space_id"])
+					.map_err(|_| unavailable())?,
+				pod_uid,
+				cause,
+				asked: text(&problem["asked"]),
+				detail: text(&problem["detail"]),
+				memory_bytes: None,
+				memory_limit: None,
+				threads: None,
+				process_limit: None,
+				commands: None,
+			});
+		}
+		Ok(rows)
+	}
+
+	pub(crate) async fn capacity(&self) -> Reply<CapacityMetrics> {
+		let mut m = CapacityMetrics {
+			unavailable: Default::default(),
+			oldest_seconds: Default::default(),
+			crashes_last_hour: Default::default(),
+			max_crashes_last_hour: 0,
+			sampled: 0,
+			over_memory: 0,
+			// This Runner deletes none (ADR 0217).
+			orphans_deleted: 0,
+		};
+		let t = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
+		let mut records = Vec::new();
+		for file in files(&self.root.join("execution-v2-spaces")).map_err(|_| unavailable())? {
+			if file.extension().is_some_and(|x| x == "json") {
+				records.push(read(&file).map_err(|_| unavailable())?);
 			}
 		}
-		Ok(Json(rows).into_response())
+		for Placed { uid, placement } in self.placed_pods().await? {
+			records.push(self.space_record(&placement)?);
+			let samples = self.task_journal(&placement)?.join("samples.json");
+			let sample = match read(&samples) {
+				Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+				sample => sample.map_err(|_| unavailable())?,
+			};
+			let Some(row) = sample["rows"]
+				.as_array()
+				.and_then(|rows| rows.last())
+				.filter(|_| sample["pod_uid"] == uid)
+			else {
+				continue;
+			};
+			if let (Some(at), Some(memory)) = (row[0].as_f64(), row[1].as_u64())
+				&& (0.0..=15.0).contains(&(t - at))
+			{
+				m.sampled += 1;
+				m.over_memory += u64::from(
+					placement["capacity"]["memory_bytes"]
+						.as_u64()
+						.is_some_and(|limit| u128::from(memory) * 5 >= u128::from(limit) * 4),
+				);
+			}
+		}
+		for record in records {
+			let problem = &record["startup_problem"];
+			if let Some(cause) = problem["cause"].as_str() {
+				*m.unavailable.entry(cause.into()).or_default() += 1;
+				let oldest = m.oldest_seconds.entry(cause.into()).or_default();
+				*oldest = oldest.max(t - problem["since"].as_f64().unwrap_or(t));
+			}
+			let mut recent = 0;
+			for crash in record["pod_crashes"].as_array().into_iter().flatten() {
+				if let Some(cause) = crash["cause"].as_str()
+					&& crash["at"].as_f64().is_some_and(|at| at >= t - 3600.)
+				{
+					recent += 1;
+					*m.crashes_last_hour.entry(cause.into()).or_default() += 1;
+				}
+			}
+			m.max_crashes_last_hour = m.max_crashes_last_hour.max(recent);
+		}
+		Ok(m)
 	}
 }
 
@@ -494,6 +562,21 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 	Some(r)
 }
 
+/// Whether no container of a Pod that is being deleted ever started, or can still
+/// start: the scheduler skips the Pod, or its kubelet has ended it.
+fn never_ran(pod: &Value) -> bool {
+	let started = ["initContainerStatuses", "containerStatuses"]
+		.into_iter()
+		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
+		.any(|c| c["containerID"].as_str().is_some_and(|id| !id.is_empty()));
+	!started
+		&& (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty)
+			|| matches!(
+				pod["status"]["phase"].as_str(),
+				Some("Failed" | "Succeeded")
+			))
+}
+
 fn quarantine(v: &mut Value, reason: &str) {
 	v["quarantined"] = json!(true);
 	v["pending_reason"] = json!(reason);
@@ -501,150 +584,6 @@ fn quarantine(v: &mut Value, reason: &str) {
 }
 
 impl Controller {
-	pub(crate) async fn register_isolated_allocation(
-		&self,
-		pod_uid: Uuid,
-		pod_name: &str,
-		operation_id: Uuid,
-		tenant: &str,
-		area_id: &str,
-		epoch: u64,
-		wire_digest: &str,
-		resource_version: Option<&str>,
-	) -> anyhow::Result<()> {
-		let _lock = self.allocation_lock.lock().await;
-		let instance = self
-			.index()
-			.map_err(|_| anyhow::anyhow!("missing runner instance"))?
-			.instance;
-		confirm(&self.root, instance)?;
-		let path = self.allocation_path(pod_uid);
-		if path.try_exists()? {
-			return Ok(());
-		}
-		let record = json!({
-			"allocation_id": pod_uid,
-			"runner_instance": instance,
-			"pod_name": pod_name,
-			"operation_id": operation_id,
-			"tenant": tenant,
-			"area_id": area_id,
-			"epoch": epoch,
-			"wire_digest": wire_digest,
-			"acknowledged": false,
-			"released": false,
-			"quarantined": false,
-			"cleanup_ready": false,
-			"stop_requested": false,
-			"resource_version": resource_version,
-			"finalizers": ["aidash.dev/allocation-receipt"],
-		});
-		save(&path, &record)?;
-		Ok(())
-	}
-
-	pub(crate) async fn mark_allocation_cleanup_ready(&self, pod_uid: Uuid) -> anyhow::Result<()> {
-		let _lock = self.allocation_lock.lock().await;
-		let path = self.allocation_path(pod_uid);
-		if !path.try_exists()? {
-			return Ok(());
-		}
-		let mut record = read(&path)?;
-		record["cleanup_ready"] = json!(true);
-		record["stop_requested"] = json!(true);
-		save(&path, &record)?;
-		Ok(())
-	}
-
-	pub(crate) async fn observe_allocation_once(&self, pod_uid: Uuid) {
-		let Ok(index) = self.index() else { return };
-		let _ = self.observe_provider(pod_uid, index.instance).await;
-	}
-
-	/// Retire an isolated Pod cleanly, reconciling its allocation receipt and
-	/// clearing the `aidash.dev/allocation-receipt` finalizer before waiting
-	/// for Pod disappearance. Works even during startup recovery (before the
-	/// background allocation monitor starts) and even if a prior process
-	/// crashed between `kube.create` and `register_isolated_allocation`.
-	pub(crate) async fn retire_isolated_pod(
-		&self,
-		pod: &k8s_openapi::api::core::v1::Pod,
-	) -> anyhow::Result<()> {
-		use anyhow::Context;
-		let name = pod
-			.metadata
-			.name
-			.as_deref()
-			.context("missing isolated pod name")?;
-		let uid = pod
-			.metadata
-			.uid
-			.as_deref()
-			.context("missing isolated pod UID")?;
-		let has_receipt_finalizer = pod
-			.metadata
-			.finalizers
-			.as_ref()
-			.is_some_and(|list| list.iter().any(|f| f == "aidash.dev/allocation-receipt"));
-		if has_receipt_finalizer && let Ok(pod_uid) = Uuid::parse_str(uid) {
-			if !self.allocation_path(pod_uid).try_exists()?
-				&& let Some(op_str) = name.strip_prefix("operation-")
-				&& let Ok(operation_id) = Uuid::parse_str(op_str)
-			{
-				let annotations = pod.metadata.annotations.as_ref();
-				let area_id = annotations
-					.and_then(|a| a.get("aidash/area"))
-					.map(String::as_str)
-					.unwrap_or(op_str);
-				let wire_digest = annotations
-					.and_then(|a| a.get("aidash/digest"))
-					.map(String::as_str)
-					.unwrap_or("");
-				let epoch = annotations
-					.and_then(|a| a.get("aidash/epoch"))
-					.and_then(|s| s.parse::<u64>().ok())
-					.unwrap_or(1);
-				let tenant = annotations
-					.and_then(|a| a.get("aidash/tenant"))
-					.map(String::as_str)
-					.unwrap_or("");
-				self.register_isolated_allocation(
-					pod_uid,
-					name,
-					operation_id,
-					tenant,
-					area_id,
-					epoch,
-					wire_digest,
-					pod.metadata.resource_version.as_deref(),
-				)
-				.await?;
-			}
-			self.mark_allocation_cleanup_ready(pod_uid).await?;
-			let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-			loop {
-				self.observe_allocation_once(pod_uid).await;
-				let path = self.allocation_path(pod_uid);
-				let released = path.try_exists().unwrap_or(false)
-					&& read(&path).is_ok_and(|rec| rec["released"] == true);
-				if released {
-					break;
-				}
-				if self.kube.get(name).await?.is_none() {
-					return Ok(());
-				}
-				if tokio::time::Instant::now() >= deadline {
-					anyhow::bail!(
-						"isolated pod {name} ({uid}) allocation receipt finalizer did not clear in time"
-					);
-				}
-				tokio::time::sleep(Duration::from_millis(200)).await;
-			}
-		}
-		self.kube.delete(name, uid, Duration::from_secs(70)).await?;
-		Ok(())
-	}
-
 	pub(crate) async fn observe_allocations(&self) {
 		let Ok(index) = self.index() else { return };
 		let ids = {
@@ -669,6 +608,110 @@ impl Controller {
 			if self.observe_provider(id, index.instance).await.is_err() {
 				tracing::warn!(%id,"allocation provider unavailable");
 			}
+		}
+	}
+
+	/// Record whose time an isolated Pod takes. `None` when nobody is charged.
+	pub(crate) async fn register_allocation(&self, pod: &Pod) -> anyhow::Result<Option<Uuid>> {
+		let meta = &pod.metadata;
+		if !meta
+			.finalizers
+			.iter()
+			.flatten()
+			.any(|held| held == RECEIPT_FINALIZER)
+		{
+			return Ok(None);
+		}
+		let id = identity(&json!(meta.uid))?;
+		let name = meta.name.as_deref().context("missing Pod name")?;
+		let noted = |key: &str| {
+			meta.annotations
+				.as_ref()
+				.and_then(|notes| notes.get(key))
+				.context("missing allocation origin")
+		};
+		let _lock = self.allocation_lock.lock().await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
+		confirm(&self.root, instance)?;
+		let path = self.allocation_path(id);
+		if !path.try_exists()? {
+			let record = json!({
+				"allocation_id": id,
+				"runner_instance": instance,
+				"pod_name": name,
+				"operation_id": name.strip_prefix("operation-"),
+				"tenant": noted("aidash/tenant")?,
+				"area_id": noted("aidash/area")?,
+				"epoch": noted("aidash/epoch")?.parse::<u64>()?,
+				"wire_digest": noted("aidash/digest")?,
+				"resource_version": meta.resource_version,
+				"finalizers": meta.finalizers,
+			});
+			save(&path, &record)?;
+		}
+		Ok(Some(id))
+	}
+
+	/// Whether the stop of a Pod's writer was proved before.
+	pub(crate) fn stop_recorded_for(&self, uid: &str) -> bool {
+		identity(&json!(uid))
+			.and_then(|id| read(&self.allocation_path(id)))
+			.is_ok_and(|record| record["writer_stopped"] == true)
+	}
+
+	/// Delete an isolated Pod. A Pod whose time is charged first gives its
+	/// receipt, so this also works before the monitor runs. `stopped` says that
+	/// its writer has proved to be stopped; the end of the Pod then only matters
+	/// for the receipt, which may come later.
+	pub(crate) async fn dispose(&self, pod: &Pod, stopped: bool) -> anyhow::Result<()> {
+		let name = pod.metadata.name.as_deref().context("missing Pod name")?;
+		let uid = pod.metadata.uid.as_deref().context("missing Pod UID")?;
+		let Some(id) = self.register_allocation(pod).await? else {
+			return self.kube.delete(name, uid, DELETE_WAIT).await;
+		};
+		{
+			let _lock = self.allocation_lock.lock().await;
+			let path = self.allocation_path(id);
+			let mut record = read(&path)?;
+			record["cleanup_ready"] = json!(true);
+			record["stop_requested"] = json!(true);
+			record["writer_stopped"] = json!(stopped || record["writer_stopped"] == true);
+			save(&path, &record)?;
+		}
+		// The finalizer keeps the Pod, so this times out after the request was accepted.
+		let asked = self.kube.delete(name, uid, Duration::from_secs(1)).await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing instance"))?
+			.instance;
+		let wait = if stopped { STOPPED_WAIT } else { DELETE_WAIT };
+		let deadline = tokio::time::Instant::now() + wait;
+		loop {
+			let held = self
+				.kube
+				.get(name)
+				.await?
+				.filter(|held| held.metadata.uid.as_deref() == Some(uid));
+			if let Some(held) = &held
+				&& held.metadata.deletion_timestamp.is_none()
+			{
+				asked?;
+				anyhow::bail!("Kubernetes did not accept the Pod deletion");
+			}
+			if let Err(error) = self.observe_provider(id, instance).await {
+				tracing::warn!(%id, %error, "allocation provider unavailable");
+			}
+			if held.is_none() {
+				return Ok(());
+			}
+			if tokio::time::Instant::now() >= deadline {
+				anyhow::ensure!(stopped, "the Pod has not ended");
+				return Ok(());
+			}
+			tokio::time::sleep(Duration::from_millis(250)).await;
 		}
 	}
 
@@ -699,7 +742,7 @@ impl Controller {
 				.saturating_add(1)
 		);
 		if identity(&metadata["uid"]).ok() != Some(id) {
-			if v["receipt"].is_null() {
+			if v["receipt"].is_null() && v["unused"] != true {
 				v["pending_reason"] = json!("allocation provider identity/evidence lost");
 				v["evidence_lost"] = json!(true);
 			} else {
@@ -725,6 +768,7 @@ impl Controller {
 		if instant(start).is_some() {
 			v["started_at"] = start.clone();
 		}
+		let draining = !metadata["deletionTimestamp"].is_null();
 		let observed = provider_receipt(&v, &pod);
 		if !v["receipt"].is_null() && observed.as_ref() != Some(&v["receipt"]) {
 			quarantine(
@@ -738,6 +782,13 @@ impl Controller {
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");
+		} else if v["receipt"].is_null() && draining && never_ran(&pod) {
+			// Nothing ran, so there is nothing to charge and no receipt to deliver.
+			v["unused"] = json!(true);
+			v["acknowledged"] = json!(true);
+			v.as_object_mut()
+				.ok_or_else(invalid)?
+				.remove("pending_reason");
 		} else if v["stop_requested"] == true
 			|| matches!(
 				pod["status"]["phase"].as_str(),
@@ -745,7 +796,6 @@ impl Controller {
 			) {
 			v["pending_reason"] = json!("provider start/stop evidence unavailable");
 		}
-		let draining = !metadata["deletionTimestamp"].is_null();
 		let cleanup = v["cleanup_ready"] == true
 			&& (v["idle_cleanup_ready"] != true
 				|| draining || v["stop_requested"] == true
@@ -763,12 +813,12 @@ impl Controller {
 			self.kube
 				.delete(name, &id.to_string(), Duration::from_secs(2))
 				.await?;
-		} else if !v["receipt"].is_null() {
+		} else if !v["receipt"].is_null() || v["unused"] == true {
 			let mut finalizers = metadata["finalizers"]
 				.as_array()
 				.cloned()
 				.unwrap_or_default();
-			finalizers.retain(|s| s != "aidash.dev/allocation-receipt");
+			finalizers.retain(|s| s != RECEIPT_FINALIZER);
 			let revision = metadata["resourceVersion"].as_str().ok_or_else(invalid)?;
 			self.kube
 				.patch(
@@ -819,7 +869,7 @@ mod tests {
 	}
 
 	#[test]
-	fn provider_evidence_matches_python_and_rejects_restarts() {
+	fn provider_evidence_matches_the_fixed_vector_and_rejects_restarts() {
 		let fixture: Value =
 			serde_json::from_str(include_str!("../../../fixtures/wire-parity-golden.json"))
 				.unwrap();

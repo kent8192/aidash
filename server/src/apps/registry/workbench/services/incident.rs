@@ -5,6 +5,7 @@ use crate::registry::EntityRef;
 use reinhardt::injectable;
 
 pub(crate) async fn read_events(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	actor: &Actor,
 	id: Uuid,
@@ -12,6 +13,7 @@ pub(crate) async fn read_events(
 ) -> Result<Vec<IncidentEvent>> {
 	aidash_application::registry::workbench::incidents::read_events(
 		&crate::bootstrap::workbench_incident_repository(f, actor.clone()),
+		outside,
 		id,
 		limit as usize,
 	)
@@ -19,9 +21,13 @@ pub(crate) async fn read_events(
 	.map_err(Into::into)
 }
 
-pub async fn purge_expired(pool: &crate::database::native::Pool) -> Result<u64> {
+pub async fn purge_expired(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+) -> Result<u64> {
 	aidash_application::registry::workbench::incidents::purge_expired(
 		&crate::bootstrap::workbench_incident_retention_repository(pool),
+		outside,
 	)
 	.await
 	.map_err(Into::into)
@@ -44,12 +50,14 @@ pub async fn provide_incident(#[inject] runtime: Federation) -> Incidents {
 impl Incidents {
 	pub(crate) async fn create(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 		input: CreateIncident,
 	) -> Result<Incident> {
 		aidash_application::registry::workbench::incidents::create(
 			&crate::bootstrap::workbench_incident_repository(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 			input,
 		)
@@ -58,19 +66,27 @@ impl Incidents {
 	}
 	pub(crate) async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 	) -> Result<Vec<Incident>> {
 		aidash_application::registry::workbench::incidents::list(
 			&crate::bootstrap::workbench_incident_repository(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn get(&self, actor: Actor, id: Uuid) -> Result<Incident> {
+	pub(crate) async fn get(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<Incident> {
 		aidash_application::registry::workbench::incidents::get(
 			&crate::bootstrap::workbench_incident_repository(&self.runtime, actor),
+			outside,
 			id,
 		)
 		.await
@@ -78,21 +94,29 @@ impl Incidents {
 	}
 	pub(crate) async fn update(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		id: Uuid,
 		input: UpdateIncident,
 	) -> Result<Incident> {
 		aidash_application::registry::workbench::incidents::update(
 			&crate::bootstrap::workbench_incident_repository(&self.runtime, actor),
+			outside,
 			id,
 			input,
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn events(&self, actor: Actor, id: Uuid) -> Result<Vec<IncidentEvent>> {
+	pub(crate) async fn events(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		actor: Actor,
+		id: Uuid,
+	) -> Result<Vec<IncidentEvent>> {
 		aidash_application::registry::workbench::incidents::events(
 			&crate::bootstrap::workbench_incident_repository(&self.runtime, actor),
+			outside,
 			id,
 		)
 		.await

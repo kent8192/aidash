@@ -2,12 +2,13 @@
 use super::{SemanticCollection, SemanticPoint, index_configuration::clock};
 use crate::Result;
 use crate::apps::knowledge::serializers::contracts::{CleanupCounts, CleanupStatus, VectorConfig};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, TableRef,
+	Alias, ColumnRef, Expr, ExprTrait, Func, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, TableRef,
 };
 use uuid::Uuid;
 
@@ -48,7 +49,8 @@ impl SemanticPoint {
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 	) -> Result<Option<(String, VectorConfig)>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(("p", "collection"))
 			.column(("c", "vector"))
 			.from_as(Alias::new(Self::table_name()), Alias::new("p"))
@@ -64,21 +66,24 @@ impl SemanticPoint {
 			.and_where(Expr::col(("p", "id")).eq(Expr::value(id)))
 			.and_where(Expr::col(("p", "retired")).eq(reinhardt::query::Expr::value(true)))
 			.and_where(Expr::col(("p", "cleaned_at")).is_null())
-			.and_where(Expr::col(("p", "next_attempt")).lte(clock()))
-			.lock(LockType::Update)
-			.lock_tables([Alias::new("p")])
-			.lock_behavior(LockBehavior::SkipLocked)
-			.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.map(|row| {
-				let row = QueryRow::from_backend_row(row).data;
-				Ok((
-					serde_json::from_value(row["collection"].clone())?,
-					serde_json::from_value(row["vector"].clone())?,
-				))
-			})
-			.transpose()
+			.and_where(Expr::col(("p", "next_attempt")).lte(clock()));
+		lock_order::query_optional(
+			tx,
+			LockResource::SemanticPoints,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			query,
+			Some(&["p"]),
+		)
+		.await?
+		.map(|row| {
+			Ok((
+				row.try_get::<String>("collection")?,
+				row.try_get::<VectorConfig>("vector")?,
+			))
+		})
+		.transpose()
 	}
 
 	pub(crate) async fn record_cleanup(
@@ -180,23 +185,26 @@ impl SemanticCollection {
 		tx: &mut dyn TransactionExecutor,
 		collection: &str,
 	) -> Result<Option<VectorConfig>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("vector"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("collection").eq(Expr::value(collection)))
 			.and_where(Expr::col("retired").eq(reinhardt::query::Expr::value(true)))
 			.and_where(Expr::col("cleaned_at").is_null())
-			.and_where(Expr::col("next_attempt").lte(clock()))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.map(|row| {
-				serde_json::from_value(QueryRow::from_backend_row(row).data["vector"].clone())
-			})
-			.transpose()?)
+			.and_where(Expr::col("next_attempt").lte(clock()));
+		lock_order::query_optional(
+			tx,
+			LockResource::SemanticCollections,
+			vec![LockKey::Text(collection.to_owned())],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			query,
+			None,
+		)
+		.await?
+		.map(|row| row.try_get::<VectorConfig>("vector"))
+		.transpose()
 	}
 
 	pub(crate) async fn record_cleanup(

@@ -32,3 +32,28 @@ pub struct SiteSignin {
 	#[field]
 	pub saved_at: DateTime<Utc>,
 }
+
+/// Durable per-person claim serializing Saved Site Sign-in writes across
+/// processes without holding a DB transaction during Secret Store I/O (ADR 0234).
+#[model(
+	app_label = "identity",
+	table_name = "site_signin_claims",
+	constraints = [unique(fields = ["tenant", "subject"], name = "site_signin_claims_owner_key_unique")]
+)]
+#[derive(Serialize, Deserialize)]
+pub struct SiteSigninClaim {
+	#[field(primary_key = true, field_type = "text")]
+	pub owner_key: String,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub subject: String,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+	#[field(null = true)]
+	pub lease_until: Option<DateTime<Utc>>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}

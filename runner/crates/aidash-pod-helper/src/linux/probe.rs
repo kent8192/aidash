@@ -181,6 +181,59 @@ fn docker_control(t: &Value) -> Result<()> {
 	}
 	Ok(())
 }
+fn isolated_user_fork(mode: &str, root: &str) -> Result<Value> {
+	// Run the lowered-ceiling fork probe in a forked child so gVisor's
+	// exec-level shared LimitSet is not permanently lowered to FORK_PROBE_LIMIT
+	// on the live Task Pod container (#2131). Map the pipe writer onto stdout
+	// (fd 1) before guest::enter because guest::enter closes every fd > 2.
+	let (mut read, write) = io::pipe()?;
+	match unsafe { libc::fork() } {
+		-1 => Err(io::Error::last_os_error().into()),
+		0 => {
+			drop(read);
+			let outcome = (|| -> Result<Vec<u8>> {
+				let write_fd = write.as_raw_fd();
+				if write_fd != libc::STDOUT_FILENO {
+					check(unsafe { libc::dup2(write_fd, libc::STDOUT_FILENO) })?;
+					drop(write);
+				} else {
+					std::mem::forget(write);
+				}
+				let limit = FORK_PROBE_LIMIT.to_string();
+				let entry = ["--probe-ceiling", &limit, mode, root, ".", "probe"];
+				guest::enter(&entry)?;
+				check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
+				let result = user(mode == "docker")?;
+				Ok(serde_json::to_vec(&result)?)
+			})();
+			match outcome {
+				Ok(bytes) => {
+					let mut stdout = io::stdout();
+					let ok = stdout.write_all(&bytes).is_ok() && stdout.flush().is_ok();
+					unsafe { libc::_exit(if ok { 0 } else { 1 }) }
+				}
+				Err(err) => {
+					eprintln!("{err:#}");
+					unsafe { libc::_exit(1) }
+				}
+			}
+		}
+		pid => {
+			drop(write);
+			let mut buf = Vec::new();
+			let read_res = read.read_to_end(&mut buf);
+			let mut status: libc::c_int = 0;
+			check(unsafe { libc::waitpid(pid, &mut status, 0) })?;
+			read_res?;
+			ensure!(
+				libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+				"isolated user-fork probe failed"
+			);
+			Ok(serde_json::from_slice(&buf)?)
+		}
+	}
+}
+
 pub fn run(args: &[&str]) -> Result<()> {
 	if let ["image-volume", mount] = args {
 		let info = fs::read_to_string("/proc/self/mountinfo")?;
@@ -199,17 +252,17 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let [mode, root, kind, rest @ ..] = args else {
 		bail!("invalid probe")
 	};
-	let limit = FORK_PROBE_LIMIT.to_string();
-	let mut entry = vec![*mode, *root, ".", "probe"];
-	if *kind == "user-fork" {
-		entry.splice(..0, ["--probe-ceiling", &limit]);
+	if *kind == "user-fork" && rest.is_empty() {
+		let result = isolated_user_fork(mode, root)?;
+		println!("{result}");
+		return Ok(());
 	}
+	let entry = [*mode, *root, ".", "probe"];
 	guest::enter(&entry)?;
 	check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
 	let docker = *mode == "docker";
 	let result = match (*kind, rest) {
-		("user" | "user-fork", []) => user(docker)?,
-		("storage", []) => storage_probe()?,
+		("user", []) => user(docker)?,
 		("network", [targets]) => {
 			let t = serde_json::from_str(targets)?;
 			let mut r = network::report(&t)?;
@@ -223,30 +276,4 @@ pub fn run(args: &[&str]) -> Result<()> {
 	};
 	println!("{result}");
 	Ok(())
-}
-
-fn storage_probe() -> Result<serde_json::Value> {
-	use std::io::Write;
-	use std::time::{SystemTime, UNIX_EPOCH};
-	let nonce = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_nanos())
-		.unwrap_or(0);
-	let path = format!(".aidash-storage-probe-{}-{nonce}", std::process::id());
-	let payload = b"aidash-storage-probe";
-	let mut file = fs::OpenOptions::new()
-		.write(true)
-		.create_new(true)
-		.open(&path)?;
-	let check = (|| -> Result<()> {
-		file.write_all(payload)?;
-		file.sync_all()?;
-		drop(file);
-		let observed = fs::read(&path)?;
-		ensure!(observed == payload, "storage probe read-back mismatch");
-		Ok(())
-	})();
-	let _ = fs::remove_file(&path);
-	check?;
-	Ok(json!({"storage_verified": true, "bytes_verified": payload.len()}))
 }

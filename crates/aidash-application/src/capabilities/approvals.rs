@@ -480,7 +480,9 @@ pub async fn request_pointer_visible(
 ) -> Result<bool> {
 	match targets_of(scope, record).await {
 		Ok(Some(targets)) => Ok(receives_request(scope, record, &targets)),
-		Ok(None) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+		Ok(None) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(false)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -504,7 +506,7 @@ pub async fn reader(scope: &mut dyn ApprovalScope, record: &Record) -> Result<Re
 	// soft-deleted Node. Nobody can act on it as an approver then, but its
 	// requester still sees it, and one such record must not fail a whole list.
 	let targets = match targets_of(scope, record).await {
-		Err(Error::NotFound(_) | Error::Forbidden) => None,
+		Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => None,
 		other => other?,
 	};
 	let Some(targets) = targets else {
@@ -1213,7 +1215,7 @@ async fn still_approved(scope: &mut dyn ApprovalScope, run: &Run, record: &Recor
 	match ordinary(scope, &target, action) {
 		Ok(true) => return Ok(true),
 		Ok(false) => {}
-		Err(Error::Forbidden) => return Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	let Some(approver) = record.data["approver"].as_str() else {
@@ -1298,8 +1300,10 @@ pub async fn tool_call(
 		// The Conductor's whole-team replacement is decided by the requester's
 		// confirmation or by an approval, so a structural request that adds no
 		// authority is not refused here.
-		Err(Error::Forbidden) if requester_only => false,
-		Err(Error::Forbidden) => return Ok(ToolCallApproval::Refused(Refusal::Forbidden)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) if requester_only => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			return Ok(ToolCallApproval::Refused(Refusal::Forbidden));
+		}
 		other => other?,
 	};
 	// A Read-only operation needs no approval and leaves no record; only the

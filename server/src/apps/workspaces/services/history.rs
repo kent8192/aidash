@@ -4,7 +4,7 @@ use crate::{Result, store::Store};
 use uuid::Uuid;
 pub(crate) async fn page(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelHistoryQuery,
 ) -> Result<ChannelMessagePage> {

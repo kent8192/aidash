@@ -29,7 +29,10 @@ use tokio::time::Instant;
 pub mod connection;
 mod policy;
 pub mod tenant_secret;
+mod upstream;
 mod webhook;
+
+use upstream::Upstream;
 
 const REQUEST_LIMIT: usize = 1024 * 1024;
 // The application's 8 MiB raw-media allowance expands to about 11 MiB in base64.
@@ -207,6 +210,7 @@ impl Broker {
 	/// Tenant's own key. `None` when it cannot be read; the call is refused.
 	async fn zdr_catalog(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		root: &str,
 		tenant: &str,
 		key: &SecretString,
@@ -222,28 +226,33 @@ impl Broker {
 		{
 			return Some(catalog.clone());
 		}
-		let response = tokio::time::timeout_at(
-			deadline,
-			self.client
-				.get(format!("{root}/v1/endpoints/zdr"))
-				.bearer_auth(key.expose_secret())
-				.send(),
-		)
-		.await
-		.ok()?
-		.ok()?;
-		if !response.status().is_success() {
-			return None;
-		}
-		let mut body = Vec::new();
-		let mut stream = response.bytes_stream();
-		while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, stream.next()).await {
-			let chunk = chunk.ok()?;
-			if body.len().saturating_add(chunk.len()) > ZDR_CATALOG_LIMIT {
-				return None;
-			}
-			body.extend_from_slice(&chunk);
-		}
+		let body = outside
+			.exclusive(async || {
+				let response = tokio::time::timeout_at(
+					deadline,
+					self.client
+						.get(format!("{root}/v1/endpoints/zdr"))
+						.bearer_auth(key.expose_secret())
+						.send(),
+				)
+				.await
+				.ok()?
+				.ok()?;
+				if !response.status().is_success() {
+					return None;
+				}
+				let mut body = Vec::new();
+				let mut stream = response.bytes_stream();
+				while let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, stream.next()).await {
+					let chunk = chunk.ok()?;
+					if body.len().saturating_add(chunk.len()) > ZDR_CATALOG_LIMIT {
+						return None;
+					}
+					body.extend_from_slice(&chunk);
+				}
+				Some(body)
+			})
+			.await?;
 		let mut value: Value = serde_json::from_slice(&body).ok()?;
 		let Value::Array(data) = value.get_mut("data")?.take() else {
 			return None;
@@ -317,7 +326,7 @@ fn failure(f: Failure) -> Response {
 	(
 		status,
 		axum::Json(
-			json!({"error":{"class":"capability_violation", "code":format!("capability_{f}")}}),
+			json!({"error":{"class":"capability_violation","code":format!("capability_{f}")}}),
 		),
 	)
 		.into_response()
@@ -669,17 +678,24 @@ impl AuditGuard {
 	}
 }
 
-async fn selected_catalog_model(
-	mut response: reqwest::Response,
-	model: &str,
-	deadline: Instant,
-) -> Option<Value> {
+fn no_database(_: &'static str) {}
+
+/// Execute one stateless broker relay request inside an owner-scoped
+/// [`aidash_application::OutsideTx`] root (ADR 0234). `aidash-broker` holds
+/// no database pool. A body that outlives the handler is read by [`Upstream`].
+pub(crate) async fn broker_root<T>(
+	work: impl for<'a> AsyncFnOnce(&'a mut aidash_application::OutsideTx) -> T,
+) -> T {
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		no_database,
+		work,
+	))
+	.await
+}
+
+async fn selected_catalog_model(mut response: Upstream, model: &str) -> Option<Value> {
 	let mut body = Vec::new();
-	while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
-		.await
-		.ok()?
-		.ok()?
-	{
+	while let Some(chunk) = response.chunk().await.ok()? {
 		if body.len().saturating_add(chunk.len()) > MODEL_ACCESS_CATALOG_LIMIT {
 			return None;
 		}
@@ -773,81 +789,102 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	let Some(root) = base.trim_end_matches('/').strip_suffix("/v1") else {
 		return guard.failure(Failure::Tenant);
 	};
-	if claims.data_protection == DataProtectionRequirement::Zdr
-		&& matches!(
-			op,
-			Operation::Chat | Operation::Embeddings | Operation::Decision
-		) {
-		let Some(catalog) = broker
-			.zdr_catalog(root, &claims.tenant, &key, deadline)
-			.await
-		else {
-			return guard.error(
-				StatusCode::SERVICE_UNAVAILABLE,
-				"Zero Data Retention catalog unavailable",
-			);
-		};
-		if let Err(e) = strict_zdr_only(&body, &claims, &catalog) {
-			return guard.failure(e);
-		}
-	}
-	let call = broker
-		.client
-		.request(method, format!("{root}/{path}"))
-		.bearer_auth(key.expose_secret())
-		.header(header::CONTENT_TYPE, "application/json")
-		.body(body);
-	let upstream = match tokio::time::timeout_at(deadline, call.send()).await {
-		Ok(Ok(r)) => r,
-		_ => return guard.error(StatusCode::BAD_GATEWAY, "provider unavailable"),
-	};
-	let status = upstream.status();
-	if !status.is_success() {
-		let mut stream = upstream.bytes_stream();
-		let mut detail = zeroize::Zeroizing::new(Vec::new());
-		while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(deadline, stream.next()).await {
-			if detail.len().saturating_add(chunk.len()) > ERROR_LIMIT {
-				break;
+	// Stateless broker root: `aidash-broker` holds no database pool. The ZDR
+	// catalog fetch and upstream header wait run under `outside.exclusive`.
+	let (upstream, catalog_reply) = match broker_root(async |outside| {
+		if claims.data_protection == DataProtectionRequirement::Zdr
+			&& matches!(
+				op,
+				Operation::Chat | Operation::Embeddings | Operation::Decision
+			) {
+			let Some(catalog) = broker
+				.zdr_catalog(outside, root, &claims.tenant, &key, deadline)
+				.await
+			else {
+				return Err(guard.error(
+					StatusCode::SERVICE_UNAVAILABLE,
+					"Zero Data Retention catalog unavailable",
+				));
+			};
+			if let Err(e) = strict_zdr_only(&body, &claims, &catalog) {
+				return Err(guard.failure(e));
 			}
-			detail.extend_from_slice(&chunk);
 		}
-		// Never relay arbitrary provider JSON. Return only a recognized size
-		// code, derived by the same classifier as a direct Worker request.
-		let body = serde_json::from_slice::<Value>(&detail).ok();
-		if op == Operation::Chat
-			&& let Some(code) =
-				aidash_integrations::inference::input_rejection_code(status.as_u16(), body.as_ref())
-		{
-			return guard.size_rejection(code);
-		}
-		let audio_limit = body
-			.and_then(|v| {
-				v.pointer("/error/message")
-					.and_then(Value::as_str)
-					.map(str::to_ascii_lowercase)
-			})
-			.is_some_and(|v| {
-				v.contains("audio")
-					&& (v.contains("exceed")
-						|| v.contains("too long")
-						|| v.contains("duration limit"))
-			});
-		return guard.error(
-			status,
-			if audio_limit {
-				"Audio exceeds the provider limit"
-			} else {
-				"upstream rejected the request"
-			},
-		);
-	}
-	if path == MODEL_ACCESS_CATALOG_PATH {
-		let Some(catalog) = selected_catalog_model(upstream, &claims.model, deadline).await else {
-			return guard.error(
-				StatusCode::BAD_GATEWAY,
-				"provider model catalog unavailable",
-			);
+		let call = broker
+			.client
+			.request(method, format!("{root}/{path}"))
+			.bearer_auth(key.expose_secret())
+			.header(header::CONTENT_TYPE, "application/json")
+			.body(body);
+		let mut upstream = match Upstream::send(outside, call, deadline).await {
+			Some(Ok(upstream)) => upstream,
+			_ => return Err(guard.error(StatusCode::BAD_GATEWAY, "provider unavailable")),
 		};
+		let status = upstream.status;
+		if !status.is_success() {
+			let detail = outside
+				.exclusive(async || {
+					let mut detail = zeroize::Zeroizing::new(Vec::new());
+					while let Ok(Some(chunk)) = upstream.chunk().await {
+						if detail.len().saturating_add(chunk.len()) > ERROR_LIMIT {
+							break;
+						}
+						detail.extend_from_slice(&chunk);
+					}
+					detail
+				})
+				.await;
+			// Never relay arbitrary provider JSON. Return only a recognized size
+			// code, derived by the same classifier as a direct Worker request.
+			let body = serde_json::from_slice::<Value>(&detail).ok();
+			if op == Operation::Chat
+				&& let Some(code) = aidash_integrations::inference::input_rejection_code(
+					status.as_u16(),
+					body.as_ref(),
+				) {
+				return Err(guard.size_rejection(code));
+			}
+			let audio_limit = body
+				.and_then(|v| {
+					v.pointer("/error/message")
+						.and_then(Value::as_str)
+						.map(str::to_ascii_lowercase)
+				})
+				.is_some_and(|v| {
+					v.contains("audio")
+						&& (v.contains("exceed")
+							|| v.contains("too long")
+							|| v.contains("duration limit"))
+				});
+			return Err(guard.error(
+				status,
+				if audio_limit {
+					"Audio exceeds the provider limit"
+				} else {
+					"upstream rejected the request"
+				},
+			));
+		}
+		if path == MODEL_ACCESS_CATALOG_PATH {
+			let catalog = outside
+				.exclusive(async || selected_catalog_model(upstream, &claims.model).await)
+				.await;
+			let Some(catalog) = catalog else {
+				return Err(guard.error(
+					StatusCode::BAD_GATEWAY,
+					"provider model catalog unavailable",
+				));
+			};
+			return Ok((None, Some((status, catalog))));
+		}
+		Ok((Some(upstream), None))
+	})
+	.await
+	{
+		Ok(result) => result,
+		Err(response) => return response,
+	};
+	if let Some((status, catalog)) = catalog_reply {
 		guard.status(status);
 		return (
 			status,
@@ -856,15 +893,17 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		)
 			.into_response();
 	}
+	let mut upstream = upstream.expect("non-catalog relay returns upstream response");
+	let status = upstream.status;
 	let sse = upstream
-		.headers()
+		.headers
 		.get(header::CONTENT_TYPE)
 		.and_then(|v| v.to_str().ok())
 		.is_some_and(|v| v.starts_with("text/event-stream"));
 	let output: std::pin::Pin<
 		Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
 	> = Box::pin(async_stream::try_stream! {
-		let mut stream = upstream.bytes_stream(); let mut total = 0usize; let mut pending = Vec::new();
+		let mut total = 0usize; let mut pending = Vec::new();
 		let mut completed = true;
 		// Start of the current line inside the buffered SSE event.
 		let mut line_start = 0usize;
@@ -873,9 +912,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		let mut bom_prefix = Vec::with_capacity(3);
 		let mut bom_checked = false;
 		'relay: loop {
-			let next = match tokio::time::timeout_at(deadline, stream.next()).await { Ok(v) => v, Err(_) => { completed = false; break; } };
-			let Some(chunk) = next else { break; };
-			let chunk = match chunk { Ok(c) => c, Err(_) => { completed = false; break; } };
+			let chunk = match upstream.chunk().await { Ok(Some(c)) => c, Ok(None) => break, Err(_) => { completed = false; break; } };
 			total = total.saturating_add(chunk.len()); if total > limit { completed = false; break; }
 			if sse {
 				// Buffer one SSE event and relay it when its blank line arrives,
@@ -925,7 +962,9 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 					}
 				}
 				if !out.is_empty() { yield Bytes::from(out); }
-			} else { pending.extend_from_slice(&chunk); yield chunk; }
+			} else { pending.extend_from_slice(&chunk);
+			yield chunk;
+		}
 		}
 		if sse && !bom_checked && !bom_prefix.is_empty() {
 			pending.extend_from_slice(&bom_prefix);

@@ -47,6 +47,11 @@ pub(crate) fn operation<F: Future>(
 	OPERATION.scope(label, Box::pin(work))
 }
 
+/// The label of the running operation, to hand on to a child task.
+pub(crate) fn capture() -> Option<&'static str> {
+	OPERATION.try_with(|label| *label).ok()
+}
+
 /// The label of the running operation, or `unlabelled`.
 pub(crate) fn current() -> &'static str {
 	OPERATION.try_with(|label| *label).unwrap_or(UNLABELLED)

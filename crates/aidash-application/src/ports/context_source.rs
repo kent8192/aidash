@@ -73,5 +73,9 @@ pub struct ContextSourceFrame<'a> {
 #[async_trait]
 pub trait ContextSourceProvider: Send + Sync {
 	async fn fetch(&self, request: &SourceRequest) -> Result<SourceBatch>;
-	async fn detail(&self, request: &DetailRequest) -> Result<SourceBatch>;
+	async fn detail(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: &DetailRequest,
+	) -> Result<SourceBatch>;
 }

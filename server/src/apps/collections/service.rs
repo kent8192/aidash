@@ -129,7 +129,7 @@ impl<'a> RecordsCaller<'a> {
 		}
 		.await;
 		if let Err(error) = result {
-			let denied = matches!(error, crate::Error::Forbidden);
+			let denied = error.is_forbidden();
 			let failure = access.finish(Err(error)).await;
 			if denied && let Some(ctx) = self.app {
 				super::aidash_data::audit_denial(
@@ -196,15 +196,29 @@ async fn wake_duties(f: &Federation, tenant: &str, duties: Vec<Uuid>) {
 		return;
 	}
 	let now = Utc::now();
-	for duty_id in duties {
-		if let Err(error) = duty_event_service::process_duty(f, tenant, duty_id, now).await {
-			tracing::warn!(
-				%error,
-				%tenant,
-				%duty_id,
-				"data_change Duty event processing deferred; staying pending",
-			);
-		}
+	let federation = f.clone();
+	let owner = tenant.to_owned();
+	// The write is committed. A Duty that cannot run now stays pending for the sweep.
+	let processed = crate::database::provider_io::try_isolated_root(move |outside| {
+		Box::pin(async move {
+			for duty_id in duties {
+				if let Err(error) =
+					duty_event_service::process_duty(outside, &federation, &owner, duty_id, now)
+						.await
+				{
+					tracing::warn!(
+						%error,
+						tenant = %owner,
+						%duty_id,
+						"data_change Duty event processing deferred; staying pending",
+					);
+				}
+			}
+		})
+	})
+	.await;
+	if let Err(error) = processed {
+		tracing::warn!(%error, %tenant, "data_change Duty events left pending");
 	}
 	f.notify.notify_waiters();
 }

@@ -1,7 +1,8 @@
 //! Startup proof and lifecycle shared by the three ephemeral sandbox profiles.
 use crate::{
 	Controller,
-	kube_transport::{Exec, KubeTransport, Outcome},
+	allocation::Origin,
+	kube_transport::{DEADLINE, Exec, KubeTransport, Outcome},
 };
 use aidash_runner_protocol::control::{Probe, Resources};
 use aidash_runner_protocol::version::{NodeGuardManifest, SandboxManifest};
@@ -13,20 +14,12 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-pub(crate) struct AllocationOrigin {
-	pub(crate) tenant: String,
-	pub(crate) area_id: String,
-	pub(crate) epoch: u64,
-	pub(crate) wire_digest: String,
-}
-
 pub(crate) enum Profile {
 	Admission,
 	Query {
 		code: String,
 		input_path: std::path::PathBuf,
 		seconds: u64,
-		allocation: AllocationOrigin,
 	},
 	Document {
 		input_path: std::path::PathBuf,
@@ -36,16 +29,22 @@ pub(crate) enum Profile {
 		output_bytes: u64,
 		disk_bytes: u64,
 		seconds: u64,
-		output_dir: std::path::PathBuf,
-		allocation: AllocationOrigin,
 	},
 }
 
-impl Profile {
-	fn allocation(&self) -> Option<&AllocationOrigin> {
-		match self {
-			Self::Admission => None,
-			Self::Query { allocation, .. } | Self::Document { allocation, .. } => Some(allocation),
+/// Life of the admission Pod, which runs only the fixed isolation proof.
+const ADMISSION_POD_SECONDS: u64 = 720;
+/// Time a Pod outlives its operation. The server waits the same 240 s beyond the
+/// operation's time for start-up and output (#2198).
+const POD_MARGIN_SECONDS: u64 = 240;
+
+/// How long the Pod's containers run. A Pod that ended before its operation
+/// would fail work the server still allows.
+fn pod_seconds(profile: &Profile) -> u64 {
+	match profile {
+		Profile::Admission => ADMISSION_POD_SECONDS,
+		Profile::Query { seconds, .. } | Profile::Document { seconds, .. } => {
+			seconds.saturating_add(POD_MARGIN_SECONDS)
 		}
 	}
 }
@@ -98,19 +97,9 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		volumes.push(json!({"name":name,"emptyDir":{"medium":"Memory","sizeLimit":size}}));
 		mounts.push(json!({"name":name,"mountPath":path,"readOnly":journal}));
 	}
+	let idle = json!(["sleep", pod_seconds(profile).to_string()]);
 	let mut containers = vec![];
-	let sleep_secs = match profile {
-		Profile::Document { seconds, .. } | Profile::Query { seconds, .. } => {
-			seconds.saturating_add(120).max(720).to_string()
-		}
-		Profile::Admission => "720".to_owned(),
-	};
-	let mut env = vec![
-		json!({"name":"HOME","value":"/tmp/home"}),
-		json!({"name":"OPENBLAS_NUM_THREADS","value":"1"}),
-	];
 	if let Profile::Document { input_size, .. } = profile {
-		env.push(json!({"name":"AIDASH_ISOLATED_DOCUMENT","value":"1"}));
 		let references_limit = input_size
 			.saturating_add(*input_size / 64)
 			.saturating_add(1 << 20);
@@ -118,27 +107,17 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			json!({"name":"references","emptyDir":{"sizeLimit":references_limit.to_string()}}),
 		);
 		mounts.push(json!({"name":"references","mountPath":"/references","readOnly":true}));
-		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep",sleep_secs],
+		containers.push(json!({"name":"stage","image":config["image"],"command":idle,
             "securityContext":security,"volumeMounts":[{"name":"references","mountPath":"/references"}],
             "resources":{"requests":{"cpu":"10m","memory":"8Mi"},"limits":{"cpu":"250m","memory":"64Mi"}}}));
 	}
 	containers.insert(
 		0,
-		json!({"name":"execution","image":config["image"],"command":["sleep",sleep_secs],
+		json!({"name":"execution","image":config["image"],"command":idle,
     "securityContext":security,"volumeMounts":mounts,"resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":limits},
-    "env":env}),
+    "env":[{"name":"HOME","value":"/tmp/home"},{"name":"OPENBLAS_NUM_THREADS","value":"1"}]}),
 	);
-	let mut metadata = json!({"name":format!("operation-{id}"),"labels":labels});
-	if let Some(origin) = profile.allocation() {
-		metadata["finalizers"] = json!(["aidash.dev/allocation-receipt"]);
-		metadata["annotations"] = json!({
-			"aidash/area": origin.area_id,
-			"aidash/digest": origin.wire_digest,
-			"aidash/epoch": origin.epoch.to_string(),
-			"aidash/tenant": origin.tenant,
-		});
-	}
-	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,
+	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":format!("operation-{id}"),"labels":labels},
         "spec":{"runtimeClassName":config["runtime_class"],"resources":{"limits":limits},
         "restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,
         "hostNetwork":false,"hostPID":false,"hostIPC":false,"shareProcessNamespace":false,
@@ -180,6 +159,51 @@ async fn execute(
 		"sandbox execution unconfirmed"
 	);
 	Ok(result.stdout.data)
+}
+
+/// Why a document program left no result. The caller reads `code`, and the
+/// message is a bounded tail of the program's own diagnostic (#1529).
+#[derive(Debug)]
+pub(crate) struct DocumentFailure {
+	pub code: &'static str,
+	pub message: String,
+}
+impl std::fmt::Display for DocumentFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.code, self.message)
+	}
+}
+impl std::error::Error for DocumentFailure {}
+impl DocumentFailure {
+	/// The most diagnostic bytes one receipt carries.
+	const TAIL: usize = 2048;
+
+	fn of(outcome: &Outcome, stderr: &[u8]) -> Self {
+		match outcome {
+			Outcome::Unknown(reason) if reason == DEADLINE => Self {
+				code: "DEADLINE_EXPIRED",
+				message: "The document program reached its time limit".into(),
+			},
+			Outcome::Unknown(_) => Self {
+				code: "SESSION_LOST",
+				message: "The connection to the document sandbox was lost".into(),
+			},
+			Outcome::Remote(status) => {
+				let tail = &stderr[stderr.len().saturating_sub(Self::TAIL)..];
+				let mut message = String::from_utf8_lossy(tail).trim().to_owned();
+				if message.is_empty() {
+					message = status
+						.message
+						.clone()
+						.unwrap_or_else(|| "The document program failed".into());
+				}
+				Self {
+					code: "COMMAND_FAILED",
+					message,
+				}
+			}
+		}
+	}
 }
 
 struct Guard<'a> {
@@ -268,34 +292,22 @@ impl Controller {
 			"spec":{"podSelector":{"matchLabels":{"aidash-isolated":"true"}},"policyTypes":["Ingress","Egress"],"ingress":[],"egress":[]}
 		}))?;
 		self.kube.apply_policy(&policy).await?;
-		let resources =
-			serde_json::from_value(self.ephemeral(Uuid::new_v4(), Profile::Admission).await?)?;
+		let resources = serde_json::from_value(
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None)
+				.await?,
+		)?;
 		self.probe
 			.set(Probe { resources })
 			.map_err(|_| anyhow::anyhow!("duplicate proof"))
 	}
-	pub(crate) async fn ephemeral(&self, id: Uuid, profile: Profile) -> Result<V> {
-		let record_filename = match &profile {
-			Profile::Admission => None,
-			Profile::Document { .. } => Some(format!("document-{id}.json")),
-			Profile::Query { .. } => Some(format!("query-{id}.json")),
-		};
-		let is_cancelled = || async {
-			let Some(filename) = record_filename.as_deref() else {
-				return false;
-			};
-			let _guard = self.isolated_lock.lock().await;
-			let path = self.root.join("isolated").join(filename);
-			match crate::journal::read(&path) {
-				Ok(rec) => rec["cancel"] == true,
-				Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-				// Fail closed if the journal record cannot be read.
-				Err(_) => true,
-			}
-		};
-		if is_cancelled().await {
-			anyhow::bail!("isolated operation cancelled before pod creation");
-		}
+	/// Run one profile in a Pod of its own. `origin` names whom its time is
+	/// charged to; the admission proof is nobody's.
+	pub(crate) async fn ephemeral(
+		&self,
+		id: Uuid,
+		profile: Profile,
+		origin: Option<Origin>,
+	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
 			.index()
@@ -305,45 +317,44 @@ impl Controller {
 			.labels
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
-		let name = format!("operation-{id}");
-		let created = self.kube.create(&pod).await?;
-		let uid = created.metadata.uid.clone().context("pod uid")?;
-		let parsed_uid = Uuid::parse_str(&uid).ok();
-		if let (Some(origin), Some(pod_uid)) = (profile.allocation(), parsed_uid) {
-			self.register_isolated_allocation(
-				pod_uid,
-				&name,
-				id,
-				&origin.tenant,
-				&origin.area_id,
-				origin.epoch,
-				&origin.wire_digest,
-				created.metadata.resource_version.as_deref(),
-			)
-			.await?;
+		if let Some(origin) = origin {
+			origin.mark(id, &mut pod);
 		}
-		let result = if is_cancelled().await {
-			Err(anyhow::anyhow!(
-				"isolated operation cancelled during pod creation"
-			))
-		} else {
-			async {
-				let live = timeout(Duration::from_secs(90), async {
-					loop {
-						let current = self.kube.get(&name).await?.context("missing sandbox")?;
-						ensure!(current.metadata.uid.as_ref() == Some(&uid), "pod replaced");
-						if ready(&current) {
-							return Ok::<_, anyhow::Error>(current);
-						}
-						sleep(Duration::from_millis(200)).await;
-					}
-				})
-				.await??;
-				self.run_profile(id, &live, &name, profile).await
-			}
-			.await
+		let name = format!("operation-{id}");
+		let created = {
+			let starting = self
+				.isolated_start(id)
+				.map_err(|_| anyhow::anyhow!("sandbox start unavailable"))?;
+			let _starting = starting.lock().await;
+			// A stop that found no Pod has already answered that none runs.
+			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
+			self.kube.create(&pod).await?
 		};
-		self.retire_isolated_pod(&created).await?;
+		let uid = created.metadata.uid.clone().context("pod uid")?;
+		let result = async {
+			self.register_allocation(&created).await?;
+			let live = timeout(Duration::from_secs(90), async {
+				loop {
+					let current = self.kube.get(&name).await?.context("missing sandbox")?;
+					ensure!(current.metadata.uid.as_ref() == Some(&uid), "pod replaced");
+					if ready(&current) {
+						return Ok::<_, anyhow::Error>(current);
+					}
+					sleep(Duration::from_millis(200)).await;
+				}
+			})
+			.await??;
+			self.run_profile(id, &live, &name, profile).await
+		}
+		.await;
+		if result.is_ok() {
+			// `run_profile` succeeds only with the guard's stop proof.
+			self.dispose(&created, true).await?;
+		} else {
+			self.retire_isolated(id)
+				.await
+				.map_err(|_| anyhow::anyhow!("sandbox stop unconfirmed"))?;
+		}
 		result
 	}
 	async fn run_profile(&self, id: Uuid, pod: &Pod, name: &str, profile: Profile) -> Result<V> {
@@ -444,23 +455,14 @@ impl Controller {
 		let cfg = &self.config;
 		let tasks = cfg["host_tasks"].as_u64().unwrap_or(512);
 		let processes = cfg["processes"].as_u64().unwrap_or(128);
-		let expected_working = match &profile {
+		// The size `manifest` gave `/work`: the guard wants exactly that capacity.
+		let working = match &profile {
 			Profile::Document { disk_bytes, .. } => *disk_bytes,
-			_ => cfg["working_bytes"].as_u64().context("work limit")?,
+			Profile::Admission | Profile::Query { .. } => {
+				cfg["working_bytes"].as_u64().context("work limit")?
+			}
 		};
-		let limits = guard
-			.call(
-				"limits",
-				json!({
-					"cpu": cfg["cpu"],
-					"memory_bytes": cfg["memory_bytes"],
-					"processes": processes,
-					"host_tasks": tasks,
-					"working_bytes": expected_working,
-					"temporary_bytes": cfg["temporary_bytes"],
-				}),
-			)
-			.await?;
+		let limits=guard.call("limits",json!({"cpu":cfg["cpu"],"memory_bytes":cfg["memory_bytes"],"processes":processes,"host_tasks":tasks,"working_bytes":working,"temporary_bytes":cfg["temporary_bytes"]})).await?;
 		let resources: Resources = serde_json::from_value(limits.clone())?;
 		ensure!(
 			resources.host_tasks == tasks
@@ -468,7 +470,7 @@ impl Controller {
 				&& resources.swap_bytes == 0
 				&& Some(resources.cpu) == cfg["cpu"].as_f64()
 				&& resources.memory_bytes == cfg["memory_bytes"]
-				&& resources.working_bytes >= expected_working
+				&& resources.working_bytes >= working
 				&& resources.temporary_bytes
 					>= cfg["temporary_bytes"].as_u64().context("tmp limit")?,
 			"resource evidence mismatch"
@@ -498,7 +500,6 @@ impl Controller {
 				code,
 				input_path,
 				seconds,
-				..
 			} => {
 				let output_cap = cfg["output_bytes"].as_u64().unwrap_or(1 << 20) as usize;
 				command.extend([
@@ -540,7 +541,6 @@ impl Controller {
 				outputs,
 				output_bytes,
 				seconds,
-				output_dir,
 				..
 			} => {
 				let file = tokio::fs::File::open(&input_path).await?;
@@ -574,20 +574,27 @@ impl Controller {
 					processes.to_string(),
 				];
 				doc_cmd.extend(args);
-				let stdout = execute(
-					kube,
-					name,
-					"execution",
-					doc_cmd,
-					vec![],
-					usize::try_from(output_bytes)?.min(8 << 20),
-					seconds.max(1),
-				)
-				.await?;
+				let ran = kube
+					.exec(Exec {
+						pod: name.into(),
+						container: "execution".into(),
+						command: doc_cmd,
+						input: vec![],
+						cap: usize::try_from(output_bytes)?.min(8 << 20),
+						// The job names its own time, which grows with the document.
+						deadline: Duration::from_secs(seconds),
+					})
+					.await;
+				if !matches!(&ran.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success"))
+				{
+					return Err(DocumentFailure::of(&ran.outcome, &ran.stderr.data).into());
+				}
+				ensure!(!ran.stdout.truncated, "sandbox execution unconfirmed");
+				let stdout = ran.stdout.data;
 				guard.freeze().await?;
 				let mut budget =
 					usize::try_from(output_bytes)?.min(usize::try_from(resources.working_bytes)?);
-				crate::journal::mkdir(&output_dir)?;
+				let mut saved = serde_json::Map::new();
 				let mut saved_files = Vec::new();
 				let mut candidates: Vec<String> = Vec::new();
 				if let Ok(summary) = serde_json::from_slice::<V>(&stdout) {
@@ -611,7 +618,7 @@ impl Controller {
 					budget = budget.saturating_sub(data.len());
 					let object_id = Uuid::new_v4().to_string();
 					let file_digest = hex::encode(Sha256::digest(&data));
-					std::fs::write(output_dir.join(&object_id), &data)?;
+					saved.insert(object_id.clone(), STANDARD.encode(&data).into());
 					saved_files.push(json!({
 						"path": rel,
 						"size": data.len(),
@@ -626,6 +633,7 @@ impl Controller {
 					"writer_frozen": true,
 					"termination_confirmed": true,
 					"files": saved_files,
+					"outputs": saved,
 				}))
 			}
 		}
@@ -691,12 +699,6 @@ mod tests {
 				code: String::new(),
 				input_path: std::path::PathBuf::new(),
 				seconds: 10,
-				allocation: AllocationOrigin {
-					tenant: "tenant".into(),
-					area_id: Uuid::new_v4().to_string(),
-					epoch: 1,
-					wire_digest: "digest".into(),
-				},
 			},
 		)?;
 		let pod = serde_json::to_value(pod)?;
@@ -715,6 +717,41 @@ mod tests {
 				.iter()
 				.all(|m| m["readOnly"] == true)
 		);
+		Ok(())
+	}
+
+	#[test]
+	fn a_pod_outlives_the_operation_it_runs() -> Result<()> {
+		let cfg = json!({"image":"runner","runtime_class":"runsc","cpu":1,"memory_bytes":1073741824,"working_bytes":4096,"temporary_bytes":4096});
+		// A 630-page book: 120 s and 30 s for each page.
+		let book = Profile::Document {
+			input_path: std::path::PathBuf::new(),
+			input_size: 1,
+			args: vec![],
+			outputs: vec![],
+			output_bytes: 1,
+			disk_bytes: 4096,
+			seconds: 19_020,
+		};
+		let query = Profile::Query {
+			code: String::new(),
+			input_path: std::path::PathBuf::new(),
+			seconds: 600,
+		};
+		for (profile, containers, seconds) in [
+			(book, 2, "19260"),
+			(query, 1, "840"),
+			(Profile::Admission, 1, "720"),
+		] {
+			let pod = serde_json::to_value(manifest(&cfg, Uuid::new_v4(), &profile)?)?;
+			let commands: Vec<_> = pod["spec"]["containers"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|container| container["command"].clone())
+				.collect();
+			assert_eq!(commands, vec![json!(["sleep", seconds]); containers]);
+		}
 		Ok(())
 	}
 }

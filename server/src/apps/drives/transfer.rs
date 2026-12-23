@@ -27,7 +27,6 @@ pub struct UploadSpec {
 /// entry names the verified blob. Publishing the same upload again answers
 /// with its original publication after checking the same input and current grant.
 pub(super) async fn publish(
-	store: &Store,
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -37,7 +36,7 @@ pub(super) async fn publish(
 	if !grant.authority().writes(&spec.path) {
 		return Err(Error::Forbidden);
 	}
-	let file = crate::apps::uploads::service::uploaded(store, access, spec.upload_id).await?;
+	let file = crate::apps::uploads::service::uploaded_row(access, spec.upload_id).await?;
 	let path = spec.path;
 	let claim = json!({
 		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index
@@ -63,6 +62,7 @@ pub(super) async fn publish(
 		task_id: None,
 		run_id: None,
 		operation_id: Some(spec.upload_id),
+		sources: None,
 	};
 	let media_type = if file.media_type == "application/octet-stream" {
 		mime_guess::from_path(&path)

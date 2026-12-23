@@ -55,7 +55,13 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let stuck = stop_unconfirmed.clone();
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
+	let lose_stop_reply = Arc::new(AtomicBool::new(false));
+	let lost_stop_reply = lose_stop_reply.clone();
+	// The one session the Runner has no record of any more.
+	let lost_session = Arc::new(Mutex::new(None::<String>));
+	let lost = lost_session.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
+	let pool = c.f.store.pool.clone();
 	let run_id = run.id;
 	let profile = (*c.f.store.capabilities.0).clone();
 	let health = runner_health(&profile);
@@ -64,44 +70,52 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		let body = request.json::<Value>().unwrap_or(Value::Null);
 		let mut calls = records.lock().unwrap();
 		calls.push(json!({"path":path,"body":body}));
-		let response = if path == "/v1/health" {
+		let unknown = lost
+			.lock()
+			.unwrap()
+			.as_ref()
+			.is_some_and(|session| path.contains(session.as_str()));
+		let response = if unknown {
+			json!({"code":"operation_not_found","message":"unknown Journal session"})
+		} else if path == "/v1/health" {
 			health.clone()
 		} else if path == "/v2/journal-eval/sessions" {
 			json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]})
 		} else if path.ends_with("/query") {
 			let mut reply = json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"writer_frozen":false});
 			if uncertain.load(Ordering::SeqCst) {
-				reply["status"] = json!("uncertain");
+				reply["status"] =
+			json!("uncertain");
 			} else if stuck.load(Ordering::SeqCst) {
-				reply["status"] = json!("cancelling");
+				reply["status"] =
+			json!("cancelling");
 			} else {
-				let bytes = STANDARD
-					.decode(body["chunk"]["data"].as_str().unwrap())
-					.unwrap();
-				let latest = std::str::from_utf8(&bytes)
-					.unwrap()
-					.lines()
-					.last()
-					.unwrap_or("");
-				reply["status"] = json!("completed");
+			let bytes = STANDARD.decode(body["chunk"]["data"].as_str().unwrap()).unwrap();
+			let latest = std::str::from_utf8(&bytes).unwrap().lines().last().unwrap_or("");
+				reply["status"] =
+			json!("completed");
 				reply["writer_frozen"] = json!(true);
 				reply["result_digest"] = json!("proof");
 				reply["stdout"] = json!(STANDARD.encode(latest));
 				reply["truncated"] = json!(false);
 			}
 			reply
+		} else if path.ends_with("/stop") && lost_stop_reply.swap(false, Ordering::SeqCst) {
+			// The session is closed, but the server cannot read that.
+			json!({})
 		} else if path.ends_with("/stop") {
-			json!({"termination_confirmed":!stuck.load(Ordering::SeqCst) && !interrupt.swap(false,Ordering::SeqCst)})
-		} else if path.ends_with("/ack") {
+			json!({"termination_confirmed":! stuck.load(Ordering::SeqCst) && !interrupt.swap(false, Ordering::SeqCst)}) }
+		else if path.ends_with("/ack") {
 			assert_eq!(body["result_digest"], "proof");
 			json!({"acknowledged":true})
-		} else if path.starts_with("/v2/journal-eval/sessions/") {
-			json!({"live":true})
 		} else {
+			// Includes `GET /v2/journal-eval/sessions/{id}`: a query keeps no
+			// state, so the server never asks whether a session lives (#2196).
 			panic!("unexpected runner request: {path}")
 		};
 		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
+		let pool = pool.clone();
 		let terminal_stops = observed_stops.clone();
 		async move {
 			if response["status"] == "cancelling" && body.get("chunk").is_none() {
@@ -113,21 +127,40 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			if path.starts_with("/v1/sessions/") || path.ends_with("/cancel") || path.ends_with("/ack") {
 				// An independent writer must be able to take both locks before
 				// the Runner answers, even during reclamation.
-				use reinhardt::query::{LockBehavior, LockType};
-				for (table, filter) in [
-					("task_executions", Expr::col("id").eq(Expr::value(run_id))),
-					("core_records", Expr::col("kind").eq("journal_session")),
+				use aidash_server::database::lock_order::{
+					LockKey, LockMode, LockResource, NonBlocking, scalar_one,
+				};
+				let mut probe = pool.begin(&TEST_FIXTURE).await.unwrap();
+				for (resource, key, table, filter) in [
+					(
+						LockResource::TaskExecutions,
+						LockKey::Uuid(run_id),
+						"task_executions",
+						Expr::col("id").eq(Expr::value(run_id)),
+					),
+					(
+						LockResource::CoreRecords,
+						LockKey::All,
+						"core_records",
+						Expr::col("kind").eq("journal_session"),
+					),
 				] {
-					let query = Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new(table))
-						.and_where(filter)
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::Nowait)
-						.to_string(PostgresQueryBuilder);
-					sqlx::query(&query).fetch_one(&driver).await
-						.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
+					scalar_one::<Uuid>(
+						&mut *probe,
+						resource,
+						vec![key],
+						LockMode::Update,
+						Some(NonBlocking::Nowait),
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new(table))
+							.and_where(filter)
+							.to_owned(),
+					)
+					.await
+					.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
 				}
+				probe.rollback().await.unwrap();
 			}
 			if path.ends_with("/stop") {
 				let phase: String = sqlx::query_scalar(&Query::select()
@@ -154,7 +187,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 					.await
 					.unwrap();
 			}
-			reinhardt::Response::ok().with_json(&response).unwrap()
+			let reply = if unknown {
+				reinhardt::Response::not_found()
+			} else {
+				reinhardt::Response::ok()
+			};
+			reply.with_json(&response).unwrap()
 		}
 	}));
 	let runner = upstream_fixtures::upstream(Arc::new(router)).await;
@@ -198,7 +236,11 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			run: run.clone(),
 			scope: TEST_FIXTURE,
 		};
-		let output = tool.invoke(&context, input, &key).await.unwrap();
+		let output = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| tool.invoke(outside, &context, input, &key).await,
+		))
+		.await
+		.unwrap();
 		assert!(
 			output["stdout"].as_str().unwrap().contains(text),
 			"{output}"
@@ -207,6 +249,13 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.invocation_finish(&TEST_FIXTURE, &run, worker, &key, &output)
 			.await
 			.unwrap();
+		if output["contract"] == "aidash.journal.query/1" {
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| c.f.store.acknowledge_journal_query(outside, &run).await,
+			))
+			.await
+			.unwrap();
+		}
 	}
 	// A withdrawal in the exported Journal ends the old heap before another
 	// cell can run, then a subsequent invocation receives a fresh session.
@@ -238,8 +287,11 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		)
 		.await
 		.unwrap();
-	let reset = tool
-		.invoke(&context, input.clone(), "journal-reset")
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-reset")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
@@ -259,12 +311,22 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		)
 		.await
 		.unwrap();
-	let fresh = tool.invoke(&context, input, "journal-fresh").await.unwrap();
+	let fresh =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-fresh").await
+		}))
+		.await
+		.unwrap();
 	assert!(fresh["stdout"].as_str().unwrap().contains("call-withdrawn"));
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, "journal-fresh", &fresh)
 		.await
 		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c.f.store.acknowledge_journal_query(outside, &run).await
+	}))
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let sessions: Vec<_> = requests
 		.iter()
@@ -335,7 +397,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.unwrap();
 	change_during_cell.store(true, Ordering::SeqCst);
 	interrupt_stop.store(true, Ordering::SeqCst);
-	let error = tool.invoke(&context, input.clone(), key).await.unwrap_err();
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap_err();
 	assert!(
 		error
 			.to_string()
@@ -350,15 +417,30 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.execute(driver)
 		.await
 		.unwrap();
-	let recovered = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let recovered =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(recovered["error"]["code"], "SESSION_RESET");
 	assert_ne!(recovered["session_id"], sessions[2]);
-	let fresh = tool.invoke(&context, input, key).await.unwrap();
+	let fresh =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, key).await
+		}))
+		.await
+		.unwrap();
 	assert!(fresh["stdout"].as_str().unwrap().contains("call-withdrawn"));
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &fresh)
 		.await
 		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c.f.store.acknowledge_journal_query(outside, &run).await
+	}))
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let submitted: Vec<_> = requests
 		.iter()
@@ -404,16 +486,33 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.await
 		.unwrap();
 	stop_unconfirmed.store(true, Ordering::SeqCst);
-	let output = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let output =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(output["error"]["code"], "JOURNAL_OPERATION_PENDING");
 	assert_eq!(output["error"]["retryable"], false);
 	// A worker can lose its lease before committing the tool result.
-	let replay = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let replay =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(replay, output);
 	c.f.store
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &output)
 		.await
 		.unwrap();
+	if output["contract"] == "aidash.journal.query/1" {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			c.f.store.acknowledge_journal_query(outside, &run).await
+		}))
+		.await
+		.unwrap();
+	}
 	let finished =
 		c.f.store
 			.invocation_start(
@@ -431,7 +530,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	assert_eq!(finished.result, Some(output));
 
 	let key = "journal-during-stop";
-	let busy = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let busy =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(busy["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
 	let session_id = {
 		let calls = calls.lock().unwrap();
@@ -496,8 +600,11 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	}
-	let reset = tool
-		.invoke(&context, input.clone(), "journal-after-stop")
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-after-stop")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
@@ -517,7 +624,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		)
 		.await
 		.unwrap();
-	let resumed = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let resumed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		resumed["stdout"]
 			.as_str()
@@ -528,6 +640,11 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &resumed)
 		.await
 		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		c.f.store.acknowledge_journal_query(outside, &run).await
+	}))
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	assert!(
 		requests
@@ -540,10 +657,20 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	cell_uncertain.store(true, Ordering::SeqCst);
 	stop_unconfirmed.store(true, Ordering::SeqCst);
 	let key = "journal-uncertain";
-	let output = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let output =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(output["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
 	assert_eq!(output["error"]["retryable"], false);
-	let replay = tool.invoke(&context, input.clone(), key).await.unwrap();
+	let replay =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), key).await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(replay, output);
 	let session_stop = calls
 		.lock()
@@ -585,25 +712,129 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.iter()
 			.any(|call| call["path"] == session_stop && call["body"]["run_id"] == json!(run_id))
 	);
-	let reset = tool
-		.invoke(&context, input, "journal-after-uncertain")
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-after-uncertain")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 
+	// Another range needs another session. The Runner closes the old one even
+	// when its reply to the stop is lost, so the first range must not find it
+	// again (#2196).
+	let closed = reset["session_id"].clone();
+	let head = run.context.journal.head;
+	let other_range = json!({
+		"code":"journal()",
+		"journal_range":{"from_seq":head,"through_seq":head},
+	});
+	interrupt_stop.store(true, Ordering::SeqCst);
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, other_range, "journal-other-range")
+				.await
+		}))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("JOURNAL_TERMINATION_UNCONFIRMED"),
+		"{error}"
+	);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-first-range")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
+	let closed_stop = format!(
+		"/v2/journal-eval/sessions/{}/stop",
+		closed.as_str().unwrap()
+	);
+	assert_eq!(
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|call| call["path"] == closed_stop)
+			.count(),
+		2
+	);
+
+	// The same loss after a failed cell must not leave the Run without a session.
+	let closed = reset["session_id"].clone();
+	cell_uncertain.store(true, Ordering::SeqCst);
+	lose_stop_reply.store(true, Ordering::SeqCst);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		tool.invoke(outside, &context, input.clone(), "journal-lost-stop")
+			.await
+	}))
+	.await
+	.unwrap_err();
+	assert!(!lose_stop_reply.load(Ordering::SeqCst));
+	cell_uncertain.store(false, Ordering::SeqCst);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-after-lost-stop")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
+
+	// A Runner that lost the session runs nothing for it: the call answers with
+	// a new session, and the next cell runs there.
+	let gone = reset["session_id"].as_str().unwrap().to_owned();
+	*lost_session.lock().unwrap() = Some(gone.clone());
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-lost")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], gone);
+	let resumed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-lost").await
+		}))
+		.await
+		.unwrap();
+	assert!(
+		resumed["stdout"]
+			.as_str()
+			.unwrap()
+			.contains("call-withdrawn"),
+		"{resumed}"
+	);
+
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "COMPLETED")
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = c.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
 	)
-	.execute(c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let count: i64 = sqlx::query_scalar(
@@ -707,15 +938,12 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		rest::post("/v2/journal-eval/sessions/:sid/query")
 			.expect(1)
 			.respond_with(|request| {
-				let body: Value = request.body_json().unwrap();
-				MockResponse::json(json!({
+				let body: Value = request.body_json().unwrap();MockResponse::json(json!({
 					"profile":"journal_eval","operation_id":body["operation_id"],
-					"termination_confirmed":false,"acknowledged":false,"status":"completed",
-					"writer_frozen":true,"result_digest":"proof",
-					"stdout":STANDARD.encode("東京の調査"),"truncated":false
-				}))
-			}),
-	);
+					"termination_confirmed":false,"acknowledged":false,
+		"status":"completed","writer_frozen":true,"result_digest":"proof","stdout":STANDARD.encode("東京の調査"),"truncated":false
+	}))
+			}),);
 	runner.start().await;
 	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
 	set_runner(&mut profile, &secure.endpoint);
@@ -731,16 +959,24 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 	let read = tools.remove("journal_read").unwrap();
 	let range = json!({"from_seq":seq,"through_seq":seq});
 	let bounded = json!({"code":"journal()","journal_range":range});
-	let outage = query
-		.invoke(&context, bounded.clone(), "bounded")
+	let outage =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			query
+				.invoke(outside, &context, bounded.clone(), "bounded")
+				.await
+		}))
 		.await
 		.unwrap_err();
 	assert!(
 		outage.to_string().contains("RUNTIME_UNAVAILABLE"),
 		"{outage}"
 	);
-	let refused = query
-		.invoke(&context, json!({"code":"journal()"}), "oversize")
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			query
+				.invoke(outside, &context, json!({"code":"journal()"}), "oversize")
+				.await
+		}))
 		.await
 		.unwrap_err();
 	assert!(
@@ -748,7 +984,12 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		"{refused}"
 	);
 	assert_eq!(runner.calls_to("/v1/operations").count(), 0);
-	let result = query.invoke(&context, bounded, "bounded").await.unwrap();
+	let result =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			query.invoke(outside, &context, bounded, "bounded").await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(result["stdout"], "東");
 	assert_eq!(result["truncated"], true);
 	runner.verify();
@@ -768,14 +1009,19 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 	let mut text = String::new();
 	let mut offset = 0;
 	loop {
-		let page = read
-			.invoke(
-				&context,
-				json!({"from_seq":seq,"through_seq":seq,"max_chars":11,"offset":offset}),
-				"read",
-			)
-			.await
-			.unwrap();
+		let page = aidash_server::database::run_owner(aidash_server::database::run_root(
+			async |outside| {
+				read.invoke(
+					outside,
+					&context,
+					json!({"from_seq":seq,"through_seq":seq,"max_chars":11,"offset":offset}),
+					"read",
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(page["offset"], offset);
 		let part = page["text"].as_str().unwrap();
 		text.push_str(part);
@@ -814,13 +1060,21 @@ async fn journal_lifecycle_expiration_is_not_an_empty_tool_result(
 	let tools = aidash_server::tool::builtins();
 	let search = json!({"query":"not-present-in-this-journal"});
 	let read = json!({"from_seq":999,"through_seq":999});
-	let empty = tools["journal_search"]
-		.invoke(&context, search.clone(), "empty")
+	let empty =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tools["journal_search"]
+				.invoke(outside, &context, search.clone(), "empty")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(empty["results"], json!([]));
-	let empty = tools["journal_read"]
-		.invoke(&context, read.clone(), "empty-read")
+	let empty =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tools["journal_read"]
+				.invoke(outside, &context, read.clone(), "empty-read")
+				.await
+		}))
 		.await
 		.unwrap();
 	assert_eq!(empty["text"], "");
@@ -842,7 +1096,11 @@ async fn journal_lifecycle_expiration_is_not_an_empty_tool_result(
 			("journal_read", read.clone()),
 			("journal_query", json!({"code":"journal()"})),
 		] {
-			let response = tools[name].invoke(&context, input, name).await.unwrap();
+			let response = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| tools[name].invoke(outside, &context, input, name).await,
+			))
+			.await
+			.unwrap();
 			assert_eq!(
 				response["error"]["code"], "journal_expired",
 				"{name}: {response}"

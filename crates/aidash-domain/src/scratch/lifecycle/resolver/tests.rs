@@ -132,7 +132,7 @@ fn handover_keeps_retirement_visible_during_replacement_and_save() {
 	let proof = P(R::RetiringProof {
 		generations: vec![FIRST],
 	});
-	assert_eq!(slot.wait_resolvers(), [proof.clone()]);
+	assert_eq!(slot.wait_resolvers(), std::slice::from_ref(&proof));
 	apply(
 		&mut slot,
 		Event::Place {
@@ -427,7 +427,8 @@ fn stale_reply(slot: &Slot, checkpoint: CheckpointKey, now: DateTime<Utc>) -> Op
 
 #[test]
 fn a_hand_over_before_the_reply_never_advertises_an_unsent_request() {
-	let second = FIRST.saturating_add(1);
+	// Stopping the live Pod and changing the Task each advance the fence.
+	let second = FIRST.saturating_add(2);
 	let stint_id = Uuid::from_u128(5);
 	let checkpoint = CheckpointKey::Stint(stint_id);
 	let answer_by = Some(NOW + layer::ANSWER_DEADLINE);
@@ -451,10 +452,14 @@ fn a_hand_over_before_the_reply_never_advertises_an_unsent_request() {
 		NOW,
 	)
 	.unwrap();
-	assert!(step.commands.contains(&Command::TakeSnapshot {
-		checkpoint,
-		task_generation: second
-	}));
+	assert!(
+		step.commands.contains(&Command::TakeSnapshot {
+			checkpoint,
+			task_generation: second
+		}),
+		"{:?}",
+		step.commands
+	);
 	kept = step.slot;
 	assert_eq!(
 		stint_snapshots(&kept),

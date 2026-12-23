@@ -390,6 +390,9 @@ reports `explicit-projection` and `prompt-cache` as unavailable there, and
 refuses to select them; explicit caching is measured by live runs on
 OpenRouter models.
 
+The runner registers an arm with `prompt_cache: explicit` by omitting the
+field, which means the same; new Agents may only write `off` (ADR 0115).
+
 The corpus retains retired projection arms for replaying historical results.
 Live Runs require Native (ADR 0144).
 

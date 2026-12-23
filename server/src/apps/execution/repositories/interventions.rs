@@ -1,6 +1,12 @@
 //! Run transition boundary. The caller already owns the Run row. No Card,
 //! Task, recipient or inbox lock is acquired here (ADR 0227 I-1, I-2).
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
+};
 use aidash_domain::{
 	Run, RunControl,
 	intervention::{Intervention, Kind, Protection, Recovery, State, Summary},
@@ -132,6 +138,22 @@ impl PostCommitWakes {
 	/// Rely on the 5-second Card Writer sweep when the caller lacks a Store
 	/// or its database role cannot run the Card Writer.
 	pub(crate) fn defer_to_sweep(self) {}
+}
+
+pub(crate) async fn apply_effect(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	effect: &aidash_domain::run_state::InterventionEffect,
+) -> Result<PostCommitWakes> {
+	use aidash_domain::run_state::InterventionEffect;
+	match effect {
+		InterventionEffect::Keep => Ok(PostCommitWakes::empty()),
+		InterventionEffect::Open { kind, detail }
+		| InterventionEffect::Supersede { kind, detail } => {
+			transition(tx, run, Recovery::NeedsDecision(*kind), detail).await
+		}
+		InterventionEffect::Resolve => transition(tx, run, Recovery::Automatic, "").await,
+	}
 }
 
 pub(crate) async fn transition(
@@ -338,7 +360,7 @@ pub(crate) async fn verify_wait_resolver(
 	} else {
 		None
 	};
-	let activity = run.activity(pause_owner, wait_kind == Some(WaitKind::Settle))?;
+	let activity = run.activity(pause_owner)?;
 	verify_wait_backing(tx, run.id, &run.state, run.is_local(deployment)).await?;
 	if let RunActivity::Suspended(resolver) = &activity {
 		match resolver {
@@ -350,13 +372,16 @@ pub(crate) async fn verify_wait_resolver(
 					)));
 				}
 			}
-			WaitResolver::CardSettle { .. } => {
+			WaitResolver::CardSettle { request_id } => {
+				// The Card Writer settles only the request the Run names, so
+				// another generation's row is no owner of this wait.
 				let exists = native::query_scalar::<Uuid>(
 					&Query::select()
 						.column("run_id")
 						.from("settle_requests")
 						.and_where(Expr::col("failed_at").is_null())
 						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("request_id").eq(Expr::value(*request_id)))
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
@@ -365,7 +390,24 @@ pub(crate) async fn verify_wait_resolver(
 				.is_some();
 				if !exists {
 					return Err(Error::Conflict(format!(
-						"Run {} entered CardSettle wait without settle_requests row",
+						"Run {} entered CardSettle wait without settle_requests row {request_id:?}",
+						run.id
+					)));
+				}
+			}
+			WaitResolver::AwaitingConductorDecision { request_id }
+			| WaitResolver::PendingConductorDelivery { request_id } => {
+				let pending = matches!(resolver, WaitResolver::PendingConductorDelivery { .. });
+				if !crate::authorization::execution::conductor::requests::backs_participant_wait(
+					&mut *tx,
+					run,
+					*request_id,
+					pending,
+				)
+				.await?
+				{
+					return Err(Error::Conflict(format!(
+						"Run {} waits on Conductor Request {request_id} that its Card's ledger does not back",
 						run.id
 					)));
 				}
@@ -502,6 +544,32 @@ pub(crate) async fn verify_wait_backing(
 				return Err(Error::Conflict(format!(
 					"Run {} entered Operation wait without core_operations row {operation_id}",
 					run
+				)));
+			}
+		}
+		WaitResolver::ProfileHold {
+			hold_id,
+			hold_generation,
+			..
+		} => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("external_agent_profile_waits")
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("hold_id").eq(Expr::value(*hold_id)))
+					.and_where(Expr::col("hold_generation").eq(Expr::value(
+						i64::try_from(*hold_generation).unwrap_or(i64::MAX),
+					)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {run} entered ProfileHold wait without external_agent_profile_waits row for {hold_id}"
 				)));
 			}
 		}
@@ -647,18 +715,21 @@ pub(crate) async fn task_protected(
 	task: Uuid,
 	parent: bool,
 ) -> Result<bool> {
-	let ids = native::query_scalar::<Uuid>(
-		&Query::select()
+	let ids = lock_order::locked_ids(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::Nowait),
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.and_where(Expr::col("phase").is_not_in(["FAILED", "COMPLETED", "CANCELLED"]))
 			.order_by("id", Order::Asc)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		"id",
 	)
-	.scalar_all(&mut *tx)
 	.await?;
 	for id in ids {
 		let current = crate::apps::execution::models::RunInput::read_run(tx, id).await?;
