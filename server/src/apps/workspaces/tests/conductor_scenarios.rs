@@ -5875,11 +5875,11 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 			"work_handoff",
 			json!({"instruction":"Check the report again."}),
 		),
-		call("work_return", json!({"content":"Report checked."})),
 		say("The worker checked the report."),
 		say(r#"{"verdict":"met","reason":"The worker checked the report."}"#),
 	]);
 	let scenario = Scenario::start(&fixture, false, script, start).await;
+	stop_recovery::script_restarting_worker(&scenario);
 	if let Some(version) = pinned {
 		scenario.pin_conductor(version).await;
 	}
@@ -5893,6 +5893,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 		.into_iter()
 		.find(|run| run.task_id == old_task)
 		.unwrap();
+	stop_recovery::wait_for_return(&scenario, old_task).await;
 	let (status, stopped) = common::post(
 		&scenario.app,
 		&scenario.token,
@@ -5952,8 +5953,9 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			call("work_handoff", json!({"instruction":"Write the file."})),
 			call(
 				"shell",
-				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600"}),
+				json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf kept > carried.txt && sleep 600","background":true}),
 			),
+			call("work_return",json!({"content":"The file is ready."})),
 			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1}),
@@ -6044,7 +6046,14 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 		.fetch_optional(pool)
 		.await
 		.unwrap();
-		if state.as_deref() == Some("running") {
+		if state.as_deref() == Some("running")
+			&& store
+				.run(&TEST_FIXTURE, old_run.id)
+				.await
+				.unwrap()
+				.recovery
+				.team_wait
+		{
 			break;
 		}
 		if tokio::time::Instant::now() >= deadline {

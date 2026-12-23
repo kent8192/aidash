@@ -518,9 +518,14 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	assert_eq!(status, 200, "{opened}");
 	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
 	p.runner.script([
-		call("goal_propose", json!({"goal":"Keep a file across a restart."})),
+		call(
+			"goal_propose",
+			json!({"goal":"Keep a file across a restart."}),
+		),
 		call("topology_apply", json!({"document":doc.to_string()})),
 		call("work_handoff", json!({"instruction":"Write the file."})),
+	]);
+	p.runner.script_for("worker", [
 		// Leave a live command on the Layer, but return the assignment.
 		// Cancelling a holder with unfinished work stops the team (ADR 0216).
 		call(
@@ -631,7 +636,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	// Another number is no Card of this tree.
 	let (status, result) = p.post(&url, search(format!("#{}", number + 1000))).await;
 	assert_eq!(status, 404, "{result}");
-	// Exercise the restart before maintenance releases the old volume.
+	// Exercise hand-over before a checkpoint pass can release the ended volume.
 	capabilities.stop().await;
 	let (status, stopped) = p
 		.post(
@@ -658,6 +663,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	aidash_server::apps::workspaces::services::reopening::sweep(&p.f)
 		.await
 		.unwrap();
+	// Bound the restart from its own trigger, independently of initial
+	// placement and the first worker's command.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	let owner = loop {
 		let owner: Uuid =
@@ -669,10 +676,15 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		if owner != old_task {
 			break owner;
 		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the Layer stayed with the stopped Task"
-		);
+		if tokio::time::Instant::now() >= deadline {
+			let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+			panic!(
+				"the Layer stayed with the stopped Task: {:?}",
+				runs.iter()
+					.map(|run| (&run.agent_id, run.phase(), &run.causes, tool_results(run)))
+					.collect::<Vec<_>>()
+			);
+		}
 		if !harness.worker_once().await.unwrap() {
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
