@@ -7,6 +7,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::approvals::{ApprovalScope, Creation},
 };
+use aidash_domain::tool::outside::OutsideRefusal;
 use aidash_domain::{
 	RunControl, RunMetadata as Run,
 	approval_rules::{
@@ -558,6 +559,16 @@ pub async fn prepare_read(
 	prepare_outbound(scope, run, area, input, true).await
 }
 
+/// [`permitted_origin`] for a call that is still to be prepared: nothing was sent, so its refusal
+/// is one the Agent reads. A decision on a kept record answers over HTTP with the domain's error.
+fn requested_origin(url: &str, origins: &[String]) -> Result<(url::Url, String)> {
+	Ok(permitted_origin(url, origins).map_err(|error| match error {
+		aidash_domain::Error::Invalid(_) => OutsideRefusal::OutboundUrlRefused.error(),
+		aidash_domain::Error::Conflict(_) => OutsideRefusal::OutboundOriginDenied.error(),
+		other => other,
+	})?)
+}
+
 async fn prepare_outbound(
 	scope: &mut dyn ApprovalScope,
 	run: &Run,
@@ -566,7 +577,7 @@ async fn prepare_outbound(
 	preinstalled_read: bool,
 ) -> Result<Value> {
 	let limits = scope.limits()?;
-	let (_, origin) = permitted_origin(&input.url, &limits.origins)?;
+	let (_, origin) = requested_origin(&input.url, &limits.origins)?;
 	let digest = aidash_domain::registry::rules::digest(&json!(["outbound_get", run.id, input]));
 	if let Some(previous) = scope.cached(input.idempotency_key, &digest).await? {
 		let id = serde_json::from_value(previous["operation_id"].clone())?;
@@ -685,7 +696,7 @@ pub async fn home_begin(
 	input: Outbound,
 ) -> Result<HomeOutbound> {
 	let limits = scope.limits()?;
-	let (_, origin) = permitted_origin(&input.url, &limits.origins)?;
+	let (_, origin) = requested_origin(&input.url, &limits.origins)?;
 	let digest = aidash_domain::registry::rules::digest(&json!(["outbound_get", run.id, input]));
 	let key = format!("run:{}:outbound:{digest}", run.id);
 	if let Some(previous) = scope.cached(input.idempotency_key, &digest).await? {
