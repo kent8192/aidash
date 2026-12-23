@@ -218,6 +218,7 @@ pub fn undelivered_refusal(result: &Value, digest: &str, instance: Option<&str>)
 	instance.map(|instance| json!({"digest":digest,"instance":instance}))
 }
 
+pub mod erasure;
 pub mod withdrawal;
 
 pub mod runner;

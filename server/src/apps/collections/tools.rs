@@ -138,13 +138,42 @@ async fn resolve_caller_identity(
 	})
 }
 
-async fn resolve_collection_id(
+async fn resolve_collection_id<'a>(
+	f: &Federation,
+	caller: impl Into<service::RecordsCaller<'a>>,
+	node: &str,
+	collection: &str,
+) -> Result<Uuid, Stop> {
+	service::get_collection(f, caller, node, &CollectionRef::Name(collection.to_owned()))
+		.await
+		.map(|col| col.id)
+		.map_err(map_tool_error)
+}
+
+async fn resolve_collection_id_for_write(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	node: &str,
 	collection: &str,
 ) -> Result<Uuid, Stop> {
-	service::get_collection(
+	service::get_collection_for_write(
+		f,
+		identity,
+		node,
+		&CollectionRef::Name(collection.to_owned()),
+	)
+	.await
+	.map(|col| col.id)
+	.map_err(map_tool_error)
+}
+
+async fn resolve_collection_id_for_admin(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	node: &str,
+	collection: &str,
+) -> Result<Uuid, Stop> {
+	service::get_collection_for_admin(
 		f,
 		identity,
 		node,
@@ -229,8 +258,16 @@ async fn dispatch(
 		}
 		"collection_rule_set" => {
 			let parsed: CollectionRuleSetInput = serde_json::from_value(input)?;
-			let col_id =
-				resolve_collection_id(f, &identity, &parsed.node, &parsed.collection).await?;
+			let col_id = match parsed.action {
+				RuleSetAction::ListViolations => {
+					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
+					resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?
+				}
+				RuleSetAction::Add | RuleSetAction::Remove => {
+					resolve_collection_id_for_admin(f, &identity, &parsed.node, &parsed.collection)
+						.await?
+				}
+			};
 			match parsed.action {
 				RuleSetAction::Add => {
 					let field_path = parsed
@@ -289,9 +326,10 @@ async fn dispatch(
 					Ok(json!({ "removed": true, "rule_id": rule_id }))
 				}
 				RuleSetAction::ListViolations => {
+					let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
 					let violations = service::list_rule_violations(
 						f,
-						&identity,
+						read_caller,
 						&parsed.node,
 						col_id,
 						parsed.field_path.as_deref(),
@@ -304,8 +342,9 @@ async fn dispatch(
 		}
 		"record_query" => {
 			let parsed: RecordQueryInput = serde_json::from_value(input)?;
+			let read_caller = service::RecordsCaller::app(&identity, &call_ctx, true);
 			let col_id =
-				resolve_collection_id(f, &identity, &parsed.node, &parsed.collection).await?;
+				resolve_collection_id(f, read_caller, &parsed.node, &parsed.collection).await?;
 			if let Some(target_record_id) = parsed.versions_of {
 				if parsed.record_id.is_some()
 					|| parsed.group_by.is_some()
@@ -318,7 +357,7 @@ async fn dispatch(
 				}
 				let versions = service::list_record_versions(
 					f,
-					&identity,
+					read_caller,
 					&parsed.node,
 					col_id,
 					target_record_id,
@@ -340,7 +379,7 @@ async fn dispatch(
 				}
 				let record = service::get_record(
 					f,
-					&identity,
+					read_caller,
 					&parsed.node,
 					col_id,
 					record_id,
@@ -360,9 +399,10 @@ async fn dispatch(
 					aggregates: parsed.aggregates.unwrap_or_default(),
 					include_deleted: parsed.include_deleted.unwrap_or(false),
 				};
-				let rows = service::aggregate_records(f, &identity, &parsed.node, col_id, &params)
-					.await
-					.map_err(map_tool_error)?;
+				let rows =
+					service::aggregate_records(f, read_caller, &parsed.node, col_id, &params)
+						.await
+						.map_err(map_tool_error)?;
 				return Ok(json!({ "rows": rows }));
 			}
 			let params = RecordQueryParams {
@@ -373,7 +413,7 @@ async fn dispatch(
 				include_deleted: parsed.include_deleted.unwrap_or(false),
 				include_references: parsed.include_references.unwrap_or_default(),
 			};
-			let page = service::query_records(f, &identity, &parsed.node, col_id, &params)
+			let page = service::query_records(f, read_caller, &parsed.node, col_id, &params)
 				.await
 				.map_err(map_tool_error)?;
 			Ok(serde_json::to_value(page)?)
@@ -388,7 +428,8 @@ async fn dispatch(
 					data,
 					evidence,
 				} => {
-					let col_id = resolve_collection_id(f, &identity, &node, &collection).await?;
+					let col_id =
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::insert_record(
 						f, &identity, &node, col_id, id, &data, evidence, &call_ctx,
 					)
@@ -404,7 +445,8 @@ async fn dispatch(
 					patch,
 					evidence,
 				} => {
-					let col_id = resolve_collection_id(f, &identity, &node, &collection).await?;
+					let col_id =
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::update_record(
 						f,
 						&identity,
@@ -427,7 +469,8 @@ async fn dispatch(
 					expected_version,
 					evidence,
 				} => {
-					let col_id = resolve_collection_id(f, &identity, &node, &collection).await?;
+					let col_id =
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let record = service::delete_record(
 						f,
 						&identity,
@@ -448,7 +491,8 @@ async fn dispatch(
 					id,
 					evidence,
 				} => {
-					let col_id = resolve_collection_id(f, &identity, &node, &collection).await?;
+					let col_id =
+						resolve_collection_id_for_admin(f, &identity, &node, &collection).await?;
 					let record = service::restore_record(
 						f, &identity, &node, col_id, id, evidence, &call_ctx,
 					)
@@ -462,7 +506,8 @@ async fn dispatch(
 					operations,
 					evidence,
 				} => {
-					let col_id = resolve_collection_id(f, &identity, &node, &collection).await?;
+					let col_id =
+						resolve_collection_id_for_write(f, &identity, &node, &collection).await?;
 					let ops = convert_batch_ops(operations);
 					let outcomes = service::batch_write(
 						f, &identity, &node, col_id, &ops, evidence, &call_ctx,

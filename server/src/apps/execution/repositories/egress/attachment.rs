@@ -76,41 +76,112 @@ pub(crate) async fn authorize<'a>(
 	let home = separate_home(&scope.id.tenant, &scope.id.node).await?;
 	let tenant = TenancyScope::tenant(&scope.id.tenant)?;
 	let call = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| match home {
-			Some(authority) => {
-				authority
-					.pool
-					.scoped_with(outside, &tenant, async |home_tx| {
-						let mut tx = store.pool.begin_in_cell(&tenant).await?;
-						let call = authorize_in(
-							store,
-							&scope.id,
-							id,
-							run,
-							service,
-							method,
-							path,
-							query,
-							Some(authority),
-							Some(home_tx),
-							&mut tx,
-						)
-						.await?;
-						tx.commit().await?;
-						Ok(call)
-					})
+		async |outside| {
+			let prepared = match home {
+				Some(authority) => {
+					authority
+						.pool
+						.scoped_with(outside, &tenant, async |home_tx| {
+							let mut tx = store.pool.begin_in_cell(&tenant).await?;
+							let prepared = authorize_prepare(
+								store,
+								&scope.id,
+								id,
+								run,
+								service,
+								method,
+								path,
+								query,
+								home,
+								Some(home_tx),
+								&mut tx,
+							)
+							.await?;
+							tx.commit().await?;
+							Ok(prepared)
+						})
+						.await?
+				}
+				None => {
+					store
+						.pool
+						.scoped_with(outside, &tenant, async |tx| {
+							authorize_prepare(
+								store, &scope.id, id, run, service, method, path, query, None,
+								None, tx,
+							)
+							.await
+						})
+						.await?
+				}
+			};
+			// Resolve secret/OAuth material outside both database transactions (ADR 0234).
+			let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
+			let (value, secret) = if let Some(resource) = &prepared.definition.oauth_connection {
+				let owner = prepared
+					.oauth_owner
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+					))?;
+				let (value, _) = secrets
+					.connection_material(&scope.id, owner, resource, &prepared.definition)
 					.await
-			}
-			None => {
-				store
-					.pool
-					.scoped_with(outside, &tenant, async |tx| {
-						authorize_in(
-							store, &scope.id, id, run, service, method, path, query, None, None, tx,
-						)
+					.map_err(connection_required)?;
+				(value, None)
+			} else {
+				let (value, _, secret) = secrets
+					.material(
+						&scope.id,
+						&format!("{service}@{}", prepared.pin.version),
+						&prepared.definition,
+					)
+					.await?;
+				(value, secret)
+			};
+			let value = value.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
+			match home {
+				Some(authority) => {
+					authority
+						.pool
+						.scoped_with(outside, &tenant, async |home_tx| {
+							let mut tx = store.pool.begin_in_cell(&tenant).await?;
+							let call = authorize_commit(
+								store,
+								&scope.id,
+								id,
+								run,
+								service,
+								method,
+								path,
+								query,
+								&prepared,
+								value,
+								secret,
+								home,
+								Some(home_tx),
+								&mut tx,
+							)
+							.await?;
+							tx.commit().await?;
+							Ok(call)
+						})
 						.await
-					})
-					.await
+				}
+				None => {
+					store
+						.pool
+						.scoped_with(outside, &tenant, async |tx| {
+							authorize_commit(
+								store, &scope.id, id, run, service, method, path, query, &prepared,
+								value, secret, None, None, tx,
+							)
+							.await
+						})
+						.await
+				}
 			}
 		},
 	))
@@ -118,8 +189,17 @@ pub(crate) async fn authorize<'a>(
 	Ok(call)
 }
 
+struct PreparedAttachment {
+	pin: EntityRef,
+	entry: Box<Entry>,
+	definition: aidash_domain::egress::ExternalService,
+	target: reqwest::Url,
+	destination: aidash_domain::keyless::Destination,
+	oauth_owner: Option<aidash_application::oauth_connections::Owner>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn authorize_in(
+async fn authorize_prepare(
 	store: &Store,
 	scope_id: &ScopeId,
 	id: Uuid,
@@ -131,40 +211,19 @@ async fn authorize_in(
 	home: Option<&Store>,
 	home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
-) -> Result<AuthorizedCall> {
-	use reinhardt::query::ExprTrait as _;
-
-	let mut req_query = reinhardt::query::Query::select();
-	req_query
-		.column(reinhardt::query::ColumnRef::Asterisk)
-		.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
-		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)))
-		.and_where(
-			reinhardt::query::Expr::col("tenant")
-				.eq(reinhardt::query::Expr::value(scope_id.tenant.clone())),
-		);
-	let mut record = crate::database::lock_order::query_optional(
-		tx.as_mut(),
-		crate::database::lock_order::LockResource::EgressRequests,
-		vec![crate::database::lock_order::LockKey::Uuid(id)],
-		crate::database::lock_order::LockMode::Update,
-		None,
-		req_query,
-		None,
-	)
-	.await?
-	.map(|row| {
-		serde_json::from_value::<RequestRecord>(
-			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
-		)
-	})
-	.transpose()?
-	.ok_or(Error::ForbiddenBecause(
-		aidash_domain::ForbiddenReason::NotVisible,
-	))?;
-	let expires_at = record
+) -> Result<PreparedAttachment> {
+	let record = RequestRecord::objects()
+		.filter(RequestRecord::field_id().eq(id))
+		.filter(RequestRecord::field_tenant().eq(scope_id.tenant.clone()))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
+	let _expires_at = record
 		.attachment_deadline
-		.take()
 		.filter(|deadline| *deadline > Utc::now())
 		.ok_or(Error::ForbiddenBecause(
 			aidash_domain::ForbiddenReason::AuthorityChanged,
@@ -217,39 +276,144 @@ async fn authorize_in(
 			aidash_domain::ForbiddenReason::PolicyDenied,
 		));
 	}
-	// The operation and Run grants stay in the Node transaction. Secret
-	// metadata, material and OAuth grants must come from the Tenant's home.
-	let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
-	let value = if let Some(resource) = &definition.oauth_connection {
-		let (value, _) = secrets
-			.connection_material(tx, scope_id, run, resource, &definition)
-			.await
-			.map_err(|error| match error {
-				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-					Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
-				}
-				other => other,
-			})?;
-		value
-	} else {
-		let (value, _, secret) = secrets
-			.material(
-				scope_id,
-				&format!("{service}@{}", entry.version),
-				&definition,
-			)
-			.await?;
-		record.secret_host = secret_host(secret.as_ref(), &definition);
+	let oauth_owner = match &definition.oauth_connection {
+		Some(_) => Some(connection_owner(store, home, scope_id, run, tx).await?),
+		None => None,
+	};
+	Ok(PreparedAttachment {
+		pin,
+		entry,
+		definition,
+		target,
+		destination,
+		oauth_owner,
+	})
+}
+
+/// The person whose connection the Run may use.
+async fn connection_owner(
+	store: &Store,
+	home: Option<&Store>,
+	scope_id: &ScopeId,
+	run: Uuid,
+	tx: &mut Transaction,
+) -> Result<aidash_application::oauth_connections::Owner> {
+	ServiceSecrets::new(home.unwrap_or(store).clone())
+		.connection_owner(tx, scope_id, run)
+		.await
+		.map_err(connection_required)
+}
+
+fn connection_required(error: Error) -> Error {
+	match error {
+		Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+			Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
+		}
+		other => other,
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_commit(
+	store: &Store,
+	scope_id: &ScopeId,
+	id: Uuid,
+	run: Uuid,
+	service: &str,
+	method: &str,
+	path: &str,
+	query: Option<&str>,
+	prepared: &PreparedAttachment,
+	value: secrecy::SecretString,
+	secret: Option<SecretIdentity>,
+	home: Option<&Store>,
+	home_tx: Option<&mut Transaction>,
+	tx: &mut Transaction,
+) -> Result<AuthorizedCall> {
+	use reinhardt::query::ExprTrait as _;
+
+	let mut req_query = reinhardt::query::Query::select();
+	req_query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(scope_id.tenant.clone())),
+		);
+	let mut record = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		req_query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<RequestRecord>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
+	let expires_at = record
+		.attachment_deadline
+		.take()
+		.filter(|deadline| *deadline > Utc::now())
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))?;
+	let digest = format!("{:x}", Sha256::digest(query.unwrap_or_default().as_bytes()));
+	if record.run_id != run
+		|| record.service != service
+		|| record.method != method
+		|| record.path != path
+		|| record.query_digest != digest
+		|| record.status != 0
+		|| record.service_version.as_deref() != Some(prepared.pin.version.as_str())
+		|| revoked(tx, &scope_id.tenant, run).await?
+		|| !space_services(tx, scope_id).await?.contains(service)
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	let entry = approved_service(tx, scope_id, &prepared.pin).await?;
+	if entry != prepared.entry {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	if let Some(authority) = home_tx
+		&& approved_service(authority, scope_id, &prepared.pin).await? != entry
+	{
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	// The token was read for this person. The Run must still act for them.
+	if let Some(owner) = &prepared.oauth_owner
+		&& connection_owner(store, home, scope_id, run, tx).await? != *owner
+	{
+		return Err(Error::Invalid(
+			aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
+		));
+	}
+	let definition = &prepared.definition;
+	if definition.oauth_connection.is_none() {
+		record.secret_host = secret_host(secret.as_ref(), definition);
 		record.secret_id = secret.as_ref().map(|s| s.id);
 		record.secret_version = secret.map(|s| s.version);
-		value
 	}
-	.ok_or(Error::ForbiddenBecause(
-		aidash_domain::ForbiddenReason::NotGranted,
-	))?;
-	let attach = match definition.authentication {
+	let attach = match &definition.authentication {
 		aidash_domain::egress::Authentication::Bearer => Attach::Bearer,
-		aidash_domain::egress::Authentication::Header { name } => Attach::Header { name },
+		aidash_domain::egress::Authentication::Header { name } => {
+			Attach::Header { name: name.clone() }
+		}
 	};
 	// The row lock serializes delivery with both replays and settlement.
 	// Commit the consumed deadline before any request can leave this process.
@@ -259,9 +423,9 @@ async fn authorize_in(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
 	Ok(AuthorizedCall {
-		target,
+		target: prepared.target.clone(),
 		expires_at,
-		destination,
+		destination: prepared.destination.clone(),
 		attach,
 		value,
 	})

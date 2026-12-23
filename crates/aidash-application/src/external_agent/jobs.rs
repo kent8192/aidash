@@ -716,7 +716,8 @@ enum ExternalAgentPlan {
 		declined: bool,
 		permission_wait: Option<u64>,
 		claude_api_key_gateway: bool,
-		gateway: Option<ExternalAgentGateway>,
+		gateway_target:
+			Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>,
 		/// The key is gone, but an earlier pass may have sent the job. Only the
 		/// Runner knows, so ask it instead of sending the job or giving up.
 		sent_without_key: bool,
@@ -795,40 +796,34 @@ pub(crate) async fn reconcile(
 			};
 			let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
 			let key_owner = gateway_key_owner(&operation.result);
-			let mut gateway = None;
+			let mut gateway_target = None;
 			let mut sent_without_key = false;
 			if let Some(recovery) = &replay {
 				if !recovery.submitted && !cancelling && claude_api_key_gateway {
-					match scope
-						.external_agent_claude_gateway(operation.id, key_owner)
-						.await
-					{
-						Ok(found) => gateway = found.map(|(gateway, _)| gateway),
-						Err(ref error) if is_secret_unavailable(error) => {}
-						Err(error) => return Err(error),
-					}
-					sent_without_key = gateway.is_none();
+					gateway_target =
+						match scope.external_agent_claude_gateway_target(key_owner).await {
+							Ok(target) => target,
+							Err(ref error) if is_secret_unavailable(error) => None,
+							Err(error) => return Err(error),
+						};
+					sent_without_key = gateway_target.is_none();
 				}
 			} else if login.is_none()
 				&& !cancelling
 				&& operation.result["dispatch_pending"] == true
 				&& claude_api_key_gateway
 			{
-				let found = match scope.external_agent_claude_gateway(id, key_owner).await {
-					Ok(found) => found,
-					Err(ref error) if is_secret_unavailable(error) => None,
-					Err(error) => return Err(error),
-				};
-				match found {
-					Some((found, owner)) => {
-						gateway = Some(found);
+				match scope.external_agent_claude_gateway_target(key_owner).await {
+					Ok(Some(target)) => {
 						if key_owner.is_none() {
-							operation.result[GATEWAY_KEY_OWNER] = json!(owner);
+							operation.result[GATEWAY_KEY_OWNER] = json!(target.owner);
 							persist(scope, &operation, &before).await?;
 						}
+						gateway_target = Some(target);
 					}
-					// A missing owner does not prove that nothing was sent.
-					None => sent_without_key = true,
+					Ok(None) => sent_without_key = true,
+					Err(ref error) if is_secret_unavailable(error) => sent_without_key = true,
+					Err(error) => return Err(error),
 				}
 			}
 			Ok(ExternalAgentPlan::Active {
@@ -838,7 +833,7 @@ pub(crate) async fn reconcile(
 				cancelling,
 				declined,
 				claude_api_key_gateway,
-				gateway,
+				gateway_target,
 				sent_without_key,
 			})
 		})
@@ -890,9 +885,61 @@ pub(crate) async fn reconcile(
 			declined,
 			permission_wait,
 			claude_api_key_gateway,
-			gateway,
+			gateway_target,
 			sent_without_key,
 		} => {
+			let mut sent_without_key = sent_without_key;
+			let gateway = if let Some(target) = gateway_target {
+				let gateway = match repository
+					.check_external_agent_claude_gateway(
+						outside,
+						id,
+						&target.tenant,
+						&target.subject,
+						target.owner,
+					)
+					.await
+				{
+					Ok(()) => {
+						let expected_for_token = expected.clone();
+						let minted = in_scope(repository, outside, snapshot, move |scope, _| {
+							Box::pin(async move {
+								let Some((loaded, current_cancelling)) =
+									authorize_scope(scope, id, snapshot.run_id).await?
+								else {
+									return Ok(None);
+								};
+								if !state_matches(
+									&loaded.operation,
+									&expected_for_token,
+									current_cancelling,
+									cancelling,
+								) {
+									return Ok(None);
+								}
+								Ok(Some(
+									scope
+										.external_agent_claude_gateway_token(id, &target)
+										.await?,
+								))
+							})
+						})
+						.await?;
+						// The Operation changed meanwhile: the next pass reads it again.
+						let Some(gateway) = minted else {
+							return Ok(());
+						};
+						gateway
+					}
+					Err(ref error) if is_secret_unavailable(error) => None,
+					Err(error) => return Err(error),
+				};
+				// A missing key does not prove that nothing was sent.
+				sent_without_key |= gateway.is_none();
+				gateway
+			} else {
+				None
+			};
 			let health = runner.request(outside, "GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
 				return in_scope(repository, outside, snapshot, move |scope, _| {

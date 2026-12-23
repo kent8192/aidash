@@ -15,8 +15,14 @@ use std::{
 	ops::RangeInclusive,
 };
 
-use crate::apps::knowledge::services::memory_models::Models;
-use aidash_application::memory::dreaming::{PARALLELISM, Slice, slices};
+use crate::apps::{
+	execution::models::context_journal::RunContextJournal,
+	knowledge::services::memory_models::Models,
+};
+use aidash_application::memory::{
+	dreaming::{PARALLELISM, Slice, slices},
+	log_admission,
+};
 use aidash_domain::memory::dreaming::Episode;
 const PAGE: u64 = 128;
 
@@ -78,6 +84,24 @@ async fn events(
 	let mut entries = Vec::new();
 	let mut times = BTreeMap::new();
 	let mut after = 0i64;
+	let guard = match deadline {
+		Some(deadline) => Some(
+			deadline
+				.begin_lock("engine_job_closing_journal", lease.tx().as_mut())
+				.await?,
+		),
+		None => None,
+	};
+	let held = RunContextJournal::require_events(lease.tx().as_mut(), run, LockMode::Share).await;
+	let held = match guard {
+		Some(guard) => guard.settle(lease.tx().as_mut(), held).await,
+		None => held,
+	};
+	match held {
+		// An erased journal has nothing left to learn from.
+		Err(Error::JournalExpired) => return Ok((entries, times)),
+		held => held?,
+	};
 	loop {
 		let mut query = Query::select();
 		query
@@ -363,7 +387,10 @@ pub(super) async fn learn(
 		revision,
 	};
 	let mut merged = Episode::default();
-	let mut published = BTreeSet::new();
+	let mut published: BTreeMap<
+		(String, String, Option<String>),
+		(Uuid, i64, aidash_domain::memory::Content),
+	> = BTreeMap::new();
 	let mut mutations = Vec::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
 	let batches = parts.len().div_ceil(PARALLELISM);
@@ -457,7 +484,13 @@ pub(super) async fn learn(
 			for (offset, model, result) in results {
 				let episode = &mut episodes[offset];
 				let before = episode.facts.len();
-				episode.merge(result.facts, !result.dropped.is_empty());
+				log_admission(
+					format_args!("ClosingExtraction"),
+					result.dropped(),
+					&result.canonicalization,
+				);
+				let incomplete = !result.dropped().is_empty();
+				episode.merge(result.facts, incomplete);
 				episode.merge_meta(result.topic_slug, result.title, result.summary);
 				if models.shadow_units() {
 					let index = (batch * PARALLELISM + offset) * Answer::MAX_CALLS + call;
@@ -466,18 +499,65 @@ pub(super) async fn learn(
 						&format!("closing:{index}"),
 					)?;
 					let mut changes = Vec::new();
-					for content in &episode.facts[before..] {
-						if !published.insert(content.text.clone()) {
-							continue;
+					for content in &episode.facts {
+						let key = (
+							content.text.clone(),
+							serde_json::to_string(&content.learning)?,
+							content
+								.occurred
+								.as_ref()
+								.map(serde_json::to_string)
+								.transpose()?,
+						);
+						if let Some((unit_id, revision, prev)) = published.get_mut(&key) {
+							// A repeated fact keeps the evidence of every slice,
+							// up to what one unit may hold.
+							let mut combined = prev.clone();
+							if combined.mental_model.is_none() {
+								combined.mental_model = content.mental_model.clone();
+							}
+							for entity in &content.entities {
+								if combined.entities.len() < bounds.max_entities
+									&& !combined.entities.contains(entity)
+								{
+									combined.entities.push(entity.clone());
+								}
+							}
+							for evidence in &content.evidence {
+								if combined.evidence.len() < bounds.max_evidence
+									&& !combined.evidence.contains(evidence)
+								{
+									combined.evidence.push(evidence.clone());
+								}
+							}
+							for link in &content.links {
+								if combined.links.len() < bounds.max_links
+									&& !combined.links.contains(link)
+								{
+									combined.links.push(link.clone());
+								}
+							}
+							if *prev == combined {
+								continue;
+							}
+							changes.push(Change::Correct {
+								id: *unit_id,
+								expected_revision: *revision,
+								content: combined.clone(),
+							});
+							*revision += 1;
+							*prev = combined;
+						} else {
+							let id = crate::semantic::native_memory::request_id(
+								operation,
+								&format!("fact:{}", changes.len()),
+							)?;
+							changes.push(Change::Add {
+								id,
+								content: content.clone(),
+							});
+							published.insert(key, (id, 1, content.clone()));
 						}
-						let id = crate::semantic::native_memory::request_id(
-							operation,
-							&format!("fact:{}", changes.len()),
-						)?;
-						changes.push(Change::Add {
-							id,
-							content: content.clone(),
-						});
 					}
 					if !changes.is_empty() {
 						mutations.push(Mutation {
@@ -764,7 +844,8 @@ async fn prepare(
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
 	if !policy.learn_from_runs {
-		return Ok(());
+		// Nothing will be extracted, so retention does not wait for it.
+		return Store::journal_not_extracted(lease.tx().as_mut(), id).await;
 	}
 	let ranges = eligible(lease, &run, deadline).await?;
 	let bank = Bank {

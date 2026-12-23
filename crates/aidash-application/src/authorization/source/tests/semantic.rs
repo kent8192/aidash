@@ -174,6 +174,39 @@ fn request() -> Request {
 }
 
 #[tokio::test]
+async fn explicit_home_participant_uses_the_executors_builtin_memory_only() {
+	use aidash_domain::registry::bindings::memory_defaults;
+	let mut scope = BindingScope::new();
+	let mut input = request();
+	let participant = Uuid::from_u128(50);
+	if let Request::RequiredHome { native, .. } = &mut input {
+		*native = Some(Box::new(aidash_domain::semantic::remote::NativeRequest {
+			participant,
+			expected_revision: 3,
+			provider: EntityRef {
+				id: memory_defaults::MEMORY_ID.into(),
+				version: memory_defaults::VERSION.into(),
+			},
+		}));
+	}
+	let inspection = remote_inspection();
+	let result = use_case::binding(
+		&mut scope,
+		&task(),
+		"aidash://receiver",
+		&inspection,
+		&input,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		result.native().unwrap().participant.bank.participant,
+		Some(participant)
+	);
+	assert_eq!(scope.reads, vec!["index", "entry", "native", "lineage"]);
+}
+
+#[tokio::test]
 async fn a_custom_native_memory_request_is_rejected_before_source_reads() {
 	let mut scope = BindingScope::new();
 	let mut input = request();

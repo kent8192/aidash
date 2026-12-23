@@ -1464,6 +1464,7 @@ pub(crate) fn sources_in_reader<'a>(
 						// A finished call whose outcome is unknown is still an uncertain
 						// effect. The lock above holds these rows.
 						let unknown: Option<String> = native::query_scalar(
+							// orm-query-exception: `result_uncertain` is a JSONB condition
 							&Query::select()
 								.column(Alias::new("status"))
 								.from(Alias::new("invocations"))

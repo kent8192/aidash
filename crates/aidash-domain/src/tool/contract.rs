@@ -28,7 +28,7 @@ pub fn describe_scratch_paths(
 				.into();
 			}
 			if reference.id == "aidash.shell" {
-				"Task Pod commands run with /bin/sh -c. Use POSIX shell syntax, for example: mkdir -p skills/a/references skills/b/references. Explicitly select an installed interpreter when you need its extensions. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+				"Task Pod commands run with Bash when the image has /bin/bash, and with /bin/sh otherwise. Use POSIX shell syntax for a command that must work in any image, or explicitly select an installed interpreter when its behavior matters. In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 			} else {
 				"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
 			}

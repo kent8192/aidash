@@ -1,9 +1,14 @@
 //! Bounded source discovery under a managed Duty's Requester authority.
 use super::*;
+use crate::apps::workspaces::models::Thread;
 use crate::authorization::{access::Access, identity::SubjectIdentity};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{drive::FileEvidence, nodes::NodeName};
-use reinhardt::query::{IntoIden, SimpleExpr};
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::orm::Model,
+	query::{IntoIden, SimpleExpr},
+};
 
 const PAGE: u64 = 8;
 
@@ -100,7 +105,7 @@ async fn bootstrap(tx: &mut native::Transaction) -> Result<()> {
 	Ok(())
 }
 
-pub(super) async fn credential(
+pub(crate) async fn credential(
 	tx: &mut native::Transaction,
 	tenant: &str,
 	node: &str,
@@ -242,6 +247,126 @@ pub(super) async fn schedule(
 	Ok(())
 }
 
+/// The Thread in whose name the files of a Node are learned.
+async fn anchor(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	node: &NodeName,
+	subject: &str,
+	duty: Uuid,
+) -> Result<Option<Uuid>> {
+	if duty.is_nil() {
+		return Ok(Thread::objects()
+			.filter(Thread::field_node().eq(node.as_str()))
+			.filter(Thread::field_created_by().eq(subject))
+			.filter(Thread::field_deleted_at().is_null())
+			.order_by(&["created_at"])
+			.limit(1)
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+			.map(|thread| thread.id));
+	}
+	let duty = crate::apps::workspaces::repositories::duties::load(&mut **tx, tenant, duty, false)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
+	if duty.halt.is_some() || duty.requester != subject {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
+	}
+	Ok(Some(duty.thread_id))
+}
+
+/// Queue the extraction of one published file now, before discovery reaches it.
+/// Tells whether a job for it waits or runs, whoever queued it.
+pub(crate) async fn queue_drive_revision(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	identity: &SubjectIdentity,
+	node: &NodeName,
+	file: FileEvidence,
+) -> Result<bool> {
+	let scope = TenancyScope::tenant(&identity.tenant)?;
+	let evidence = serde_json::json!({
+		"source": Evidence::DriveFile { file: file.clone() },
+	});
+	let waits = async |tx: &mut native::Transaction| -> Result<bool> {
+		Ok(native::query(
+			&Query::select()
+				.column("id")
+				.from("memory_engine_jobs")
+				.and_where(Expr::col("tenant").eq(identity.tenant.as_str()))
+				.and_where(Expr::col("kind").eq("learn"))
+				.and_where(Expr::col("state").is_in(["pending", "running"]))
+				.and_where(Expr::cust_with_values(
+					"input @> ?",
+					[Expr::value(evidence.clone())],
+				))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?
+		.is_some())
+	};
+	let learner = store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			if waits(tx).await? {
+				return Ok(None);
+			}
+			let enrollment = native::query(
+				&Query::select()
+					.columns(["duty_id", "revision"])
+					.from("memory_learning_enrollments")
+					.and_where(Expr::col("tenant").eq(identity.tenant.as_str()))
+					.and_where(Expr::col("node").eq(node.as_str()))
+					.and_where(Expr::col("requester").eq(identity.subject.as_str()))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **tx)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
+			let pin = DutyPin {
+				duty: enrollment
+					.try_get::<Option<Uuid>>("duty_id")?
+					.unwrap_or_default(),
+				revision: enrollment.try_get("revision")?,
+				stage: LearningStage::Extraction,
+			};
+			let thread = anchor(tx, &identity.tenant, node, &identity.subject, pin.duty)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
+			Ok(Some((thread, pin)))
+		})
+		.await?;
+	let Some((thread, pin)) = learner else {
+		return Ok(true);
+	};
+	enqueue_source(
+		outside,
+		store,
+		identity,
+		node,
+		thread,
+		&pin,
+		Candidate::File(file),
+	)
+	.await?;
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| waits(tx).await)
+		.await
+}
+
 async fn scan(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -264,35 +389,10 @@ async fn scan(
 				.ok_or(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::AuthorityChanged,
 				))?;
-			if pin.duty.is_nil() {
-				let anchor = native::query_scalar(
-					&Query::select()
-						.column("id")
-						.from("threads")
-						.and_where(Expr::col("node").eq(node.as_str()))
-						.and_where(Expr::col("created_by").eq(subject.as_str()))
-						.and_where(Expr::col("deleted_at").is_null())
-						.order_by("created_at", Order::Asc)
-						.limit(1)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?;
-				return Ok((credential_id, anchor));
-			}
-			let duty = crate::apps::workspaces::repositories::duties::load(
-				&mut **tx, &tenant, pin.duty, false,
-			)
-			.await?
-			.ok_or(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::NotVisible,
-			))?;
-			if duty.halt.is_some() || duty.requester != subject {
-				return Err(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::AuthorityChanged,
-				));
-			}
-			Ok((credential_id, Some(duty.thread_id)))
+			Ok((
+				credential_id,
+				anchor(tx, &tenant, &node, &subject, pin.duty).await?,
+			))
 		})
 		.await?;
 	let identity = SubjectIdentity {

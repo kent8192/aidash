@@ -4,6 +4,8 @@ mod compatibility;
 mod conductor_requests;
 #[path = "subnode_journal/model.rs"]
 mod model;
+#[path = "subnode_journal/pins.rs"]
+mod pins;
 
 use aidash_domain::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use aidash_domain::topology::{
@@ -132,6 +134,7 @@ fn start_team(topology: Value, members: &[&str]) -> (State, Vec<Event>) {
 			links: BTreeMap::new(),
 			limits: BTreeMap::new(),
 			bindings: BTreeMap::new(),
+			confirmed_inputs: vec![],
 		})),
 	)];
 	for (idx, id) in members.iter().enumerate() {
@@ -164,29 +167,27 @@ fn enqueue(first: usize, count: usize) -> Change {
 fn task(item: usize, attempt: u32) -> Uuid {
 	Uuid::from_u128(100 + 10 * item as u128 + u128::from(attempt))
 }
-fn take(s: &State) -> Change {
-	let tasks = s.queues["q"]
+/// The first item the window admits now, on a Task no attempt has used.
+fn next_dispatch(s: &State) -> Option<Change> {
+	let queue = &s.queues["q"];
+	let item = queue
 		.state
-		.items
-		.values()
-		.filter(|i| i.status == Status::Pending && !i.judgment_hold && !i.awaiting_correction)
-		.take(
-			(s.queues["q"].state.scaler.effective_limit() as usize)
-				.saturating_sub(s.queues["q"].state.running_count()),
-		)
-		.map(|i| {
-			(
-				i.item_id.clone(),
-				task(i.item_id.parse().unwrap(), i.attempts + 1),
-			)
-		})
-		.collect();
-	Change::Taken {
-		queue: "q".into(),
-		tasks,
-		budget_refused: false,
-		thread: None,
-	}
+		.clone()
+		.next_dispatch_item(topology::work_queue::DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: queue.capacity_waiting,
+			now: DateTime::UNIX_EPOCH,
+		})?;
+	let index = item.parse().unwrap();
+	Some(dispatch_with(
+		index,
+		task(index, queue.state.items[&item].attempts + 1),
+		false,
+	))
+}
+/// Fill the window, one event per item (ADR 0215).
+fn take(s: &mut State) -> Vec<Event> {
+	std::iter::from_fn(|| next_dispatch(s).map(|change| accept(s, change))).collect()
 }
 fn settle(i: usize, task: Uuid, outcome: Outcome) -> Change {
 	Change::Settled {
@@ -230,10 +231,9 @@ fn dispatch_with(item: usize, child: Uuid, budget_refused: bool) -> Change {
 }
 
 #[test]
-fn single_dispatch_replays_across_the_batch_boundary_and_rechecks_the_window() {
+fn single_dispatch_replays_and_rechecks_the_window() {
 	let (mut state, mut events) = setup(2);
-	let legacy = take(&state);
-	events.push(accept(&mut state, legacy));
+	events.extend(take(&mut state));
 	events.push(accept(&mut state, settle(0, task(0, 1), done())));
 	events.push(accept(&mut state, settle(1, task(1, 1), done())));
 	events.push(accept(&mut state, enqueue(2, 3)));
@@ -270,23 +270,24 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	let (mut state, mut events) = setup(6);
 	let thread = Uuid::from_u128(77);
 	while state.queues["q"].state.breaker_hold().is_none() {
-		let mut batch = take(&state);
-		let Change::Taken {
-			tasks, thread: t, ..
-		} = &mut batch
+		let mut change = next_dispatch(&state).unwrap();
+		let Change::ItemDispatched {
+			item,
+			task,
+			thread: t,
+			..
+		} = &mut change
 		else {
 			unreachable!()
 		};
 		*t = Some(thread);
-		let tasks = tasks.clone();
-		events.push(accept(&mut state, batch));
-		for (item, task) in tasks {
-			let failed = Outcome::Failed("no output".into());
-			events.push(accept(
-				&mut state,
-				settle(item.parse().unwrap(), task, failed),
-			));
-		}
+		let (item, task) = (item.parse().unwrap(), *task);
+		events.push(accept(&mut state, change));
+		let failed = Outcome::Failed("no output".into());
+		events.push(accept(&mut state, settle(item, task, failed)));
+	}
+	for id in state.queues["q"].state.held_items() {
+		assert!(state.queues["q"].executions[&id].pinned().is_some(), "{id}");
 	}
 	let queue = &state.queues["q"].state;
 	assert_eq!(
@@ -295,6 +296,15 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	);
 	assert_eq!(queue.runnable_count(), 0);
 	let held = queue.breaker_hold().unwrap().failed_items;
+	// A Feeder cannot add items that nothing would start (#1767).
+	let before = value(&state)["queues"].clone();
+	let (refused, reason) = step(&mut state, enqueue(6, 1));
+	let Some(Refusal::Invalid(reason)) = reason else {
+		panic!("{reason:?}")
+	};
+	assert!(reason.contains("Breaker Hold"), "{reason}");
+	assert_eq!(value(&state)["queues"], before);
+	events.push(refused);
 	let resume = |by| Change::BreakerResumed {
 		queue: "q".into(),
 		by,
@@ -310,8 +320,11 @@ fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
 	for id in &held {
 		assert_eq!(queue.items[id].status, Status::Pending, "{id}");
 		assert!(queue.items[id].retry_of.is_some(), "{id}");
+		// The retry is a new attempt, so it follows the latest revision again.
+		assert!(state.queues["q"].executions[id].pinned().is_none(), "{id}");
 	}
 	assert_eq!(queue.circuit_breaker.conductor_resumes_left(), 1);
+	events.push(accept(&mut state, enqueue(6, 1)));
 	let (refused, reason) = step(&mut state, resume(LiftBy::Agent));
 	assert!(matches!(reason, Some(Refusal::Invalid(_))));
 	events.push(refused);
@@ -359,22 +372,14 @@ fn a_taint_hold_lets_the_next_item_start_and_replays() {
 }
 
 #[test]
-fn single_dispatch_cannot_skip_the_first_item_or_weaken_a_legacy_batch() {
+fn single_dispatch_cannot_skip_the_first_item() {
 	let (mut state, mut events) = setup(3);
-	let mut invalid_batch = take(&state);
-	let Change::Taken { tasks, .. } = &mut invalid_batch else {
-		unreachable!()
-	};
-	assert!(tasks.len() > 1);
-	tasks.pop_last();
 	let before = value(&state);
 	let mut event = accept(&mut state, dispatch(0));
 	let mut replay = fold(&events).unwrap();
-	for invalid in [invalid_batch, dispatch(1)] {
-		event.change = invalid;
-		assert!(matches!(replay.apply(&event), Err(Refusal::Invalid(_))));
-		assert_eq!(value(&replay), before);
-	}
+	event.change = dispatch(1);
+	assert!(matches!(replay.apply(&event), Err(Refusal::Invalid(_))));
+	assert_eq!(value(&replay), before);
 	events.push(event);
 	assert!(matches!(fold(&events), Err(Refusal::Invalid(_))));
 }
@@ -508,8 +513,7 @@ fn a_declared_source_keeps_the_entry_running_until_populated_or_stopped() {
 #[test]
 fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 	let (mut state, mut events) = setup(1);
-	let batch = take(&state);
-	events.push(accept(&mut state, batch));
+	events.extend(take(&mut state));
 	let outcome = serde_json::from_value(json!("capacity_returned")).unwrap();
 	let returned = accept(&mut state, settle(0, task(0, 1), outcome));
 	events.extend([returned.clone(), returned]);
@@ -520,17 +524,17 @@ fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 	assert_eq!(item.attempts, 0);
 	assert_eq!(item.capacity_returns, 1);
 	assert_eq!(item.child_task_id, None);
-	let old = take(&replayed);
-	assert_eq!(step(&mut replayed, old).1, Some(Refusal::DuplicateTask));
-	accept(
-		&mut replayed,
-		Change::Taken {
-			queue: "q".into(),
-			tasks: BTreeMap::from([("0".into(), task(0, 2))]),
-			budget_refused: false,
-			thread: None,
-		},
+	let exec = &replayed.queues["q"].executions["0"];
+	assert_eq!(
+		exec.phase,
+		topology::work_queue::execution::ItemPhase::Pending
 	);
+	assert_eq!(exec.last_error.as_deref(), Some("capacity"));
+	assert_eq!(
+		step(&mut replayed, dispatch(0)).1,
+		Some(Refusal::DuplicateTask)
+	);
+	accept(&mut replayed, dispatch_with(0, task(0, 2), false));
 	accept(&mut replayed, settle(0, task(0, 2), done()));
 	assert_eq!(replayed.queues["q"].state.items["0"].attempts, 1);
 }
@@ -539,24 +543,22 @@ proptest! {
 	#[test]
 	fn ended_work_never_returns_and_redo_requires_a_new_task(i in 0usize..3, cancelled in any::<bool>()) {
 		let (mut s,_) = setup(3);
-		let batch=take(&s); accept(&mut s,batch);
+		take(&mut s);
 		accept(&mut s,if cancelled {stop(item_scope(i))} else {settle(i,task(i,1),done())});
 		let (_,reason)=step(&mut s,settle(i,task(i,1),Outcome::Retry("late".into())));
 		prop_assert_eq!(reason,Some(Refusal::Ended));
 		accept(&mut s,enqueue(3,1));
-		let mut redo=take(&s);
-		if let Change::Taken{tasks,..}=&mut redo {tasks.insert("3".into(),task(i,1));}
-		prop_assert_eq!(step(&mut s,redo).1,Some(Refusal::DuplicateTask));
-		let fresh=take(&s); accept(&mut s,fresh);
+		prop_assert_eq!(step(&mut s,dispatch_with(3,task(i,1),false)).1,Some(Refusal::DuplicateTask));
+		take(&mut s);
 		prop_assert_eq!(s.queues["q"].state.items["3"].child_task_id,Some(task(3,1)));
 	}
 
 	#[test]
 	fn one_holder_and_stale_holder_write_refused(i in 0usize..3, fail in any::<bool>()) {
 		let (mut s,_) = setup(3);
-		let batch=take(&s); accept(&mut s,batch);
+		take(&mut s);
 		accept(&mut s,settle(i,task(i,1),Outcome::Retry("retry".into())));
-		let batch=take(&s); accept(&mut s,batch);
+		take(&mut s);
 		let (_,reason)=step(&mut s,settle(i,task(i,1),if fail {Outcome::Failed("old".into())} else {done()}));
 		prop_assert_eq!(reason,Some(Refusal::StaleHolder));
 		let item=&s.queues["q"].state.items[&i.to_string()];
@@ -567,7 +569,7 @@ proptest! {
 	#[test]
 	fn parent_stop_stops_every_descendant(completed in 0usize..3,i in 0usize..3) {
 		let (mut s,_) = setup(3);
-		let batch=take(&s); accept(&mut s,batch);
+		take(&mut s);
 		for k in 0..completed {accept(&mut s,settle(k,task(k,1),done()));}
 		accept(&mut s,stop(Stop::Parent));
 		prop_assert!(s.members.values().all(|m|m.stopped));
@@ -580,7 +582,7 @@ proptest! {
 	#[test]
 	fn finished_exactly_when_all_items_ended(order in prop::collection::vec((0usize..3,any::<bool>()),1..20)) {
 		let (mut s,_)=setup(3);
-		let batch=take(&s); accept(&mut s,batch);
+		take(&mut s);
 		let mut ended=[false;3];
 		for (i,cancel) in order.into_iter().chain((0..3).map(|i|(i,false))) {
 			step(&mut s,if cancel {stop(item_scope(i))} else {settle(i,task(i,1),done())});
@@ -592,7 +594,7 @@ proptest! {
 	#[test]
 	fn duplicate_delivery_is_idempotent(order in prop::collection::vec(0usize..3,1..15),duplicate in 0usize..100) {
 		let (mut s,mut events)=setup(3);
-		let batch=take(&s); events.push(accept(&mut s,batch));
+		events.extend(take(&mut s));
 		for i in order {events.push(step(&mut s,settle(i,task(i,1),done())).0);}
 		let expected=value(&s);
 		let index=duplicate%events.len();
@@ -834,8 +836,7 @@ fn queue_attempt(s: &mut State, events: &mut Vec<Event>, i: usize) -> Change {
 			source,
 		},
 	));
-	let batch = take(s);
-	events.push(accept(s, batch));
+	events.extend(take(s));
 	Change::QueuePassRecorded {
 		queue: "q".into(),
 		item: i.to_string(),
@@ -1080,8 +1081,7 @@ fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
 #[test]
 fn participant_stop_cancels_its_queued_children_and_preserves_finished_results() {
 	let (mut state, _) = setup(3);
-	let batch = take(&state);
-	accept(&mut state, batch);
+	take(&mut state);
 	accept(&mut state, settle(0, task(0, 1), done()));
 	accept(&mut state, stop(Stop::Participant("a".into())));
 	let queue = &state.queues["q"].state;
@@ -1306,12 +1306,6 @@ proptest! {
 
 #[test]
 fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
-	for legacy in [true, false] {
-		replay_interleaved_updates(legacy);
-	}
-}
-
-fn replay_interleaved_updates(legacy: bool) {
 	use topology::work_queue::execution::ItemExecution;
 	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d"]);
 	for idx in 0..2 {
@@ -1321,11 +1315,10 @@ fn replay_interleaved_updates(legacy: bool) {
 		}
 		events.push(accept(&mut state, submit));
 	}
-	let batch = take(&state);
-	events.push(accept(&mut state, batch));
+	events.extend(take(&mut state));
 	for id in ["1", "0"] {
 		let prior = &state.queues["q"];
-		let mut exec = ItemExecution::new(id, 1, prior.state.items[id].entries.clone());
+		let mut exec = ItemExecution::new(id, prior.state.items[id].entries.clone());
 		exec.push_event(
 			"ask",
 			Some("d".into()),
@@ -1335,28 +1328,19 @@ fn replay_interleaved_updates(legacy: bool) {
 			Some(format!("request-{id}")),
 			None,
 		);
-		let queues = if legacy {
-			let mut delta = prior.clone();
-			delta.state.items.clear();
-			delta.attempts.clear();
-			delta.executions = BTreeMap::from([(id.to_string(), exec)]);
-			QueueDeltas::Legacy(BTreeMap::from([("q".into(), delta)]))
-		} else {
-			let progress = QueueProgress {
-				executions: BTreeMap::from([(
-					id.to_string(),
-					ItemExecutionProgress::from_execution(&exec),
-				)]),
-				wave_waiters: prior.wave_waiters.clone(),
-				waiter: prior.waiter.clone(),
-				last_evaluated_at: prior.last_evaluated_at,
-				settled_trees: prior.settled_trees.clone(),
-			};
-			QueueDeltas::Progress(BTreeMap::from([("q".into(), progress)]))
+		let progress = QueueProgress {
+			executions: BTreeMap::from([(
+				id.to_string(),
+				ItemExecutionProgress::from_execution(&exec),
+			)]),
+			wave_waiters: prior.wave_waiters.clone(),
+			waiter: prior.waiter.clone(),
+			last_evaluated_at: prior.last_evaluated_at,
+			settled_trees: prior.settled_trees.clone(),
 		};
 		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: state.revision,
-			queues,
+			queues: BTreeMap::from([("q".into(), progress)]),
 			work: None,
 			draining: None,
 		}));
@@ -1713,28 +1697,6 @@ fn participant_binding_uses_the_running_items_pinned_queue() {
 	let (mut s, mut events) = setup(1);
 	events.push(accept(&mut s, dispatch(0)));
 	let mut next = s.topology.clone().unwrap();
-	let mut exec = topology::work_queue::execution::ItemExecution::new(
-		"0",
-		s.revision as i64,
-		s.queues["q"].state.items["0"].entries.clone(),
-	);
-	exec.document = Some(next.document.clone());
-	let progress = ItemProgress {
-		revision: s.revision,
-		queues: QueueDeltas::Progress(BTreeMap::from([(
-			"q".into(),
-			QueueProgress {
-				executions: BTreeMap::from([(
-					"0".into(),
-					ItemExecutionProgress::from_execution(&exec),
-				)]),
-				..Default::default()
-			},
-		)])),
-		work: None,
-		draining: None,
-	};
-	events.push(accept(&mut s, Change::ItemsAdvanced(Box::new(progress))));
 	next.document = topology::parse(
 		&queue_topology(&["a", "b", "c", "d"], "b").to_string(),
 		&topology::ALL_PARTICIPANTS,
@@ -1806,13 +1768,13 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 	});
 	let progress = ItemProgress {
 		revision: s.revision,
-		queues: QueueDeltas::Progress(BTreeMap::from([(
+		queues: BTreeMap::from([(
 			"q".into(),
 			QueueProgress {
 				executions: BTreeMap::from([("0".into(), exec)]),
 				..Default::default()
 			},
-		)])),
+		)]),
 		work: None,
 		draining: None,
 	};
@@ -1831,6 +1793,7 @@ fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
 		rendered(&q.executions["0"].pending_notices[0].messages),
 		["corrected"]
 	);
+	assert_eq!(q.executions["0"].pinned().unwrap().item_task_id, task(0, 2));
 	assert_eq!(q.executions["0"].held_pieces[0].piece, 3);
 }
 
@@ -1949,7 +1912,6 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 	);
 	let mut exec = topology::work_queue::execution::ItemExecution::new(
 		"0",
-		qs.revision as i64,
 		qs.queues["q"].state.items["0"].entries.clone(),
 	);
 	exec.open_requests
@@ -1968,7 +1930,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 		&mut qs,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: qs_rev,
-			queues: QueueDeltas::Progress(BTreeMap::from([(
+			queues: BTreeMap::from([(
 				"q".into(),
 				QueueProgress {
 					executions: BTreeMap::from([(
@@ -1977,7 +1939,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 					)]),
 					..Default::default()
 				},
-			)])),
+			)]),
 			work: None,
 			draining: None,
 		})),
@@ -2064,8 +2026,7 @@ fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
 	use topology::work_queue::execution::ItemExecution;
 	let (mut state, _) = setup_members(0, &["a", "b", "c", "d"]);
 	accept(&mut state, enqueue(0, 2));
-	let batch = take(&state);
-	accept(&mut state, batch);
+	take(&mut state);
 	accept(&mut state, stop(Stop::Parent));
 	let before: Vec<_> = state.queues["q"]
 		.state
@@ -2075,7 +2036,7 @@ fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
 		.collect();
 	assert!(before.iter().all(|(_, status)| status.is_terminal()));
 	let prior = &state.queues["q"];
-	let mut exec = ItemExecution::new("0", 1, prior.state.items["0"].entries.clone());
+	let mut exec = ItemExecution::new("0", prior.state.items["0"].entries.clone());
 	exec.push_event("stopped", None, None, None, None, None, None);
 	let progress = QueueProgress {
 		executions: BTreeMap::from([("0".into(), ItemExecutionProgress::from_execution(&exec))]),
@@ -2089,7 +2050,7 @@ fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
 		&mut state,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
-			queues: QueueDeltas::Progress(BTreeMap::from([("q".into(), progress)])),
+			queues: BTreeMap::from([("q".into(), progress)]),
 			work: None,
 			draining: None,
 		})),
@@ -2117,14 +2078,23 @@ fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
 fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 	for count in [1, 215] {
 		let (initial, mut events) = setup(count);
-		let mut delta = initial.queues["q"].clone();
-		let records = std::mem::take(&mut delta.state.items);
-		for (id, row) in records {
+		let queue = &initial.queues["q"];
+		for (id, row) in &queue.state.items {
 			let sequence = events.last().unwrap().sequence + 1;
-			let mut queue = delta.clone();
-			let mut updated = row;
-			updated.status = Status::Completed;
-			queue.state.items.insert(id, updated);
+			let mut exec = topology::work_queue::execution::ItemExecution::new(
+				id.clone(),
+				row.entries.clone(),
+			);
+			exec.push_event("ask", None, None, None, None, Some(id.clone()), None);
+			let progress = QueueProgress {
+				executions: BTreeMap::from([(
+					id.clone(),
+					ItemExecutionProgress::from_execution(&exec),
+				)]),
+				wave_waiters: queue.wave_waiters.clone(),
+				waiter: queue.waiter.clone(),
+				..Default::default()
+			};
 			events.push(Event {
 				sequence,
 				cause: Some(sequence - 1),
@@ -2134,7 +2104,7 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 				sender_task: None,
 				change: Change::ItemsAdvanced(Box::new(ItemProgress {
 					revision: initial.revision,
-					queues: QueueDeltas::Legacy(BTreeMap::from([("q".into(), queue)])),
+					queues: BTreeMap::from([("q".into(), progress)]),
 					work: None,
 					draining: None,
 				})),
@@ -2145,9 +2115,13 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 		let start = std::time::Instant::now();
 		let mut rebuilt = fold(&events).unwrap();
 		eprintln!("replay items={count} elapsed={:?}", start.elapsed());
-		let rows = &rebuilt.queues["q"].state.items;
-		assert_eq!(rows.len(), count);
-		assert!(rows.values().all(|row| row.status == Status::Completed));
+		let executions = &rebuilt.queues["q"].executions;
+		assert_eq!(executions.len(), count);
+		assert!(
+			executions
+				.iter()
+				.all(|(id, exec)| exec.history[0].request_id.as_ref() == Some(id))
+		);
 
 		let mut invalid = events.last().unwrap().clone();
 		invalid.sequence += 1;
@@ -2155,12 +2129,11 @@ fn replay_sparse_item_progress_preserves_siblings_and_rolls_back_bad_deltas() {
 		let Change::ItemsAdvanced(progress) = &mut invalid.change else {
 			unreachable!()
 		};
-		let QueueDeltas::Legacy(queues) = &mut progress.queues else {
-			unreachable!()
-		};
-		let changes = &mut queues.get_mut("q").unwrap().state.items;
-		changes.first_entry().unwrap().get_mut().attempts += 1;
-		changes.insert("wrong-key".into(), rows["0"].clone());
+		let changes = &mut progress.queues.get_mut("q").unwrap().executions;
+		let mut updated = changes.first_entry().unwrap().get().clone();
+		updated.next_seq += 1;
+		changes.insert(updated.item_id.clone(), updated.clone());
+		changes.insert("wrong-key".into(), updated);
 		let before = serde_json::to_value(&rebuilt).unwrap();
 		assert!(matches!(rebuilt.apply(&invalid), Err(Refusal::StaleHolder)));
 		assert_eq!(serde_json::to_value(&rebuilt).unwrap(), before);

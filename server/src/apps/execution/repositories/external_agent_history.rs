@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::{
-	models::external_agent_history::ExternalAgentExchange,
+	models::{context_journal::RunContextJournal, external_agent_history::ExternalAgentExchange},
 	serializers::external_agent_history::{Exchange, ExchangeDetail, Page, Record, Report},
 };
 use crate::{Error, Result, database::native};
@@ -81,7 +81,7 @@ pub(crate) async fn correction_findings(
 						}
 					}
 				}
-				Err(Error::NotFound(_)) => {}
+				Err(Error::NotFound(_) | Error::JournalExpired) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -95,6 +95,12 @@ pub(crate) async fn page(
 	run: Uuid,
 	before: Option<Uuid>,
 ) -> Result<Page> {
+	if RunContextJournal::erased(&mut **tx, run).await? {
+		return Ok(Page {
+			exchanges: Vec::new(),
+			next_before: None,
+		});
+	}
 	let history = Alias::new("history");
 	let operation = Alias::new("operation");
 	let entry = Alias::new("entry");
@@ -350,6 +356,9 @@ async fn load(
 	exchange: Uuid,
 	lock: bool,
 ) -> Result<ExchangeDetail> {
+	if RunContextJournal::erased(&mut **tx, run).await? {
+		return Err(Error::JournalExpired);
+	}
 	let mut query = Query::select();
 	query
 		.column(Alias::new("records"))
@@ -438,7 +447,28 @@ pub(crate) async fn capture(
 ) -> Result<()> {
 	let report: Report = serde_json::from_value(serde_json::json!({"records": records}))?;
 	report.validate()?;
-	insert(tx, tenant, run, exchange, &report).await
+	match insert(tx, tenant, run, exchange, &report).await {
+		// The Runner delivers its records once, and then forgets the job. Those
+		// of an erased Run are dropped, so that the job can still end.
+		Err(Error::JournalExpired) => Ok(()),
+		inserted => inserted,
+	}
+}
+
+/// Delete the reports of an erased Run. No later one is stored.
+pub(crate) async fn erase(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockResource};
+	lock_order::execute_delete_for(
+		tx.as_mut(),
+		LockResource::ExternalAgentExchanges,
+		vec![LockKey::Uuid(run)],
+		true,
+		|delete| {
+			delete.and_where(Expr::col("run_id").eq(Expr::value(run)));
+		},
+	)
+	.await?;
+	Ok(())
 }
 
 pub(crate) async fn insert(
@@ -448,6 +478,9 @@ pub(crate) async fn insert(
 	exchange: Uuid,
 	report: &Report,
 ) -> Result<()> {
+	if RunContextJournal::erased(&mut **tx, run).await? {
+		return Err(Error::JournalExpired);
+	}
 	let payload = serde_json::to_string(&report.records)?;
 	let count = i32::try_from(report.records.len())
 		.map_err(|_| Error::Invalid("too many ACP records".into()))?;

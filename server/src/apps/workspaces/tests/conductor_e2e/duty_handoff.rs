@@ -87,6 +87,204 @@ async fn a_node_seat_the_host_cannot_use_is_refused_with_a_typed_code(
 	);
 }
 
+/// Lets work go from `home` to `receiver`: both sides register the other Node
+/// and allow its tools, and the receiver knows the Requester.
+async fn consent(
+	home: (&Federation, &common::TestApplication, &NodeAddress),
+	receiver: (&Federation, &common::TestApplication, &NodeAddress),
+) {
+	common::register_pair((home.0, home.1, "acme"), (receiver.0, receiver.1, "acme")).await;
+	let credential = common::issued_credential(&receiver.0.store, "acme", "alice").await;
+	let (status, body) = common::set_peer_mapping(
+		receiver.0,
+		"acme",
+		"alice",
+		json!({"node":receiver.2.node,"source_node":home.2,"source_subject":"alice",
+			"credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	for (f, local, other) in [
+		(home.0, home.2, receiver.2),
+		(receiver.0, receiver.2, home.2),
+	] {
+		let other = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let (status, body) = common::BrowserMapping::new(f, "acme", "alice")
+			.await
+			.send(
+				"PUT",
+				&format!(
+					"/api/tenants/acme/nodes/{}/registrations/{other}/tool-lists",
+					local.node
+				),
+				json!({"revision":1,"request":{"tools":["*"],"hosts":[]},"allowance":["*"],"block":[]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+}
+
+/// #1767: a saved team whose only seat is a Node has nobody who could run the
+/// Duty's Router. A dedicated local Task runs it once, and what it decides goes
+/// to the saved Node.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_on_a_node_only_team_runs_here_and_hands_its_work_to_the_node(
+	#[future(awt)]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
+) {
+	use aidash_domain::deliverable::{Completion, CompletionDetails, Deliverable};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	enable_duty_webhooks(&home.application).await;
+	let (b, _, _) = receiver.runtime.parts();
+	let there = NodeAddress::derived(b.config.deployment.as_str(), "acme");
+	let team = saved_team_of(&home.application, node_team(json!(there))).await;
+	let here = NodeAddress::derived(team.runtime.config.deployment.as_str(), "acme");
+	// A receiving Run uses the strictest Data Protection policy for remote work.
+	b.store
+		.keyless
+		.declare_hosted_origin_of(&team._provider.url)
+		.unwrap();
+	let (policy, _) =
+		common::bootstrap_subject(&b, &receiver.application, &team._provider.url).await;
+	let mut policy = serde_json::from_value(policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &there);
+	common::replace_policy(&b.store, "acme", json!(policy)).await;
+	let (status, body) = common::BrowserMapping::new(&b, "acme", "alice")
+		.await
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	consent(
+		(&team.runtime, &team.app, &here),
+		(&b, &receiver.application, &there),
+	)
+	.await;
+
+	let duty = team
+		.duty(json!({"router":{"language":"python","source":"print('{}')"}}))
+		.await;
+	let (status, trigger) = common::post(
+		&team.app,
+		&team.token,
+		&format!("/api/duties/{duty}/triggers"),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let (status, receipt) = send_event(
+		&team.app,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str().unwrap(),
+		br#"{"receipts":12}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing", "{receipt}");
+
+	let driver = team.runtime.store.pool.fixture_driver();
+	let handoffs = || {
+		let sql = Query::select()
+			.column(Alias::new("node_handoff"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("node_handoff").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		async move {
+			sqlx::query_scalar::<_, Value>(&sql)
+				.fetch_all(driver)
+				.await
+				.unwrap()
+		}
+	};
+	let scripts = scripts_of(&team, duty, "router").await;
+	assert_eq!(scripts.len(), 1, "one Router invocation");
+	let run = team.run_of(scripts[0]).await;
+	assert!(run.is_local(team.runtime.config.deployment.as_str()));
+	assert_eq!(run.agent_id, "aidash.data-analyst");
+	assert!(
+		handoffs().await.is_empty(),
+		"the Node never runs the script"
+	);
+
+	// End the script as its Run would, with a decision that asks for work.
+	let decision =
+		json!({"action":"task","title":"Audit","description":"Check the twelve receipts."});
+	let details = CompletionDetails {
+		outcome: None,
+		outcome_reason: None,
+		task_id: scripts[0],
+		verdict: None,
+		attachments: Vec::new(),
+		deliverable: Deliverable::default(),
+	};
+	let message = Query::insert()
+		.into_table(Alias::new("messages"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"thread_id",
+				"sender",
+				"content",
+				"idempotency_key",
+				"completion",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(Completion::message_id(scripts[0], "script")).into(),
+			Expr::value("acme").into(),
+			Expr::value(run.thread_id).into(),
+			Expr::value("test").into(),
+			Expr::value(decision.to_string()).into(),
+			Expr::value(format!("script:{}", scripts[0])).into(),
+			Expr::value(serde_json::to_value(details).unwrap()).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&message).execute(driver).await.unwrap();
+	let mut tx = team.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scripts[0],
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(scripts[0])));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let settled = pass(&team.runtime, Utc::now()).await.unwrap();
+	assert_eq!(settled.scripts_settled, 1, "{settled:?}");
+
+	let sent = handoffs().await;
+	assert_eq!(sent.len(), 1, "one hand-off to the saved Node: {sent:?}");
+	assert_eq!(
+		sent[0]["path"].as_array().unwrap().last().unwrap(),
+		&json!(there)
+	);
+	assert_eq!(scripts_of(&team, duty, "router").await, scripts);
+}
+
 // ---------------------------------------------------------------------------
 // Participant requests and who edits
 // ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -179,34 +180,67 @@ impl Repository {
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	type Scope = Scope;
 	async fn node_address(&self, _: Uuid) -> Result<String> {
 		Ok("aidash://home/airy-hawk-2lu4as22".into())
 	}
 	fn identity(&self) -> Option<ExecutionPrincipal> {
 		(!self.deployment_administrator).then(principal)
 	}
-	async fn begin(&self) -> Result<Scope> {
-		self.call("begin");
-		let slow = {
-			let state = self.state.lock().unwrap();
-			state.delay_recheck
-				&& state
-					.calls
-					.iter()
-					.any(|c| c == "rpc:/scoped/execution/status")
-		};
-		if slow {
-			tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-		}
-		Ok(self.scope())
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("begin");
+			let slow = {
+				let state = self.state.lock().unwrap();
+				state.delay_recheck
+					&& state
+						.calls
+						.iter()
+						.any(|c| c == "rpc:/scoped/execution/status")
+			};
+			if slow {
+				tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
-	async fn description(&self, _: &str, _: Uuid) -> Result<(Scope, Description)> {
-		self.call("description");
-		if self.state.lock().unwrap().description_denied {
-			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
-		}
-		Ok((self.scope(), description()))
+	fn with_description<'o>(
+		&'o self,
+		_: String,
+		_: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("description");
+			if self.state.lock().unwrap().description_denied {
+				return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope, description()).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
@@ -510,14 +544,6 @@ impl HomeScope for Scope {
 		self.repository.state.lock().unwrap().created =
 			Some((input.clone(), subject.into(), key.into()));
 		Ok(task())
-	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.repository.call(if result.is_ok() {
-			"commit"
-		} else {
-			"rollback_with_denial_audit"
-		});
-		result
 	}
 }
 #[rstest]

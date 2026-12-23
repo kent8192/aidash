@@ -21,6 +21,7 @@ pub enum QueueRefusal {
 	ReadingSourceUnstructured,
 	ReadingNotAssigned,
 	PageImageNotViewed,
+	PageImageOutdated,
 	ItemAlreadyOnRevision { revision: i64, words: String },
 	QueueNotInRevision { revision: i64, words: String },
 	SeatNotSettled { words: String },
@@ -102,6 +103,13 @@ impl Explain for QueueRefusal {
 				agent_code!("page_image_not_viewed"),
 				statement!(
 					"The assigned page image is not yet viewed, so its transcription is not accepted."
+				),
+				MaySucceed,
+			),
+			Self::PageImageOutdated => plain(
+				agent_code!("page_image_outdated"),
+				statement!(
+					"The assigned page changed after its image was viewed, so this transcription is not accepted until file_read shows the current version."
 				),
 				MaySucceed,
 			),
@@ -230,6 +238,11 @@ mod tests {
 		QueueRefusal::PageImageNotViewed,
 		"page_image_not_viewed",
 		"The assigned page image is not yet viewed, so its transcription is not accepted."
+	)]
+	#[case::page_image_outdated(
+		QueueRefusal::PageImageOutdated,
+		"page_image_outdated",
+		"The assigned page changed after its image was viewed, so this transcription is not accepted until file_read shows the current version."
 	)]
 	#[case::item_already_on_revision(
 		QueueRefusal::ItemAlreadyOnRevision { revision: 1, words: "w".into() },

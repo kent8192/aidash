@@ -171,21 +171,14 @@ impl State {
 				.then_some(())
 				.ok_or(Refusal::StaleHolder);
 		}
-		let seat = queue
+		queue
 			.attempts
 			.get(&scope.item)
 			.and_then(|attempts| attempts.get(&scope.attempt))
-			.and_then(|attempt| attempt.participants.get(from));
-		let live = match seat {
-			Some(seat) => seat.task == task && !seat.ended && !seat.status.is_terminal(),
-			// A legacy snapshot binds seats only in the execution.
-			None => queue
-				.executions
-				.get(&scope.item)
-				.and_then(|exec| exec.participants.get(from))
-				.is_some_and(|seat| seat.task == task && !seat.status.is_terminal()),
-		};
-		live.then_some(()).ok_or(Refusal::StaleHolder)
+			.and_then(|attempt| attempt.participants.get(from))
+			.is_some_and(|seat| seat.task == task && !seat.ended && !seat.status.is_terminal())
+			.then_some(())
+			.ok_or(Refusal::StaleHolder)
 	}
 
 	pub(super) fn replace(
@@ -214,7 +207,17 @@ impl State {
 		for b in applied.bindings.values() {
 			check_pinned_binding(&b.agent, b.model.as_ref())?;
 		}
+		if ConfirmedPlanInput::distinct(applied.confirmed_inputs.iter().copied())
+			!= applied.confirmed_inputs
+		{
+			return Err(invalid("A confirmed plan input is listed twice"));
+		}
 		if let Some(old) = &self.topology {
+			// Delivered inputs cannot be taken back, and items already started
+			// read them from here instead of keeping their own copy (ADR 0260).
+			if old.confirmed_inputs != applied.confirmed_inputs {
+				return Err(invalid("A started Subnode keeps its confirmed plan inputs"));
+			}
 			for p in &old.document.participants {
 				if let Participant::Node { id, node, .. } = p
 					&& self.work.unfinished(id)

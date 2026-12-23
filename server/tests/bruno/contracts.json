@@ -39771,6 +39771,10 @@
             "required": ["head", "imported_through", "inferred_through"],
             "type": "object"
           },
+          "JournalState": {
+            "enum": ["Active", "Closed", "Archived", "Expired", "Erased"],
+            "type": "string"
+          },
           "JudgingProgress": {
             "properties": {
               "consecutive_not_yet": {
@@ -41669,6 +41673,17 @@
                   "$ref": "#/components/schemas/Invocation"
                 },
                 "type": "array"
+              },
+              "journal_state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/JournalState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Context Journal can no longer be inspected here, after its events\nwere archived, expired or erased. An erased Run shows no context or calls."
               },
               "media_input_routes": {
                 "description": "Each current route lists MIME types accepted together by the run model.",
@@ -70941,6 +70956,11 @@
     "responses": {
       "200": {
         "definitions": {
+          "ArchiveMode": {
+            "description": "Tenant execution setting. Optional archives may fall back to expiration\nonly at the hard deadline. Mandatory ones must keep retrying.",
+            "enum": ["disabled", "optional", "mandatory"],
+            "type": "string"
+          },
           "EffectivePodCapacity": {
             "properties": {
               "adaptive_storage": {
@@ -71174,6 +71194,14 @@
                 },
                 "type": "array"
               },
+              "journal_archive": {
+                "$ref": "#/components/schemas/ArchiveMode"
+              },
+              "journal_archive_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -71223,6 +71251,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "journal_archive",
+              "journal_archive_days",
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
@@ -71256,6 +71286,11 @@
     "responses": {
       "200": {
         "definitions": {
+          "ArchiveMode": {
+            "description": "Tenant execution setting. Optional archives may fall back to expiration\nonly at the hard deadline. Mandatory ones must keep retrying.",
+            "enum": ["disabled", "optional", "mandatory"],
+            "type": "string"
+          },
           "EffectivePodCapacity": {
             "properties": {
               "adaptive_storage": {
@@ -71489,6 +71524,14 @@
                 },
                 "type": "array"
               },
+              "journal_archive": {
+                "$ref": "#/components/schemas/ArchiveMode"
+              },
+              "journal_archive_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -71538,6 +71581,8 @@
             "required": [
               "lease_recovery_limit",
               "archived_thread_retention_days",
+              "journal_archive",
+              "journal_archive_days",
               "topology_max_rounds",
               "task_pod",
               "task_pod_override",
@@ -90749,5 +90794,110 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "time-zone-mine",
+    "path": "/api/tenants/{tenant}/time-zone/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TimeZones": {
+            "description": "The signed-in person's time zones in one Tenant.",
+            "properties": {
+              "effective": {
+                "description": "The person's own zone, else the Tenant's default.",
+                "type": "string"
+              },
+              "own": {
+                "description": "The person's own IANA zone; absent until one is recorded.",
+                "type": ["string", "null"]
+              },
+              "tenant_default": {
+                "description": "The Tenant's default zone; UTC when nobody has set it.",
+                "type": "string"
+              }
+            },
+            "required": ["own", "tenant_default", "effective"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TimeZones"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "time-zone-set-mine",
+    "path": "/api/tenants/{tenant}/time-zone/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TimeZones": {
+            "description": "The signed-in person's time zones in one Tenant.",
+            "properties": {
+              "effective": {
+                "description": "The person's own zone, else the Tenant's default.",
+                "type": "string"
+              },
+              "own": {
+                "description": "The person's own IANA zone; absent until one is recorded.",
+                "type": ["string", "null"]
+              },
+              "tenant_default": {
+                "description": "The Tenant's default zone; UTC when nobody has set it.",
+                "type": "string"
+              }
+            },
+            "required": ["own", "tenant_default", "effective"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TimeZones"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "tenants-time-zone",
+    "path": "/api/tenants/{tenant}/time-zone",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TenantTimeZone": {
+            "description": "The Tenant's default zone after a change.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "time_zone": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "time_zone"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantTimeZone"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/time_zones.rs",
+    "uuid_parameters": []
   }
 ]

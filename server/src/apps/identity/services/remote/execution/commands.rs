@@ -110,7 +110,7 @@ async fn handle_once(
 					aidash_domain::ForbiddenReason::WrongScope,
 				));
 			}
-			require_mapped_record(f, admitted, pin.thread, kind, id).await
+			require_mapped_record(&mut access, f, admitted, pin.thread, kind, id).await
 		}
 		.await;
 		if let Err(error) = check {
@@ -337,18 +337,21 @@ async fn handle_once(
 	access.finish(result).await
 }
 
-fn require_mapped_record<'a>(
-	f: &'a Federation,
-	admitted: &'a Admitted,
+async fn require_mapped_record(
+	lease: &mut crate::authorization::access::Access,
+	f: &Federation,
+	admitted: &Admitted,
 	thread: Uuid,
-	kind: &'a str,
+	kind: &str,
 	id: Uuid,
-) -> futures_util::future::BoxFuture<'a, Result<()>> {
-	Box::pin(async move {
-		let mut mapped = crate::authorization::peer::access(f, admitted).await?;
-		let result = mapped.thread_record(thread, kind, id).await.map(|_| ());
-		mapped.finish(result).await
-	})
+) -> Result<()> {
+	crate::authorization::peer::with_access_under_lease(
+		lease,
+		f,
+		admitted,
+		async |_lease, mapped| mapped.thread_record(thread, kind, id).await.map(|_| ()),
+	)
+	.await
 }
 
 /// The Home's side of handing an onward delegation on (#654, ADR 0109), as
@@ -536,7 +539,15 @@ pub(crate) async fn thread_attachment(
 				aidash_domain::ForbiddenReason::WrongScope,
 			));
 		}
-		require_mapped_record(&f, &admitted, thread, "attachment", input.attachment_id).await?;
+		require_mapped_record(
+			lease.access_mut(),
+			&f,
+			&admitted,
+			thread,
+			"attachment",
+			input.attachment_id,
+		)
+		.await?;
 		let record = lease
 			.access_mut()
 			.thread_record(thread, "attachment", input.attachment_id)

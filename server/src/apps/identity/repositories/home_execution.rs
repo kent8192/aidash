@@ -73,9 +73,9 @@ impl Repository {
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
 	}
 }
-pub(crate) struct Scope {
+pub(crate) struct Scope<A = Box<Access>> {
 	pub(crate) runtime: Federation,
-	pub(crate) access: Box<Access>,
+	pub(crate) access: A,
 	/// The Remote Grant chain this scope acts under, if any (#654).
 	pub(crate) chain: Option<Vec<String>>,
 }
@@ -96,7 +96,7 @@ pub(crate) async fn binding(access: &mut Access, grant: Uuid) -> NativeResult<Op
 	.await
 }
 #[async_trait]
-impl HomeScope for Scope {
+impl<A: std::ops::DerefMut<Target = Access> + Send> HomeScope for Scope<A> {
 	fn identity(&self) -> ExecutionPrincipal {
 		let id = &self.access.identity;
 		ExecutionPrincipal {
@@ -230,27 +230,24 @@ impl HomeScope for Scope {
 		)?;
 		let task = self.access.task_read(bound.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
-		self.access
-			.require(
-				&self.access.resource(
-					"human_request",
-					format!(
-						"{}/human_requests/{}",
-						self.access.node_reference(),
-						request.id
-					),
-					resource.attributes,
-				),
-				"human.answer",
-			)
-			.await?;
+		let human = self.access.resource(
+			"human_request",
+			format!(
+				"{}/human_requests/{}",
+				self.access.node_reference(),
+				request.id
+			),
+			resource.attributes,
+		);
+		self.access.require(&human, "human.answer").await?;
+		let access = &mut *self.access;
 		let answered = super::remote_commands::humans::answer(
-			&mut **self.access.tx,
+			&mut **access.tx,
 			grant,
 			admission,
 			id,
 			response,
-			&self.access.identity.subject,
+			&access.identity.subject,
 		)
 		.await?;
 		if request.response.is_none() && self.is_human() {
@@ -769,16 +766,9 @@ impl HomeScope for Scope {
 			.await
 			.map_err(Into::into)
 	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		(*self.access)
-			.finish(result.map_err(Into::into))
-			.await
-			.map_err(Into::into)
-	}
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	type Scope = Scope;
 	async fn node_address(&self, thread: Uuid) -> Result<String> {
 		Ok(self
 			.runtime
@@ -797,54 +787,119 @@ impl HomeRepository for Repository {
 			Some(Actor::DeploymentAdministrator) | None => None,
 		}
 	}
-	async fn begin(&self) -> Result<Scope> {
-		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(NativeError::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::ActorNotAllowed,
-			)
-			.into());
-		};
-		let access = if let Some(run) = &self.worker {
-			crate::apps::identity::services::execution::required_access_for_run(
-				&self.runtime.store,
-				run,
-				true,
-			)
-			.await?
-		} else {
-			let mut access = Access::begin(&self.runtime.store, identity).await?;
-			if let Some(chain) = &self.chain {
-				// An onward hop acts under the grant's whole chain (#654), which
-				// starts at the person this access authenticates.
-				if chain.len() < 2 || chain.first() != Some(&identity.subject) {
-					return access
-						.finish::<Scope>(Err(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						)))
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeScope,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'static,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let Some(Actor::Subject(identity)) = self.actor.clone() else {
+				return Err(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				)
+				.into());
+			};
+			let runtime = self.runtime.clone();
+			let worker = self.worker.clone();
+			let chain = self.chain.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					if let Some(run) = worker {
+						let runtime_for_work = runtime.clone();
+						let chain_for_work = chain.clone();
+						let outcome =
+							crate::apps::identity::services::execution::with_run_access_boxed(
+								outside,
+								&runtime.store,
+								&run,
+								move |access, _within| {
+									Box::pin(async move {
+										let mut scope = Scope {
+											runtime: runtime_for_work,
+											access,
+											chain: chain_for_work,
+										};
+										work(&mut scope).await.map_err(NativeError::from)
+									})
+								},
+							)
+							.await?;
+						outcome.ok_or(NativeError::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						))
+					} else {
+						let store = runtime.store.clone();
+						let runtime_for_work = runtime.clone();
+						let chain_for_work = chain.clone();
+						let root = identity.subject.clone();
+						Access::scoped_boxed_exclusive(
+							outside,
+							&store,
+							&identity,
+							false,
+							move |access, _within| {
+								Box::pin(async move {
+									if let Some(chain) = &chain_for_work {
+										if chain.len() < 2 || chain.first() != Some(&root) {
+											return Err(NativeError::ForbiddenBecause(
+												aidash_domain::ForbiddenReason::WrongScope,
+											));
+										}
+										access.subjects = chain.clone();
+									}
+									let mut scope = Scope {
+										runtime: runtime_for_work,
+										access,
+										chain: chain_for_work,
+									};
+									work(&mut scope).await.map_err(NativeError::from)
+								})
+							},
+						)
 						.await
-						.map_err(Into::into);
-				}
-				access.subjects = chain.clone();
-			}
-			access
-		};
-		Ok(Scope {
-			runtime: self.runtime.clone(),
-			access: Box::new(access),
-			chain: self.chain.clone(),
+					}
+				})
+			})
+			.await
+			.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+			output.apply_refusal_note();
+			output.value.map_err(Into::into)
 		})
 	}
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Scope, Description)> {
-		let (access, description) =
-			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
-		Ok((
-			Scope {
-				runtime: self.runtime.clone(),
-				access: Box::new(access),
-				chain: None,
-			},
-			description,
-		))
+	fn with_description<'o>(
+		&'o self,
+		node: String,
+		grant: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn HomeScope,
+					Description,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			let (mut access, description) =
+				crate::authorization::remote::description_lease(&self.runtime, &node, grant)
+					.await?;
+			let result = {
+				let mut scope = Scope {
+					runtime: self.runtime.clone(),
+					access: &mut access,
+					chain: None,
+				};
+				work(&mut scope, description)
+					.await
+					.map_err(NativeError::from)
+			};
+			access.finish(result).await.map_err(Into::into)
+		})
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,

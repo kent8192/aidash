@@ -275,6 +275,21 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
+	/// Size an input inside the transaction that admits it (ADR 0260). `run`
+	/// is read on `tx`, which is scoped to the Run's Tenant.
+	pub(crate) async fn message_limit_in(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: &Run,
+	) -> Result<usize> {
+		aidash_application::execution::headroom::message_limit(
+			&super::super::repositories::headroom::Borrowed::new(self, run, tx),
+			&run.metadata(),
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_media_input_routes(
 		&self,
 		run: &RunMetadata,
@@ -2045,20 +2060,25 @@ impl Home {
 				)
 				.await
 		} else {
+			// The lease is not held across the call. A worker that lost it after
+			// this check publishes the response the Run stored before this step,
+			// under the key of that response's epoch: whoever continues the Run
+			// sends the same text under the same key, and the Home keeps one.
 			self.federation
 				.store
-				.with_run_response_fence(
+				.ensure_run_response_current(
 					outside,
 					&scope,
 					self.run.id,
 					worker,
 					included_input_seq,
-					self.command::<Value>(
-						"run_message_output",
-						json!({"run_id":self.run.id,"included_input_seq":included_input_seq,"key":key,"content":content}),
-					),
 				)
 				.await?;
+			self.command::<Value>(
+				"run_message_output",
+				json!({"run_id":self.run.id,"included_input_seq":included_input_seq,"key":key,"content":content}),
+			)
+			.await?;
 			Ok(())
 		}
 	}

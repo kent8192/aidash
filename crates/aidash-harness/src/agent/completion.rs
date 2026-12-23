@@ -279,8 +279,8 @@ impl Executor<'_> {
 			Some(JudgeCache {
 				scope: self.environment.cache_scope(run).await?,
 				run: run.id,
-				explicit: agent.prompt_cache == PromptCache::Explicit
-					&& config.accepts_cache_breakpoints(),
+				explicit: config.resolve_prompt_cache(agent.prompt_cache)
+					== CacheResolution::Markers,
 			})
 		} else {
 			None
@@ -300,6 +300,7 @@ impl Executor<'_> {
 					window,
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
+					prompt_cache: agent.prompt_cache,
 					retry_key: None,
 				},
 				|text| Judgment::parse(text).ok(),

@@ -778,6 +778,108 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 	}
 }
 
+/// Each isolated Pod gives one receipt, also when its Runner died right after
+/// the Pod was created and never wrote down whose it is.
+#[tokio::test]
+async fn isolated_pods_are_charged_once_across_a_restart() {
+	use aidash_runner::kube_transport::KubeTransport;
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let hold = Arc::new(Hold::default());
+	*cluster.hold_document.lock().unwrap() = Some(hold.clone());
+	let server = Server::start(&cluster, root.path()).await;
+	let op = Uuid::new_v4();
+	let submission = extraction(op, b"charged-document");
+	let worker = server.send("/v2/document-jobs", Some(&submission)).await;
+	hold.entered().await;
+	let name = format!("operation-{op}");
+	let first = cluster.pod(&name).unwrap();
+	hold.release();
+	assert_eq!(answered(worker).await.0, 200);
+	assert!(cluster.pod(&name).is_none());
+
+	let receipts = "/v1/allocations/receipts";
+	let charged = async |server: &Server, uids: &[&str]| {
+		let page = server.call(receipts, None).await;
+		assert_eq!(page["pending_evidence"], 0, "{page}");
+		let mut found: Vec<_> = page["receipts"].as_array().unwrap().clone();
+		found.sort_by_key(|r| uids.iter().position(|uid| r["allocation_id"] == **uid));
+		assert_eq!(found.len(), uids.len(), "{page}");
+		for (receipt, uid) in found.iter().zip(uids) {
+			assert_eq!(receipt["allocation_id"], **uid);
+			assert_eq!(receipt["tenant"], submission["usage_tenant"]);
+			assert_eq!(receipt["operation_id"], op.to_string());
+			assert_eq!(receipt["ended_at"], "2026-12-01T00:00:07Z");
+		}
+	};
+	let first_uid = first.metadata.uid.clone().unwrap();
+	charged(&server, &[&first_uid]).await;
+	server.shutdown().await;
+
+	let left = cluster.create(&first).await.unwrap();
+	let left_uid = left.metadata.uid.unwrap();
+	assert_ne!(left_uid, first_uid);
+	let restarted = Server::start(&cluster, root.path()).await;
+	assert!(cluster.pod(&name).is_none());
+	charged(&restarted, &[&first_uid, &left_uid]).await;
+	restarted.shutdown().await;
+
+	// No guard is left on a lost Node, so none is asked, and the finalizer goes.
+	let lost = cluster.create(&first).await.unwrap();
+	let lost_uid = lost.metadata.uid.unwrap();
+	cluster.lose_node_of(&name);
+	let recovered = Server::start(&cluster, root.path()).await;
+	assert!(cluster.pod(&name).is_none());
+	assert!(
+		cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| request["pod_uid"] != lost_uid.as_str())
+	);
+	let page = recovered.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
+}
+
+/// The caller learns why a document program left no result (#1529).
+#[tokio::test]
+async fn a_failed_document_reports_its_cause() {
+	use aidash_runner::kube_transport::{DEADLINE, Execution, Outcome};
+	fn late() -> Execution {
+		let mut ended = cluster::failed();
+		ended.outcome = Outcome::Unknown(DEADLINE.into());
+		ended
+	}
+	fn broken() -> Execution {
+		let mut ended = cluster::failed();
+		ended.stderr.data = [vec![b'x'; 5000], b"broken font\n".to_vec()].concat();
+		ended
+	}
+	let cases: [(fn() -> Execution, &str, &str); 2] = [
+		(late, "DEADLINE_EXPIRED", "time limit"),
+		(broken, "COMMAND_FAILED", "broken font"),
+	];
+	for (failure, code, message) in cases {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let server = Server::start(&cluster, root.path()).await;
+		*cluster.document_failure.lock().unwrap() = Some(failure);
+		let op = Uuid::new_v4();
+		let receipt = server
+			.call("/v2/document-jobs", Some(&extraction(op, b"document")))
+			.await;
+		assert_eq!(receipt["status"], "failed", "{receipt}");
+		assert_eq!(receipt["termination_confirmed"], true);
+		assert_eq!(receipt["error"]["code"], code);
+		let reported = receipt["error"]["message"].as_str().unwrap();
+		assert!(reported.ends_with(message), "{reported}");
+		assert!(reported.len() <= 2048);
+		assert!(cluster.pod(&format!("operation-{op}")).is_none());
+	}
+}
+
 /// ADR 0237: a missing stop proof cannot release a writer.
 #[tokio::test]
 async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {

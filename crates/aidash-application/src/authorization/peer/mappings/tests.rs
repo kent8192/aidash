@@ -84,7 +84,6 @@ async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) ->
 }
 #[async_trait]
 impl MappingRepository for Repository {
-	type Access = Access;
 	fn deployment(&self) -> &DeploymentId {
 		static OWN: std::sync::LazyLock<DeploymentId> =
 			std::sync::LazyLock::new(|| DeploymentId::parse("aidash://local").unwrap());
@@ -145,26 +144,60 @@ impl MappingRepository for Repository {
 		self.called("resolve-credential");
 		Ok(Some("local-subject".into()))
 	}
-	async fn begin_access(&self, _: &Mapping, subject: &str, exclusive: bool) -> Result<Access> {
-		assert_eq!(subject, "local-subject");
-		assert!(exclusive);
-		self.called("begin-authority");
-		if self.credential_denied {
-			return Err(Error::Unauthorized);
-		}
-		Ok(Access {
-			repository: self.clone(),
-			environment: json!({"transport":"old","trusted":"fact"}),
-			context: Value::Null,
+	fn with_access<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_mapping: Mapping,
+		subject: String,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			assert_eq!(subject, "local-subject");
+			assert!(exclusive);
+			self.called("begin-authority");
+			if self.credential_denied {
+				return Err(Error::Unauthorized);
+			}
+			let mut access = Access {
+				repository: self.clone(),
+				environment: json!({"transport":"old","trusted":"fact"}),
+				context: Value::Null,
+			};
+			work(&mut access, std::marker::PhantomData).await
 		})
 	}
-	async fn begin_subject(&self, _: &TenantName, subject: &str, _: bool) -> Result<Access> {
-		self.called("begin-subject");
-		assert_eq!(subject, "alice");
-		Ok(Access {
-			repository: self.clone(),
-			environment: json!({"transport":"old"}),
-			context: Value::Null,
+	fn with_subject<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_tenant: TenantName,
+		subject: String,
+		_exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.called("begin-subject");
+			assert_eq!(subject, "alice");
+			let mut access = Access {
+				repository: self.clone(),
+				environment: json!({"transport":"old"}),
+				context: Value::Null,
+			};
+			work(&mut access, std::marker::PhantomData).await
 		})
 	}
 }
@@ -391,15 +424,23 @@ async fn disabling_a_new_mapping_does_not_acquire_a_write_scope(
 #[tokio::test]
 async fn credential_rebinding_before_the_lease_is_rejected(mut repository: Repository) {
 	repository.changed = true;
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
 	assert!(matches!(
-		mapped(
-			&repository,
-			&tenant(),
-			&receiver(),
-			&source(),
-			"alice",
-			true
-		)
+		test_root(async |outside| {
+			with_mapped(
+				outside,
+				&repository,
+				&tenant,
+				&receiver,
+				&source,
+				"alice",
+				true,
+				|_, _| Box::pin(async { Ok(()) }),
+			)
+			.await
+		})
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
@@ -417,15 +458,23 @@ async fn credential_rebinding_before_the_lease_is_rejected(mut repository: Repos
 #[tokio::test]
 async fn unregistered_source_cannot_establish_mapped_authority(mut repository: Repository) {
 	repository.registered = false;
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
 	assert!(matches!(
-		mapped(
-			&repository,
-			&tenant(),
-			&receiver(),
-			&source(),
-			"alice",
-			true
-		)
+		test_root(async |outside| {
+			with_mapped(
+				outside,
+				&repository,
+				&tenant,
+				&receiver,
+				&source,
+				"alice",
+				true,
+				|_, _| Box::pin(async { Ok(()) }),
+			)
+			.await
+		})
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
@@ -444,15 +493,23 @@ async fn unregistered_source_cannot_establish_mapped_authority(mut repository: R
 #[tokio::test]
 async fn unusable_credential_does_not_challenge_an_authenticated_peer(mut repository: Repository) {
 	repository.credential_denied = true;
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
 	assert!(matches!(
-		mapped(
-			&repository,
-			&tenant(),
-			&receiver(),
-			&source(),
-			"alice",
-			true
-		)
+		test_root(async |outside| {
+			with_mapped(
+				outside,
+				&repository,
+				&tenant,
+				&receiver,
+				&source,
+				"alice",
+				true,
+				|_, _| Box::pin(async { Ok(()) }),
+			)
+			.await
+		})
 		.await,
 		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
@@ -464,22 +521,34 @@ async fn unusable_credential_does_not_challenge_an_authenticated_peer(mut reposi
 #[rstest]
 #[tokio::test]
 async fn admitted_context_retains_transport_facts_and_the_source_identity(repository: Repository) {
-	let scope = mapped(
-		&repository,
-		&tenant(),
-		&receiver(),
-		&source(),
-		"alice",
-		true,
-	)
+	let tenant = tenant();
+	let receiver = receiver();
+	let source = source();
+	let (environment, context) = test_root(async |outside| {
+		with_mapped(
+			outside,
+			&repository,
+			&tenant,
+			&receiver,
+			&source,
+			"alice",
+			true,
+			|scope, _| {
+				let environment = scope.environment().clone();
+				let context = scope.context().clone();
+				Box::pin(async move { Ok((environment, context)) })
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(
-		scope.environment,
+		environment,
 		json!({"transport":"federation","source_node":SOURCE,"source_scope":"remote","trusted":"fact"})
 	);
 	assert_eq!(
-		scope.context,
+		context,
 		json!({"source_node":SOURCE,"source_subject":"alice"})
 	);
 }

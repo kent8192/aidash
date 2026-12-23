@@ -13,7 +13,7 @@ use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
-use aidash_domain::projection::ProjectionVersion;
+use aidash_domain::projection::{ProjectionVersion, PromptCache};
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
@@ -125,6 +125,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	main_probes: Mutex<Vec<(u64, u64, bool)>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
@@ -146,6 +147,8 @@ struct State {
 	deny_visibility_resume: bool,
 	permit_completion: bool,
 	provider_status: Option<u16>,
+	admit_wait: Mutex<Option<aidash_application::recovery::DependencyWait>>,
+	fail_usage_dispatch: bool,
 	dependency_status: Option<TaskStatus>,
 	remote_home: bool,
 	node_handoff_origin: Option<NodeHandoffOrigin>,
@@ -259,7 +262,9 @@ struct State {
 	human_media_pending: bool,
 	media_resolver: Option<media::Resolver>,
 	scratch: Option<media::Scratch>,
-	prompt_cache: aidash_domain::projection::PromptCache,
+	prompt_cache: Option<PromptCache>,
+	/// The caching decision each provider request was witnessed with.
+	cache_decisions: Mutex<Vec<CacheDecision>>,
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
 	plan_connection: bool,
@@ -319,6 +324,7 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -576,6 +582,19 @@ impl ExecutionStore for Backend {
 			}
 		}
 		self.persist(run, event.as_str(), None)
+	}
+	async fn outage_turn(
+		&self,
+		_: Uuid,
+		_: &str,
+		_: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		Ok(self.0.outage_turn.lock().unwrap().clone())
+	}
+	async fn release_lease(&self, _: Uuid, token: Uuid) -> Result<()> {
+		assert_eq!(token, self.0.token);
+		self.record("release_lease");
+		Ok(())
 	}
 	async fn start_inference(
 		&self,
@@ -880,6 +899,9 @@ impl ExecutionStore for Backend {
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("usage.dispatch");
+		if self.0.fail_usage_dispatch {
+			return Err(Error::Unavailable("usage dispatch failed".into()));
+		}
 		let mut usage = self.0.usage.lock().unwrap();
 		for (_, outcome) in usage
 			.iter_mut()
@@ -1948,14 +1970,60 @@ impl ExecutionVisibility for Backend {
 	}
 }
 
+/// The grant of [`Backend::admit`]: dropping it unused gives it back.
+struct Permit(Option<Backend>);
+
+impl Drop for Permit {
+	fn drop(&mut self) {
+		if let Some(backend) = &self.0 {
+			backend.record("provider.release");
+		}
+	}
+}
+
 #[async_trait]
 impl ModelProvider for Backend {
+	async fn admit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<()> {
+		self.record("provider.admit");
+		if let Some(wait) = self.0.admit_wait.lock().unwrap().take() {
+			return Err(Error::Port(Box::new(
+				aidash_application::recovery::ProviderAdmissionWait(wait),
+			)));
+		}
+		retry.hold_permit(Permit(Some(self.clone())));
+		Ok(())
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		if let Some(mut permit) = retry.take_permit::<Permit>() {
+			permit.0 = None;
+		}
+		self.infer(outside, request, progress).await
+	}
+
 	async fn infer(
 		&self,
 		_outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
+		if let Some(probe) = progress.cache_probe() {
+			let decision = probe
+				.prompt_cache
+				.expect("an Agent's request has a decision");
+			assert_eq!(decision.breakpoints, request.cache_breakpoints);
+			self.0.cache_decisions.lock().unwrap().push(decision);
+		}
 		if request.instructions
 			== aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT
 		{
@@ -2027,6 +2095,13 @@ impl ModelProvider for Backend {
 			});
 		}
 		request.validate().unwrap();
+		if let Some(probe) = progress.cache_probe() {
+			self.0.main_probes.lock().unwrap().push((
+				probe.compactions,
+				probe.authorization_rewrites,
+				probe.strict,
+			));
+		}
 		self.record("provider.infer");
 		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
 			self.record("provider.compatibility_rebuild");
@@ -2158,6 +2233,7 @@ fn fixture() -> Fixture {
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		main_probes: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
@@ -2194,6 +2270,8 @@ fn fixture() -> Fixture {
 		deny_visibility_resume: false,
 		permit_completion: true,
 		provider_status: None,
+		admit_wait: Mutex::new(None),
+		fail_usage_dispatch: false,
 		dependency_status: None,
 		remote_home: false,
 		node_handoff_origin: None,
@@ -2281,7 +2359,8 @@ fn fixture() -> Fixture {
 		human_media_pending: false,
 		media_resolver: None,
 		scratch: None,
-		prompt_cache: Default::default(),
+		prompt_cache: None,
+		cache_decisions: Mutex::new(vec![]),
 		explicit_cache_model: false,
 		plan_connection: false,
 		goal_replies: Mutex::new(VecDeque::new()),
@@ -2312,6 +2391,7 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 	}));
 	Fixture { backend, run }
 }
@@ -2762,6 +2842,73 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 }
 
 #[rstest]
+#[tokio::test]
+async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
+	mut fixture: Fixture,
+) {
+	use aidash_application::ports::activation::OutageTurn;
+	use aidash_domain::run_state::OutageCadence;
+	use chrono::{Duration, Utc};
+
+	let now = Utc::now();
+	let old_wake = now - Duration::seconds(5);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "ChatGPT plan usage limit".into(),
+		started_at: now - Duration::hours(1),
+		wake_at: old_wake,
+		cadence: OutageCadence::PlanAllowance,
+		cause: Some("plan_allowance".into()),
+		asked: None,
+		outage_id: Some("outage-plan-1".into()),
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	*fixture.backend.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let token = fixture.backend.0.token;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_waiting");
+	assert_eq!(saved.phase(), RunPhase::Waiting);
+	let RunState::Waiting(wait) = &saved.state else {
+		panic!("expected WaitingState::Outage");
+	};
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_ref()
+	else {
+		panic!("expected WaitingState::Outage");
+	};
+	assert!(*wake_at > old_wake + Duration::minutes(40));
+	assert_eq!(outage_id.as_deref(), Some("outage-plan-1"));
+	assert!(
+		!fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(kind, _)| kind == "execution.outage_resumed")
+	);
+}
+
+#[rstest]
 #[case(TaskStatus::Completed, RunPhase::Completed)]
 #[case(TaskStatus::Failed, RunPhase::Failed)]
 #[case(TaskStatus::Cancelled, RunPhase::Cancelled)]
@@ -2915,9 +3062,9 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 			"save",
 			"authority.inference",
 			"reservation.admit",
-			"usage.dispatch",
 			"authority.release",
 			"visibility.suspend",
+			"usage.dispatch",
 			"inference.start",
 			"provider.infer",
 			"authority.release",
@@ -6796,44 +6943,56 @@ async fn an_active_shell_waits_whatever_its_deadline_says(
 }
 
 #[rstest]
-#[case::ordinary(None, 0)]
-#[case::input_during_wait(Some(1), 0)]
-#[case::input_after_wake(Some(2), 1)]
+#[case::python_during_wait(Some(1), 0, "code_interpreter", "python_poll")]
+#[case::python_after_wake(Some(2), 1, "code_interpreter", "python_poll")]
+#[case::ordinary(None, 0, "shell", "shell_poll")]
+#[case::input_during_wait(Some(1), 0, "shell", "shell_poll")]
+#[case::input_after_wake(Some(2), 1, "shell", "shell_poll")]
 #[tokio::test]
-async fn a_woken_shell_returns_its_completed_result_without_an_intervening_model_call(
+async fn a_woken_operation_returns_its_completed_result_without_an_intervening_model_call(
 	mut fixture: Fixture,
 	#[case] input_after_step: Option<usize>,
 	#[case] exit_code: i32,
+	#[case] kind: &'static str,
+	#[case] poll_name: &'static str,
 ) {
 	let operation = Uuid::new_v4();
 	let shell = Scripted::new(
 		ToolSpec {
-			name: "shell".into(),
+			name: kind.into(),
 			description: "Shell".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell",
+		kind,
 	);
 	*shell.outputs.lock().unwrap() = [json!({"status":"running", "operation_id":operation})].into();
 	let poll = Scripted::new(
 		ToolSpec {
-			name: "shell_poll".into(),
+			name: poll_name.into(),
 			description: "Poll".into(),
 			parameters: json!({"type":"object"}),
 		},
-		"shell_poll",
+		poll_name,
 	);
 	let completed = json!({
-		"kind":"shell", "status":"completed", "operation_id":operation,
+		"kind":kind, "status":"completed", "operation_id":operation,
 		"output":"done", "exit_code":exit_code
 	});
 	*poll.outputs.lock().unwrap() = [completed.clone()].into();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.custom.insert("shell".into(), shell.clone());
-	state.custom.insert("shell_poll".into(), poll.clone());
-	let mut calls = vec![call("call-1", "shell", json!({"command":"sleep 1"}))];
+	state.custom.insert(kind.into(), shell.clone());
+	state.custom.insert(poll_name.into(), poll.clone());
+	let mut calls = vec![call(
+		"call-1",
+		kind,
+		if kind == "shell" {
+			json!({"command":"sleep 1"})
+		} else {
+			json!({"code":"print(1)"})
+		},
+	)];
 	if input_after_step.is_some() {
-		calls.push(call("stale", "shell", json!({"command":"echo stale"})));
+		calls.push(call("stale", kind, json!({"command":"echo stale"})));
 	}
 	respond(&mut fixture.run, calls);
 	let observed = fixture.run.observed_input_seq;
@@ -9136,22 +9295,20 @@ async fn catch_up_keeps_turn_instructions_in_the_harness_envelope() {
 	);
 }
 
-/// An Agent opted in to explicit prompt caching on an `anthropic/` model that
-/// declares `explicit`.
+/// The Run's effective model is an `anthropic/` route that declares `explicit`.
 fn explicit_cache(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-
-	state.prompt_cache = aidash_domain::projection::PromptCache::Explicit;
 	state.explicit_cache_model = true;
 }
 
 #[rstest]
-#[case::opted_in(aidash_domain::projection::PromptCache::Explicit, true)]
-#[case::not_opted_in(aidash_domain::projection::PromptCache::Off, false)]
+#[case::omitted(None, true)]
+#[case::stored_explicit(Some(PromptCache::Explicit), true)]
+#[case::opted_out(Some(PromptCache::Off), false)]
 #[tokio::test]
-async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
+async fn requests_carry_breakpoints_unless_the_agent_opts_out(
 	mut canonical: Fixture,
-	#[case] prompt_cache: aidash_domain::projection::PromptCache,
+	#[case] prompt_cache: Option<PromptCache>,
 	#[case] expected: bool,
 ) {
 	// Arrange
@@ -9165,6 +9322,20 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
 	assert_eq!(requests[0].cache_breakpoints, expected);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution: if expected {
+				CacheResolution::Markers
+			} else {
+				CacheResolution::Off
+			},
+			breakpoints: expected,
+		}]
+	);
+	// The opt-out keeps the Tenant Cache Salt and the Sticky-routing id.
+	assert!(requests[0].cache_scope.is_some());
+	assert_eq!(requests[0].routing_run, Some(canonical.run.id));
 	let body = requests[0].input_body();
 	assert_eq!(
 		body.to_string().matches("cache_control").count(),
@@ -9187,24 +9358,37 @@ async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	);
 }
 
+/// A person may choose any model for the Task, so a route without breakpoints
+/// runs plainly and says why, also for an Agent stored with `explicit`.
 #[rstest]
+#[case::keyless(false, CacheResolution::Unsupported)]
+#[case::plan(true, CacheResolution::ProviderAutomatic)]
 #[tokio::test]
-async fn an_explicit_opt_in_never_reaches_an_unsupported_request(mut canonical: Fixture) {
+async fn other_routes_run_without_breakpoints_and_record_why(
+	mut canonical: Fixture,
+	#[case] plan: bool,
+	#[case] resolution: CacheResolution,
+	#[values(None, Some(PromptCache::Explicit))] prompt_cache: Option<PromptCache>,
+) {
 	// Arrange
-	explicit_cache(&mut canonical);
-	Arc::get_mut(&mut canonical.backend.0)
-		.unwrap()
-		.explicit_cache_model = false;
+	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	state.prompt_cache = prompt_cache;
+	state.plan_connection = plan;
 
 	// Act
-	let error = advance_sources(&mut canonical).await.unwrap_err();
+	let _ = advance_sources(&mut canonical).await;
 
 	// Assert
-	assert!(
-		matches!(&error, Error::Domain(aidash_domain::Error::Invalid(message)) if message.starts_with("Agent prompt_cache explicit requires")),
-		"{error:?}"
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert!(!requests[0].cache_breakpoints);
+	assert_eq!(
+		*canonical.backend.0.cache_decisions.lock().unwrap(),
+		[CacheDecision {
+			resolution,
+			breakpoints: false,
+		}]
 	);
-	assert!(canonical.backend.0.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -9212,6 +9396,7 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Arrange
 	let mut fixture = canonical(fixture());
 	explicit_cache(&mut fixture);
+	let backend = fixture.backend.clone();
 
 	// Act
 	let (plain, catch_up) = catch_up_requests(fixture).await;
@@ -9219,6 +9404,14 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	// Assert
 	assert!(plain.cache_breakpoints);
 	assert!(!catch_up.cache_breakpoints);
+	let marked = |breakpoints| CacheDecision {
+		resolution: CacheResolution::Markers,
+		breakpoints,
+	};
+	assert_eq!(
+		*backend.0.cache_decisions.lock().unwrap(),
+		[marked(true), marked(false)]
+	);
 	assert!(!catch_up.input_body().to_string().contains("cache_control"));
 	assert_eq!(
 		catch_up.projection_bytes(),
@@ -9966,6 +10159,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			PluginToolsPinned,
 			McpCheckpoint,
 			MemoryNotice,
+			MemoryRecallPinned,
 			Waiting,
 			WaitingForHandoff,
 			WaitingForTeam,
@@ -11438,4 +11632,111 @@ fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
 
 	// Assert
 	assert_eq!(envelope["error"]["available"], available);
+}
+
+fn provider_wait() -> aidash_application::recovery::DependencyWait {
+	let now = chrono::Utc::now();
+	aidash_application::recovery::DependencyWait {
+		service: "Provider".into(),
+		reason: "plan_allowance".into(),
+		asked: None,
+		outage_id: None,
+		probes: true,
+		started_at: now,
+		next_try: now + chrono::Duration::hours(1),
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_main_inference_without_recording_usage_or_attempts(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	*state.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.resume")
+			.count(),
+		calls
+			.iter()
+			.filter(|call| **call == "visibility.suspend")
+			.count(),
+		"{calls:?}"
+	);
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_outage_blocks_summary_stage_without_compaction_or_usage_dispatch(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	thinking_with_history(&mut fixture, 40);
+	*fixture.backend.0.admit_wait.lock().unwrap() = Some(provider_wait());
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(
+		matches!(&err, Error::Port(source) if source.is::<aidash_application::recovery::ProviderAdmissionWait>()),
+		"{err:?}"
+	);
+	assert!(
+		fixture
+			.backend
+			.0
+			.compaction_attempts
+			.lock()
+			.unwrap()
+			.is_empty()
+	);
+	assert!(fixture.backend.0.usage.lock().unwrap().is_empty());
+	assert!(fixture.backend.0.attempts.lock().unwrap().is_empty());
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(!calls.contains(&"compaction.begin"), "{calls:?}");
+	assert!(!calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
+	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn pre_dispatch_persistence_failure_releases_admission_permit_and_aborts_reservation(
+	mut fixture: Fixture,
+) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.fail_usage_dispatch = true;
+
+	let err = advance_sources(&mut fixture).await.unwrap_err();
+	assert!(matches!(err, Error::Unavailable(_)), "{err:?}");
+	let calls = calls(&fixture);
+	assert!(calls.contains(&"provider.admit"), "{calls:?}");
+	assert!(calls.contains(&"usage.dispatch"), "{calls:?}");
+	assert!(calls.contains(&"provider.release"), "{calls:?}");
+	assert!(calls.contains(&"reservation.abort"), "{calls:?}");
+	assert!(!calls.contains(&"inference.start"), "{calls:?}");
+	assert!(!calls.contains(&"provider.infer"), "{calls:?}");
 }

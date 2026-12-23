@@ -606,6 +606,9 @@ is durable. Deletion uses API-side UID and observed resource-version preconditio
 a replaced or changed Pod stays untouched until fresh evidence permits retry. The
 Runner then removes only its own finalizer with a UID precondition. Its sandbox
 Role therefore also needs `patch` on Pods.
+Isolated operation Pods (document and query jobs) carry the finalizer and their
+Tenant from their creation, so a Runner that restarts at any point still records
+one receipt for each. A Pod whose containers never started leaves no receipt.
 Execution stop alone never permits cleanup: the output owner first fsyncs saved
 files and their directory, saves the terminal operation, and persists the allocation
 cleanup handoff. Python reuse revokes the previous handoff before dispatch; idle
@@ -701,8 +704,11 @@ directory containing `runsc` is mounted read-only at `/run/aidash-host-runtime`,
 the pinned runtime runs a split Sentry, and the guard kills only a PID it recognizes.
 The Runner requires the guard (`execution.guard.enabled`).
 `execution.paths` configures the runtime root, executable paths and cgroup root.
-The guard state defaults to `/var/lib/aidash-node-guard/<release>`: each guard holds
-an exclusive `watch.lock`, so releases sharing a Cluster Node must not share it.
+The guard state defaults to `/var/lib/aidash-node-guard/<namespace>/<release>`:
+each Node Guard holds an exclusive `watch.lock` and owns only its release's
+isolated state directory, so releases sharing a Cluster Node never share state
+or scan a shared legacy directory (ADR 0261). The two names are separate path
+components because both may contain `-`. The node cache uses the same layout.
 
 The Runner selects the guard on the Execution Pod's recorded Cluster Node and
 uses `kubectl exec -i` with the existing stdin/stdout JSON protocol. Old journals

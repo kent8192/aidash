@@ -1,7 +1,8 @@
 //! Startup proof and lifecycle shared by the three ephemeral sandbox profiles.
 use crate::{
 	Controller,
-	kube_transport::{Exec, KubeTransport, Outcome},
+	allocation::Origin,
+	kube_transport::{DEADLINE, Exec, KubeTransport, Outcome},
 };
 use aidash_runner_protocol::control::{Probe, Resources};
 use aidash_runner_protocol::version::{NodeGuardManifest, SandboxManifest};
@@ -160,6 +161,51 @@ async fn execute(
 	Ok(result.stdout.data)
 }
 
+/// Why a document program left no result. The caller reads `code`, and the
+/// message is a bounded tail of the program's own diagnostic (#1529).
+#[derive(Debug)]
+pub(crate) struct DocumentFailure {
+	pub code: &'static str,
+	pub message: String,
+}
+impl std::fmt::Display for DocumentFailure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}: {}", self.code, self.message)
+	}
+}
+impl std::error::Error for DocumentFailure {}
+impl DocumentFailure {
+	/// The most diagnostic bytes one receipt carries.
+	const TAIL: usize = 2048;
+
+	fn of(outcome: &Outcome, stderr: &[u8]) -> Self {
+		match outcome {
+			Outcome::Unknown(reason) if reason == DEADLINE => Self {
+				code: "DEADLINE_EXPIRED",
+				message: "The document program reached its time limit".into(),
+			},
+			Outcome::Unknown(_) => Self {
+				code: "SESSION_LOST",
+				message: "The connection to the document sandbox was lost".into(),
+			},
+			Outcome::Remote(status) => {
+				let tail = &stderr[stderr.len().saturating_sub(Self::TAIL)..];
+				let mut message = String::from_utf8_lossy(tail).trim().to_owned();
+				if message.is_empty() {
+					message = status
+						.message
+						.clone()
+						.unwrap_or_else(|| "The document program failed".into());
+				}
+				Self {
+					code: "COMMAND_FAILED",
+					message,
+				}
+			}
+		}
+	}
+}
+
 struct Guard<'a> {
 	kube: &'a dyn KubeTransport,
 	name: String,
@@ -246,13 +292,22 @@ impl Controller {
 			"spec":{"podSelector":{"matchLabels":{"aidash-isolated":"true"}},"policyTypes":["Ingress","Egress"],"ingress":[],"egress":[]}
 		}))?;
 		self.kube.apply_policy(&policy).await?;
-		let resources =
-			serde_json::from_value(self.ephemeral(Uuid::new_v4(), Profile::Admission).await?)?;
+		let resources = serde_json::from_value(
+			self.ephemeral(Uuid::new_v4(), Profile::Admission, None)
+				.await?,
+		)?;
 		self.probe
 			.set(Probe { resources })
 			.map_err(|_| anyhow::anyhow!("duplicate proof"))
 	}
-	pub(crate) async fn ephemeral(&self, id: Uuid, profile: Profile) -> Result<V> {
+	/// Run one profile in a Pod of its own. `origin` names whom its time is
+	/// charged to; the admission proof is nobody's.
+	pub(crate) async fn ephemeral(
+		&self,
+		id: Uuid,
+		profile: Profile,
+		origin: Option<Origin>,
+	) -> Result<V> {
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
 			.index()
@@ -262,6 +317,9 @@ impl Controller {
 			.labels
 			.get_or_insert_default()
 			.insert("aidash-instance".into(), instance.to_string());
+		if let Some(origin) = origin {
+			origin.mark(id, &mut pod);
+		}
 		let name = format!("operation-{id}");
 		let created = {
 			let starting = self
@@ -272,8 +330,9 @@ impl Controller {
 			ensure!(!self.isolated_cancelled(id), "cancelled before its start");
 			self.kube.create(&pod).await?
 		};
-		let uid = created.metadata.uid.context("pod uid")?;
+		let uid = created.metadata.uid.clone().context("pod uid")?;
 		let result = async {
+			self.register_allocation(&created).await?;
 			let live = timeout(Duration::from_secs(90), async {
 				loop {
 					let current = self.kube.get(&name).await?.context("missing sandbox")?;
@@ -290,9 +349,7 @@ impl Controller {
 		.await;
 		if result.is_ok() {
 			// `run_profile` succeeds only with the guard's stop proof.
-			self.kube
-				.delete(&name, &uid, Duration::from_secs(70))
-				.await?;
+			self.dispose(&created, true).await?;
 		} else {
 			self.retire_isolated(id)
 				.await
@@ -398,7 +455,14 @@ impl Controller {
 		let cfg = &self.config;
 		let tasks = cfg["host_tasks"].as_u64().unwrap_or(512);
 		let processes = cfg["processes"].as_u64().unwrap_or(128);
-		let limits=guard.call("limits",json!({"cpu":cfg["cpu"],"memory_bytes":cfg["memory_bytes"],"processes":processes,"host_tasks":tasks,"working_bytes":cfg["working_bytes"],"temporary_bytes":cfg["temporary_bytes"]})).await?;
+		// The size `manifest` gave `/work`: the guard wants exactly that capacity.
+		let working = match &profile {
+			Profile::Document { disk_bytes, .. } => *disk_bytes,
+			Profile::Admission | Profile::Query { .. } => {
+				cfg["working_bytes"].as_u64().context("work limit")?
+			}
+		};
+		let limits=guard.call("limits",json!({"cpu":cfg["cpu"],"memory_bytes":cfg["memory_bytes"],"processes":processes,"host_tasks":tasks,"working_bytes":working,"temporary_bytes":cfg["temporary_bytes"]})).await?;
 		let resources: Resources = serde_json::from_value(limits.clone())?;
 		ensure!(
 			resources.host_tasks == tasks
@@ -406,8 +470,7 @@ impl Controller {
 				&& resources.swap_bytes == 0
 				&& Some(resources.cpu) == cfg["cpu"].as_f64()
 				&& resources.memory_bytes == cfg["memory_bytes"]
-				&& resources.working_bytes
-					>= cfg["working_bytes"].as_u64().context("work limit")?
+				&& resources.working_bytes >= working
 				&& resources.temporary_bytes
 					>= cfg["temporary_bytes"].as_u64().context("tmp limit")?,
 			"resource evidence mismatch"
@@ -511,17 +574,23 @@ impl Controller {
 					processes.to_string(),
 				];
 				doc_cmd.extend(args);
-				let stdout = execute(
-					kube,
-					name,
-					"execution",
-					doc_cmd,
-					vec![],
-					usize::try_from(output_bytes)?.min(8 << 20),
-					// The job names its own time, which grows with the document.
-					seconds,
-				)
-				.await?;
+				let ran = kube
+					.exec(Exec {
+						pod: name.into(),
+						container: "execution".into(),
+						command: doc_cmd,
+						input: vec![],
+						cap: usize::try_from(output_bytes)?.min(8 << 20),
+						// The job names its own time, which grows with the document.
+						deadline: Duration::from_secs(seconds),
+					})
+					.await;
+				if !matches!(&ran.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success"))
+				{
+					return Err(DocumentFailure::of(&ran.outcome, &ran.stderr.data).into());
+				}
+				ensure!(!ran.stdout.truncated, "sandbox execution unconfirmed");
+				let stdout = ran.stdout.data;
 				guard.freeze().await?;
 				let mut budget =
 					usize::try_from(output_bytes)?.min(usize::try_from(resources.working_bytes)?);

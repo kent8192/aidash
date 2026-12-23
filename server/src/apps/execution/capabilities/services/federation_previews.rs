@@ -149,93 +149,113 @@ pub(crate) async fn inspect(
 	admitted: Admitted,
 	request: InspectRequest,
 ) -> Result<Inspection> {
-	let mut access = crate::apps::identity::services::peer::access(&f, &admitted).await?;
-	let result = async {
-		let registration = crate::apps::identity::repositories::node_registrations::get_locked(
-			&mut **access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-			true,
-		)
-		.await?
-		.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotVisible,
-		))?;
-		if !registration.enabled {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		let origin_registered = admitted.sender.deployment == f.config.deployment
-			|| registration.dashboard_origin.is_some();
-		let record = crate::apps::execution::repositories::previews::peer_run_admission(
-			&mut access,
-			request.run_id,
-			&admitted.sender.to_string(),
-		)
-		.await?;
-		let description: Description = serde_json::from_value(record.description)?;
-		if record.node != admitted.receiver.node.as_str()
-			|| record.tenant != admitted.tenant.as_str()
-			|| record.credential_id != access.identity.credential_id
-			|| description.source_subject
-				!= admitted.subject().ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ActorNotAllowed,
-				))? || description.source_node != admitted.sender.to_string()
-			|| description.target_node != admitted.receiver.to_string()
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		let persisted =
-			crate::apps::execution::models::Run::read_in(&mut **access.tx, request.run_id, None)
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotVisible,
-				))?;
-		let run = persisted;
-		if run.node != admitted.receiver.node
-			|| run.home_node != description.source_node
-			|| run.task_id != record.task_id
-			|| run.thread_id != description.task.thread_id
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		require_live_admission(&mut access, &description, &run).await?;
-		// A remote Run has an admission record rather than a local execution
-		// grant. With no preview listener there is no viewing address to
-		// disclose; V can show the explicit unavailable state.
-		if f.config.preview.is_none() || !origin_registered {
-			return Ok(Inspection {
-				live_preview: None,
-				preview_available: false,
-			});
-		}
-		let live_preview = crate::apps::execution::repositories::live_previews::status(
-			&f.store,
-			&mut access,
-			&run,
-			f.config
-				.preview
-				.as_ref()
-				.map(|preview| preview.domain.clone()),
-		)
-		.await?
-		.map(|status| Live {
-			id: status.id,
-			state: status.state.as_str().to_owned(),
-		});
-		Ok(Inspection {
-			live_preview,
-			preview_available: f.config.preview.is_some() && origin_registered,
-		})
-	}
-	.await;
-	access.finish(result).await
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			let (runtime, admitted_for_work) = (f.clone(), admitted.clone());
+			crate::apps::identity::services::peer::with_access(
+				outside,
+				&f,
+				&admitted,
+				false,
+				move |access, _within| {
+					Box::pin(async move {
+						let f = runtime;
+						let registration =
+							crate::apps::identity::repositories::node_registrations::get_locked(
+								&mut **access.tx,
+								admitted_for_work.tenant.as_str(),
+								admitted_for_work.receiver.node.as_str(),
+								&admitted_for_work.sender,
+								true,
+							)
+							.await?
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
+						if !registration.enabled {
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
+						}
+						let origin_registered = admitted_for_work.sender.deployment
+							== f.config.deployment
+							|| registration.dashboard_origin.is_some();
+						let record =
+							crate::apps::execution::repositories::previews::peer_run_admission(
+								access,
+								request.run_id,
+								&admitted_for_work.sender.to_string(),
+							)
+							.await?;
+						let description: Description = serde_json::from_value(record.description)?;
+						if record.node != admitted_for_work.receiver.node.as_str()
+							|| record.tenant != admitted_for_work.tenant.as_str()
+							|| record.credential_id != access.identity.credential_id
+							|| description.source_subject
+								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))? || description.source_node != admitted_for_work.sender.to_string()
+							|| description.target_node != admitted_for_work.receiver.to_string()
+						{
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						let persisted = crate::apps::execution::models::Run::read_in(
+							&mut **access.tx,
+							request.run_id,
+							None,
+						)
+						.await?
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
+						let run = persisted;
+						if run.node != admitted_for_work.receiver.node
+							|| run.home_node != description.source_node
+							|| run.task_id != record.task_id
+							|| run.thread_id != description.task.thread_id
+						{
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						require_live_admission(access, &description, &run).await?;
+						// A remote Run has an admission record rather than a local execution
+						// grant. With no preview listener there is no viewing address to
+						// disclose; V can show the explicit unavailable state.
+						if f.config.preview.is_none() || !origin_registered {
+							return Ok(Inspection {
+								live_preview: None,
+								preview_available: false,
+							});
+						}
+						let live_preview =
+							crate::apps::execution::repositories::live_previews::status(
+								&f.store,
+								access,
+								&run,
+								f.config
+									.preview
+									.as_ref()
+									.map(|preview| preview.domain.clone()),
+							)
+							.await?
+							.map(|status| Live {
+								id: status.id,
+								state: status.state.as_str().to_owned(),
+							});
+						Ok(Inspection {
+							live_preview,
+							preview_available: f.config.preview.is_some() && origin_registered,
+						})
+					})
+				},
+			)
+			.await
+		},
+	))
+	.await
 }
 
 /// H admits the sending Node and its mapped subject, verifies the immutable
@@ -249,116 +269,137 @@ pub(crate) async fn issue(
 		.config
 		.preview
 		.as_ref()
-		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?;
-	let mut access = crate::apps::identity::services::peer::access(&f, &admitted).await?;
-	let result = async {
-		let registration = crate::apps::identity::repositories::node_registrations::get_locked(
-			&mut **access.tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-			true,
-		)
-		.await?
-		.ok_or(Error::ForbiddenBecause(
-			aidash_domain::ForbiddenReason::NotVisible,
-		))?;
-		let pinned = if admitted.sender.deployment == f.config.deployment {
-			f.config.dashboard_origin.clone()
-		} else {
-			registration
-				.dashboard_origin
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotGranted,
-				))?
-		};
-		if !registration.enabled
-			|| aidash_domain::preview::origin(&pinned)?
-				!= aidash_domain::preview::origin(&request.frame_ancestor)?
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::AuthorityChanged,
-			));
-		}
-		let record = crate::apps::execution::repositories::previews::peer_run_admission(
-			&mut access,
-			request.run_id,
-			&admitted.sender.to_string(),
-		)
-		.await?;
-		let description: Description = serde_json::from_value(record.description)?;
-		if record.node != admitted.receiver.node.as_str()
-			|| record.tenant != admitted.tenant.as_str()
-			|| record.credential_id != access.identity.credential_id
-			|| description.source_subject
-				!= admitted.subject().ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ActorNotAllowed,
-				))? || description.source_node != admitted.sender.to_string()
-			|| description.target_node != admitted.receiver.to_string()
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		let persisted =
-			crate::apps::execution::models::Run::read_in(&mut **access.tx, request.run_id, None)
-				.await?
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::NotVisible,
-				))?;
-		let run = persisted;
-		if run.node != admitted.receiver.node
-			|| run.home_node != description.source_node
-			|| run.task_id != record.task_id
-			|| run.thread_id != description.task.thread_id
-		{
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		require_live_admission(&mut access, &description, &run).await?;
-		let peer = aidash_application::preview::Peer {
-			sender: admitted.sender.to_string(),
-			receiver: admitted.receiver.to_string(),
-			subject: admitted
-				.subject()
-				.ok_or(Error::ForbiddenBecause(
-					aidash_domain::ForbiddenReason::ActorNotAllowed,
-				))?
-				.to_owned(),
-			run_id: run.id,
-		};
-		let Target::Live { live_preview_id } = request.target;
-		let live = crate::apps::execution::repositories::live_previews::status(
-			&f.store,
-			&mut access,
-			&run,
-			Some(preview.domain.clone()),
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("Live preview unavailable".into()))?;
-		if live.id != live_preview_id {
-			return Err(Error::ForbiddenBecause(
-				aidash_domain::ForbiddenReason::WrongScope,
-			));
-		}
-		let mut scope = crate::apps::execution::repositories::previews::Scope {
-			access: &mut access,
-			store: &f.store,
-			domain: Some(preview.domain.as_str()),
-			public_port: preview.public_port,
-			origin: &pinned,
-			peer: Some(peer),
-		};
-		let issued = aidash_application::preview::issue_live(&mut scope, live_preview_id).await?;
-		Ok(Ticket {
-			url: issued.url,
-			expires_at: issued.expires_at,
-			preview_domain: preview.domain.clone(),
-		})
-	}
-	.await;
-	access.finish(result).await
+		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?
+		.clone();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			let (runtime, admitted_for_work) = (f.clone(), admitted.clone());
+			crate::apps::identity::services::peer::with_access(
+				outside,
+				&f,
+				&admitted,
+				false,
+				move |access, _within| {
+					Box::pin(async move {
+						let f = runtime;
+						let registration =
+							crate::apps::identity::repositories::node_registrations::get_locked(
+								&mut **access.tx,
+								admitted_for_work.tenant.as_str(),
+								admitted_for_work.receiver.node.as_str(),
+								&admitted_for_work.sender,
+								true,
+							)
+							.await?
+							.ok_or(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
+						let pinned = if admitted_for_work.sender.deployment == f.config.deployment {
+							f.config.dashboard_origin.clone()
+						} else {
+							registration
+								.dashboard_origin
+								.ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::NotGranted,
+								))?
+						};
+						if !registration.enabled
+							|| aidash_domain::preview::origin(&pinned)?
+								!= aidash_domain::preview::origin(&request.frame_ancestor)?
+						{
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
+						}
+						let record =
+							crate::apps::execution::repositories::previews::peer_run_admission(
+								access,
+								request.run_id,
+								&admitted_for_work.sender.to_string(),
+							)
+							.await?;
+						let description: Description = serde_json::from_value(record.description)?;
+						if record.node != admitted_for_work.receiver.node.as_str()
+							|| record.tenant != admitted_for_work.tenant.as_str()
+							|| record.credential_id != access.identity.credential_id
+							|| description.source_subject
+								!= admitted_for_work.subject().ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))? || description.source_node != admitted_for_work.sender.to_string()
+							|| description.target_node != admitted_for_work.receiver.to_string()
+						{
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						let persisted = crate::apps::execution::models::Run::read_in(
+							&mut **access.tx,
+							request.run_id,
+							None,
+						)
+						.await?
+						.ok_or(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotVisible,
+						))?;
+						let run = persisted;
+						if run.node != admitted_for_work.receiver.node
+							|| run.home_node != description.source_node
+							|| run.task_id != record.task_id
+							|| run.thread_id != description.task.thread_id
+						{
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						require_live_admission(access, &description, &run).await?;
+						let peer = aidash_application::preview::Peer {
+							sender: admitted_for_work.sender.to_string(),
+							receiver: admitted_for_work.receiver.to_string(),
+							subject: admitted_for_work
+								.subject()
+								.ok_or(Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::ActorNotAllowed,
+								))?
+								.to_owned(),
+							run_id: run.id,
+						};
+						let Target::Live { live_preview_id } = request.target;
+						let live = crate::apps::execution::repositories::live_previews::status(
+							&f.store,
+							access,
+							&run,
+							Some(preview.domain.clone()),
+						)
+						.await?
+						.ok_or_else(|| Error::NotFound("Live preview unavailable".into()))?;
+						if live.id != live_preview_id {
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						let mut scope = crate::apps::execution::repositories::previews::Scope {
+							access,
+							store: &f.store,
+							domain: Some(preview.domain.as_str()),
+							public_port: preview.public_port,
+							origin: &pinned,
+							peer: Some(peer),
+						};
+						let issued =
+							aidash_application::preview::issue_live(&mut scope, live_preview_id)
+								.await?;
+						Ok(Ticket {
+							url: issued.url,
+							expires_at: issued.expires_at,
+							preview_domain: preview.domain.clone(),
+						})
+					})
+				},
+			)
+			.await
+		},
+	))
+	.await
 }
 
 /// V checks its own viewer against the source Run's immutable requester before

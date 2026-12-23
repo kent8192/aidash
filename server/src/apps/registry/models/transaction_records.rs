@@ -462,6 +462,30 @@ pub(crate) async fn insert_texts(
 	Ok(())
 }
 
+/// The stored extracted texts of a knowledge row, by document index.
+pub(crate) async fn texts(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+) -> Result<Vec<(usize, String)>> {
+	let (sql, values) = Query::select()
+		.column(Alias::new("document_index"))
+		.expr_as(
+			Expr::cust("convert_from(bytes, 'UTF8')"),
+			Alias::new("text"),
+		)
+		.from(Alias::new(AgentKnowledgeText::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+		.order_by(Alias::new("document_index"), reinhardt::query::Order::Asc)
+		.build(PostgresQueryBuilder);
+	tx.fetch_all(&sql, convert_values(values))
+		.await?
+		.into_iter()
+		.map(|row| super::records::text_row(&QueryRow::from_backend_row(row).data))
+		.collect()
+}
+
 /// Up to `limit` bytes of one stored Reference Document text from `offset`,
 /// without loading the rest of it. `None` when the knowledge row has no such
 /// text.
@@ -702,6 +726,10 @@ mod image_storage_tests {
 				.await
 				.unwrap()
 				.is_none()
+		);
+		assert_eq!(
+			texts(&mut *tx, &entry).await.unwrap(),
+			[(1, text.to_owned())]
 		);
 	}
 }

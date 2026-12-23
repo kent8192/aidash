@@ -276,7 +276,7 @@ impl StoreMediaOpener {
 				let home = self.home.as_ref().ok_or(Error::Internal(
 					"a remote attachment handle was opened without a Run Home".into(),
 				))?;
-				let Some((_filename, _media_type, bytes)) = home
+				let Some((_filename, fetched_media_type, bytes)) = home
 					.thread_attachment(
 						selection.attachment_id,
 						selection.message_id,
@@ -286,6 +286,10 @@ impl StoreMediaOpener {
 				else {
 					return Err(Error::NotFound("attachment unavailable".into()));
 				};
+				if fetched_media_type != handle.media_type {
+					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+				}
+				aidash_domain::provider::validate_media_header(&handle.media_type, &bytes)?;
 				Ok(Box::pin(std::io::Cursor::new(bytes)))
 			}
 		}

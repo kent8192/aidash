@@ -78,6 +78,20 @@ fn required(value: &str, field: &str) -> Result<(), String> {
 }
 
 impl Plan {
+	/// The free texts. Work units name work, so they are not among them.
+	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		[&mut self.reason, &mut self.evidence]
+			.into_iter()
+			.chain(self.mappings.iter_mut().flat_map(|mapping| {
+				mapping
+					.destinations
+					.iter_mut()
+					.map(|destination| &mut destination.instruction)
+					.chain(mapping.overlap_reason.as_mut())
+					.chain(mapping.retire_reason.as_mut())
+			}))
+	}
+
 	/// Resolve on the checked snapshot. Applying this returned plan can only
 	/// touch those IDs, even when another piece later reaches the same holder.
 	pub fn resolve(mut self, available: &[PieceRef]) -> Result<Self, String> {

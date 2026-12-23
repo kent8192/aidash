@@ -23,6 +23,9 @@ pub struct Tenant {
 	/// An optional Tenant ceiling, in seconds, below the Deployment maximum.
 	#[field(null = true)]
 	pub credential_max_seconds: Option<i64>,
+	/// The Tenant's default IANA time zone (#1867); absent means UTC.
+	#[field(field_type = "text", null = true)]
+	pub default_time_zone: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	/// `identity`, `deployment_administrator`, or `host_access` for the creator.

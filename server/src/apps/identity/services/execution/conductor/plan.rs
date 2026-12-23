@@ -8,6 +8,7 @@ mod cache_tests;
 #[path = "plan/migration.rs"]
 mod migration;
 
+use super::entry_inputs::PlanInputsSpec;
 use super::*;
 use crate::apps::workspaces::{models::Publisher, repositories::card_work::Silence};
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
@@ -21,6 +22,7 @@ use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
 };
+use aidash_domain::topology::{EntryPoint, journal::ConfirmedPlanInput};
 use aidash_domain::{
 	HandoffOutcome, Message, Task, ToolOutcome,
 	topology::task_plan::{
@@ -346,7 +348,9 @@ fn refresh(state: &mut State, teams: &Teams) {
 		entry.execution = execution_of(team);
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
+	state.plan.include_active_descendants();
 }
+
 /// The plan Task whose team runs on `subnode`, when `conductor` is the Run of a
 /// Task Plan that started it.
 pub(crate) async fn subnode_name(
@@ -756,6 +760,7 @@ pub(crate) async fn require_finished(
 				.members
 				.values()
 				.map(|member| member.task)
+				.chain(queue_producers(&team.runtime).map(|(task, _)| task))
 				.collect::<Vec<_>>();
 			crate::apps::drives::jobs::require_byproducts(
 				tx,
@@ -1187,6 +1192,22 @@ async fn view_state(
 					None => json!([]),
 				};
 			}
+		}
+	}
+	// Say why an entry's work ended. Only entries the reader's projection kept
+	// are enriched.
+	for (id, entry) in &state.plan.entries {
+		if matches!(
+			entry.execution,
+			Execution::Failed | Execution::Stopped | Execution::Stopping
+		) && let Some(subnode) = state.subnodes.get(id)
+			&& let Some(reason) = &teams[subnode].state.stopped
+			&& let Some(entry) = projection
+				.fields
+				.get_mut("plan")
+				.and_then(|plan| plan["entries"].get_mut(id))
+		{
+			entry["execution_reason"] = json!(reason);
 		}
 	}
 	if silent_node.is_some() {
@@ -2057,6 +2078,24 @@ async fn result_visible(
 	visibility
 }
 
+// A queue seat has no persistent Member. Only recorded item Tasks and
+// their own Participants may supply results, never a feeder or an external request.
+fn queue_producers(team: &teams::Runtime) -> impl Iterator<Item = (Uuid, Option<Uuid>)> + '_ {
+	team.queues.values().flat_map(|queue| {
+		queue
+			.state
+			.items
+			.values()
+			.filter_map(|item| item.child_task_id.map(|id| (id, None)))
+			.chain(
+				queue
+					.executions
+					.values()
+					.flat_map(|execution| execution.participants.values().map(|p| (p.task, p.run))),
+			)
+	})
+}
+
 pub(super) async fn confirm(
 	access: &mut Access,
 	f: &Federation,
@@ -2097,7 +2136,14 @@ pub(super) async fn confirm(
 		.completion
 		.as_ref()
 		.is_some_and(|completion| team.runtime.node_tasks.contains_key(&completion.task_id));
-	if !local_result && !node_result {
+	let item_result = queue_producers(&team.runtime).any(|(task, producer)| {
+		producer.is_some_and(|id| message.run_id == Some(id))
+			|| message
+				.completion
+				.as_ref()
+				.is_some_and(|completion| completion.task_id == task)
+	});
+	if !local_result && !node_result && !item_result {
 		return Err(Error::ToolRefused(
 			PlanRefusal::ResultNotPublishedByProducer.refused(),
 		));
@@ -2367,10 +2413,10 @@ async fn create_subnode_thread(
 	let resource = access.thread(run.thread_id).await?;
 	access.require(&resource, "task.create").await?;
 	let id = Uuid::new_v4();
-	let space = crate::apps::workspaces::repositories::scratch::default_space_id(
+	let space = crate::apps::workspaces::repositories::scratch::thread_space_id(
 		&mut **access.tx,
 		&tenant,
-		run.node.as_str(),
+		run.thread_id,
 	)
 	.await?;
 	f.store
@@ -3040,10 +3086,15 @@ async fn apply_next_group(
 			}
 		}
 		let messages = evidence(access, run.thread_id, &confirmed, task).await?;
-		let node_inputs = if topology.participants.iter().any(|seat| {
-			matches!(seat, Participant::Node { .. })
-				&& topology.entry_points.iter().any(|entry| entry == seat.id())
-		}) {
+		let to_node = topology
+			.classified_entry_points()
+			.into_iter()
+			.any(|entry| match entry {
+				EntryPoint::Node { .. } => true,
+				// A local Entry Point receives the Messages themselves.
+				EntryPoint::Persistent { .. } | EntryPoint::Queued { .. } => false,
+			});
+		let node_inputs = if to_node {
 			nodes::confirmed_inputs(access, &messages).await?
 		} else {
 			Vec::new()
@@ -3176,6 +3227,13 @@ async fn apply_next_group(
 		{
 			apply["playbook_instructions"] = written.clone();
 		}
+		let plan_inputs = messages
+			.iter()
+			.map(|message| ConfirmedPlanInput {
+				message_id: message.id,
+				thread_id: message.thread_id,
+			})
+			.collect();
 		teams::conduct(
 			access,
 			f,
@@ -3187,6 +3245,7 @@ async fn apply_next_group(
 			&apply,
 			&format!("{operation}:apply"),
 			&[],
+			PlanInputsSpec::Set(plan_inputs),
 		)
 		.await?;
 		inherit_approval_mode(access, run.thread_id, &subnode).await?;
@@ -3210,7 +3269,7 @@ async fn apply_next_group(
 		}
 		if previous.is_some() {
 			let current = read_team(&mut **access.tx, subnode.thread_id).await?;
-			teams::require_entry_inputs(access, f, &current, &messages).await?;
+			entry_inputs::require_entry_inputs(access, f, &current).await?;
 			continue;
 		}
 		let mut text = format!("Task {id}\n\n{}", subnode.description);
@@ -3225,7 +3284,7 @@ async fn apply_next_group(
 		if let Some(graph) = &lineage_graph {
 			describe_selection(&mut text, graph, &entry.task);
 		}
-		let team_document = read_team(&mut **access.tx, subnode.thread_id).await?;
+		let applied = read_team(&mut **access.tx, subnode.thread_id).await?;
 		let (errors, workers) = check(access, &f.store, &mut document, Some((f, run))).await?;
 		if !errors.is_empty() {
 			return Err(Error::ToolRefused(
@@ -3235,7 +3294,7 @@ async fn apply_next_group(
 				.refused(),
 			));
 		}
-		teams::require_entry_inputs(access, f, &team_document, &messages).await?;
+		entry_inputs::require_entry_inputs(access, f, &applied).await?;
 		let handoff = teams::conduct(
 			access,
 			f,
@@ -3247,6 +3306,7 @@ async fn apply_next_group(
 			&json!({"instruction":text}),
 			&format!("{operation}:handoff"),
 			&node_inputs,
+			PlanInputsSpec::Preserve,
 		)
 		.await?;
 		if let Some(requests) = handoff["dispatch"].as_array() {

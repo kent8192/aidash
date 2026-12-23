@@ -55,6 +55,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let stuck = stop_unconfirmed.clone();
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
+	let lose_stop_reply = Arc::new(AtomicBool::new(false));
+	let lost_stop_reply = lose_stop_reply.clone();
 	// The one session the Runner has no record of any more.
 	let lost_session = Arc::new(Mutex::new(None::<String>));
 	let lost = lost_session.clone();
@@ -98,13 +100,19 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 				reply["truncated"] = json!(false);
 			}
 			reply
+		} else if path.ends_with("/stop") && lost_stop_reply.swap(false, Ordering::SeqCst) {
+			// The session is closed, but the server cannot read that.
+			json!({})
 		} else if path.ends_with("/stop") {
 			json!({"termination_confirmed":! stuck.load(Ordering::SeqCst) && !interrupt.swap(false, Ordering::SeqCst)}) }
 		else if path.ends_with("/ack") {
 			assert_eq!(body["result_digest"], "proof");
 			json!({"acknowledged":true})
-		} else if path.starts_with("/v2/journal-eval/sessions/") { json!({"live":true}) }
-		else { panic!("unexpected runner request: {path}") };
+		} else {
+			// Includes `GET /v2/journal-eval/sessions/{id}`: a query keeps no
+			// state, so the server never asks whether a session lives (#2196).
+			panic!("unexpected runner request: {path}")
+		};
 		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
 		let pool = pool.clone();
@@ -729,6 +737,74 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		reset["refusal"]["knowledge"]["reason"],
 		"journal_session_reset"
 	);
+
+	// Another range needs another session. The Runner closes the old one even
+	// when its reply to the stop is lost, so the first range must not find it
+	// again (#2196).
+	let closed = reset["session_id"].clone();
+	let head = run.context.journal.head;
+	let other_range = json!({
+		"code":"journal()",
+		"journal_range":{"from_seq":head,"through_seq":head},
+	});
+	interrupt_stop.store(true, Ordering::SeqCst);
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, other_range, "journal-other-range")
+				.await
+		}))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("JOURNAL_TERMINATION_UNCONFIRMED"),
+		"{error}"
+	);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-first-range")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
+	let closed_stop = format!(
+		"/v2/journal-eval/sessions/{}/stop",
+		closed.as_str().unwrap()
+	);
+	assert_eq!(
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|call| call["path"] == closed_stop)
+			.count(),
+		2
+	);
+
+	// The same loss after a failed cell must not leave the Run without a session.
+	let closed = reset["session_id"].clone();
+	cell_uncertain.store(true, Ordering::SeqCst);
+	lose_stop_reply.store(true, Ordering::SeqCst);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		tool.invoke(outside, &context, input.clone(), "journal-lost-stop")
+			.await
+	}))
+	.await
+	.unwrap_err();
+	assert!(!lose_stop_reply.load(Ordering::SeqCst));
+	cell_uncertain.store(false, Ordering::SeqCst);
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-after-lost-stop")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], closed);
 
 	// A Runner that lost the session runs nothing for it: the call answers with
 	// a new session, and the next cell runs there.

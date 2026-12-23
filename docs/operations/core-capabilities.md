@@ -75,19 +75,19 @@ Runner expose `journal_search` and `journal_read` instead. Search returns short
 matches with Journal sequence numbers, and read returns a bounded JSONL page
 for an inclusive sequence range. Results are data, not instructions.
 
-`journal_query` runs Python in a Run-owned kernel separate from the Working
-Area kernel, without network access or a writable Working Area. `journal()`
-returns the parsed JSONL lines. The export is refreshed before each call, so
-`journal()` reads the current Journal even though Python variables persist
-between cells. An optional `journal_range` limits the export to inclusive
-`from_seq` and `through_seq` bounds. Output is size-limited and treated as data.
+`journal_query` runs Python in its own Pod, separate from the Working Area
+kernel, without network access or a writable Working Area. `journal()` returns
+the parsed JSONL lines. Each call gets the current export and starts with no
+variables, so a computation must fit in one call. An optional `journal_range`
+limits the export to inclusive `from_seq` and `through_seq` bounds. Output is
+size-limited and treated as data.
 
 The export substitutes revoked or expired results, which only a Context
-Journal recorded before #987 may hold. A change in withdrawal state, authority, range, or Runner identity
-resets the kernel so its variables cannot retain withdrawn material. The call
-reports `session_reset`; a subsequent call starts with a fresh kernel. The
-kernel also ends when the Run ends or its idle session expires. Each completed
-Journal read records its range for the offload loop guard.
+Journal recorded before #987 may hold. A change in withdrawal state, authority,
+range, or Runner identity stops the previous session before new work starts. The
+call reports `session_reset`; a subsequent call runs in a new session. The
+session also ends when the Run ends. Each completed Journal read records its
+range for the offload loop guard.
 
 If the Runner does not settle a cell within the server's wait limit,
 `journal_query` returns `journal_operation_pending` and the Run continues.

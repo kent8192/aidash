@@ -2018,6 +2018,7 @@ mod tests {
 				links: BTreeMap::new(),
 				limits: BTreeMap::new(),
 				bindings: BTreeMap::new(),
+				confirmed_inputs: Default::default(),
 			})),
 			Change::Routed(Route::HandedOff {
 				text: "Review".into(),

@@ -7,6 +7,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::agent_result::Notify as _;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// What another Agent receives: the words as they are when Aidash reports nothing.
 fn received(completion: &Completion) -> String {
@@ -495,6 +496,68 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	for d in [a, b] {
 		assert_eq!(files[&format!("files/{d}")], d);
 	}
+	// A reader sees the work at its own paths, with the parent's side of the
+	// conflict, and never the archive (#1769 T30).
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+	let tree = view::saved_tree(&mut tx, &layer).await.unwrap().unwrap();
+	tx.commit().await.unwrap();
+	let archived = format!("files/{b}");
+	let found = tree
+		.digests(
+			&f.store,
+			&[conflict.as_str(), "index.json", archived.as_str()]
+				.map(str::to_owned)
+				.into(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(found, BTreeMap::from([(conflict.clone(), a)]));
+	// A Task that starts from this Layer gets the same tree.
+	let mut attempts = inherit::Attempts::default();
+	let mut inherited = None;
+	for _ in 0..3 {
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
+		if let Some(prepared) = attempts.prepared() {
+			prepared.lock(&mut tx).await.unwrap();
+		}
+		let attempt = {
+			let mut locked = Locked::borrow(&mut tx, "acme", f.thread.scratch_space_id)
+				.await
+				.unwrap()
+				.with_prepared(attempts.prepared().cloned());
+			inherit::recovered(&mut locked, "acme", f.thread.scratch_space_id, &layer)
+				.await
+				.unwrap()
+		};
+		match attempt {
+			Ok(version) => {
+				tx.commit().await.unwrap();
+				inherited = version;
+				break;
+			}
+			Err(PlacementWait::Prepare(preparation)) => {
+				tx.rollback().await.unwrap();
+				assert!(
+					attempts
+						.settle::<()>(&f.store, Ok(inherit::Attempt::Prepare(preparation)))
+						.await
+						.is_continue()
+				);
+			}
+			Err(_) => panic!("a recovered Layer waits for nothing else"),
+		}
+	}
+	let inherited = inherited.unwrap();
+	let work = fold::load_base(
+		&f.store,
+		"acme",
+		&inherited.digest,
+		inherited.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert_eq!(work, fold::Files::from([(conflict.clone(), a)]));
 	assert_eq!(f.complete(f.parent.id).await, message);
 	// The Task end reaches the Layer, which is then Released and can be cleared.
 	events::deliver(&f.store).await.unwrap();

@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/entry_inputs.rs"]
+mod entry_inputs;
 #[path = "conductor/journal.rs"]
 pub(crate) mod journal;
 #[path = "conductor/lost_calls.rs"]
@@ -81,6 +83,10 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+	pub(crate) fn conducting_run(&self) -> Option<Uuid> {
+		self.runtime.conductor
+	}
+
 	pub(crate) fn is_stop_settled(&self) -> bool {
 		self.state.is_stop_settled() && !self.pending_stop_effects
 	}
@@ -1252,6 +1258,14 @@ impl WorkerAuthority {
 			)
 			.await?;
 		}
+		let submitted = if participant && op == "queue_enqueue" {
+			Box::pin(work_queues::source::submitted(
+				self, outside, &f.store, run, &input, key,
+			))
+			.await?
+		} else {
+			None
+		};
 		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
 			outside, f, run, op, &input,
 		))
@@ -1312,7 +1326,16 @@ impl WorkerAuthority {
 				}
 				Err(error) => Err(error),
 				Ok(None) if participant => {
-					teams::participate(&mut access, f, local, op, input.clone(), key).await
+					teams::participate(
+						&mut access,
+						f,
+						local,
+						op,
+						input.clone(),
+						submitted.clone(),
+						key,
+					)
+					.await
 				}
 				Ok(None) => match invoke(&mut access, f, local, op, input.clone(), key).await {
 					Ok(output) if recorded => {
@@ -2131,7 +2154,7 @@ async fn handoff_goal(
 	.await
 }
 
-enum TeamCall<'a> {
+pub(super) enum TeamCall<'a> {
 	/// Only an explicit Conductor apply can depart from a Playbook.
 	PlaybookApply {
 		record: ThreadPlaybooks,
@@ -2141,7 +2164,7 @@ enum TeamCall<'a> {
 	Handoff,
 }
 
-async fn team_operation(
+pub(super) async fn team_operation(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -2202,7 +2225,7 @@ async fn team_operation(
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}
-	let mut saved = saved(access, run.thread_id).await?;
+	let saved = saved(access, run.thread_id).await?;
 	if op == "topology_apply" && !input["migration"].is_null() {
 		let current = saved.as_ref().ok_or_else(|| {
 			Error::ToolRefused(TeamToolRefusal::MigrationWithoutTopology.refused())
@@ -2230,11 +2253,6 @@ async fn team_operation(
 		}
 		_ => false,
 	};
-	if matches!(op, "topology_check" | "topology_apply")
-		&& let Some(state) = &mut saved
-	{
-		work_queues::restore_pinned_documents(state);
-	}
 	if op == "topology_check" {
 		return Ok(migration::preview(saved.as_ref(), &input, &doc, violations));
 	}
@@ -2350,7 +2368,20 @@ async fn team_operation(
 	// Every Topology runs as a team, whatever its size, so a restart hands a
 	// Participant's Task Layer to its replacement the same way (#1384).
 	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-	let output = teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await?;
+	let output = teams::conduct(
+		access,
+		f,
+		run,
+		task,
+		doc,
+		team,
+		op,
+		&input,
+		key,
+		&[],
+		entry_inputs::PlanInputsSpec::Preserve,
+	)
+	.await?;
 	if output["revision"].is_number()
 		&& let Some(record) = update
 	{

@@ -12,6 +12,7 @@ use aidash_domain::{
 pub struct PlanRetry {
 	until: Option<std::time::Instant>,
 	request: Option<Box<ModelRequest>>,
+	permit: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl PlanRetry {
@@ -28,6 +29,20 @@ impl PlanRetry {
 			status: 401,
 			reason: "plan access token rejected".to_owned(),
 		}
+	}
+
+	/// Keep what [`crate::ports::ModelProvider::admit`] was granted until the
+	/// call takes it. Dropping it unused must give the grant back.
+	pub fn hold_permit<T: Send + 'static>(&mut self, permit: T) {
+		self.permit = Some(Box::new(permit));
+	}
+
+	/// The grant of [`Self::hold_permit`], for the one call it admits.
+	pub fn take_permit<T: 'static>(&mut self) -> Option<T> {
+		self.permit
+			.take()
+			.and_then(|permit| permit.downcast().ok())
+			.map(|permit| *permit)
 	}
 
 	pub fn take(&mut self) -> Option<ModelRequest> {
@@ -122,6 +137,8 @@ mod tests {
 
 		let now = chrono::Utc::now();
 		let wait = DependencyWait {
+			outage_id: None,
+			probes: true,
 			service: "Provider".into(),
 			reason: "plan_allowance".into(),
 			asked: None,

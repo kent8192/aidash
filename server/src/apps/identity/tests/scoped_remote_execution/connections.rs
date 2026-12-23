@@ -143,9 +143,18 @@ async fn seed_connection(p: &Pair, resource: &str, subject: &str, expired: bool)
 		updated_at: now,
 		revision: 1,
 	};
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
+	let (winner, _) = service
+		.repository
+		.find_or_insert_pending(&owner, &resource, &row)
+		.await
+		.unwrap();
+	if winner.state != ConnectionState::Active {
+		service
+			.repository
+			.save_if_revision(&owner, winner.revision, &row)
+			.await
+			.unwrap();
+	}
 	id
 }
 async fn peer(p: &Pair, operation: &str, data: Value) -> (u16, Value) {
@@ -250,17 +259,21 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 		tenant: "acme".into(),
 		subject: "alice".into(),
 	};
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	let mut row = tx
-		.list()
+	let mut row = service
+		.repository
+		.list(&owner)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|row| row.id == connection)
 		.unwrap();
+	let expected = row.revision;
 	row.state = ConnectionState::Active;
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
+	service
+		.repository
+		.save_if_revision(&owner, expected, &row)
+		.await
+		.unwrap();
 	assert!(matches!(
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
@@ -280,18 +293,22 @@ async fn remote_personal_mcp_calls_stay_at_home_and_replay_without_credentials_c
 	));
 	assert!(journal(&p).await.is_empty());
 	// A new consent can now retry the same logical key.
-	let mut tx = service.repository.begin(&owner).await.unwrap();
-	let mut row = tx
-		.list()
+	let mut row = service
+		.repository
+		.list(&owner)
 		.await
 		.unwrap()
 		.into_iter()
 		.find(|row| row.id == connection)
 		.unwrap();
+	let expected = row.revision;
 	row.state = ConnectionState::Active;
 	row.access_expires_at = None;
-	tx.save(&row).await.unwrap();
-	tx.commit().await.unwrap();
+	service
+		.repository
+		.save_if_revision(&owner, expected, &row)
+		.await
+		.unwrap();
 	let called =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},

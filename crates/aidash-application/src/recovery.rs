@@ -136,6 +136,11 @@ pub struct DependencyWait {
 	pub reason: String,
 	/// The manager or operator the representative asked for help, if any.
 	pub asked: Option<String>,
+	/// The shared dependency outage row (`dependency_outages.id`) when coordinated.
+	pub outage_id: Option<String>,
+	/// `next_try` is this Run's own probe of the shared Outage, so it must wake then.
+	/// Otherwise `next_try` is only a safety net and a wake may already be saved.
+	pub probes: bool,
 	pub started_at: chrono::DateTime<chrono::Utc>,
 	pub next_try: chrono::DateTime<chrono::Utc>,
 }

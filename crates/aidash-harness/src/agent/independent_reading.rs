@@ -416,7 +416,10 @@ mod tests {
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
 	use aidash_domain::{
-		context::sources::{RetrievalKey, RetrievalScope},
+		context::{
+			source::{MAX_SOURCE_BYTES, QueryMaterial},
+			sources::{RetrievalKey, RetrievalScope},
+		},
 		media::PageImageSelection,
 		provider::{ContentPart, ModelRequest, ModelResponse, usage::*},
 		registry::{EntityRef, Entry},
@@ -504,6 +507,14 @@ mod tests {
 	#[derive(Clone)]
 	struct TestBackend(Arc<TestState>);
 
+	#[derive(Clone, Debug, Eq, PartialEq)]
+	struct CapturedProbe {
+		isolated_reading: bool,
+		strict: bool,
+		fixed_instruction_bytes: usize,
+		previous_isolated: Option<bool>,
+	}
+
 	struct TestState {
 		token: Uuid,
 		task: Mutex<Task>,
@@ -513,6 +524,8 @@ mod tests {
 		complete_called: AtomicBool,
 		infer_outcomes: Mutex<VecDeque<Result<ModelResponse>>>,
 		requests: Mutex<Vec<ModelRequest>>,
+		cache_probes: Mutex<Vec<CapturedProbe>>,
+		last_diagnostic: Mutex<Option<(Uuid, aidash_domain::provider::cache::Diagnostic)>>,
 		writes: Mutex<Vec<(String, Run)>>,
 		inputs: Mutex<Vec<RunInput>>,
 	}
@@ -547,6 +560,8 @@ mod tests {
 				complete_called: AtomicBool::new(false),
 				infer_outcomes: Mutex::new(VecDeque::new()),
 				requests: Mutex::new(vec![]),
+				cache_probes: Mutex::new(vec![]),
+				last_diagnostic: Mutex::new(None),
 				writes: Mutex::new(vec![]),
 				inputs: Mutex::new(vec![]),
 			}))
@@ -747,6 +762,34 @@ mod tests {
 			Ok(())
 		}
 		async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
+			Ok(())
+		}
+		async fn previous_cache_request(
+			&self,
+			_: &Run,
+			_: Uuid,
+			_: UsagePurpose,
+			_: Option<aidash_domain::model_call::Purpose>,
+		) -> Result<aidash_domain::provider::cache::Previous> {
+			use aidash_domain::provider::cache::{Baseline, Previous};
+			Ok(match self.0.last_diagnostic.lock().unwrap().clone() {
+				None => Previous::First,
+				Some((attempt, diagnostic)) => Previous::Known(Box::new(Baseline {
+					attempt,
+					elapsed_ms: 10,
+					snapshot: diagnostic.snapshot,
+					input: Some(100),
+					output: Some(10),
+				})),
+			})
+		}
+		async fn record_cache_diagnostic(
+			&self,
+			_: &Run,
+			attempt: Uuid,
+			diagnostic: &aidash_domain::provider::cache::Diagnostic,
+		) -> Result<()> {
+			*self.0.last_diagnostic.lock().unwrap() = Some((attempt, diagnostic.clone()));
 			Ok(())
 		}
 		async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
@@ -1001,8 +1044,32 @@ mod tests {
 			&self,
 			_outside: &mut aidash_application::OutsideTx,
 			request: ModelRequest,
-			_: &dyn InferenceProgressSink,
+			progress: &dyn InferenceProgressSink,
 		) -> Result<ModelResponse> {
+			if let Some(probe) = progress.cache_probe() {
+				use aidash_domain::provider::cache::{Diagnostic, Evidence, Previous, Snapshot};
+				let previous_isolated = match &probe.previous {
+					Previous::Known(baseline) => Some(baseline.snapshot.isolated_reading),
+					Previous::First | Previous::Gap => None,
+				};
+				self.0.cache_probes.lock().unwrap().push(CapturedProbe {
+					isolated_reading: probe.isolated_reading,
+					strict: probe.strict,
+					fixed_instruction_bytes: probe.fixed_instruction_bytes,
+					previous_isolated,
+				});
+				probe.offer(Diagnostic {
+					snapshot: Snapshot {
+						key_version: probe.scope.key_version,
+						isolated_reading: probe.isolated_reading,
+						compactions: probe.compactions,
+						generation: probe.generation,
+						fallback: probe.fallback,
+						..Default::default()
+					},
+					evidence: Evidence::default(),
+				});
+			}
 			self.0.requests.lock().unwrap().push(request);
 			if let Some(outcome) = self.0.infer_outcomes.lock().unwrap().pop_front() {
 				return outcome;
@@ -1148,12 +1215,22 @@ mod tests {
 		}
 		async fn source_retrieval_key(
 			&self,
-			_: &Run,
+			run: &Run,
 			_: &str,
-			_: ContextSourceFrame<'_>,
+			frame: ContextSourceFrame<'_>,
 		) -> Result<RetrievalKey> {
 			self.0.semantic_source_called.store(true, Ordering::SeqCst);
-			unreachable!("semantic retrieval must not run during independent reading")
+			if run.context.is_independent_reading() {
+				unreachable!("semantic retrieval must not run during independent reading");
+			}
+			Ok(RetrievalKey::new(
+				run.id,
+				&QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES),
+				vec![],
+				frame.budget,
+				"binding".into(),
+				self.retrieval_scope(run).await?,
+			))
 		}
 		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
 			Ok(16_000)
@@ -1749,5 +1826,208 @@ mod tests {
 			&run.context.independent_pages,
 			&wrong_page_media
 		));
+	}
+
+	#[tokio::test]
+	async fn pinned_cache_run_releases_independent_reading_with_typed_isolation_boundary() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			rollout::{Features, Pin},
+		};
+		let (tools, _, work_return, _) = default_tools();
+		work_return.push_output(json!({"status": "all_released"}));
+		let mut run = isolated_run(RunState::Thinking(ThinkingState::default()));
+		run.context.native_revision = ProjectionVersion::NativeV5;
+		run.context.cache_pin = Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			salt_version: 1,
+			task_state: true,
+		});
+		let backend = TestBackend::new(&run, tools);
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "wr-1".into(),
+					name: "work_return".into(),
+					arguments: json!({
+						"content": "Page 2 text",
+						"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
+					}),
+				}],
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(100),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "sh-1".into(),
+					name: "shell".into(),
+					arguments: json!({"command": "echo ok"}),
+				}],
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(120),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				text: "done".into(),
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(140),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+
+		let token = run.lease_owner.unwrap();
+		// Step 1: isolated first reading inference -> work_return tool call.
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(matches!(run.state, RunState::ToolCall(_)));
+		assert!(!run.context.independent_pages.is_empty());
+		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
+
+		// Step 2: work_return releases isolation and clears independent_pages,
+		// then the following advance finishes the tool phase into Thinking.
+		while matches!(run.state, RunState::ToolCall(_)) {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		}
+		assert!(run.context.independent_pages.is_empty());
+		assert!(matches!(run.state, RunState::Thinking(_)));
+
+		// Step 3: first post-release inference runs in full mode with strict probe.
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(matches!(run.state, RunState::ToolCall(_)));
+		assert!(backend.0.semantic_source_called.load(Ordering::SeqCst));
+
+		// Step 4: execute shell tool, return to Thinking, then run a second post-release inference.
+		while matches!(run.state, RunState::ToolCall(_)) {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		}
+		assert!(matches!(run.state, RunState::Thinking(_)));
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+
+		let probes = backend.0.cache_probes.lock().unwrap();
+		assert_eq!(probes.len(), 3);
+		assert_eq!(
+			(
+				probes[0].isolated_reading,
+				probes[0].strict,
+				probes[0].previous_isolated
+			),
+			(true, true, None)
+		);
+		assert_eq!(
+			(
+				probes[1].isolated_reading,
+				probes[1].strict,
+				probes[1].previous_isolated
+			),
+			(false, true, Some(true))
+		);
+		assert_eq!(
+			(
+				probes[2].isolated_reading,
+				probes[2].strict,
+				probes[2].previous_isolated
+			),
+			(false, true, Some(false))
+		);
+		let floor = probes[0].fixed_instruction_bytes;
+		assert!(floor > 0);
+		assert_eq!(probes[1].fixed_instruction_bytes, floor);
+		assert_eq!(probes[2].fixed_instruction_bytes, floor);
+
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 3);
+		assert_eq!(
+			requests[0]
+				.tools
+				.iter()
+				.map(|t| t.name.as_str())
+				.collect::<Vec<_>>(),
+			vec!["file_read", "work_return"]
+		);
+		assert!(requests[1].tools.iter().any(|t| t.name == "shell"));
+		assert_ne!(requests[0].instructions, requests[1].instructions);
+		assert_eq!(
+			&requests[0].instructions[..floor],
+			&requests[1].instructions[..floor]
+		);
+		assert_eq!(
+			&requests[1].instructions[..floor],
+			&requests[2].instructions[..floor]
+		);
+		assert_eq!(requests[1].instructions, requests[2].instructions);
+		assert_eq!(requests[1].tools, requests[2].tools);
 	}
 }

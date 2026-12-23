@@ -1,8 +1,14 @@
 //! Phase 1 receipts and publication share the worker's fenced transaction.
 use super::super::memory_documents::{Address, Audit, version};
 use super::*;
-use crate::apps::knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion};
+use crate::apps::{
+	drives::models::DriveVersionsRow,
+	execution::models::{HumanRequest, Invocation},
+	knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion},
+	workspaces::models::Message,
+};
 use crate::semantic::services::memory_models::Models;
+use aidash_domain::forbidden::ForbiddenReason;
 use aidash_domain::memory::{
 	documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner, ProvenanceRef},
 	dreaming::{Episode, Origin, Rationale, destination},
@@ -22,6 +28,58 @@ pub(crate) struct Source {
 	pub kind: String,
 	pub revision: i64,
 	pub failed: bool,
+	#[serde(default)]
+	pub canonical_source_key: Option<String>,
+	/// When the source itself took effect. It must not depend on the moment of
+	/// the description, because a job compares its source with a new one.
+	#[serde(default)]
+	pub effective_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// When a person answered. The request itself keeps only the time of the question.
+async fn answered_at(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	request: Uuid,
+) -> Result<Option<chrono::DateTime<Utc>>> {
+	let asked = HumanRequest::objects()
+		.filter(HumanRequest::field_tenant().eq(tenant))
+		.filter(HumanRequest::field_id().eq(request))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	let Some(asked) = asked else {
+		return Ok(None);
+	};
+	let answered = native::query_scalar(
+		&Query::select()
+			.column("created_at")
+			.from("events")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("thread_id").eq(Expr::value(asked.thread_id)))
+			.and_where(Expr::col("kind").eq("human.answered"))
+			.and_where(Expr::cust_with_values(
+				"data @> ?",
+				[Expr::value(json!({"id": request}))],
+			))
+			.order_by("sequence", Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(Some(answered.unwrap_or(asked.created_at)))
+}
+
+async fn message(tx: &mut native::Transaction, tenant: &str, id: Uuid) -> Result<Option<Message>> {
+	Ok(Message::objects()
+		.filter(Message::field_tenant().eq(tenant))
+		.filter(Message::field_id().eq(id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop())
 }
 
 pub(super) async fn describe(
@@ -37,12 +95,24 @@ pub(super) async fn describe(
 	let mut thread = bank.thread;
 	let mut private = false;
 	let mut public_drive = false;
+	let mut canonical_source_key: Option<String> = None;
+	let mut effective_at: Option<chrono::DateTime<Utc>> = None;
 	let (kind, key, revision) = match proof {
 		Some(Evidence::DriveFile { file }) => {
 			let (origin, entry) =
 				crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			producer = origin.run_id;
 			private = aidash_domain::drive::private_owner(&entry.path).is_some();
+			canonical_source_key = Some(format!("drive:{}:{}", file.drive_id, entry.path));
+			effective_at = DriveVersionsRow::objects()
+				.filter(DriveVersionsRow::field_tenant().eq(bank.tenant.as_str()))
+				.filter(DriveVersionsRow::field_drive_id().eq(file.drive_id))
+				.filter(DriveVersionsRow::field_version().eq(file.version))
+				.all_with_executor(&mut **access.tx.native_mut())
+				.await
+				.map_err(FrameworkError::from)?
+				.pop()
+				.map(|version| version.created_at);
 			let closed: bool = crate::database::lock_order::late::scalar_one(
 				&mut *access.tx,
 				crate::database::lock_order::LockResource::Drives,
@@ -59,32 +129,49 @@ pub(super) async fn describe(
 			("drive", file.entry_id, file.version)
 		}
 		Some(Evidence::Deliverable { id, .. }) => {
-			producer = native::query_scalar(
-				&Query::select()
-					.column("run_id")
-					.from("messages")
-					.and_where(Expr::col("id").eq(Expr::value(*id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *access.tx)
-			.await?;
+			let message = message(access.tx.native_mut(), &bank.tenant, *id)
+				.await?
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?;
+			producer = message.run_id;
+			effective_at = Some(message.created_at);
+			canonical_source_key = Some(format!("deliverable:{id}"));
 			("deliverable", *id, 1)
 		}
-		Some(Evidence::HumanResponse { id, .. }) => ("response", *id, 1),
-		Some(Evidence::Message { id, .. }) => ("message", *id, 1),
+		Some(Evidence::HumanResponse { id, .. }) => {
+			effective_at = answered_at(access.tx.native_mut(), &bank.tenant, *id).await?;
+			canonical_source_key = Some(format!("response:{id}"));
+			("response", *id, 1)
+		}
+		Some(Evidence::Message { id, .. }) => {
+			effective_at = message(access.tx.native_mut(), &bank.tenant, *id)
+				.await?
+				.map(|message| message.created_at);
+			canonical_source_key = Some(format!("message:{id}"));
+			("message", *id, 1)
+		}
 		Some(Evidence::ExternalCall { key, run_id, .. }) => {
 			private = true;
+			effective_at = Invocation::objects()
+				.filter(Invocation::field_tenant().eq(bank.tenant.as_str()))
+				.filter(Invocation::field_run_id().eq(*run_id))
+				.filter(Invocation::field_idempotency_key().eq(key.as_str()))
+				.all_with_executor(&mut **access.tx.native_mut())
+				.await
+				.map_err(FrameworkError::from)?
+				.pop()
+				.map(|call| call.created_at);
+			canonical_source_key = Some(format!("external:{run_id}:{key}"));
 			(
 				"external",
 				crate::semantic::native_memory::request_id(*run_id, key)?,
 				1,
 			)
 		}
-		None => (
-			"run",
-			run.ok_or_else(|| Error::Internal("memory episode has no Run".into()))?,
-			1,
-		),
+		None => {
+			let run_id = run.ok_or_else(|| Error::Internal("memory episode has no Run".into()))?;
+			canonical_source_key = Some(format!("run:{run_id}"));
+			("run", run_id, 1)
+		}
 		_ => return Err(Error::Internal("evidence is not a memory episode".into())),
 	};
 	let mut case = if kind == "drive" { key } else { thread };
@@ -111,6 +198,9 @@ pub(super) async fn describe(
 		}
 		if run.is_some() {
 			revision = record.revision.max(1);
+			if effective_at.is_none() {
+				effective_at = Some(record.updated_at);
+			}
 		}
 		failed = matches!(record.state, aidash_domain::run_state::RunState::Failed(_));
 		thread = record.thread_id;
@@ -251,6 +341,8 @@ pub(super) async fn describe(
 		kind: kind.into(),
 		revision,
 		failed,
+		canonical_source_key,
+		effective_at,
 	})
 }
 
@@ -270,8 +362,9 @@ impl Source {
 	) -> Result<bool> {
 		let key = self.id.to_string();
 		native::query(&Query::insert().into_table("memory_sources")
-            .columns(["id","tenant","source_kind","source_key","source_revision","scope_kind","status","do_not_relearn","fence_epoch","metadata"])
+            .columns(["id","tenant","source_kind","source_key","source_revision","scope_kind","status","do_not_relearn","fence_epoch","canonical_source_key","effective_at","metadata"])
             .from_subquery(Query::select().expr(Expr::value(self.id)).expr(Expr::value(&bank.tenant)).expr(Expr::value(&self.kind)).expr(Expr::value(key)).expr(Expr::value(self.revision)).expr(Expr::value(self.scope())).expr(Expr::value("pending")).expr(Expr::value(false)).expr(Expr::value(0i64))
+                .expr(Expr::value(self.canonical_source_key.clone())).expr(Expr::value(self.effective_at))
                 .expr(Expr::value(json!({"origin":self.origin,"third_party_restricted":self.origin.third_party_restricted,"source":proof,"thread_id":bank.thread}))).to_owned())
             .on_conflict(OnConflict::column("id").do_nothing().to_owned()).to_string(PostgresQueryBuilder)).execute(&mut **lease.tx()).await?;
 		Ok(self.open(lease).await?.is_some())
@@ -492,12 +585,16 @@ impl Source {
 				&episode.markdown(),
 			);
 			doc.metadata = episode
-				.metadata(
+				.metadata_with_identity(
 					&self.origin,
 					&self.kind,
 					&bank.home,
 					self.failed.then_some("failed"),
 					rationale,
+					Some(self.id),
+					Some(self.revision),
+					self.effective_at,
+					self.canonical_source_key.as_deref(),
 				)
 				.into();
 			doc.metadata.0["topic"] = json!(phase2::topic(&doc.metadata.0));
@@ -555,6 +652,7 @@ impl Source {
 		.await?;
 		if self.kind == "run" {
 			let written = native::query(
+				// orm-query-exception: the row count of the guarded UPDATE reports a Journal that moved on.
 				&Query::update()
 					.table("run_context_journals")
 					.value("extraction_outcome", episode.status())

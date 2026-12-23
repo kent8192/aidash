@@ -741,6 +741,7 @@ impl FileScopePort for Scope<'_> {
 	) -> Result<()> {
 		let access = &mut *self.access;
 		let updated = crate::database::native::query(
+			// orm-query-exception: the row count of the condition on `result` reports a lost claim.
 			&Query::update()
 				.table(Alias::new("core_requests"))
 				.value(Alias::new("result"), result.clone().into_value())
@@ -792,11 +793,13 @@ impl PatchClaims for RequestPatchClaims<'_> {
 			Expr::col("key").eq(Expr::value(key)),
 			Expr::col("digest").eq(Expr::value(digest)),
 		];
+		// orm-query-exception: the ORM updates by filter only on an `OrmExecutor`
 		let mut update = Query::update();
 		update
 			.table(Alias::new("core_requests"))
 			.value(Alias::new("result"), recorded.row().into_value())
 			.and_where(Expr::col("result").eq(unrecorded.row().into_value()));
+		// orm-query-exception: it reads back what the guarded UPDATE above did not change
 		let mut select = Query::select();
 		select
 			.column(Alias::new("result"))

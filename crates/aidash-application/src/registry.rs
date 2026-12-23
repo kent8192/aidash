@@ -6,9 +6,8 @@ use crate::{
 use aidash_domain::{
 	context::source::SourceDeclaration,
 	model::{CacheMode, ModelConfig},
-	projection::PromptCache,
 	registry::{
-		EntityRef, Entry, Search,
+		Entry, Search,
 		fields::{self, OnRegister},
 	},
 	tool::ToolConfig,
@@ -326,6 +325,26 @@ fn reject_external_service_bindings(entry: &Entry) -> Result<()> {
 	Ok(())
 }
 
+/// New Agents omit `prompt_cache` to cache or say `off` (ADR 0115). Replaying a
+/// registration that stored `explicit` stays idempotent.
+pub(crate) async fn reject_explicit_prompt_cache(
+	scope: &mut dyn DefinitionLookup,
+	entry: &Entry,
+) -> Result<()> {
+	if !entry.says_explicit_prompt_cache()
+		|| scope
+			.definition(&entry.id, &entry.version)
+			.await
+			.is_ok_and(|stored| stored.says_explicit_prompt_cache())
+	{
+		return Ok(());
+	}
+	Err(Error::Invalid(
+		"Agent prompt_cache \"explicit\" is no longer accepted: omit prompt_cache to use prompt caching, or set \"off\""
+			.into(),
+	))
+}
+
 pub async fn register_definition(
 	scope: &mut dyn DefinitionWriter,
 	validation: &DefinitionValidation,
@@ -342,6 +361,7 @@ pub async fn register_definition(
 	let mut entry = entry.clone();
 	selectors::pin(scope, &mut entry, node).await?;
 	apply_definition_defaults(scope, &mut entry).await;
+	reject_explicit_prompt_cache(scope, &entry).await?;
 	bindings::normalize_agent(
 		&mut bindings::catalog::LookupCatalog {
 			definitions: scope,
@@ -371,38 +391,22 @@ pub async fn register_definition(
 ///   (ADR 0115).
 /// - An OpenRouter Provider Credential model declares the wire API its family
 ///   was found at parity on, `responses` or `chat` (ADR 0251).
-/// - On models that accept cache breakpoints, Agents default to explicit caching.
+/// - Agents do not get `prompt_cache`: omitted means enabled, decided per Run
+///   (ADR 0115). An Agent stored with `explicit` keeps it on replay.
 pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
 	if !may_take_defaults(entry) {
 		return;
 	}
 	let stored = stored_config(scope, entry).await;
-	// An unknown or invalid model is reported by reference validation.
-	let model = match agent_model(entry) {
-		Some(reference) => scope
-			.definition(&reference.id, &reference.version)
-			.await
-			.ok(),
-		None => None,
-	};
-	write_defaults(entry, stored.as_ref(), model.as_ref());
+	write_defaults(entry, stored.as_ref());
 }
 
 /// [`apply_definition_defaults`] for a definition that is not stored under its
 /// own id yet, such as a Marketplace copy, which gets its id when it is staged.
-/// `model` is the Model that [`agent_model`] names.
-pub(crate) fn apply_new_definition_defaults(entry: &mut Entry, model: Option<&Entry>) {
+pub(crate) fn apply_new_definition_defaults(entry: &mut Entry) {
 	if may_take_defaults(entry) {
-		write_defaults(entry, None, model);
+		write_defaults(entry, None);
 	}
-}
-
-/// The Model an Agent names, which decides its derived defaults.
-pub(crate) fn agent_model(entry: &Entry) -> Option<EntityRef> {
-	if entry.kind != "agent" {
-		return None;
-	}
-	serde_json::from_value(entry.config.get("model")?.clone()).ok()
 }
 
 /// Give `copy` the values `stored` holds for every default that `declared`, the
@@ -470,9 +474,9 @@ fn may_take_defaults(entry: &Entry) -> bool {
 	}
 }
 
-fn write_defaults(entry: &mut Entry, stored: Option<&Value>, model: Option<&Entry>) {
+fn write_defaults(entry: &mut Entry, stored: Option<&Value>) {
 	match entry.kind.as_str() {
-		"agent" => write_agent_defaults(&mut entry.config, stored, model),
+		"agent" => write_agent_defaults(&mut entry.config, stored),
 		"model" => write_model_defaults(&mut entry.config, stored),
 		"source" | "memory" => pin_policies(
 			&mut entry.config[DECLARATION],
@@ -539,21 +543,18 @@ fn write_model_defaults(config: &mut Value, stored: Option<&Value>) {
 	write_derived(config, stored, "wire_api", wire_api);
 }
 
-fn write_agent_defaults(config: &mut Value, stored: Option<&Value>, model: Option<&Entry>) {
+fn write_agent_defaults(config: &mut Value, stored: Option<&Value>) {
 	if config.get("model").is_none() && stored.is_none_or(|stored| stored.get("model").is_some()) {
 		config["model"] = Value::Null;
 	}
 	pin_policies(config, stored, fields::AGENT_REGISTRATION);
-	let explicit = model
-		.filter(|model| model.kind == "model")
-		.and_then(|model| ModelConfig::from_stored(model.config.clone()).ok())
-		.is_some_and(|model| model.accepts_cache_breakpoints());
-	write_derived(
-		config,
-		stored,
-		"prompt_cache",
-		explicit.then(|| json!(PromptCache::Explicit)),
-	);
+	// Omission means enabled, so a new Agent stores nothing (ADR 0115). One
+	// stored before #2133 may say `explicit`, and a replay keeps it.
+	let kept = stored
+		.and_then(|stored| stored.get("prompt_cache"))
+		.filter(|stored| *stored == "explicit")
+		.cloned();
+	write_derived(config, stored, "prompt_cache", kept);
 }
 
 /// Write `derived` into a `field` that `config` omits. The stored definition

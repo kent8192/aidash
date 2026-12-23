@@ -702,23 +702,31 @@ impl SessionScope for Scope<'_> {
 
 /// The digest and result kept under `key` for this caller.
 async fn request(access: &mut Access, key: Uuid) -> NativeResult<Option<(String, Value)>> {
-	let column = |name: &str, value| {
-		reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(name)))
-			.eq(SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![value]))
-	};
 	crate::database::native::query_as(
 		&Query::select()
 			.columns(["digest", "result"].map(Alias::new))
 			.from(Alias::new("core_requests"))
-			.and_where(column(
-				"tenant",
-				Expr::value(access.identity.tenant.to_owned()).into(),
-			))
-			.and_where(column(
-				"principal",
-				Expr::value(access.identity.subject.to_owned()).into(),
-			))
-			.and_where(column("key", Expr::value(key).into()))
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(access.identity.tenant.to_owned()).into()],
+					),
+				),
+			)
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("principal"))).eq(
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(access.identity.subject.to_owned()).into()],
+					),
+				),
+			)
+			.and_where(
+				reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("key"))).eq(
+					SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(key).into()]),
+				),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["digest", "result"])

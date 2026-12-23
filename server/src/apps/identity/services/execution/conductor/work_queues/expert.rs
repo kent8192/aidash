@@ -1811,7 +1811,7 @@ mod tests {
 		target: &str,
 		req_id: &str,
 	) -> ItemExecution {
-		let mut exec = ItemExecution::new(item_id, 1, BTreeSet::new());
+		let mut exec = ItemExecution::new(item_id, BTreeSet::new());
 		exec.phase = ItemPhase::Running;
 		exec.participants.insert(
 			asker.to_owned(),
@@ -1955,7 +1955,7 @@ mod tests {
 		let expert_run = Uuid::new_v4();
 
 		// Item 1: answered and completed cleanly before expert finished.
-		let mut item_done = ItemExecution::new("page-1", 1, BTreeSet::new());
+		let mut item_done = ItemExecution::new("page-1", BTreeSet::new());
 		item_done.phase = ItemPhase::Completed;
 		item_done.push_event(
 			"ask",
@@ -1982,7 +1982,7 @@ mod tests {
 
 		// Item 3: unaffected sibling running independently on another worker.
 		let sibling_task = Uuid::new_v4();
-		let mut item_sibling = ItemExecution::new("page-3", 1, BTreeSet::new());
+		let mut item_sibling = ItemExecution::new("page-3", BTreeSet::new());
 		item_sibling.phase = ItemPhase::Running;
 		item_sibling.participants.insert(
 			"summarizer".into(),

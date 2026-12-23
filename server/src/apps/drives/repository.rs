@@ -190,6 +190,21 @@ pub(crate) async fn drive(
 	Ok((drive, grant))
 }
 
+/// Whether an entry is still in the newest version of its Drive.
+pub(crate) async fn is_live_entry(access: &mut Access, id: Uuid) -> Result<bool> {
+	use super::models::DriveEntriesRow;
+	use reinhardt::db::orm::Model;
+	let tenant = access.identity.tenant.clone();
+	Ok(DriveEntriesRow::objects()
+		.filter(DriveEntriesRow::field_tenant().eq(tenant))
+		.filter(DriveEntriesRow::field_id().eq(id))
+		.all_with_executor(access.tx.as_mut())
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.iter()
+		.any(|entry| entry.removed_in_version.is_none()))
+}
+
 pub(super) async fn by_node(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

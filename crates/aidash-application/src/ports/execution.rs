@@ -13,6 +13,7 @@ use aidash_domain::{
 	*,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -65,9 +66,9 @@ pub struct ExecutionAgent {
 	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
 	pub harness_contract: aidash_domain::harness_contract::HarnessContract,
-	/// Pinned through the Run's Binding snapshot; `off` when the definition
-	/// names none (ADR 0019).
-	pub prompt_cache: aidash_domain::projection::PromptCache,
+	/// As pinned through the Run's Binding snapshot; `None` means enabled
+	/// (ADR 0115).
+	pub prompt_cache: Option<aidash_domain::projection::PromptCache>,
 }
 /// One External service a Run's Scratch Space can use now (#738), as its
 /// starting instructions describe it.
@@ -342,6 +343,19 @@ pub trait ExecutionStore: Send + Sync {
 	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
+	/// Whether a Run waiting on a shared Outage may take its turn now.
+	async fn outage_turn(
+		&self,
+		_run: Uuid,
+		_outage_id: &str,
+		_now: DateTime<Utc>,
+	) -> Result<crate::ports::activation::OutageTurn> {
+		Ok(crate::ports::activation::OutageTurn::Now)
+	}
+	/// Release the worker lease without changing the Run or emitting an event.
+	async fn release_lease(&self, _run: Uuid, _token: Uuid) -> Result<()> {
+		Ok(())
+	}
 	/// Save a wait the Card Writer verifies first, in the same transaction
 	/// (ADR 0240 §6). A store without Conductor Requests saves it unchecked.
 	/// The store may adjust the Participant gate it saves (`pending_delivery`).
@@ -470,6 +484,16 @@ pub trait ExecutionStore: Send + Sync {
 			run,
 			token,
 			aidash_domain::run_state::RunEventKind::MemoryNotice,
+		)
+		.await
+	}
+	/// Persist updated `MemoryRecall` hydration digests and authorization
+	/// rewrite counter without ending the lease.
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryRecallPinned,
 		)
 		.await
 	}

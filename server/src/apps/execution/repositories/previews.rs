@@ -630,103 +630,96 @@ impl Gateway {
 				source_subject,
 				run_id,
 			} => {
-				let setup = async || {
-					let f = self.runtime.as_ref().ok_or(NativeError::Internal(
-						"the preview viewer has no runtime".into(),
-					))?;
-					let mut access = crate::apps::identity::services::peer::mapped_access(
-						f,
-						&receiver.node,
-						sender,
-						source_subject,
-					)
-					.await?;
-					access.set_node(receiver.node.clone());
-					Ok(Some(access))
-				};
-				Access::scoped_with_setup(outside, setup, async |access| {
-					let f = self.runtime.as_ref().ok_or(NativeError::Internal(
-						"the preview viewer has no runtime".into(),
-					))?;
-					if receiver.deployment != f.config.deployment
-						|| access.identity.tenant != tenant
-						|| access.identity.subject != subject
-						|| access.identity.credential_id != credential_id
-					{
-						return Err(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						));
-					}
-					let sender_node = aidash_domain::nodes::NodeAddress::parse(sender)?;
-					let registration =
-						crate::apps::identity::repositories::node_registrations::get_locked(
+				let f = self.runtime.as_ref().ok_or(NativeError::Internal(
+					"the preview viewer has no runtime".into(),
+				))?;
+				crate::apps::identity::services::peer::with_mapped_access_scoped(
+					outside,
+					f,
+					&receiver.node,
+					sender,
+					source_subject,
+					false,
+					async |access| {
+						if receiver.deployment != f.config.deployment
+							|| access.identity.tenant != tenant
+							|| access.identity.subject != subject
+							|| access.identity.credential_id != credential_id
+						{
+							return Err(NativeError::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						let sender_node = aidash_domain::nodes::NodeAddress::parse(sender)?;
+						let registration =
+							crate::apps::identity::repositories::node_registrations::get_locked(
+								&mut **access.tx,
+								tenant,
+								receiver.node.as_str(),
+								&sender_node,
+								true,
+							)
+							.await?
+							.ok_or(NativeError::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::NotVisible,
+							))?;
+						let expected_origin = if sender_node.deployment == f.config.deployment {
+							f.config.dashboard_origin.as_str()
+						} else {
+							registration.dashboard_origin.as_deref().ok_or(
+								NativeError::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::NotGranted,
+								),
+							)?
+						};
+						if !registration.enabled
+							|| aidash_domain::preview::origin(expected_origin)?
+								!= aidash_domain::preview::origin(origin)?
+						{
+							return Err(NativeError::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::AuthorityChanged,
+							));
+						}
+						let record = peer_run_admission(access, *run_id, sender).await?;
+						let description: aidash_domain::federation::execution::Description =
+							serde_json::from_value(record.description)?;
+						if record.node != receiver.node.as_str()
+							|| record.tenant != tenant
+							|| record.credential_id != credential_id
+							|| description.source_subject != *source_subject
+							|| description.source_node != *sender
+							|| description.target_node != receiver.to_string()
+							|| description.expires_at <= Utc::now()
+						{
+							return Err(NativeError::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						let persisted = crate::apps::execution::models::Run::read_in(
 							&mut **access.tx,
-							tenant,
-							receiver.node.as_str(),
-							&sender_node,
-							true,
+							*run_id,
+							None,
 						)
 						.await?
 						.ok_or(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::NotVisible,
+							aidash_domain::ForbiddenReason::NotGranted,
 						))?;
-					let expected_origin = if sender_node.deployment == f.config.deployment {
-						f.config.dashboard_origin.as_str()
-					} else {
-						registration.dashboard_origin.as_deref().ok_or(
-							NativeError::ForbiddenBecause(
-								aidash_domain::ForbiddenReason::NotGranted,
-							),
-						)?
-					};
-					if !registration.enabled
-						|| aidash_domain::preview::origin(expected_origin)?
-							!= aidash_domain::preview::origin(origin)?
-					{
-						return Err(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::AuthorityChanged,
-						));
-					}
-					let record = peer_run_admission(access, *run_id, sender).await?;
-					let description: aidash_domain::federation::execution::Description =
-						serde_json::from_value(record.description)?;
-					if record.node != receiver.node.as_str()
-						|| record.tenant != tenant
-						|| record.credential_id != credential_id
-						|| description.source_subject != *source_subject
-						|| description.source_node != *sender
-						|| description.target_node != receiver.to_string()
-						|| description.expires_at <= Utc::now()
-					{
-						return Err(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						));
-					}
-					let persisted = crate::apps::execution::models::Run::read_in(
-						&mut **access.tx,
-						*run_id,
-						None,
-					)
-					.await?
-					.ok_or(NativeError::ForbiddenBecause(
-						aidash_domain::ForbiddenReason::NotGranted,
-					))?;
-					// A delegated Run is fenced by its immutable admission; H does not
-					// create a local execution grant for it. The File or Live Working Area
-					// read below still checks current mapped-subject policy on every view.
-					if persisted.node != receiver.node
-						|| persisted.home_node != *sender
-						|| persisted.task_id != record.task_id
-						|| persisted.thread_id != description.task.thread_id
-					{
-						return Err(NativeError::ForbiddenBecause(
-							aidash_domain::ForbiddenReason::WrongScope,
-						));
-					}
-					work(access).await
-				})
+						// A delegated Run is fenced by its immutable admission; H does not
+						// create a local execution grant for it. The File or Live Working Area
+						// read below still checks current mapped-subject policy on every view.
+						if persisted.node != receiver.node
+							|| persisted.home_node != *sender
+							|| persisted.task_id != record.task_id
+							|| persisted.thread_id != description.task.thread_id
+						{
+							return Err(NativeError::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::WrongScope,
+							));
+						}
+						work(access).await
+					},
+				)
 				.await
-				.map(|value| value.expect("viewer access always opens"))
 			}
 		}
 	}

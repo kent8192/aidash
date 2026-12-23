@@ -1080,15 +1080,15 @@ async fn local_no_lease_fast_path_for_snapshot_refusal(#[future] database: Datab
 		mut access,
 		mut saved,
 		..
-	} = judge_pair(&database, Some("Produce missing.txt")).await;
-	let queue = saved.runtime.queues.get_mut("pages").unwrap();
-	queue.update_progress("p1", |prog| {
-		prog.evidence_requirements
-			.push(aidash_domain::topology::EvidenceRequirement::File {
-				path: "missing.txt".into(),
-				participant: None,
-			});
-	});
+	} = judge_pair_requiring(
+		&database,
+		Some("Produce missing.txt"),
+		vec![aidash_domain::topology::EvidenceRequirement::File {
+			path: "missing.txt".into(),
+			participant: None,
+		}],
+	)
+	.await;
 	persist_state_in_tx(&mut **access.tx, card, &mut saved)
 		.await
 		.unwrap();
@@ -1202,7 +1202,7 @@ async fn paid_failed_at_after_give_up_is_retained_and_routed_to_intervention(
 					Expr::value(receipt_key.clone()),
 					Expr::value(receipt_identity),
 					Expr::value("crash_or_contention_recovery"),
-					Expr::value(candidate.exec.revision),
+					Expr::value(candidate.revision()),
 					Expr::value(candidate.exec.phase.as_str()),
 					Expr::value(0_i32),
 					Expr::value(candidate.goal.clone()),
@@ -1945,6 +1945,7 @@ async fn seed_sibling_card_ready_for_judgment(
 						("reviewer".into(), binding.clone()),
 						("collector".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				},
 			)),
 			"topo-1".into(),
@@ -3269,4 +3270,267 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	);
 	assert!(state_b.runtime.queues["pages"].state.items["p1"].judgment_hold);
 	verify_tx.rollback().await.unwrap();
+}
+
+/// The Layer of `p1`'s only participant, holding the file the item requires.
+struct ReaderLayer {
+	fed: Federation,
+	candidate: JudgeCandidate,
+	id: Uuid,
+	_blobs: tempfile::TempDir,
+}
+
+impl ReaderLayer {
+	/// `p1` of this team owes the reader's `out.txt`.
+	async fn team(database: &DatabaseFixture) -> JudgePair {
+		judge_pair_requiring(
+			database,
+			Some("Verify output."),
+			vec![aidash_domain::topology::EvidenceRequirement::File {
+				path: "/work/out.txt".into(),
+				participant: None,
+			}],
+		)
+		.await
+	}
+
+	/// Bind a reader to `p1` and store the `out.txt` it owes as what its
+	/// Layer keeps. The candidate holds a lease.
+	async fn bind(
+		fed: &Federation,
+		scope: &TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		first: Uuid,
+		saved: &mut Saved,
+	) -> Self {
+		use crate::apps::execution::repositories::task_pods::version_fixtures as fixtures;
+
+		let candidate = bind_live_reader_participant(fed, scope, card, creator, first, saved).await;
+		let blobs = tempfile::tempdir().unwrap();
+		let mut store = fed.store.clone();
+		store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		));
+		let space = store.thread(scope, card).await.unwrap().scratch_space_id;
+		let digests = fixtures::store_blobs(&store, "acme", [b"done".to_vec()]).await;
+		let files = BTreeMap::from([("out.txt".to_owned(), digests[0])]);
+		let base = fixtures::store_version(&store, "acme", space, files, true).await;
+		let source = candidate.exec.participants["reader"].source().unwrap();
+		let id = Uuid::new_v4();
+		let mut tx = store.control_pool.begin(scope).await.unwrap();
+		native::query(
+			&Query::insert()
+				.into_table(Alias::new("execution_task_layers"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"scratch_space_id",
+						"task_id",
+						"task_generation",
+						"base_version_id",
+						"storage_bytes",
+						"last_active_at",
+						"state",
+						"outcome",
+						"has_volume",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(id),
+					Expr::value("acme"),
+					Expr::value(space),
+					Expr::value(source.task),
+					Expr::value(1_i64),
+					Expr::value(base.id),
+					Expr::value(1_i64 << 30),
+					Expr::value(Utc::now()),
+					Expr::value("released"),
+					Expr::value("empty"),
+					Expr::value(false),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		Self {
+			fed: judge_test_federation(store),
+			candidate,
+			id,
+			_blobs: blobs,
+		}
+	}
+
+	/// Whether the Layer's ended Task still waits for its files to be saved.
+	async fn saving(&self, scope: &TenancyScope, saving: bool) {
+		let mut tx = self.fed.store.control_pool.begin(scope).await.unwrap();
+		native::query(
+			&Query::update()
+				.table(Alias::new("execution_task_layers"))
+				.value(Alias::new("fold_pending"), saving)
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
+}
+
+/// A paid verdict whose files are being saved when it is applied keeps its
+/// lease and its receipt, and applies unchanged once they are.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_paid_verdict_waits_for_the_files_it_rests_on(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		access,
+		mut saved,
+		..
+	} = ReaderLayer::team(&database).await;
+	access.finish(Ok(())).await.unwrap();
+	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
+	let candidate = &layer.candidate;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	let snapshot = rooted(async |outside| {
+		evidence::collect(outside, &layer.fed, &scope, candidate, false).await
+	})
+	.await
+	.unwrap();
+	assert!(snapshot.refusal().is_none(), "the required file is found");
+	let met = RecordedOutcome::Verdict(Judgment {
+		verdict: Verdict::Met,
+		reason: "Verified.".into(),
+	});
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	candidate.fence(&mut *tx, Dispatch::Started).await.unwrap();
+	record_outcome_in_tx(&mut *tx, candidate, &snapshot, &met)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	layer.saving(&scope, true).await;
+	// A restarted server defers it too.
+	for fed in [
+		layer.fed.clone(),
+		judge_test_federation(layer.fed.store.clone()),
+	] {
+		rooted(async |outside| {
+			crate::apps::execution::repositories::settle::drain_all(outside, &fed, &scope, card)
+				.await
+		})
+		.await;
+		let waiting = only_request(&fed.store, &scope, candidate.item_task_id)
+			.await
+			.unwrap();
+		assert!(waiting.is_paid && !waiting.applied && !waiting.failed);
+		let exec = first_execution(&fed.store, &scope, card).await;
+		assert_eq!(exec.phase, ItemPhase::ReadyToJudge);
+		assert!(exec.judge_until.is_some(), "the paid lease is kept");
+		assert_eq!(exec.judge_generation, candidate.exec.judge_generation);
+	}
+
+	layer.saving(&scope, false).await;
+	rooted(async |outside| {
+		crate::apps::execution::repositories::settle::drain_all(outside, &layer.fed, &scope, card)
+			.await
+	})
+	.await;
+	let used = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(used.is_paid && used.applied && !used.failed);
+	let exec = first_execution(&fed.store, &scope, card).await;
+	assert!(exec.judge_until.is_none());
+	assert_ne!(
+		exec.phase,
+		ItemPhase::ReadyToJudge,
+		"the verdict took effect"
+	);
+}
+
+/// An item whose files are being saved is judged by a later evaluation: it is
+/// neither held nor failed, nothing is paid, and its sibling proceeds.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_item_is_judged_once_its_files_are_saved(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		first,
+		mut access,
+		mut saved,
+		..
+	} = ReaderLayer::team(&database).await;
+	seed_creator_stint(&mut access, creator).await;
+	access.finish(Ok(())).await.unwrap();
+	let layer = ReaderLayer::bind(&fed, &scope, card, creator, first, &mut saved).await;
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	rooted(async |outside| {
+		release_unpaid_judge_lease(outside, &layer.fed, &scope, &layer.candidate, true, true).await
+	})
+	.await;
+	let stub = Arc::new(Stub(AtomicUsize::new(0)));
+	let evaluate = async || {
+		rooted(async |outside| {
+			drive_settlement_with_provider(outside, &layer.fed, &scope, card, false, None, &|_| {
+				Ok(stub.clone())
+			})
+			.await
+		})
+		.await
+		.unwrap();
+	};
+	let read = async || {
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		let state = super::super::super::super::journal::read(&mut *tx, card)
+			.await
+			.unwrap()
+			.unwrap();
+		tx.rollback().await.unwrap();
+		state
+	};
+
+	layer.saving(&scope, true).await;
+	evaluate().await;
+	assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+	assert!(only_request(&fed.store, &scope, first).await.is_none());
+	let state = read().await;
+	let executions = &state.runtime.queues["pages"].executions;
+	assert_eq!(executions["p1"].phase, ItemPhase::ReadyToJudge);
+	assert!(executions["p1"].judge_until.is_none());
+	assert_eq!(
+		state
+			.state
+			.current_attempt("pages", "p1")
+			.unwrap()
+			.judge_failures,
+		0
+	);
+	assert_ne!(
+		executions["p2"].phase,
+		ItemPhase::ReadyToJudge,
+		"the sibling is judged in the same evaluation"
+	);
+
+	layer.saving(&scope, false).await;
+	evaluate().await;
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
+	let used = only_request(&fed.store, &scope, first).await.unwrap();
+	assert!(used.is_paid && used.applied && !used.failed);
+	evaluate().await;
+	assert_eq!(stub.0.load(Ordering::SeqCst), 1, "judged once");
 }

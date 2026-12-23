@@ -385,69 +385,42 @@ impl TenantAccess {
 				"Provider Credential requires a local Tenant and Run or maintenance purpose".into(),
 			));
 		}
-		let found = std::sync::Mutex::new(None);
-		let slot = &found;
-		self.repository
-			.with_scope(
-				outside,
-				&context.tenant,
-				Box::new(move |scope, _within| {
-					Box::pin(async move {
-						let active = active_in(scope, context, provider).await?;
-						*slot.lock().expect("active credential slot") = Some(active);
-						Ok(())
-					})
-				}),
-			)
+		let id = if context.run.is_some() && !context.is_decision() {
+			context.provider_credential_id.ok_or_else(|| {
+				Error::Invalid("Provider Credential access has no resolved ID".into())
+			})?
+		} else {
+			outside
+				.exclusive(async || self.repository.bindings(&context.tenant).await)
+				.await?
+				.into_iter()
+				.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
+				.and_then(|binding| binding.provider_credential_id)
+				.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
+		};
+		if context.maintenance.is_some()
+			&& context
+				.provider_credential_id
+				.is_some_and(|pinned| pinned != id)
+		{
+			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
+		}
+		let row = outside
+			.exclusive(async || self.repository.get(&context.tenant, id).await)
 			.await?;
-		found
-			.into_inner()
-			.expect("active credential slot")
-			.ok_or_else(|| Error::Internal("the active credential was lost".into()))
+		if row.tenant != context.tenant
+			|| row.provider != provider
+			|| row.base_url != provider.base_url()
+		{
+			return Err(Error::Invalid(
+				"Provider Credential does not match the admitted Tenant and provider".into(),
+			));
+		}
+		// Reload the current pin on every call: rotation takes effect immediately;
+		// a later binding change cannot alter the ID admitted for this Run.
+		let version = row.require_active()?.to_owned();
+		Ok((row, version))
 	}
-}
-/// The credential `context` may use, selected in one scope of its Tenant.
-async fn active_in(
-	scope: &mut dyn crate::provider_credentials::Scope,
-	context: &Context,
-	provider: aidash_domain::provider_credentials::Provider,
-) -> Result<(
-	aidash_domain::provider_credentials::ProviderCredential,
-	String,
-)> {
-	let id = if context.run.is_some() && !context.is_decision() {
-		context
-			.provider_credential_id
-			.ok_or_else(|| Error::Invalid("Provider Credential access has no resolved ID".into()))?
-	} else {
-		scope
-			.bindings()
-			.await?
-			.into_iter()
-			.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
-			.and_then(|binding| binding.provider_credential_id)
-			.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
-	};
-	if context.maintenance.is_some()
-		&& context
-			.provider_credential_id
-			.is_some_and(|pinned| pinned != id)
-	{
-		return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
-	}
-	let row = scope.get(id).await?;
-	if row.tenant != context.tenant
-		|| row.provider != provider
-		|| row.base_url != provider.base_url()
-	{
-		return Err(Error::Invalid(
-			"Provider Credential does not match the admitted Tenant and provider".into(),
-		));
-	}
-	// Reload the current pin on every call: rotation takes effect immediately;
-	// a later binding change cannot alter the ID admitted for this Run.
-	let version = row.require_active()?.to_owned();
-	Ok((row, version))
 }
 #[async_trait]
 impl ProviderAccess for TenantAccess {

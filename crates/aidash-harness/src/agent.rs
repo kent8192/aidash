@@ -22,7 +22,7 @@ use aidash_domain::{
 	lost_call::{NothingCommitted, UnknownOutcome},
 	media::ModelMedia,
 	model::ModelConfig,
-	projection::PromptCache,
+	provider::cache::{CacheDecision, CacheResolution},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
 	registry::bindings::{AgentBindings, BindingSnapshot},
@@ -188,6 +188,31 @@ mod context_sources;
 mod handover;
 use boundary::{CallError, Outcome, Phase};
 use context_sources::{collect_data_phase, read_planned_source};
+
+/// Release the authority transaction and pause visibility checks for provider
+/// I/O, then pass the provider's shared gate. Nothing about the call is recorded
+/// yet, so an open Outage leaves no trace of a call it stopped (#1707). A
+/// refusal takes both back up, so the caller goes on as before the call.
+async fn enter_provider_gate(
+	outside: &mut aidash_application::OutsideTx,
+	guard: Option<&dyn ExecutionAuthority>,
+	visibility: &mut dyn ExecutionVisibility,
+	provider: &dyn aidash_application::ports::ModelProvider,
+	retry: &mut aidash_application::model_calls::PlanRetry,
+) -> Result<()> {
+	if let Some(guard) = guard {
+		guard.release().await?;
+	}
+	visibility.suspend().await?;
+	if let Err(error) = provider.admit(outside, retry).await {
+		visibility.resume().await?;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		return Err(error);
+	}
+	Ok(())
+}
 
 pub struct Executor<'a> {
 	environment: &'a dyn ExecutionEnvironment,
@@ -1324,7 +1349,7 @@ impl<'a> Executor<'a> {
 		mut plan: aidash_application::context::SummaryPlan,
 		tools: &Tools,
 		retry_key: Option<&str>,
-		cache_breakpoints: bool,
+		prompt_cache: CacheResolution,
 	) -> Result<()> {
 		use aidash_application::context::{
 			record_stage, record_tokens, summary_candidate, summary_continuation, summary_request,
@@ -1399,7 +1424,7 @@ impl<'a> Executor<'a> {
 		let request = if let Some((mut request, rendered)) = continuation {
 			rendered_dependencies = Some(rendered);
 			request.routing_run = Some(run.id);
-			request.cache_breakpoints = cache_breakpoints;
+			request.cache_breakpoints = prompt_cache == CacheResolution::Markers;
 
 			request
 		} else {
@@ -1490,6 +1515,17 @@ impl<'a> Executor<'a> {
 			.before_bytes
 			.saturating_sub(fitting.budget.window)
 			.div_ceil(4) as u64;
+		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+		// Pass the shared gate before the attempt exists, so an open Outage
+		// neither spends the summary allowance nor leaves an attempt (#1707).
+		if let Some(guard) = guard {
+			guard.release().await?;
+		}
+		let admitted = provider.admit(outside, &mut plan_retry).await;
+		if let Some(guard) = guard {
+			guard.resume().await?;
+		}
+		admitted?;
 		match store
 			.begin_compaction(run, token, &attempt, allowance)
 			.await
@@ -1540,7 +1576,6 @@ impl<'a> Executor<'a> {
 			}
 			Err(error) => return unauthorized(run, error).await,
 		}
-		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
 		let mut dispatch_id = attempt.id;
 		let result = loop {
@@ -1643,6 +1678,10 @@ impl<'a> Executor<'a> {
 				request.cache_scope.clone().or(summary_cache_scope),
 				UsagePurpose::Summary,
 				Some(aidash_domain::model_call::Purpose::CompactionSummary),
+				CacheDecision {
+					resolution: prompt_cache,
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			if let Some(probe) = &mut probe {
@@ -1651,6 +1690,7 @@ impl<'a> Executor<'a> {
 					// The selected projection can already include folds that have
 					// not been adopted by the Run. A retry by itself changes none.
 					probe.compactions = plan.pruned.prefix_rewrites();
+					probe.authorization_rewrites = plan.pruned.authorization_rewrites;
 					probe.generation = u64::from(plan.pruned.exposure.head_generation);
 					probe.fallback = plan.pruned.exposure.fallback;
 					// The continuation repeats the main request's Run attachments.
@@ -1763,12 +1803,20 @@ impl<'a> Executor<'a> {
 			}
 			resumed?;
 			recorded?;
+			let again = plan_retry.take();
+			let admitted = match again {
+				Some(_) => provider.admit(outside, &mut plan_retry).await,
+				None => Ok(()),
+			};
 			if let Some(guard) = guard {
 				guard.resume().await?;
 			}
-			let Some(again) = plan_retry.take() else {
+			let Some(again) = again else {
 				break result.map_err(Error::settled);
 			};
+			if let Err(error) = admitted {
+				break Err(error);
+			}
 			// Only the Usage Record and reservation change. The logical
 			// Summary Stage, Stint and source range still belong to attempt.id.
 			dispatch_id = Uuid::new_v4();
@@ -1844,7 +1892,7 @@ impl<'a> Executor<'a> {
 							plan,
 							tools,
 							Some(&retry_key),
-							cache_breakpoints,
+							prompt_cache,
 						))
 						.await;
 					}
@@ -2270,10 +2318,9 @@ impl<'a> Executor<'a> {
 					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
 					.await?;
 				let model_cfg = run_model_config(run,model_entry.config)?;
-				// Registration enforces the same pairing; never drop an opt-in
-				// silently or send breakpoints to another route (ADR 0019).
-				model_cfg.require_prompt_cache(agent.prompt_cache)?;
-				let explicit_cache = agent.prompt_cache == PromptCache::Explicit;
+				// The person may have chosen the model, so caching is decided here
+				// and each attempt's Cache Diagnostic records it (ADR 0115).
+				let prompt_cache = model_cfg.resolve_prompt_cache(agent.prompt_cache);
 				let input_format = aidash_domain::provider::InputFormat::for_model(&model_cfg);
 				let window =model_cfg.context_window;
 				let mut policy = context::policy::Effective::of(agent.context_policy.as_ref());
@@ -2612,19 +2659,62 @@ impl<'a> Executor<'a> {
 				}
 				let mut context = run.context.clone();
 				if !isolated {
+					let mut recall_updated = false;
+					let mut recall_rewrote = false;
 					for entry in &mut context.history {
 						if let context::ContextEvent::MemoryRecall {
 							sources,
-							documents, content, ..
-						} = &mut entry.event {
-							*content = Some(if !documents.is_empty() {
+							documents,
+							content,
+							..
+						} = &mut entry.event
+						{
+							let hydrated = if !documents.is_empty() {
 								self.environment.hydrate_start_l0(run, documents).await?
 							} else if sources.is_empty() {
 								json!({"status":"empty"})
 							} else {
 								self.environment.hydrate_start_memory(run, sources).await?
-							});
+							};
+							let hydrated =
+								aidash_application::memory::canonical_start_recall(hydrated);
+							let digest = aidash_domain::registry::rules::digest(&hydrated);
+							let previous_digest = context
+								.memory_recall_digests
+								.get(&entry.seq)
+								.cloned()
+								.or_else(|| {
+									content.as_ref().map(|prev| {
+										aidash_domain::registry::rules::digest(
+											&aidash_application::memory::canonical_start_recall(
+												prev.clone(),
+											),
+										)
+									})
+								});
+							// A sent recall without a digest is from before digests
+							// were kept: its old bytes are unknown.
+							let rewrote = match previous_digest {
+								Some(previous) => previous != digest,
+								None => entry.seq <= context.journal.inferred_through,
+							};
+							recall_rewrote |= rewrote;
+							if context.memory_recall_digests.get(&entry.seq) != Some(&digest) {
+								context.memory_recall_digests.insert(entry.seq, digest);
+								recall_updated = true;
+							}
+							*content = Some(hydrated);
 						}
+					}
+					if recall_rewrote {
+						context.record_authorization_rewrite();
+					}
+					if recall_updated || recall_rewrote {
+						run.context
+							.memory_recall_digests
+							.clone_from(&context.memory_recall_digests);
+						run.context.authorization_rewrites = context.authorization_rewrites;
+						store.checkpoint_memory_recall(run, token).await?;
 					}
 				}
 				capture_declared_coverage(&mut context, &tools, false);
@@ -3010,11 +3100,25 @@ impl<'a> Executor<'a> {
 				let _ = {
 					// Stable fields use a Run-stable quota so every step renders the
 					// same Stable Prefix bytes for the same task. It never exceeds
-					// half the headroom left beside the fixed content, run messages
-					// and volatile fields (the rest absorbs JSON string escaping and
-					// history), so oversized fixed content truncates the snapshot.
-					let stable = available
-							.saturating_sub(message_size);
+					// half the headroom left beside the fixed content (and, on legacy
+					// Runs, run messages and volatile fields); the rest absorbs JSON
+					// string escaping and history, so oversized fixed content
+					// truncates the snapshot.
+					let stable = if cache_features.rendering {
+						// Exclude per-step volatile inputs (run_messages, url_intents,
+						// current_services, harness_requirements) so later steps never
+						// shrink an attachment already sent (ADR 0203).
+						let mut stable_fixed = fixed_sources.clone();
+						stable_fixed.remove("current_services");
+						let stable_context = if stable_fixed.is_empty() {
+							Value::Null
+						} else {
+							Value::Object(stable_fixed)
+						};
+						budget.remaining(&Context::default(), &stable_context)
+					} else {
+						available.saturating_sub(message_size)
+					};
 					let headroom = stable.saturating_sub(stable / 4) / 2;
 					context::bound_native_snapshot(
 						&mut pinned,
@@ -3266,7 +3370,7 @@ impl<'a> Executor<'a> {
 								})
                                 .ok_or_else(|| { Error::Conflict("human Journal event is missing".into())
 								})?;
-						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache,)).await {
+						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, prompt_cache,)).await {
                             Err(Error::Context(context::recovery::Failure::SummaryInvalid))
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
@@ -3323,7 +3427,7 @@ impl<'a> Executor<'a> {
 				// Catch-up and media-deferral steps narrow or clear the tools,
 				// which precede the cached prefix, so a cache write there would
 				// never be read; they carry no breakpoints (ADR 0019).
-				request.cache_breakpoints = explicit_cache
+				request.cache_breakpoints = prompt_cache == CacheResolution::Markers
 					&& (fixed_tools
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
 				request.routing_run = Some(run.id);
@@ -3380,6 +3484,15 @@ impl<'a> Executor<'a> {
 					} else {
 						None
 					};
+					// Race only inference, not replay-unsafe tools or durable transitions.
+					// Release the authority transaction and pause visibility checks during inference.
+					// Recheck the Visibility Epoch and authority before accepting output.
+					if let Err(error) = enter_provider_gate(outside, guard, visibility, model.as_ref(), &mut plan_retry).await {
+						if let Some(reservation) = reservation {
+							reservation.abort().await?;
+						}
+						return Err(error);
+					}
 					let dispatched = store
 						.record_usage_dispatch(
 							run,
@@ -3400,22 +3513,16 @@ impl<'a> Executor<'a> {
 							},
 						)
 						.await;
-					if let Err(error) = dispatched {
+					// Recording the attempt locks the Run row, which the authority scope
+					// can hold until it is released.
+					let started = match dispatched {
+						Ok(()) => store.start_inference(run, token, attempt).await,
+						Err(error) => Err(error),
+					};
+					if let Err(error) = started {
 						if let Some(reservation) = reservation {
 							reservation.abort().await?;
 						}
-						return Err(error);
-					}
-					// Race only inference, not replay-unsafe tools or durable transitions.
-					// Release the authority transaction and pause visibility checks during inference.
-					// Recheck the Visibility Epoch and authority before accepting output.
-					if let Some(guard) = guard {
-						guard.release().await?;
-					}
-					visibility.suspend().await?;
-					// Recording the attempt locks the Run row, which the authority scope
-					// can hold until it is released.
-					if let Err(error) = store.start_inference(run, token, attempt).await {
 						visibility.resume().await?;
 						return Err(error);
 					}
@@ -3428,7 +3535,8 @@ impl<'a> Executor<'a> {
 						.unwrap_or_default();
 					let mut progress = progress::ProgressBuffer::withholding_text(started, false)
 						.with_spool_capture(capture, self.environment.worker_spool(), capture_tenant);
-					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
+					let decision = CacheDecision { resolution: prompt_cache, breakpoints: request.cache_breakpoints };
+					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None, decision).await;
 					if let Some(probe) = &mut progress.cache {
 						probe.fixed_instruction_bytes = floor;
 						probe.index = index.clone();
@@ -3436,12 +3544,14 @@ impl<'a> Executor<'a> {
 							.filter(|(slot,_)| slot.ends_with("skills"))
 							.map(|(_,text)| text.clone()).collect();
 						probe.compactions = context.prefix_rewrites();
+						probe.authorization_rewrites = context.authorization_rewrites;
 						probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
 						probe.rebuild = compatibility_rebuild
 							|| cache::skill_rendering_changed(&probe.previous, &run.context);
+						probe.isolated_reading = isolated;
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
@@ -3625,7 +3735,14 @@ impl<'a> Executor<'a> {
 								Inference::Response(response) => reservation.settle(outside, response).await?,
 								Inference::Interrupted(_, cause) => match cause.terminal_usage() {
 									Some(response) => reservation.settle(outside, response).await?,
-									None if cause.provider_dispatch_blocked() || matches!(cause, Error::ContextOverflow) => {
+									None if cause.provider_dispatch_blocked()
+										|| matches!(cause, Error::ContextOverflow)
+										|| (plan_retry.deadline().is_some()
+											&& matches!(
+												cause,
+												Error::ProviderRejected { status: 401, .. }
+											)) =>
+									{
 										reservation.abort().await?
 									}
 									None => {}
@@ -4028,7 +4145,7 @@ impl<'a> Executor<'a> {
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
 					} else if let Some(result) = &pending.wait_result
-						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_shell())
+						&& OperationHeader::deserialize(result).is_ok_and(|header| header.settled_command())
 						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
 					{
 						context.push(ContextEvent::tool(call.clone(), result.clone()));
@@ -4222,15 +4339,18 @@ impl<'a> Executor<'a> {
 					}
 					context.run_message_summary = summary;
 					context.run_message_summary_seq = run.state.tool()?.run_message_summary_end_seq;
-					let summarized_ids = required_reads
-						.iter()
-						.copied()
-						.collect::<std::collections::BTreeSet<_>>();
-					let summarized = |event: &ContextEvent| {
-						declared_message_read_range(&tools, event)
-							.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
-					};
-					{
+					// ADR 0203: pinned Native prefix rendering keeps history append-only
+					// outside compaction; trailing message_order already supersedes older
+					// thread_read results through run_message_summary_seq.
+					if !context.cache_features().rendering {
+						let summarized_ids = required_reads
+							.iter()
+							.copied()
+							.collect::<std::collections::BTreeSet<_>>();
+						let summarized = |event: &ContextEvent| {
+							declared_message_read_range(&tools, event)
+								.is_some_and(|(id, _, _, _)| summarized_ids.contains(&id))
+						};
 						// A Model Turn keeps every call it ran (ADR 0015).
 						let mut offloaded = false;
 						for entry in &mut context.history {
@@ -5214,6 +5334,7 @@ impl<'a> Executor<'a> {
 					// selections' formats from their cached history references so a
 					// shared route is still found without reloading them (ADR 0246).
 					let mut adjusted_prior = None;
+					let mut combined_formats: Option<Vec<String>> = None;
 					{
 						let tool_state = run.state.tool()?;
 						let mut batch: Vec<aidash_domain::media::ModelMedia> = tool_state
@@ -5247,7 +5368,7 @@ impl<'a> Executor<'a> {
 							{
 								let switched = adjusted.pop();
 								if adjusted[..] != batch[..batch.len() - 1] {
-									adjusted_prior = Some(adjusted);
+									adjusted_prior = Some(adjusted.clone());
 								}
 								if let Some(switched) = switched
 									&& switched != selected_item
@@ -5259,7 +5380,26 @@ impl<'a> Executor<'a> {
 										Box::pin(guard.model_media(outside, MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
 										unfinished_key
 									);
+									if let Some(last) = formats.last_mut() {
+										*last = new_parts
+											.iter()
+											.rev()
+											.find_map(aidash_domain::provider::ContentPart::route_format)
+											.map(str::to_owned);
+									}
 								}
+								for (item, fmt) in adjusted.iter().zip(formats.iter_mut()) {
+									if matches!(
+										item,
+										aidash_domain::media::ModelMedia::ThreadAttachment(att) if att.wav
+									) {
+										*fmt = Some("wav".to_owned());
+									}
+								}
+							}
+							let all_formats: Vec<String> = formats.into_iter().flatten().collect();
+							if !all_formats.is_empty() {
+								combined_formats = Some(all_formats);
 							}
 						}
 					}
@@ -5270,6 +5410,14 @@ impl<'a> Executor<'a> {
 					)));
 					tool_step!(Phase::AfterEffect, *call, async {
 						validate_selected_media(new_parts, &model)?;
+						if let Some(formats) = combined_formats.as_deref()
+							&& !model.has_current_media_route(formats.iter().map(String::as_str))
+						{
+							return Err(Error::Invalid(format!(
+								"recipient model {} has no current media route for every selected format",
+								model.model_id
+							)));
+						}
 						if let Some(cap) = model.max_images_per_request {
 							let tool_state = run.state.tool()?;
 							let prior_is_image = |item: &aidash_domain::media::ModelMedia| {
@@ -5963,30 +6111,11 @@ impl<'a> Executor<'a> {
 						resume.into_state()
 					}
 					}
-					WaitingState::Outage { service,
-						started_at,
-						wake_at,
-						cadence,
-						cause,
-						asked, resume,
-					} => {
-						let mut slot = aidash_domain::run_state::RunSlot::from_run(run);
-						slot.state = RunState::Waiting(Box::new(WaitingState::Outage {
-							service,
-							started_at,
-							wake_at,
-							cadence,
-							cause,
-							asked,
-							resume,
-						}));
-						let transition = aidash_domain::run_state::machine::next(
-							slot,
-							aidash_domain::run_state::RunEvent::OutageWake,
-							chrono::Utc::now(),
-						)?;
-						transition.slot.apply_to_run(run);
-						run.state.clone()
+					waiting @ WaitingState::Outage { .. } => {
+						match crate::recovery::resume_outage_wait(store, run, token, waiting).await? {
+							crate::recovery::OutageResume::Resume(state) => state,
+							crate::recovery::OutageResume::StayParked => return Ok(()),
+						}
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()

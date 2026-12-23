@@ -95,6 +95,7 @@ fn initial(conducted: bool) -> CardTopology {
 		work_queues: vec![],
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],
+		cleared_queue_revisions: Default::default(),
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 		unconfirmed: false,
 		migrations: vec![],

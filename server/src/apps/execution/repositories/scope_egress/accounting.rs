@@ -10,7 +10,7 @@ use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
@@ -50,6 +50,13 @@ async fn gate(tx: &mut Transaction, charge: &budgets::Charge) -> Result<Gate> {
 }
 
 async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool> {
+	let open_budget_intervention = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("run_interventions"))
+		.and_where(Expr::col(("run_interventions", "run_id")).equals(("task_executions", "id")))
+		.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+		.and_where(Expr::col(("run_interventions", "kind")).eq("budget_hard_limit"))
+		.to_owned();
 	Ok(native::query_scalar::<Uuid>(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -57,9 +64,13 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
 			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(Expr::cust(
-				"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
-			))
+			.cond_where(
+				Condition::any()
+					.add(Expr::cust(
+						"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
+					))
+					.add(Expr::exists(open_budget_intervention)),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())

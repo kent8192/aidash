@@ -33,7 +33,7 @@ use evidence::{Observed, Revision};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-async fn finish<S: HomeScope, T>(scope: S, result: Result<T>) -> Result<T> {
+async fn finish<S: GrantScope, T>(scope: S, result: Result<T>) -> Result<T> {
 	match result {
 		Ok(value) => {
 			scope.finish(Ok(())).await?;

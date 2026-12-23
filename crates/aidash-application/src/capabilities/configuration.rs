@@ -43,6 +43,7 @@ pub async fn configure(
 	entry.binding_normalization = None;
 	entry.version = input.new_version;
 	entry.config = serde_json::to_value(config)?;
+	entry.omit_explicit_prompt_cache();
 	let snapshot = scope.bindings(&entry).await?;
 	let admitted = AgentConfig::from_snapshot(&snapshot)?;
 	validate_references(scope, &admitted).await?;

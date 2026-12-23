@@ -80,6 +80,8 @@ impl GenerationPublication for Publication {
 	}
 	async fn register(&mut self, entry: &Entry) -> Result<()> {
 		self.point("register").await?;
+		// Registration refuses it (ADR 0115).
+		assert!(!entry.says_explicit_prompt_cache());
 		self.effects
 			.push(format!("register:{}@{}", entry.id, entry.version));
 		Ok(())
@@ -151,6 +153,22 @@ async fn publication_assigns_only_pinned_permissions_and_exact_revision(
 			"approve",
 			"history"
 		]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_queued_request_from_an_explicit_template_still_publishes(
+	mut publication: Publication,
+	specification: Spec,
+	mut job: Request,
+) {
+	job.definition["config"]["prompt_cache"] = json!("explicit");
+	publish(&mut publication, &job, &specification)
+		.await
+		.unwrap();
+	assert_eq!(
+		publication.calls,
+		["replace", "authority", "register", "approve", "history"]
 	);
 }
 #[rstest]

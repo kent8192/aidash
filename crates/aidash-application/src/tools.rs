@@ -1433,7 +1433,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "journal_query",
 			contract: aidash_domain::tool::builtin_contract("journal_query")
 				.expect("declared builtin"),
-			description: "Run Python against this Run's Context Journal. journal() reads the latest export; variables persist until the session resets.",
+			description: "Run Python against this Run's Context Journal. journal() reads the latest export. Every call starts with no variables, so do the whole computation in one call.",
 			schema: json!({"type":"object","required":["code"],"properties":{"run_id":string,"code":{"type":"string","minLength":1},"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
 		},
 		Builtin {

@@ -51,6 +51,12 @@ pub(crate) async fn offloaded_range(
 		.and_where(Expr::col("seq").gte(Expr::value(from)))
 		.and_where(Expr::col("seq").lte(Expr::value(through)))
 		.order_by(Alias::new("seq"), Order::Asc);
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		lease.tx().as_mut(),
+		*run_id,
+		LockMode::Share,
+	)
+	.await?;
 	let keys = vec![LockKey::Range(*run_id, from, through)];
 	let behavior = lock_order::late(lease.tx(), LockResource::RunContextEvents, &keys);
 	let events = lock_order::query_all(

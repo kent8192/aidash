@@ -96,11 +96,41 @@ pub(super) async fn readable(
 		else {
 			continue;
 		};
-		if stored(&mut *tx, &version).await? {
-			return Ok(Some(version));
+		if !stored(&mut *tx, &version).await? {
+			continue;
 		}
+		// An archive is read over the base and the patch it was kept for.
+		if Some(version.id) == layer.retained_version_id
+			&& fold::final_children::archived(layer)
+			&& !lowers_stored(&mut *tx, layer).await?
+		{
+			continue;
+		}
+		return Ok(Some(version));
 	}
 	Ok(None)
+}
+
+/// Whether the base and the saved patch `layer` names are stored.
+async fn lowers_stored(tx: &mut dyn TransactionExecutor, layer: &TaskLayer) -> Result<bool> {
+	for id in [Some(layer.base_version_id), layer.patch_version_id]
+		.into_iter()
+		.flatten()
+	{
+		let version = SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_id().eq(id))
+			.filter(SpaceBaseVersion::field_tenant().eq(layer.tenant.clone()))
+			.filter(SpaceBaseVersion::field_scratch_space_id().eq(layer.scratch_space_id))
+			.all_with_executor(tx)
+			.await
+			.map_err(DbError::from)?
+			.pop();
+		match version {
+			Some(version) if stored(&mut *tx, &version).await? => {}
+			_ => return Ok(false),
+		}
+	}
+	Ok(true)
 }
 
 /// Whether the catalogue holds `version`'s manifest and every file it names.

@@ -599,6 +599,12 @@ impl GrantScope for Scope {
 			.await
 			.map_err(Into::into)
 	}
+	async fn finish(self, result: Result<()>) -> Result<()> {
+		(*self.access)
+			.finish(result.map_err(Into::into))
+			.await
+			.map_err(Into::into)
+	}
 }
 #[async_trait]
 impl GrantRepository for Repository {
@@ -629,7 +635,48 @@ impl GrantRepository for Repository {
 		crate::bootstrap::registry_validation_for(&self.runtime.store)
 	}
 	async fn source_begin(&self) -> Result<Scope> {
-		HomeRepository::begin(self).await
+		let Some(crate::authorization::identity::Actor::Subject(identity)) = &self.actor else {
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
+			)
+			.into());
+		};
+		let access = if let Some(run) = &self.worker {
+			crate::apps::identity::services::execution::access_for_run(
+				&self.runtime.store,
+				run,
+				true,
+			)
+			.await?
+			.ok_or(crate::Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
+			))?
+		} else {
+			let mut access = Access::begin(&self.runtime.store, identity).await?;
+			if let Some(chain) = &self.chain {
+				if chain.len() < 2 || chain.first() != Some(&identity.subject) {
+					return match access
+						.finish(Err::<(), _>(crate::Error::ForbiddenBecause(
+							aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
+						)))
+						.await
+					{
+						Ok(()) => Err(crate::Error::ForbiddenBecause(
+							aidash_domain::forbidden::ForbiddenReason::CrossNodeGrantRevoked,
+						)
+						.into()),
+						Err(error) => Err(error.into()),
+					};
+				}
+				access.subjects = chain.clone();
+			}
+			access
+		};
+		Ok(Scope {
+			runtime: self.runtime.clone(),
+			access: Box::new(access),
+			chain: self.chain.clone(),
+		})
 	}
 	async fn begin_grant(&self, grant: &Grant) -> Result<Scope> {
 		let identity = SubjectIdentity {

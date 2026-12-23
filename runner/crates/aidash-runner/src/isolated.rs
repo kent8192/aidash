@@ -4,7 +4,8 @@
 //! and receipt/ACK contract established by D3/D4 (#1944, #1168, #2054, #2057).
 use crate::{
 	Controller, IsolatedControl, Reply, absent,
-	admission::Profile,
+	admission::{DocumentFailure, Profile},
+	allocation::Origin,
 	bad, changed, conflict,
 	journal::{mkdir, read, save},
 	refusal,
@@ -566,8 +567,9 @@ impl Controller {
 		}
 		self.stop_isolated_pod(&pod).await
 	}
-	/// Only the node guard proves that a started container stopped. Without
-	/// that proof the Pod stays, and a later stop asks again (ADR 0237).
+	/// Only the node guard, or the loss of the whole Node, proves that a started
+	/// container stopped. Without that proof the Pod stays, and a later stop asks
+	/// again (ADR 0237).
 	async fn stop_isolated_pod(&self, pod: &Pod) -> Reply<()> {
 		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
 		let area = name.strip_prefix("operation-").ok_or_else(unavailable)?;
@@ -580,7 +582,14 @@ impl Controller {
 			.and_then(|l| l.iter().find(|c| c.name == "execution"))
 			.and_then(|c| c.container_id.as_deref())
 			.filter(|id| !id.is_empty());
-		if let Some(container) = container {
+		// The guard forgets a container that is gone. Its proof is kept with the allocation.
+		let proven = self.stop_recorded_for(uid);
+		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
+		let gone = crate::allocation::node_lost(&json!(pod));
+		if let Some(container) = container
+			&& !proven
+			&& !gone
+		{
 			let node = pod
 				.spec
 				.as_ref()
@@ -609,8 +618,7 @@ impl Controller {
 				return Err(unavailable());
 			}
 		}
-		self.kube
-			.delete(name, uid, Duration::from_secs(70))
+		self.dispose(pod, container.is_some() || proven || gone)
 			.await
 			.map_err(|_| unavailable())
 	}
@@ -802,9 +810,20 @@ impl Controller {
 			return Ok(receipt);
 		}
 
-		let outcome = match self.ephemeral(op, work).await {
+		let origin = Origin {
+			tenant: usage_tenant,
+			digest,
+		};
+		let outcome = match self.ephemeral(op, work, Some(origin)).await {
 			Ok(value) => Some(value),
-			Err(_) => {
+			Err(failure) => {
+				let error = match failure.downcast_ref::<DocumentFailure>() {
+					Some(cause) => json!({"code": cause.code, "message": cause.message}),
+					None => json!({
+						"code": "SANDBOX_FAILED",
+						"message": "The isolated sandbox did not complete the operation",
+					}),
+				};
 				let retired = self.retire_isolated(op).await.is_ok();
 				if retired {
 					Some(json!({
@@ -814,7 +833,7 @@ impl Controller {
 						"writer_frozen": false,
 						"termination_confirmed": true,
 						"files": [],
-						"error": "isolated execution failed",
+						"error": error,
 					}))
 				} else {
 					None

@@ -877,6 +877,7 @@ function RunPanel({
             : "Received a memory deletion notice"}
         </Hint>
       )}
+      <JournalRemoved state={query.data?.pages[0].journal_state} />
       <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}
@@ -1159,6 +1160,28 @@ function RunPanel({
       </Disclosure>
     </>
   );
+}
+
+/** Why the history of the Run is no longer shown. */
+function JournalRemoved({ state }: { state?: string | null }) {
+  const { locale } = useI18n();
+  const text: Record<string, [string, string]> = {
+    Archived: [
+      "コンテキスト履歴はアーカイブ済みです",
+      "The context history has been archived",
+    ],
+    Expired: [
+      "コンテキスト履歴は保存期間を過ぎたため削除されました",
+      "The context history was deleted after its retention period",
+    ],
+    Erased: [
+      "コンテキスト履歴は消去されました",
+      "The context history has been erased",
+    ],
+  };
+  const shown = state && text[state];
+  if (!shown) return null;
+  return <Hint role="status">{shown[locale === "ja-JP" ? 0 : 1]}</Hint>;
 }
 
 /** Why the Run waits, what it last retried after and why it ended (#1848). */

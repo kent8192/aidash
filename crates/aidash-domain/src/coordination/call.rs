@@ -128,6 +128,9 @@ pub enum CallRefusal {
 	ManifestTooLarge,
 	ManifestNotArray,
 	ManifestEmpty,
+	SourceListsTooManyFiles {
+		limit: u64,
+	},
 	DeliveryRefMissing,
 	DecisionVersionMissing,
 	DeliveryDecisionInvalid,
@@ -596,6 +599,14 @@ impl Explain for CallRefusal {
 				statement!("The Work Queue manifest contains no items."),
 				FailsAgain,
 			),
+			Self::SourceListsTooManyFiles { limit } => plain(
+				agent_code!("source_lists_too_many_files"),
+				statement!(
+					"The Scratch Space has more than {limit} files, so a glob source cannot list them. A manifest file can name the items.",
+					limit = *limit
+				),
+				FailsAgain,
+			),
 			Self::DeliveryRefMissing => plain(
 				agent_code!("delivery_ref_missing"),
 				statement!("The call has no delivery_ref from the notice."),
@@ -1030,6 +1041,11 @@ mod tests {
 		CallRefusal::ManifestEmpty,
 		"manifest_empty",
 		"The Work Queue manifest contains no items."
+	)]
+	#[case::source_lists_too_many_files(
+		CallRefusal::SourceListsTooManyFiles { limit: 5 },
+		"source_lists_too_many_files",
+		"The Scratch Space has more than 5 files, so a glob source cannot list them. A manifest file can name the items."
 	)]
 	#[case::delivery_ref_missing(
 		CallRefusal::DeliveryRefMissing,

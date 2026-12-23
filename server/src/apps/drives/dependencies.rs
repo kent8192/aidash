@@ -99,6 +99,7 @@ pub(super) async fn version(
 	grant: &Grant,
 	requested: Option<i64>,
 	pin: bool,
+	file: Option<&str>,
 ) -> Result<(i64, bool)> {
 	let candidate = requested.unwrap_or(drive.head);
 	db::snapshot(drive, &grant.tenant, candidate)?;
@@ -129,7 +130,19 @@ pub(super) async fn version(
 		.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
 		.to_owned();
 	if let Some(pin) = db::rows::<Pin>(access.tx.as_mut(), &query).await?.pop() {
-		if requested.is_some_and(|v| v != pin.version) {
+		if let Some(version) = requested.filter(|v| *v != pin.version) {
+			// Search reports a file revision. Keep the snapshot pinned and
+			// resolve both sides under the same path and producer checks.
+			if let Some(path) = file
+				&& let Some(requested) =
+					db::find_file(access, drive, grant, path, Some(version)).await?
+				&& let Some(pinned) =
+					db::find_file(access, drive, grant, path, Some(pin.version)).await?
+				&& requested.file.added_in_version == pinned.file.added_in_version
+				&& requested.file.digest == pinned.file.digest
+			{
+				return Ok((pin.version, true));
+			}
 			return Err(super::tools::because(DriveReason::VersionPinned));
 		}
 		Ok((pin.version, true))

@@ -87,6 +87,8 @@ pub struct Cluster {
 	/// The connection to the helper breaks after this many bytes.
 	pub break_copy: Arc<Mutex<Option<usize>>>,
 	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
+	/// How the next document programs end instead of succeeding.
+	pub document_failure: Arc<Mutex<Option<fn() -> Execution>>>,
 	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -228,6 +230,10 @@ impl Cluster {
 	pub fn claim(&self, name: &str) -> Option<PersistentVolumeClaim> {
 		self.claims.lock().unwrap().get(name).cloned()
 	}
+	/// Kubernetes gives this Pod up because its Node is gone.
+	pub fn lose_node_of(&self, name: &str) {
+		node_lost(self.pods.lock().unwrap().get_mut(name).unwrap());
+	}
 	fn readable(&self, kind: &str) -> Result<()> {
 		anyhow::ensure!(
 			*self.fail_read.lock().unwrap() != Some(kind),
@@ -304,6 +310,34 @@ fn ready(mut pod: Pod) -> Pod {
 	pod.status=Some(serde_json::from_value(json!({"phase":"Running","podIP":"10.0.0.1","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"containerID":format!("containerd://{}","a".repeat(64)),"name":"execution","ready":true,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
 	pod
 }
+/// A deleted Pod that a finalizer still holds: its containers have ended.
+fn ended(pod: &mut Pod) {
+	pod.metadata.deletion_timestamp = deleting();
+	let names: Vec<_> = pod
+		.spec
+		.iter()
+		.flat_map(|s| &s.containers)
+		.map(|c| c.name.clone())
+		.collect();
+	let status = pod.status.get_or_insert_default();
+	status.start_time = Some(serde_json::from_value(json!("2026-12-01T00:00:00Z")).unwrap());
+	status.container_statuses = Some(serde_json::from_value(json!(names.iter().map(|name| json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":name,"ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"terminated":{"exitCode":137,"finishedAt":"2026-12-01T00:00:07Z"}}})).collect::<Vec<_>>())).unwrap());
+	revise(&mut pod.metadata);
+}
+/// A Pod that Kubernetes gave up because its Node is gone. Its containers never
+/// report an end.
+fn node_lost(pod: &mut Pod) {
+	pod.metadata.deletion_timestamp = deleting();
+	let status = pod.status.get_or_insert_default();
+	status.phase = Some("Failed".into());
+	status.conditions = Some(
+		serde_json::from_value(
+			json!([{"type":"DisruptionTarget","status":"True","reason":"DeletionByPodGC"}]),
+		)
+		.unwrap(),
+	);
+	revise(&mut pod.metadata);
+}
 /// A Pod whose volumes are mounted and whose first init container runs.
 fn initializing(mut pod: Pod) -> Pod {
 	pod.status = Some(serde_json::from_value(json!({"phase":"Pending","initContainerStatuses":[{"containerID":format!("containerd://{}","b".repeat(64)),"name":"helpers","ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"running":{}}}]})).unwrap());
@@ -352,7 +386,8 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		// Kubernetes never gives a second Task Pod the UID of the first.
-		if p.labels().contains_key("aidash.run/checkpoint")
+		if p.name_any().starts_with("operation-")
+			|| p.labels().contains_key("aidash.run/checkpoint")
 			|| p.labels().contains_key("aidash.run/task-layer")
 				&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
 		{
@@ -410,6 +445,14 @@ impl KubeTransport for Cluster {
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
 		}
+		if let Some(held) = pods.get_mut(name)
+			&& !held.finalizers().is_empty()
+		{
+			if held.metadata.deletion_timestamp.is_none() {
+				ended(held);
+			}
+			anyhow::bail!("the Pod still exists");
+		}
 		if let Some(mut pod) = pods.remove(name)
 			&& let Some(successor) = self.replace_on_delete.lock().unwrap().take()
 		{
@@ -422,7 +465,15 @@ impl KubeTransport for Cluster {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
 		precondition(&pod.metadata, &patch)?;
+		let finalizers = patch["metadata"].get("finalizers").cloned();
 		pod.merge_from(serde_json::from_value(patch)?);
+		if let Some(finalizers) = finalizers {
+			// A merge patch replaces a list; `merge_from` appends to it.
+			pod.metadata.finalizers = serde_json::from_value(finalizers)?;
+			if pod.finalizers().is_empty() && pod.metadata.deletion_timestamp.is_some() {
+				return Ok(pods.remove(name).unwrap());
+			}
+		}
 		revise(&mut pod.metadata);
 		if self.delete_on_patch.swap(false, Ordering::SeqCst) {
 			pod.metadata.deletion_timestamp = deleting();
@@ -667,6 +718,10 @@ impl KubeTransport for Cluster {
 			if let Some(hold) = hold {
 				hold.pass().await;
 			}
+			let failure = *self.document_failure.lock().unwrap();
+			if let Some(failure) = failure {
+				return failure();
+			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
 			pass(&self.image_status).await;
@@ -867,7 +922,7 @@ impl KubeTransport for Cluster {
 fn storage_class(claim: &PersistentVolumeClaim) -> Option<&str> {
 	claim.spec.as_ref()?.storage_class_name.as_deref()
 }
-fn failed() -> Execution {
+pub fn failed() -> Execution {
 	Execution {
 		stdout: Output::default(),
 		stderr: Output::default(),

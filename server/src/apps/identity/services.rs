@@ -45,6 +45,7 @@ pub mod tenant_purge;
 pub mod tenant_secret_readiness;
 pub mod tenant_secrets;
 pub mod tenants;
+pub mod time_zones;
 
 pub mod node_purge;
 pub mod remote_renewal;

@@ -765,7 +765,7 @@ impl Saved {
 		}
 		Ok(Some(journal::ItemProgress {
 			revision: self.state.revision,
-			queues: journal::QueueDeltas::Progress(queues),
+			queues,
 			draining,
 			work,
 		}))
@@ -1656,7 +1656,7 @@ mod tests {
 				}],
 			)
 			.unwrap();
-		let exec = ItemExecution::new("p1", 1, BTreeSet::from(["worker".to_owned()]));
+		let exec = ItemExecution::new("p1", BTreeSet::from(["worker".to_owned()]));
 		let q_journal = journal::Queue {
 			state: q_state.clone(),
 			executions: BTreeMap::from([("p1".into(), exec.clone())]),
@@ -1704,11 +1704,9 @@ mod tests {
 			.item_progress()
 			.unwrap()
 			.expect("progress change must emit ItemProgress");
-		let journal::QueueDeltas::Progress(queues) = progress.queues else {
-			panic!("Conductor produced legacy queue state");
-		};
-		assert_eq!(queues["pages"].waiter.as_deref(), Some("feeder"));
-		assert_eq!(queues["pages"].executions["p1"].history.len(), 1);
+		let pages = &progress.queues["pages"];
+		assert_eq!(pages.waiter.as_deref(), Some("feeder"));
+		assert_eq!(pages.executions["p1"].history.len(), 1);
 	}
 
 	#[rstest::rstest]
@@ -1851,6 +1849,7 @@ mod tests {
 						("lead".into(), binding.clone()),
 						("worker".into(), binding),
 					]),
+					confirmed_inputs: Default::default(),
 				})),
 				"topo-1".into(),
 				None,

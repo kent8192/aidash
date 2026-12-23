@@ -492,6 +492,7 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 	}
 	// Amendments outlive body history. Wipe even superseded directions, keeping
 	// only the stable identifiers needed by the successor constraint.
+	let mut erased_amendments = vec![];
 	if erase {
 		for mut a in Amendment::objects()
 			.filter(Amendment::field_tenant().eq(tenant))
@@ -508,11 +509,17 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 					.save_with_executor(&mut **tx, &a)
 					.await
 					.map_err(FrameworkError::from)?;
+				erased_amendments.push(a.id);
 			}
 		}
 	}
+	// A fact comes back when the verdict against it loses its winner or support.
+	let verdicts =
+		reconciliation_store::verdicts_on(tx, tenant, id, &action, fence.subject.as_deref())
+			.await?;
 	let mut indexes = BTreeMap::new();
-	let mut docs = documents(tx, tenant, affected.keys().copied().collect()).await?;
+	let ids: BTreeSet<Uuid> = affected.keys().chain(&verdicts.revived).copied().collect();
+	let mut docs = documents(tx, tenant, ids.into_iter().collect()).await?;
 	// The order in which several document rows are locked.
 	docs.sort_unstable_by_key(|doc| doc.id);
 	for mut doc in docs {
@@ -520,7 +527,10 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		if fence.subject.is_some() && subject(&owner) != fence.subject.as_deref() {
 			continue;
 		}
-		let revisions = &affected[&doc.id];
+		let Some(revisions) = affected.get(&doc.id) else {
+			reconciliation_store::synthesize_again(tx, tenant, doc.id).await?;
+			continue;
+		};
 		if erase {
 			native::query(
 				&Query::delete()
@@ -534,6 +544,9 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 			.await?;
 		}
 		if !revisions.contains(&doc.revision) {
+			if verdicts.revived.contains(&doc.id) {
+				reconciliation_store::synthesize_again(tx, tenant, doc.id).await?;
+			}
 			continue;
 		}
 		let topic = root(&doc);
@@ -576,6 +589,16 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 			doc.metadata.0["processed"] = json!(doc.revision);
 		}
 		publish::save_locked(tx, &doc).await?;
+	}
+	if erase {
+		reconciliation_store::erase(
+			tx,
+			tenant,
+			verdicts.named,
+			affected.into_keys().collect(),
+			erased_amendments,
+		)
+		.await?;
 	}
 	super::candidates::revoke_for_source(tx, tenant, id, &action, fence.created_at).await?;
 	recovery.withdraw(id, &prior, &action).await?;
@@ -639,8 +662,36 @@ pub(crate) async fn delete_inputs(
 		.from("memory_sources")
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("do_not_relearn").eq(false))
-		.cond_where(affected)
-		.order_by("id", Order::Asc);
+		.cond_where(affected);
+	withdraw_all(tx, tenant, q, Kind::Deletion).await
+}
+
+/// Withdraw what was learned from an erased Run, together with the versions that
+/// name it. A Thread, a file or a Deliverable that the Run used or wrote is not a
+/// copy of its journal, so its source stays. An erased source keeps no metadata,
+/// so a repeated call finds only what is left.
+pub(crate) async fn erase_run(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<()> {
+	let learned = Condition::all()
+		.add(Expr::col("source_kind").is_not_in(["drive", "message", "deliverable"]))
+		.add(Expr::cust("metadata #>> '{origin,origin_run_id}'").eq(run.to_string()));
+	let edited = Condition::all()
+		.add(Expr::col("source_kind").eq("memory_edit"))
+		.add(metadata("run_id").eq(run.to_string()));
+	let mut q = Query::select();
+	q.column("id")
+		.from("memory_sources")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.cond_where(Condition::any().add(learned).add(edited));
+	withdraw_all(tx, tenant, q, Kind::Erasure).await
+}
+
+async fn withdraw_all(
+	tx: &mut Tx,
+	tenant: &str,
+	mut q: reinhardt::query::SelectStatement,
+	action: Kind,
+) -> Result<()> {
+	q.order_by("id", Order::Asc);
 	// Each withdrawal also locks indexes. Hold every source before the first
 	// index, and every index before the first withdrawal, because that is the
 	// order of an edit and of another deletion.
@@ -656,9 +707,9 @@ pub(crate) async fn delete_inputs(
 	.iter()
 	.map(|row| row.try_get("id"))
 	.collect::<Result<Vec<Uuid>>>()?;
-	lock_indexes(tx, tenant, &withdrawn, &Kind::Deletion).await?;
+	lock_indexes(tx, tenant, &withdrawn, &action).await?;
 	for id in withdrawn {
-		withdraw(tx, tenant, id, Kind::Deletion).await?;
+		withdraw(tx, tenant, id, action.clone()).await?;
 	}
 	Ok(())
 }

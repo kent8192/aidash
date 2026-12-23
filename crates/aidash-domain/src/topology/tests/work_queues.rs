@@ -85,6 +85,45 @@ fn queue_members_determine_entries_exits_and_upstream() {
 }
 
 #[test]
+fn every_entry_point_has_exactly_one_kind() {
+	let mut raw = queue_document();
+	raw["participants"].as_array_mut().unwrap().push(
+		json!({"id":"remote","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Check remotely."}),
+	);
+	raw["threads"].as_array_mut().unwrap().push(json!({
+		"id":"lead-remote","participants":["lead","remote"],"writers":["lead","remote"],
+		"ask":[],"pass":[["lead","remote"]],"why":"Hand the check over."
+	}));
+	raw["exit_points"] = json!(["finish", "remote"]);
+	raw["entry_points"] = json!(["a", "remote", "lead"]);
+	let doc = parse(&raw.to_string(), &ALL_PARTICIPANTS).unwrap();
+	assert_eq!(
+		doc.classified_entry_points(),
+		[
+			EntryPoint::Queued {
+				id: "a",
+				queue: "docs"
+			},
+			EntryPoint::Node { id: "remote" },
+			EntryPoint::Persistent { id: "lead" },
+		]
+	);
+}
+
+#[test]
+fn a_node_cannot_work_inside_a_work_queue() {
+	let mut raw = queue_document();
+	raw["participants"][1] =
+		json!({"id":"a","node":"aidash://peer/brave-otter-k3m9q2xa","why":"Read remotely."});
+	has(
+		&errors(&raw),
+		Rule::WorkQueues,
+		"node_queue_member",
+		"/load_balancing/0/members/0",
+	);
+}
+
+#[test]
 fn invalid_work_queue_members_and_boundaries_are_refused() {
 	let valid = queue_document();
 	let mut raw = valid.clone();

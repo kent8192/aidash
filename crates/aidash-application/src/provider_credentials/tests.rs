@@ -1,35 +1,170 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
 use std::collections::BTreeMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 #[derive(Clone, Default)]
 struct Data {
 	commit_failure: bool,
 	/// The next commit takes effect and then loses its answer.
 	lost_answer: bool,
+	/// Another worker took the claim over: the current holder's reads fail.
+	claim_lost: bool,
+	/// Another worker holds the claim.
+	claim_busy: bool,
 	events: Vec<(Uuid, String, i64)>,
 	rows: BTreeMap<Uuid, ProviderCredential>,
 	bindings: BTreeMap<String, Binding>,
 }
 #[derive(Clone, Default)]
 struct Repo(Arc<Mutex<Data>>, Arc<std::sync::atomic::AtomicBool>);
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	tenant: String,
-	commit_failure: Arc<std::sync::atomic::AtomicBool>,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			tenant: tenant.into(),
-			commit_failure: self.1.clone(),
+	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential> {
+		self.0
+			.lock()
+			.await
+			.rows
+			.get(&id)
+			.filter(|r| r.tenant == tenant)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
+	}
+	async fn list(
+		&self,
+		tenant: &str,
+		offset: usize,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant)
+			.skip(offset)
+			.take(limit)
+			.cloned()
+			.collect())
+	}
+	async fn count(&self, tenant: &str) -> Result<usize> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count())
+	}
+	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.bindings
+			.values()
+			.filter(|b| b.tenant == tenant)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+		if self.0.lock().await.claim_busy {
+			return Ok(ClaimOutcome::Busy);
+		}
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: Uuid::new_v4(),
+			generation: 1,
 		}))
+	}
+	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<()> {
+		Ok(())
+	}
+	async fn get_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<ProviderCredential> {
+		if self.0.lock().await.claim_lost {
+			return Err(Error::Conflict("claim lost".into()));
+		}
+		self.get(tenant, id).await
+	}
+	async fn bindings_fenced(&self, tenant: &str, _claim: Claim) -> Result<Vec<Binding>> {
+		self.bindings(tenant).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		max_per_tenant: usize,
+		row: &ProviderCredential,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		let count = data
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count();
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Provider Credential quota reached".into()));
+		}
+		assert!(!data.rows.contains_key(&row.id));
+		data.rows.insert(row.id, row.clone());
+		Ok(())
+	}
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		row: &ProviderCredential,
+		event: &str,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(row.tenant, tenant);
+		let mut data = self.0.lock().await;
+		if data.commit_failure || self.1.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(Error::Internal("database commit failed".into()));
+		}
+		let existing = data
+			.rows
+			.get(&row.id)
+			.filter(|r| r.tenant == tenant)
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))?;
+		if existing.revision != expected_revision {
+			return Err(Error::Conflict("stale Provider Credential revision".into()));
+		}
+		data.rows.insert(row.id, row.clone());
+		data.events.push((row.id, event.into(), row.revision));
+		if std::mem::take(&mut data.lost_answer) {
+			return Err(Error::TemporaryDatabase("the commit had no answer".into()));
+		}
+		Ok(())
+	}
+	async fn bind_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		b: &Binding,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(b.tenant, tenant);
+		let mut data = self.0.lock().await;
+		let current = data
+			.bindings
+			.values()
+			.find(|existing| existing.tenant == tenant && existing.provider == b.provider);
+		if current.map_or(0, |existing| existing.revision) != expected_revision {
+			return Err(Error::Conflict(
+				"stale Provider Credential Binding revision".into(),
+			));
+		}
+		data.bindings
+			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
+		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -51,79 +186,12 @@ impl Repository for Repo {
 			.collect())
 	}
 }
-#[async_trait]
-impl Scope for Lease {
-	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
-		self.data
-			.rows
-			.get(&id)
-			.filter(|r| r.tenant == self.tenant)
-			.cloned()
-			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
-	}
-	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant)
-			.skip(offset)
-			.take(limit)
-			.cloned()
-			.collect())
-	}
-	async fn count(&mut self) -> Result<usize> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant && r.state != State::Deleted)
-			.count())
-	}
-	async fn insert(&mut self, row: &ProviderCredential) -> Result<()> {
-		assert!(!self.data.rows.contains_key(&row.id));
-		self.data.rows.insert(row.id, row.clone());
-		Ok(())
-	}
-	async fn save(&mut self, row: &ProviderCredential, event: &str, _: &str) -> Result<()> {
-		assert_eq!(row.tenant, self.tenant);
-		self.data.rows.insert(row.id, row.clone());
-		self.data.events.push((row.id, event.into(), row.revision));
-		Ok(())
-	}
-	async fn bindings(&mut self) -> Result<Vec<Binding>> {
-		Ok(self
-			.data
-			.bindings
-			.values()
-			.filter(|b| b.tenant == self.tenant)
-			.cloned()
-			.collect())
-	}
-	async fn bind(&mut self, b: &Binding, _: &str) -> Result<()> {
-		self.data
-			.bindings
-			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.guard.commit_failure
-			|| self
-				.commit_failure
-				.load(std::sync::atomic::Ordering::SeqCst)
-		{
-			return Err(Error::Internal("database commit failed".into()));
-		}
-		let lost_answer = std::mem::take(&mut self.data.lost_answer);
-		*self.guard = self.data.clone();
-		if lost_answer {
-			return Err(Error::TemporaryDatabase("the commit had no answer".into()));
-		}
-		Ok(())
-	}
-}
+
 #[derive(Clone, Default)]
 struct FakeStore {
+	/// While the Store is listed next, the claim is taken over and a newer
+	/// version is stored and pinned in this repository.
+	overtaking: Arc<Mutex<Option<Repo>>>,
 	state: Arc<Mutex<StoredSecrets>>,
 	disable_failure: Arc<Mutex<Option<String>>>,
 	version_lists: Arc<Mutex<Vec<String>>>,
@@ -158,6 +226,18 @@ impl Store for FakeStore {
 	}
 	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
 		self.version_lists.lock().await.push(resource.into());
+		if let Some(repo) = self.overtaking.lock().await.take() {
+			let value = SecretString::from("newest-secret-value".to_owned());
+			let version = self.add_version("alpha", resource, &value).await?;
+			let mut data = repo.0.lock().await;
+			data.claim_lost = true;
+			for row in data.rows.values_mut() {
+				if row.secret_resource == resource {
+					row.pinned_version = Some(version.clone());
+					row.revision += 1;
+				}
+			}
+		}
 		Ok(self
 			.state
 			.lock()
@@ -725,7 +805,15 @@ async fn a_refused_version_is_destroyed_after_a_later_rotation() {
 	)
 	.await
 	.unwrap();
-	s.settle_failed_write(&refused).await;
+	let ClaimOutcome::Acquired(claim) = s
+		.repository
+		.acquire_claim("alpha", CLAIM_LEASE_SECONDS)
+		.await
+		.unwrap()
+	else {
+		panic!("the rotation released its claim");
+	};
+	s.settle_failed_write(claim, &refused).await;
 	let state = store.state.lock().await;
 	let states: Vec<_> = (1..=3)
 		.map(|n| state[&resource][&format!("{resource}/versions/{n}")].1)
@@ -1315,6 +1403,31 @@ async fn purge_ends_every_credential_of_one_tenant_bound_or_not_and_resumes_afte
 	assert_eq!(data.rows[&beta].state, State::Active);
 	assert!(store.state.lock().await.contains_key(&store.resource(beta)));
 }
+#[tokio::test(start_paused = true)]
+async fn a_purge_fails_while_another_worker_holds_the_claim_of_a_deleted_credential() {
+	// Arrange: the credential is marked Deleted, its Key Material is still stored.
+	let (s, repo, store) = service();
+	let id = create(&s, "alpha").await.provider_credential.id;
+	{
+		let mut data = repo.0.lock().await;
+		let row = data.rows.get_mut(&id).unwrap();
+		row.state = State::Deleted;
+		row.revision += 1;
+		assert!(row.pinned_version.is_some());
+		data.claim_busy = true;
+	}
+	// Act and assert: the purge does not report success over the stored key.
+	assert!(matches!(
+		s.purge_tenant("alpha", "purge").await,
+		Err(Error::Conflict(_))
+	));
+	assert!(store.state.lock().await.contains_key(&store.resource(id)));
+	// The next purge finishes the work.
+	repo.0.lock().await.claim_busy = false;
+	s.purge_tenant("alpha", "purge").await.unwrap();
+	assert!(repo.0.lock().await.rows[&id].pinned_version.is_none());
+	assert!(!store.state.lock().await.contains_key(&store.resource(id)));
+}
 #[tokio::test]
 async fn supplied_keys_are_refused_unless_the_deployment_accepts_them() {
 	let (s, repo, store) = service();
@@ -1398,4 +1511,22 @@ async fn supplied_keys_record_their_origin_and_keep_no_digest() {
 	let json = serde_json::to_string(&replaced).unwrap();
 	assert!(json.contains("\"key_origin\":\"host_access\""));
 	assert!(!json.contains("host-provider-key"));
+}
+
+/// Listing the Store outlasted the claim and a rotation committed meanwhile.
+#[tokio::test]
+async fn a_cleanup_whose_claim_expired_keeps_the_rotated_key() {
+	// Arrange
+	let (service, repo, store) = service();
+	let id = create(&service, "alpha").await.provider_credential.id;
+	*store.overtaking.lock().await = Some(repo.clone());
+	// Act
+	let result = service.reconcile_page(None).await.unwrap();
+	// Assert
+	assert_eq!(result.failed, 1);
+	let pinned = repo.0.lock().await.rows[&id].pinned_version.clone();
+	let state = store.state.lock().await;
+	let versions = &state[&store.resource(id)];
+	assert_eq!(versions.len(), 2);
+	assert_eq!(versions[&pinned.unwrap()].1, "enabled");
 }

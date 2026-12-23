@@ -355,13 +355,13 @@ fn contains(kind: &str, id: Uuid) -> reinhardt::query::SimpleExpr {
 		Expr::value(serde_json::json!([{"kind":kind,"id":id}])),
 	)
 }
-fn contains_journal_range(run: Uuid) -> reinhardt::query::SimpleExpr {
+pub(super) fn contains_journal_range(run: Uuid) -> reinhardt::query::SimpleExpr {
 	Expr::col("evidence").binary(
 		BinOper::PgOperator(PgBinOper::Contains),
 		Expr::value(serde_json::json!([{"kind":"journal_range","run_id":run}])),
 	)
 }
-fn empty_body(
+pub(super) fn empty_body(
 	update: &mut reinhardt::query::UpdateStatement,
 ) -> &mut reinhardt::query::UpdateStatement {
 	update

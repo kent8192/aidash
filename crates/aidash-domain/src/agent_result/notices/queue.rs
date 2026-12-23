@@ -83,6 +83,8 @@ pub enum QueueNotice {
 		/// The page selectors.
 		pages: Value,
 	},
+	/// A committed page was read in an older version.
+	PageReadingWithdrawn,
 	/// The judge's finding follows.
 	JudgeIntervention {
 		/// `queue`, `item_id`, `task_id`, `attempt`, `generation`, `logical_id` and `receipt_key`.
@@ -346,6 +348,12 @@ impl Notify for QueueNotice {
 				),
 			)
 			.quoting(named(pages.clone())),
+			Self::PageReadingWithdrawn => AgentNotice::new(
+				agent_code!("independent_reading_withdrawn"),
+				statement!(
+					"An assigned page has changed since its transcription, so that first reading was withdrawn. file_read in page_image mode shows the page as it is now; work_return with independent_reading records a transcription of that version."
+				),
+			),
 			Self::JudgeIntervention { fields } => about(
 				agent_code!("judge_intervention_required"),
 				statement!(

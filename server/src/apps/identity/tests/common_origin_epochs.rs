@@ -105,6 +105,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 				.display_observed_at(None)
 				.display_erased_at(None)
 				.display_erased_by(None)
+				.time_zone(None)
 				.finish();
 			DashboardIdentity::objects()
 				.create_with_conn(tx, &identity)

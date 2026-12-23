@@ -252,25 +252,106 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 		updated_at: now,
 		revision: 1,
 	};
-	let mut owned = repository.begin(&owner).await.unwrap();
-	owned.save(&row).await.unwrap();
-	owned.commit().await.unwrap();
-	let mut other = repository
-		.begin(&Owner {
-			tenant: "acme".into(),
-			subject: "bob".into(),
-		})
+	let (_, inserted) = repository
+		.find_or_insert_pending(&owner, &row.resource, &row)
 		.await
 		.unwrap();
-	assert!(other.list().await.unwrap().is_empty());
-	assert!(other.delete(id).await.is_err());
-	other.commit().await.unwrap();
-	let mut owned = repository.begin(&owner).await.unwrap();
+	assert!(inserted);
+	let bob = Owner {
+		tenant: "acme".into(),
+		subject: "bob".into(),
+	};
+	assert!(repository.list(&bob).await.unwrap().is_empty());
+	assert!(
+		repository
+			.delete_if_revision(&bob, id, row.revision)
+			.await
+			.is_err()
+	);
 	let mut duplicate = row.clone();
 	duplicate.id = Uuid::now_v7();
-	assert!(owned.save(&duplicate).await.is_err());
-	drop(owned);
+	let (winner, inserted) = repository
+		.find_or_insert_pending(&owner, &row.resource, &duplicate)
+		.await
+		.unwrap();
+	assert!(!inserted);
+	assert_eq!(winner.id, row.id);
+	refresh_invalidation_and_disconnection_exclude_each_other(&repository, &owner, row).await;
 	common::cleanup(f, &url, &schema).await;
+}
+
+/// The durable claim keeps an invalidation from fencing out a refresh that was
+/// sent, and a grant from joining a connection that is being disconnected.
+async fn refresh_invalidation_and_disconnection_exclude_each_other(
+	repository: &NativeRepository,
+	owner: &Owner,
+	mut row: aidash_domain::oauth_connections::OAuthConnection,
+) {
+	use aidash_application::oauth_connections::ClaimOutcome;
+	let id = row.id;
+	let revision = async || repository.list(owner).await.unwrap()[0].revision;
+	row.state = aidash_domain::oauth_connections::ConnectionState::Active;
+	row.pinned_version = format!("{}/versions/1", row.secret_resource);
+	row.revision = 2;
+	repository.save_if_revision(owner, 1, &row).await.unwrap();
+	let claim = async |revision| match repository
+		.acquire_refresh_claim(owner, id, revision, 60)
+		.await
+		.unwrap()
+	{
+		ClaimOutcome::Acquired(claim) => claim,
+		other => panic!("no refresh is in flight: {other:?}"),
+	};
+	// A claim that was not sent yet notices the invalidation before it is sent.
+	let unsent = claim(2).await;
+	repository.expire_access(owner, id, 2).await.unwrap();
+	assert_eq!(revision().await, 3);
+	assert!(
+		repository
+			.mark_refresh_dispatched(owner, unsent, "intent")
+			.await
+			.is_err()
+	);
+	repository
+		.release_refresh_claim(owner, unsent, None)
+		.await
+		.unwrap();
+	// One that was sent keeps its revision, so its answer can be saved.
+	let sent = claim(3).await;
+	repository
+		.mark_refresh_dispatched(owner, sent, "intent")
+		.await
+		.unwrap();
+	repository.expire_access(owner, id, 3).await.unwrap();
+	assert_eq!(revision().await, 3);
+	row.revision = 4;
+	repository
+		.commit_refresh_fenced(owner, sent, "intent", &row)
+		.await
+		.unwrap();
+	// Disconnecting is durable, repeatable and admits no further grant.
+	assert!(!repository.is_disconnecting(owner, id).await.unwrap());
+	let closed = repository
+		.mark_disconnected_and_cancel(owner, id)
+		.await
+		.unwrap();
+	let repeated = repository
+		.mark_disconnected_and_cancel(owner, id)
+		.await
+		.unwrap();
+	assert_eq!((closed.revision, repeated.revision), (5, 5));
+	assert!(repository.is_disconnecting(owner, id).await.unwrap());
+	row.revision = 6;
+	assert!(repository.save_if_revision(owner, 5, &row).await.is_err());
+	assert!(
+		repository
+			.acquire_refresh_claim(owner, id, 5, 60)
+			.await
+			.is_err()
+	);
+	repository.delete_if_revision(owner, id, 5).await.unwrap();
+	assert!(repository.list(owner).await.unwrap().is_empty());
+	assert!(!repository.is_disconnecting(owner, id).await.unwrap());
 }
 
 /// The OAuth side is scripted; persistence and human-request delivery are real.
@@ -481,15 +562,15 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 			updated_at: now,
 			revision: 1,
 		};
-		let mut owned = repository
-			.begin(&Owner {
-				tenant: "acme".into(),
-				subject: subject.into(),
-			})
+		let owner = Owner {
+			tenant: "acme".into(),
+			subject: subject.into(),
+		};
+		let (_, inserted) = repository
+			.find_or_insert_pending(&owner, &row.resource, &row)
 			.await
 			.unwrap();
-		owned.save(&row).await.unwrap();
-		owned.commit().await.unwrap();
+		assert!(inserted);
 	}
 	let ceilings = aidash_application::oauth_clients::Service {
 		repository: Arc::new(

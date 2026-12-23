@@ -226,6 +226,10 @@ def agent_config(corpus, task, model_ref, tool_refs, fields, *, keyless=False):
         if task.get("context_policy"):
             config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
+    # Frozen corpora name the arm "explicit". Registration takes only its
+    # omission, which means the same on a cache_mode=explicit model (ADR 0115).
+    if config.get("prompt_cache") == "explicit":
+        del config["prompt_cache"]
     config.setdefault("projection_version", "native")
     config.setdefault("harness_contract", "structured@4")
     return config

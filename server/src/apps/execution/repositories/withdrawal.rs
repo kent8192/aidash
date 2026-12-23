@@ -314,6 +314,8 @@ impl OperationWithdrawalRepository for Repository<'_> {
 									// The previous attempt may have archived and acknowledged the replay.
 									match history::get(tx, &row.tenant, row.run_id, job).await {
 										Ok(_) => Ok(true),
+										// Nothing of an erased Run is archived again.
+										Err(crate::Error::JournalExpired) => Ok(true),
 										Err(crate::Error::NotFound(_)) => Ok(false),
 										Err(error) => Err(error),
 									}

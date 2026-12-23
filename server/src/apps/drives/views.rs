@@ -708,7 +708,7 @@ pub async fn upload(
 			async |outside| {
 				with_subject(&f, outside, actor, async |access| {
 					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, true).await?;
-					transfer::publish(&f.store, access, &drive, &grant, spec).await
+					transfer::publish(access, &drive, &grant, spec).await
 				})
 				.await
 			},

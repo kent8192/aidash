@@ -894,6 +894,28 @@ impl Executor<'_> {
 			let attempt = InferenceAttemptId::new();
 			let scope = self.environment.cache_scope(run).await.ok();
 			let reservation = call.guard.admit_inference(attempt.0, &request).await?;
+			if let Err(error) = enter_provider_gate(
+				outside,
+				Some(call.guard),
+				call.visibility,
+				provider.as_ref(),
+				&mut plan_retry,
+			)
+			.await
+			{
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				if !error.provider_dispatch_blocked() {
+					return Err(error);
+				}
+				// The plugin waits on this live call and cannot repeat it later, so
+				// an open Outage answers it as a provider failure.
+				store
+					.invocation_finish(run, token, key, &json!({"mcp_error":"provider"}))
+					.await?;
+				return Err(Error::Invalid("MCP_SAMPLING_FAILED".into()));
+			}
 			let dispatched = store
 				.record_usage_dispatch(
 					run,
@@ -921,15 +943,10 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
+				call.visibility.resume().await?;
 				return Err(error);
 			}
-			let preparing = async {
-				call.guard.release().await?;
-				call.visibility.suspend().await?;
-				store.start_inference(run, token, attempt).await
-			}
-			.await;
-			if let Err(error) = preparing {
+			if let Err(error) = store.start_inference(run, token, attempt).await {
 				store
 					.complete_model_call(
 						run,
@@ -941,6 +958,7 @@ impl Executor<'_> {
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
+				call.visibility.resume().await?;
 				return Err(error);
 			}
 			let mut progress =
@@ -952,6 +970,10 @@ impl Executor<'_> {
 				scope,
 				UsagePurpose::Auxiliary,
 				Some(aidash_domain::model_call::Purpose::McpSampling),
+				CacheDecision {
+					resolution: model.resolve_prompt_cache(call.agent.prompt_cache),
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			let progress = Arc::new(progress);

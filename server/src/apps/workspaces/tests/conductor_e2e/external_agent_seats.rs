@@ -783,6 +783,31 @@ async fn load_signals(s: &Scenario) -> Vec<String> {
 /// Seat both External Agents in their queues. The Feeder submits `p1`, `p2` and
 /// `n1`, and the Collector takes each finished item.
 async fn start_two_queues(s: &Scenario) {
+	let wave = |queue: &str, items: Value| {
+		call(
+			"queue_enqueue",
+			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
+		)
+	};
+	start_two_queues_with(
+		s,
+		[
+			wave(
+				PAGES_QUEUE,
+				json!([{"item_id": "p1", "instruction": "Write page one."},
+					{"item_id": "p2", "instruction": "Write page two."}]),
+			),
+			wave(
+				NOTES_QUEUE,
+				json!([{"item_id": "n1", "instruction": "Write the note."}]),
+			),
+		],
+	)
+	.await;
+}
+
+/// As [`start_two_queues`], with the Feeder's own calls.
+async fn start_two_queues_with(s: &Scenario, waves: [Value; 2]) {
 	raise_scratch_limits(s).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	for (id, harness) in [("claude-ext", "claude_code"), ("codex-ext", "codex")] {
@@ -799,23 +824,7 @@ async fn start_two_queues(s: &Scenario) {
 	plan.conductor = VecDeque::from(calls);
 	plan.conductor
 		.extend((0..12).map(|_| say("The queues are still working.")));
-	let wave = |queue: &str, items: Value| {
-		call(
-			"queue_enqueue",
-			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
-		)
-	};
-	let mut feeder = VecDeque::from([
-		wave(
-			PAGES_QUEUE,
-			json!([{"item_id": "p1", "instruction": "Write page one."},
-				{"item_id": "p2", "instruction": "Write page two."}]),
-		),
-		wave(
-			NOTES_QUEUE,
-			json!([{"item_id": "n1", "instruction": "Write the note."}]),
-		),
-	]);
+	let mut feeder = VecDeque::from(waves);
 	feeder.extend((0..12).map(|_| say("Both waves are submitted.")));
 	plan.members.insert("feeder".into(), feeder);
 	plan.members.insert(
@@ -1092,6 +1101,82 @@ async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without
 		"only the two completed items had effects: {:?}",
 		host.jobs
 	);
+}
+
+/// #1767: a Feeder writes a manifest and submits it before anything folds into
+/// the Space Base. Both kinds of named source are read from its own Task Layer.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_feeder_submits_the_files_in_its_own_layer(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	acp_host
+		.lock()
+		.unwrap()
+		.signed_in
+		.extend(["claude_code".into(), "codex".into()]);
+	runner.lock().files.extend([
+		(
+			"shared/pages.json".into(),
+			json!({"items": [
+				{"item_id": "p1", "instruction": "Write page one."},
+				{"item_id": "p2", "instruction": "Write page two."}
+			]})
+			.to_string()
+			.into_bytes(),
+		),
+		("shared/notes/first.md".into(), b"note".to_vec()),
+		("shared/notes/skip.txt".into(), b"no note".to_vec()),
+	]);
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let wave = |queue: &str, source: Value| {
+		call(
+			"queue_enqueue",
+			json!({"queue": queue, "final": true, "source": source}),
+		)
+	};
+	start_two_queues_with(
+		&scenario,
+		[
+			wave(
+				PAGES_QUEUE,
+				json!({"manifest_path": "/work/shared/pages.json"}),
+			),
+			wave(NOTES_QUEUE, json!({"glob": "shared/notes/*.md"})),
+		],
+	)
+	.await;
+	let operations = Operations::start(&scenario.runtime);
+	drive_until(
+		&scenario,
+		&acp_host,
+		"both waves come from the Feeder's files",
+		|| async {
+			let card = scenario.card().await;
+			has_items(&card, PAGES_QUEUE, 2) && has_items(&card, NOTES_QUEUE, 1)
+		},
+	)
+	.await;
+	operations.stop().await;
+	let card = scenario.card().await;
+	for (queue, item) in [
+		(PAGES_QUEUE, "p1"),
+		(PAGES_QUEUE, "p2"),
+		(NOTES_QUEUE, "0001-shared-notes-first.md"),
+	] {
+		assert!(!item_record(&card, queue, item).is_null(), "{item}: {card}");
+	}
 }
 
 /// #1414: the hand-off reaches the adapter once, and its answer reaches the

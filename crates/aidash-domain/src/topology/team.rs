@@ -37,6 +37,19 @@ fn is_zero(value: &u64) -> bool {
 	*value == 0
 }
 
+impl Work {
+	/// Every text that this work carries. An empty one says that the holder has
+	/// already received it, so a caller must not fill it.
+	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		self.pieces
+			.iter_mut()
+			.flat_map(|piece| [Some(&mut piece.message), piece.given.as_mut()])
+			.flatten()
+			.chain(self.answers.values_mut().flatten())
+			.filter(|text| !text.is_empty())
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2170,11 +2183,22 @@ pub fn source_entries(doc: &Topology, queue: &str) -> BTreeSet<String> {
 		.collect()
 }
 
+/// The entries a pending item still has to start at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEntries {
+	pub entries: BTreeSet<String>,
+	/// The item came from `load_balancing.source`, so its entries receive the
+	/// confirmed plan inputs as Topology Entry Points.
+	pub from_source: bool,
+}
+
 /// Verify that pending items for `queue` still have valid entry routes in `new_doc`.
+/// Items from a `source` also need their entries to stay Entry Points, or the
+/// confirmed plan inputs would silently miss them (ADR 0260).
 pub fn check_queue_replacement(
 	new_doc: &Topology,
 	queue: &str,
-	pending_entries: &[BTreeSet<String>],
+	pending: &[PendingEntries],
 ) -> Result<(), String> {
 	let Some(slot) = queued_slots(new_doc)
 		.into_iter()
@@ -2184,7 +2208,11 @@ pub fn check_queue_replacement(
 			"Work Queue {queue:?} cannot be removed while items are pending."
 		));
 	};
-	for entries in pending_entries {
+	for PendingEntries {
+		entries,
+		from_source,
+	} in pending
+	{
 		if entries.is_empty()
 			|| !entries
 				.iter()
@@ -2192,6 +2220,15 @@ pub fn check_queue_replacement(
 		{
 			return Err(format!(
 				"The new Topology strands pending items in Work Queue {queue:?} without usable entries {entries:?}."
+			));
+		}
+		if *from_source
+			&& let Some(entry) = entries
+				.iter()
+				.find(|entry| !new_doc.entry_points.contains(entry))
+		{
+			return Err(format!(
+				"The new Topology removes Entry Point {entry:?}, which pending source items in Work Queue {queue:?} still start at."
 			));
 		}
 	}

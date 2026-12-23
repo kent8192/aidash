@@ -323,7 +323,35 @@ pub async fn get_collection<'a>(
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	get_collection_with_action(f, caller, node, collection_ref, NODE_READ).await
+}
+
+pub async fn get_collection_for_write<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+) -> CollectionsResult<CollectionView> {
+	get_collection_with_action(f, caller, node, collection_ref, NODE_USE).await
+}
+
+pub async fn get_collection_for_admin<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+) -> CollectionsResult<CollectionView> {
+	get_collection_with_action(f, caller, node, collection_ref, NODE_ADMINISTER).await
+}
+
+async fn get_collection_with_action<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_ref: &CollectionRef,
+	action: &str,
+) -> CollectionsResult<CollectionView> {
+	let (mut access, node_name) = caller.into().open(f, node, action).await?;
 	let tenant = access.identity.tenant.clone();
 	let result = repository::get_collection(
 		&mut **access.tx,
@@ -722,6 +750,28 @@ pub async fn list_record_versions<'a>(
 		record_id,
 		limit,
 		offset,
+	)
+	.await;
+	finish_access(access, result).await
+}
+
+pub async fn get_record_version<'a>(
+	f: &Federation,
+	caller: impl Into<RecordsCaller<'a>>,
+	node: &str,
+	collection_id: Uuid,
+	record_id: Uuid,
+	version: i64,
+) -> CollectionsResult<Option<RecordVersionView>> {
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
+	let tenant = access.identity.tenant.clone();
+	let result = repository::get_record_version(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		record_id,
+		version,
 	)
 	.await;
 	finish_access(access, result).await

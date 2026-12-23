@@ -428,7 +428,12 @@ pub async fn search(
 			missing_ok: false,
 		};
 		let manifest = manifest_page(outside, context, &request).await?;
-		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
+		let glob = input
+			.glob
+			.as_deref()
+			.map(|glob| super::patterns::glob(glob, true))
+			.transpose()
+			.map_err(|_| Error::from(PodFault::InvalidGlob))?;
 		let found: Vec<_> = manifest
 			.files
 			.iter()
@@ -578,23 +583,6 @@ fn within_bytes(matches: impl Iterator<Item = Value>, max_bytes: usize) -> (Vec<
 		page.push(item);
 	}
 	(page, false)
-}
-
-/// A shell-style glob over a whole path, as the Runner's search uses.
-fn glob_matcher(glob: &str) -> Result<regex::Regex> {
-	let mut pattern = String::from("^");
-	for character in glob.chars() {
-		match character {
-			'*' => pattern.push_str(".*"),
-			'?' => pattern.push('.'),
-			other => pattern.push_str(&regex::escape(&other.to_string())),
-		}
-	}
-	pattern.push('$');
-	regex::RegexBuilder::new(&pattern)
-		.size_limit(65536)
-		.build()
-		.map_err(|_| PodFault::InvalidGlob.into())
 }
 
 /// The volume behind the Run's Scratch Space now, named by the Pod that

@@ -27,7 +27,6 @@ pub struct UploadSpec {
 /// entry names the verified blob. Publishing the same upload again answers
 /// with its original publication after checking the same input and current grant.
 pub(super) async fn publish(
-	store: &Store,
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -39,7 +38,7 @@ pub(super) async fn publish(
 			aidash_domain::ForbiddenReason::DriveAccessDenied,
 		));
 	}
-	let file = crate::apps::uploads::service::uploaded(store, access, spec.upload_id).await?;
+	let file = crate::apps::uploads::service::uploaded_row(access, spec.upload_id).await?;
 	let path = spec.path;
 	let claim = json!({
 		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index
