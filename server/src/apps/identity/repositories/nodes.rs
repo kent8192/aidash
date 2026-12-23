@@ -9,7 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
@@ -179,20 +179,17 @@ pub(crate) async fn create(
 /// Serializes Node creation per Tenant, so concurrent requests at the limit
 /// cannot all pass the count.
 pub(crate) async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("nodes:{tenant}")).into(),
-					Expr::value(24_100_241_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let key = format!("nodes:{tenant}");
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryNodeCreation,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(24_100_241_i64).into()],
+		)],
+	)
+	.await
 }
 
 const COLUMNS: [&str; 5] = ["tenant", "name", "label", "is_default", "created_at"];
@@ -271,7 +268,7 @@ pub(crate) async fn relabel(
 }
 
 /// A live Node has no unresolved deletion, including a purge that completed.
-fn live_condition() -> SimpleExpr {
+pub(crate) fn live_condition() -> SimpleExpr {
 	let mut deleted = Query::select();
 	deleted
 		.expr(Expr::value(1_i32))
@@ -317,17 +314,24 @@ pub(crate) async fn require_live_locked(
 	tenant: &str,
 	name: &str,
 ) -> Result<()> {
-	let (sql, values) = Query::select()
+	let query = Query::select()
 		.column(Alias::new("name"))
 		.from(Alias::new(NodeRow::table_name()))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("name").eq(Expr::value(name)))
 		.and_where(live_condition())
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	tx.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or(Error::Forbidden)?;
+		.to_owned();
+	crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::Nodes,
+		vec![crate::database::lock_order::LockKey::Text(name.to_owned())],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
 	Ok(())
 }
 

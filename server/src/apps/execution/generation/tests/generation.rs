@@ -134,16 +134,22 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 		.scalar_one(&mut *policy_lock)
 		.await
 		.unwrap();
-		let query = Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("authorization_bundles"))
-			.and_where(Expr::col("tenant").eq(Expr::value("acme")))
-			.lock(reinhardt::query::LockType::Share)
-			.to_string(PostgresQueryBuilder);
-		let _: String = aidash_server::database::native::query_scalar(&query)
-			.scalar_one(&mut *policy_lock)
-			.await
-			.unwrap();
+		let _: String = aidash_server::database::lock_order::scalar_one(
+			&mut *policy_lock,
+			aidash_server::database::lock_order::LockResource::AuthorizationBundles,
+			vec![aidash_server::database::lock_order::LockKey::Text(
+				"acme".into(),
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("authorization_bundles"))
+				.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
 		let update = || {
 			request(
 				&app,
@@ -387,10 +393,11 @@ async fn index_drive_path(store: &aidash_server::store::Store, path: &str) {
 	let digest = "a".repeat(64);
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("core_blobs"))
-		.columns(["tenant", "digest", "size"].map(Alias::new))
+		.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 		.values_panic([
 			Expr::value("acme"),
 			Expr::value(&digest),
+			Expr::value(1_i64),
 			Expr::value(1_i64),
 		])
 		.build(PostgresQueryBuilder);
@@ -550,7 +557,7 @@ async fn unpinned_drive_search_returns_paths_twice_without_spending_the_embeddin
 		after["embedding_calls"], before["embedding_calls"],
 		"{results:?}"
 	);
-	assert_eq!(results.len(), 2, "{results:?} {:?}", run.error);
+	assert_eq!(results.len(), 2, "{results:?} {:?}", run.causes);
 	for result in results {
 		assert_eq!(
 			result["semantic"],
@@ -842,15 +849,37 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 			.fetch_one(f.store.pool.fixture_driver())
 	};
 	let complete = |run: uuid::Uuid| {
-		let pool = f.store.pool.fixture_driver().clone();
+		let store_pool = f.store.pool.clone();
 		async move {
-			sqlx::query(
-				"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+			let mut tx = store_pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			aidash_server::database::native::query(
+				&Query::delete()
+					.from_table(Alias::new("run_leases"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.to_string(PostgresQueryBuilder),
 			)
-			.bind(run)
-			.execute(&pool)
+			.execute(&mut *tx)
 			.await
 			.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("phase", "COMPLETED")
+						.value_expr(Alias::new("lease_owner"), Expr::null())
+						.and_where(Expr::col("id").eq(Expr::value(run)));
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 		}
 	};
 	complete(original).await;
@@ -904,13 +933,26 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	);
 	// Interrupt reconciliation after retirement commits while the creating Run
 	// is still locked. A subsequent pass must find and finish the cleanup.
-	let pool = f.store.pool.fixture_driver();
-	let mut locked_run = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(original)
-		.execute(&mut *locked_run)
+	let mut locked_run = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *locked_run,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(original)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(original)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let runtime = f.clone();
 	let sweep =
 		tokio::spawn(
@@ -923,7 +965,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 			let status: String =
 				sqlx::query_scalar("SELECT status FROM generation_requests WHERE id = $1")
 					.bind(request_id)
-					.fetch_one(pool)
+					.fetch_one(f.store.pool.fixture_driver())
 					.await
 					.unwrap();
 			if status == "COMPLETED" {
@@ -1254,7 +1296,7 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn missing_usage_stops_before_another_model_call(
+async fn partial_usage_stays_unknown_and_only_the_next_complete_call_is_charged(
 	#[future(awt)]
 	#[from(provider_3)]
 	fixture: Provider3Fixture,
@@ -1280,40 +1322,51 @@ async fn missing_usage_stops_before_another_model_call(
 		200
 	);
 	let task = missing_task(&app, &token).await;
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			&format!("/api/generation/acme/tasks/{task}/assign"),
-			json!({"policy_id":"research","reason":"bounded work"})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, assignment) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{task}/assign"),
+		json!({"policy_id":"research","reason":"bounded work"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{assignment}");
+	let request_id = assignment["generation"]["id"].as_str().unwrap();
+	let usage_path = format!("/api/generation/acme/requests/{request_id}/usage");
 	aidash_server::generation::provision::reconcile(&f)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	// Failure delivery is scheduled by wake_at and compared with PostgreSQL's
-	// clock. Allow concurrent fixture I/O while waiting for the durable transition.
-	let run = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-		loop {
-			worker.worker_once().await.unwrap();
-			let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-			if run.phase().as_str() == "FAILED" {
-				break run;
-			}
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	// ADR 0169 removed token reservations. Partial usage is unknown and
+	// does not prevent the model from finishing after the tool call.
+	for _ in 0..12 {
+		worker.worker_once().await.unwrap();
+		let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		if run.phase().as_str() == "COMPLETED" {
+			break;
 		}
-	})
+	}
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
+	assert_eq!(calls.load(Ordering::SeqCst), 2);
+	let reported: Vec<Option<i64>> = sqlx::query_scalar(
+		&Query::select()
+			.column("reported_tokens")
+			.from("generation_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.order_by("created_at", reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(run.phase().as_str(), "FAILED");
-	assert_eq!(calls.load(Ordering::SeqCst), 1);
+	assert_eq!(reported, [None, Some(12)]);
+	let (status, usage) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{usage}");
+	assert_eq!(usage["inference_attempts"], 2);
+	assert_eq!(usage["used_tokens"], 12);
 	aidash_server::generation::provision::reconcile(&f)
 		.await
 		.unwrap();
@@ -2476,28 +2529,38 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 						.eq(Expr::value(task.parse::<uuid::Uuid>().unwrap())),
 				)
 				.to_owned();
-			sqlx::query(
-				&Query::insert()
-					.into_table(Alias::new("tasks"))
-					.columns(
-						[
-							"id",
-							"thread_id",
-							"title",
-							"description",
-							"requirements",
-							"created_by",
-							"creation_key",
-							"tenant",
-						]
-						.map(Alias::new),
-					)
-					.from_subquery(source)
-					.to_string(PostgresQueryBuilder),
+			let mut seed = f
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			aidash_server::database::lock_order::execute_fresh_row(
+				&mut *seed,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				aidash_server::database::lock_order::LockKey::All,
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"thread_id",
+								"title",
+								"description",
+								"requirements",
+								"created_by",
+								"creation_key",
+								"tenant",
+							]
+							.map(Alias::new),
+						)
+						.from_subquery(source);
+				},
 			)
-			.execute(f.store.pool.fixture_driver())
 			.await
 			.unwrap();
+			seed.commit().await.unwrap();
 			let fields = [
 				"id",
 				"tenant",
@@ -2763,8 +2826,21 @@ fn provider_3_router(
 			.route("/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {
 				let count = count.clone();
 				async move {
-					count.fetch_add(1, Ordering::SeqCst);
-					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function","function":{"name":"thread_observe","arguments":"{}"}}]}}],"usage":{"completion_tokens":1}})).unwrap()
+					let response = match count.fetch_add(1, Ordering::SeqCst) {
+						0 => json!({
+							"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+								"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function",
+								"function":{"name":"thread_observe","arguments":"{}"}}]
+							}}],
+							"usage":{"completion_tokens":1}
+						}),
+						1 => json!({
+							"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Observed"}}],
+							"usage":{"prompt_tokens":10,"completion_tokens":2}
+						}),
+						_ => panic!("unexpected extra inference"),
+					};
+					reinhardt::Response::ok().with_json(&response).unwrap()
 				}
 			}))
 			.into_server_router();
@@ -3141,20 +3217,24 @@ async fn node_deletion_settles_generation_once_after_restore(
 	// release only its allocation and must not disable the sibling executor.
 	// Model approval was copied when the sibling Node was created.
 	for id in ["http", "research"] {
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&sibling,
-			&aidash_domain::registry::EntityRef {
-				id: id.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::authorization::Authorization {
+				pool: f.store.pool.clone(),
+			}
+			.set_catalog(
+				outside,
+				"acme",
+				&sibling,
+				&aidash_domain::registry::EntityRef {
+					id: id.into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 	}

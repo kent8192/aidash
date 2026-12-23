@@ -5,26 +5,36 @@
 //! (#1176).
 use super::*;
 
-const LEASE_CONFIRMATIONS: &str = "/v3/task-pods/leases/confirm";
-
-async fn wait_for_confirmation(p: &Pod, placement: &Value, field: &str, after: usize) {
-	let fence = json!({"pod_id": placement["pod_id"], "generation": placement["pod_generation"]});
+/// Wait until the server's row for the Pod of `placement` satisfies `done`,
+/// given its state and generation. The observation poll moves it (#1731).
+async fn wait_for_pod(p: &Pod, placement: &Value, what: &str, done: impl Fn(&str, i64) -> bool) {
+	let id: Uuid = placement["pod_id"].as_str().unwrap().parse().unwrap();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 	loop {
-		let batches = p.runner.bodies(LEASE_CONFIRMATIONS);
-		if batches.iter().skip(after).any(|batch| {
-			batch[field]
-				.as_array()
-				.is_some_and(|rows| rows.contains(&fence))
-		}) {
+		let (state, generation): (String, i64) =
+			sqlx::query_as("SELECT state, generation FROM execution_task_pods WHERE id = $1")
+				.bind(id)
+				.fetch_one(p.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		if done(&state, generation) {
 			return;
 		}
 		assert!(
 			tokio::time::Instant::now() < deadline,
-			"Runner never received {field} for {fence}. Lease batches: {batches:?}"
+			"the server never saw the Pod {what}: {state} at generation {generation}"
 		);
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
+}
+
+/// The server saw the Pod of `placement` run (a Stint starts only then).
+async fn wait_until_running(p: &Pod, placement: &Value) {
+	let generation = placement["pod_generation"].as_i64().unwrap();
+	wait_for_pod(p, placement, "run", |state, current| {
+		state == "running" && current == generation
+	})
+	.await;
 }
 
 #[rstest::rstest]
@@ -99,7 +109,7 @@ async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 		current.phase(),
 		aidash_server::domain::RunPhase::Completed,
 		"{:?}",
-		current.error
+		current.causes
 	);
 	assert_eq!(
 		result_of(&tool_results(&current), "task_outcome")["outcome"],
@@ -151,7 +161,6 @@ async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 #[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
 	// A write places the Task Layer that the model reads and searches.
-	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let p = pod.await;
 	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
@@ -170,27 +179,20 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	let initial = p.runner.bodies("/v2/files/patch").pop().unwrap();
 	let placed = &initial["placement"];
 	assert_eq!(placed["task_id"], run.task_id.to_string());
-	wait_for_confirmation(&p, placed, "pods", 0).await;
+	wait_until_running(&p, placed).await;
 
-	// Lose the writer after its patch. The old generation must retire before
-	// the Run can read the retained Layer from a replacement Pod.
+	// Lose the writer after its patch: the Runner no longer lists it. The old
+	// generation ends before the Run can read the retained Layer from a
+	// replacement Pod.
 	let generation = placed["pod_generation"].as_i64().unwrap();
-	let expired = aidash_server::database::native::query(
-		&Query::update()
-			.table("execution_task_pods")
-			.value(
-				"lease_expires_at",
-				chrono::Utc::now() - chrono::Duration::seconds(1),
-			)
-			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-			.and_where(Expr::col("generation").eq(generation))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(p.f.store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	assert_eq!(expired.rows_affected(), 1);
-	wait_for_confirmation(&p, placed, "retire", 0).await;
+	p.runner
+		.lock()
+		.pods
+		.remove(placed["pod_id"].as_str().unwrap());
+	wait_for_pod(&p, placed, "end", |state, current| {
+		current > generation && state != "running"
+	})
+	.await;
 	p.runner.script([
 		call("file_read", json!({"path":"notes/a.txt","max_bytes":8})),
 		call(
@@ -244,7 +246,7 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	let replacement = &reads.last().unwrap()["placement"];
 	assert_eq!(replacement["layer_id"], placed["layer_id"]);
 	assert!(replacement["pod_generation"].as_i64().unwrap() > generation);
-	wait_for_confirmation(&p, replacement, "pods", 0).await;
+	wait_until_running(&p, replacement).await;
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
 	worker.stop().await;
 	p.close().await;
@@ -312,20 +314,24 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name =
 		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: p.f.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&sibling_name,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.1.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: p.f.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&sibling_name,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.1.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let sibling_address = sibling["address"].clone();
@@ -410,7 +416,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 								} => Some((&call.name, result)),
 								_ => None,
 							});
-							(&run.agent_id, run.phase(), &run.error, tool)
+							(&run.agent_id, run.phase(), &run.causes, tool)
 						})
 						.collect::<Vec<_>>()
 				);
@@ -534,8 +540,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.expect("the hub imported its own attachment");
 		// The second import may reuse the first generation. Require a new
 		// confirmation for each write, even if both share the same fence.
-		let before = p.runner.calls(LEASE_CONFIRMATIONS);
-		wait_for_confirmation(&p, &write["placement"], "pods", before).await;
+		wait_until_running(&p, &write["placement"]).await;
 	}
 	let commands = p.runner.bodies("/v2/commands/submit");
 	let [command] = commands.as_slice() else {
@@ -617,6 +622,179 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 	p.close().await;
 }
 
+/// #1344 end to end (ADR 0253 Section 6): the Conductor checks a member's file
+/// after the member returned it, and the member's Task Pod has moved by then.
+/// The persisted call ends with its reason after one Runner call, and the
+/// Conductor completes from the attachment that was already published.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_completes_from_the_published_file_when_its_last_search_meets_a_moved_pod(
+	#[future] pod: Pod,
+) {
+	let p = pod.await;
+	let capabilities = CapabilityWorker::start(&p);
+	let address =
+		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
+	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	common::replace_policy(&p.f.store, "acme", json!(policy)).await;
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"settled numbers".to_vec());
+	let opened = common::expect(
+		p.post(
+			"/api/threads",
+			json!({
+				"request":"Write the report.",
+				"node":address.node,
+				"task_model":{"model":{"id":"model","version":"1.0.0"}}
+			}),
+		)
+		.await,
+		200,
+	);
+	let root: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: p.f.clone(),
+	};
+	let conductor = aidash_domain::tool::conductor::ID;
+	p.runner
+		.script([call("capability_search", json!({"query":"file_search"}))]);
+	let found = participant_tool_result(&p, &harness, conductor, "capability_search", 0).await;
+	let search = found["results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["alias"] == "file_search")
+		.unwrap_or_else(|| panic!("file_search missing from {found}"));
+	let doc = json!({
+		"participants":[{"id":"writer","agent":"research@1.1.0","why":"Writes the report"}],
+		"threads":[],
+		"entry_points":["writer"],"exit_points":["writer"],"why_entry_exit":"One writer"
+	});
+	p.runner.script([
+		call(
+			"capability_load",
+			json!({"alias":search["alias"],"digest":search["digest"]}),
+		),
+		call("goal_propose", json!({"goal":"Write the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Write report.txt."})),
+		call("file_read", json!({"path":"report.txt","max_bytes":64})),
+	]);
+
+	// The writer's Pod is placed and running. From here on nothing but this
+	// test moves it.
+	let read = participant_tool_result(&p, &harness, "research", "file_read", 0).await;
+	assert_eq!(read["content"], "settled numbers", "{read}");
+	let placement = p.runner.bodies("/v2/files/read").pop().unwrap()["placement"].clone();
+	wait_until_running(&p, &placement).await;
+	capabilities.stop().await;
+	let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let lead = runs
+		.iter()
+		.find(|run| run.thread_id == root && run.agent_id == conductor)
+		.expect("root Conductor")
+		.id;
+	let writer = runs
+		.iter()
+		.find(|run| run.agent_id == "research")
+		.expect("the writer's Run")
+		.task_id;
+	assert_eq!(placement["task_id"], writer.to_string());
+
+	// The writer returns the file, so the Conductor holds a published copy.
+	p.runner.script([call(
+		"work_return",
+		json!({"content":"The report is ready.","files":["report.txt"]}),
+	)]);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let (attachment, sha256): (Uuid, String) = loop {
+		let published = sqlx::query_as(
+			"SELECT a.id, a.sha256 FROM channel_attachments a JOIN run_inputs i ON i.message_id = a.message_id WHERE i.run_id = $1 AND a.filename = 'report.txt'",
+		)
+		.bind(lead)
+		.fetch_optional(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		if let Some(published) = published {
+			break published;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the Conductor did not receive the report"
+		);
+		if !harness.worker_once().await.unwrap() {
+			tokio::time::sleep(Duration::from_millis(30)).await;
+		}
+	};
+	assert_eq!(
+		sha256,
+		aidash_server::capabilities::objects::digest(b"settled numbers")
+	);
+
+	// The Runner holds a newer generation of that Pod than the server knows.
+	{
+		let mut runner = p.runner.lock();
+		let held = runner
+			.pods
+			.get_mut(placement["pod_id"].as_str().unwrap())
+			.expect("the writer's Pod");
+		held["generation"] = json!(placement["pod_generation"].as_i64().unwrap() + 1);
+	}
+	let ensured = p.runner.calls("/v2/pods/ensure");
+	p.runner.script([call(
+		"file_search",
+		json!({"scope":"scratch","mode":"literal","query":"settled","task":writer}),
+	)]);
+	let refused = participant_tool_result(&p, &harness, conductor, "file_search", 0).await;
+	assert!(
+		refused["error"]
+			.as_str()
+			.is_some_and(|text| text.contains("STALE_TASK_POD_READ")),
+		"{refused}"
+	);
+	assert_eq!(p.runner.calls("/v2/files/search"), 1, "no second attempt");
+	assert_eq!(
+		p.runner.calls("/v2/pods/ensure"),
+		ensured,
+		"a check of another Task never places its Pod"
+	);
+	let journal: Vec<(String, Option<Value>)> = sqlx::query_as(
+		"SELECT status, result FROM invocations WHERE run_id = $1 AND tool = 'file_search'",
+	)
+	.bind(lead)
+	.fetch_all(p.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let [(status, result)] = journal.as_slice() else {
+		panic!("one persisted call: {journal:?}");
+	};
+	assert_eq!(status, "COMPLETED", "{result:?}");
+
+	// It goes on with the copy it was given and completes the Goal.
+	p.runner.script([call(
+		"thread_read",
+		json!({"kind":"attachment","id":attachment}),
+	)]);
+	let copy = participant_tool_result(&p, &harness, conductor, "thread_read", 0).await;
+	assert!(copy.to_string().contains("report.txt"), "{copy}");
+	p.runner.script([
+		json!({"role":"assistant","content":"The report is ready."}),
+		json!({"role":"assistant","content":r#"{"verdict":"met","reason":"The report was returned."}"#}),
+	]);
+	let ended = p.drive(lead).await;
+	assert_eq!(
+		ended.phase(),
+		aidash_domain::RunPhase::Completed,
+		"{:?}",
+		ended.causes
+	);
+	assert_eq!(p.runner.calls("/v2/files/search"), 1);
+	p.close().await;
+}
+
 /// Wait for the indexed `name` Tool result of `agent`, ticking the harness.
 async fn participant_tool_result(
 	p: &Pod,
@@ -640,7 +818,7 @@ async fn participant_tool_result(
 			tokio::time::Instant::now() < deadline,
 			"{agent} never completed {name}: {:?}",
 			runs.iter()
-				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.map(|run| (&run.agent_id, run.phase(), &run.causes))
 				.collect::<Vec<_>>()
 		);
 		if !harness.worker_once().await.unwrap() {
@@ -782,7 +960,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			tokio::time::Instant::now() < deadline,
 			"Conducted Runs stalled: {:?}",
 			runs.iter()
-				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.map(|run| (&run.agent_id, run.phase(), &run.causes))
 				.collect::<Vec<_>>()
 		);
 		if !harness.worker_once().await.unwrap() {

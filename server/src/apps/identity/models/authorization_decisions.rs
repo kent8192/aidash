@@ -39,7 +39,7 @@ pub struct AuthorizationDecision {
 }
 
 /// Who a check was made for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) enum DecisionOwner {
 	Run(Uuid),
 	RemoteGrant(Uuid),
@@ -233,6 +233,26 @@ impl AuthorizationDecision {
 		Self::append_rows(tx, tenant, &rows).await
 	}
 
+	async fn lock_cursor(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+		super::authority::authority_control(tx).await?;
+		// Acquire before any INSERT can allocate a sequence, and retain through
+		// commit so a cursor never skips a concurrently admitted transaction. The
+		// only cursor reader filters by Tenant, so Tenants need not wait for each other.
+		crate::database::lock_order::advisory_xact(
+			tx,
+			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![
+				Expr::value(71003202_i32).cast_as("int4"),
+				SimpleExpr::FunctionCall(
+					"hashtext".into_iden(),
+					vec![Expr::value(tenant).cast_as("text")],
+				),
+			],
+		)
+		.await
+	}
+
 	pub(crate) async fn append_rows(
 		tx: &mut dyn TransactionExecutor,
 		tenant: &str,
@@ -241,23 +261,14 @@ impl AuthorizationDecision {
 		if rows.is_empty() {
 			return Ok(());
 		}
-		super::authority::authority_control(tx).await?;
-		// Acquire before any INSERT can allocate a sequence, and retain through
-		// commit so a cursor never skips a concurrently admitted transaction. The
-		// only cursor reader filters by Tenant, so Tenants need not wait for each other.
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![
-					Expr::value(71003202_i32).cast_as("int4"),
-					SimpleExpr::FunctionCall(
-						"hashtext".into_iden(),
-						vec![Expr::value(tenant).cast_as("text")],
-					),
-				],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		Self::lock_cursor(tx, tenant).await?;
+		Self::append_locked_rows(tx, tenant, rows).await
+	}
+	async fn append_locked_rows(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		rows: &[DecisionRow],
+	) -> Result<()> {
 		let columns = [
 			"tenant",
 			"revision",
@@ -271,8 +282,10 @@ impl AuthorizationDecision {
 			"coalesced",
 		];
 		// Bound statement size and parameter count for large disclosure responses.
-		// A full dashboard window normally fits in one batch, including its audit.
-		for rows in rows.chunks(256) {
+		// A full dashboard page with message and conversation disclosure
+		// exceeds 256 decisions. At 11 parameters per row this caps the
+		// statement at 5632 parameters and keeps the page in one batch.
+		for rows in rows.chunks(512) {
 			let mut selected = Query::select();
 			for (index, row) in rows.iter().enumerate() {
 				let mut one = Query::select();
@@ -350,14 +363,292 @@ impl AuthorizationDecision {
 			.all_with_db(db)
 			.await?
 			.into_iter()
-			.map(|row| {
-				json!({
-					"sequence": row.sequence, "tenant": row.tenant, "revision": row.revision,
-					"subject": row.subject, "action": row.action, "resource_kind": row.resource_kind,
-					"resource_id": row.resource_id, "decision": row.decision.0, "created_at": row.created_at,
-					"run": row.run_id, "remote_grant": row.remote_grant_id,
-				})
-			})
+			.map(|row| row.as_api())
 			.collect())
+	}
+
+	fn as_api(&self) -> Value {
+		json!({
+			"sequence": self.sequence, "tenant": self.tenant, "revision": self.revision,
+			"subject": self.subject, "action": self.action, "resource_kind": self.resource_kind,
+			"resource_id": self.resource_id, "decision": self.decision.0, "created_at": self.created_at,
+			"run": self.run_id, "remote_grant": self.remote_grant_id,
+		})
+	}
+}
+
+/// The first row shares the decision's sequence. Later increments use fresh
+/// positions on the same Tenant cursor, but are never decisions themselves.
+#[model(app_label = "identity", table_name = "authorization_decision_counts")]
+#[derive(Serialize, Deserialize)]
+pub struct AuthorizationDecisionCount {
+	#[field(primary_key = true)]
+	pub sequence: i64,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub decision_sequence: i64,
+	#[field]
+	pub step_id: Uuid,
+	#[field]
+	pub group_id: Uuid,
+	#[field]
+	pub increment: i64,
+	#[field]
+	pub evaluations: i64,
+	#[field]
+	pub reuses: i64,
+	#[field]
+	pub total_evaluations: i64,
+	#[field]
+	pub total_reuses: i64,
+	#[field]
+	pub complete: bool,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+
+/// The writer freezes an increment until it has a confirmed commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CountIncrement {
+	pub step_id: Uuid,
+	pub group_id: Uuid,
+	pub increment: i64,
+	pub evaluations: i64,
+	pub reuses: i64,
+	pub total_evaluations: i64,
+	pub total_reuses: i64,
+	pub complete: bool,
+}
+
+impl AuthorizationDecisionCount {
+	/// Choose positions in a single snapshot. Even under READ COMMITTED a
+	/// concurrent insert cannot slip between two independent cursor queries.
+	/// The selected rows and their parent decisions are immutable.
+	pub(crate) async fn page(
+		tx: &mut reinhardt::db::orm::AtomicTransaction,
+		tenant: &str,
+		after: i64,
+		limit: i64,
+	) -> Result<Vec<Value>> {
+		use crate::Error;
+		use reinhardt::core::exception::Error as FrameworkError;
+		use std::collections::BTreeMap;
+		let positions = Query::select()
+			.column("sequence")
+			.expr_as(Expr::col("sequence"), Alias::new("decision_sequence"))
+			.from(AuthorizationDecision::table_name())
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("sequence").gt(after))
+			.union_all(
+				Query::select()
+					.columns(["sequence", "decision_sequence"])
+					.from(Self::table_name())
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("sequence").gt(after))
+					.and_where(Expr::col("increment").gt(0_i64))
+					.to_owned(),
+			)
+			.to_owned();
+		let (sql, values) = Query::select()
+			.columns(["sequence", "decision_sequence"])
+			.from_subquery(positions, Alias::new("positions"))
+			.order_by("sequence", Order::Asc)
+			.limit(limit.clamp(1, 200) as u64)
+			.build(PostgresQueryBuilder);
+		let mut page = Vec::<(i64, i64)>::new();
+		for row in TransactionExecutor::fetch_all(tx, &sql, convert_values(values)).await? {
+			page.push((
+				row.get("sequence").map_err(FrameworkError::from)?,
+				row.get("decision_sequence").map_err(FrameworkError::from)?,
+			));
+		}
+		if page.is_empty() {
+			return Ok(Vec::new());
+		}
+		let counts: BTreeMap<_, _> = Self::objects()
+			.filter(Self::field_tenant().eq(tenant))
+			.filter(
+				Self::field_sequence().is_in(page.iter().map(|&(id, _)| id).collect::<Vec<_>>()),
+			)
+			.all_with_db(tx)
+			.await?
+			.into_iter()
+			.map(|row| (row.sequence, row))
+			.collect();
+		let decisions: BTreeMap<_, _> = AuthorizationDecision::objects()
+			.filter(AuthorizationDecision::field_tenant().eq(tenant))
+			.filter(
+				AuthorizationDecision::field_sequence()
+					.is_in(page.iter().map(|&(_, id)| id).collect::<Vec<_>>()),
+			)
+			.all_with_db(tx)
+			.await?
+			.into_iter()
+			.map(|row| (row.sequence, row))
+			.collect();
+		page.into_iter()
+			.map(|(sequence, parent)| {
+				let mut entry = decisions
+					.get(&parent)
+					.ok_or_else(|| Error::Conflict("missing parent decision".into()))?
+					.as_api();
+				if let Some(count) = counts.get(&sequence) {
+					entry["counts"] = serde_json::to_value(count)?;
+					if sequence == parent {
+						entry["kind"] = json!("auxiliary_denial");
+					} else {
+						entry["kind"] = json!("auxiliary_increment");
+						entry["sequence"] = json!(sequence);
+						entry["created_at"] = json!(count.created_at);
+						let decision = entry["decision"].take();
+						entry
+							.as_object_mut()
+							.expect("decision object")
+							.remove("decision");
+						entry["reason"] = decision["reason"].clone();
+					}
+				} else if sequence != parent {
+					return Err(Error::Conflict("missing audit increment".into()));
+				}
+				Ok(entry)
+			})
+			.collect()
+	}
+
+	/// The cursor lock serializes a retry with a commit whose reply was lost.
+	/// Check the immutable receipt before allocating a new decision or position.
+	pub(crate) async fn append(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		updates: &[(&DecisionRow, CountIncrement)],
+		rows: &[DecisionRow],
+	) -> Result<()> {
+		use crate::Error;
+		use reinhardt::core::exception::Error as FrameworkError;
+		if updates.is_empty() {
+			return AuthorizationDecision::append_rows(tx, tenant, rows).await;
+		}
+		AuthorizationDecision::lock_cursor(tx, tenant).await?;
+		for &(row, delta) in updates {
+			if row.input.resource.tenant != tenant || row.decision.allowed || row.owner.is_none() {
+				return Err(Error::Conflict("invalid auxiliary denial".into()));
+			}
+			// A delayed replay can arrive after another increment or the
+			// final marker. Find its original receipt in either case.
+			let previous = Self::objects()
+				.filter(Self::field_tenant().eq(tenant.to_owned()))
+				.filter(Self::field_step_id().eq(delta.step_id))
+				.filter(Self::field_group_id().eq(delta.group_id))
+				.filter(Self::field_increment().lte(delta.increment))
+				.order_by(&["-increment"])
+				.limit(1)
+				.all_with_executor(tx)
+				.await
+				.map_err(FrameworkError::from)?
+				.pop();
+			let (parent, sequence) = match previous {
+				Some(last) if last.increment == delta.increment => {
+					if last.evaluations != delta.evaluations
+						|| last.reuses != delta.reuses
+						|| last.total_evaluations != delta.total_evaluations
+						|| last.total_reuses != delta.total_reuses
+						|| last.complete != delta.complete
+					{
+						return Err(Error::Conflict("conflicting audit increment".into()));
+					}
+					continue;
+				}
+				Some(last)
+					if !last.complete
+						&& last.increment.checked_add(1) == Some(delta.increment)
+						&& last.total_evaluations.checked_add(delta.evaluations)
+							== Some(delta.total_evaluations)
+						&& last.total_reuses.checked_add(delta.reuses)
+							== Some(delta.total_reuses) =>
+				{
+					(
+						last.decision_sequence,
+						SimpleExpr::FunctionCall(
+							"nextval".into_iden(),
+							vec![
+								Expr::value("public.authorization_decisions_sequence_seq")
+									.cast_as("regclass"),
+							],
+						),
+					)
+				}
+				None if delta.increment == 0 => {
+					let (sql, values) = Query::insert()
+						.into_table(AuthorizationDecision::table_name())
+						.columns([
+							"tenant",
+							"revision",
+							"subject",
+							"action",
+							"resource_kind",
+							"resource_id",
+							"decision",
+							"run_id",
+							"remote_grant_id",
+						])
+						.values_expr(vec![
+							Expr::value(tenant).into(),
+							Expr::value(row.decision.revision).into(),
+							Expr::value(&row.input.subject).into(),
+							Expr::value(&row.input.action).into(),
+							Expr::value(&row.input.resource.kind).into(),
+							Expr::value(&row.input.resource.id).into(),
+							Expr::value(serde_json::to_value(&row.decision)?).cast_as("jsonb"),
+							Expr::value(DecisionOwner::run(row.owner)).cast_as("uuid"),
+							Expr::value(DecisionOwner::remote_grant(row.owner)).cast_as("uuid"),
+						])
+						.expect("one value per decision column")
+						.returning(["sequence"])
+						.build(PostgresQueryBuilder);
+					let parent: i64 = tx
+						.fetch_one(&sql, convert_values(values))
+						.await?
+						.get("sequence")
+						.map_err(FrameworkError::from)?;
+					(parent, Expr::value(parent).into())
+				}
+				_ => return Err(Error::Conflict("out-of-order audit increment".into())),
+			};
+			let (sql, values) = Query::insert()
+				.into_table(Self::table_name())
+				.columns([
+					"sequence",
+					"tenant",
+					"decision_sequence",
+					"step_id",
+					"group_id",
+					"increment",
+					"evaluations",
+					"reuses",
+					"total_evaluations",
+					"total_reuses",
+					"complete",
+					"created_at",
+				])
+				.values_expr(vec![
+					sequence,
+					Expr::value(tenant).into(),
+					Expr::value(parent).into(),
+					Expr::value(delta.step_id).into(),
+					Expr::value(delta.group_id).into(),
+					Expr::value(delta.increment).into(),
+					Expr::value(delta.evaluations).into(),
+					Expr::value(delta.reuses).into(),
+					Expr::value(delta.total_evaluations).into(),
+					Expr::value(delta.total_reuses).into(),
+					Expr::value(delta.complete).into(),
+					Expr::current_timestamp().into(),
+				])
+				.expect("one value per increment column")
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+		}
+		AuthorizationDecision::append_locked_rows(tx, tenant, rows).await
 	}
 }

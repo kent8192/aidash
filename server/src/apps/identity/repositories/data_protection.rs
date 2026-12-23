@@ -1,8 +1,8 @@
 //! Policy persistence and per-send reads. Policies are never pinned by a Binding.
 use super::super::models::{TenantDataProtection, TenantDataProtectionHistory};
 use crate::{Error, Result, store::Store};
-use aidash_application::provider_access::Context;
 use aidash_application::tenancy::TenancyScope;
+use aidash_application::{OutsideTx, provider_access::Context};
 use aidash_domain::data_protection::{DataProtection, Level};
 use chrono::Utc;
 use reinhardt::db::{
@@ -10,7 +10,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	types::{BinOper, PgBinOper},
 };
 
@@ -38,7 +38,13 @@ pub(crate) async fn stored(
 		.unwrap_or_else(|| Ok(DataProtection::default()))
 }
 
-pub(crate) async fn current(store: &Store, context: &Context) -> Result<DataProtection> {
+/// The policy one model call must meet now. Reads on the caller's owner, so a
+/// deadline over the call waits for the end of the read (ADR 0234).
+pub(crate) async fn current(
+	outside: &mut OutsideTx,
+	store: &Store,
+	context: &Context,
+) -> Result<DataProtection> {
 	use aidash_application::tenancy::DeploymentScopeReason;
 	let mut tenants = std::collections::BTreeSet::new();
 	if !context.tenant.is_empty() {
@@ -46,12 +52,8 @@ pub(crate) async fn current(store: &Store, context: &Context) -> Result<DataProt
 	}
 	if let Some(run) = context.run {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DataProtectionEvaluation);
-		let mut tx = store
-			.control_pool
-			.begin(&scope)
-			.await?
-			.into_executor()
-			.await?;
+		let policies = store.control_pool.scoped_with(outside, &scope, async |tx| {
+			let tx: &mut dyn TransactionExecutor = tx.as_mut();
 		let mut cursor = Some(run);
 		let mut visited = std::collections::BTreeSet::new();
 		let mut assume_remote_strictest = false;
@@ -132,9 +134,10 @@ pub(crate) async fn current(store: &Store, context: &Context) -> Result<DataProt
 			vec![]
 		};
 		for tenant in tenants {
-			policies.push(stored(tx.as_mut(), &tenant).await?);
+			policies.push(stored(tx, &tenant).await?);
 		}
-		tx.commit().await?;
+		Ok(policies)
+		}).await?;
 		return Ok(DataProtection::combine(
 			policies,
 			store.data_protection_floor,
@@ -146,14 +149,12 @@ pub(crate) async fn current(store: &Store, context: &Context) -> Result<DataProt
 			.with_floor(store.data_protection_floor));
 	}
 	let tenant = tenants.first().expect("nonempty tenant set");
-	let mut tx = store
+	let policy = store
 		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?
-		.into_executor()
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			stored(tx.as_mut(), tenant).await
+		})
 		.await?;
-	let policy = stored(tx.as_mut(), tenant).await?;
-	tx.commit().await?;
 	Ok(policy.with_floor(store.data_protection_floor))
 }
 
@@ -398,70 +399,101 @@ pub(crate) async fn impact(
 /// Durable Run event is both the Thread disclosure and the audit record of a
 /// Plan Connection carrying the Run's content (#962). One
 /// event per Run survives later policy changes; no request content is retained.
-pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> Result<()> {
+pub(crate) async fn record_plan_connection(
+	outside: &mut OutsideTx,
+	store: &Store,
+	context: &Context,
+) -> Result<()> {
 	let Some(run) = context.run else {
 		return Err(Error::Forbidden);
 	};
-	let scope = store.run_tenancy(run).await?;
-	let mut tx = store
+	crate::database::labels::work(
+		"plan_disclosure",
+		record_plan_disclosure(outside, store, context, run),
+	)
+	.await
+}
+
+async fn record_plan_disclosure(
+	outside: &mut OutsideTx,
+	store: &Store,
+	context: &Context,
+	run: uuid::Uuid,
+) -> Result<()> {
+	let scope = store.run_tenancy_with(outside, run).await?;
+	store
 		.control_pool
-		.begin(&scope)
-		.await?
-		.into_executor()
-		.await?;
-	// Serialize concurrent calls of the same Run so the disclosure is recorded once.
-	let (sql, values) = Query::select()
-		.columns(["id", "task_id", "thread_id", "home_node", "node"].map(Alias::new))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.lock(reinhardt::query::LockType::Update)
-		.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.ok_or_else(|| Error::NotFound("run".into()))?;
-	let task: uuid::Uuid = row
-		.get("task_id")
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let thread: uuid::Uuid = row
-		.get("thread_id")
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let home: String = row
-		.get("home_node")
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let node: String = row
-		.get("node")
-		.map_err(reinhardt::core::exception::Error::from)?;
-	let local = aidash_domain::nodes::is_home(&home, store.deployment.as_str(), &node);
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("events"))
-		.and_where(Expr::col("kind").eq(Expr::value("execution.plan_connection_used")))
-		.and_where(
-			Expr::col("data")
-				.binary(
-					BinOper::PgOperator(PgBinOper::JsonGetAsText),
-					Expr::value("run_id"),
+		.scoped_with(outside, &scope, async |tx| {
+			let tx: &mut dyn TransactionExecutor = tx.as_mut();
+			// Serialize concurrent calls of the same Run so the disclosure is recorded
+			// once. A lock on the Run row would wait behind any session holding that
+			// row, such as a memory job's foreign-key check, while this call runs
+			// inside the provider request that session may be waiting for (#1823).
+			let key = format!("plan-disclosure:{run}");
+			use reinhardt::query::IntoIden;
+			crate::database::lock_order::advisory_xact(
+				&mut *tx,
+				crate::database::lock_order::LockResource::AdvisoryDataProtection,
+				crate::database::lock_order::LockKey::Text(key.clone()),
+				vec![SimpleExpr::FunctionCall(
+					"hashtextextended".into_iden(),
+					vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
+			let (sql, values) = Query::select()
+				.columns(["id", "task_id", "thread_id", "home_node", "node"].map(Alias::new))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.build(PostgresQueryBuilder);
+			let row = tx
+				.fetch_optional(&sql, convert_values(values))
+				.await?
+				.ok_or_else(|| Error::NotFound("run".into()))?;
+			let task: uuid::Uuid = row
+				.get("task_id")
+				.map_err(reinhardt::core::exception::Error::from)?;
+			let thread: uuid::Uuid = row
+				.get("thread_id")
+				.map_err(reinhardt::core::exception::Error::from)?;
+			let home: String = row
+				.get("home_node")
+				.map_err(reinhardt::core::exception::Error::from)?;
+			let node: String = row
+				.get("node")
+				.map_err(reinhardt::core::exception::Error::from)?;
+			let local = aidash_domain::nodes::is_home(&home, store.deployment.as_str(), &node);
+			let (sql, values) = crate::apps::execution::models::event_records::readable(tx)
+				.await?
+				.column(Alias::new("id"))
+				.and_where(Expr::col("kind").eq(Expr::value("execution.plan_connection_used")))
+				.and_where(
+					Expr::col("data")
+						.binary(
+							BinOper::PgOperator(PgBinOper::JsonGetAsText),
+							Expr::value("run_id"),
+						)
+						.eq(Expr::value(run.to_string())),
 				)
-				.eq(Expr::value(run.to_string())),
-		)
-		.limit(1)
-		.build(PostgresQueryBuilder);
-	if tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.is_none()
-	{
-		crate::apps::execution::models::event_records::append_run(
-			tx.as_mut(),
-			run,
-			local.then_some(thread),
-			"execution.plan_connection_used",
-			serde_json::json!({"run_id":run,"task_id":task}),
-		)
+				.limit(1)
+				.build(PostgresQueryBuilder);
+			if tx
+				.fetch_optional(&sql, convert_values(values))
+				.await?
+				.is_none()
+			{
+				crate::apps::execution::models::event_records::append_run(
+					tx,
+					run,
+					local.then_some(thread),
+					"execution.plan_connection_used",
+					serde_json::json!({"run_id":run,"task_id":task}),
+				)
+				.await?;
+			}
+			Ok(())
+		})
 		.await?;
-	}
-	tx.commit().await?;
 	tracing::info!(%run, tenant = %context.tenant, "Plan Connection carried Run content");
 	Ok(())
 }

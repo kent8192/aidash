@@ -1,5 +1,5 @@
 //! Durable publication and notification ports independent of broker protocols.
-use crate::Result;
+use crate::{Result, task_group::ExpectedVisibilityEpoch};
 use aidash_domain::Event;
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -11,6 +11,9 @@ use uuid::Uuid;
 pub trait EventOutboxBatch: Send + Sync {
 	fn publication_pool_size(&self) -> usize;
 	fn events(&self) -> Vec<Event>;
+	/// The Visibility Epoch of the claim. Every task that finishes an event of
+	/// this batch is held to it (ADR 0153).
+	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch>;
 	async fn finish(&self, event: Uuid, error: Option<String>) -> Result<bool>;
 }
 #[async_trait]

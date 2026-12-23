@@ -1,9 +1,14 @@
 //! Automatic memory read receipts commit only with the adopted inference.
-use crate::{Error, Result, database::native, store::Store};
-use aidash_domain::{Run, context::source::Completeness, memory::Unit, registry::rules::digest};
-use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+	store::Store,
 };
+use aidash_domain::{Run, context::source::Completeness, memory::Unit, registry::rules::digest};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, Query};
 use uuid::Uuid;
 
 pub(super) async fn accept(
@@ -17,17 +22,23 @@ pub(super) async fn accept(
 	}
 	// save_run_in has already locked/fenced and updated this Run. A receipt
 	// from a previous attempt cannot grant a new automatic full-read here.
-	let attempts: Vec<Uuid> = native::query_scalar(
-		&Query::select()
+	// accept runs after run_inbox_heads (3500) on model.completed in
+	// save_run_fenced; keep this acquire non-blocking.
+	let attempts: Vec<Uuid> = lock_order::scalar_all(
+		&mut **tx,
+		LockResource::InferenceAttempts,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("inference_attempts"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("usage_attempt").eq(Expr::value(worker)))
 			.and_where(Expr::col("outcome").is_null())
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.order_by(Alias::new("id"), Order::Asc)
+			.to_owned(),
 	)
-	.scalar_all(&mut **tx)
 	.await?;
 	let mut units = vec![];
 	for receipt in &run.context.source_deliveries {

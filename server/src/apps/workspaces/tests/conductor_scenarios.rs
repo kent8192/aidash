@@ -5,6 +5,7 @@ use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
 use aidash_server::apps::workspaces::services::duties::pass;
 use aidash_server::{federation::Federation, harness::Harness};
 use chrono::{Duration as Span, Utc};
+use reinhardt::query::ExprTrait as _;
 use reinhardt::{
 	Injectable,
 	test::{fixtures::server::TestServerGuard, stub::StubRouter},
@@ -18,18 +19,26 @@ use uuid::Uuid;
 
 // #1439: E2E coverage of conducted work, one file per topic. Each is a child
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/external_agent_seats.rs"]
+mod external_agent_seats;
 #[path = "conductor_e2e/playbook_authoring.rs"]
 mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
 mod playbooks;
+#[path = "conductor_e2e/run_inputs.rs"]
+mod run_inputs;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/unconfirmed_plan_reads.rs"]
+mod unconfirmed_plan_reads;
 #[path = "conductor_e2e/work_queue_external_recovery.rs"]
 mod work_queue_external_recovery;
 #[path = "conductor_e2e/work_queue_items.rs"]
@@ -95,6 +104,99 @@ fn provider_reply(message: Value) -> reinhardt::Response {
 
 fn say(text: &str) -> Value {
 	json!({"role":"assistant","content":text})
+}
+
+fn message_text_content(content: &Value) -> String {
+	if let Some(s) = content.as_str() {
+		return s.to_owned();
+	}
+	content
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|part| part["text"].as_str())
+		.collect::<Vec<_>>()
+		.join("\n")
+}
+
+// During Run input pagination the model only gets thread_read. This
+// summary turn must not consume a Conductor or a Participant reply.
+fn run_message_catch_up(request: &Value) -> bool {
+	request["tools"]
+		.as_array()
+		.is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "thread_read")
+		&& request["messages"]
+			.to_string()
+			.contains("Run-message catch-up:")
+}
+
+/// Answers a catch-up turn: first each message the harness requires to be
+/// read, then `summary`.
+fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
+	if !run_message_catch_up(request) {
+		return None;
+	}
+	Some(required_read(request).unwrap_or_else(|| say(summary)))
+}
+
+/// Reads the next message the harness requires before it accepts any other
+/// reply, in any turn. Large notices arrive as references; a reply that skips
+/// them is refused and the Run thinks again forever.
+fn required_read(request: &Value) -> Option<Value> {
+	let offers_read = request["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "thread_read")
+	});
+	if !offers_read {
+		return None;
+	}
+	let context = common::captured_context(request);
+	let snapshot = &context["snapshot"];
+	let required = snapshot["run_messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|entry| entry["requires_thread_read"] == true)
+		.map(|entry| &entry["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	let history = context["history"].as_array().unwrap();
+	required
+		.filter(|id| {
+			!history.iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == *id
+			})
+		})
+		.map(|id| call("thread_read", json!({"kind":"message","id":id})))
+		.next()
+}
+
+fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
+	// A continuation can surround the JSON with other user content.
+	let retained = body["messages"]
+		.as_array()?
+		.iter()
+		.rev()
+		.find_map(|message| {
+			let text = message_text_content(&message["content"]);
+			let (_, ids) = text.rsplit_once("\"previous_item_ids\":")?;
+			serde_json::Deserializer::from_str(ids)
+				.into_iter::<Vec<String>>()
+				.next()?
+				.ok()
+		})
+		.expect("Summary Stage input identifies the previously retained items");
+	Some(say(&json!({
+		"retained": retained,
+		"labels": [],
+		"prose": prose
+	})
+	.to_string()))
 }
 
 fn call(name: &str, args: Value) -> Value {
@@ -315,7 +417,13 @@ impl Scenario {
 			)
 			.into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-		let (mut policy, token) = common::bootstrap_subject(&runtime, &app, &provider.url).await;
+		// Playbook runs carry the results and notices of multiple Tasks as
+		// well as requester follow-ups in the same Conductor context.
+		let (mut policy, token) = if matches!(topology, Start::Playbook(..)) {
+			common::bootstrap_subject_with_window(&runtime, &app, &provider.url, 262_144).await
+		} else {
+			common::bootstrap_subject(&runtime, &app, &provider.url).await
+		};
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let mut bundle = serde_json::from_value(policy).unwrap();
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
@@ -505,7 +613,7 @@ impl Scenario {
 				!run.phase().is_terminal(),
 				"{:?}: {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 			tick(&worker).await;
 		}
@@ -574,6 +682,146 @@ impl Scenario {
 		tx.commit().await.unwrap();
 		count
 	}
+	/// A migrated Run keeps the declaration and tool closure of its own release.
+	async fn pin_conductor(&self, version: &str) {
+		self.pin_conductor_tools(version, None).await;
+	}
+
+	async fn pin_conductor_tools(&self, version: &str, goal_version: Option<&str>) {
+		use aidash_application::{
+			ports::registry::DefinitionLookup,
+			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
+		};
+		use aidash_domain::registry::Entry;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+
+		struct Lookup<'a>(&'a aidash_server::registry::Registry);
+		#[async_trait::async_trait]
+		impl DefinitionLookup for Lookup<'_> {
+			async fn definition(
+				&mut self,
+				id: &str,
+				version: &str,
+			) -> aidash_application::Result<Entry> {
+				if let Some(entry) =
+					aidash_domain::registry::bindings::memory_defaults::definition(id, version)?
+				{
+					return Ok(entry);
+				}
+				self.0
+					.get(
+						&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+						id,
+						version,
+					)
+					.await
+					.map_err(Into::into)
+			}
+		}
+
+		let store = &self.runtime.store;
+		let mut run = store.run(&TEST_FIXTURE, self.run).await.unwrap();
+		let old = run.context.binding_snapshot.take().unwrap();
+		let mut agent = old.agent;
+		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
+		agent.version = version.into();
+		let mut lookup = Lookup(&self.runtime.registry);
+		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
+		if let Some(pin) = goal_version {
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
+		let snapshot = resolve_with_model(
+			&mut LookupCatalog {
+				definitions: &mut lookup,
+				node: store.deployment.as_str(),
+			},
+			&aidash_server::bootstrap::registry_validation_for(store),
+			agent,
+			&entry,
+			false,
+			old.task_model.as_ref(),
+		)
+		.await
+		.unwrap();
+		run.context.binding_snapshot = Some(Box::new(snapshot));
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let delegation = Query::update()
+			.table(Alias::new("delegations"))
+			.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
+			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+			.to_string(PostgresQueryBuilder);
+		let owner = aidash_domain::agent_subject(&run.home_node, &run.agent_id, version);
+		assert_eq!(
+			aidash_server::database::native::query(&delegation)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		if goal_version.is_some() {
+			// Use Recheck compares the historical pin with the Catalog definition.
+			let historical = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(entry))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq(entry.id.clone()))
+				.and_where(Expr::col(Alias::new("version")).eq(version.to_owned()))
+				.to_string(PostgresQueryBuilder);
+			assert_eq!(
+				aidash_server::database::native::query(&historical)
+					.execute(&mut *tx)
+					.await
+					.unwrap()
+					.rows_affected(),
+				1
+			);
+		}
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("owner"), Expr::value(owner))
+					.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(changed, 1);
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
+					.value_expr(Alias::new("context"), Expr::value(json!(run.context)))
+					.and_where(Expr::col("id").eq(Expr::value(self.run)));
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(changed, 1);
+		tx.commit().await.unwrap();
+	}
+
 	async fn followup(&self, text: &str) {
 		let (status, msg) = common::post(
 			&self.app,
@@ -781,20 +1029,24 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name =
 		aidash_domain::nodes::NodeName::parse(sibling["name"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: scenario.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&sibling_name,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: scenario.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&sibling_name,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, registered) = common::post(
@@ -842,6 +1094,16 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 		"resources":{"kinds":["node"],"ids":[sibling["address"]]}
 	}));
 	common::replace_policy(&scenario.runtime.store, "acme", policy).await;
+	// Summarizing the discovery cards must not consume the next scripted tool call.
+	scenario.respond_with(|body| {
+		if body["response_format"]["json_schema"]["name"] == "execution_summary" {
+			return execution_summary_reply(
+				body,
+				"Sibling discovery finished. Hand the report to the local researcher.",
+			);
+		}
+		None
+	});
 	load_agent_discovery(&scenario).await;
 	scenario.responses.lock().unwrap().extend([
 		call("agent_discover", json!({})),
@@ -856,10 +1118,18 @@ async fn conductor_discovery_searches_siblings_without_blocking_work(
 	]);
 
 	let run = scenario.advance_until(|run| run.recovery.team_wait).await;
-	let discoveries = run
-		.context
-		.events()
-		.filter_map(|event| match event {
+	// Compaction can remove earlier cards from the working context.
+	let journal = aidash_application::ports::execution::ExecutionStore::context_journal(
+		&scenario.runtime.store.for_run(TEST_FIXTURE),
+		run.id,
+		1,
+		run.context.journal.head,
+	)
+	.await
+	.unwrap();
+	let discoveries = journal
+		.iter()
+		.filter_map(|entry| match &entry.event {
 			aidash_domain::context::ContextEvent::Tool { call, result, .. }
 				if call.name == "agent_discover" =>
 			{
@@ -1471,20 +1741,35 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	.await;
 	scenario.until(RunPhase::Completed).await;
 	let store = &scenario.runtime.store;
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::Expr::cust("now() - interval '32 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(scenario.card().await["can_write"], false);
 	let before = scenario.requests.lock().unwrap().len();
 	let (status, msg) = common::post(
@@ -1604,10 +1889,10 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 #[case::queue_to_node(false, false, false, false, true)]
 #[tokio::test]
 async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
-	#[future(awt)]
+	#[future]
 	#[from(common::native_peer)]
 	home: common::PeerFixture,
-	#[future(awt)]
+	#[future]
 	#[from(common::native_peer)]
 	#[with("aidash://receiving-node")]
 	receiver: common::PeerFixture,
@@ -1618,6 +1903,12 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	#[case] via_queue: bool,
 ) {
 	use aidash_domain::tool::conductor;
+	// Two concurrent pairs of Nodes can exhaust the peer request deadline
+	// under coverage. Start each pair only after the previous pair shuts down.
+	static PAIR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+	let _pair = PAIR.lock().await;
+	let home = home.await;
+	let receiver = receiver.await;
 	let (a, _, _) = home.runtime.parts();
 	let (b, _, _) = receiver.runtime.parts();
 	let aa = home.application;
@@ -1911,7 +2202,15 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		}
 		// The asking side may be parked while the grant travels; keep polling
 		// the receiver instead of failing on an idle worker tick.
-		let _ = source.worker_once().await.unwrap();
+		if !source.worker_once().await.unwrap() && via_queue {
+			// The Judge releases the result after this pass's Node dispatches.
+			// Drive the server's next evaluation tick for the pending notice.
+			Box::pin(aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+				&a, Utc::now(),
+			))
+			.await
+			.unwrap();
+		}
 	}
 	let received = incoming.expect("receiver starts its Conductor");
 	let child = received.task_id;
@@ -1923,8 +2222,35 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				.contains("Verified all receipt amounts."),
 			"{source_task:?}"
 		);
-		assert!(source_task.description.contains("wave"));
-		assert_eq!(scenario.card().await["work_queues"][0]["completed"], 1);
+		// A direct Pass carries a delivery reference. The wave belongs to
+		// the source queue and is not a second manifest sent to the Node.
+		let delivery: Uuid = source_task
+			.description
+			.lines()
+			.find_map(|line| line.strip_prefix("delivery_ref: "))
+			.expect("Node receives the released result reference")
+			.parse()
+			.unwrap();
+		let route: Value = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column("node_handoff")
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(child)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(a.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert_eq!(route["delivery_refs"], json!([delivery]));
+		let card = scenario.card().await;
+		let queue = &card["work_queues"][0];
+		assert_eq!(queue["completed"], 1);
+		assert!(
+			queue["items"][0]["wave"]
+				.as_str()
+				.is_some_and(|wave| !wave.is_empty()),
+			"{queue}"
+		);
 	}
 	let asker_id = if by_member {
 		let runs = a.store.runs(&TEST_FIXTURE).await.unwrap();
@@ -2276,6 +2602,16 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			json!({"content":"Use yen.","question":note["question"]}),
 		)
 	} else {
+		// The Node question can reach the Conductor as a message reference.
+		// Read its original record before answering with the question token.
+		let id = question
+			.message_id
+			.expect("Node question has a Thread record");
+		scenario
+			.responses
+			.lock()
+			.unwrap()
+			.push_back(call("thread_read", json!({"kind":"message","id":id})));
 		call(
 			"work_handoff",
 			json!({"instruction":"Use yen.","question":note["question"]}),
@@ -2366,7 +2702,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				!receiving.phase().is_terminal(),
 				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
 				receiving.phase(),
-				receiving.error,
+				receiving.causes,
 			);
 			// Completion can make several sequential peer requests in one step.
 			// Other coverage tests can keep the runner busy during those requests,
@@ -3243,16 +3579,15 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		}
 		_ => None,
 	});
-	// The exact document passes the request check. Its lone External Agent seat
-	// is then refused by name, since an External Agent works only as a Work
-	// Queue worker (#1384); before, the refusal came only at hand-over.
+	// The exact document passes the request check and applies the lone External
+	// Agent seat directly (ADR 0252 §1, #1414); an altered document is refused.
 	if alter {
 		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
 	} else {
 		assert!(
-			applied.as_ref().is_some_and(|r| r
-				.to_string()
-				.contains("can only work as a Work Queue worker")),
+			applied
+				.as_ref()
+				.is_some_and(|r| r.get("revision").is_some()),
 			"{applied:?}"
 		);
 	}
@@ -3419,10 +3754,10 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 	let refused = |request: &Value| {
 		request["messages"].as_array().is_some_and(|messages| {
 			messages.iter().any(|message| {
+				let content = message_text_content(&message["content"]);
 				message["role"] == "tool"
-					&& message["content"]
-						.to_string()
-						.contains("The new Topology leaves unfinished work without an Exit Point.")
+					&& content.contains("The new Topology omits holder")
+					&& content.contains("of unfinished work.")
 			})
 		})
 	};
@@ -3470,8 +3805,8 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"why": "Process both chapters concurrently through one worker template"
 		}],
 		"entry_points": ["worker"],
-		"exit_points": ["worker"],
-		"why_entry_exit": "Each queued chapter runs through worker and returns to Conductor"
+		"exit_points": ["boundary"],
+		"why_entry_exit": "The boundary returns the worker's chapter summaries to the Conductor."
 	});
 	let script = vec![
 		call(
@@ -3483,16 +3818,45 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			"work_handoff",
 			json!({"instruction": "Summarize the assigned chapter."}),
 		),
-		// Each item Task carries the queue's completion criteria as its Goal (#1403),
-		// so the Goal judge answers after each chapter.
-		say("Chapter 1 summary."),
-		say(r#"{"verdict":"met","reason":"Chapter 1 summarized."}"#),
-		say("Chapter 2 summary."),
-		say(r#"{"verdict":"met","reason":"Chapter 2 summarized."}"#),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Ready to close the chapter queue?"}),
+		),
 		say("Both chapters summarized."),
-		say(r#"{"verdict":"met","reason":"Both chapters summarized."}"#),
 	];
-	let scenario = Scenario::open(&fixture, false, script).await;
+	let mut conductor = script.into_iter();
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	// Match the chapter and the collector independently. Each item has its
+	// own Goal judge, and either chapter may reach the boundary first.
+	let mut collected = 0;
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(
+				r#"{"verdict":"met","reason":"The assigned chapters were summarized."}"#,
+			));
+		}
+		let tools = request["tools"].to_string();
+		if run_message_catch_up(request) {
+			return Some(say("Summarize both chapters and collect each result."));
+		}
+		if tools.contains("goal_propose") {
+			return conductor.next();
+		}
+		if tools.contains("work_return") {
+			collected += 1;
+			return Some(call(
+				"work_return",
+				json!({"content":format!("Collected summary {collected}.")}),
+			));
+		}
+		for chapter in 1..=2 {
+			if messages.contains(&format!("Item ID: ch-{chapter}")) {
+				return Some(say(&format!("Chapter {chapter} summary.")));
+			}
+		}
+		None
+	});
 	// A person may set the Work Queue's protective ceiling before the Conductor
 	// applies the document that declares the queue (ADR 0193). The stored value
 	// is what the scaler dispatches under.
@@ -3640,6 +4004,56 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		"{card}"
 	);
 
+	// The first chapter can wake the Conductor before the second return.
+	// Keep the Card open until both returns reach its input ledger.
+	let waiting = scenario
+		.advance_until(|run| {
+			matches!(&run.state,
+				aidash_domain::RunState::Waiting(wait) if wait.request_id().is_some()
+			)
+		})
+		.await;
+	let aidash_domain::RunState::Waiting(wait) = waiting.state else {
+		unreachable!()
+	};
+	let request = wait.request_id().unwrap();
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..50 {
+		if scenario
+			.runtime
+			.store
+			.run_inputs(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap()
+			.iter()
+			.any(|input| input.content == "Collected summary 2.")
+		{
+			break;
+		}
+		tick(&worker).await;
+	}
+	let inputs = scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	for summary in ["Collected summary 1.", "Collected summary 2."] {
+		assert!(
+			inputs.iter().any(|input| input.content == summary),
+			"{summary}"
+		);
+	}
+	let (status, answer) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer":"Both chapters are in. Finish."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{answer}");
 	scenario.until(RunPhase::Completed).await;
 	let card = scenario.card().await;
 	let queues = card["work_queues"]
@@ -3663,9 +4077,11 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			.find(|entry| entry["item_id"] == expected_id)
 			.unwrap_or_else(|| panic!("missing item {expected_id} in {queue}"));
 		assert_eq!(item["status"], "completed", "{item}");
-		assert_eq!(
-			item["output_dir"],
-			format!("/work/queues/chapters/{expected_id}/"),
+		// The Item Output Folder lies in the Item Task's Thread (#1846).
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/")
+				&& dir.ends_with(&format!("/queues/chapters/{expected_id}/")),
 			"{item}"
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");
@@ -4031,7 +4447,7 @@ async fn the_host_commits_and_replays_only_the_next_executable_task_group(
 		.run(&TEST_FIXTURE, member)
 		.await
 		.unwrap();
-	let duty = aidash_server::apps::workspaces::services::duties::agent_tool(
+	let duty = common::duty_tools::agent_tool(
 		&scenario.runtime,
 		&worker,
 		"receipt-duty",
@@ -4402,6 +4818,10 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 	assert_eq!(status, 200, "{posted}");
 	scenario.responses.lock().unwrap().extend([
 		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
+		call(
 			"topology_apply",
 			json!({"document":unlinked.to_string(),"revision":1,"request":posted["message_id"]}),
 		),
@@ -4473,23 +4893,41 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 		.runtime
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::Expr::cust("now() - interval '32 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(&scenario.runtime.store)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(
+			outside,
+			&scenario.runtime.store,
+		)
 		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 	let mut tx = scenario
 		.runtime
 		.store
@@ -5385,12 +5823,7 @@ async fn a_one_participant_topology_restarts_its_stopped_worker(
 	]);
 	let scenario = Scenario::start(&fixture, false, script, start).await;
 	if let Some(version) = pinned {
-		sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-			.bind(version)
-			.bind(scenario.run)
-			.execute(scenario.runtime.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		scenario.pin_conductor(version).await;
 	}
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
@@ -5567,7 +6000,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			panic!(
 				"the first worker's command never ran: {state:?} {:?} {last:?} {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 		}
 		tick(&worker).await;
@@ -5620,7 +6053,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		assert!(
 			tokio::time::Instant::now() < deadline,
@@ -5958,7 +6391,7 @@ async fn conductor_followup_with_markdown_attachments_succeeds_after_catchup(
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();

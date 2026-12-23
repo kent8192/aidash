@@ -97,6 +97,7 @@ async fn interruption_store(
 		plugin_sessions: crate::store::plugin_sessions(&keyless, &tool_clients),
 		stdio_sessions: Default::default(),
 		browser_sessions: Default::default(),
+		run_credentials: Default::default(),
 		keyless,
 		egress: Default::default(),
 		egress_prices: Default::default(),
@@ -109,6 +110,7 @@ async fn interruption_store(
 		preview_domain: None,
 		preview_pod_port: None,
 		recovery_cursors: Default::default(),
+		run_drains: Default::default(),
 		tenancies: Default::default(),
 		tool_slots: aidash_application::ports::execution::ToolSlots::new(1),
 		step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(8, 1)),
@@ -129,5 +131,7 @@ async fn interruption_store(
 		grant_peer_cache: Default::default(),
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		journal_cache: Default::default(),
 	}
 }

@@ -30,12 +30,16 @@ pub(crate) fn execution() -> String {
 		.and_where(Expr::col("kind").eq("agent"))
 		.to_string(PostgresQueryBuilder);
 	let context = Query::update()
-		.table(Alias::new("task_executions"))
+		.table(Alias::new(
+			crate::database::lock_order::LockResource::TaskExecutions.name(),
+		))
 		.value_expr(Alias::new("context"), Expr::cust("context - 'completion'"))
 		.and_where(Expr::cust("context ? 'completion'"))
 		.to_string(PostgresQueryBuilder);
 	let summary = Query::update()
-		.table(Alias::new("task_executions"))
+		.table(Alias::new(
+			crate::database::lock_order::LockResource::TaskExecutions.name(),
+		))
 		.value_expr(
 			Alias::new("context"),
 			Expr::cust(
@@ -48,12 +52,15 @@ pub(crate) fn execution() -> String {
 			"context #> '{execution_summary,content,goal}' IS NOT NULL",
 		))
 		.to_string(PostgresQueryBuilder);
-	let checks = Query::update()
-		.table(Alias::new("core_operations"))
-		.value_expr(Alias::new("state"), Expr::value("cancelled"))
-		.and_where(Expr::col("kind").eq("verification"))
-		.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
-		.to_string(PostgresQueryBuilder);
+	let checks =
+		Query::update()
+			.table(Alias::new("core_operations"))
+			.value_expr(Alias::new("state"), Expr::value("cancelled"))
+			.and_where(Expr::col("kind").eq("verification"))
+			.and_where(Expr::col("state").is_in(
+				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
+			))
+			.to_string(PostgresQueryBuilder);
 	let reads = Query::delete()
 		.from_table(Alias::new("authorization_run_reads"))
 		.and_where(Expr::col("resource_kind").eq("artifact"))

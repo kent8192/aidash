@@ -90,19 +90,6 @@ fn consult_topology() -> Value {
 // Prompt / tool / notice extractors
 // ---------------------------------------------------------------------------
 
-fn message_text_content(content: &Value) -> String {
-	if let Some(s) = content.as_str() {
-		return s.to_owned();
-	}
-	content
-		.as_array()
-		.into_iter()
-		.flatten()
-		.filter_map(|part| part["text"].as_str())
-		.collect::<Vec<_>>()
-		.join("\n")
-}
-
 /// Recovery and reminder turns can trigger compaction even when the
 /// scripted participant would otherwise have made its final call.
 fn summary_reply(body: &Value) -> Option<Value> {
@@ -121,26 +108,10 @@ fn summary_reply(body: &Value) -> Option<Value> {
 			.any(|text| text.starts_with("Run-message catch-up:"))
 			.then(|| say("Process the requested pages and check each recipient's delivery."));
 	}
-	// A continuation can surround the JSON with other user content.
-	let retained = body["messages"]
-		.as_array()?
-		.iter()
-		.rev()
-		.find_map(|message| {
-			let text = message_text_content(&message["content"]);
-			let (_, ids) = text.rsplit_once("\"previous_item_ids\":")?;
-			serde_json::Deserializer::from_str(ids)
-				.into_iter::<Vec<String>>()
-				.next()?
-				.ok()
-		})
-		.expect("Summary Stage input identifies the previously retained items");
-	Some(say(&json!({
-		"retained": retained,
-		"labels": [],
-		"prose": "Check the Work Queue ledger for outstanding requests and deliveries."
-	})
-	.to_string()))
+	execution_summary_reply(
+		body,
+		"Check the Work Queue ledger for outstanding requests and deliveries.",
+	)
 }
 
 fn extract_messages(body: &Value) -> (String, String) {
@@ -396,6 +367,23 @@ fn ask_request_id(item: &Value) -> Option<String> {
 	})
 }
 
+/// Recovery never refused to redeliver an Ask the expert's live Run received.
+/// The queue history keeps every refusal, so checking at the end covers each
+/// recheck of the scenario, with structured delivery records or (phase 1 of
+/// ADR 0239) legacy ones linked by their keys.
+async fn assert_no_redelivery_refusal(scenario: &Scenario, items: &[&str]) {
+	let card = scenario.card().await;
+	for item_id in items {
+		let item = item_record(&card, PAGES_QUEUE, item_id);
+		assert!(
+			!item["history"].as_array().is_some_and(|events| events
+				.iter()
+				.any(|event| event["operation"] == "expert_redelivery_refused")),
+			"a delivered Ask must stay verifiable: {item}"
+		);
+	}
+}
+
 fn deliver_event_count(item: &Value, recipient: &str) -> usize {
 	item["history"]
 		.as_array()
@@ -573,12 +561,12 @@ async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 				);
 			}
 			let sql = Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::value(Utc::now() - Span::seconds(5)),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(target_run_id)))
+				.and_where(Expr::col("run_id").eq(Expr::value(target_run_id)))
 				.to_string(PostgresQueryBuilder);
 			query(&sql)
 				.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
@@ -669,13 +657,34 @@ struct CollectorRecoveryState {
 	seen_item_prompts: BTreeMap<(String, String), Vec<String>>,
 	feeder_turn: usize,
 	sibling_collector_turn: usize,
-	collector_run_turns: BTreeMap<usize, usize>,
+	recovered_collector_turn: usize,
 	recovered_collector_ref_p1: Option<Uuid>,
 	recovered_collector_decide_result: Option<Value>,
 }
 
+// The collector must return p0 before it dies. Otherwise that orphaned
+// assignment stops the whole team (ADR 0216), before p1 can be delivered.
+fn return_warmup() -> Value {
+	call(
+		"work_return",
+		json!({"content":"Collected warmup p0_init."}),
+	)
+}
+
+async fn warmup_returned(s: &Scenario) -> bool {
+	use aidash_domain::{RunState, WaitingState, run_state::ResumeState};
+	// The result enters the transcript on wake. Until then the saved
+	// continuation identifies the return that parked this Run.
+	member_runs_for_seat(s, "collector").await.iter().any(|(_, run)| {
+		let RunState::Waiting(wait) = &run.state else { return false; };
+		matches!(wait.as_ref(), WaitingState::TaskWait {
+			resume: ResumeState::ToolCall(step), ..
+		} if run.recovery.team_wait && step.response.tool_calls.iter().any(|call| call.name == "work_return"))
+	})
+}
+
 /// #1588:
-/// 1. `collector` wakes on `p0_init`, parks, and exhausts worker lease recovery (`RunPhase::Failed`)
+/// 1. `collector` returns `p0_init`, parks, and exhausts worker lease recovery (`RunPhase::Failed`)
 ///    while `p1` in `pages` and `s1` in `sibling` are still active.
 /// 2. `p1` finishes Goal judgment and Fold: its Item Task completes and its keyed completion
 ///    message exists, while `collector`'s receiving ledger has 0 notices for `p1`.
@@ -865,16 +874,10 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 				let decides = tool_results_for(body, "queue_delivery_decide");
 				let seen_p1 = messages_text.contains("OCR p1 verified output.");
 				if !seen_p1 {
-					let turn = st.collector_run_turns.entry(0).or_insert(0);
-					*turn += 1;
-					return Some(call(
-						"human_request",
-						json!({"kind": "QUESTION", "prompt": "Collector ready before p1."}),
-					));
+					return Some(return_warmup());
 				}
-				let turn = st.collector_run_turns.entry(1).or_insert(0);
-				*turn += 1;
-				match *turn {
+				st.recovered_collector_turn += 1;
+				match st.recovered_collector_turn {
 					1 => {
 						let ref_p1 = *refs
 							.last()
@@ -912,21 +915,17 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		}
 	});
 
-	// The final enqueue parks the feeder in team_wait. Only the two readers
-	// and the collector have outstanding questions at this point.
+	// The final enqueue parks the feeder in team_wait. The collector
+	// returns the warmup while the two item readers hold their questions.
 	tick_until_eval_pred(
 		&scenario,
 		"p0_init delivered to collector and both item readers parked",
 		350,
 		|| async {
-			pending_human_request_matching(&scenario, "Collector ready before p1.")
-				.await
-				.is_some() && pending_human_request_matching(
-				&scenario,
-				"Hold p1 until collector fails.",
-			)
-			.await
-			.is_some() && pending_human_request_matching(
+			warmup_returned(&scenario).await
+				&& pending_human_request_matching(&scenario, "Hold p1 until collector fails.")
+					.await
+					.is_some() && pending_human_request_matching(
 				&scenario,
 				"Hold s1 until collector fails.",
 			)
@@ -941,11 +940,39 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 	assert_eq!(collector_runs_initial.len(), 1);
 	let dead_collector_run_id = collector_runs_initial[0].1.id;
 
-	// Act 1: Wake collector and exhaust worker lease recovery so its Run ends Failed.
-	let coll_req = pending_human_request_matching(&scenario, "Collector ready before p1.")
+	// Act 1: Make the collector's scheduled team wait due without giving
+	// it another assignment. Crash its worker before it can take a step.
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	answer_human(&scenario, coll_req, "Resume").await;
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			dead_collector_run_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("pending"),
+					Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
+				)
+				.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+					"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')"
+						.to_owned(),
+					vec![Expr::value(dead_collector_run_id).into()],
+				));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	exhaust_run_lease_recovery(&scenario, dead_collector_run_id).await;
 	let dead_collector = scenario
 		.runtime
@@ -1134,7 +1161,11 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		answer_human(&scenario, cond_wait, "Finish").await;
 	}
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let final_card = scenario.card().await;
 	let final_p1 = item_record(&final_card, PAGES_QUEUE, "p1");
@@ -1347,10 +1378,7 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 				st.other_collector_turn += 1;
 				Some(call("work_return", json!({"content":"Collected s1 only."})))
 			}
-			"collector" => Some(call(
-				"human_request",
-				json!({"kind": "QUESTION", "prompt": "Collector ready to be cancelled."}),
-			)),
+			"collector" => Some(return_warmup()),
 			_ => None,
 		}
 	});
@@ -1360,14 +1388,13 @@ async fn cancelled_or_missing_collector_blocks_delivery_without_replaying_to_oth
 		"collector woken and p1/s1 parked",
 		350,
 		|| async {
-			pending_human_request_matching(&scenario, "Collector ready to be cancelled.")
+			warmup_returned(&scenario).await
+				&& pending_human_request_matching(
+					&scenario,
+					"Hold p1 until collector is cancelled.",
+				)
 				.await
 				.is_some() && pending_human_request_matching(
-				&scenario,
-				"Hold p1 until collector is cancelled.",
-			)
-			.await
-			.is_some() && pending_human_request_matching(
 				&scenario,
 				"Hold s1 until collector is cancelled.",
 			)
@@ -1763,6 +1790,21 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 	.await;
 
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let structured_sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let structured_records: Vec<Value> = query_scalar(&structured_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		structured_records.len(),
+		2,
+		"always-on keyed Asks must populate ask_delivery for both asks: {structured_records:?}"
+	);
 
 	// Act: let expert answer p1 and then finish without answering p2.
 	wait_and_answer_human(
@@ -1873,6 +1915,8 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 		!p2_prompts[0].contains("Finished reviewing p1.")
 			&& !p2_prompts[0].contains("Expert reply for p1.")
 	);
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:
@@ -2041,6 +2085,32 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 	)
 	.await;
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("message_id").is_not_null())
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let records: Vec<Value> = query_scalar(&sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	for (item, request) in [("p1", &req_1), ("p2", &req_2)] {
+		assert_eq!(
+			records
+				.iter()
+				.filter(|r| r["item"] == item
+					&& r["request_id"] == request.as_str()
+					&& r["participant"] == "expert"
+					&& r["delivery_kind"] == "Initial"
+					&& r["source"].is_string()
+					&& r["task"].is_string())
+				.count(),
+			1,
+			"always-on keyed Asks must write structured delivery records"
+		);
+	}
 
 	wait_and_answer_human(
 		&scenario,
@@ -2146,6 +2216,8 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 			"{item_id} must never receive a synthesized reply"
 		);
 	}
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:

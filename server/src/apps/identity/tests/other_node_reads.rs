@@ -278,13 +278,12 @@ async fn world(provider: Provider) -> World {
 		.authenticate(&common::tenant_token(&f.store, "acme").await)
 		.await
 		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
+		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 			&f.store,
 			&actor,
 			thread,
 			serde_json::from_value(json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).unwrap(),
-		)
-		.await;
+		).await)).await;
 		assert!(configured.is_ok(), "{configured:?}");
 	}
 	// The second Node comes from the real route, as a Tenant Administrator uses it.
@@ -380,9 +379,9 @@ impl World {
 				worker.worker_once().await.unwrap();
 				let run = self.coordinator().await;
 				assert!(
-					run.error.is_none(),
+					run.causes.current_wait.is_none(),
 					"the coordinator stopped: {:?} {}",
-					run.error,
+					run.causes,
 					serde_json::to_string(&run.recovery).unwrap()
 				);
 				if self.script.stage.load(std::sync::atomic::Ordering::SeqCst) >= requests {
@@ -517,14 +516,14 @@ fn carol_reads_nothing() -> Value {
 /// endpoints (#961), so the fixture's Keyless model endpoint is refused. The
 /// refusal is legitimate; delegation itself worked (#751, item 17).
 fn stops_at_data_protection(receiver: &Run) {
-	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.error);
+	assert_eq!(receiver.phase().as_str(), "FAILED", "{:?}", receiver.causes);
 	assert!(
 		receiver
-			.error
-			.as_deref()
+			.causes
+			.end_detail()
 			.is_some_and(|error| error.contains("forbids Keyless endpoints")),
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 }
 
@@ -599,17 +598,21 @@ async fn a_withdrawn_approval_on_the_other_node_hides_nothing(#[future(awt)] pro
 		.into_iter()
 		.find(|binding| binding.entry_id == reference.id)
 		.expect("the approval exists");
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				binding.revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	for path in [&path, &run] {
 		let (status, body) = world.get(path).await;
 		assert_eq!(status, 200, "{path}: {body}");
@@ -972,7 +975,7 @@ async fn establish_delegated_read(world: &World, created: usize) -> Task {
 		receiver.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		receiver.error
+		receiver.causes
 	);
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -1368,15 +1371,20 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		.into_iter()
 		.find(|entry| entry.entry_id == reference.id)
 		.unwrap();
-	let revoked = authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			binding.revision,
-			false,
-			"deployment_administrator",
-		)
+	let revoked =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&world.sibling.node,
+					&reference,
+					binding.revision,
+					false,
+					"deployment_administrator",
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let (status, refused_by_peer) =
@@ -1393,17 +1401,21 @@ async fn a_task_the_other_node_refuses_is_not_counted(#[future(awt)] provider: P
 		json!([]),
 		"{refused_by_peer}"
 	);
-	authorization
-		.set_catalog(
-			"acme",
-			&world.sibling.node,
-			&reference,
-			revoked.revision,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&world.sibling.node,
+				&reference,
+				revoked.revision,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, current) = request(
 		&world.app,
 		&common::administrator_token(&world.f.store.pool).await,
@@ -1771,13 +1783,22 @@ async fn a_read_does_not_wait_for_a_writer_holding_the_distribution_lock(
 	world.run_coordinator(WITHOUT_DELEGATION).await;
 	let child = world.handed_over().await;
 	let path = format!("/api/tasks/{}/executions", child.id);
-	let driver = world.f.store.pool.fixture_driver().clone();
 	// The key is the one `marketplace::services::storage::lock` takes.
-	let mut writer = driver.begin().await.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(74003201)")
-		.execute(&mut *writer)
+	let mut writer = world
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		writer.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryDistribution,
+		aidash_server::database::lock_order::LockKey::Int(74_003_201),
+		vec![reinhardt::query::Expr::value(74_003_201_i64).into()],
+	)
+	.await
+	.unwrap();
 	let started = std::time::Instant::now();
 	let (status, body) = tokio::time::timeout(Duration::from_secs(30), world.get(&path))
 		.await
@@ -1924,7 +1945,9 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 				"the coordinator went on: {:?}",
 				run.phase()
 			);
-			if run.error.is_some() || matches!(run.phase().as_str(), "FAILED" | "CANCELLED") {
+			if run.causes.current_wait.is_some()
+				|| matches!(run.phase().as_str(), "FAILED" | "CANCELLED")
+			{
 				return run;
 			}
 			tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1932,6 +1955,11 @@ async fn a_denied_registry_read_stops_a_running_run_that_found_the_agent(
 	})
 	.await
 	.expect("the coordinator stops");
-	assert_ne!(stopped.phase().as_str(), "COMPLETED", "{:?}", stopped.error);
+	assert_ne!(
+		stopped.phase().as_str(),
+		"COMPLETED",
+		"{:?}",
+		stopped.causes
+	);
 	world.close().await;
 }
