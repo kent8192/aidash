@@ -3,26 +3,51 @@
 //! It answers the Runner's three read routes from the manifest and the Tenant's
 //! blobs, so `file_read` and `file_search` keep their results and limits. Every
 //! other route is refused: nothing runs and nothing is written here.
+use super::patterns::{IgnoreRules, Rule};
 use crate::ports::{
 	blob_store::BlobStore,
 	capabilities::execution_pod::{
 		ExecutionPodError, ExecutionPodErrorCode, FileChunk, FileManifestRequest,
-		FileManifestResult, FileMatch, FileReadRequest, FileSearchRequest, FileSearchResult,
-		ManifestFile, SearchPosition,
+		FileManifestResult, FileReadRequest, FileSearchRequest, FileSearchResult, ManifestFile,
 	},
 };
 use aidash_domain::capabilities::Digest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt as _;
+
+mod search;
 
 type Result<T> = std::result::Result<T, ExecutionPodError>;
 
-/// A line search reads at most this much of one file; a larger file is skipped,
-/// as the Runner skips files it cannot read as text.
-const SEARCH_FILE_BYTES: u64 = 4 << 20;
-/// A matched line is cut to this many bytes and marked truncated.
-const SNIPPET_BYTES: usize = 500;
+/// How many ignore rules, and how many bytes of them, one listing takes from a
+/// tree. A Task wrote them, and every Tenant shares the server that compiles
+/// them.
+const IGNORE_RULES: usize = 10_000;
+const IGNORE_RULE_BYTES: usize = 256 << 10;
+/// The Runner's limit for one file operation.
+const LISTING_TIME: Duration = Duration::from_secs(30);
+
+/// The ignore rules one listing has read, by directory.
+#[derive(Default)]
+struct IgnoreCache {
+	directories: BTreeMap<String, IgnoreRules>,
+	rules: usize,
+	bytes: usize,
+}
+
+/// A file's place in a manifest: its directory's components, then its name,
+/// so a directory's files come before those below it.
+fn manifest_order(path: &str) -> (Vec<&str>, &str) {
+	let mut parts: Vec<_> = path.split('/').collect();
+	let name = parts.pop().unwrap_or_default();
+	(parts, name)
+}
+
+/// The order a line search walks the files in.
+fn component_order(a: &str, b: &str) -> std::cmp::Ordering {
+	a.split('/').cmp(b.split('/'))
+}
 
 /// One stored file: its content digest and size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,20 +86,11 @@ fn under(path: &str, root: &str) -> bool {
 	is_tree_root(root) || path == root || path.starts_with(&format!("{root}/"))
 }
 
-fn glob(pattern: &str) -> Result<regex::Regex> {
-	let mut expression = String::from("^");
-	for character in pattern.chars() {
-		match character {
-			'*' => expression.push_str(".*"),
-			'?' => expression.push('.'),
-			other => expression.push_str(&regex::escape(&other.to_string())),
-		}
-	}
-	expression.push('$');
-	regex::RegexBuilder::new(&expression)
-		.size_limit(1 << 20)
-		.build()
-		.map_err(|_| refused("invalid glob"))
+fn rules(patterns: &[String]) -> Result<Vec<Rule>> {
+	patterns
+		.iter()
+		.map(|pattern| Rule::new(pattern).map_err(|_| refused("invalid glob")))
+		.collect()
 }
 
 impl StoredTree {
@@ -128,31 +144,125 @@ impl StoredTree {
 		})
 	}
 
-	pub fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
-		let include: Vec<regex::Regex> = request
-			.include
-			.iter()
-			.map(|g| glob(g))
-			.collect::<Result<_>>()?;
-		let exclude: Vec<regex::Regex> = request
-			.exclude
-			.iter()
-			.map(|g| glob(g))
-			.collect::<Result<_>>()?;
+	/// Whether the ignore files `names`, read from each of the path's
+	/// directories, leave `path` out. A rule below an ignored directory cannot
+	/// bring it back.
+	async fn ignored(&self, path: &str, names: &[String], cache: &mut IgnoreCache) -> Result<bool> {
+		if names.is_empty() {
+			return Ok(false);
+		}
+		let parts: Vec<_> = path.split('/').collect();
+		for end in 1..=parts.len() {
+			let mut ignored = false;
+			for depth in 0..end {
+				let directory = parts[..depth].join("/");
+				if !cache.directories.contains_key(&directory) {
+					let rules = self.ignore_rules(&directory, names, cache).await?;
+					// The files come directory by directory, so only those
+					// above this one are read again.
+					cache.directories.retain(|above, _| {
+						above.is_empty() || directory.starts_with(&format!("{above}/"))
+					});
+					cache.directories.insert(directory.clone(), rules);
+				}
+				let relative = parts[depth..end].join("/");
+				if let Some(verdict) =
+					cache.directories[&directory].verdict(&relative, end < parts.len())
+				{
+					ignored = verdict;
+				}
+			}
+			if ignored {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	async fn ignore_rules(
+		&self,
+		directory: &str,
+		names: &[String],
+		cache: &mut IgnoreCache,
+	) -> Result<IgnoreRules> {
+		let mut rules = Vec::new();
+		for name in names {
+			let path = if directory.is_empty() {
+				name.clone()
+			} else {
+				format!("{directory}/{name}")
+			};
+			let Some(file) = self.files.get(&path) else {
+				continue;
+			};
+			if file.size > 1 << 20 {
+				return Err(refused("ignore file exceeds limit"));
+			}
+			let bytes = self.bytes(file, 0, file.size).await?;
+			if let Ok(text) = std::str::from_utf8(&bytes) {
+				for line in IgnoreRules::lines(text) {
+					cache.rules += 1;
+					cache.bytes += line.len();
+					if cache.rules > IGNORE_RULES || cache.bytes > IGNORE_RULE_BYTES {
+						return Err(refused(
+							"the ignore files hold more than 10000 rules or 256 KiB of them; list a smaller root",
+						));
+					}
+					rules.push(line.to_owned());
+				}
+			}
+		}
+		if rules.is_empty() {
+			return Ok(IgnoreRules::default());
+		}
+		IgnoreRules::new(&rules).map_err(|error| match error {
+			regex::Error::CompiledTooBig(_) => refused("the ignore rules are too complex"),
+			_ => refused("invalid ignore rule"),
+		})
+	}
+
+	pub async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
+		tokio::time::timeout(LISTING_TIME, self.manifest(request))
+			.await
+			.unwrap_or_else(|_| {
+				Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::FileTimeLimit,
+					message: "file operation exceeded its 30 s time budget".into(),
+					call: None,
+				})
+			})
+	}
+
+	async fn manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
+		let include = rules(&request.include)?;
+		let exclude = rules(&request.exclude)?;
 		let limit = request.max_files.map_or(usize::MAX, |n| n as usize);
 		let mut files = Vec::new();
 		let mut truncated = false;
-		for (path, file) in &self.files {
+		let mut cache = IgnoreCache::default();
+		let mut entries: Vec<_> = self.files.iter().collect();
+		entries.sort_by_cached_key(|(path, _)| manifest_order(path));
+		let after = request.after.as_deref().map(manifest_order);
+		for (seen, (path, file)) in entries.into_iter().enumerate() {
+			if seen % 64 == 0 || cache.rules > 64 {
+				// Matching alone never waits. Let others run, and the time limit act.
+				tokio::task::yield_now().await;
+			}
 			if !under(path, &request.root)
-				|| request
-					.after
-					.as_deref()
-					.is_some_and(|after| path.as_str() <= after)
+				|| after
+					.as_ref()
+					.is_some_and(|after| manifest_order(path) <= *after)
 			{
 				continue;
 			}
-			let included = include.iter().any(|g| g.is_match(path));
-			if !included && exclude.iter().any(|g| g.is_match(path)) {
+			let included = include.iter().any(|rule| rule.matches(path));
+			if !included
+				&& (path.split('/').any(|part| part == ".git")
+					|| exclude.iter().any(|rule| rule.matches(path))
+					|| self
+						.ignored(path, &request.ignore_files, &mut cache)
+						.await?)
+			{
 				continue;
 			}
 			if files.len() == limit {
@@ -179,85 +289,6 @@ impl StoredTree {
 			files,
 			skipped_symlinks: Vec::new(),
 			truncated,
-		})
-	}
-
-	pub async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult> {
-		let pattern = if request.regex {
-			regex::RegexBuilder::new(&request.pattern)
-				.size_limit(1 << 20)
-				.build()
-				.map_err(|_| refused("invalid regular expression"))?
-		} else {
-			regex::RegexBuilder::new(&regex::escape(&request.pattern))
-				.build()
-				.map_err(|_| refused("invalid pattern"))?
-		};
-		let glob = request.glob.as_deref().map(glob).transpose()?;
-		let started = Instant::now();
-		let mut matches = Vec::new();
-		let max = request.max_results as usize;
-		for (path, file) in &self.files {
-			if let Some(after) = &request.after
-				&& path.as_str() < after.path.as_str()
-			{
-				continue;
-			}
-			if !request.path.as_deref().is_none_or(|root| under(path, root))
-				|| !glob.as_ref().is_none_or(|g| g.is_match(path))
-				|| file.size > SEARCH_FILE_BYTES
-			{
-				continue;
-			}
-			if started.elapsed().as_secs() >= request.seconds.max(1) {
-				return Ok(FileSearchResult {
-					matches,
-					truncated: true,
-					next: Some(SearchPosition {
-						path: path.clone(),
-						line: 0,
-					}),
-				});
-			}
-			let bytes = self.bytes(file, 0, file.size).await?;
-			let Ok(text) = std::str::from_utf8(&bytes) else {
-				continue;
-			};
-			let skip = match &request.after {
-				Some(after) if after.path == *path => after.line,
-				_ => 0,
-			};
-			for (index, line) in text.lines().enumerate() {
-				let number = index as u64 + 1;
-				if number <= skip || !pattern.is_match(line) {
-					continue;
-				}
-				if matches.len() == max {
-					return Ok(FileSearchResult {
-						matches,
-						truncated: true,
-						next: Some(SearchPosition {
-							path: path.clone(),
-							line: number - 1,
-						}),
-					});
-				}
-				let mut end = line.len().min(SNIPPET_BYTES);
-				while !line.is_char_boundary(end) {
-					end -= 1;
-				}
-				matches.push(FileMatch {
-					path: path.clone(),
-					line: number,
-					text: line[..end].to_owned(),
-					truncated: end < line.len(),
-				});
-			}
-		}
-		Ok(FileSearchResult {
-			matches,
-			truncated: false,
-			next: None,
 		})
 	}
 }
@@ -363,7 +394,7 @@ impl crate::ports::capabilities::execution_pod::ExecutionPodRuntime for StoredTr
 		_outside: &mut crate::OutsideTx,
 		request: &FileManifestRequest,
 	) -> Result<FileManifestResult> {
-		StoredTree::file_manifest(self, request)
+		StoredTree::file_manifest(self, request).await
 	}
 	async fn preview_start(
 		&self,
