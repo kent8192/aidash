@@ -2767,3 +2767,34 @@ async fn phase2_dispatch_overlaps_topic_transactions(
 	}
 	read.commit().await.unwrap();
 }
+
+/// ADR 0242: the switch for direct edits does not stop Dreaming.
+#[rstest]
+#[tokio::test]
+async fn dreaming_continues_while_memory_edit_is_disabled(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	sqlx::query("INSERT INTO tenant_execution_settings(tenant,lease_recovery_limit,revision,updated_at,updated_by,disabled_preinstalled_tools) VALUES('acme',5,1,now(),'alice','[\"aidash.memory_edit\"]')")
+		.execute(pool.fixture_driver())
+		.await
+		.unwrap();
+	let target = job(
+		MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+		"dream.md",
+	);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let learned = source(&mut tx).await.unwrap();
+	episode(&mut tx, &target, [learned].into(), "still learned")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	assert!(
+		active(&mut tx, &target)
+			.await
+			.unwrap()
+			.body
+			.contains("still learned")
+	);
+}
