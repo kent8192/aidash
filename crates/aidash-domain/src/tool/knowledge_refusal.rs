@@ -117,7 +117,6 @@ pub enum KnowledgeRefusal {
 	},
 	CapabilitySearchCursorInvalid,
 
-	SkillUnavailable,
 	SkillFileUnavailable,
 	SkillContentChanged,
 	SkillDigestInvalid,
@@ -478,11 +477,6 @@ impl Explain for KnowledgeRefusal {
 				FailsAgain,
 			),
 
-			Self::SkillUnavailable => new(
-				agent_code!("skill_unavailable"),
-				statement!("This Run has no Skill with that id."),
-				FailsAgain,
-			),
 			Self::SkillFileUnavailable => new(
 				agent_code!("skill_file_unavailable"),
 				statement!("The Skill has no readable file at that path."),

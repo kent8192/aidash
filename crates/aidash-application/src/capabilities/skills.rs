@@ -254,7 +254,7 @@ pub async fn invoke(
 	let skill = pinned
 		.iter_mut()
 		.find(|p| p.metadata.skill_id == id)
-		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillUnavailable.boxed()))?;
+		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
 	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
 		return Err(Error::ToolRefused(
 			KnowledgeRefusal::SkillContentChanged.boxed(),
@@ -265,7 +265,7 @@ pub async fn invoke(
 		.files
 		.iter()
 		.find(|f| f.path == path)
-		.ok_or_else(|| Error::ToolRefused(KnowledgeRefusal::SkillFileUnavailable.boxed()))?;
+		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
 	let bytes = scope.read_skill_file(file).await?;
 	let Ok(text) = std::str::from_utf8(&bytes) else {
 		return Ok(json!(SkillReadOutcome::PinnedBinary {
