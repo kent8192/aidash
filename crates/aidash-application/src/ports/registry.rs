@@ -66,8 +66,8 @@ pub trait DefinitionLookup: Send {
 	/// A Source can bind only what the person registering it may read, because
 	/// whoever may run its Agent can then read it too (ADR 0114).
 	async fn require_reference_read(&mut self, _: uuid::Uuid) -> Result<()> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
 		))
 	}
 	/// The Tenant's stored Agent Plugin copy with this tree digest, as registration and
@@ -84,8 +84,8 @@ pub trait DefinitionLookup: Send {
 		&mut self,
 		_: &aidash_domain::registry::Projection,
 	) -> Result<()> {
-		Err(crate::Error::Internal(
-			"this host does not implement the operation".into(),
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
 		))
 	}
 	async fn executor_kind(&mut self, id: &str, version: &str) -> Result<Option<String>> {

@@ -698,6 +698,18 @@ async fn a_boundary_that_is_not_a_step_boundary_is_invalid(world: World) {
 	assert_eq!(world.0.lock().unwrap().charges, 0);
 }
 #[rstest]
+#[tokio::test]
+async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_invalid(world: World) {
+	let boundary = json!("not a step boundary");
+	world.0.lock().unwrap().record.as_mut().unwrap().boundary = boundary.clone();
+	let mut input = world.input();
+	input.boundary = boundary;
+	assert!(matches!(
+		verify(&world, &world, &world, "aidash://home", input).await,
+		Err(Error::Invalid(_))
+	));
+}
+#[rstest]
 #[case("grant")]
 #[case("binding")]
 #[case("peer.verify")]
