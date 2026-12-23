@@ -393,7 +393,9 @@ impl Controller {
 		serde_json::from_slice(&result.stdout.data).map_err(|_| unavailable())
 	}
 	/// The verified result that ends `r`, or `None` when the helper answered that
-	/// there is none. An error means that the helper gave no answer.
+	/// there is none it can read. An unreadable or unverified result counts as
+	/// none, so it cannot keep an expired command from being stopped. An error
+	/// means that the helper gave no answer.
 	async fn saved_result(&self, r: &Value, pod: &str) -> Reply<Option<Value>> {
 		let id = field(r, "operation_id")?;
 		let result = self.helper_exec(pod, &["result", id]).await;
@@ -592,8 +594,10 @@ impl Controller {
 				adopted
 			};
 			// A pending stop moves to the process that still runs, before the command
-			// itself ends. The time limit of the command does not apply to it.
+			// itself ends. The time limit of the command does not apply to it, and
+			// neither does a stop of the waiting commands alone (ADR 0148).
 			let carried = r["stop_pending"] == true
+				&& r["stop_waiting_only"] != true
 				&& r["requested_stop_reason"] != "timed_out"
 				&& active(&adopted);
 			if carried {
@@ -1081,6 +1085,11 @@ impl Controller {
 			let id = field(&r, "operation_id")?.to_owned();
 			// An earlier turn may have ended this record together with its own.
 			r = read(&self.command_file(&id)?).map_err(|_| unavailable())?;
+			// Recorded with the pending stop, which a restarted Runner repeats. It
+			// never narrows a stop of everything that is still pending.
+			r["stop_waiting_only"] = json!(
+				filter == "cancel" && (r["stop_pending"] != true || r["stop_waiting_only"] == true)
+			);
 			if self.settle(&mut r, Some(reason)).await.is_err()
 				|| active(&r)
 				|| self.left_to_stop(&r)?.is_some()

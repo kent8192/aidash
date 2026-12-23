@@ -1220,6 +1220,35 @@ async fn refused_stop_of_an_ended_command_stops_the_process_it_left_running() {
 }
 
 #[tokio::test]
+async fn cancelling_the_waiting_commands_keeps_the_process_one_of_them_left_running() {
+	let ensure = request("/pods/ensure");
+	let submit = request("/commands/submit");
+	let route = |name| path(&submit).replace("/commands/submit", name);
+	let id = submit["body"]["operation_id"].as_str().unwrap();
+	let left = format!("{id}.left");
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	server.call(path(&ensure), Some(&ensure["body"])).await;
+	server.call(path(&submit), Some(&submit["body"])).await;
+	*cluster.leaves_running.lock().unwrap() = Some(id.to_owned());
+	let record = |operation: &str| command_record(root.path(), &submit["body"], operation);
+	let (status, reply) = server
+		.exchange(&route("/runs/cancel"), Some(&submit["body"]))
+		.await;
+	assert_eq!(status, 200, "{reply}");
+	assert_eq!(record(id)["status"], "completed");
+	assert_eq!(record(&left)["status"], "running");
+	assert_ne!(record(&left)["stop_pending"], true);
+	// A stop of the whole Run still ends it.
+	let (status, reply) = server
+		.exchange(&route("/runs/stop"), Some(&submit["body"]))
+		.await;
+	assert_eq!(status, 200, "{reply}");
+	assert_eq!(record(&left)["status"], "stopped");
+}
+
+#[tokio::test]
 async fn expired_command_is_stopped_only_when_it_has_no_saved_result() {
 	let ensure = request("/pods/ensure");
 	let submit = request("/commands/submit");
