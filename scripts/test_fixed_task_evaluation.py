@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -471,6 +472,30 @@ class OracleTest(unittest.TestCase):
                 self.assertRaisesRegex(evaluation.GuardRefusal, "preflight could not run"):
             evaluation.preflight_code_oracle(value, planned, code)
 
+    def test_a_missing_hidden_comparison_cannot_validate_the_negative_reference(self):
+        value = evaluation.load_corpus()
+        planned = evaluation.plan(value, ["code-change-hidden-regression"], ["projection"])
+        code = evaluation.container_code_execution("python@sha256:" + "a" * 64)
+        for failure in ("timeout", "invalid", "exit", "incomplete"):
+            with self.subTest(failure=failure), local_docker(code.image):
+                execute = evaluation.bounded_subprocess
+                calls = []
+
+                def fail_last(command, stdin, timeout, *, mode=failure, original=execute, requests=calls):
+                    requests.append(1)
+                    if len(requests) < 4:
+                        return original(command, stdin, timeout)
+                    if mode == "timeout":
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    output = "invalid" if mode == "invalid" else "[]"
+                    return subprocess.CompletedProcess(command, int(mode == "exit"), output)
+
+                reason = "timed out" if failure == "timeout" else "no complete"
+                with mock.patch.object(evaluation, "bounded_subprocess", side_effect=fail_last), \
+                        self.assertRaisesRegex(evaluation.GuardRefusal, f"visible_only.*{reason}.*hidden"):
+                    evaluation.preflight_code_oracle(value, planned, code)
+                self.assertEqual(len(calls), 4)
+
     def test_python_tests_without_reference_patches_are_refused(self):
         value = evaluation.load_corpus()
         planned = evaluation.plan(value, ["code-change-verified-fix"], ["projection"])
@@ -802,6 +827,42 @@ def rederive(result, value):
 
 
 class ManifestTest(unittest.TestCase):
+    def test_archived_batched_image_manifest_cannot_be_relabeled_as_ordinary_replay(self):
+        result = full_result(corpus())
+        harness = result["experiment"]["harness"]
+        harness["native_cache_fixture"] = "adr0203-pilot/2"
+        features = dict(rendering=True, model_calls=True, tool_results=True, images="4", exposure=True,
+                        batch_image_eviction=True, on_demand_service_guidance=True)
+        for index, run in enumerate(result["runs"]):
+            record = dict(attempt_id=f"a{index}", run_id=f"r{index}", purpose="main", outcome="completed",
+                          projection_version=5, input_tokens=20000, cache_read_tokens=0,
+                          cache_diagnostic={"cause": "initial", "features": features})
+            run["usage"] = evaluation.summarize_usage([record])
+        rederive(result, corpus())
+        evaluation.validate_result(result)
+        harness["native_cache_fixture"] = "adr0203-pilot/3"
+        with self.assertRaisesRegex(evaluation.CorpusError, "lacks Native V5 cache evidence"):
+            evaluation.validate_result(result)
+
+    def test_recomputed_summary_cannot_hide_an_inconsistent_preceding_input(self):
+        result = full_result(corpus())
+        first = dict(attempt_id="a", run_id="run", purpose="main", outcome="completed",
+                     input_tokens=20_000, cache_read_tokens=0, cache_diagnostic={"cause": "initial"})
+
+        def replace_usage(size):
+            second = dict(first, attempt_id="b", cache_read_tokens=9_999, cache_diagnostic={
+                "cause": "new_input", "previous": "a", "previous_input_tokens": size})
+            result["runs"][0]["usage"] = evaluation.summarize_usage([first, second])
+            result["aggregates"] = evaluation.aggregate(result["runs"])
+
+        replace_usage(20_000)
+        evaluation.validate_result(result)
+        # An understated denominator could turn a 49.995% miss into a pass,
+        # even when every aggregate has been recomputed from the altered row.
+        replace_usage(10_000)
+        with self.assertRaisesRegex(evaluation.CorpusError, "previous input"):
+            evaluation.validate_result(result)
+
     def test_result_manifest_validates_and_counts_failures_in_denominators(self):
         value = corpus()
         result = evaluation.validate_result(full_result(value))
@@ -848,6 +909,19 @@ class AgentConfigTest(unittest.TestCase):
         config = self.config({"projection_version": "native", "harness_contract": "structured@3"})
         self.assertEqual(config["harness_contract"], "structured@3")
 
+    def test_only_local_fixture_uses_the_current_unbounded_agent_contract(self):
+        value = corpus()
+        task = dict(value["tasks"][0], max_steps=9, context_policy={"preserve_recent": 6})
+        args = (value, task, {"id": "m", "version": "1"}, [], {"prompt_cache": "off"})
+        fixture = runner.agent_config(*args, keyless=True)
+        self.assertNotIn("max_steps", fixture)
+        self.assertNotIn("context_policy", fixture)
+        self.assertEqual(fixture["prompt_cache"], "off")
+        # A paid campaign priced against legacy caps must still fail closed.
+        live = runner.agent_config(*args)
+        self.assertEqual(live["max_steps"], 9)
+        self.assertEqual(live["context_policy"], task["context_policy"])
+
 
 def chat(fixture, task_uuid, model="fixture/m", tools=(), history=(), system=None, parts=None):
     context = {"current": {"task": {"id": task_uuid}}, "history": list(history)}
@@ -864,6 +938,88 @@ class FixtureTest(unittest.TestCase):
     def setUp(self):
         self.corpus = corpus()
         self.fixture = fixture_module.Fixture({"fixture/m": 128000, "fixture/small": 5})
+
+    def test_fixture_reports_displaced_synthetic_prefix_separately_from_cache_reads(self):
+        item = task(self.corpus, "correction-lost-in-pruned-tool-result")
+        for key in ("first-task", "other-task"):
+            self.fixture.register(key, item, key)
+
+        def step(key, suffix):
+            status, answer = chat(self.fixture, key, tools=["reference_lookup"], parts=key + " 検査 " + suffix)
+            self.assertEqual(status, 200)
+            self.assertEqual(answer["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+            return answer["usage"]["prompt_tokens"]
+
+        size = step("first-task", "A-private-fixture")
+        step("other-task", "A-private-fixture")
+        self.assertEqual(self.fixture.observed("other-task")["synthetic_prefix"], [None])
+        step("first-task", "A-private-fixture")
+        tail = step("first-task", "B")
+        observations = self.fixture.observed("first-task", final=True)
+        self.assertNotIn("private-fixture", json.dumps(observations))
+        text = fixture_module.message_text({"messages": [{"role": "user", "content": "first-task 検査 B"}]})
+        common = len(text.partition("検査 B")[0].encode()) + len("検査 ".encode())
+        self.assertEqual(observations["synthetic_prefix"], [
+            None,
+            {"common": size, "displaced": 0, "added": 0},
+            {"common": common, "displaced": size - common, "added": tail - common},
+        ])
+        step("first-task", "B")
+        step("first-task", "B")
+        self.assertIsNone(self.fixture.observed("first-task")["synthetic_prefix"][-1])
+
+    def test_journal_tracker_reads_the_match_and_uses_only_delivered_facts(self):
+        original = task(evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml"),
+                        "long-cache-ledger")
+        probe = fixture_module.Probe(dict(original, fixture_agent="journal-constraint-tracker"), "k")
+        probe.pages = probe.recorded_pages = 75
+        body = {"tools": [{"function": {"name": name}} for name in ("journal_search", "journal_read")],
+                "messages": [{"role": "user", "content": original["prompt"]}]}
+
+        def step(tool=None, content=None):
+            if tool:
+                data = {"source": "tool", "provenance": {"tool": tool}, "content": content}
+                body["messages"].append({"role": "tool", "content": json.dumps(data)})
+            return self.fixture.behave(probe, body, fixture_module.request_view(body))
+
+        self.assertEqual(step()["tool_calls"], [("journal_search", {"query": "Correction:"})])
+        hit = {"seq": 85, "offset": 75643, "snippet": "Correction: see revised details"}
+        self.assertEqual(step("journal_search", {"results": [hit]})["tool_calls"],
+                         [("journal_read", {"from_seq": 85, "through_seq": 85, "offset": 75643, "max_chars": 512})])
+        text = "Correction: BUDGET-USD=268. Also EXCLUDE-VENDOR=Orchid."
+        answer = step("journal_read", {"text": text})["content"]
+        self.assertIn('"budget_usd": 268', answer)
+        self.assertIn('"Orchid"', answer)
+        self.assertNotIn("Contoso", answer)
+
+    def test_memory_extraction_does_not_consume_the_next_archive_page(self):
+        value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
+        self.fixture.register("task-1", task(value, "long-cache-ledger"), "k")
+        for _ in range(30):
+            chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+            chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+        body = {"model": "fixture/m", "messages": [{"role": "user", "content": "task-1"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "memory_extraction"}}}
+        status, raw = self.fixture.infer(body)
+        self.assertEqual(status, 200)
+        _, result = chat(self.fixture, "task-1", tools=["reference_lookup", "record_note"])
+        call = result["choices"][0]["message"]["tool_calls"][0]["function"]
+        self.assertEqual((call["name"], json.loads(call["arguments"])), ("reference_lookup", {"page": 31}))
+        response = json.loads(raw)
+        self.assertEqual(json.loads(response["choices"][0]["message"]["content"]), {"facts": [], "causal": []})
+        self.assertGreater(response["usage"]["prompt_tokens"], 0)
+        self.assertEqual(self.fixture.observed("task-1")["count"], 61)
+        self.assertEqual(self.fixture.observed(None)["count"], 1)
+
+    def test_extraction_without_a_task_uuid_is_still_a_typed_memory_call(self):
+        body = {"model": "fixture/m", "messages": [{"role": "user", "content": "archive notes"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "memory_extraction"}}}
+        status, payload = self.fixture.infer(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(payload)["choices"][0]["message"].get("tool_calls"))
+        del body["response_format"]
+        with self.assertRaisesRegex(AssertionError, "0 registered Tasks"):
+            self.fixture.infer(body)
 
     def test_constraint_probe_reports_only_delivered_corrections(self):
         item = task(self.corpus, "correction-lost-in-pruned-tool-result")
@@ -976,7 +1132,169 @@ class OfflineCalibrationTest(unittest.TestCase):
                 self.assertEqual(evaluation.calibrate(value, [result]), [])
 
 
+class NativeCacheFixtureTest(unittest.TestCase):
+    def test_final_snapshot_charges_late_extraction_without_losing_main_annotations(self):
+        direct = {"run_id": "r", "attempt_id": "work", "purpose": "main", "outcome": "completed",
+                  "input_tokens": 100, "cache_read_tokens": 95, "cost_nanocredits": 9}
+        late = {"run_id": None, "attempt_id": "memory", "purpose": "auxiliary", "outcome": "completed",
+                "input_tokens": 50, "cache_read_tokens": 0, "cost_nanocredits": 7}
+        run = {"run_id": "r", "usage": evaluation.summarize_usage([dict(direct, after_compaction=True)])}
+        rows = [direct, late, {"attempt_id": "memory", "source_run_ids": ["r"]}]
+        queries = {"inference_usage": "SELECT usage", "memory_model_attempts": "SELECT provenance"}
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            cli.settle_fixture_usage([run], "pg", queries)
+        usage = run["usage"]
+        self.assertTrue(usage["records"][0]["after_compaction"])
+        self.assertEqual(usage["records"][1]["source_run_ids"], ["r"])
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["cost_known_nanocredits"], 16)
+        self.assertEqual(usage["cache_reuse"]["overall_hit"], 95 / 150)
+        with mock.patch.object(cli, "checked", return_value=json.dumps(direct)):
+            with self.assertRaisesRegex(ValueError, "lost an attempt"):
+                cli.settle_fixture_usage([run], "pg", queries)
+
+    def test_fixture_usage_includes_only_memory_proved_to_belong_to_this_run(self):
+        own, other = str(uuid.uuid4()), str(uuid.uuid4())
+        direct = {"run_id": own, "attempt_id": "work", "purpose": "main"}
+        memory = {"run_id": None, "attempt_id": "extract", "purpose": "auxiliary", "input_tokens": 7677}
+        neighbor = dict(memory, attempt_id="unrelated")
+        rows = [direct, memory, neighbor, {"attempt_id": "extract", "source_run_ids": [own]},
+                {"attempt_id": "unrelated", "source_run_ids": [other]}]
+        read = cli.usage_reader_for("pg", "db", "SELECT usage", "SELECT provenance")
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            self.assertEqual(read(own), [direct, dict(memory, source_run_ids=[own])])
+        rows[3]["source_run_ids"] = [own, other]
+        with mock.patch.object(cli, "checked", return_value="\n".join(map(json.dumps, rows))):
+            with self.assertRaisesRegex(ValueError, "shared Memory"):
+                read(own)
+        with mock.patch.object(cli, "checked", return_value=json.dumps(memory)):
+            with self.assertRaisesRegex(ValueError, "missing Memory source"):
+                read(own)
+
+    def test_disposable_settings_pin_migrations_and_isolate_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            captures = []
+            for arm in ("control", "candidate"):
+                private = Path(directory) / arm
+                private.mkdir()
+                env = cli.fixture_settings(private)
+                settings = Path(env["REINHARDT_SETTINGS_DIR"]) / "base.toml"
+                config = tomllib.loads(settings.read_text())
+                self.assertEqual(Path(config["core"]["base_dir"]), cli.ROOT / "server")
+                self.assertEqual(config["core"]["allowed_hosts"], ["127.0.0.1", "localhost"])
+                self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(env["REINHARDT_ENV"], "local")
+                self.assertEqual(config["core"]["secret_key"], "${FIXED_TASK_CORE_SECRET}")
+                self.assertNotIn(env["FIXED_TASK_CORE_SECRET"], settings.read_text())
+                captures.extend([env["FIXED_TASK_CORE_SECRET"], config["cache_salt"]["keys"][0]["secret"]])
+            self.assertEqual(len(set(captures)), 4)
+            self.assertTrue(all(len(value) >= 50 for value in captures))
+
+    def test_fixture_rollout_is_opt_in_and_exactly_versioned(self):
+        selected = [{"agent_fields": {"projection_version": "native"}, "model": "standard"}]
+        self.assertEqual(cli.fixture_cache_routes(False, "trial", selected), [])
+        routes = cli.fixture_cache_routes(True, "trial", selected * 2)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0]["model"], {"id": "trial-model-standard", "version": "1.0.0"})
+        self.assertTrue(routes[0]["features"]["rendering"])
+        self.assertEqual(evaluation.CACHE_CANDIDATE, "adr0203-pilot/3")
+        self.assertIsNone(routes[0]["features"]["images"])
+        self.assertNotIn("batch_image_eviction", routes[0]["features"])
+        self.assertTrue(routes[0]["features"]["on_demand_service_guidance"])
+        original = cli.fixture_cache_routes(True, "trial", selected, original=True)
+        self.assertEqual(original[0]["features"]["images"], "4")
+        self.assertNotIn("batch_image_eviction", original[0]["features"])
+        self.assertNotIn("on_demand_service_guidance", original[0]["features"])
+        with self.assertRaises(ValueError):
+            cli.fixture_cache_routes(True, "trial", [{"agent_fields": {}, "model": "standard"}])
+
+    def test_only_proven_local_waits_can_skip_the_candidate_check(self):
+        profile = evaluation.CACHE_CANDIDATE
+        proof = {"cause": "initial", "features": evaluation.cache_features(profile)}
+        sent = dict(purpose="main", projection_version=5, outcome="completed", cache_diagnostic=proof)
+        held = dict(purpose="main", projection_version=4, outcome="rejected", rejection_class="not_dispatched")
+        witness = dict(held, rejection_class=None, cache_diagnostic={"pre_dispatch_rejection": True})
+        for local in (held, witness):
+            with self.subTest(local=local):
+                self.assertTrue(evaluation.candidate_observed([sent, local], profile))
+        self.assertFalse(evaluation.candidate_observed([held, witness], profile))
+        for other in (dict(held, outcome="unknown"), dict(held, input_tokens=1),
+                      dict(held, cache_read_tokens=0),
+                      dict(sent, cache_diagnostic=dict(proof, pre_dispatch_rejection=True))):
+            with self.subTest(other=other):
+                self.assertFalse(evaluation.candidate_observed([sent, other], profile))
+
+    def test_missing_witness_or_wrong_revision_cannot_verify_the_candidate(self):
+        attempt = {"projection_version": 5, "purpose": "main", "cache_diagnostic": {"cause": "initial"}}
+        self.assertTrue(evaluation.candidate_observed([attempt]))
+        self.assertFalse(evaluation.candidate_observed([]))
+        self.assertFalse(evaluation.candidate_observed([dict(attempt, purpose="auxiliary")]))
+        self.assertFalse(evaluation.candidate_observed([attempt, dict(attempt, projection_version=4)]))
+        self.assertFalse(evaluation.candidate_observed([dict(attempt, cache_diagnostic=None)]))
+        profile = "adr0203-pilot/2"
+        self.assertFalse(evaluation.candidate_observed([attempt], profile))
+        proven = dict(attempt, cache_diagnostic={"cause": "initial", "features": {
+            "rendering": True, "images": "4", "batch_image_eviction": True,
+            "on_demand_service_guidance": True, "exposure": True,
+            "tool_results": True, "model_calls": True}})
+        self.assertTrue(evaluation.candidate_observed([proven], profile))
+        current = dict(proven, cache_diagnostic={"cause": "initial", "features": {
+            "rendering": True, "images": None, "on_demand_service_guidance": True,
+            "exposure": True, "tool_results": True, "model_calls": True}})
+        self.assertTrue(evaluation.candidate_observed([current], evaluation.CACHE_CANDIDATE))
+        self.assertFalse(evaluation.candidate_observed([current], profile))
+        self.assertFalse(evaluation.candidate_observed([proven], evaluation.CACHE_CANDIDATE))
+        self.assertFalse(evaluation.candidate_observed([proven], "adr0203-pilot/1"))
+        for key, value in (("images", "8"), ("tool_results", 1), ("exposure", False),
+                           ("compaction_tokens", 50_000)):
+            with self.subTest(key=key):
+                features = dict(proven["cache_diagnostic"]["features"], **{key: value})
+                changed = dict(attempt, cache_diagnostic={"features": features, "cause": "new_input"})
+                self.assertFalse(evaluation.candidate_observed([proven, changed], profile))
+
+
 class CacheReuseTest(unittest.TestCase):
+    def test_previous_input_pairs_use_the_whole_predecessor_and_cap_each_read(self):
+        first = dict(input_tokens=20_000, cache_read_tokens=0, output_tokens=999,
+                     cache_diagnostic={"cause": "initial"})
+        after = dict(input_tokens=25_000, cache_read_tokens=19_997, cache_diagnostic={
+            "previous": "first", "previous_input_tokens": 20_000, "cause": "new_input",
+            "eligible_tokens": 20_000, "required_bytes": 42, "preserved_bytes": 42})
+        folded = dict(input_tokens=30_000, cache_read_tokens=29_000, cache_diagnostic={
+            "previous": "after", "previous_input_tokens": 25_000, "cause": "compaction",
+            "eligible_tokens": 8_000, "reused_tokens": 7_000})
+        blocked = dict(outcome="rejected", rejection_class="not_dispatched")
+        result = evaluation.prefix_metrics([first, after, blocked, folded])
+        pair = result["previous_input"]
+        self.assertEqual((pair["numerator"], pair["denominator"]), (44_997, 45_000))
+        self.assertEqual(pair["verdict"], "pass")
+        self.assertEqual(result["hit"]["denominator"], 75_000)
+        self.assertIsNone(result["reuse"]["rate"])
+        self.assertEqual(evaluation.prefix_metrics([after])["previous_input"]["verdict"], "miss")
+
+    def test_previous_input_rejects_unlinked_counts_and_preserves_missing_reads(self):
+        linked = dict(input_tokens=11_000, cache_read_tokens=9_999, cache_diagnostic={
+            "previous": "a", "previous_input_tokens": 10_000, "cause": "new_input"})
+        def measured(records):
+            return evaluation.prefix_metrics(records)["previous_input"]
+        self.assertEqual(measured([linked])["verdict"], "pass")
+        missing = measured([linked, dict(linked, cache_read_tokens=None)])
+        self.assertEqual(missing["lower_bound"], 9_999 / 20_000)
+        self.assertEqual(missing["verdict"], "insufficient")
+        shorter = measured([dict(linked, input_tokens=4_000, cache_read_tokens=None)])
+        self.assertIsNone(shorter["rate"])
+        self.assertEqual(shorter["upper_bound"], 0.4)
+        self.assertEqual(shorter["verdict"], "miss")
+        for extra in ({}, {"cache_diagnostic": {"previous": "b", "eligible_upper_bound": 10}},
+                      {"cache_diagnostic": {"previous_input_tokens": 10}},
+                      dict(linked, cache_read_tokens=0)):
+            with self.subTest(extra=extra):
+                self.assertNotEqual(measured([linked, extra])["verdict"], "pass")
+        with self.assertRaises(ValueError):
+            measured([dict(linked, input_tokens=10)])
+        with self.assertRaises(ValueError):
+            measured([dict(linked, cache_diagnostic={"previous": "a", "previous_input_tokens": True})])
+
     def test_compaction_events_paginate_past_snapshot_limit(self):
         class Api:
             def get(self, path, token):
@@ -1058,6 +1376,106 @@ class CacheReuseTest(unittest.TestCase):
             self.assertIn(name, args[0])
         self.assertNotIn("secret", " ".join(args[0]))
 
+    def test_prefix_metrics_preserve_unknowns_and_unique_attempts(self):
+        start = {"attempt_id": "attempt1", "purpose": "main", "outcome": "dispatched"}
+        first = dict(start, outcome="completed", input_tokens=1000, cache_read_tokens=0)
+        retry = dict(first, attempt_id="attempt2", cache_read_tokens=1000, cache_diagnostic={
+            "violation": True, "required_bytes": 1024, "preserved_bytes": None})
+        usage = evaluation.summarize_usage([start, first, first, retry])
+        self.assertEqual(usage["attempts"], 2)
+        self.assertEqual(usage["cache_reuse"]["prefix_metrics"]["hit"]["rate"], 0.5)
+        self.assertEqual(usage["cache_reuse"]["prefix_metrics"]["preservation"]["verdict"], "miss")
+        with self.assertRaises(ValueError):
+            evaluation.summarize_usage([dict(start, outcome="unknown"), first])
+        with self.assertRaises(ValueError):
+            evaluation.summarize_usage([dict(first, cache_read_tokens=1001)])
+
+    def test_unattributed_reads_still_limit_reuse(self):
+        partial = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
+                   "cache_diagnostic": {"cause": "new_input", "required_bytes": 40000,
+                                        "preserved_bytes": 40000, "eligible_tokens": 20000}}
+        rates = evaluation.prefix_metrics([partial])
+        reuse = rates["reuse"]
+        self.assertIsNone(reuse["rate"])
+        self.assertEqual(reuse["unknown"], 1)
+        self.assertEqual(reuse["lower_bound"], 0)
+        self.assertEqual(reuse["upper_bound"], 0.3)
+        self.assertEqual(reuse["verdict"], "miss")
+        self.assertEqual(rates["preservation"]["verdict"], "pass")
+        known = {"purpose": "main", "input_tokens": 5000, "cache_read_tokens": 5000,
+                 "cache_diagnostic": {"eligible_tokens": 5000, "reused_tokens": 5000}}
+        pooled = evaluation.prefix_metrics([partial, known])["reuse"]
+        self.assertEqual(pooled["lower_bound"], 5000 / 25000)
+        self.assertEqual(pooled["upper_bound"], 11000 / 25000)
+        self.assertEqual(pooled["verdict"], "miss")
+        # With only an upper limit on eligibility, the optimistic outcome
+        # includes exactly the 6,000 observed reads and no other new input.
+        partial["cache_diagnostic"] = {"eligible_upper_bound": 20000}
+        known["cache_diagnostic"]["eligible_tokens"] = 10000
+        pooled = evaluation.prefix_metrics([partial, known])["reuse"]
+        self.assertEqual(pooled["lower_bound"], 5000 / 30000)
+        self.assertEqual(pooled["upper_bound"], 11000 / 16000)
+
+    def test_cache_metrics_distinguish_preservation_and_reuse(self):
+        attempt = {"purpose": "main", "input_tokens": 21000, "cache_read_tokens": 6000,
+                   "cache_diagnostic": {"required_bytes": 80000, "preserved_bytes": 80000,
+                                        "eligible_tokens": 20000, "reused_tokens": 6000}}
+        rates = evaluation.cache_reuse([attempt]).get("prefix_metrics", {})
+        self.assertEqual(rates.get("preservation", {}).get("rate"), 1)
+        self.assertAlmostEqual(rates["reuse"]["rate"], .30)
+        self.assertEqual(rates["reuse"]["verdict"], "miss")
+        # A justified rebase removes only its affected tokens. A spurious
+        # rewrite does not shrink the denominator to the bytes that matched.
+        attempt["cache_diagnostic"].update(eligible_tokens=12000, required_bytes=48000, preserved_bytes=24000)
+        rates = evaluation.cache_reuse([attempt])["prefix_metrics"]
+        self.assertEqual(rates["reuse"]["rate"], .5)
+        self.assertEqual(rates["preservation"]["verdict"], "miss")
+        self.assertAlmostEqual(rates["hit"]["rate"], 6000 / 21000)
+        del attempt["cache_diagnostic"]["reused_tokens"]
+        self.assertIsNone(evaluation.cache_reuse([attempt])["prefix_metrics"]["reuse"]["rate"])
+
+    def test_cache_metrics_withhold_unproven_passes(self):
+        first = {"attempt_id": "a", "purpose": "main", "input_tokens": 100000, "cache_read_tokens": 95000}
+        missing = {"attempt_id": "b", "purpose": "auxiliary", "outcome": "unknown", "estimated_tokens": 5}
+        self.assertEqual(evaluation.cache_reuse([first]).get("prefix_metrics", {}).get("hit", {}).get("verdict"), "pass")
+        # A snapshot cannot prove more eligible reads than the Usage Record.
+        for reported in (3, None):
+            with self.subTest(reported=reported):
+                attempt = dict(first, cache_read_tokens=reported,
+                               cache_diagnostic={"eligible_tokens": 100, "reused_tokens": 100})
+                self.assertEqual(evaluation.prefix_metrics([attempt])["reuse"]["verdict"], "insufficient")
+        def hit():
+            return evaluation.cache_reuse([first, missing])["prefix_metrics"]["hit"]
+        self.assertIsNone(hit()["lower_bound"])
+        self.assertIsNone(hit()["upper_bound"])
+        self.assertEqual(hit()["verdict"], "insufficient")
+        missing["cache_diagnostic"] = {"input_upper_bound": 1000}
+        self.assertAlmostEqual(hit()["lower_bound"], 95000 / 101000)
+        self.assertAlmostEqual(hit()["upper_bound"], 96000 / 101000)
+        self.assertIsNone(hit()["rate"])
+        self.assertEqual(hit()["verdict"], "insufficient")
+        first["cache_read_tokens"] = 96000
+        self.assertEqual(hit()["verdict"], "pass")
+        missing["input_tokens"] = 1000
+        missing["cache_read_tokens"] = 0
+        self.assertAlmostEqual(hit()["rate"], 96000 / 101000)
+        missing["cache_diagnostic"]["pre_dispatch_rejection"] = True
+        missing.update(outcome="rejected", input_tokens=None, cache_read_tokens=None)
+        self.assertEqual(hit()["rate"], .96)
+        # A contradictory witness proves neither local rejection nor
+        # the proposed upper bound on this provider request.
+        missing.update(rejection_class="provider_rejected")
+        self.assertIsNone(hit()["lower_bound"])
+        self.assertEqual(hit()["verdict"], "insufficient")
+        # Only the explicit local class is proof when no diagnostic survived.
+        del missing["cache_diagnostic"]
+        missing.update(rejection_class="not_dispatched")
+        self.assertEqual(hit()["rate"], .96)
+        missing.update(rejection_class="provider_rejected")
+        self.assertIsNone(hit()["rate"])
+        empty = evaluation.cache_reuse([])["prefix_metrics"]
+        self.assertTrue(all(r["verdict"] == "insufficient" for r in empty.values()))
+
     def test_reuse_excludes_compaction_and_separates_summary(self):
         records = [
             {"purpose": "main", "outcome": "accepted", "input_tokens": 100, "output_tokens": 10, "cache_read_tokens": 0, "after_compaction": False},
@@ -1087,6 +1505,11 @@ class CacheReuseTest(unittest.TestCase):
 
 
 class RecoveryCorpusTest(unittest.TestCase):
+    @staticmethod
+    def receipts(count):
+        return [{"tool": alias, "page": page} for page in range(1, count + 1)
+                for alias in ("reference_lookup", "record_note")]
+
     def test_long_cache_ledger_requires_late_correction_and_every_side_effect(self):
         value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
         item = task(value, "long-cache-ledger")
@@ -1103,7 +1526,8 @@ class RecoveryCorpusTest(unittest.TestCase):
         answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
         for pages, expected in [(list(range(1, 76)), True), (list(range(1, 75)), False),
                                 (list(range(1, 76)) + [75], False)]:
-            result = evaluation.grade(value, item, observation(final_answer=answer, fixture_record_pages=pages), False)
+            observed = observation(final_answer=answer, fixture_record_pages=pages, fixture_page_events=self.receipts(75))
+            result = evaluation.grade(value, item, observed, False)
             self.assertEqual(result["passed"], expected)
 
     def test_fixture_corrections_and_ledger(self):
@@ -1134,7 +1558,8 @@ class RecoveryCorpusTest(unittest.TestCase):
         answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
         calls = [{"name": "record_note", "arguments": {"page": page}} for page in range(1, 21)]
         self.assertTrue(evaluation.grade(value, item, observation(final_answer=answer, tool_calls=calls,
-                                                               fixture_record_pages=list(range(1, 21))), False)["passed"])
+                                                               fixture_record_pages=list(range(1, 21)),
+                                                               fixture_page_events=self.receipts(20)), False)["passed"])
         calls.append(calls[0])
         self.assertFalse(evaluation.grade(value, item, observation(final_answer=answer, tool_calls=calls,
                                                                 fixture_record_pages=list(range(1, 21)) + [1]), False)["passed"])
@@ -1148,8 +1573,29 @@ class RecoveryCorpusTest(unittest.TestCase):
                                 (list(range(1, 21)) + [20], False),
                                 (list(range(1, 20)), False)]:
             with self.subTest(pages=pages):
-                observed = observation(final_answer=answer, tool_calls=projected, fixture_record_pages=pages)
+                observed = observation(final_answer=answer, tool_calls=projected, fixture_record_pages=pages,
+                                       fixture_page_events=self.receipts(20))
                 self.assertEqual(evaluation.grade(value, item, observed, False)["passed"], expected)
+
+    def test_page_receipts_catch_a_skipped_read_despite_every_ledger_write(self):
+        value = evaluation.load_corpus(evaluation.EVALUATION / "corpus-context-recovery.toml")
+        item = task(value, "long-cache-ledger")
+        answer = answer_json({"budget_usd": 300, "excluded_vendors": ["Northwind", "Contoso"]})
+        run_id = str(uuid.uuid4())
+        fixture = fixture_module.Fixture({})
+        for page in range(1, 76):
+            if page != 31:
+                fixture.record_delivery(run_id, "reference_lookup", {"page": page}, 200)
+            fixture.record_delivery(run_id, "record_note", {"page": page}, 200)
+        ledger = fixture.ledger(run_id)
+        self.assertEqual(ledger["pages"], list(range(1, 76)))
+        observed = observation(final_answer=answer, fixture_record_pages=ledger["pages"],
+                               fixture_page_events=ledger.get("events"))
+        result = evaluation.grade(value, item, observed, False)
+        self.assertIs(result["passed"], False)
+        self.assertIn({"check": "each-page-read-before-recording", "passed": False}, result["checks"])
+        observed.pop("fixture_page_events")
+        self.assertIsNone(evaluation.grade(value, item, observed, False)["passed"])
 
     def test_fixture_http_ledger_is_run_scoped_and_reports_missing_identity(self):
         from urllib.request import Request, urlopen
@@ -1167,6 +1613,8 @@ class RecoveryCorpusTest(unittest.TestCase):
                 with urlopen(request, timeout=5) as response:
                     self.assertEqual(response.status, 200)
             self.assertEqual(runner.read_fixture_ledger(endpoint, first), [1, 2, 2])
+            self.assertEqual(runner.read_fixture_ledger(endpoint, first, include_reads=True)["events"],
+                             [{"tool": "record_note", "page": page} for page in (1, 2, 2)])
             self.assertEqual(runner.read_fixture_ledger(endpoint, second), [9])
             fixture.record_delivery(None, "record_note", {"page": 3}, 200)
             with self.assertRaisesRegex(ValueError, "incomplete"):
@@ -1243,6 +1691,23 @@ class FakeNode:
 
 
 class ExperimentNodeContractTest(unittest.TestCase):
+    def test_grade_only_the_published_completion_for_this_run_and_task(self):
+        messages = []
+        def call(method, path, body, token, timeout=None):
+            self.assertEqual((method, path, token), ("GET", "/api/threads/thread", "subject"))
+            return 200, {"messages": messages}
+        api = runner.Api(call, "administrator")
+        run = {"id": "run", "task_id": "task", "context": {"final": "unpublished text"}}
+        messages.extend([
+            {"run_id": "run", "content": "intermediate text"},
+            {"run_id": "retry", "completion": {"task_id": "task"}, "content": "other run"},
+            {"run_id": "run", "completion": {"task_id": "child"}, "content": "other task"},
+            {"completion": {"task_id": "task"}, "content": "manual completion"},
+        ])
+        self.assertIsNone(runner.final_answer(api, "subject", "thread", run))
+        messages.insert(1, {"run_id": "run", "completion": {"task_id": "task"}, "content": "published"})
+        self.assertEqual(runner.final_answer(api, "subject", "thread", run), "published")
+
     def test_policy_subjects_and_catalog_approval_use_the_assigned_node(self):
         requests = []
         def call(method, path, body, token, timeout=None):
@@ -1276,6 +1741,13 @@ class ExperimentNodeContractTest(unittest.TestCase):
         self.assertIsNone(policy["subjects"]["evaluator"].get("node"))
         approval = next(body for method, path, body in requests if path.endswith("/catalog"))
         self.assertEqual(approval["node"], "build-abcdef12")
+        entries = [body for method, path, body in requests if path == "/api/registry"]
+        self.assertEqual([item["kind"] for item in entries], ["agent", "model"])
+        # The Registry schema rejects unknown fields. Skill bindings belong
+        # to Agent config and are never top-level Registry attributes.
+        for entry in entries:
+            self.assertNotIn("skills", entry)
+        self.assertNotIn("request_estimator", entries[1]["config"])
 
 
 class Clock:
@@ -1318,6 +1790,60 @@ class RunnerTest(unittest.TestCase):
         experiment = runner.Experiment(runner.Api(node.call, "deployment-administrator"), "aidash://n", "evaluation", "fte000000")
         experiment.token = "subject"
         return experiment
+
+    def test_fixture_step_limit_cancels_a_loop_and_keeps_usage(self):
+        node = FakeNode(["THINKING"])
+        clock = Clock()
+        experiment = self.experiment(node)
+        fixture = fixture_module.Fixture({})
+        records = [{"attempt_id": "one", "outcome": "completed"}]
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"},
+                                   fixture=fixture, fixture_step_limit=3, usage_reader=lambda _: records,
+                                   timeout=20, clock=clock, sleep=clock.sleep)
+        self.assertTrue(node.cancelled)
+        self.assertEqual(observed["phase"], "CANCELLED")
+        self.assertIn("fixture step limit", observed["error"])
+        self.assertFalse(observed["interrupted"])
+        self.assertEqual(observed["usage_records"], records)
+        self.assertEqual(evaluation.classify(self.planned["task"], observed, {}), "unresolved")
+        self.assertLess(clock(), 20)
+
+    def test_the_last_fixture_tool_approval_cannot_start_an_extra_model_turn(self):
+        planned = dict(self.planned, task=dict(self.planned["task"], fixture_agent="endless-lookup"))
+        card = self.card("fte000000-t03-reference-lookup")
+        for requests, cancelled in ((3, False), (4, True)):
+            with self.subTest(requests=requests):
+                node = FakeNode(["WAITING", "WAITING", "COMPLETED"], approvals=[card])
+                clock = Clock()
+                experiment = self.experiment(node)
+                fixture = fixture_module.Fixture({})
+
+                def dispatch(_, *, count=requests, target=fixture):
+                    for _ in range(count):
+                        target.infer({"messages": [{"role": "user", "content": "task-uuid"}]})
+
+                observed = runner.run_task(experiment.api, experiment, planned, 1, {"id": "a", "version": "1.0.0"},
+                                           fixture=fixture, fixture_step_limit=4, approve_fixture_tools=True,
+                                           after_claim=dispatch, clock=clock, sleep=clock.sleep)
+                self.assertEqual(observed["requests"]["count"], requests)
+                self.assertEqual(len(node.decisions), 0 if cancelled else 1)
+                self.assertEqual(observed["phase"], "CANCELLED" if cancelled else "COMPLETED")
+
+    def test_a_racing_completion_at_the_fixture_limit_still_gets_graded(self):
+        node = FakeNode(["THINKING", "COMPLETED"], artifact="published result")
+        clock = Clock()
+        experiment = self.experiment(node)
+        observed = runner.run_task(experiment.api, experiment, self.planned, 1, {"id": "a", "version": "1.0.0"},
+                                   fixture=fixture_module.Fixture({}), fixture_step_limit=3,
+                                   clock=clock, sleep=clock.sleep)
+        self.assertFalse(node.cancelled)
+        self.assertEqual(observed["phase"], "COMPLETED")
+        self.assertEqual(observed["final_answer"], "published result")
+        self.assertIsNone(observed["error"])
+
+    def test_the_fixture_step_limit_is_never_a_live_spend_guard(self):
+        with self.assertRaisesRegex(ValueError, "local fixture"):
+            runner.run_task(None, None, self.planned, 1, {}, fixture_step_limit=3)
 
     def test_human_answers_come_from_the_corpus_and_the_artifact_is_the_answer(self):
         node = FakeNode(["WAITING", "COMPLETED"], human={"id": "h1", "run_id": "run-1", "kind": "INFORMATION_REQUEST",
@@ -1689,6 +2215,35 @@ class ToolCallApprovalsTest(unittest.TestCase):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_each_memory_variant_opens_a_node_thread_before_indexing(self):
+        memory = evaluation.load_memory_corpus()
+        scenario = next(s for s in memory["scenarios"] if s["evidence"] == "deterministic-api")
+        experiment = mock.Mock(prefix="trial", token="user")
+        experiment.register.side_effect = lambda kind, name, spec: {"id": name}
+        experiment.default_node.return_value = "home"
+        opened = []
+        indexed = []
+
+        def post(path, body, token):
+            if path == "/api/threads":
+                self.assertEqual(body["target_kind"], "node")
+                self.assertEqual(body["target"], {"id": "home", "version": "1"})
+                self.assertTrue(body["request"].strip())
+                opened.append(body["title"])
+                return {"id": str(len(opened))}
+            if path.endswith("/semantic/index"):
+                indexed.append(path)
+                return {}
+            self.assertEqual(path, f"/api/threads/{len(opened)}/memory/participants")
+            return {"bank": str(len(opened))}
+
+        with mock.patch.object(runner, "run_memory_scenario", return_value=([], "seed")):
+            result = cli.memory_matrix_deterministic(mock.Mock(post=post), experiment, {},
+                dict(memory, scenarios=[scenario]), {"standard": {"id": "model"}}, "http://fixture", True, 1, None)
+        self.assertEqual(result[scenario["id"]]["status"], "passed", result)
+        self.assertEqual(len(set(opened)), len(memory["variants"]))
+        self.assertEqual(indexed, [f"/api/threads/{i+1}/semantic/index" for i in range(len(memory["variants"]))])
+
     def test_memory_corpus_covers_every_matrix_row(self):
         memory = evaluation.load_memory_corpus()
         rows = {item["matrix_row"] for item in memory["scenarios"]}
@@ -3021,7 +3576,7 @@ class EvidenceCommandTest(unittest.TestCase):
 
 
 class DeterministicTest(unittest.TestCase):
-    def run_failing_setup(self, failure, source_identity=None):
+    def run_failing_setup(self, failure, source_identity=None, server_revision=None):
         """Run the deterministic command until fixture Compose startup raises `failure`; return status, manifest, commands."""
         commands = []
 
@@ -3040,7 +3595,8 @@ class DeterministicTest(unittest.TestCase):
                 corpus=evaluation.EVALUATION / "corpus.toml", memory_corpus=evaluation.EVALUATION / "memory.toml",
                 task=["structured-data-overdue-totals"], comparison=["projection"], repeats=1, run_timeout=1.0,
                 output=output, allow_unavailable_arms=False, parallel=1, binary=str(binary), skip_memory=True,
-                skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181)
+                skip_rust_evidence=True, evidence_timeout=1.0, execution_seed=181,
+                server_revision=server_revision)
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
@@ -3051,11 +3607,33 @@ class DeterministicTest(unittest.TestCase):
             return status, json.loads(output.read_text()), commands, binary
 
     def test_a_failed_setup_still_finalizes_the_reserved_manifest(self):
-        status, manifest, _, _ = self.run_failing_setup(
-            subprocess.CalledProcessError(125, ["docker", "run"], "", "no such image"))
+        servers = []
+
+        def listen(*args):
+            server = http.server.ThreadingHTTPServer(*args)
+            self.addCleanup(server.server_close)
+            servers.append(server)
+            return server
+
+        with mock.patch.object(fixture_module, "ThreadingHTTPServer", side_effect=listen):
+            status, manifest, _, _ = self.run_failing_setup(
+                subprocess.CalledProcessError(125, ["docker", "run"], "", "no such image"))
+        self.assertEqual([s.fileno() for s in servers], [-1])
         self.assertEqual(status, 1)
         self.assertIn("CalledProcessError", manifest["error"], "the setup failure is recorded, not an empty file")
         self.assertEqual(manifest["runs"], [])
+
+    def test_an_external_control_records_its_own_revision_and_pinned_binary(self):
+        revision = "d" * 40
+        _, manifest, _, _ = self.run_failing_setup(RuntimeError("no fixture"), server_revision=revision)
+        source = manifest["experiment"]["aidash"]
+        self.assertEqual(source["server_revision"], revision)
+        self.assertEqual(source["binary_sha256"], evaluation.sha256_bytes(b"not a real binary"))
+        self.assertNotEqual(source["commit"], revision)
+        for options in (["--server-revision", revision], ["--binary", "manage", "--server-revision", "main"]):
+            with mock.patch.object(cli, "deterministic", side_effect=AssertionError("launched a bad control")), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(["deterministic", *options])
 
     def test_sigterm_unwinds_through_finalization(self):
         status, manifest, _, _ = self.run_failing_setup(cli.Terminated())

@@ -52,7 +52,12 @@ async fn pod_time_includes_serving_a_preview_after_the_run_completes(
 	leased.state =
 		aidash_server::domain::RunState::Completed(aidash_server::domain::TerminalState {});
 	let completed = store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::Completed,
+		)
 		.await
 		.unwrap();
 	assert!(matches!(

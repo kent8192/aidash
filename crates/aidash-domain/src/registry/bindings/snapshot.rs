@@ -111,6 +111,12 @@ impl BindingSnapshot {
 			super::builtin_skills::bindings(config, &self.agent.registry_deployment)
 				.filter(|binding| definitions.contains_key(&binding.binding.target)),
 		);
+		normalized.extend(
+			config
+				.internal_memory_defaults(&self.agent)
+				.into_iter()
+				.filter(|binding| definitions.contains_key(&binding.binding.target)),
+		);
 		let overrides = NormalizedBinding::member_overrides(&normalized);
 		let mut pending = normalized
 			.into_iter()
@@ -171,6 +177,7 @@ impl BindingSnapshot {
 					.members
 					.into_iter()
 					.filter(|r| binding.members.is_empty() || binding.members.contains(&r.id))
+					.map(|r| super::current_skill_tool(&self.agent.registry_deployment, r))
 				{
 					let kind = match definitions.get(&member).map(|d| d.definition.kind.as_str()) {
 						Some("tool") => BindingKind::Tool,
@@ -218,6 +225,11 @@ impl BindingSnapshot {
 				}
 				validate_restrictions(&descriptor.operation, &binding.narrow)?;
 				binding.narrow = descriptor.narrow.intersect(&binding.narrow)?;
+				crate::tool::conductor::restrict_memory(
+					&self.agent.id,
+					&descriptor.operation,
+					&mut binding.narrow,
+				)?;
 				if let Some((provider, operation)) = lifecycle
 					&& (descriptor.provider != provider
 						|| descriptor.operation != operation
@@ -432,7 +444,6 @@ impl BindingSnapshot {
 			.collect::<std::result::Result<Vec<_>, _>>()?;
 		sources::validate_mounts(contexts)?;
 		sources::validate_dependencies(self)?;
-		sources::semantic_query_policy(self)?;
 		Ok(())
 	}
 }

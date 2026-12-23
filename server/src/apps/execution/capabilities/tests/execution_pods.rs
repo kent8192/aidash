@@ -370,7 +370,7 @@ impl Pod {
 			assert!(
 				tokio::time::Instant::now() < deadline,
 				"Run did not settle: {:?} {:?}",
-				current.error,
+				current.causes,
 				current.state
 			);
 			if !worked {
@@ -415,6 +415,8 @@ mod background;
 mod commands;
 #[path = "execution_pods/files.rs"]
 mod files;
+#[path = "execution_pods/placement.rs"]
+mod placement;
 #[path = "execution_pods/pod_time.rs"]
 mod pod_time;
 #[path = "execution_pods/python.rs"]

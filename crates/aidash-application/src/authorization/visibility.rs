@@ -162,7 +162,7 @@ where
 pub async fn classified_local_dependency_visible<S>(
 	scope: &mut S,
 	run: &RunMetadata,
-	pending: &mut Vec<Uuid>,
+	_pending: &mut Vec<Uuid>,
 	require_memory: bool,
 ) -> Result<bool>
 where
@@ -187,16 +187,12 @@ where
 	let Some(task) = scope.task(run).await? else {
 		return Ok(false);
 	};
-	Ok(
-		provenance::classified_task_visible(scope, &task, pending).await?
-			&& LocalRunVisibilityScope::decide(scope, &resource, "run.read").await?
-			&& match memory {
-				Some(memory) => {
-					LocalRunVisibilityScope::decide(scope, &memory, "memory.read").await?
-				}
-				None => true,
-			} && scope.human_reads(run.thread_id, run.id).await?,
-	)
+	Ok(scope.person_visible_task(&task).await?
+		&& LocalRunVisibilityScope::decide(scope, &resource, "run.read").await?
+		&& match memory {
+			Some(memory) => LocalRunVisibilityScope::decide(scope, &memory, "memory.read").await?,
+			None => true,
+		} && scope.human_reads(run.thread_id, run.id).await?)
 }
 
 pub async fn run_visible(scope: &mut dyn RunVisibilityScope, run: &RunMetadata) -> Result<bool> {

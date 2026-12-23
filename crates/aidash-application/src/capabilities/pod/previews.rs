@@ -38,6 +38,7 @@ pub fn host(address: &str, port: u16) -> Result<String> {
 /// its port. Returns the host the gateway forwards to. Never call this inside
 /// an authority transaction: it waits for the Pod and the port.
 pub async fn start(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	preview: Uuid,
 	run: Uuid,
@@ -45,26 +46,33 @@ pub async fn start(
 	port: u16,
 	working_directory: String,
 ) -> Result<String> {
-	ensure(context).await.map_err(tool_error)?;
+	ensure(outside, context).await.map_err(tool_error)?;
 	let target = context
 		.runtime
-		.preview_start(&PreviewStartRequest {
-			operation_id: preview.to_string(),
-			scratch_space_id: context.scratch_space_id().to_owned(),
-			run_id: run.to_string(),
-			code: command.to_owned(),
-			cwd: Some(working_directory),
-			port,
-			proxy_credential: context.credential.clone(),
-		})
+		.preview_start(
+			outside,
+			&PreviewStartRequest {
+				operation_id: preview.to_string(),
+				scratch_space_id: context.scratch_space_id().to_owned(),
+				run_id: run.to_string(),
+				code: command.to_owned(),
+				cwd: Some(working_directory),
+				port,
+				proxy_credential: context.credential.clone(),
+			},
+		)
 		.await
 		.map_err(tool_error)?;
 	host(&target.address, port)
 }
 
 /// Stop a preview's process. One the Runner no longer knows is stopped.
-pub async fn stop(runtime: &dyn ExecutionPodRuntime, preview: Uuid) -> Result<()> {
-	match runtime.preview_stop(&preview.to_string()).await {
+pub async fn stop(
+	outside: &mut crate::OutsideTx,
+	runtime: &dyn ExecutionPodRuntime,
+	preview: Uuid,
+) -> Result<()> {
+	match runtime.preview_stop(outside, &preview.to_string()).await {
 		Ok(())
 		| Err(ExecutionPodError::Remote {
 			code: ExecutionPodErrorCode::CommandNotFound,

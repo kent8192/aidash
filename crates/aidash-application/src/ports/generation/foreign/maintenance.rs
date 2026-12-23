@@ -1,5 +1,5 @@
 //! Durable cancellation retry slots and bounded foreign lifecycle reconciliation.
-use crate::{Error, Result, ports::generation::provisioning::GenerationTerminalSession};
+use crate::{Error, Result, ports::generation::provisioning::GenerationTerminalScope};
 use aidash_domain::{RunPhase, generation::requests::Request};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -8,6 +8,16 @@ use uuid::Uuid;
 
 /// Keeps a Visibility Epoch active until dropped.
 pub trait ForeignGenerationVisibility: Send {}
+
+/// Work that borrows one [`GenerationTerminalScope`] and leaves the transaction with its scope.
+pub type GenerationTerminalScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationTerminalScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
 
 #[async_trait]
 pub trait ForeignGenerationMaintenance: Send + Sync {
@@ -22,7 +32,12 @@ pub trait ForeignGenerationMaintenance: Send + Sync {
 	async fn cancel_job(&self, source: &str, id: Uuid) -> Result<Option<Request>>;
 	async fn run_phase(&self, id: Uuid) -> Result<RunPhase>;
 	/// Acquire the policy writer lock before reloading the request under its lock.
-	async fn begin_terminal(&self, job: &Request) -> Result<Box<dyn GenerationTerminalSession>>;
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		job: &'o Request,
+		work: GenerationTerminalScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	fn warn_cancel(&self, id: Uuid, error: &Error, retry: bool);
 	fn notify(&self);
 }

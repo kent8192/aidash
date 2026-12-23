@@ -1,0 +1,1119 @@
+use super::*;
+use crate::{
+	apps::{
+		execution::test_database::{DatabaseFixture, database},
+		knowledge::models::memory_documents::{
+			MemoryDocument, MemoryDocumentVersion, MemorySource,
+		},
+		knowledge::repositories::{
+			memory_documents::{
+				Address, Audit,
+				phase2::{self, fences},
+				version,
+			},
+			recovery::FileRecovery,
+		},
+	},
+	authorization::{Authorization, identity::SubjectIdentity},
+};
+use aidash_application::tenancy::TenancyScope;
+use aidash_domain::{
+	identity::execution::ExecutionGrant,
+	memory::documents::{DocumentKind, DocumentPath, PersonalOwner, ProvenanceRef},
+	run_state::{RecoveryState, RunState, TerminalState},
+};
+use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model, query::ExprTrait as _};
+use rstest::rstest;
+use serde_json::json;
+use std::sync::Arc;
+
+const TENANT: &str = "acme";
+const DEPLOYMENT: &str = "aidash://promotion-fixture";
+
+struct Fixture {
+	_db: DatabaseFixture,
+	store: Store,
+	node_a: NodeName,
+	node_b: NodeName,
+	alice: Actor,
+	admin: Actor,
+	other: Actor,
+}
+
+fn policy(multi_party_thread: bool) -> serde_json::Value {
+	let mut policies = vec![
+		json!({
+			"id": "admin-all",
+			"effect": "allow",
+			"subjects": {"ids": ["admin"]},
+			"actions": ["*"],
+			"resources": {"kinds": ["*"]}
+		}),
+		json!({
+			"id": "member-node-use",
+			"effect": "allow",
+			"subjects": {"ids": ["alice", "other"]},
+			"actions": ["node.read", "node.use", "thread.create"],
+			"resources": {"kinds": ["node", "tenant"]}
+		}),
+		json!({
+			"id": "alice-own-threads",
+			"effect": "allow",
+			"subjects": {"ids": ["alice"]},
+			"actions": ["thread.read", "run.read"],
+			"resources": {"kinds": ["thread", "run"]}
+		}),
+	];
+	if multi_party_thread {
+		policies.push(json!({
+			"id": "other-reads-thread",
+			"effect": "allow",
+			"subjects": {"ids": ["other"]},
+			"actions": ["thread.read"],
+			"resources": {"kinds": ["thread"]}
+		}));
+	}
+	json!({
+		"tenant": TENANT,
+		"subjects": {
+			"alice": {"kind": "user"},
+			"admin": {"kind": "user"},
+			"other": {"kind": "user"}
+		},
+		"policies": policies
+	})
+}
+
+async fn setup(db: DatabaseFixture, multi_party_thread: bool) -> Fixture {
+	let external = FileRecovery::new(
+		db.recovery_directory.path().join("promotion"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	external.initialize(&[]).await.unwrap();
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
+	)
+	.await
+	.unwrap()
+	.with_memory_recovery(Some(Arc::new(external)));
+	let driver = store.pool.fixture_driver().clone();
+	let node_a = NodeName::derived("alpha");
+	let node_b = NodeName::derived("beta");
+	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ($1,false,clock_timestamp(),'deployment_administrator')")
+		.bind(TENANT)
+		.execute(&driver)
+		.await
+		.unwrap();
+	for (node, label, is_default) in [(&node_a, "Alpha", true), (&node_b, "Beta", false)] {
+		sqlx::query(
+			"INSERT INTO node_names (name,tenant,created_at) VALUES ($1,$2,clock_timestamp())",
+		)
+		.bind(node.as_str())
+		.bind(TENANT)
+		.execute(&driver)
+		.await
+		.unwrap();
+		sqlx::query("INSERT INTO nodes (name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,$2,$3,$4,clock_timestamp(),'deployment_administrator')")
+			.bind(node.as_str())
+			.bind(TENANT)
+			.bind(label)
+			.bind(is_default)
+			.execute(&driver)
+			.await
+			.unwrap();
+	}
+	Authorization {
+		pool: store.pool.clone(),
+	}
+	.replace(
+		TENANT,
+		0,
+		serde_json::from_value(policy(multi_party_thread)).unwrap(),
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let mk_actor = |subject: &'static str, seed: u8| {
+		let driver = driver.clone();
+		async move {
+			let cred = Uuid::new_v4();
+			sqlx::query("INSERT INTO authorization_credentials (id,tenant,subject,token_hash,created_at,expires_at,issued_by) VALUES ($1,$2,$3,$4,clock_timestamp(),clock_timestamp()+interval '1 day','fixture')")
+				.bind(cred)
+				.bind(TENANT)
+				.bind(subject)
+				.bind(vec![seed; 32])
+				.execute(&driver)
+				.await
+				.unwrap();
+			Actor::Subject(SubjectIdentity {
+				http_session: None,
+				credential_id: cred,
+				tenant: TENANT.into(),
+				subject: subject.into(),
+			})
+		}
+	};
+	let alice = mk_actor("alice", 1).await;
+	let admin = mk_actor("admin", 2).await;
+	let other = mk_actor("other", 3).await;
+	Fixture {
+		_db: db,
+		store,
+		node_a,
+		node_b,
+		alice,
+		admin,
+		other,
+	}
+}
+
+impl Fixture {
+	fn driver(&self) -> &sqlx::PgPool {
+		self.store.pool.fixture_driver()
+	}
+
+	async fn create_run(
+		&self,
+		owner: &str,
+		owner_cred: Uuid,
+		completed: bool,
+	) -> (Uuid, Uuid, Uuid) {
+		let driver = self.driver();
+		let thread = Uuid::new_v4();
+		let scratch = crate::apps::execution::test_database::fixture_scratch_space(
+			driver,
+			TENANT,
+			self.node_a.as_str(),
+			owner,
+		)
+		.await;
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				crate::database::lock_order::LockKey::Uuid(thread),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"node",
+								"title",
+								"revision",
+								"scratch_space_id",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(self.node_a.as_str()),
+							reinhardt::query::Expr::value("Personal Discovery"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(scratch),
+							reinhardt::query::Expr::value(owner),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		sqlx::query(
+			"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,$2,$3)",
+		)
+		.bind(thread)
+		.bind(TENANT)
+		.bind(owner)
+		.execute(driver)
+		.await
+		.unwrap();
+		let task = Uuid::new_v4();
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				crate::database::lock_order::LockKey::Uuid(task),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"thread_id",
+								"title",
+								"description",
+								"status",
+								"revision",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value("Investigate"),
+							reinhardt::query::Expr::value("Investigate"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value(owner),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let run = Uuid::new_v4();
+		let (phase, state) = if completed {
+			("COMPLETED", RunState::Completed(TerminalState {}))
+		} else {
+			("FAILED", RunState::Failed(TerminalState {}))
+		};
+		let pending = aidash_domain::run_state::encode(&state, &RecoveryState::default()).unwrap();
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"task_id",
+								"thread_id",
+								"node",
+								"home_node",
+								"agent_id",
+								"agent_version",
+								"phase",
+								"pending",
+								"revision",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(run),
+							reinhardt::query::Expr::value(TENANT),
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(thread),
+							reinhardt::query::Expr::value(self.node_a.as_str()),
+							reinhardt::query::Expr::value(DEPLOYMENT),
+							reinhardt::query::Expr::value("fixture"),
+							reinhardt::query::Expr::value("1.0.0"),
+							reinhardt::query::Expr::value(phase),
+							reinhardt::query::Expr::value(pending),
+							reinhardt::query::Expr::value(1_i64),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		crate::apps::identity::repositories::admission::persist_grant_in(
+			&mut *tx,
+			&ExecutionGrant {
+				run_id: run,
+				task_id: task,
+				thread_id: thread,
+				tenant: TENANT.into(),
+				credential_id: owner_cred,
+				root_subject: owner.into(),
+				subject_chain: vec![owner.into()],
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		let msg = Uuid::new_v4();
+		let completion = json!({
+			"task_id": task,
+			"verdict": null,
+			"outcome": null,
+			"outcome_reason": null,
+			"attachments": [],
+			"deliverable": {
+				"drive_versions": [],
+				"outside_versions": []
+			}
+		});
+		sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,run_id,completion) VALUES ($1,$2,$3,'agent','Always pin migrations in CI.',$4,$5)")
+			.bind(msg)
+			.bind(TENANT)
+			.bind(thread)
+			.bind(run)
+			.bind(completion)
+			.execute(driver)
+			.await
+			.unwrap();
+		(thread, run, msg)
+	}
+
+	async fn active_topic_bodies(&self, scope: &MemoryScope) -> Vec<String> {
+		let scope_kind = match scope {
+			MemoryScope::Tenant => "tenant",
+			MemoryScope::Node(_) => "node",
+			MemoryScope::Personal(_) => "personal",
+		};
+		let node = match scope {
+			MemoryScope::Node(n) => Some(n.as_str().to_owned()),
+			_ => None,
+		};
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		let docs = MemoryDocument::objects()
+			.filter(MemoryDocument::field_tenant().eq(TENANT))
+			.filter(MemoryDocument::field_scope_kind().eq(scope_kind))
+			.filter(MemoryDocument::field_doc_kind().eq("topic"))
+			.filter(MemoryDocument::field_revoked().eq(false))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)
+			.unwrap();
+		tx.commit().await.unwrap();
+		docs.into_iter()
+			.filter(|d| node.is_none() || d.node == node)
+			.map(|d| d.body)
+			.collect()
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn promotion_preview_edit_independent_grants_and_deterministic_unshare(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice_id) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run, deliverable_id) = f.create_run("alice", alice_id.credential_id, true).await;
+
+	// Preview on Deliverable shows summary candidate (never raw journal logs).
+	let preview_resp = preview(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromotionPreviewRequest {
+			source: PromotionSource::Deliverable {
+				message_id: deliverable_id,
+			},
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(preview_resp.promotable);
+	assert_eq!(preview_resp.target_node.as_ref(), Some(&f.node_a));
+	assert!(
+		preview_resp
+			.markdown
+			.contains("Always pin migrations in CI.")
+	);
+
+	// Edit Markdown and promote the Run to Node A (default) and Node B independently.
+	let promoted_a = promote(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::default(),
+			title: Some("Migration hygiene".into()),
+			markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
+			topic: Some("migrations".into()),
+			expected_source_revision: None,
+			idempotency_key: Some("node-a-1".into()),
+		},
+	)
+	.await
+	.unwrap();
+	let promoted_b = promote(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::Node {
+				node: Some(f.node_b.clone()),
+			},
+			title: Some("Migration hygiene".into()),
+			markdown: "# Migration hygiene\n\nNode B reviewed copy.".into(),
+			topic: Some("migrations".into()),
+			expected_source_revision: Some(promoted_a.source_revision),
+			idempotency_key: Some("node-b-1".into()),
+		},
+	)
+	.await
+	.unwrap();
+
+	assert_ne!(promoted_a.grant_id, promoted_b.grant_id);
+	assert_eq!(promoted_a.source_id, promoted_b.source_id);
+	assert_eq!(promoted_a.synthesis_status, "completed");
+	assert_eq!(promoted_b.synthesis_status, "completed");
+
+	// Re-sending the exact same idempotency_key reuses the existing active grant.
+	let retry_a = promote(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::default(),
+			title: Some("Migration hygiene".into()),
+			markdown: "# Migration hygiene\n\nReviewed: always pin migration heads.".into(),
+			topic: Some("migrations".into()),
+			expected_source_revision: None,
+			idempotency_key: Some("node-a-1".into()),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(retry_a.reused);
+	assert_eq!(retry_a.grant_id, promoted_a.grant_id);
+
+	// Insert a secondary re-learned episode carrying grant_a provenance.
+	let secondary_id = {
+		let mut tx = f
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		let mut doc = Address {
+			tenant: TENANT,
+			scope: &MemoryScope::Personal(PersonalOwner::Subject("other".into())),
+			path: &DocumentPath::parse(&format!("episodes/{}.md", Uuid::new_v4())).unwrap(),
+		}
+		.row(DocumentKind::Episode, "secondary", "relearned from node A");
+		doc.metadata = json!({"topic": "topics/secondary.md"}).into();
+		MemoryDocument::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		MemoryDocumentVersion::objects()
+			.insert_with_executor(
+				&mut *tx,
+				&version(
+					&doc,
+					Audit {
+						editor_kind: "dreaming",
+						reason: "secondary",
+						idempotency_key: "secondary",
+					},
+				),
+			)
+			.await
+			.unwrap();
+		phase2::record(
+			&mut tx,
+			&doc,
+			None,
+			&[ProvenanceRef {
+				source_id: promoted_a.source_id,
+				source_revision: promoted_a.source_revision,
+				grant_id: Some(promoted_a.grant_id),
+			}]
+			.into_iter()
+			.collect(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		doc.id
+	};
+
+	// List active grants returns both node_a and node_b grants.
+	let listed = list_grants(
+		&f.store,
+		f.alice.clone(),
+		ListGrantsQuery {
+			thread_id: Some(thread),
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(listed.grants.len(), 2);
+
+	// Target Node topics exist before Unshare.
+	assert!(
+		f.active_topic_bodies(&MemoryScope::Node(f.node_a.clone()))
+			.await
+			.iter()
+			.any(|b| b.contains("Reviewed: always pin migration heads."))
+	);
+	assert!(
+		f.active_topic_bodies(&MemoryScope::Node(f.node_b.clone()))
+			.await
+			.iter()
+			.any(|b| b.contains("Node B reviewed copy."))
+	);
+
+	// Deterministic Unshare of Node A grant revokes Node A + secondary episode,
+	// while keeping Personal original and Node B completely intact!
+	// A reader locks the source before the grant. While the Unshare waits for
+	// the source it must not hold the grant, or the two would block each other.
+	let mut reader = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let pid: i32 = crate::database::lock_order::scalar_one(
+		reader.as_mut(),
+		crate::database::lock_order::LockResource::MemorySources,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			promoted_a.source_id,
+		)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		reinhardt::query::Query::select()
+			.expr(reinhardt::query::Expr::cust("pg_backend_pid()"))
+			.from(reinhardt::query::Alias::new("memory_sources"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(promoted_a.source_id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	let unsharing = {
+		let (store, alice, grant) = (f.store.clone(), f.alice.clone(), promoted_a.grant_id);
+		tokio::spawn(async move { unshare(&store, alice, grant).await })
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while sqlx::query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
+			.bind(pid)
+			.fetch_optional(f.driver())
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("the Unshare waits for the source");
+	crate::database::lock_order::query_optional(
+		reader.as_mut(),
+		crate::database::lock_order::LockResource::MemorySharingGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			promoted_a.grant_id,
+		)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("memory_sharing_grants"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(promoted_a.grant_id)),
+			)
+			.to_owned(),
+		None,
+	)
+	.await
+	.expect("the grant is free until the source is locked");
+	reader.rollback().await.unwrap();
+	let unshared = unsharing.await.unwrap().unwrap();
+	assert_eq!(unshared.grant_id, promoted_a.grant_id);
+	assert_eq!(unshared.rebuild_status, "completed");
+
+	assert!(
+		f.active_topic_bodies(&MemoryScope::Node(f.node_a.clone()))
+			.await
+			.is_empty()
+	);
+	assert!(
+		f.active_topic_bodies(&MemoryScope::Node(f.node_b.clone()))
+			.await
+			.iter()
+			.any(|b| b.contains("Node B reviewed copy."))
+	);
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	// Secondary episode carrying grant_a is revoked.
+	assert!(matches!(
+		fences::read_revision(&mut tx, TENANT, "other", secondary_id, 1, None).await,
+		Err(Error::Forbidden)
+	));
+	// Original Personal episode (grant_id = None) stays intact and readable.
+	let personal_doc = MemoryDocument::objects()
+		.filter(MemoryDocument::field_tenant().eq(TENANT))
+		.filter(MemoryDocument::field_scope_kind().eq("personal"))
+		.filter(MemoryDocument::field_owner_id().eq(Some("alice".to_owned())))
+		.filter(MemoryDocument::field_doc_kind().eq("episode"))
+		.filter(MemoryDocument::field_revoked().eq(false))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(personal_doc.len(), 1);
+	assert!(
+		fences::read_revision(&mut tx, TENANT, "alice", personal_doc[0].id, 1, None)
+			.await
+			.is_ok()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_bypass(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, false).await;
+	let Actor::Subject(alice_id) = &f.alice else {
+		unreachable!()
+	};
+
+	// 1. Clean own Personal L0 memory read -> promotable via explicit opt-in.
+	let (thread_ok, run_ok, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	let clean_source_id = Uuid::new_v4();
+	let clean_doc_id = Uuid::new_v4();
+	{
+		let mut tx = f
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		MemorySource::objects()
+			.insert_with_executor(
+				&mut *tx,
+				&MemorySource {
+					id: clean_source_id,
+					tenant: TENANT.into(),
+					source_kind: "run".into(),
+					source_key: clean_source_id.to_string(),
+					source_revision: 1,
+					scope_kind: "personal".into(),
+					status: "complete".into(),
+					revocation_kind: None,
+					grant_id: None,
+					do_not_relearn: false,
+					fence_epoch: 0,
+					metadata: json!({"third_party_restricted": false}).into(),
+				},
+			)
+			.await
+			.unwrap();
+		let mut doc = Address {
+			tenant: TENANT,
+			scope: &MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+			path: &DocumentPath::parse("INDEX.md").unwrap(),
+		}
+		.row(DocumentKind::Index, "Index", "- [Clean](topics/clean.md)\n");
+		doc.id = clean_doc_id;
+		MemoryDocument::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		let prov = ProvenanceRef {
+			source_id: clean_source_id,
+			source_revision: 1,
+			grant_id: None,
+		};
+		sqlx::query("INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,$5)")
+			.bind(TENANT)
+			.bind(run_ok)
+			.bind(clean_doc_id)
+			.bind(json!(MemoryScope::Personal(PersonalOwner::Subject("alice".into()))))
+			.bind(json!([prov]))
+			.execute(f.driver())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	let promoted = promote(
+		&f.store,
+		f.alice.clone(),
+		thread_ok,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: run_ok },
+			target: PromotionTarget::default(),
+			title: Some("Own personal insight".into()),
+			markdown: "Promoted from clean personal L0.".into(),
+			topic: None,
+			expected_source_revision: None,
+			idempotency_key: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(promoted.synthesis_status, "completed");
+	// Flattened provenance includes inherited clean Personal source tuple too.
+	let prov_count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM memory_document_sources WHERE tenant=$1 AND document_id=$2",
+	)
+	.bind(TENANT)
+	.bind(promoted.document_id.unwrap())
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	assert_eq!(prov_count, 2);
+
+	// 2. Personal L0 memory tainted by third_party_restricted source -> strictly blocked!
+	let (thread_tainted, run_tainted, _) =
+		f.create_run("alice", alice_id.credential_id, true).await;
+	let restricted_src = Uuid::new_v4();
+	let restricted_doc = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,$2,'thread',$3,1,'personal','complete',false,0,$4)")
+		.bind(restricted_src)
+		.bind(TENANT)
+		.bind(restricted_src.to_string())
+		.bind(json!({"third_party_restricted": true}))
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,owner_kind,owner_id,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,$2,'personal','subject','alice','topics/hr.md','topic','HR','restricted','episode','unverified',1,false,'{}',now(),now())")
+		.bind(restricted_doc)
+		.bind(TENANT)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,$5)")
+		.bind(TENANT)
+		.bind(run_tainted)
+		.bind(restricted_doc)
+		.bind(json!(MemoryScope::Personal(PersonalOwner::Subject("alice".into()))))
+		.bind(json!([ProvenanceRef { source_id: restricted_src, source_revision: 1, grant_id: None }]))
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let blocked_preview = preview(
+		&f.store,
+		f.alice.clone(),
+		thread_tainted,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run {
+				run_id: run_tainted,
+			},
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!blocked_preview.promotable);
+	assert!(
+		blocked_preview
+			.blocked_reasons
+			.contains(&PromotionBlockReason::MemoryDocumentRestricted)
+	);
+	let err = promote(
+		&f.store,
+		f.alice.clone(),
+		thread_tainted,
+		PromoteRequest {
+			source: PromotionSource::Run {
+				run_id: run_tainted,
+			},
+			target: PromotionTarget::default(),
+			title: Some("Bypass attempt".into()),
+			markdown: "Should be blocked".into(),
+			topic: None,
+			expected_source_revision: None,
+			idempotency_key: None,
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(&err, Error::Invalid(s) if s.contains("memory_document_restricted")));
+
+	// 3. Cross-Node / Node->Tenant L0 escalation blocked.
+	let (thread_node_read, run_node_read, _) =
+		f.create_run("alice", alice_id.credential_id, true).await;
+	let node_doc = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_documents(id,tenant,node,scope_kind,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,$2,$3,'node','topics/a.md','topic','A','node A','episode','unverified',1,false,'{}',now(),now())")
+		.bind(node_doc)
+		.bind(TENANT)
+		.bind(f.node_a.as_str())
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_reads(tenant,run_id,document_id,revision,scope,provenance) VALUES ($1,$2,$3,1,$4,'[]')")
+		.bind(TENANT)
+		.bind(run_node_read)
+		.bind(node_doc)
+		.bind(json!(MemoryScope::Node(f.node_a.clone())))
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let err_cross = preview(
+		&f.store,
+		f.alice.clone(),
+		thread_node_read,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run {
+				run_id: run_node_read,
+			},
+			target: PromotionTarget::Node {
+				node: Some(f.node_b.clone()),
+			},
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!err_cross.promotable);
+	assert!(
+		err_cross
+			.blocked_reasons
+			.contains(&PromotionBlockReason::MemoryDocumentScopeExceedsTarget)
+	);
+
+	// 4. External invocation blocks direct promotion.
+	let (thread_ext, run_ext, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	sqlx::query("INSERT INTO invocations(idempotency_key,tenant,run_id,tool,input,status,replay_safe,created_at,connection_id) VALUES ($1,$2,$3,'external_fetch','{}','COMPLETED',true,now(),$4)")
+		.bind(format!("ext-{}", Uuid::new_v4()))
+		.bind(TENANT)
+		.bind(run_ext)
+		.bind(Uuid::new_v4())
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let ext_err = promote(
+		&f.store,
+		f.alice.clone(),
+		thread_ext,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: run_ext },
+			target: PromotionTarget::default(),
+			title: Some("Ext".into()),
+			markdown: "Should fail".into(),
+			topic: None,
+			expected_source_revision: None,
+			idempotency_key: None,
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(&ext_err, Error::Invalid(s) if s.contains("external_call_dependency")));
+
+	// 5. Cross-thread read blocks direct promotion.
+	let (other_thread, _, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	let (thread_ct, run_ct, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	sqlx::query("INSERT INTO authorization_run_reads(run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,$2,$3,'message',$4)")
+		.bind(run_ct)
+		.bind(TENANT)
+		.bind(other_thread)
+		.bind(Uuid::new_v4())
+		.execute(f.driver())
+		.await
+		.unwrap();
+	let ct_preview = preview(
+		&f.store,
+		f.alice.clone(),
+		thread_ct,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run_ct },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		ct_preview
+			.blocked_reasons
+			.contains(&PromotionBlockReason::CrossThreadRead)
+	);
+
+	// 6. Drive restricted read dependency blocks direct promotion.
+	let (thread_drv, run_drv, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	sqlx::query(
+		"INSERT INTO drive_run_reads(id,tenant,thread_id,run_id,entry_id) VALUES ($1,$2,$3,$4,$5)",
+	)
+	.bind(Uuid::new_v4())
+	.bind(TENANT)
+	.bind(thread_drv)
+	.bind(run_drv)
+	.bind(Uuid::new_v4())
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let drv_preview = preview(
+		&f.store,
+		f.alice.clone(),
+		thread_drv,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run_drv },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		drv_preview
+			.blocked_reasons
+			.contains(&PromotionBlockReason::DriveReadDependency)
+	);
+
+	// 7. Non-COMPLETED Run is blocked.
+	let (thread_fail, run_fail, _) = f.create_run("alice", alice_id.credential_id, false).await;
+	let fail_preview = preview(
+		&f.store,
+		f.alice.clone(),
+		thread_fail,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run_fail },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		fail_preview
+			.blocked_reasons
+			.contains(&PromotionBlockReason::NotCompleted)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn promotion_enforces_multi_party_block_and_target_authorization(
+	#[future] database: DatabaseFixture,
+) {
+	let f = setup(database.await, true).await;
+	let Actor::Subject(alice_id) = &f.alice else {
+		unreachable!()
+	};
+	let (thread, run, _) = f.create_run("alice", alice_id.credential_id, true).await;
+
+	// Ordinary member cannot promote to Tenant scope.
+	assert!(matches!(
+		preview(
+			&f.store,
+			f.alice.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::Tenant,
+			},
+		)
+		.await,
+		Err(Error::Forbidden)
+	));
+
+	// Multi-party thread (other holds thread.read) blocks direct promotion even for Node scope.
+	let mp = preview(
+		&f.store,
+		f.alice.clone(),
+		thread,
+		PromotionPreviewRequest {
+			source: PromotionSource::Run { run_id: run },
+			target: PromotionTarget::default(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(!mp.promotable);
+	assert!(
+		mp.blocked_reasons
+			.contains(&PromotionBlockReason::SharedOrMultiPartyThread)
+	);
+
+	// Unrelated user cannot preview Alice's run.
+	assert!(matches!(
+		preview(
+			&f.store,
+			f.other.clone(),
+			thread,
+			PromotionPreviewRequest {
+				source: PromotionSource::Run { run_id: run },
+				target: PromotionTarget::default(),
+			},
+		)
+		.await,
+		Err(Error::Forbidden)
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn tenant_admin_can_promote_to_tenant_and_unshare(#[future] database: DatabaseFixture) {
+	let f_clean = setup(database.await, false).await;
+	let Actor::Subject(admin_id) = &f_clean.admin else {
+		unreachable!()
+	};
+	let (admin_thread, admin_run, _) = f_clean
+		.create_run("admin", admin_id.credential_id, true)
+		.await;
+	let tenant_promoted = promote(
+		&f_clean.store,
+		f_clean.admin.clone(),
+		admin_thread,
+		PromoteRequest {
+			source: PromotionSource::Run { run_id: admin_run },
+			target: PromotionTarget::Tenant,
+			title: Some("Tenant convention".into()),
+			markdown: "Always review diffs.".into(),
+			topic: Some("reviews".into()),
+			expected_source_revision: None,
+			idempotency_key: None,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(matches!(tenant_promoted.target, PromotionTarget::Tenant));
+	// Unrelated user cannot unshare admin's grant.
+	assert!(matches!(
+		unshare(
+			&f_clean.store,
+			f_clean.other.clone(),
+			tenant_promoted.grant_id
+		)
+		.await,
+		Err(Error::Forbidden)
+	));
+	let res = unshare(
+		&f_clean.store,
+		f_clean.admin.clone(),
+		tenant_promoted.grant_id,
+	)
+	.await
+	.unwrap();
+	assert_eq!(res.rebuild_status, "completed");
+}

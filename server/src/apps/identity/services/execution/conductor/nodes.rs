@@ -225,27 +225,31 @@ pub(super) async fn handoff(
 	)
 	.await?;
 	let value = serde_json::to_value(route)?;
-	let changed = native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("node_handoff"), value.clone())
-			.value(Alias::new("node_handoff_card_id"), root.thread_id)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.and_where(
-				Expr::col("node_handoff_card_id")
-					.is_null()
-					.or(Expr::col("node_handoff_card_id").eq(Expr::value(root.thread_id))),
-			)
-			.and_where(
-				Expr::col("node_handoff")
-					.is_null()
-					.or(Expr::col("node_handoff").eq(Expr::value(value))),
-			)
-			.to_string(PostgresQueryBuilder),
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("node_handoff"), value.clone())
+				.value(Alias::new("node_handoff_card_id"), root.thread_id)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.and_where(
+					Expr::col("node_handoff_card_id")
+						.is_null()
+						.or(Expr::col("node_handoff_card_id").eq(Expr::value(root.thread_id))),
+				)
+				.and_where(
+					Expr::col("node_handoff")
+						.is_null()
+						.or(Expr::col("node_handoff").eq(Expr::value(value))),
+				);
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
-	if changed.rows_affected() != 1
+	if changed != 1
 		|| task.description != input.description
 		|| task.goal != input.goal
 		|| task.task_model != input.task_model
@@ -373,5 +377,10 @@ pub(super) async fn reply(
 		&run.executor_subject(&access.node_id),
 	)
 	.await?;
-	Ok(json!({"task_id":task,"wait_seconds":3600}))
+	Ok(
+		aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Single {
+			task_id: task,
+		})
+		.receipt(),
+	)
 }

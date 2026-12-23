@@ -175,6 +175,7 @@ fn request<'a>(reference: &'a EntityRef, kind: &'a str) -> ConversationRequest<'
 		target_kind: kind,
 		node: None,
 		scratch_space_id: None,
+		share_intended: false,
 	}
 }
 

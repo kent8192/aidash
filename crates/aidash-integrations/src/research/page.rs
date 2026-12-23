@@ -147,10 +147,14 @@ impl PageProvider for PageReader {
 	fn admit(&self, url: &Url) -> Result<(), Failure> {
 		(self.admit)(url)
 	}
-	async fn fetch(&self, url: &Url) -> Result<ExtractedPage, Failure> {
+	async fn fetch(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		url: &Url,
+	) -> Result<ExtractedPage, Failure> {
 		let started = tokio::time::Instant::now();
 		let mut url = url.clone();
-		let operation = async {
+		let operation = outside.exclusive(async || {
 			for _ in 0..=MAX_REDIRECTS {
 				(self.admit)(&url)?;
 				let mut response = self.get(&url).await?;
@@ -224,7 +228,7 @@ impl PageProvider for PageReader {
 				});
 			}
 			Err(Failure::ProviderRequestRejected)
-		};
+		});
 		let retrieved = tokio::time::timeout(self.timeout, operation)
 			.await
 			.unwrap_or(Err(Failure::Timeout))?;

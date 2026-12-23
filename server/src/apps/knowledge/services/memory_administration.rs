@@ -18,8 +18,8 @@ pub(crate) async fn reindex(
 ) -> Result<Vec<Unit>> {
 	candidates::human(lease)?;
 	units::authorize(lease, &input.bank, "memory.read").await?;
-	let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-		&mut **lease.tx(),
+	let index = crate::apps::knowledge::models::SemanticIndexe::locked_late(
+		lease.tx(),
 		input.bank.thread,
 		true,
 	)
@@ -222,7 +222,7 @@ pub(crate) async fn inspect(
 		let disclosure_current = unit.visible()
 			&& match current {
 				Ok(()) => true,
-				Err(Error::Conflict(_) | Error::Forbidden) => false,
+				Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => false,
 				Err(error) => return Err(error),
 			};
 		let dependent_units: i64 = native::query_scalar(
@@ -334,7 +334,7 @@ pub(crate) async fn history(
 		.await?;
 	let expired = match units::unexpired(lease, &unit).await {
 		Ok(_) => false,
-		Err(Error::Conflict(_) | Error::Forbidden) => true,
+		Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => true,
 		Err(error) => return Err(error),
 	};
 	let mut result = vec![];
@@ -352,7 +352,7 @@ pub(crate) async fn history(
 			.await
 			{
 				Ok(()) => true,
-				Err(Error::Forbidden | Error::Conflict(_)) => false,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => false,
 				Err(error) => return Err(error),
 			}
 		};

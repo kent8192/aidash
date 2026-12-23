@@ -1,20 +1,18 @@
 //! Inspection keeps current policy, usage, draft sharing and evidence on one audit lease.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RunMetadata,
 	identity::Principal,
 	policy::Resource,
 	registry::{
 		EntityRef, Entry,
-		workbench::{
-			Draft,
-			audit::Registration,
-			inspection::{Inspection, TestObservation},
-		},
+		workbench::{Draft, audit::Registration, inspection::TestObservation},
 	},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait InspectionScope: Send {
@@ -41,11 +39,46 @@ pub trait InspectionScope: Send {
 		draft: Uuid,
 		revision: i64,
 	) -> Result<Vec<TestObservation>>;
-	/// Finish the original audit allocation before delivering the inspection.
-	async fn finish(self: Box<Self>, inspection: Inspection) -> Result<Inspection>;
 }
-#[async_trait]
+/// Work that borrows one [`InspectionScope`] and leaves the transaction with its scope.
+pub type InspectionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn InspectionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait InspectionRepository: Send + Sync {
 	fn node_id(&self) -> &str;
-	async fn begin(&self) -> Result<Box<dyn InspectionScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: InspectionScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_inspection<'o, T: Send + 'static>(
+	repository: &'o dyn InspectionRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn InspectionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("inspection scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("inspection scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("inspection scope lost its value".into()))
 }

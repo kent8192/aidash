@@ -132,7 +132,7 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 			runner(
 				&f.c,
 				reqwest::Method::GET,
-				&format!("/v1/operations/{operation}"),
+				&format!("/v2/document-jobs/{operation}"),
 				None
 			)
 			.await["status"],
@@ -169,12 +169,12 @@ async fn extraction_requires_current_runner_limits_and_its_text_passes_any_outpu
 		let state = runner(
 			&f.c,
 			reqwest::Method::GET,
-			&format!("/v1/operations/{operation}"),
+			&format!("/v2/document-jobs/{operation}"),
 			None,
 		)
 		.await;
 		if state["acknowledged"] == true {
-			assert_eq!(state["stdout"], "");
+			assert!(state.get("stdout").is_none());
 			break;
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{state}");

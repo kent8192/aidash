@@ -1,7 +1,11 @@
 //! Tenant Secret lifecycle (ADR 0051). A value is written to the Secret Store
 //! and never returned; metadata carries only a Fingerprint, the last four
 //! characters and the hosts the value may be sent to.
-use crate::{Error, Result, provider_access::KeyMaterialReader, provider_credentials::Store};
+use crate::{
+	Error, Result,
+	provider_access::KeyMaterialReader,
+	provider_credentials::{Store, settle_versions},
+};
 use aidash_capability::tenant_secret::{Attach, Destination, SecretSubject};
 use aidash_domain::tenant_secrets::{self, State, TenantSecret, UNAVAILABLE};
 use async_trait::async_trait;
@@ -707,7 +711,7 @@ impl Service {
 							.into(),
 					));
 				}
-				let mut added = None;
+				let mut added = false;
 				if let Some(value) = &input.value {
 					// A sealed Store also records the hosts, so a new value sent
 					// without hosts keeps the current ones.
@@ -717,10 +721,10 @@ impl Service {
 						.store
 						.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
 						.await?;
-					row.pinned_version = Some(version.clone());
+					row.pinned_version = Some(version);
 					row.fingerprint = fingerprint;
 					row.last4 = last4;
-					added = Some(version);
+					added = true;
 				}
 				if let Some(hosts) = hosts {
 					row.hosts = hosts;
@@ -736,17 +740,20 @@ impl Service {
 				.await;
 				let committed = match saved {
 					Ok(()) => scope.commit().await,
-					Err(error) => Err(error),
+					Err(error) => {
+						drop(scope);
+						Err(error)
+					}
 				};
 				if let Err(error) = committed {
-					if let Some(version) = &added {
-						let _cleanup = self.store.disable(tenant, version).await;
+					if added {
+						self.settle_failed_write(&row).await;
 					}
 					return Err(error);
 				}
 				// The pin is durable; an old version that cannot be disabled now
 				// is retried by reconciliation.
-				if added.is_some() && self.store.disable(tenant, &old).await.is_err() {
+				if added && self.store.disable(tenant, &old).await.is_err() {
 					tracing::warn!("Tenant Secret replaced; old version cleanup is pending");
 				}
 				Ok(row.into())
@@ -803,12 +810,35 @@ impl Service {
 		row.pinned_version = Some(version);
 		row.state = State::Active;
 		row.revision += 1;
-		if let Some(id) = request {
-			scope.answer_setting(id, name, actor).await?;
+		let saved = async {
+			if let Some(id) = request {
+				scope.answer_setting(id, name, actor).await?;
+			}
+			scope.save(&row, "tenant_secret.created", actor).await
 		}
-		scope.save(&row, "tenant_secret.created", actor).await?;
-		scope.commit().await?;
+		.await;
+		let committed = match saved {
+			Ok(()) => scope.commit().await,
+			Err(error) => {
+				drop(scope);
+				Err(error)
+			}
+		};
+		if let Err(error) = committed {
+			self.settle_failed_write(&row).await;
+			return Err(error);
+		}
 		Ok(row.into())
+	}
+
+	/// Destroys what a write stored whose record did not commit. The record,
+	/// read again once the write's own transaction has ended, decides: a commit
+	/// that only lost its answer pinned the version, which then stays. What
+	/// fails here is retried by reconciliation from the same record.
+	async fn settle_failed_write(&self, row: &TenantSecret) {
+		if self.settle_candidate(row, true).await.is_err() {
+			tracing::warn!("a refused Tenant Secret value is not destroyed yet");
+		}
 	}
 
 	/// Deletes a Tenant Secret: the calls that name it fail with
@@ -1184,13 +1214,18 @@ impl Service {
 		Ok(result)
 	}
 	async fn reconcile_candidate(&self, candidate: TenantSecret) -> Result<bool> {
+		self.settle_candidate(&candidate, false).await
+	}
+	/// `abandoned` says that the write behind `candidate` has failed. The
+	/// version it pins there is then the one the write stored.
+	async fn settle_candidate(&self, candidate: &TenantSecret, abandoned: bool) -> Result<bool> {
 		let mut scope = self.repository.begin(&candidate.tenant).await?;
 		let Some(mut row) = scope.by_id(candidate.id).await? else {
 			return Ok(false);
 		};
 		let mut cleaned = false;
 		match row.state {
-			State::Pending if row.created_at <= Utc::now() - PENDING_EXPIRY => {
+			State::Pending if abandoned || row.created_at <= Utc::now() - PENDING_EXPIRY => {
 				// Deleting is idempotent across crashes before and after the write.
 				self.store.delete(&row.tenant, &row.secret_resource).await?;
 				row.state = State::Deleted;
@@ -1201,16 +1236,14 @@ impl Service {
 				cleaned = true;
 			}
 			State::Active => {
-				let pinned = row.require_active()?.to_owned();
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					if version != pinned {
-						self.store.disable(&row.tenant, &version).await?;
-					}
-				}
+				settle_versions(
+					self.store.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					row.require_active()?,
+					candidate.pinned_version.as_deref().filter(|_| abandoned),
+				)
+				.await?;
 			}
 			State::Deleted if row.pinned_version.is_some() => {
 				self.destroy_contents(&row).await?;
