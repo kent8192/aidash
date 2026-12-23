@@ -1,9 +1,6 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
-use super::{
-	access::Lease, memory_documents::phase2, memory_lookup::Authority, native_memory as repository,
-	units,
-};
+use super::{access::Lease, memory_documents::phase2, native_memory as repository, units};
 use crate::database::leased_settlement::{
 	self, SettlementDeadline, SettlementError, SettlementPolicy,
 };
@@ -1218,7 +1215,9 @@ async fn require_hints(
 		return Ok(());
 	};
 	let seen: Vec<_> = seen.into_iter().collect();
-	let authority = Authority::load(lease.tx(), &models.bank.tenant, &seen, true).await?;
+	let authority = LiveSources::default()
+		.authority(lease.require_access()?, &seen)
+		.await?;
 	if audience.may_read(&authority, &seen) {
 		Ok(())
 	} else {

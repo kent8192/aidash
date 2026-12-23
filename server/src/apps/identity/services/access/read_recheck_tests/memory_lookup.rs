@@ -3,7 +3,7 @@ use super::*;
 use crate::apps::knowledge::repositories::memory_documents::phase2::fences::withdraw;
 use crate::apps::knowledge::services::memory_lookup::local;
 use aidash_domain::memory::{
-	documents::{MemoryScope, PersonalOwner, SourceRevocationKind},
+	documents::{PersonalOwner, SourceRevocationKind},
 	lookup::{Lookup, PAGE_OUTPUT_BYTES, READ_BYTES},
 };
 use serde_json::json;
@@ -453,42 +453,21 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 ) {
 	let f = fixture(database.await, 0).await;
 	let restricted = private_fixture_thread(&f).await;
-	let scope = MemoryScope::Personal(PersonalOwner::Subject("reader".into()));
-	let origin = |restricted, run: Option<Uuid>| json!({"scope":scope,"third_party_restricted":restricted,"origin_run_id":run});
-	let reads_restricted = finished_run(&f).await;
-	sqlx::query("INSERT INTO authorization_run_reads(run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
-		.bind(reads_restricted)
-		.bind(restricted)
-		.bind(Uuid::new_v4())
-		.execute(f.driver())
-		.await
-		.unwrap();
 	for (n, path, metadata) in [
 		(
 			1,
 			"topics/restricted.md",
-			json!({"origin":origin(true, None),"thread_id":restricted}),
+			json!({"restricted_threads":[f.thread, restricted]}),
 		),
 		(
 			2,
 			"topics/open.md",
-			json!({"origin":origin(false, None),"thread_id":restricted}),
+			json!({"restricted_threads":null,"thread_id":restricted}),
 		),
 		(
 			3,
 			"topics/other.md",
-			json!({"origin":origin(true, None),"thread_id":f.thread}),
-		),
-		// The Run worked elsewhere and only read the Thread.
-		(
-			4,
-			"topics/read.md",
-			json!({"origin":origin(true, Some(reads_restricted)),"thread_id":f.thread}),
-		),
-		(
-			5,
-			"topics/amended.md",
-			json!({"thread_id":f.thread,"restricted_threads":[f.thread, restricted]}),
+			json!({"restricted_threads":[f.thread]}),
 		),
 	] {
 		let document = f.document(n, path, "text").await;

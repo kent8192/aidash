@@ -729,13 +729,8 @@ pub(crate) async fn index_at_revision(
 /// One provenance row of a document, with the index entry it belongs to.
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
-/// The restricted sources among these that a person learned into their own
-/// memory, each with every Thread it rests on.
-///
-/// A Duty's memory passes to whoever takes the Duty over (ADR 0142), and a
-/// participant's is bound to its grant, so neither rests on one person's view of
-/// a Thread. A Drive file that no Run wrote is restricted only as its reader's
-/// own private file, whatever Thread it was read in.
+/// The sources among these that a person may use only while they can open
+/// certain Threads, with those Threads. Each writer of a source decides that.
 pub(crate) async fn restricted_threads(
 	tx: &mut native::Transaction,
 	tenant: &str,
@@ -744,63 +739,22 @@ pub(crate) async fn restricted_threads(
 	if ids.is_empty() {
 		return Ok(vec![]);
 	}
-	let sources = MemorySource::objects()
+	MemorySource::objects()
 		.filter(MemorySource::field_tenant().eq(tenant))
 		.filter(MemorySource::field_id().is_in(ids.into_iter().collect::<Vec<_>>()))
 		.all_with_executor(&mut **tx)
 		.await
-		.map_err(FrameworkError::from)?;
-	let mut found = vec![];
-	let mut runs = BTreeSet::new();
-	for source in sources {
-		let meta = &source.metadata.0;
-		if let Some(threads) = meta.get("restricted_threads").filter(|v| !v.is_null()) {
-			found.push((source.id, None, serde_json::from_value(threads.clone())?));
-			continue;
-		}
-		let origin = &meta["origin"];
-		let restricted =
-			meta["third_party_restricted"] == true || origin["third_party_restricted"] == true;
-		let elsewhere = matches!(
-			serde_json::from_value(origin["scope"].clone()),
-			Ok(MemoryScope::Personal(
-				PersonalOwner::Duty { .. } | PersonalOwner::RemoteParticipant { .. }
-			))
-		);
-		let run: Option<Uuid> = serde_json::from_value(origin["origin_run_id"].clone())?;
-		if !restricted || elsewhere || (source.source_kind == "drive" && run.is_none()) {
-			continue;
-		}
-		// Without a Thread nobody can show that the source is still readable.
-		let thread: Uuid = serde_json::from_value(meta["thread_id"].clone()).unwrap_or_default();
-		runs.extend(run);
-		found.push((source.id, run, BTreeSet::from([thread])));
-	}
-	// What a Run read in other Threads can be in its Episode too.
-	let mut read = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
-	if !runs.is_empty() {
-		// orm-query-exception: the ORM cannot select distinct pairs, and a Run
-		// has one row for every message that it read
-		let query = Query::select()
-			.distinct()
-			.columns(["run_id", "thread_id"].map(Alias::new))
-			.from(Alias::new("authorization_run_reads"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("run_id").is_in(runs.iter().map(|id| Expr::value(*id))))
-			.to_string(PostgresQueryBuilder);
-		for row in native::query(&query).fetch_all(&mut **tx).await? {
-			read.entry(row.try_get("run_id")?)
-				.or_default()
-				.insert(row.try_get("thread_id")?);
-		}
-	}
-	Ok(found
+		.map_err(FrameworkError::from)?
 		.into_iter()
-		.map(|(id, run, mut threads)| {
-			threads.extend(run.and_then(|run| read.get(&run)).into_iter().flatten());
-			(id, threads)
+		.filter_map(|source| {
+			let threads = source.metadata.0.get("restricted_threads")?.clone();
+			let threads: Option<BTreeSet<Uuid>> = match serde_json::from_value(threads) {
+				Ok(threads) => threads,
+				Err(error) => return Some(Err(error.into())),
+			};
+			Some(Ok((source.id, threads?)))
 		})
-		.collect())
+		.collect()
 }
 
 /// The provenance rows of several exact revisions, read in one query.

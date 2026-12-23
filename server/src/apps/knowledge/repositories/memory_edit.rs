@@ -831,7 +831,14 @@ pub(crate) async fn persist(
 	// only as long as its writer can open these Threads.
 	let restricted_threads = (doc.owner_kind.as_deref() == Some("subject")
 		&& inputs.boundaries.contains(&Publication::Restricted))
-	.then_some(&inputs.threads);
+	.then(|| -> BTreeSet<Uuid> {
+		inputs
+			.threads
+			.iter()
+			.copied()
+			.chain([reader.thread])
+			.collect()
+	});
 	let source = Source {
 		id: Uuid::new_v4(),
 		tenant: doc.tenant.clone(),
