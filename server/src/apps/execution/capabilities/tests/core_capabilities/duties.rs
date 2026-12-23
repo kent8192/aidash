@@ -2627,7 +2627,7 @@ async fn approved_script_tool(c: &CoreFixture, id: &str) {
 	}))
 	.unwrap();
 	c.f.registry
-		.register(&TenantName::parse("acme").unwrap(), entry)
+		.register(&TenantName::new("acme").unwrap(), entry)
 		.await
 		.unwrap();
 	c.f.store

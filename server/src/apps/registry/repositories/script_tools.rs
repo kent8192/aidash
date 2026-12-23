@@ -374,7 +374,7 @@ pub(crate) async fn list_dependencies(
 /// Inserts one deterministic example test receipt for a Script tool version.
 /// Re-recording an identical receipt is idempotent; changing a stored receipt
 /// fails because registered versions are immutable.
-pub(crate) async fn record_test_receipt(
+pub async fn record_test_receipt(
 	tx: &mut dyn TransactionExecutor,
 	receipt: &ScriptToolTestReceipt,
 ) -> Result<()> {
