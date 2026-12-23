@@ -407,6 +407,7 @@ async fn marketplace_package_validation_rejects_builtin_source_and_computes_dige
 		entry: "server.ts".into(),
 		static_dir: "static".into(),
 		declared_effects: vec!["records:read".into()],
+		agents: Vec::new(),
 		bundled_tools: Vec::new(),
 		cdn_dependencies: vec![CdnDependency {
 			name: "htmx.org".into(),

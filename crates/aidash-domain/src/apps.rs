@@ -13,6 +13,7 @@
 //!    system catalog (`crates/aidash-application/src/registry/system/configurator.rs`).
 //! 3. Keep Serving Version selection out of Configurator tools (decision 12).
 
+pub mod agents;
 pub mod cdn;
 pub mod duty_template;
 pub mod manifest;
@@ -23,6 +24,7 @@ pub mod settings;
 #[cfg(test)]
 mod tests;
 
+pub use agents::{AppAgent, ChosenAgents, choose_agents};
 pub use cdn::{
 	CdnDependency, DEFAULT_CDN_ALLOWLIST, normalize_cdn_host, validate_cdn_dependency,
 	validate_cdn_host,
