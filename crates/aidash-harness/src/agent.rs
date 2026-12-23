@@ -3719,7 +3719,7 @@ impl<'a> Executor<'a> {
 							match &inference {
 								Inference::Response(response) => reservation.settle(outside, response).await?,
 								Inference::Interrupted(_, cause) => match cause.terminal_usage() {
-									Some(response) => reservation.settle(response).await?,
+									Some(response) => reservation.settle(outside, response).await?,
 									None if cause.provider_dispatch_blocked()
 										|| matches!(cause, Error::ContextOverflow)
 										|| (plan_retry.deadline().is_some()

@@ -170,18 +170,26 @@ impl KubeTransport for RaceKube {
 		// A finalizer keeps the Pod readable after its container has ended.
 		pod.metadata.deletion_timestamp =
 			Some(serde_json::from_value(json!("2026-12-01T00:00:05Z"))?);
+		let ended: Vec<V> = pod
+			.spec
+			.iter()
+			.flat_map(|spec| &spec.containers)
+			.map(|container| {
+				json!({
+					"name": container.name,
+					"ready": false,
+					"restartCount": 0,
+					"image": "runner",
+					"imageID": "runner",
+					"containerID": format!("containerd://{}", "a".repeat(64)),
+					"state": {"terminated": {"exitCode": 137, "finishedAt": "2026-12-01T00:00:07Z"}}
+				})
+			})
+			.collect();
 		pod.status = Some(serde_json::from_value(json!({
 			"phase": "Failed",
 			"startTime": "2026-12-01T00:00:00Z",
-			"containerStatuses": [{
-				"name": "execution",
-				"ready": false,
-				"restartCount": 0,
-				"image": "runner",
-				"imageID": "runner",
-				"containerID": format!("containerd://{}", "a".repeat(64)),
-				"state": {"terminated": {"exitCode": 137, "finishedAt": "2026-12-01T00:00:07Z"}}
-			}]
+			"containerStatuses": ended
 		}))?);
 		anyhow::bail!("the Pod still exists")
 	}

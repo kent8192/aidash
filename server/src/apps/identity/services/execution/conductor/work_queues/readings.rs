@@ -211,7 +211,10 @@ pub(super) fn submit(
 		.iter()
 		.any(|(s, p)| *p == page && canonical_source(s).as_ref() == Some(&target));
 	if !assigned
-		|| !run.context.independent_pages.contains(&(target, page))
+		|| !run
+			.context
+			.independent_pages
+			.contains(&(target.clone(), page))
 		|| committed(exec, &exec.readings, who, &source, page)
 	{
 		return Err(Error::Refused(

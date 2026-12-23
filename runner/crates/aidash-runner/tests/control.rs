@@ -822,6 +822,25 @@ async fn isolated_pods_are_charged_once_across_a_restart() {
 	let restarted = Server::start(&cluster, root.path()).await;
 	assert!(cluster.pod(&name).is_none());
 	charged(&restarted, &[&first_uid, &left_uid]).await;
+	restarted.shutdown().await;
+
+	// No guard is left on a lost Node, so none is asked, and the finalizer goes.
+	let lost = cluster.create(&first).await.unwrap();
+	let lost_uid = lost.metadata.uid.unwrap();
+	cluster.lose_node_of(&name);
+	let recovered = Server::start(&cluster, root.path()).await;
+	assert!(cluster.pod(&name).is_none());
+	assert!(
+		cluster
+			.guard_requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| request["pod_uid"] != lost_uid.as_str())
+	);
+	let page = recovered.call(receipts, None).await;
+	assert_eq!(page["pending_evidence"], 1, "{page}");
+	assert_eq!(page["receipts"].as_array().unwrap().len(), 2, "{page}");
 }
 
 /// The caller learns why a document program left no result (#1529).

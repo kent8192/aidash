@@ -22,7 +22,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement,
+	SelectStatement, TableRef,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -150,7 +150,7 @@ async fn purge_expired_collections(
 				.expr(Expr::value(1_i32))
 				.from_as(Alias::new("collection_rules"), Alias::new("cr"))
 				.inner_join(
-					(Alias::new("collections"), Alias::new("src")),
+					TableRef::table_alias(Alias::new("collections"), Alias::new("src")),
 					Expr::col((Alias::new("src"), Alias::new("tenant")))
 						.equals((Alias::new("cr"), Alias::new("tenant")))
 						.and(

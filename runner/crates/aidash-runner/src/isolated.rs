@@ -567,8 +567,9 @@ impl Controller {
 		}
 		self.stop_isolated_pod(&pod).await
 	}
-	/// Only the node guard proves that a started container stopped. Without
-	/// that proof the Pod stays, and a later stop asks again (ADR 0237).
+	/// Only the node guard, or the loss of the whole Node, proves that a started
+	/// container stopped. Without that proof the Pod stays, and a later stop asks
+	/// again (ADR 0237).
 	async fn stop_isolated_pod(&self, pod: &Pod) -> Reply<()> {
 		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
 		let area = name.strip_prefix("operation-").ok_or_else(unavailable)?;
@@ -583,8 +584,11 @@ impl Controller {
 			.filter(|id| !id.is_empty());
 		// The guard forgets a container that is gone. Its proof is kept with the allocation.
 		let proven = self.stop_recorded_for(uid);
+		// Kubernetes gave the Pod up with its Node, so no writer is left to stop.
+		let gone = crate::allocation::node_lost(&json!(pod));
 		if let Some(container) = container
 			&& !proven
+			&& !gone
 		{
 			let node = pod
 				.spec
@@ -614,7 +618,7 @@ impl Controller {
 				return Err(unavailable());
 			}
 		}
-		self.dispose(pod, container.is_some() || proven)
+		self.dispose(pod, container.is_some() || proven || gone)
 			.await
 			.map_err(|_| unavailable())
 	}

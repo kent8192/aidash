@@ -6,9 +6,9 @@
 //! `Pool::begin`. A refused statement (SQLSTATE 55P03, or 40P01 for a deadlock
 //! victim) is counted by relation and operation. Where a caller knows the
 //! refused row, [`sample_holder`] reads that row's `xmax` from a separate
-//! connection and matches it to `pg_stat_activity`, which names the
-//! transaction that held the lock. Row locks are not listed in `pg_locks`,
-//! so the row is the only reliable way to find the holder.
+//! connection. Row locks are not listed in `pg_locks`, so the row is the only
+//! reliable way to find the holder. `pg_locks` then maps that transaction, which
+//! may be a savepoint, to its backend, and `pg_stat_activity` names it.
 use std::collections::{HashMap, VecDeque};
 use std::panic::Location;
 use std::sync::{Mutex, OnceLock};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _, TableRef,
 };
 use uuid::Uuid;
 
@@ -293,11 +293,11 @@ async fn activity(
 	// to their owning backend PID even when backend_xid holds only the top-level XID.
 	let xid_predicate = if multixact {
 		Expr::cust_with_values(
-			"l.transactionid::text IN (SELECT m.xid::text FROM pg_get_multixact_members($1::text::xid) m)",
+			"l.transactionid::text IN (SELECT m.xid::text FROM pg_get_multixact_members(?::text::xid) m)",
 			[xmax],
 		)
 	} else {
-		Expr::cust_with_values("l.transactionid::text = $1", [xmax])
+		Expr::cust_with_values("l.transactionid::text = ?", [xmax])
 	};
 	let sql = Query::select()
 		.distinct()
@@ -309,7 +309,7 @@ async fn activity(
 		)
 		.from_as(Alias::new("pg_locks"), Alias::new("l"))
 		.inner_join(
-			(Alias::new("pg_stat_activity"), Alias::new("a")),
+			TableRef::table_alias(Alias::new("pg_stat_activity"), Alias::new("a")),
 			Expr::col((Alias::new("a"), Alias::new("pid")))
 				.equals((Alias::new("l"), Alias::new("pid"))),
 		)

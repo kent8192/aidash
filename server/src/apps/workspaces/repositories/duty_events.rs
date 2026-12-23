@@ -103,14 +103,6 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
-/// Enforces the Tenant's `retained_bytes` storage ceiling using
-/// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
-/// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
-/// sum queries when `retained_bytes` is unset and never charges `core_quotas`.
-/// Serializes capped checks per Tenant via `lock_tenant_quota_executor` so
-/// concurrent writers across different Duties cannot both claim the last room.
-/// Returns `Some(STORAGE_QUOTA message)` when exceeded instead of failing if the
-/// caller cannot refuse a sender.
 /// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
 /// when a `retained_bytes` ceiling is configured, ensuring collection writes
 /// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
@@ -133,6 +125,14 @@ pub(crate) async fn lock_retained_quota_if_capped(
 	Ok(())
 }
 
+/// Enforces the Tenant's `retained_bytes` storage ceiling using
+/// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
+/// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
+/// sum queries when `retained_bytes` is unset and never charges `core_quotas`.
+/// Serializes capped checks per Tenant via `lock_tenant_quota_executor` so
+/// concurrent writers across different Duties cannot both claim the last room.
+/// Returns `Some(STORAGE_QUOTA message)` when exceeded instead of failing if the
+/// caller cannot refuse a sender.
 pub(crate) async fn check_retained_quota(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

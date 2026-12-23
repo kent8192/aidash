@@ -230,6 +230,10 @@ impl Cluster {
 	pub fn claim(&self, name: &str) -> Option<PersistentVolumeClaim> {
 		self.claims.lock().unwrap().get(name).cloned()
 	}
+	/// Kubernetes gives this Pod up because its Node is gone.
+	pub fn lose_node_of(&self, name: &str) {
+		node_lost(self.pods.lock().unwrap().get_mut(name).unwrap());
+	}
 	fn readable(&self, kind: &str) -> Result<()> {
 		anyhow::ensure!(
 			*self.fail_read.lock().unwrap() != Some(kind),
@@ -318,6 +322,20 @@ fn ended(pod: &mut Pod) {
 	let status = pod.status.get_or_insert_default();
 	status.start_time = Some(serde_json::from_value(json!("2026-12-01T00:00:00Z")).unwrap());
 	status.container_statuses = Some(serde_json::from_value(json!(names.iter().map(|name| json!({"containerID":format!("containerd://{}","a".repeat(64)),"name":name,"ready":false,"restartCount":0,"image":"runner","imageID":"runner","state":{"terminated":{"exitCode":137,"finishedAt":"2026-12-01T00:00:07Z"}}})).collect::<Vec<_>>())).unwrap());
+	revise(&mut pod.metadata);
+}
+/// A Pod that Kubernetes gave up because its Node is gone. Its containers never
+/// report an end.
+fn node_lost(pod: &mut Pod) {
+	pod.metadata.deletion_timestamp = deleting();
+	let status = pod.status.get_or_insert_default();
+	status.phase = Some("Failed".into());
+	status.conditions = Some(
+		serde_json::from_value(
+			json!([{"type":"DisruptionTarget","status":"True","reason":"DeletionByPodGC"}]),
+		)
+		.unwrap(),
+	);
 	revise(&mut pod.metadata);
 }
 /// A Pod whose volumes are mounted and whose first init container runs.
@@ -430,7 +448,9 @@ impl KubeTransport for Cluster {
 		if let Some(held) = pods.get_mut(name)
 			&& !held.finalizers().is_empty()
 		{
-			ended(held);
+			if held.metadata.deletion_timestamp.is_none() {
+				ended(held);
+			}
 			anyhow::bail!("the Pod still exists");
 		}
 		if let Some(mut pod) = pods.remove(name)

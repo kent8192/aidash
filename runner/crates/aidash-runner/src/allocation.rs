@@ -519,6 +519,7 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 	let entries = |v: &Value| v.as_array().map(Vec::len).unwrap_or_default();
 	let mut containers = Vec::new();
 	let mut last = None;
+	let over = over(pod);
 	for (spec, group) in [
 		("initContainers", "initContainerStatuses"),
 		("containers", "containerStatuses"),
@@ -531,6 +532,10 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 		for c in expected.as_array().into_iter().flatten() {
 			let name = c["name"].as_str()?;
 			let s = statuses.as_array()?.iter().find(|s| s["name"] == name)?;
+			// The kubelet ended the Pod before this container started.
+			if over && !has_run(s) {
+				continue;
+			}
 			if s["restartCount"] != 0 {
 				return None;
 			}
@@ -562,19 +567,42 @@ fn provider_receipt(record: &Value, pod: &Value) -> Option<Value> {
 	Some(r)
 }
 
+/// Whether the kubelet ended this Pod, so that no container can start any more.
+fn over(pod: &Value) -> bool {
+	matches!(
+		pod["status"]["phase"].as_str(),
+		Some("Failed" | "Succeeded")
+	)
+}
+
+fn has_run(container: &Value) -> bool {
+	container["containerID"]
+		.as_str()
+		.is_some_and(|id| !id.is_empty())
+}
+
+/// Whether Kubernetes gave up this Pod because its Node is gone. Nothing runs
+/// there any more, and nothing will report when its containers ended.
+pub(crate) fn node_lost(pod: &Value) -> bool {
+	pod["status"]["conditions"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.any(|c| {
+			c["type"] == "DisruptionTarget"
+				&& c["status"] == "True"
+				&& c["reason"] == "DeletionByPodGC"
+		})
+}
+
 /// Whether no container of a Pod that is being deleted ever started, or can still
 /// start: the scheduler skips the Pod, or its kubelet has ended it.
 fn never_ran(pod: &Value) -> bool {
 	let started = ["initContainerStatuses", "containerStatuses"]
 		.into_iter()
 		.flat_map(|group| pod["status"][group].as_array().into_iter().flatten())
-		.any(|c| c["containerID"].as_str().is_some_and(|id| !id.is_empty()));
-	!started
-		&& (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty)
-			|| matches!(
-				pod["status"]["phase"].as_str(),
-				Some("Failed" | "Succeeded")
-			))
+		.any(has_run);
+	!started && (pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty) || over(pod))
 }
 
 fn quarantine(v: &mut Value, reason: &str) {
@@ -681,14 +709,14 @@ impl Controller {
 			record["writer_stopped"] = json!(stopped || record["writer_stopped"] == true);
 			save(&path, &record)?;
 		}
-		// The finalizer keeps the Pod, so this times out after the request was accepted.
-		let asked = self.kube.delete(name, uid, Duration::from_secs(1)).await;
 		let instance = self
 			.index()
 			.map_err(|_| anyhow::anyhow!("missing instance"))?
 			.instance;
 		let wait = if stopped { STOPPED_WAIT } else { DELETE_WAIT };
 		let deadline = tokio::time::Instant::now() + wait;
+		// The finalizer keeps the Pod, so this times out after the request was accepted.
+		let mut asked = self.kube.delete(name, uid, Duration::from_secs(1)).await;
 		loop {
 			let held = self
 				.kube
@@ -698,8 +726,13 @@ impl Controller {
 			if let Some(held) = &held
 				&& held.metadata.deletion_timestamp.is_none()
 			{
-				asked?;
-				anyhow::bail!("Kubernetes did not accept the Pod deletion");
+				if tokio::time::Instant::now() >= deadline {
+					asked?;
+					anyhow::bail!("Kubernetes did not accept the Pod deletion");
+				}
+				asked = self.kube.delete(name, uid, Duration::from_secs(5)).await;
+				tokio::time::sleep(Duration::from_millis(250)).await;
+				continue;
 			}
 			if let Err(error) = self.observe_provider(id, instance).await {
 				tracing::warn!(%id, %error, "allocation provider unavailable");
@@ -789,23 +822,23 @@ impl Controller {
 			v.as_object_mut()
 				.ok_or_else(invalid)?
 				.remove("pending_reason");
-		} else if v["stop_requested"] == true
-			|| matches!(
-				pod["status"]["phase"].as_str(),
-				Some("Failed" | "Succeeded")
-			) {
+		} else if draining && node_lost(&pod) {
+			v["evidence_lost"] = json!(true);
+			v["pending_reason"] = json!("the Node was lost before it reported the end of the Pod");
+		} else if v["stop_requested"] == true || over(&pod) {
 			v["pending_reason"] = json!("provider start/stop evidence unavailable");
 		}
+		let lost = v["evidence_lost"] == true;
 		let cleanup = v["cleanup_ready"] == true
 			&& (v["idle_cleanup_ready"] != true
 				|| draining || v["stop_requested"] == true
 				|| !v["receipt"].is_null());
-		if cleanup {
+		if cleanup || lost {
 			v["stop_requested"] = json!(true);
 		}
 		save(&path, &v)?;
 		drop(lock);
-		if !cleanup {
+		if !cleanup && !lost {
 			return Ok(());
 		}
 		if !draining {
@@ -813,7 +846,7 @@ impl Controller {
 			self.kube
 				.delete(name, &id.to_string(), Duration::from_secs(2))
 				.await?;
-		} else if !v["receipt"].is_null() || v["unused"] == true {
+		} else if lost || !v["receipt"].is_null() || v["unused"] == true {
 			let mut finalizers = metadata["finalizers"]
 				.as_array()
 				.cloned()
@@ -838,6 +871,39 @@ impl Controller {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A container the kubelet never started leaves no evidence, and the one
+	/// that ran is still charged.
+	#[test]
+	fn a_receipt_covers_the_containers_that_ran() {
+		let status = |name: &str, id: &str, finished: Value| {
+			json!({"name": name, "containerID": id, "restartCount": 0,
+				"state": {"terminated": {"exitCode": 137, "finishedAt": finished}}})
+		};
+		let pod = |phase: &str| {
+			json!({
+				"spec": {"nodeName": "test", "containers": [{"name": "execution"}, {"name": "stage"}]},
+				"status": {
+					"phase": phase,
+					"startTime": "2026-12-01T00:00:00Z",
+					"containerStatuses": [
+						status("execution", "", Value::Null),
+						status("stage", "containerd://a", json!("2026-12-01T00:00:07Z")),
+					]
+				}
+			})
+		};
+		let receipt = provider_receipt(&json!({}), &pod("Failed")).unwrap();
+		assert_eq!(receipt["ended_at"], "2026-12-01T00:00:07Z");
+		assert_eq!(
+			receipt["evidence"]["containers"].as_array().unwrap().len(),
+			1
+		);
+		assert!(!never_ran(&pod("Failed")));
+		// The other container may still start.
+		assert!(provider_receipt(&json!({}), &pod("Running")).is_none());
+	}
+
 	#[test]
 	fn identity_and_activity_survive_restart() -> io::Result<()> {
 		let dir = tempfile::tempdir()?;
