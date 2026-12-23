@@ -8779,7 +8779,7 @@ async fn a_run_creates_several_subnodes_with_several_members(
 	cleanup(f, &url, &schema).await;
 }
 
-const CREATOR_BOUNDARY: &str = "That record is in the Thread of the Agent that created this Subnode, which members cannot read. Ask the creator to put what you need in the Task or the Subnode Workspace. Do not repeat this call.";
+const CREATOR_BOUNDARY: &str = "record_in_creator_thread";
 
 fn fake_tool_call(id: &str, name: &str, arguments: Value) -> Value {
 	json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}})
@@ -8941,10 +8941,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			.await
 			.expect("a refused call is recorded");
 		assert_eq!(refused["status"], "rejected", "{call_id}: {refused}");
-		assert_eq!(
-			refused["error"]["quotes"][0]["text"], expected,
-			"{call_id}: {refused}"
-		);
+		assert_eq!(refused["error"]["code"], expected, "{call_id}: {refused}");
 	};
 	denied(
 		json!({"kind":"task","id":creator.task_id}),
@@ -8962,8 +8959,9 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 	denied(
 		json!({"kind":"message","id":unknown}),
 		"member-reads-unknown-message",
-		&format!("message {unknown} is not in the Thread this call reads. Pass the thread_id of a Subnode this Run created or a member of your Task Plan. Do not repeat this call unchanged."),
-	).await;
+		"record_outside_thread",
+	)
+	.await;
 
 	let requests_before = requests.lock().unwrap().len();
 	replies.lock().unwrap().push_back(vec![
@@ -8997,8 +8995,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 		"lead-copies-creator-attachment",
 	] {
 		assert_eq!(
-			recorded_tool_result(&member_run, call_id)
-				.map(|result| &result["error"]["quotes"][0]["text"]),
+			recorded_tool_result(&member_run, call_id).map(|result| &result["error"]["code"]),
 			Some(&json!(CREATOR_BOUNDARY)),
 			"{call_id}"
 		);

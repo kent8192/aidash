@@ -48,6 +48,10 @@ pub enum TeamToolRefusal {
 	},
 	SimultaneousQuestions,
 	NoSuccessorForAnswer,
+	RecordOutsideThread {
+		words: String,
+	},
+	RecordInCreatorThread,
 	Rejected {
 		words: String,
 	},
@@ -215,6 +219,21 @@ impl Explain for TeamToolRefusal {
 				agent_code!("handoff_no_successor_for_answer"),
 				statement!("No successor can receive the pending human answer yet."),
 				MaySucceed,
+			),
+			Self::RecordOutsideThread { words } => quoting(
+				agent_code!("record_outside_thread"),
+				statement!(
+					"The record quoted here is not in the Thread this call reads. A thread_id of a Subnode this Run created, or of a member of its Task Plan, reads another Thread."
+				),
+				FailsAgain,
+				words,
+			),
+			Self::RecordInCreatorThread => plain(
+				agent_code!("record_in_creator_thread"),
+				statement!(
+					"That record is in the Thread of the Agent that created this Subnode, which members cannot read. The creator can put what a member needs in the Task or the Subnode Workspace."
+				),
+				FailsAgain,
 			),
 			Self::Rejected { words } => quoting(
 				agent_code!("team_action_refused"),
@@ -401,6 +420,16 @@ mod tests {
 		TeamToolRefusal::NoSuccessorForAnswer,
 		"handoff_no_successor_for_answer",
 		"No successor can receive the pending human answer yet."
+	)]
+	#[case::record_outside_thread(
+		TeamToolRefusal::RecordOutsideThread { words: "w".into() },
+		"record_outside_thread",
+		"The record quoted here is not in the Thread this call reads. A thread_id of a Subnode this Run created, or of a member of its Task Plan, reads another Thread."
+	)]
+	#[case::record_in_creator_thread(
+		TeamToolRefusal::RecordInCreatorThread,
+		"record_in_creator_thread",
+		"That record is in the Thread of the Agent that created this Subnode, which members cannot read. The creator can put what a member needs in the Task or the Subnode Workspace."
 	)]
 	#[case::rejected(
 		TeamToolRefusal::Rejected { words: "w".into() },
