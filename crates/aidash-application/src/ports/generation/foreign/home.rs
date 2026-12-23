@@ -1,6 +1,6 @@
 //! Home intent sessions keep credential, policy and intent locks through commit.
 use super::ForeignGenerationGuard;
-use crate::{Error, Result, authorization::Snapshot};
+use crate::{Result, authorization::Snapshot};
 use aidash_domain::{
 	Task,
 	generation::intent::{Intent, Prepared, guards::Record},
@@ -63,7 +63,7 @@ pub trait HomeGenerationRepository: Send + Sync {
 	fn with_saved<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		record: &'o Record,
+		record: Record,
 		exclusive: bool,
 		work: Box<
 			dyn for<'s> FnOnce(
@@ -113,7 +113,7 @@ pub async fn in_scope<'o, T: Send + 'static>(
 pub async fn in_saved<'o, T: Send + 'static>(
 	repository: &'o dyn HomeGenerationRepository,
 	outside: &'o mut crate::OutsideTx,
-	record: &'o Record,
+	record: Record,
 	exclusive: bool,
 	work: impl for<'s> FnOnce(
 		&'s mut dyn HomeGenerationScope,

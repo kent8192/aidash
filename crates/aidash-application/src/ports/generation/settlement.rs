@@ -1,7 +1,7 @@
 //! Usage settlement retains the same owned attempt and budget transaction.
 use crate::Result;
 use aidash_domain::generation::{
-	remote::{Attempt, Purpose, ReservedCharge},
+	remote::{Attempt, Purpose, ReservedCharge, Usage},
 	requests::Request,
 };
 use async_trait::async_trait;

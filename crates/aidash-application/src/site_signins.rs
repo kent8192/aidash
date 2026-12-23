@@ -344,7 +344,7 @@ impl SiteSignins for Service {
 			}
 			rows = retry_rows;
 		}
-		let state = StorageState::join(slices.into_values().collect()).without_expired(now());
+		let state = StorageState::join(slices.into_values()).without_expired(now());
 		Ok((!state.is_empty()).then(|| state.to_value()))
 	}
 

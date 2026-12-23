@@ -213,6 +213,7 @@ impl Service {
 		let client_id_check = input.client_id.clone();
 		let provider_check = input.provider.clone();
 		let subject_owned = subject.to_owned();
+		let tenant_owned = tenant.to_owned();
 		let expected_revision = input.expected_revision;
 		let now = Utc::now();
 		let prepared = self
@@ -284,7 +285,7 @@ impl Service {
 					let mut row = current.unwrap_or_else(|| OAuthClient {
 						provider: provider_check,
 						id: Uuid::now_v7(),
-						tenant: tenant.into(),
+						tenant: tenant_owned,
 						owner,
 						issuer: issuer_check.clone(),
 						client_id: client_id_check.clone(),
@@ -541,6 +542,7 @@ impl Service {
 			canonical_resource(resource).map_err(|error| Error::Invalid(error.to_string()))?;
 		let scopes = admissible_scopes(&scopes, None, None, None)
 			.map_err(|error| Error::Invalid(error.to_string()))?;
+		let tenant_owned = tenant.to_owned();
 		self.with_tenant_scope(outside, tenant, move |tx| {
 			Box::pin(async move {
 				let current = tx.ceiling(&resource).await?;
@@ -548,7 +550,7 @@ impl Service {
 					return Err(Error::Conflict("stale scope ceiling revision".into()));
 				}
 				let row = ScopeCeiling {
-					tenant: tenant.into(),
+					tenant: tenant_owned,
 					resource,
 					scopes,
 					updated_at: Utc::now(),

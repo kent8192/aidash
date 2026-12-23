@@ -51,7 +51,7 @@ async fn with_scope<'o, R: HomeRepository, T: Send + 'static>(
 		.ok_or_else(|| Error::Internal("source scope accepted a rejected effect".into()))
 }
 
-async fn with_description<'o, R: HomeRepository, T: Send + 'o>(
+async fn with_description<'o, R: HomeRepository, T: Send + 'static>(
 	repository: &'o R,
 	node: &str,
 	grant: Uuid,
@@ -60,7 +60,7 @@ async fn with_description<'o, R: HomeRepository, T: Send + 'o>(
 		aidash_domain::federation::execution::Description,
 	) -> BoxFuture<'s, Result<T>>
 	+ Send
-	+ 'o,
+	+ 'static,
 ) -> Result<T> {
 	let slot = Arc::new(Mutex::new(None::<T>));
 	let slot_for_work = Arc::clone(&slot);

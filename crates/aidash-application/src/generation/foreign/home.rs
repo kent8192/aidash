@@ -57,7 +57,7 @@ pub async fn with_lease<'o, T: Send + 'static>(
 	crate::ports::generation::foreign::home::in_saved(
 		repository,
 		outside,
-		&record,
+		record.clone(),
 		exclusive,
 		move |scope, within| {
 			Box::pin(async move {

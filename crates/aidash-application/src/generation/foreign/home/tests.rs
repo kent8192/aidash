@@ -207,7 +207,7 @@ impl HomeGenerationRepository for Repository {
 	fn with_saved<'o>(
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
-		record: &'o Record,
+		record: Record,
 		exclusive: bool,
 		work: Box<
 			dyn for<'s> FnOnce(
@@ -222,7 +222,7 @@ impl HomeGenerationRepository for Repository {
 			outside.assert_current_task("HomeGenerationRepository::with_saved");
 			point(&self.world, if exclusive { "exclusive" } else { "shared" }).await?;
 			assert_eq!(record.root_subject, "root");
-			let mut scope = self.scope(Some(record));
+			let mut scope = self.scope(Some(&record));
 			let result = work(&mut scope, std::marker::PhantomData).await;
 			match result {
 				Ok(()) => scope.finish_inner().await,

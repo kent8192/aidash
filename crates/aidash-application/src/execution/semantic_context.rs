@@ -10,6 +10,7 @@ use aidash_domain::{
 	},
 };
 use serde_json::Value;
+use uuid::Uuid;
 /// `degrade`: a local thread outage yields the Degraded context marker
 /// instead of an error (ADR 0059). A remote Run never degrades.
 pub async fn retrieve(

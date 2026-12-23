@@ -225,7 +225,8 @@ pub async fn register<R: DraftRepository>(
 	} else {
 		None
 	};
-	with_publication(repository, outside, Some(&preview_entry), |scope, _within| {
+	let expected_entry = preview_entry.clone();
+	with_publication(repository, outside, Some(&preview_entry), move |scope, _within| {
 		Box::pin(async move {
 			let draft = scope.read(id, true).await?;
 			authorize(scope, &draft, "agent_draft.register", true).await?;
@@ -235,7 +236,7 @@ pub async fn register<R: DraftRepository>(
 				));
 			}
 			let entry = validate_content(scope, validation, &draft, node_id).await?;
-			if entry != preview_entry {
+			if entry != expected_entry {
 				return Err(Error::Conflict(
 					"draft content changed during reference embedding".into(),
 				));

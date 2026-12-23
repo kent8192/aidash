@@ -46,22 +46,28 @@ pub async fn process(
 	let Some((thread, authority)) = repository.initial(id).await? else {
 		return Ok(false);
 	};
-	let prepared =
-		match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
+	let prepare_authority = authority.clone();
+	let prepared = match with_indexing_restore(
+		repository,
+		outside,
+		thread,
+		&authority,
+		move |scope, _within| {
 			Box::pin(async move {
 				scope.durable();
-				prepare_index(scope, vector, thread, id, &authority).await
+				prepare_index(scope, vector, thread, id, &prepare_authority).await
 			})
-		})
-		.await
-		{
-			Ok(outcome) => outcome,
-			Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-				repository.revoke(outside, thread, id, &authority).await?;
-				return Ok(true);
-			}
-			Err(error) => return Err(error),
-		};
+		},
+	)
+	.await
+	{
+		Ok(outcome) => outcome,
+		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+			repository.revoke(outside, thread, id, &authority).await?;
+			return Ok(true);
+		}
+		Err(error) => return Err(error),
+	};
 	let phase = match prepared {
 		PreparedIndexOutcome::Ready(phase) => phase,
 		PreparedIndexOutcome::Handled => return Ok(true),
@@ -73,24 +79,31 @@ pub async fn process(
 		Err(error) => Err(error),
 	};
 	// Phase 3: reopen a fresh scope and reclaim before publishing anything.
-	match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
-		Box::pin(async move {
-			scope.durable();
-			publish_index(
-				scope,
-				vector,
-				thread,
-				id,
-				&authority,
-				phase.plan,
-				phase.entry,
-				phase.digest,
-				phase.claim,
-				embedding,
-			)
-			.await
-		})
-	})
+	let publish_authority = authority.clone();
+	match with_indexing_restore(
+		repository,
+		outside,
+		thread,
+		&authority,
+		move |scope, _within| {
+			Box::pin(async move {
+				scope.durable();
+				publish_index(
+					scope,
+					vector,
+					thread,
+					id,
+					&publish_authority,
+					phase.plan,
+					phase.entry,
+					phase.digest,
+					phase.claim,
+					embedding,
+				)
+				.await
+			})
+		},
+	)
 	.await
 	{
 		Ok(result) => Ok(result),

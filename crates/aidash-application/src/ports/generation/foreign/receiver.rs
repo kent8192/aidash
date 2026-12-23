@@ -2,7 +2,7 @@
 use crate::Result;
 use aidash_domain::{
 	generation::{
-		intent::{Intent, Prepared, guards::Authority},
+		intent::{Intent, guards::Authority},
 		policy::{Policy, Spec},
 		requests::{Assignment, Request},
 	},
