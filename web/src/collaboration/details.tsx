@@ -9,6 +9,8 @@ import { ConnectionRequestActions } from "../connections/connection-actions";
 import { connectionAction } from "../notifications/connection";
 import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
+import { ExternalAgentChoice } from "./external-agent-choice";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -189,6 +191,7 @@ export function OperationsDialog({
     Boolean(subjectTenant) &&
     administration.data?.actions.includes("tenant.update") === true &&
     administration.data.actions.includes("secret.manage");
+  const externalAgentChoice = request && parseExternalAgentChoice(request);
   const pendingConnection =
     request?.kind === "MCP_CONNECTION"
       ? connectionAction(request, subjectTenant)
@@ -366,6 +369,13 @@ export function OperationsDialog({
                   <ExternalAgentSignIn
                     key={request.id}
                     request={request}
+                    submit={submit}
+                  />
+                ) : externalAgentChoice ? (
+                  <ExternalAgentChoice
+                    key={request.id}
+                    request={request}
+                    prompt={externalAgentChoice}
                     submit={submit}
                   />
                 ) : request.kind === "MCP_ELICITATION" ? (

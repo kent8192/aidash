@@ -1,11 +1,13 @@
 //! A retrieval scope keeps the original credential, index, entry, and source locks.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source,
 	mutations::{Entry, Index},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 #[async_trait]
@@ -42,8 +44,8 @@ pub trait SemanticRetrievalSession:
 	) -> Result<super::IndexImage> {
 		Err(crate::Error::Forbidden)
 	}
-	/// Check and reserve an image query embedding in this transaction; the
-	/// caller sends it after [`Self::leave`].
+	/// Check and reserve an image query embedding in the Read transaction; the
+	/// caller closes the Read scope and sends it with `&mut OutsideTx`.
 	async fn prepare_embed_image(
 		&mut self,
 		_thread: Uuid,
@@ -56,7 +58,8 @@ pub trait SemanticRetrievalSession:
 	/// A missing or retired point has the same empty digest as the old query.
 	async fn digest(&mut self, point: Uuid) -> Result<String>;
 	/// Check and reserve the query embedding under this authority; the caller
-	/// sends it after [`Self::leave`] and settles with the reply.
+	/// closes the Read scope, sends it with `&mut OutsideTx`, and opens a fresh
+	/// scope to recheck and deliver.
 	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
@@ -64,14 +67,52 @@ pub trait SemanticRetrievalSession:
 		text: &str,
 		run: Option<Uuid>,
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
-	/// Commit before the query embedding (ADR 0224). The index, entry and
-	/// source locks go with it; the caller reads them again after
-	/// [`Self::reenter`].
-	async fn leave(&mut self) -> Result<()> {
-		Ok(())
-	}
-	/// Come back after the embedding with the authority checked again.
-	async fn reenter(&mut self) -> Result<()> {
-		Ok(())
-	}
+}
+
+/// Runs short-lived Read or Verify retrieval sessions inside closure-scoped
+/// transactions, ensuring no database transaction spans the query embedding
+/// call (ADR 0234).
+pub trait SemanticRetrievalPhases: Send {
+	fn with_phase<'o>(
+		&'o mut self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticRetrievalSession,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_retrieval_phase<'o, T: Send + 'o>(
+	phases: &'o mut impl SemanticRetrievalPhases,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn SemanticRetrievalSession,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	phases
+		.with_phase(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("retrieval phase slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("retrieval phase slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("retrieval phase lost its value".into()))
 }

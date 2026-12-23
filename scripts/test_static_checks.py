@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("static_checks", ROOT / "scripts" / "static_checks.py")
@@ -284,6 +285,17 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertIn("unsaved.rs:1: do not set `discarded`", text)
         self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
         self.assertIn("`execution_task_pods.ready` in SQL", text)
+
+    def test_a_checkpoint_tree_write_outside_the_seam_fails(self):
+        update = """Query::update().table("execution_layer_checkpoints")
+            .value("output_effective_work_version_id", id).to_string(PostgresQueryBuilder);"""
+        errors = static_checks.check_lifecycle_seam(
+            self.tree("row.materialization_state = \"ready\".into();", update).root
+        )
+        self.assertEqual(len(errors), 2, errors)
+        text = "\n".join(errors)
+        self.assertIn("do not set `materialization_state`", text)
+        self.assertIn("execution_layer_checkpoints.output_effective_work_version_id", text)
 
     def test_writes_after_test_modules_and_alias_columns_are_checked(self):
         repository = """
@@ -1280,6 +1292,198 @@ class LockWaitTests(unittest.TestCase):
         self.assertIn("missing task_info", "\n".join(check(tree.root)))
 
 
+class HostReceiptContinuationTests(unittest.TestCase):
+    """ADR 0240 §4: conductor receipts announce continuations only via typed outcomes."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_raw_team_wait_receipt_keys(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn r(more: bool) -> Value { json!({"status": "returned", "team_wait": !more, "wait_seconds": 3600}) }\n',
+            ),
+            (
+                f"{self.BASE}/work_queues/readings.rs",
+                'fn r(out: &mut Value) { out["team_wait"] = json!(true); }\n',
+            ),
+            (
+                f"{self.BASE}/teams.rs",
+                'fn r(out: &mut Value) { out.as_object_mut().unwrap().remove("team_wait"); }\n',
+            ),
+            (
+                f"{self.BASE}.rs",
+                'fn r(out: &mut Value) { out["team_wait"] = json!(false); }\n',
+            ),
+            # The name of the variable that holds a receipt excuses nothing.
+            (
+                f"{self.BASE}/nodes.rs",
+                'fn r() -> Value { let input = json!({"team_wait": true}); input }\n',
+            ),
+        ):
+            with self.subTest(relative=relative):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_host_receipt_continuations(tree.root)
+                self.assertTrue(errors, relative)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_typed_receipts_comments_tests_and_tool_call_arguments(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                fn returned(more: bool) -> Value {
+                    // A comment may name "team_wait" and "wait_seconds".
+                    let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
+                    out["status"] = json!("returned");
+                    out
+                }
+                fn read(out: &Value) -> bool {
+                    out.get("team_wait") == Some(&json!(true)) && out["wait_seconds"] == 0
+                }
+                async fn poll(id: Uuid) -> Result<Value> {
+                    call(json!({"operation_id": id, "wait_seconds": 0})).await
+                }
+                async fn poll_in_steps(id: Uuid) -> Result<Value> {
+                    let mut request = json!({"operation_id": id});
+                    request["wait_seconds"] = json!(0);
+                    call(request).await
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape(out: &Value) { assert!(out.get("wait_seconds").is_none()); }
+                }
+                """
+            ),
+        )
+        tree.write(
+            f"{self.BASE}.rs",
+            'fn failed(out: &mut Value) { ToolOutcome::Handoff(HandoffOutcome::DispatchFailed).write_receipt(out); }\n',
+        )
+        self.assertEqual(static_checks.check_host_receipt_continuations(tree.root), [])
+
+
+class WorkQueueRequestIntakeTests(unittest.TestCase):
+    """ADR 0240 §1: Work Queue item requests go through the Journal and the Card Writer."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_conductor_notices(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if op == "topology_request" {
+                            notify_run_caused(&f.store, tx, conductor, &msg, key, cause).await?;
+                            return Ok(json!({}));
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues/expert.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            deliver_notice_in(store, tx, conductor, &msg, key, None, None).await?;
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                # The older contract's relay belongs to the intake as well.
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            if contract(store, tx, card).await?.is_none() {
+                                relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await?;
+                                return Ok(json!({}));
+                            }
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn item(op: &str) -> bool { if op == "conductor_ask" { return true; } false }\n',
+            ),
+        ):
+            with self.subTest(relative=relative, snippet=snippet):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_work_queue_request_intake(tree.root)
+                self.assertTrue(errors, snippet)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_the_shared_intake_comments_tests_and_other_files(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                async fn item(op: &str) -> Result<Value> {
+                    // A comment may name "topology_request" and notify_run_caused(..).
+                    if matches!(op, "topology_request" | "conductor_ask") {
+                        let card = super::requests::card_of_team(tx, root).await?;
+                        return super::requests::intake::participant_request(access, f, state, call).await;
+                    }
+                    Ok(json!({}))
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape() { if op == "topology_request" { notify_run_caused(x); } }
+                }
+                """
+            ),
+        )
+        # The intake decides which contract the Card runs, so its own relay for
+        # the older one is no bypass.
+        tree.write(
+            f"{self.BASE}/requests/intake.rs",
+            textwrap.dedent(
+                """\
+                async fn participant_request(op: &str) -> Result<Value> {
+                    if op == "topology_request" && contract(store, tx, card).await?.is_none() {
+                        return relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await;
+                    }
+                    Ok(json!({}))
+                }
+                """
+            ),
+        )
+        # Team members keep their own Journal path in teams.rs.
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            'fn member(op: &str) { if op == "topology_request" { deliver_local(x); } }\n',
+        )
+        self.assertEqual(static_checks.check_work_queue_request_intake(tree.root), [])
+
+
 class ConductorJournalTests(unittest.TestCase):
     BASE = static_checks.CONDUCTOR_DIR
 
@@ -1707,6 +1911,1210 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class LockOrderTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file = self.root / "server/src/repository.rs"
+        self.file.parent.mkdir(parents=True)
+
+    def test_every_lock_family_requires_registration(self):
+        for expression in [
+            "query.lock(LockType::Share)",
+            "query.select_for_update()",
+            '"SELECT id FROM t FOR UPDATE"',
+            '"SELECT id FROM t for no key\\n update"',
+            '"SELECT id FROM t FOR SHARE"',
+            '"SELECT id FROM t FOR KEY SHARE NOWAIT"',
+            '"public.aidash_lock_bank($1)"',
+            '"pg_advisory_xact_lock_shared"',
+            '"pg_try_advisory_xact_lock"',
+            '"UPDATE public.memory_banks SET revision = 1"',
+            '"DELETE FROM subnodes"',
+            '"INSERT INTO card_heads VALUES (...) ON CONFLICT DO UPDATE SET ..."',
+            'Query::update().table(Alias::new("tasks"))',
+            'Query::delete().from_table(Alias::new("threads"))',
+            'Query::update().table(reinhardt::query::Alias::new("tasks"))',
+            'Query::insert().into_table(\n reinhardt::query::Alias::new("threads"),\n)',
+            'Query::insert().into_table(Alias::new("run_inbox_heads"))',
+            'MemoryUnit::objects().filter(predicate).update(values)',
+            'RunRecord::objects().update_fields_with_conn(tx, fields)',
+            'Thread::objects().delete_with_conn(tx, id)',
+            '#[model(table_name = "tasks")] impl Task { fn save() { Self::objects().update_with_conn(tx, row); } }',
+            'CardHead::lock(tx, id)',
+            'RunInbox::lock(tx, id)',
+            'bump_bank(tx, id)',
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(expression.replace("\\n", "\n"))
+                self.assertTrue(static_checks.check_lock_order(self.root))
+
+    def test_strict_mode_ignores_baseline_file_and_checks_allowlist(self):
+        site = 'query.lock(LockType::Update);'
+        self.file.write_text(f'fn old() {{ {site} }}')
+        entry = next(static_checks.lock_sites(self.root))[0]
+        # A legacy baseline file must no longer exempt any site in strict mode.
+        baseline = self.root / 'scripts/lock_order_baseline.txt'
+        baseline.parent.mkdir()
+        baseline.write_text(entry + "\n")
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+        # An explicit exact allowlist entry allows only the counted occurrences.
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={entry: 1}))
+        self.file.write_text(f'fn old() {{ {site} {site} }} fn new() {{ {site} }}')
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={entry: 1})), 2)
+        # Removing an allowlisted acquisition flags the stale entry.
+        self.file.write_text("fn old() {}")
+        self.assertIn("stale", static_checks.check_lock_order(self.root, allowlist={entry: 1})[0])
+
+    def test_rust_impl_for_update_or_share_is_not_treated_as_sql_lock(self):
+        self.file.write_text(
+            "impl<'de> Deserialize<'de> for Update {}\n"
+            "impl Display for Share {}\n"
+        )
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
+        self.file.write_text('let _ = "SELECT id FROM t FOR UPDATE";\n')
+        self.assertEqual(len(static_checks.check_lock_order(self.root, allowlist={})), 1)
+
+    def test_a_table_named_at_run_time_requires_review(self):
+        for expression in [
+            "Query::delete().from_table(Alias::new(table))",
+            "Query::update().table(reinhardt::query::Alias::new(*table))",
+            "Query::insert().into_table(target.table())",
+            "Query::delete().from_table(TABLE)",
+            "Query::update().table(Alias::new(TABLE))",
+            "Query::insert().into_table(reinhardt::query::Alias::new(super::TABLE))",
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(f"fn purge(table: &str) {{ {expression}; }}")
+                path = self.file.relative_to(self.root).as_posix()
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), 1)
+                self.assertFalse(static_checks.runtime_table_errors(self.root, {path: 1}))
+        self.file.write_text('fn plain() { Query::delete().from_table(Alias::new("budgets")); }')
+        self.assertFalse(static_checks.runtime_table_errors(self.root, {}))
+        self.assertIn("stale", static_checks.runtime_table_errors(self.root, {"server/src/gone.rs": 1})[0])
+
+    def test_a_constant_of_the_same_file_names_its_table(self):
+        # Arrange, act and assert: only a table outside the core ones needs no review.
+        for table, errors in [("core_blob_uploads", 0), ("tasks", 1)]:
+            with self.subTest(table=table):
+                self.file.write_text(
+                    f'const TABLE: &str = "{table}";\nfn write() {{ Query::update().table(Alias::new(TABLE)); }}'
+                )
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), errors)
+
+    def test_repository_has_no_baseline_file(self):
+        self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())
+
+    def test_read_only_and_guard_module_are_allowed(self):
+        self.file.write_text('// FOR UPDATE\nQuery::select().from(Alias::new("tasks"));')
+        module = self.file.parent / "database/lock_order.rs"
+        module.parent.mkdir()
+        module.write_text("LockType::Share")
+        self.assertFalse(static_checks.check_lock_order(self.root, allowlist={}))
+
+
+class PurgeSettlementExclusionTests(unittest.TestCase):
+    def test_comments_are_allowed_and_references_are_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/identity/services/node_purge.rs",
+            "// Intentionally excluded from leased_settlement (ADR 0233 §4).\npub fn run() {}\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "//! Do not migrate onto leased_settlement.\npub fn run() {}\n",
+        )
+        tree.commit()
+        self.assertEqual(static_checks.check_purge_settlement_exclusion(tree.root), [])
+
+        tree.write(
+            "server/src/apps/identity/services/node_purge/rows.rs",
+            "use crate::database::leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/tenant_purge.rs",
+            "let _ = leased_settlement::DEFAULT_POLICY;\n",
+        )
+        tree.commit()
+        errors = static_checks.check_purge_settlement_exclusion(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("node_purge/rows.rs:1:" in err for err in errors), errors)
+        self.assertTrue(any("tenant_purge.rs:1:" in err for err in errors), errors)
+
+
+class OutsideTxRootsTests(unittest.TestCase):
+    def base_tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.OUTSIDE_TX_ROOT_DEF,
+            "pub struct OutsideTx;\n"
+            "impl OutsideTx {\n"
+            "    pub async fn with_root<T>(check: fn(&'static str), f: T) {}\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    async fn unit() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            "}\n",
+        )
+        tree.write("crates/aidash-application/src/lib.rs", "pub mod outside_tx;\npub use outside_tx::OutsideTx;\n")
+        tree.write(
+            "crates/aidash-application/src/task_group.rs",
+            "use crate::OutsideTx;\n"
+            "async fn run_child_body<T>(check: fn(&'static str), work: T) {\n"
+            "    OutsideTx::with_root(check, work).await\n"
+            "}\n",
+        )
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await\n"
+            "}\n",
+        )
+        tree.write(
+            "enterprise/crates/aidash-broker/src/lib.rs",
+            "pub(crate) async fn broker_root<T>(work: T) {\n"
+            "    aidash_application::OutsideTx::with_root(no_database, work).await\n"
+            "}\n",
+        )
+        tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
+        return tree
+
+    def test_approved_roots_and_type_imports_pass(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/worker.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn step(outside: &mut OutsideTx) {\n"
+            "    outside.exclusive(async || {}).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/database/native/tests/outside_tx.rs",
+            "use crate::database::run_root;\n"
+            "async fn check() { run_root(async |_| {}).await; }\n",
+        )
+        self.assertEqual(
+            static_checks.check_outside_tx_roots(tree.root, run_root_sites={}),
+            [],
+        )
+
+    def test_second_loan_inside_transaction_closure_is_rejected(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/tx_nested.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |tx| {\n"
+            "        // allow-same-task-mux: cannot authorize a root\n"
+            "        OutsideTx::with_root(|_| {}, async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/tx_run_root.rs",
+            "use crate::database::run_root as open_root;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |_tx| {\n"
+            "        open_root(async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("tx_nested.rs:5:" in e for e in errors), errors)
+        self.assertTrue(any("tx_run_root.rs:1:" in e for e in errors), errors)
+
+    def test_aliases_ufcs_methods_function_items_and_reexports_are_rejected(self):
+        tree = self.base_tree()
+        fixtures = {
+            "server/src/apps/alias.rs": (
+                "use aidash_application::OutsideTx as Loan;\n"
+                "async fn f() { Loan::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/ufcs.rs": (
+                "async fn f() { <aidash_application::OutsideTx>::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/method.rs": (
+                "async fn f(x: &Wrapper) { x.with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/fn_item.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "fn f() { let _ = OutsideTx::with_root::<()>; }\n"
+            ),
+            "server/src/apps/reexport_type.rs": (
+                "pub use aidash_application::outside_tx::OutsideTx as Token;\n"
+            ),
+            "server/src/apps/reexport_mod.rs": (
+                "pub(crate) use aidash_application::outside_tx;\n"
+            ),
+            "server/src/apps/reexport_glob.rs": (
+                "pub use aidash_application::*;\n"
+            ),
+            "server/src/apps/reexport_run_root.rs": (
+                "pub use crate::database::provider_io::run_root;\n"
+            ),
+            "enterprise/billing/src/leak.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "async fn f() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        for path in fixtures:
+            self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
+
+    def test_stale_allowlist_entry_fails(self):
+        tree = self.base_tree()
+        errors = static_checks.check_outside_tx_roots(
+            tree.root,
+            run_root_sites={
+                ("server/src/apps/gone.rs", "run"): 1,
+            },
+            check_stale=True,
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("stale OUTSIDE_TX_RUN_ROOT_SITES", errors[0])
+
+    def test_duplicate_call_inside_approved_root_and_comment_bypass_fail(self):
+        tree = self.base_tree()
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "    // allow-same-task-mux: extra root\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("stale OUTSIDE_TX_WITH_ROOT_SITES" in e for e in errors), errors)
+
+
+class TaskIsolationTests(unittest.TestCase):
+    def test_rejects_mux_spawn_root_and_tx_owner_violations(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad_mux.rs",
+            "async fn run() {\n"
+            "  tokio::select! { _ = a() => {} }\n"
+            "  tokio::join!(a(), b());\n"
+            "  tokio::try_join!(a(), b());\n"
+            "  select! { _ = a() => {} }\n"
+            "  futures_util::future::join_all(vec![]);\n"
+            "  futures_util::future::try_join_all(vec![]);\n"
+            "  futures_util::future::select_all(vec![]);\n"
+            "  future::join(a(), b());\n"
+            "  future::try_join(a(), b());\n"
+            "  future::select(a(), b());\n"
+            "  let _u = FuturesUnordered::new();\n"
+            "  let _o = FuturesOrdered::new();\n"
+            "  s.buffered(2).for_each_concurrent(2, f);\n"
+            "  s.buffer_unordered(2).try_for_each_concurrent(2, f);\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesUnordered<_>>();\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesOrdered<_>>();\n"
+            "}\n",
+        )
+        tree.write(
+            "crates/aidash-runtime/src/bad_spawn.rs",
+            "fn run() {\n"
+            "  tokio::spawn(async {});\n"
+            "  tokio::task::spawn(async {});\n"
+            "  tokio::runtime::Handle::current().spawn(async {});\n"
+            "  if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(async {}); }\n"
+            "  let mut jobs = tokio::task::JoinSet::new();\n"
+            "  jobs.spawn(async {});\n"
+            "}\n",
+        )
+        tree.write(
+            "enterprise/server/src/bad_root_and_tx.rs",
+            "fn try_spawn_independent_root() {}\n"
+            "async fn run(pool: Pool) {\n"
+            "  OutsideTx::with_root(|_| {}, async |_| {}).await;\n"
+            "  try_spawn_independent_root(|_| {}, CleanupOwner::None, None, async {});\n"
+            "  let _ = pool.begin(&scope).await;\n"
+            "  let _ = pool.begin_serializable(&scope).await;\n"
+            "  let _ = pool.connection().begin().await;\n"
+            "  let _ = Access::begin().await;\n"
+            "  task_group::try_spawn_detached_root(check, &supervisor, work);\n"
+            "  try_spawn_independent(CleanupOwner::None, None, work);\n"
+            "  try_spawn_detached(&supervisor, work);\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for expected in (
+            "forbidden mux (tokio::select!)",
+            "forbidden mux (tokio::join!)",
+            "forbidden mux (tokio::try_join!)",
+            "forbidden mux (select!)",
+            "forbidden mux (futures_util::future::join_all)",
+            "forbidden mux (futures_util::future::try_join_all)",
+            "forbidden mux (futures_util::future::select_all)",
+            "forbidden mux (future::join)",
+            "forbidden mux (future::try_join)",
+            "forbidden mux (future::select)",
+            "forbidden mux (FuturesUnordered)",
+            "forbidden mux (FuturesOrdered)",
+            "bad_mux.rs:16: forbidden mux (FuturesUnordered)",
+            "bad_mux.rs:17: forbidden mux (FuturesOrdered)",
+            "forbidden mux (.buffered()",
+            "forbidden mux (.for_each_concurrent()",
+            "forbidden mux (.buffer_unordered()",
+            "forbidden mux (.try_for_each_concurrent()",
+            "forbidden raw-spawn (tokio::spawn()",
+            "forbidden raw-spawn (tokio::task::spawn()",
+            "forbidden raw-spawn (h.spawn()",
+            "forbidden raw-spawn (jobs.spawn()",
+            "enterprise/server/src/bad_root_and_tx.rs:3: forbidden outside-tx-root",
+            "enterprise/server/src/bad_root_and_tx.rs:4: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:9: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:10: forbidden independent-root",
+            "enterprise/server/src/bad_root_and_tx.rs:11: forbidden independent-root",
+            "forbidden tx-owner (pool.begin()",
+            "forbidden tx-owner (pool.begin_serializable()",
+            "forbidden tx-owner (.connection().begin()",
+            "forbidden tx-owner (Access::begin()",
+        ):
+            self.assertIn(expected, joined)
+
+    def test_rejects_imported_aliased_borrowed_and_generic_forms(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/imported.rs",
+            "use tokio::{select as race, spawn, task};\n"
+            "use futures_util::{future::join_all as all, stream::FuturesUnordered as Unordered};\n"
+            "use aidash_application::task_group::try_spawn_independent_root as fresh;\n"
+            "pub use aidash_application::task_group::try_spawn_independent_root;\n"
+            "async fn run(jobs: &mut JoinSet<()>, handle: &tokio::runtime::Handle) {\n"
+            "  race! { _ = a() => {} }\n"
+            "  all(vec![]).await;\n"
+            "  spawn(async {});\n"
+            "  task::spawn(async {});\n"
+            "  jobs.spawn(async {});\n"
+            "  handle.spawn(async {});\n"
+            "  try_spawn_independent_root::<()>(|_| {}, CleanupOwner::None, None, |_| Box::pin(async {}));\n"
+            "  let _ = task::spawn_blocking(|| ()).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/pools.rs",
+            "async fn run(store: &Store, source: &Pool) {\n"
+            "  store.control_pool.begin(&scope).await;\n"
+            "  store.recovery_pool.begin_serializable(&scope).await;\n"
+            "  let home = store.control_pool.clone();\n"
+            "  home.begin(&scope).await;\n"
+            "  source.begin(&scope).await;\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line, kind in (
+            (2, "mux"),
+            (3, "independent-root"),
+            (4, "independent-root"),
+            (6, "mux"),
+            (7, "mux"),
+            (8, "raw-spawn"),
+            (9, "raw-spawn"),
+            (10, "raw-spawn"),
+            (11, "raw-spawn"),
+            (12, "independent-root"),
+        ):
+            self.assertIn(f"imported.rs:{line}: forbidden {kind}", joined)
+        self.assertNotIn("imported.rs:13:", joined)
+        for line in (2, 3, 5, 6):
+            self.assertIn(f"pools.rs:{line}: forbidden tx-owner", joined)
+
+    def test_ignores_tests_comments_and_strings(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/clean.rs",
+            '// tokio::select! {} OutsideTx::with_root pool.begin()\n'
+            'const NOTE: &str = "tokio::spawn(async {})";\n'
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  // allow-same-task-mux:\n"
+            "  async fn ok() { tokio::select! { _ = a() => {} } tokio::spawn(async {}); }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/tests/fixture.rs",
+            "async fn ok() { tokio::spawn(async {}); OutsideTx::with_root(); }\n",
+        )
+        self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist={}), [])
+
+    def test_rejects_empty_stale_mismatched_and_unallowlisted_markers(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/markers.rs",
+            "async fn f(pool: Pool) {\n"
+            "  // allow-same-task-mux:\n"
+            "  tokio::select! { _ = a() => {} }\n"
+            "  // allow-same-task-mux\n"
+            "  tokio::select! { _ = b() => {} }\n"
+            "  // allow-same-task-mux: stale comment\n"
+            "  let x = 1;\n"
+            "  // allow-same-task-mux: wrong kind\n"
+            "  OutsideTx::with_root(|_| {}, async |_| {}).await;\n"
+            "  // allow-same-task-mux: comment alone cannot approve unallowlisted mux\n"
+            "  tokio::join!(a(), b());\n"
+            "  // allow-same-task-mux: wrong kind for tx\n"
+            "  let _ = pool.begin(&scope).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        self.assertIn("markers.rs:2: allow-same-task-mux requires a non-empty justification", joined)
+        self.assertIn("markers.rs:4: allow-same-task-mux requires a non-empty justification", joined)
+        self.assertIn("markers.rs:6: stale allow-same-task-mux marker", joined)
+        self.assertIn("markers.rs:8: allow-same-task-mux kind mismatch; marker cannot approve outside-tx-root", joined)
+        self.assertIn("markers.rs:10: allow-same-task-mux comment alone cannot approve unallowlisted mux site", joined)
+        self.assertIn("markers.rs:12: allow-same-task-mux kind mismatch; marker cannot approve tx-owner", joined)
+
+    def test_valid_marker_passes_only_when_allowlisted_and_count_matches(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/allowed.rs",
+            "async fn f() {\n"
+            "  // allow-same-task-mux: shutdown signal wait with no DB transaction\n"
+            "  tokio::select! { _ = stop.changed() => {} }\n"
+            "}\n",
+        )
+        allowlist = {
+            ("server/src/allowed.rs", "f", "mux"): {
+                "path": "server/src/allowed.rs",
+                "site": "f",
+                "kind": "mux",
+                "count": 1,
+                "stage": "permanent",
+                "reason": "Shutdown wait.",
+            }
+        }
+        self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist=allowlist), [])
+
+        # Adding a second mux in the same function fails.
+        tree.write(
+            "server/src/allowed.rs",
+            "async fn f() {\n"
+            "  // allow-same-task-mux: shutdown signal wait\n"
+            "  tokio::select! { _ = stop.changed() => {} }\n"
+            "  tokio::join!(a(), b());\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("new mux violation at f (allowed 1, found 2)" in e for e in errors), errors)
+
+        # Reducing hits below allowed count fails as stale.
+        allowlist[("server/src/allowed.rs", "f", "mux")]["count"] = 3
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("stale allowlist entry for mux at f (allowed 3, found 2)" in e for e in errors), errors)
+
+        # Missing file or zero hits fails as stale.
+        allowlist[("server/src/ghost.rs", "retired", "raw-spawn")] = {
+            "path": "server/src/ghost.rs",
+            "site": "retired",
+            "kind": "raw-spawn",
+            "count": 1,
+            "stage": "PR 7",
+            "reason": "Retired file.",
+        }
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        self.assertTrue(any("server/src/ghost.rs: stale allowlist entry for raw-spawn at retired" in e for e in errors), errors)
+
+    def test_same_file_equal_count_site_replacement_is_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/moved.rs",
+            "struct S;\n"
+            "impl S {\n"
+            "  async fn approved_fn(&self) {\n"
+            "    let _ = 1;\n"
+            "  }\n"
+            "  async fn other_fn(&self) {\n"
+            "    // allow-same-task-mux: tries to reuse approved_fn budget\n"
+            "    tokio::select! { _ = a() => {} }\n"
+            "  }\n"
+            "}\n",
+        )
+        allowlist = {
+            ("server/src/moved.rs", "impl S::approved_fn", "mux"): {
+                "path": "server/src/moved.rs",
+                "site": "impl S::approved_fn",
+                "kind": "mux",
+                "count": 1,
+                "stage": "PR 7",
+                "reason": "Approved only in approved_fn.",
+            }
+        }
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        joined = "\n".join(errors)
+        self.assertIn("stale allowlist entry for mux at impl S::approved_fn (allowed 1, found 0)", joined)
+        self.assertIn("forbidden mux (tokio::select!) at impl S::other_fn outside approved sites", joined)
+        self.assertIn("allow-same-task-mux comment alone cannot approve unallowlisted mux site at impl S::other_fn", joined)
+
+    def test_rejects_every_pool_opening_name_and_pools_from_functions(self):
+        # The shape of node_purge/copy.rs, plus each name of `Pool` that opens.
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/copy.rs",
+            "async fn check() -> Result<()> {\n"
+            "  let open = async |url: &str| -> Result<Pool> { connect(url).await };\n"
+            "  let source = open(&source).await?;\n"
+            "  let target = open(&target).await?;\n"
+            "  let mut left = source.begin_serializable(&scope).await?;\n"
+            "  let mut right = target.serializable_in_cell(&scope).await?;\n"
+            "  let mut activate = target.begin(&scope).await?;\n"
+            "  let cell = self.control(&owner).await?;\n"
+            "  let mut third = cell.begin(&scope).await?;\n"
+            "  let made = native::Pool::from(driver);\n"
+            "  let mut fourth = made.begin(&scope).await?;\n"
+            "  let lent = store.work_pool();\n"
+            "  let mut fifth = lent.begin(&scope).await?;\n"
+            "  anything().begin_audit(&scope).await?;\n"
+            "  anything.begin_under_lease(&scope).await?;\n"
+            "  self.stores\n"
+            "    .home\n"
+            "    .begin_in_cell(&scope).await?;\n"
+            "  database.begin_with_isolation(level).await?;\n"
+            "  open(&source).await?.begin(&scope).await?;\n"
+            "  self.control(&owner).await.map_err(Error::from)?.begin(&scope).await?;\n"
+            "  Pool::begin(&source, &scope).await?;\n"
+            "  connected::<Postgres>().await?.begin(&scope).await?;\n"
+            "  let typed = connected::<Wire<[[u8; 2]; 2]>>().await?;\n"
+            "  typed.begin(&scope).await?;\n"
+            "  open(&url(&host(&name(&id())))).await?.begin(&scope).await?;\n"
+            "  let label = connected::<Postgres>().await?.label();\n"
+            f"  connected::<Postgres> /* {'long ' * 100}*/ ().await?.begin(&scope).await?;\n"
+            "}\n"
+            "async fn connected<T>() -> Result<Pool> { todo!() }\n"
+            "impl Routes {\n"
+            "  pub async fn control(&self, owner: &Placement) -> Result<Pool> { todo!() }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/ports.rs",
+            "pub async fn begin_in_cell(repository: &dyn Repository) {\n"
+            "  let mut unit = repository.begin().await;\n"
+            "  progress.begin(3);\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26, 28):
+            self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
+        self.assertEqual(joined.count("forbidden tx-owner"), 17)
+        self.assertNotIn("ports.rs", joined)
+
+    def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/aliased.rs",
+            "use tokio::task::JoinSet as Jobs;\n"
+            "use tokio::runtime::Handle as Runtime;\n"
+            "use tokio::task::{self, spawn_local as here};\n"
+            "type Children = tokio::task::JoinSet<()>;\n"
+            "async fn run(jobs: &mut Jobs<()>, runtime: &Runtime, children: &mut Children) {\n"
+            "  jobs.spawn(async {});\n"
+            "  runtime.spawn(async {});\n"
+            "  children.spawn(async {});\n"
+            "  tokio::spawn::<_>(async {});\n"
+            "  tokio::task::spawn::<Boxed<()>>(async {});\n"
+            "  jobs.spawn::<Boxed<()>>(async {});\n"
+            "  Runtime::current().spawn::<_>(async {});\n"
+            "  task::spawn_local(async {});\n"
+            "  here(async {});\n"
+            "  jobs.spawn_on(async {}, runtime);\n"
+            "  let mut own = task::JoinSet::<()>::new();\n"
+            "  own.spawn(async {});\n"
+            "  tokio::task::spawn_blocking::<_, ()>(|| ()).await;\n"
+            "  tokio::spawn::<std::future::Ready<[u8; 32]>>(std::future::ready([0u8; 32]));\n"
+            "  tokio::task::JoinSet::<[[u8; 4]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::spawn(&mut own, async {});\n"
+            "  Jobs::<Box<[Box<[Box<[u8]>]>]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<fn([u8; 1 << 2]) -> Vec<[u8; { 2 >> 1 }]>>::spawn(&mut own, async {});\n"
+            "  Jobs::<\n"
+            "    Result<Vec<[(); N]>, Error>,\n"
+            "  >::spawn(&mut own, async {});\n"
+            "  Jobs::<[[[u8; 2]; 2]; 2]>::len(&own);\n"
+            "  futures.for_each(tokio::spawn::<Boxed<()>>);\n"
+            f"  Jobs::<u8> /* {'long ' * 100}*/ ::spawn(&mut own, async {{ 1u8 }});\n"
+            "}\n",
+        )
+        joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28, 29):
+            self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 19)
+
+    def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/locked_joinset.rs",
+            "struct Runner {\n"
+            "  tasks: Mutex<JoinSet<()>>,\n"
+            "  rw: RwLock<tokio::task::JoinSet<()>>,\n"
+            "  cell: RefCell<JoinSet<()>>,\n"
+            "}\n"
+            "impl Runner {\n"
+            "  async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {\n"
+            "    self.tasks.lock().unwrap().spawn(async {});\n"
+            "    self.tasks.lock().await.spawn(async {});\n"
+            "    self.tasks.lock().expect(\"poisoned\").spawn(async {});\n"
+            "    self.rw.write().unwrap().spawn(async {});\n"
+            "    self.cell.borrow_mut().spawn(async {});\n"
+            "    let local = Mutex::new(JoinSet::new());\n"
+            "    local.lock().unwrap().spawn(async {});\n"
+            "    Ok(())\n"
+            "  }\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for line in (8, 9, 10, 11, 12, 14):
+            self.assertIn(f"locked_joinset.rs:{line}: forbidden raw-spawn", joined)
+
+    def test_invalid_allowlist_entries_are_rejected(self):
+        import json
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.TASK_ISOLATION_ALLOWLIST_FILE,
+            json.dumps({
+                "schema_version": 2,
+                "entries": [
+                    {"path": "server/src/a.rs", "site": "f", "kind": "unknown-kind", "count": 1, "stage": "PR 7", "reason": "bad"},
+                    {"path": "server/src/b.rs", "site": "f", "kind": "mux", "count": 0, "stage": "PR 7", "reason": "zero"},
+                    {"path": "server/src/c.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "  "},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "one"},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "dup"},
+                    {"path": "server/src/e.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "missing site"},
+                ],
+            }),
+        )
+        errors = static_checks.check_task_isolation(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("invalid kind 'unknown-kind'", joined)
+        self.assertIn("count must be >= 1", joined)
+        self.assertIn("missing reason", joined)
+        self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
+        self.assertIn("server/src/e.rs: missing site", joined)
+
+
+class DriveIndexSingleSendTests(unittest.TestCase):
+    def test_accepts_sole_approved_callers_and_ignores_comments(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn with_drive_personal_index_send() { drive_index::with_single_send(work).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "// with_single_send should not count in comments\n"
+            "pub async fn send() { with_drive_personal_index_send(&access, work).await }\n",
+        )
+        self.assertEqual(static_checks.check_drive_index_single_send_sole_callers(tree.root), [])
+
+    def test_rejects_extra_or_foreign_callers(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn a() { with_single_send(w).await }\n"
+            "pub async fn b() { with_single_send(w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "pub async fn send() { with_drive_personal_index_send(&a, w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/other.rs",
+            "pub async fn leak() { with_single_send(w).await; with_drive_personal_index_send(&a, w).await }\n",
+        )
+        errors = static_checks.check_drive_index_single_send_sole_callers(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("server/src/apps/other.rs: with_single_send is restricted", joined)
+        self.assertIn("server/src/apps/other.rs: with_drive_personal_index_send is restricted", joined)
+        self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
+
+
+class OutsideDeadlineTests(unittest.TestCase):
+    def test_rejects_an_outer_timeout_around_the_callers_transaction_token(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/knowledge/services/models.rs",
+            "async fn a() { timeout(limit, provider.embed(outside, text)).await; }\n"
+            "async fn b() { tokio::time::timeout(limit, call(&mut child_outside)).await; }\n"
+            "async fn c() { outside.deadline(limit).run(provider.embed(outside, text)).await; }\n"
+            "async fn d() { timeout(limit, run_owner(run_root(async |outside| work(outside).await))).await; }\n"
+            "async fn e() { timeout(limit, client.send()).await; let outside = 1; }\n"
+            "#[cfg(test)]\nmod tests { async fn f() { timeout(limit, work(outside)).await; } }\n",
+        )
+        errors = static_checks.check_outside_deadlines(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/knowledge/services/models.rs:1",
+            "server/src/apps/knowledge/services/models.rs:2",
+        ])
+
+
+class NoAccessSuspendTests(unittest.TestCase):
+    def test_allows_non_access_suspend_comments_and_tests(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Transaction }\n"
+            "// fn suspend(&mut self) is removed\n"
+            "#[cfg(test)]\nmod tests { fn suspend() {} }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn release(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn replace_remote_authority(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-harness/src/agent.rs",
+            "async fn run() { visibility.suspend().await; run.suspend(x); accounts.suspend(a).await; }\n",
+        )
+        self.assertEqual(static_checks.check_no_access_suspend(tree.root), [])
+
+    def test_rejects_reintroduced_access_suspend_and_optional_tx(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Option<Transaction> }\n"
+            "impl Access { pub async fn suspend(&mut self) {} }\n"
+            "fn err() { let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/semantic/run_context.rs",
+            "pub trait RunSemanticRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution/admission.rs",
+            "pub trait InferenceAdmissionRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn suspend(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/other.rs",
+            "async fn f() { Access::suspend(x); NativeAccess::suspend(x); guard.suspend().await; outer.suspend().await; let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        errors = static_checks.check_no_access_suspend(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("fn suspend must not return to access.rs", joined)
+        self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+        self.assertIn("access.rs:3: suspended Access error must not return", joined)
+        self.assertIn("tools.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("run_context.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("admission.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("execution.rs:1: ExecutionAuthority must use release, not suspend", joined)
+        self.assertNotIn("execution.rs:2:", joined)
+        self.assertIn("Access::suspend", joined)
+        self.assertIn("NativeAccess::suspend", joined)
+        self.assertIn("guard.suspend(", joined)
+        self.assertIn("outer.suspend(", joined)
+        self.assertIn("other.rs:1: suspended Access error must not return", joined)
+
+    def test_rejects_qualified_option_and_generic_suspend(self):
+        for option in ("std::option::Option", "::core::option::Option"):
+            tree = Tree()
+            tree.write(
+                "server/src/apps/identity/services/access.rs",
+                f"pub struct AccessTransaction {{ transaction: {option}<Transaction> }}\n"
+                "impl Access { fn suspend<'a>(&'a mut self) {} }\n",
+            )
+            joined = "\n".join(static_checks.check_no_access_suspend(tree.root))
+            self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+            self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
+
+
+class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_only_the_worker_authority_lends_its_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
+        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        self.assertEqual(static_checks.check_lent_lease(tree.root), [])
+        tree.write("server/src/apps/demo/service.rs", lend)
+        errors = static_checks.check_lent_lease(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("server/src/apps/demo/service.rs:1:"))
+
+    def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/demo/urls.rs",
+            "pub fn url_patterns() -> UnifiedRouter {\n"
+            "  UnifiedRouter::new().server(|server| {\n"
+            "    server\n"
+            "      .endpoint(super::views::demo::read)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::write)\n"
+            "      .with_route_middleware(AccessBoundary::deployment_administrator())\n"
+            "      .endpoint(super::views::demo::missing)\n"
+            "      .with_route_middleware(AccessBoundary::administered())\n"
+            "  })\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/demo/views/demo.rs",
+            '#[get("/api/demo")]\npub async fn read() {}\n'
+            '#[put("/api/demo")]\npub async fn write() {}\n'
+            '#[post("/api/demo")]\npub async fn missing() {}\n',
+        )
+        tree.write(
+            "server/src/apps/demo/service.rs",
+            "pub async fn checked(origin: &Origin, tx: &mut Tx) {\n"
+            "  origin.prove_deployment_administrator(tx, true).await?;\n"
+            "}\n"
+            "pub async fn unchecked() {}\n",
+        )
+        route_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "checked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=route_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("mutating administered route POST super::views::demo::missing", joined)
+        self.assertNotIn("demo::read", joined)
+        self.assertNotIn("demo::write", joined)
+
+        broken_checks = {
+            ("server/src/apps/demo/urls.rs", "super::views::demo::write"): (
+                "checks-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+            ("server/src/apps/demo/urls.rs", "super::views::demo::missing"): (
+                "rejects-da",
+                "server/src/apps/demo/service.rs",
+                "unchecked",
+            ),
+        }
+        errors = static_checks.check_da_revocation(
+            tree.root, route_checks=broken_checks, public_checks={}
+        )
+        joined = "\n".join(errors)
+        self.assertIn("no longer calls require_deployment_administrator/prove_deployment_administrator", joined)
+        self.assertIn("no longer rejects DeploymentAdministrator with Forbidden", joined)
+
+
+SNAPSHOT_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
+SNAPSHOT_PARENT = "server/src/apps/execution/repositories/task_pods/snapshot.rs"
+
+
+def blocking_engine(tree, offload_body=None, parent=None, archive=None):
+    """Seed a minimal private blocking archive engine that passes the check."""
+    tree.write(
+        SNAPSHOT_PARENT,
+        parent
+        or (
+            "mod archive;\nmod offload;\nmod spool;\n"
+            "pub(super) async fn members(s: &offload::Spool) -> Result<()> { s.members().await }\n"
+        ),
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/archive.rs",
+        archive or "pub(super) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/spool.rs",
+        "pub(super) fn create() -> Result<std::fs::File> { Ok(tempfile::tempfile()?) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/offload.rs",
+        "use super::{archive, spool};\n"
+        "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {\n"
+        "  tokio::task::spawn_blocking(work).await.unwrap()\n"
+        "}\n"
+        + (
+            offload_body
+            or (
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = offload(spool::create).await?;\n"
+                "    offload(move || archive::read_members(&file)).await\n"
+                "  }\n"
+                "}\n"
+            )
+        ),
+    )
+    return tree
+
+
+class BlockingIoTests(unittest.TestCase):
+    def check(self, tree, allowlist=None):
+        return "\n".join(static_checks.check_blocking_io(tree.root, allowlist=allowlist))
+
+    def test_rejects_synchronous_file_io_in_async_code(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad.rs",
+            "use std::fs;\n"
+            "use std::fs::{File, OpenOptions as Options};\n"
+            "use tempfile::{NamedTempFile, tempdir};\n"
+            "async fn run(path: &Path) -> Result<()> {\n"
+            "  std::fs::read(path)?;\n"
+            "  fs::create_dir_all(path)?;\n"
+            "  File::open(path)?;\n"
+            "  Options::new().open(path)?;\n"
+            "  tempfile::tempfile()?;\n"
+            "  NamedTempFile::new_in(path)?;\n"
+            "  tempdir()?;\n"
+            "  let later = async move { std::fs::remove_file(path) };\n"
+            "  let closure = async |p: &Path| { std::fs::File::create(p) };\n"
+            "  Ok(())\n"
+            "}\n",
+        )
+        # The caller evaluates every argument of a wrapper but the deferred one.
+        tree.write(
+            "enterprise/auth/src/eager.rs",
+            "async fn run(path: PathBuf) {\n"
+            "  tokio::task::spawn_blocking(consume(std::fs::read(&path))).await;\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(path)).await;\n"
+            "}\n",
+        )
+        errors = self.check(tree, allowlist={})
+        for line in (5, 6, 7, 8, 9, 10, 11, 12, 13):
+            self.assertIn(f"server/src/bad.rs:{line}: synchronous file I/O", errors)
+        self.assertIn("enterprise/auth/src/eager.rs:2: synchronous file I/O", errors)
+        self.assertNotIn("enterprise/auth/src/eager.rs:3:", errors)
+        self.assertIn("inside async code at run", errors)
+
+    def test_allows_spawn_blocking_sync_fns_async_fs_and_types(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-harness/src/good.rs",
+            "fn sync_helper(path: &Path) -> std::io::Result<Vec<u8>> { std::fs::read(path) }\n"
+            "async fn run(path: PathBuf, file: std::fs::File) -> Result<()> {\n"
+            "  let owned = path.clone();\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(owned)).await??;\n"
+            "  tokio::task::spawn_blocking(move || {\n"
+            "    let f = tempfile::tempfile()?;\n"
+            "    std::fs::remove_file(&path)\n"
+            "  }).await??;\n"
+            "  tokio::fs::read(\"x\").await?;\n"
+            "  let _held: Option<std::fs::File> = Some(file);\n"
+            "  // std::fs::read(path) in a comment\n"
+            "  let _text = \"std::fs::read(path)\";\n"
+            "  Ok(())\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  #[tokio::test]\n"
+            "  async fn t() { std::fs::write(\"x\", b\"\").unwrap(); }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/x/tests.rs",
+            "async fn t() { std::fs::read(\"x\").unwrap(); }\n",
+        )
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_allowlist_needs_category_and_exact_counts_and_rejects_stale(self):
+        import json
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); std::fs::read(\"b\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({
+                "schema_version": 1,
+                "entries": [
+                    {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+                    {"path": "server/src/gone.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "moved"},
+                    {"path": "server/src/x.rs", "site": "f", "count": 1, "category": "whenever", "reason": "bad"},
+                    {"path": "server/src/y.rs", "site": "f", "count": 0, "category": "startup", "reason": "zero"},
+                    {"path": "server/src/z.rs", "site": "f", "count": 1, "category": "startup", "reason": " "},
+                    {"path": "server/src/apps/execution/repositories/task_pods/fold.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "never"},
+                    {"path": "crates/aidash-harness/src/execution.rs", "site": "keepalive", "count": 1, "category": "startup", "reason": "never"},
+                ],
+            }),
+        )
+        errors = self.check(tree)
+        self.assertIn("new blocking-io allowlist count at start (allowed 1, found 2)", errors)
+        self.assertIn("server/src/gone.rs: stale blocking-io allowlist entry at f", errors)
+        self.assertIn("category must be one of legacy-followup, startup", errors)
+        self.assertIn("count must be >= 1", errors)
+        self.assertIn("missing reason", errors)
+        self.assertIn("task_pods/fold.rs cannot be allowlisted", errors)
+        self.assertIn("aidash-harness/src/execution.rs cannot be allowlisted", errors)
+
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({"entries": [
+                {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+            ]}),
+        )
+        self.assertEqual(self.check(tree), "")
+        tree.write(
+            "server/src/boot.rs",
+            "async fn started() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        moved = self.check(tree)
+        self.assertIn("stale blocking-io allowlist entry at start", moved)
+        self.assertIn("server/src/boot.rs:1: synchronous file I/O", moved)
+
+    def test_private_engine_reachable_only_through_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_rejects_engine_calls_outside_spawn_blocking(self):
+        tree = blocking_engine(
+            Tree(),
+            offload_body=(
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = spool::create()?;\n"
+                "    archive::read_members(&file)\n"
+                "  }\n"
+                "}\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        errors = self.check(tree, allowlist={})
+        self.assertIn("offload.rs:7: spool::create runs outside spawn_blocking", errors)
+        self.assertIn("offload.rs:8: archive::read_members runs outside spawn_blocking", errors)
+
+    def test_rejects_public_modules_imports_async_and_outside_callers(self):
+        tree = blocking_engine(
+            Tree(),
+            parent=(
+                "pub(crate) mod archive;\nmod offload;\nmod spool;\n"
+                "use archive::read_members;\n"
+                "fn direct(file: &std::fs::File) { archive::read_members(file); }\n"
+            ),
+            archive=(
+                "pub(crate) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n"
+                "pub(super) async fn sneaky() {}\n"
+                "struct Parser;\n"
+                "impl Parser { pub(super) fn parse(&self) {} }\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/task_pods/fold.rs",
+            "fn f() { super::snapshot::archive::read_members(file); }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("snapshot.rs:1: blocking module archive must stay private", errors)
+        self.assertIn("snapshot.rs:4: import from a blocking archive module", errors)
+        self.assertIn("snapshot.rs:5: archive::read_members is reachable only from", errors)
+        self.assertIn("archive.rs:1: blocking archive item must be private or pub(super)", errors)
+        self.assertIn("archive.rs:2: blocking archive module must stay synchronous", errors)
+        self.assertIn("archive.rs:4: blocking archive operations must be free functions", errors)
+        self.assertIn("fold.rs:1: snapshot::archive is the private blocking archive engine", errors)
+
+    def test_offload_helper_must_use_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            f"{SNAPSHOT_DIR}/offload.rs",
+            "use super::{archive, spool};\n"
+            "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> { work() }\n"
+            "async fn members() -> Result<()> { offload(move || archive::read_members(&f)).await }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("approved offload helper offload must run its work in spawn_blocking", errors)
+
+
+class ExternalAgentTokenTests(unittest.TestCase):
+    def test_reintroduced_tokens_and_placeholder_profiles_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad_tokens.rs",
+            'const SIGN_IN_TOKEN: &str = "x";\n'
+            'const ALLOWANCE_TOKEN: &str = "y";\n'
+            'const DISCONNECT_TOKEN: &str = "z";\n'
+            'let a = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";\n'
+            'let b = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";\n',
+        )
+        tree.write(
+            "crates/aidash-domain/src/bad_profile.rs",
+            'let p = AcpProfileKey {\n\trequester: "requester".into(),\n\tharness: "external_agent".into(),\n};\n',
+        )
+        tree.write(
+            "server/src/clean.rs",
+            "// SIGN_IN_TOKEN and EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED removed (ADR 0252)\n"
+            'let kind = "EXTERNAL_AGENT_SIGN_IN";\n'
+            'let signal = ExternalAgentSignal::SignInRequired { profile, credential_generation: 1 };\n',
+        )
+        errors = static_checks.check_external_agent_tokens(tree.root)
+        self.assertEqual(len(errors), 6, errors)
+        for error in errors:
+            self.assertIn("ADR 0252", error)
+
+    def test_sign_in_read_from_a_failure_text_and_tuple_placeholders_fail(self):
+        for line in (
+            'if text.contains("EXTERNAL_AGENT_SIGN_IN") {}',
+            "if failure.starts_with(external_agent::SIGN_IN_REQUEST_KIND) {}",
+            'if job.error.as_deref()\n\t== "EXTERNAL_AGENT_SIGN_IN" {}',
+            'if error.code() != "EXTERNAL_AGENT_SIGN_IN" {}',
+            'if "EXTERNAL_AGENT_SIGN_IN" == failure {}',
+            'return Err(Error::External("EXTERNAL_AGENT_SIGN_IN: sign in again".into()));',
+            'let (requester, harness) = ("requester", "external_agent");',
+            'AcpProfileKey::new(tenant, "requester".to_owned(), "external_agent".to_owned())',
+        ):
+            with self.subTest(line=line):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write("server/src/bad.rs", line + "\n")
+                errors = static_checks.check_external_agent_tokens(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith("server/src/bad.rs:1:"), errors[0])
+
+    def test_the_sign_in_request_kind_passes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/external_agent.rs",
+            'pub const SIGN_IN_REQUEST_KIND: &str = "EXTERNAL_AGENT_SIGN_IN";\n'
+            "if request.kind == SIGN_IN_REQUEST_KIND {}\n"
+            'matches!(kind, "QUESTION" | "EXTERNAL_AGENT_SIGN_IN")\n'
+            'Error::Conflict("EXTERNAL_AGENT_SIGN_IN_EXPIRED".into())\n'
+            'Error::Invalid("EXTERNAL_AGENT_SIGN_IN prompt is invalid".into())\n',
+        )
+        self.assertEqual(static_checks.check_external_agent_tokens(tree.root), [])
+
+
 class InterventionTests(unittest.TestCase):
     def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
         tree = Tree()
@@ -1740,6 +3148,153 @@ class InterventionTests(unittest.TestCase):
             with self.subTest(violation=violation):
                 tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
                 self.assertTrue(static_checks.check_interventions(tree.root))
+
+
+class RunFsmGuardTests(unittest.TestCase):
+    def test_event_string_switches_and_raw_settle_cause_gates_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/run_state/machine.rs",
+            "fn wait() { let _ = WaitKind::Settle; }\n",
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/settle.rs",
+            'fn ok() { let sql = "phase = \'WAITING\' AND pending->\'data\'->>\'reason\' = \'settle\'"; }\n',
+        )
+        self.assertEqual(static_checks.check_run_fsm_guards(tree.root), [])
+        for path, bad, expected in [
+            (
+                "crates/aidash-domain/src/run_state/persistence.rs",
+                'pub fn retains_lease(event: &str) -> bool { matches!(event, "execution.repeat_paused") }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/repositories/store.rs",
+                'fn f(kind: &str) { if kind == "model.completed" {} }\n',
+                "event-name strings",
+            ),
+            (
+                "crates/aidash-harness/src/agent.rs",
+                'async fn f() { store.save_run(run, token, "execution.waiting").await; }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/activation/repositories/scheduling.rs",
+                """let q = "causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'";\n""",
+                "causes->'current_wait'->>'kind'",
+            ),
+            (
+                "server/src/apps/execution/services/input_ledger.rs",
+                "fn closing(w: WaitKind) -> bool { w == WaitKind::Settle }\n",
+                "WaitKind::Settle",
+            ),
+        ]:
+            with self.subTest(path=path):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                errors = static_checks.check_run_fsm_guards(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
+
+
+class TaskWaitEntryTests(unittest.TestCase):
+    """#2098: the harness enters a Task Wait only through `RunEvent::EnterTaskWait`."""
+
+    AGENT = "crates/aidash-harness/src/agent.rs"
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_constructions(self):
+        for snippet in (
+            # The shorthand of the former wake path.
+            "fn f() {\n    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));\n}\n",
+            # Nested braces and calls inside the fields.
+            textwrap.dedent(
+                """\
+                fn f() {
+                    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                        wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                        cursor: run.recovery.thread_event_cursor.unwrap_or(0),
+                        resume: ResumeState::ToolCall(Box::new(State { x: "}" }.clone())),
+                    }));
+                }
+                """
+            ),
+            # A returned value, and functional update syntax.
+            "fn f() -> RunState {\n    RunState::Waiting(Box::new(WaitingState::TaskWait { cursor: 2, ..previous }))\n}\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(self.AGENT, snippet)
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:2:", errors[0])
+                self.assertIn("RunEvent::EnterTaskWait", errors[0])
+
+    def test_rejects_names_that_hide_a_construction(self):
+        for snippet in (
+            "use aidash_domain::run_state::WaitingState::TaskWait;\n",
+            "use aidash_domain::{Run, WaitingState::{Human, TaskWait}};\n",
+            "use aidash_domain::WaitingState::*;\n",
+            "use aidash_domain::{Run, WaitingState as Parked};\n",
+            "type Parked = aidash_domain::WaitingState;\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(
+                    self.AGENT,
+                    snippet + "fn f() { Box::new(TaskWait { wake_at, cursor, resume }); }\n",
+                )
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:1:", errors[0])
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            "use aidash_domain::{Run, WaitingState};\nuse aidash_domain::run_state::WaitingState::Human;\n",
+        )
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
+
+    def test_allows_patterns_comments_tests_and_the_state_machine(self):
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            textwrap.dedent(
+                """\
+                fn wake(waiting: WaitingState, state: &RunState) {
+                    // WaitingState::TaskWait { wake_at, cursor, resume } is entered via next().
+                    match waiting {
+                        WaitingState::TaskWait { wake_at, cursor, mut resume } => {}
+                        WaitingState::TaskWait { resume, .. } if resume.is_tool() => {}
+                        WaitingState::TaskWait { wake_at, cursor, resume }
+                        | WaitingState::Timer { wake_at, cursor, resume } => {}
+                        _ => {}
+                    }
+                    let waiting = matches!(state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::TaskWait { .. }));
+                    let WaitingState::TaskWait { wake_at, .. } = waiting else { return };
+                    if let WaitingState::TaskWait { wake_at, cursor, resume } = waiting {}
+                    let entry = TaskWaitEntry { wake_at, cursor, resume, cause: TaskWaitCause::NextPage };
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }
+                }
+                """
+            ),
+        )
+        for test_file in (
+            "crates/aidash-harness/src/agent/tests.rs",
+            "crates/aidash-harness/src/agent/tests/unassigned.rs",
+            "crates/aidash-harness/src/agent/page_image_tests.rs",
+            # The domain's state machine is where a Task Wait is built.
+            "crates/aidash-domain/src/run_state/machine.rs",
+        ):
+            tree.write(test_file, "fn f() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }\n")
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
 
 
 class WaitResolverTests(unittest.TestCase):
@@ -1784,11 +3339,275 @@ class WaitResolverTests(unittest.TestCase):
             "server/src/apps/execution/repositories/reader.rs",
             'Query::select().from("task_executions").and_where(Expr::col("control").eq(Expr::value("PAUSED")));\n',
         )
+        tree.write(
+            "server/src/apps/execution/repositories/locked.rs",
+            "lock_order::execute_update_for_mode(tx, LockResource::TaskExecutions, keys, mode, false, "
+            '|update| { update.value("control", "PAUSED"); });\n',
+        )
         tree.commit()
         errors = static_checks.check_wait_resolvers(tree.root)
-        self.assertEqual(len(errors), 3, errors)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any("unauthorized direct PAUSED write" in e and "locked.rs" in e for e in errors), errors)
         self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
+
+
+class ForbiddenReasonTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        if baseline is None:
+            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
+            baseline = sum(constructed for _, constructed, _ in uses)
+        with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
+            return static_checks.check_forbidden_reasons(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_pattern_that_misses_a_reason_fails(self):
+        long = " ".join(f"let value_{number} = {number};" for number in range(60))
+        for name, source in {
+            "arm": "match e { Error::Forbidden => a(), _ => b() }",
+            "arm after a block arm": "match e { Ok(()) => { a() } Err(Error::Forbidden) => b(), _ => c() }",
+            "arm after an if arm": "match e { Ok(_) => if a { b } else { c }, Err(Error::Forbidden) => d, _ => c }",
+            "guarded arm": "match e { Err(Error::Forbidden) if early => a(), other => b(other) }",
+            "or-pattern": "match e { Err(Error::NotFound(_) | Error::Forbidden) => a(), _ => b() }",
+            "binding": "match e { Err(error @ (Error::Forbidden | Error::Unauthorized)) => a(), _ => b() }",
+            "tuple": "match (e, n) { (Error::Forbidden, Some(node)) => a(node), _ => b() }",
+            "struct field": "match e { Failure { error: Error::Forbidden, .. } => a(), _ => b() }",
+            "nested match": "match a { X => match e { Error::Forbidden => b(), _ => c() }, _ => d() }",
+            "select": "tokio::select! { Err(Error::Forbidden) = call() => a(), else => b() }",
+            "if let": "if let Err(Error::Forbidden) = e { a() }",
+            "let chain": "if ready && let Err(Error::Forbidden) = call(1) { a() }",
+            "let else": "let Err(Error::Forbidden) = e else { return };",
+            "while let": "while let Err(Error::Forbidden) = next() { a() }",
+            "matches()": "let _ = matches!(e, Err(Error::Forbidden));",
+            "matches{}": "let _ = matches!{e, Err(Error::Forbidden)};",
+            "matches[]": "let _ = matches![e, Err(Error::Forbidden)];",
+            "matches with a turbofish": "let _ = matches!(e.map::<A, B>(f), Err(Error::Forbidden));",
+            "matches in a guard": "match e { x if matches!(x, Error::Forbidden) => a(), _ => b() }",
+            "long scrutinee": f"let _ = matches!({{ {long} e }}, Err(Error::Forbidden));",
+            "long arm": f"match e {{ Ok(()) => {{ {long} }} Err(Error::Forbidden) => a(), _ => b() }}",
+            "qualified": "if let Err(aidash_application::Error::Forbidden) = e { a() }",
+            "one reason only": (
+                "match e { Error::Forbidden | Error::ForbiddenBecause(ForbiddenReason::PolicyDenied) => a(), _ => b() }"
+            ),
+            "reason in another place": "match e { (Err(Error::Forbidden), Err(Error::ForbiddenBecause(_))) => a(), _ => b() }",
+            "guarded arm with a covered sibling": (
+                "match e { Error::Forbidden if early => a(), Error::Forbidden | Error::ForbiddenBecause(_) => b(), _ => c() }"
+            ),
+            "reason only in a guarded arm": (
+                "match e { Error::Forbidden => a(), Error::ForbiddenBecause(_) if early => a(), _ => b() }"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}}\n"), [2])
+
+    def test_multi_line_patterns_report_the_line_of_the_variant(self):
+        source = """\
+            fn f() -> bool {
+                matches!(
+                    e,
+                    Err(
+                        Error::Unauthorized
+                            // A comment naming Error::ForbiddenBecause(_) covers nothing.
+                            | Error::Forbidden
+                            | Error::NotFound(_),
+                    )
+                )
+            }
+            """
+        self.assertEqual(self.lines(source), [7])
+
+    def test_aliases_and_self_are_the_same_error(self):
+        self.assertEqual(
+            self.lines("use crate::{Error as NativeError, Result};\nfn f() { if let Err(NativeError::Forbidden) = e {} }\n"),
+            [2],
+        )
+        self.assertEqual(
+            self.lines("impl Error {\nfn f(&self) -> bool { matches!(self, Self::Forbidden) }\n}\n"), [2]
+        )
+        self.assertEqual(self.lines("impl Destination {\nfn f(&self) { matches!(self, Self::Forbidden) }\n}\n"), [])
+
+    def test_patterns_that_take_every_reason_pass(self):
+        for source in (
+            "match e { Err(Error::Forbidden | Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Err(Error::Forbidden) | Err(Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Error::Forbidden => Self::Forbidden, Error::ForbiddenBecause(why) => Self::ForbiddenBecause(why) }",
+            "match e { Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) if early => a(), _ => b() }",
+            "if let Err(Error::ForbiddenBecause(..) | Error::Forbidden) = e { a() }",
+            "matches!(e, Error::Forbidden | Error::ForbiddenBecause(_))",
+            "match why { Destination::Forbidden => a(), Reason::Forbidden => b() }",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{ {source} }}\n"), [])
+
+    def test_only_production_patterns_are_checked(self):
+        pattern = "assert!(matches!(e, Err(Error::Forbidden)));"
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/new/tests/a.rs"), [])
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/read_tests/a.rs"), [])
+        source = f"""\
+            #[cfg(test)]
+            mod tests {{ const OPEN: &str = "{{"; fn f() {{ {pattern} }} }}
+            fn production() {{ {pattern} }}
+            """
+        self.assertEqual(self.lines(source), [3])
+
+    def test_crates_with_an_error_of_their_own_only_answer_for_the_shared_one(self):
+        source = """\
+            match e {
+                Error::Forbidden => a(),
+                Error::Application(aidash_application::Error::Forbidden) => b(),
+            }
+            """
+        self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
+
+    def test_constructions_match_the_baseline_exactly(self):
+        # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
+        source = """\
+            /// Error::Forbidden /* nested /* Error::Forbidden */ */
+            fn f() -> Result<()> {
+                let _ = (r#"Error::Forbidden"#, '"', "\\"Error::Forbidden");
+                let _ = matches!(named(Error::Forbidden), Error::Forbidden | Error::ForbiddenBecause(_));
+                match e {
+                    Error::Forbidden | Error::ForbiddenBecause(_) => Err(Error::Forbidden),
+                    Error::NotFound(_) => row.ok_or(Error::Forbidden)?,
+                    x if x == Error::Forbidden => |a, b| Error::Forbidden,
+                }
+            }
+            """
+        self.assertEqual(self.errors(source, baseline=5), [])
+        [error] = self.errors(source, baseline=4)
+        self.assertIn("constructed 5 times, up from 4", error)
+        [error] = self.errors(source, baseline=6)
+        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
+        test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
+        self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
+
+
+class TerminalWriteTests(unittest.TestCase):
+    PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+
+    def errors(self, source, path="server/src/apps/new.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        return static_checks.check_terminal_writes(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_way_to_end_a_row_outside_the_port_fails(self):
+        for name, source in {
+            "chain": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");',
+            "expression": 'Query::update().table("tasks").value_expr("status", Expr::value(TaskStatus::Cancelled.as_str()));',
+            "computed": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), status.as_str());',
+            "run": 'Query::update().table(Alias::new("task_executions")).value(Alias::new("phase"), RunPhase::Completed.as_str());',
+            "custom": """Query::update().table(Alias::new("tasks")).value_expr(Alias::new("status"), Expr::cust("'ABANDONED'"));""",
+            "either": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), if a { "RUNNING" } else { "FAILED" });',
+            "column before table": 'Query::update().value(Alias::new("status"), "FAILED").table(Alias::new("tasks"));',
+            "calls between": 'Query::update().table(Alias::new("tasks")).and_where(Expr::col("id").eq(id)).value(Alias::new("status"), "FAILED");',
+            "builder": 'let mut u = Query::update(); u.table(Alias::new("tasks")).and_where(id); if a { u.value(Alias::new("status"), "FAILED"); }',
+            "bound chain": 'let mut u = Query::update().table(Alias::new("tasks")).to_owned(); u.value(Alias::new("status"), "FAILED");',
+            "builder from outside": 'fn g(u: &mut UpdateStatement) { u.value(Alias::new("status"), "FAILED"); }',
+            "qualified": 'reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value(reinhardt::query::Alias::new("status"), "FAILED");',
+            "sql": """sqlx::query("UPDATE tasks SET revision = revision + 1, status = 'FAILED' WHERE id = $1");""",
+            "bound sql": 'sqlx::query(r#"update "task_executions" set phase=$1 where id=$2"#);',
+            "locked": 'lock_order::execute_update_for_mode(tx, LockResource::Tasks, keys, mode, false, |update| { update.value(Alias::new("status"), "FAILED"); });',
+            "locked expression": 'lock_order::execute_row_update::<RunRecord>(tx, LockResource::TaskExecutions, id, |update| { update.value_expr("phase", Expr::value(RunPhase::Failed.as_str())); });',
+            "whole row": "TaskRecord::objects().update_with_conn(tx, &task);",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}} // tasks\n"), [2])
+
+    def test_live_states_other_tables_and_reads_pass(self):
+        for source in (
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "RUNNING");',
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), TaskStatus::Blocked.as_str());',
+            """Query::update().table(Alias::new("task_executions")).value_expr(Alias::new("phase"), Expr::cust("'TOOL_CALL'"));""",
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("goal"), goal).and_where(Expr::col("status").eq("FAILED"));',
+            'Query::update().table(Alias::new("invocations")).value(Alias::new("status"), "COMPLETED"); read("tasks");',
+            'Query::insert().into_table(Alias::new("tasks")).value(Alias::new("status"), "COMPLETED");',
+            """sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE status = 'FAILED'");""",
+            'lock_order::execute_update_for_mode(tx, LockResource::Tasks, keys, mode, false, |update| { update.value(Alias::new("status"), "RUNNING"); });',
+            'lock_order::execute_update_for_mode(tx, LockResource::CardEffects, keys, mode, false, |update| { update.value(Alias::new("status"), "FAILED"); }); read("tasks");',
+            """// UPDATE tasks SET status = 'FAILED'""",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{\n{source}\n}}\n"), [])
+
+    def test_the_port_and_tests_may_end_a_row(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");'
+        for path in (self.PORT, "server/src/apps/new/tests/a.rs"):
+            self.assertEqual(self.errors(f"fn f() {{ {write} }}\n", path=path), [])
+        self.assertEqual(
+            self.lines(f"#[cfg(test)]\nmod tests {{ fn f() {{ {write} }} }}\nfn f() {{ {write} }}\n"), [3]
+        )
+
+    def test_a_reviewed_computed_write_covers_its_function_only(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), next.as_str());'
+        source = f"fn go() {{ {write} }}\nfn stop() {{ {write} }}\n"
+        path = "server/src/apps/new.rs"
+        with mock.patch.object(static_checks, "COMPUTED_LIFECYCLE_WRITES", {(path, "go")}):
+            self.assertEqual(self.lines(source), [2])
+            [unused] = self.errors("fn go() {}\n")
+        self.assertIn("go no longer writes a computed state", unused)
+
+
+class SettlementSourceTests(unittest.TestCase):
+    def test_resume_never_reads_the_completion_message(self):
+        for path in ("goals.rs", "goals/resume.rs"):
+            tree = Tree()
+            self.addCleanup(tree.cleanup)
+            tree.write(
+                f"server/src/apps/workspaces/repositories/{path}",
+                "// last_completion_message is gone\nfn f() { run.last_completion_message(); }\n",
+            )
+            [error] = static_checks.check_no_completion_message_retry(tree.root)
+            self.assertIn(":2: resume must use", error)
+
+    def test_a_boundary_mapper_has_no_arm_for_the_rest(self):
+        for arm, expected in {
+            "_ => c()": 1,
+            "_ if early => c()": 1,
+            "other => c(other)": 1,
+            "Code::Other(_) => c()": 0,
+            "Code::A | Code::B => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Code::X => {{ a() }} {arm}, }} }} // _ => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_wildcards(tree.root)), expected)
+
+    def test_a_boundary_mapper_keeps_the_typed_cause(self):
+        for arm, expected in {
+            "Error::Runner(_) => c()": 1,
+            "Error::Forbidden | Error::ForbiddenBecause(_) => c()": 1,
+            "Error::TerminalResponse(_, text) => c(text)": 1,
+            "Error::Upstream(..) => c()": 1,
+            "Failure::Boundary { .. } => c()": 1,
+            "Failure::Boundary { failure: _, message } => c(message)": 1,
+            "Error::Runner(refusal) => c(&refusal.code)": 0,
+            "Error::TerminalResponse(failure, _) => c(failure)": 0,
+            "Failure::Boundary { failure, .. } => failure.clone()": 0,
+            "Failure::Inference { transport: false, .. } => c()": 0,
+            # Text and counts say nothing the variant does not.
+            "Error::Internal(_) => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Error::Json(e) => {{ g(Runner(_)) }} {arm}, }} }} // Runner(_) => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_causes(tree.root)), expected)
 
 
 class RegistryPolicyTests(unittest.TestCase):
@@ -1872,8 +3691,6 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
-
-
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

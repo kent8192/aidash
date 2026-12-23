@@ -12,7 +12,14 @@ pub async fn request(
 	reinhardt::Path(id): reinhardt::Path<Uuid>,
 	crate::http::json::Json(input): crate::http::json::Json<crate::generation::foreign::Input>,
 ) -> reinhardt::http::ViewResult<reinhardt::Response> {
-	crate::http::json(crate::generation::foreign::request(runtime, actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::generation::foreign::request(outside, runtime, actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 #[reinhardt::post(
 	"/api/tasks/{id}/remote-generation/{intent}/cancel",
@@ -24,5 +31,12 @@ pub async fn cancel(
 	#[inject] actor: crate::authorization::identity::Actor,
 	reinhardt::Path((id, intent)): reinhardt::Path<(Uuid, Uuid)>,
 ) -> reinhardt::http::ViewResult<reinhardt::Response> {
-	crate::http::json(crate::generation::foreign::cancel(runtime, actor, (id, intent)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::generation::foreign::cancel(outside, runtime, actor, (id, intent)).await
+			},
+		))
+		.await,
+	)
 }

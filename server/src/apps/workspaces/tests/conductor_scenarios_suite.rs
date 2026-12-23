@@ -40,13 +40,18 @@ async fn dashboard_state_hides_a_private_card_and_its_root(
 		store: runtime.store.clone(),
 		identity,
 	};
-	let (private, root) = threads
-		.open_conducted(
-			"Private graph",
-			"Hidden graph work",
-			None,
-			&runtime.config.scratch_policy,
-		)
+	let (private, root) =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			threads
+				.open_conducted(
+					outside,
+					"Private graph",
+					"Hidden graph work",
+					None,
+					&runtime.config.scratch_policy,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	let issued = state_fixture::issued_credential(&runtime.store, "acme", "bob").await;

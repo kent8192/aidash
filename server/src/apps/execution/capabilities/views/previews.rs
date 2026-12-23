@@ -40,13 +40,19 @@ pub async fn remote_ticket(
 		.get("origin")
 		.and_then(|value| value.to_str().ok());
 	crate::http::json(
-		crate::apps::execution::capabilities::services::federation_previews::request(
-			service.runtime.clone(),
-			actor,
-			id,
-			target,
-			origin,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::capabilities::services::federation_previews::request(
+					outside,
+					service.runtime.clone(),
+					actor,
+					id,
+					target,
+					origin,
+				)
+				.await
+			},
+		))
 		.await,
 	)
 }
@@ -63,11 +69,17 @@ pub async fn remote_inspect(
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		crate::apps::execution::capabilities::services::federation_previews::inspect_remote(
-			service.runtime.clone(),
-			actor,
-			id,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::capabilities::services::federation_previews::inspect_remote(
+					outside,
+					service.runtime.clone(),
+					actor,
+					id,
+				)
+				.await
+			},
+		))
 		.await,
 	)
 }

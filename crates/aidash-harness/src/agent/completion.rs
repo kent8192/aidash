@@ -7,6 +7,7 @@ use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
 		evidence::{Evidence, PublishAttempt, PublishFailure},
+		judge_input_digest,
 	},
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest, ToolCall},
@@ -22,7 +23,11 @@ impl Executor<'_> {
 		run.state = RunState::Thinking(ThinkingState::default());
 		self.environment
 			.store()
-			.save_run(run, token, "execution.goal_changed")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalChanged,
+			)
 			.await
 	}
 
@@ -31,6 +36,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_goal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -72,11 +78,14 @@ impl Executor<'_> {
 						model: None,
 						cost_nanocredits: None,
 						judged_at: chrono::Utc::now(),
+						input_digest: Some(judge_input_digest(evidence, answer)?),
+						identity: None,
 					});
 				}
 				Err(
 					error @ (Error::BudgetExhausted { .. }
 					| Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::TransactionPending),
 				) => return Err(error),
@@ -86,7 +95,9 @@ impl Executor<'_> {
 		if record.is_none() && last_error.is_none() {
 			for _ in 0..2 {
 				match self
-					.call_goal_judge(run, token, agent, visibility, &goal, answer, evidence)
+					.call_goal_judge(
+						outside, run, token, agent, visibility, &goal, answer, evidence,
+					)
 					.await
 				{
 					Ok((judgment, model, cost_nanocredits)) => {
@@ -98,12 +109,15 @@ impl Executor<'_> {
 							model: Some(model),
 							cost_nanocredits,
 							judged_at: chrono::Utc::now(),
+							input_digest: Some(judge_input_digest(evidence, answer)?),
+							identity: None,
 						});
 						break;
 					}
 					Err(
 						error @ (Error::BudgetExhausted { .. }
 						| Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::TransactionPending),
 					) => return Err(error),
@@ -113,6 +127,7 @@ impl Executor<'_> {
 					{
 						return Err(Error::Port(source));
 					}
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => last_error = Some(error),
 				}
 			}
@@ -164,7 +179,13 @@ impl Executor<'_> {
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
 				run.state = RunState::Thinking(ThinkingState::default());
-				store.save_run(run, token, "execution.goal_not_yet").await?;
+				store
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::GoalNotYet,
+					)
+					.await?;
 				return Ok(None);
 			}
 			format!(
@@ -196,7 +217,13 @@ impl Executor<'_> {
 			answer_by: None,
 			resume: ResumeState::Thinking(ThinkingState::default()),
 		}));
-		store.save_run(run, token, "execution.goal_waiting").await?;
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalWaiting,
+			)
+			.await?;
 		Ok(None)
 	}
 
@@ -234,6 +261,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	async fn call_goal_judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -261,6 +289,7 @@ impl Executor<'_> {
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
+				outside,
 				run,
 				token,
 				visibility,

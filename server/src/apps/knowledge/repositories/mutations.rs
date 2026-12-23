@@ -20,8 +20,8 @@ use aidash_domain::semantic::{
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, Func, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, Func, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -102,17 +102,12 @@ pub(crate) struct NativeConfiguration {
 	pub thread: Uuid,
 }
 /// One configuration, decided and written under the caller's lease.
-struct Configuration {
-	lease: Option<Lease<'static>>,
+struct Configuration<'a, 'scope> {
+	lease: &'a mut Lease<'scope>,
 }
-impl Configuration {
+impl Configuration<'_, '_> {
 	fn tx(&mut self) -> Result<&mut dyn TransactionExecutor> {
-		Ok(self
-			.lease
-			.as_mut()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?
-			.tx()
-			.as_mut())
+		Ok(self.lease.tx().as_mut())
 	}
 }
 pub(crate) struct Entries<'a, 'scope> {
@@ -200,25 +195,44 @@ pub(super) async fn check_memory_pins(
 	Ok(())
 }
 
-#[async_trait]
 impl SemanticConfigurationRepository for NativeConfiguration {
 	fn validate(&self, spec: &IndexingSpec) -> Result<()> {
 		validate_index(&self.store, spec)
 	}
-	async fn begin(&self) -> Result<Box<dyn SemanticConfigurationSession>> {
-		Ok(Box::new(Configuration {
-			lease: Some(
-				Lease::begin(&self.store, &self.actor, self.thread)
-					.await
-					.map_err(
-						crate::authorization::remote::deployment_administrator::application_error,
-					)?,
-			),
-		}))
+	fn with_session<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticConfigurationSession,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			Lease::scoped_boxed(
+				outside,
+				&self.store,
+				&self.actor,
+				self.thread,
+				move |lease, _within| {
+					Box::pin(async move {
+						let mut session = Configuration { lease };
+						work(&mut session, std::marker::PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				},
+			)
+			.await
+			.map_err(crate::authorization::remote::deployment_administrator::application_error)
+		})
 	}
 }
 #[async_trait]
-impl SemanticConfigurationSession for Configuration {
+impl SemanticConfigurationSession for Configuration<'_, '_> {
 	async fn lock_thread(&mut self, thread: Uuid) -> Result<()> {
 		ThreadRecord::lock_existing(self.tx()?, thread)
 			.await
@@ -227,17 +241,10 @@ impl SemanticConfigurationSession for Configuration {
 	/// A Subject needs `semantic.index.manage` on the Thread; a denial is
 	/// audited after this transaction rolls back.
 	async fn authorize(&mut self, thread: Uuid) -> Result<()> {
-		let mut lease = self
-			.lease
-			.take()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?;
-		match lease.thread(thread, SEMANTIC_INDEX_MANAGE).await {
-			Ok(()) => {
-				self.lease = Some(lease);
-				Ok(())
-			}
-			Err(error) => lease.finish(Err(error)).await.map_err(Into::into),
-		}
+		self.lease
+			.thread(thread, SEMANTIC_INDEX_MANAGE)
+			.await
+			.map_err(Into::into)
 	}
 	async fn tenant(&mut self, thread: Uuid) -> Result<String> {
 		AuthorizationThread::tenant_in(self.tx()?, thread)
@@ -319,23 +326,15 @@ impl SemanticConfigurationSession for Configuration {
 			.map_err(Into::into)
 	}
 	async fn rebuild_images(&mut self, thread: Uuid, max_images: usize) -> Result<()> {
-		let lease = self
-			.lease
-			.as_mut()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?;
-		super::attachment_images::relimit(lease, thread, max_images).await?;
+		super::attachment_images::relimit(self.lease, thread, max_images).await?;
 		// Images posted before the index existed or was enabled enter it now,
 		// under the authority of the person configuring it (#622).
-		super::attachment_images::backfill(lease, thread, max_images)
+		super::attachment_images::backfill(self.lease, thread, max_images)
 			.await
 			.map_err(Into::into)
 	}
 	async fn backfill_memory(&mut self, thread: Uuid) -> Result<()> {
-		let lease = self
-			.lease
-			.as_mut()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?;
-		super::native_memory::backfill_builtin(lease, thread)
+		super::native_memory::backfill_builtin(self.lease, thread)
 			.await
 			.map_err(Into::into)
 	}
@@ -394,14 +393,6 @@ impl SemanticConfigurationSession for Configuration {
 		)
 		.await
 		.map_err(Into::into)
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.lease
-			.take()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?
-			.finish(Ok(()))
-			.await
-			.map_err(Into::into)
 	}
 }
 impl aidash_application::ports::authorization::visibility::RowOutcome for Entries<'_, '_> {
@@ -471,27 +462,25 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 		let lease = &mut *self.lease;
 
 		let result: NativeResult<Option<native::Entry>> = async {
-			let value: Option<native::Entry> = {
-				let query_bind_1 = thread;
-				let query_bind_2 = key;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("semantic_entries"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ? AND key = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
-				.await?
-			};
-			Ok(value)
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+				.from(Alias::new("semantic_entries"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ? AND key = ?)".to_owned(),
+					vec![Expr::value(thread).into(), Expr::value(key).into()],
+				));
+			crate::database::lock_order::queries::query_optional_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{thread}\0{key}"
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await
 		}
 		.await;
 		result
@@ -688,27 +677,23 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 		let lease = &mut *self.lease;
 
 		let result: NativeResult<Option<native::Entry>> = async {
-			let value: Option<native::Entry> = {
-				let query_bind_1 = thread;
-				let query_bind_2 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("semantic_entries"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ? AND id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
-				.await?
-			};
-			Ok(value)
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+				.from(Alias::new("semantic_entries"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ? AND id = ?)".to_owned(),
+					vec![Expr::value(thread).into(), Expr::value(id).into()],
+				));
+			crate::database::lock_order::queries::query_optional_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await
 		}
 		.await;
 		result

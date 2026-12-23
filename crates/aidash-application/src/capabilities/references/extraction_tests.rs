@@ -71,8 +71,38 @@ impl ReferenceRepository for Shared {
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
-		Ok(Box::new(self.clone()))
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		id: Uuid,
+	) -> Result<(Limits, Record)> {
+		let mut scope = self.clone();
+		let limits = scope.limits()?;
+		let record = get(&mut scope, id, "reference.upload").await?;
+		Ok((limits, record))
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		scope.read_chunk(file, offset).await
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		record: &mut Record,
+		output: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		write_extraction(&mut scope, record, output).await
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
@@ -90,12 +120,18 @@ impl ReferenceRepository for Shared {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		Ok(Box::new(extraction::Collected::default()))
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		Ok(
 			json!({"verified":true,"image":"runner@sha256:image","instance":"one","maximum_seconds":600}),
 		)
 	}
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		let mut state = self.0.lock().unwrap();
 		match (method, path) {
 			("GET", "/v2/document-jobs/limits") => {
@@ -271,7 +307,12 @@ impl ReferenceScope for Shared {
 
 async fn drive_until_ready(shared: &Shared) -> Record {
 	for _ in 0..4 {
-		drive(shared, Uuid::from_u128(7)).await.unwrap();
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| drive(outside, shared, Uuid::from_u128(7)).await,
+		))
+		.await
+		.unwrap();
 		let record = shared.0.lock().unwrap().record.clone();
 		if record.state == "ready" {
 			return record;
@@ -325,7 +366,12 @@ async fn a_truncated_summary_settles_as_a_failed_extraction() {
 #[tokio::test]
 async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 	let shared = shared(Runner::DiskFull);
-	drive(&shared, Uuid::from_u128(7)).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, &shared, Uuid::from_u128(7)).await,
+	))
+	.await
+	.unwrap();
 	let record = shared.0.lock().unwrap().record.clone();
 	assert_eq!(record.state, "extracting");
 	assert_eq!(record.data["extraction_state"], "runner_disk_full");
@@ -342,7 +388,12 @@ async fn committed_reference_receipt_releases_only_the_proven_result() {
 	let shared = shared(Runner::Completes);
 	let record = drive_until_ready(&shared).await;
 	assert_eq!(record.data["receipt_pending"], true);
-	sweep(&shared, &mut Cursor::default()).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &shared, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		shared.0.lock().unwrap().record.data["receipt_pending"],
 		false

@@ -46,6 +46,8 @@ mod dashboard_execution_origins;
 pub use dashboard_execution_origins::DashboardExecutionOrigin;
 mod dashboard_identities;
 pub use dashboard_identities::DashboardIdentity;
+mod identity_restorations;
+pub use identity_restorations::IdentityRestoration;
 mod dashboard_login_transactions;
 pub use dashboard_login_transactions::DashboardLoginTransaction;
 mod dashboard_logout_tokens;

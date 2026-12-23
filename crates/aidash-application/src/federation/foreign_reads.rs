@@ -69,7 +69,9 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 	};
 	let mut snapshot = match scope.source_snapshot(record.credential_id, root).await {
 		Ok(snapshot) => snapshot,
-		Err(Error::Unauthorized | Error::Forbidden) => return Ok(false),
+		Err(Error::Unauthorized | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			return Ok(false);
+		}
 		Err(error) => return Err(error),
 	};
 	let terminal_statuses: &[&str] = match run.phase.as_str() {
@@ -126,7 +128,9 @@ pub async fn visible(scope: &mut dyn ForeignRunReadScope, run: &RunMetadata) -> 
 					entry,
 					&definition.metadata,
 				),
-				Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+					return Ok(false);
+				}
 				Err(error) => return Err(error),
 			}
 		};

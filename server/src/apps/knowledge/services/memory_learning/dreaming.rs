@@ -1,13 +1,16 @@
 //! Subject pins survive enrollment, Agent and Node changes. Only explicit
 //! policy updates replace them. Usage is committed before each provider call.
 use super::*;
-use crate::database::native;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native,
+};
 use aidash_domain::{
 	identity::tenant_administration::{NODE_ADMINISTER, configurator_administrator},
 	memory::dreaming::{DEFAULT_DAILY_CALLS, deferral},
 };
 use reinhardt::query::{
-	ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 
@@ -57,17 +60,21 @@ fn day() -> i64 {
 	Utc::now().timestamp().div_euclid(86400)
 }
 
-async fn load(access: &mut Access, owner: &str, lock: LockType) -> Result<Option<native::Row>> {
-	native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(ROUTES)
-			.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-			.and_where(Expr::col("owner").eq(owner))
-			.lock(lock)
-			.to_string(PostgresQueryBuilder),
+async fn load(access: &mut Access, owner: &str, lock: LockMode) -> Result<Option<native::Row>> {
+	let query = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(ROUTES)
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("owner").eq(owner))
+		.to_owned();
+	let key = LockKey::Text(format!("{}\0{owner}", access.identity.tenant));
+	lock_order::late::query_optional(
+		access.tx.as_mut(),
+		LockResource::MemoryDreamingRoutes,
+		vec![key],
+		lock,
+		query,
 	)
-	.fetch_optional(&mut *access.tx)
 	.await
 }
 
@@ -115,16 +122,18 @@ pub(crate) async fn reserve(
 	)
 	.execute(&mut *tx)
 	.await?;
-	let row = native::query(
-		&Query::select()
+	let row = lock_order::late::query_one(
+		&mut *tx,
+		lock_order::LockResource::MemoryDreamingUsage,
+		vec![lock_order::LockKey::Text(format!("{tenant}\0{owner}"))],
+		lock_order::LockMode::Update,
+		Query::select()
 			.columns(["id", "day_number", "calls"])
 			.from(USAGE)
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("owner").eq(owner.as_str()))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	let used = if row.try_get::<i64>("day_number")? == today {
 		row.try_get::<i64>("calls")?
@@ -218,6 +227,8 @@ pub(super) async fn configure(
 	store: &Store,
 	node: &NodeName,
 	update: &Update,
+	probed: &[(RouteProbe, bool)],
+	needed: &mut Option<RouteProbe>,
 ) -> Result<()> {
 	let owner = match update.scope {
 		Target::Personal => personal(access),
@@ -260,7 +271,7 @@ pub(super) async fn configure(
 		let model = approved_model(access, node, &selection.extraction_agent)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let payer = current_payer(access, store, selection, &[model])
+		let payer = probed_payer(access, store, selection, &[model], probed, needed)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		Some((selection, payer))
@@ -284,7 +295,7 @@ pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(boo
 		.into_iter()
 		.enumerate()
 	{
-		if let Some(row) = load(access, &owner, LockType::Share).await? {
+		if let Some(row) = load(access, &owner, LockMode::Share).await? {
 			flags[i] = row.try_get("enabled")?;
 		}
 	}
@@ -299,7 +310,7 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		deferred: Some("route_unavailable".into()),
 		..Default::default()
 	};
-	if let Some(row) = load(access, &owner, LockType::Share).await? {
+	if let Some(row) = load(access, &owner, LockMode::Share).await? {
 		view.revision = row.try_get("revision")?;
 		view.enabled = row.try_get("enabled")?;
 		view.route = row.try_get::<Option<Payer>>("payer")?.map(|p| p.route());
@@ -330,7 +341,7 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		("tenant".into(), &mut view.tenant_revision),
 		("default".into(), &mut view.tenant_default_revision),
 	] {
-		if let Some(row) = load(access, &key, LockType::Share).await? {
+		if let Some(row) = load(access, &key, LockMode::Share).await? {
 			*revision = row.try_get("revision")?;
 		}
 	}
@@ -399,7 +410,7 @@ async fn initial(
 			}
 		}
 	}
-	if let Some(row) = load(access, "default", LockType::Share).await?
+	if let Some(row) = load(access, "default", LockMode::Share).await?
 		&& row.try_get::<bool>("enabled")?
 	{
 		return Ok(Some((
@@ -420,7 +431,7 @@ pub(crate) async fn ensure(
 	current: &Enrollment,
 ) -> Result<()> {
 	let owner = personal(access);
-	let row = load(access, &owner, LockType::Update).await?;
+	let row = load(access, &owner, LockMode::Update).await?;
 	let mut revision = 0;
 	if let Some(row) = row {
 		if !row.try_get::<bool>("enabled")? || row.try_get::<Option<Payer>>("payer")?.is_some() {
@@ -458,7 +469,7 @@ pub(crate) async fn authorize(
 		_ => return Err(Error::Forbidden),
 	};
 	let unavailable = || Error::Conflict("dreaming_route_unavailable".into());
-	let row = load(access, &owner, LockType::Share)
+	let row = load(access, &owner, LockMode::Share)
 		.await?
 		.ok_or_else(unavailable)?;
 	let selection = row
@@ -476,7 +487,12 @@ pub(crate) async fn authorize(
 		.ok_or_else(unavailable)?;
 	let live = match current_payer(access, store, &selection, std::slice::from_ref(&model)).await {
 		Ok(payer) => payer,
-		Err(Error::Forbidden | Error::Plan(_) | Error::CredentialForbidden(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Plan(_)
+			| Error::CredentialForbidden(_),
+		) => {
 			return Err(unavailable());
 		}
 		Err(error) => return Err(error),

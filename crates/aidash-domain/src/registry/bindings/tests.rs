@@ -1043,6 +1043,37 @@ fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
 }
 
 #[test]
+fn the_conductor_keeps_document_lookup_without_the_legacy_recall_tools() {
+	use crate::tool::conductor;
+	let conductor = QualifiedRef {
+		registry_deployment: "aidash://node-a".into(),
+		id: conductor::ID.into(),
+		version: conductor::VERSION.into(),
+	};
+	let member = QualifiedRef::builtin("aidash://node-a", "agent");
+	let legacy = ["memory_mutate", "memory_recall", "memory_reflect"];
+	for (removed, conductor_loses, member_loses) in [
+		(&legacy[..], false, true),
+		(&["memory_mutate"][..], false, false),
+		(&["memory_lookup"][..], true, true),
+		(&["aidash.memory_lookup"][..], true, true),
+	] {
+		let mut config = agent();
+		config.remove_default = removed.iter().map(|name| (*name).into()).collect();
+		assert_eq!(
+			config.excludes_document_lookup(&conductor),
+			conductor_loses,
+			"{removed:?}"
+		);
+		assert_eq!(
+			config.excludes_document_lookup(&member),
+			member_loses,
+			"{removed:?}"
+		);
+	}
+}
+
+#[test]
 fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id() {
 	// #1844: Agents saved with the Skill tools that took a digest move to the
 	// set that selects by skill_id; a new definition cannot mix the two sets.

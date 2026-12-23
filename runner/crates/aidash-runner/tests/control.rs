@@ -112,6 +112,14 @@ impl Server {
 		Self::start_with(cluster, root, json!({})).await
 	}
 	async fn start_with(cluster: &Cluster, root: &Path, overrides: Value) -> Self {
+		Self::start_as(cluster, root, overrides, |controller| controller).await
+	}
+	async fn start_as(
+		cluster: &Cluster,
+		root: &Path,
+		overrides: Value,
+		adjust: impl FnOnce(Controller) -> Controller,
+	) -> Self {
 		let image = requests()[0]["body"]["image"].clone();
 		let mut cfg = json!({"runtime_class":"runsc","image":"runner","maximum_seconds":60,"node_guard":{"namespace":"guard","selector":"app=node-guard"},
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
@@ -128,7 +136,8 @@ impl Server {
 				}
 			}
 		}
-		let controller = Arc::new(Controller::new(Arc::new(cluster.clone()), root.into(), cfg));
+		let controller = Controller::new(Arc::new(cluster.clone()), root.into(), cfg);
+		let controller = Arc::new(adjust(controller));
 		// A stopped server releases the journal when its last task ends.
 		timeout(Duration::from_secs(5), async {
 			while controller.initialize().await.is_err() {

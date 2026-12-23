@@ -14,10 +14,17 @@ use uuid::Uuid;
 use aidash_application::ports::capabilities::execution_pod::control::ReceiptPage as Page;
 #[async_trait]
 impl PodUsageRepository for Repository<'_> {
-	async fn pending_allocations(&self, after: Option<Uuid>) -> Result<AllocationPage> {
-		let health = self.runner_request("GET", "/v1/health", None).await?;
+	async fn pending_allocations(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: Option<Uuid>,
+	) -> Result<AllocationPage> {
+		let health = self
+			.runner_request(outside, "GET", "/v1/health", None)
+			.await?;
 		let page = self
 			.runner_request(
+				outside,
 				"GET",
 				&format!(
 					"/v1/allocations/receipts?limit=16&after={}",
@@ -62,9 +69,14 @@ impl PodUsageRepository for Repository<'_> {
 	async fn deliver_allocation(&self, event: PodTime) -> Result<()> {
 		self.store.usage.pod_time(event).await
 	}
-	async fn acknowledge_allocation(&self, receipt: &AllocationReceipt) -> Result<()> {
+	async fn acknowledge_allocation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		receipt: &AllocationReceipt,
+	) -> Result<()> {
 		let ack = self
 			.runner_request(
+				outside,
 				"POST",
 				&format!("/v1/allocations/{}/ack", receipt.allocation_id),
 				Some(aidash_application::ports::capabilities::runner::allocation_ack(receipt)),

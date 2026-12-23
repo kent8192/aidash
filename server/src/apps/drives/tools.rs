@@ -1,5 +1,5 @@
 //! Agent Drive operations derive their scope from admitted executions.
-use super::{index, jobs, repository as db, transfer};
+use super::{jobs, repository as db, transfer};
 use crate::apps::execution::capabilities::serializers::contracts::{
 	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
@@ -34,7 +34,27 @@ pub struct Status {
 	pub job_id: Uuid,
 }
 
+/// `drive_copy`, which streams with no transaction open, so it takes the
+/// access. A copy places the Task Pod outside every transaction (ADR 0255
+/// §4): without `placed`, what its lease's owner places, it hands the
+/// placement back as [`crate::Error::OutsideTransaction`].
+pub(crate) async fn copy(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Value,
+	placed: Option<crate::apps::execution::repositories::operations::pods::OutsideDone>,
+) -> Result<Value> {
+	let input = match serde_json::from_value(input) {
+		Ok(input) => input,
+		Err(error) => return access.finish(Err(error.into())).await,
+	};
+	super::copy::copy(outside, store, access, run, input, placed).await
+}
+
 pub(crate) async fn invoke(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut access: Access,
 	run: &Run,
@@ -47,20 +67,15 @@ pub(crate) async fn invoke(
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
-		return jobs::publish(store, access, run, input, key).await;
+		return jobs::publish(outside, store, access, run, input, key).await;
 	}
 	if name == "drive_copy" {
-		// The copy streams with no transaction open, so it takes the access.
-		let input = match serde_json::from_value(input) {
-			Ok(input) => input,
-			Err(error) => return access.finish(Err(error.into())).await,
-		};
-		return super::copy::copy(store, access, run, input).await;
+		return copy(outside, store, access, run, input, None).await;
 	}
 	let result = match name {
-		"drive_search" => {
-			index::search(store, &mut access, run, serde_json::from_value(input)?).await
-		}
+		"drive_search" => Err(Error::Invalid(
+			"drive_search must run through its phased executor".into(),
+		)),
 		"file_read" => read(store, &mut access, run, input, None)
 			.await
 			.and_then(Read::ready),
@@ -248,6 +263,38 @@ pub(crate) async fn read(
 			))
 		}
 	}
+}
+
+/// The Drive file an External Agent seat's item declares as input, read as the
+/// seat's own Run. Like `file_read`, it records what the Run depends on.
+pub(crate) async fn seat_file(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	node: &str,
+	path: &str,
+) -> Result<(db::Grant, db::Entry)> {
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::Forbidden);
+	}
+	let node = store.deployment.parse_tool_node(node)?;
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	let (version, _) =
+		super::dependencies::version(access, run, &drive, &grant, None, false).await?;
+	let path = aidash_domain::drive::path(path)?;
+	let entry = db::file(access, &drive, &grant, path, Some(version)).await?;
+	super::dependencies::record(
+		access,
+		run,
+		&drive,
+		path,
+		version,
+		false,
+		std::slice::from_ref(&entry),
+	)
+	.await?;
+	db::record_reads(access, run, [entry.id]).await?;
+	Ok((grant, entry))
 }
 
 /// Return the effective start relative to the fetched window and a complete UTF-8 slice.
@@ -490,7 +537,9 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				continue;
+			}
 			Err(error) => return Err(error),
 		};
 		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;
