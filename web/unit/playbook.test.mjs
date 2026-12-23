@@ -358,6 +358,14 @@ test("missing recommended Agents skip Built-in Agents and approved versions", ()
   assert.deepEqual(missingAgents(playbook, registry), [
     "book-skill-writer@2.0.0",
   ]);
+  playbook.tasks[0].topology.participants[0].ref = "book-skill-writer@latest";
+  assert.deepEqual(missingAgents(playbook, registry), []);
+  assert.deepEqual(
+    missingAgents(playbook, [{ ...registry[0], version: "1.0.0-rc.1" }]),
+    ["book-skill-writer@latest"],
+  );
+  playbook.tasks[0].topology.participants[0].ref = "aidash.researcher@latest";
+  assert.deepEqual(missingAgents(playbook, []), []);
 });
 
 test("a Playbook file is read, refused, or listed as missing Agents", () => {

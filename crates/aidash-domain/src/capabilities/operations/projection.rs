@@ -99,8 +99,9 @@ impl OperationHeader {
 		self.operation_id.as_deref()?.parse().ok()
 	}
 
-	pub fn settled_shell(&self) -> bool {
-		self.kind.as_deref() == Some("shell")
+	/// A Shell or Python call whose outcome is final.
+	pub fn settled_command(&self) -> bool {
+		matches!(self.kind.as_deref(), Some("shell" | "code_interpreter"))
 			&& matches!(
 				self.status.as_deref(),
 				Some("completed" | "failed" | "cancelled" | "withdrawn" | "uncertain")
@@ -168,13 +169,19 @@ mod tests {
 			("uncertain", false, true),
 			("unknown", false, false),
 		] {
-			let header =
-				OperationHeader::deserialize(&json!({"kind":"shell","status":status})).unwrap();
-			assert_eq!(
-				(header.active(), header.settled_shell()),
-				(active, settled),
-				"{status}"
-			);
+			for (kind, command) in [
+				("shell", true),
+				("code_interpreter", true),
+				("document_read", false),
+			] {
+				let header =
+					OperationHeader::deserialize(&json!({"kind":kind,"status":status})).unwrap();
+				assert_eq!(
+					(header.active(), header.settled_command()),
+					(active, settled && command),
+					"{kind} {status}"
+				);
+			}
 		}
 	}
 

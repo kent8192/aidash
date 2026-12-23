@@ -10,6 +10,7 @@ use std::{
 mod output;
 use output::Output;
 const FORWARD_GRACE_SECONDS: u64 = 5;
+const REQUEST_POLL: Duration = Duration::from_millis(100);
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: i32) {
 	STOP.store(true, Ordering::Relaxed)
@@ -242,7 +243,10 @@ impl Request<'_> {
 			atomic(&running, 0o600, marker.to_string().as_bytes())?
 		}
 		let mut id = self.id.to_owned();
-		let mut result = if path(self.id, "stop").try_exists()? || STOP.load(Ordering::Relaxed) {
+		let mut result = if path(self.id, "stop").try_exists()?
+			|| path(self.id, "stop-command").try_exists()?
+			|| STOP.load(Ordering::Relaxed)
+		{
 			json!({"status":"stopped","exit_code":null})
 		} else {
 			self.execute(&mut id, channel)?
@@ -285,16 +289,37 @@ impl Request<'_> {
 		let mut code = None;
 		let mut termination = None;
 		let mut evidence = (false, None);
+		let request = path(self.id, "stop-command");
+		let mut looked = started;
 		let mut v = loop {
 			let busy = output.drain();
 			let stopped = STOP.load(Ordering::Relaxed);
-			let expired = self.timeout.is_some_and(|t| started.elapsed() >= t)
-				&& !(self.adopt() && exited.is_some());
-			if termination.is_none() && (stopped || expired) {
-				termination = Some((
-					Instant::now(),
-					if stopped { "stopped" } else { "timed_out" },
-				));
+			let mut command_only = self.timeout.is_some_and(|t| started.elapsed() >= t);
+			let mut reason = "timed_out";
+			if termination.is_none() && looked.elapsed() >= REQUEST_POLL {
+				if request.exists() {
+					command_only = true;
+					reason = "stopped";
+				}
+				looked = Instant::now();
+			}
+			// Look for the end of the command after its limit and stop, and before
+			// acting on them. Otherwise they could end what it has just left.
+			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
+				// Collect before try_wait releases the failed shell's slot.
+				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
+				if let Some(status) = child.try_wait()? {
+					exited = Some(Instant::now());
+					code = status.code().or_else(|| status.signal().map(|n| -n));
+					if let Some(s) = sample {
+						evidence = s
+					}
+				}
+			}
+			// Both end with the command: what it leaves running has no limit.
+			command_only &= !(self.adopt() && exited.is_some());
+			if termination.is_none() && (stopped || command_only) {
+				termination = Some((Instant::now(), if stopped { "stopped" } else { reason }));
 				if exited.is_none() {
 					unsafe {
 						libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -308,17 +333,6 @@ impl Request<'_> {
 				#[cfg(target_os = "linux")]
 				if kill_children().is_err() {
 					break json!({"status":"termination_unconfirmed"});
-				}
-			}
-			if exited.is_none() && (diagnostic.is_none() || exited_without_reaping(child.id())) {
-				// Collect before try_wait releases the failed shell's slot.
-				let sample = diagnostic.map(|n| cgroup(Path::new("/sys/fs/cgroup"), n));
-				if let Some(status) = child.try_wait()? {
-					exited = Some(Instant::now());
-					code = status.code().or_else(|| status.signal().map(|n| -n));
-					if let Some(s) = sample {
-						evidence = s
-					}
 				}
 			}
 			if let Some(at) = exited {

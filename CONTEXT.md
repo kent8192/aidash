@@ -749,7 +749,7 @@ The set of requests that may share a provider's cached prefix. It is never wider
 _Avoid_: cache key, cache namespace
 
 **Tenant Cache Salt**:
-The first line of `system` in every request of a Run: a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
+The first line of the leading instruction block in every request of a Run (`system` on Chat routes, or the leading `developer` message on Responses routes): a truncated HMAC of the Tenant ID under a Cache Salt Key, labeled with that key's version. Only the transport adapter computes it; it never appears in request metadata, logs, diagnostics or Usage Records.
 _Avoid_: cache key, tenant hash, prompt salt
 
 **Sticky-routing id**:
@@ -764,6 +764,10 @@ _Avoid_: cache key, salt secret, Master Key
 The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
 
+**Query Policy**:
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. `accepted-inputs-first@1`, newest input first and the Task seed last, is the only one, and registration writes it into every new declaration. A stored declaration that names `task-inputs@1`, or names none, is refused (ADR 0249).
+_Avoid_: retrieval order, search prompt
+
 **Outage**:
 A shared dependency failure. The affected Runs elect one representative to retry the dependency and wait for its result.
 
@@ -772,7 +776,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. Once #2199 lands, a Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries (ADR 0258).
 
 **Placement contention**:
 A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
@@ -785,7 +789,7 @@ The check that an Execution Pod has a foreground command slot, enough free memor
 An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
 
 **Repeat Pause**:
-A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count.
+A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count. Once #2199 lands, only refusals in which nothing ran count, compared by refusal code; failures of outside services and waits do not, and the second refusal states that a third pauses the Run (ADR 0258).
 
 **Input Correction**:
 A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
@@ -799,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints. Once #2133 lands, a Run sends them whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -831,7 +835,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability.
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
@@ -1035,15 +1039,15 @@ An operation of a Tenant's HTTP or MCP tool definition that the definition's ver
 _Avoid_: Read-only hint, safe tool
 
 **Rejected Call**:
-A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
+A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause. Once #2199 lands, a call is rejected only when none of it has run, and the error states why and any means the Run has, without saying what to do. A refusal for lack of authority over a resource the Agent can see then gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist (ADR 0258).
 _Avoid_: denied call, forbidden call, authority error (for argument mistakes)
 
 **Failed Call**:
-A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash.
+A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash. Once #2199 lands, this covers any tool call that was attempted and is known not to have succeeded, and what an outside service said is quoted under its name, apart from Aidash's own words (ADR 0258).
 _Avoid_: tool outage, external error
 
 **Uncertain Call**:
-A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
+A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened. Once #2199 lands, Aidash first consults its own records for such a tool, then leaves the check to the Agent when the tool names the Agent as its checker and the Run can read what is in question, and only otherwise waits for a person (ADR 0258).
 _Avoid_: unfinished invocation, maybe-completed call
 
 **Unrecorded Call**:

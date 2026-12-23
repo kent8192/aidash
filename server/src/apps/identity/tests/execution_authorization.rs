@@ -7782,6 +7782,84 @@ async fn subnode_add_member_reports_a_missing_version_without_pausing_the_run(
 	cleanup(f, &url, &schema).await;
 }
 
+/// The Subnode tools take an Agent without a version and record the exact one
+/// (ADR 0199, #1471).
+#[rstest::rstest]
+#[tokio::test]
+async fn subnode_tools_resolve_an_agent_without_a_version(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::new(
+		&f,
+		&fixture.application,
+		&["subnode-leader", "subnode-second"],
+		true,
+	)
+	.await;
+	let created = rig
+		.inject(
+			"subnode_create",
+			json!({
+				"leader":"subnode-leader",
+				"members":["subnode-leader@latest"],
+				"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]}
+			}),
+			"create-subnode",
+		)
+		.await;
+	let subnode_id: Uuid = created["subnode_id"]
+		.as_str()
+		.unwrap_or_else(|| panic!("creation: {created}"))
+		.parse()
+		.unwrap();
+	let unknown = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-unknown"}),
+			"add-unknown-member",
+		)
+		.await;
+	assert!(
+		unknown["error"]
+			.as_str()
+			.is_some_and(|error| error.contains("subnode-unknown")),
+		"{unknown}"
+	);
+	let run = f.store.run(&TEST_FIXTURE, rig.creator_run).await.unwrap();
+	assert_eq!(
+		run.control,
+		aidash_domain::RunControl::Active,
+		"{:?}",
+		run.causes
+	);
+	let added = rig
+		.inject(
+			"subnode_add_member",
+			json!({"subnode_id":subnode_id,"agent":"subnode-second"}),
+			"add-member",
+		)
+		.await;
+	assert_eq!(added["added"], true, "{added}");
+	let members: Vec<(String, String)> = sqlx::query_as(
+		"SELECT agent_id, agent_version FROM subnode_members WHERE subnode_id = $1 ORDER BY agent_id",
+	)
+	.bind(subnode_id)
+	.fetch_all(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		members,
+		[
+			("subnode-leader".to_owned(), "1.0.0".to_owned()),
+			("subnode-second".to_owned(), "1.0.0".to_owned()),
+		]
+	);
+	cleanup(f, &url, &schema).await;
+}
+
 /// #754 decision 6 for a local delegation: the Subnode's task is in another Thread, so the
 /// creator hears "not found or is not visible" and its Run goes on. A delegation of the creator's
 /// own task after `subnode_task` is no longer refused (#755, see `subnode_read_boundary`).
