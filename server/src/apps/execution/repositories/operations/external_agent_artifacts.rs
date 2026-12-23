@@ -2,24 +2,31 @@
 use aidash_application::{
 	Error, Result,
 	capabilities::pod::files as scratch,
-	external_agent::TransferFile,
+	external_agent::{ResolvedMaterial, TransferFile},
 	ports::capabilities::{pod_operations::PodContext, runner::RunnerTransport},
 };
-use aidash_domain::{external_agent::JOBS_PATH, registry::rules::validate_path};
+use aidash_domain::{
+	external_agent::{JOBS_PATH, Material},
+	registry::rules::validate_path,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn retain(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	pod: &PodContext,
 	run: Uuid,
 	job: Uuid,
 	max_bytes: u64,
 	files: &[TransferFile],
+	materials: &[ResolvedMaterial],
+	output_prefix: Option<&str>,
 ) -> Result<Value> {
 	let mut paths = BTreeSet::new();
 	if files.len() > 1024
@@ -33,36 +40,108 @@ pub(super) async fn retain(
 			"External Agent artifacts exceed the workspace limits".into(),
 		));
 	}
-	let destinations = files
-		.iter()
-		.map(|file| {
-			validate_path(&file.path)?;
-			let path = format!("external-agent/{job}/{}", file.path);
-			validate_path(&path)?;
-			Ok::<_, Error>(path)
-		})
-		.collect::<Result<Vec<_>>>()?;
+	let destinations = destinations(files, materials, job, output_prefix)?;
+	// Everything is fetched and checked before the first write. A write that fails
+	// part way leaves no receipt, and the next pass writes the same bytes to the
+	// same paths again.
+	let mut spool = tokio::fs::File::from_std(tempfile::tempfile().map_err(io_error)?);
+	for file in files {
+		download(outside, runner, job, file, &mut spool).await?;
+	}
+	spool.rewind().await.map_err(io_error)?;
 	let mut retained = Vec::with_capacity(files.len());
 	for (file, path) in files.iter().zip(destinations) {
-		let bytes = download(runner, job, file).await?;
-		scratch::write_stream(pod, &run.to_string(), &path, bytes, file.size, None).await?;
+		let bytes = (&mut spool).take(file.size);
+		scratch::write_stream(
+			outside,
+			pod,
+			&run.to_string(),
+			&path,
+			bytes,
+			file.size,
+			None,
+		)
+		.await?;
 		retained.push(json!({"path":path,"digest":file.digest,"size":file.size}));
 	}
 	Ok(json!(retained))
 }
 
+/// Where each file goes, in order. Two files that would land on one path, or a
+/// file that would land where another needs a directory, fail the whole set.
+///
+/// A material that came from the Item Output Folder goes back to the path it was
+/// admitted from, so an edit replaces the earlier Participant's version. An edited
+/// copy of any other input stays a new file: a seat never writes to its inputs.
+fn destinations(
+	files: &[TransferFile],
+	materials: &[ResolvedMaterial],
+	job: Uuid,
+	output_prefix: Option<&str>,
+) -> Result<Vec<String>> {
+	let prefix = output_prefix
+		.map(|p| p.trim_start_matches("/work/").trim_matches('/'))
+		.filter(|p| !p.is_empty());
+	let below = |path: &str| {
+		prefix
+			.and_then(|prefix| path.strip_prefix(prefix))
+			.is_some_and(|rest| rest.starts_with('/'))
+	};
+	let mut taken = BTreeSet::new();
+	let paths = files
+		.iter()
+		.map(|file| {
+			validate_path(&file.path)?;
+			let original = materials
+				.iter()
+				.find(|material| material.file.path == file.path)
+				.and_then(|material| match &material.source {
+					Material::Scratch { path, .. } => Some(path),
+					_ => None,
+				})
+				.filter(|path| below(path));
+			let path = match (original, prefix) {
+				(Some(original), _) => original.clone(),
+				(None, Some(_)) if below(&file.path) => file.path.clone(),
+				(None, Some(prefix)) => format!("{prefix}/{}", file.path),
+				(None, None) => format!("external-agent/{job}/{}", file.path),
+			};
+			validate_path(&path)?;
+			if !taken.insert(path.clone()) {
+				return Err(collision(&path));
+			}
+			Ok(path)
+		})
+		.collect::<Result<Vec<_>>>()?;
+	for path in &paths {
+		if let Some((at, _)) = path
+			.match_indices('/')
+			.find(|(at, _)| taken.contains(&path[..*at]))
+		{
+			return Err(collision(&path[..at]));
+		}
+	}
+	Ok(paths)
+}
+
+fn collision(path: &str) -> Error {
+	Error::Invalid(format!(
+		"The External Agent returned more than one file for {path}"
+	))
+}
+
 async fn download(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	job: Uuid,
 	file: &TransferFile,
-) -> Result<tokio::fs::File> {
-	let temporary = tempfile::tempfile().map_err(io_error)?;
-	let mut output = tokio::fs::File::from_std(temporary);
+	output: &mut tokio::fs::File,
+) -> Result<()> {
 	let mut digest = Sha256::new();
 	let mut offset = 0;
 	while offset < file.size {
 		let path = format!("{JOBS_PATH}/{job}/artifacts/{}?offset={offset}", file.id);
-		let chunk = runner.request("GET", &path, None).await?;
+		let chunk = runner.request(outside, "GET", &path, None).await?;
 		let bytes = STANDARD
 			.decode(chunk["data"].as_str().ok_or_else(integrity)?)
 			.map_err(|_| integrity())?;
@@ -83,8 +162,7 @@ async fn download(
 	if format!("{:x}", digest.finalize()) != file.digest {
 		return Err(integrity());
 	}
-	output.rewind().await.map_err(io_error)?;
-	Ok(output)
+	Ok(())
 }
 
 fn integrity() -> Error {
@@ -93,4 +171,69 @@ fn integrity() -> Error {
 
 fn io_error(error: std::io::Error) -> Error {
 	Error::Internal(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn file(path: &str) -> TransferFile {
+		serde_json::from_value(json!({
+			"id": Uuid::new_v4(), "path": path, "digest": "0".repeat(64), "size": 1,
+		}))
+		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[case::prefixed_twice(&["answer.txt", "queues/q/i/answer.txt"], false)]
+	#[case::file_and_directory(&["report", "report/answer.txt"], false)]
+	#[case::file_and_directory_after_prefix(&["queues/q/i/report/a.txt", "report"], false)]
+	#[case::distinct(&["answer.txt", "answer.txt.bak", "queues/q/i/notes/answer.txt"], true)]
+	fn one_destination_belongs_to_one_file(#[case] paths: &[&str], #[case] accepted: bool) {
+		let files: Vec<_> = paths.iter().map(|path| file(path)).collect();
+		let placed = destinations(&files, &[], Uuid::nil(), Some("/work/queues/q/i/"));
+		assert_eq!(placed.is_ok(), accepted, "{placed:?}");
+		if let Ok(placed) = placed {
+			assert!(placed.iter().all(|path| path.starts_with("queues/q/i/")));
+		}
+	}
+
+	#[test]
+	fn an_edited_output_goes_back_and_an_edited_input_stays_a_new_file() {
+		let material = |id: &str, path: &str| -> ResolvedMaterial {
+			serde_json::from_value(json!({
+				"source": {"kind": "scratch", "path": path, "expected_digest": "0".repeat(64)},
+				"file": file(&format!("materials/{id}/{}", path.rsplit('/').next().unwrap())),
+			}))
+			.unwrap()
+		};
+		let materials = [
+			material("1", "queues/q/i/notes/report.md"),
+			material("2", "inputs/report.md"),
+			material("3", "queues/q/i2/report.md"),
+		];
+		let edited: Vec<_> = materials.iter().map(|m| file(&m.file.path)).collect();
+		let place = |files: &[TransferFile]| {
+			destinations(files, &materials, Uuid::nil(), Some("/work/queues/q/i/"))
+		};
+		assert_eq!(
+			place(&edited).unwrap(),
+			[
+				"queues/q/i/notes/report.md",
+				"queues/q/i/materials/2/report.md",
+				"queues/q/i/materials/3/report.md",
+			]
+		);
+		// The edited copy and a file under the original name cannot both be kept.
+		assert!(place(&[edited[0].clone(), file("queues/q/i/notes/report.md")]).is_err());
+	}
+
+	#[test]
+	fn a_job_without_a_prefix_gets_its_own_directory() {
+		let placed = destinations(&[file("answer.txt")], &[], Uuid::nil(), None).unwrap();
+		assert_eq!(
+			placed,
+			[format!("external-agent/{}/answer.txt", Uuid::nil())]
+		);
+	}
 }

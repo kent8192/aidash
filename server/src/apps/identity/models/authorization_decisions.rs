@@ -238,20 +238,19 @@ impl AuthorizationDecision {
 		// Acquire before any INSERT can allocate a sequence, and retain through
 		// commit so a cursor never skips a concurrently admitted transaction. The
 		// only cursor reader filters by Tenant, so Tenants need not wait for each other.
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![
-					Expr::value(71003202_i32).cast_as("int4"),
-					SimpleExpr::FunctionCall(
-						"hashtext".into_iden(),
-						vec![Expr::value(tenant).cast_as("text")],
-					),
-				],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		Ok(())
+		crate::database::lock_order::advisory_xact(
+			tx,
+			crate::database::lock_order::LockResource::AdvisoryAuthorizationDecision,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![
+				Expr::value(71003202_i32).cast_as("int4"),
+				SimpleExpr::FunctionCall(
+					"hashtext".into_iden(),
+					vec![Expr::value(tenant).cast_as("text")],
+				),
+			],
+		)
+		.await
 	}
 
 	pub(crate) async fn append_rows(

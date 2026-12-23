@@ -776,9 +776,6 @@ async fn cleanup_runner(
 					"observed_at": chrono::Utc::now().timestamp(),
 					"settled_at": chrono::Utc::now().timestamp(), "complete": false,
 					"snapshot": {"pods": [], "volumes": [], "nodes": []}, "observations": []})
-			} else if path == "/v2/runs/stop" {
-				// A refused Run's work in its Execution Pod is stopped too (ADR 0136).
-				json!({"stopped":[]})
 			} else {
 				json!({"status":"absent"})
 			};

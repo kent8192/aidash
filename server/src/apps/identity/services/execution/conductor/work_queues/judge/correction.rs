@@ -174,6 +174,7 @@ fn prepare_route_inner(
 							thread: thread.clone(),
 							kind: request_kind(doc, &asker, &target),
 							child_task_id: None,
+							files: None,
 						});
 						super::super::push_progress_event(
 							prog,
@@ -322,6 +323,7 @@ fn queue_notices(exec: &mut super::super::ItemExecutionProgress, notices: Vec<No
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: notice.recipient,
 				messages: notice.messages,
+				pieces: notice.pieces,
 			});
 			queued_any = true;
 		}
@@ -480,6 +482,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 	}

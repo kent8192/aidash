@@ -19,6 +19,9 @@ pub struct SettleRequest {
 	/// The Run in Settle Wait. A Run ends once, so it keys the request.
 	#[field(primary_key = true)]
 	pub run_id: Uuid,
+	/// Matches `WaitingState::Settle { request_id, .. }` on the Run row (ADR 0227 §1).
+	#[field]
+	pub request_id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
 	/// The Card whose writer settles the request.

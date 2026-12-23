@@ -77,20 +77,21 @@ fn retried_read_error(error: ExecutionPodError) -> Error {
 /// running Pod (`file_helper_failed`) may have changed files, so that call is
 /// never repeated.
 macro_rules! in_pod {
-	($context:expr, $call:expr) => {
+	($outside:expr, $context:expr, $call:expr) => {
 		in_pod!(
+			$outside,
 			$context,
 			$call,
 			crate::capabilities::pod::files::retried_error
 		)
 	};
-	($context:expr, $call:expr, $after_ensure:path) => {
+	($outside:expr, $context:expr, $call:expr, $after_ensure:path) => {
 		match $call.await {
 			Err(error)
 				if crate::capabilities::pod::files::unavailable(&error)
 					|| crate::capabilities::pod::files::stale(&error) =>
 			{
-				crate::capabilities::pod::ensure($context)
+				crate::capabilities::pod::ensure($outside, $context)
 					.await
 					.map_err(crate::capabilities::pod::files::retried_error)?;
 				$call.await.map_err($after_ensure)
@@ -103,7 +104,12 @@ pub(crate) use in_pod;
 
 /// Read text from a Scratch Space file. A read that ends inside a UTF-8
 /// character stops before it, and `next_offset` continues from there.
-pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -> Result<Value> {
+pub async fn read(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	input: ScratchRead,
+	read_bytes: usize,
+) -> Result<Value> {
 	aidash_domain::registry::rules::validate_path(&input.path)?;
 	if matches!(input.representation, Some(Representation::PageImage)) || input.page.is_some() {
 		return Err(Error::Invalid(
@@ -122,7 +128,7 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 			));
 		}
 		// No size is checked beforehand (#1168 decision 12).
-		let (digest, bytes) = read_snapshot(context, &input.path, u64::MAX).await?;
+		let (digest, bytes) = read_snapshot(outside, context, &input.path, u64::MAX).await?;
 		if input
 			.expected_digest
 			.is_some_and(|expected| expected != digest)
@@ -169,8 +175,9 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		limit: u32::try_from(limit.saturating_add(3).min(CHUNK_BYTES)).expect("bounded read"),
 	};
 	let chunk = in_pod!(
+		outside,
 		context,
-		context.runtime.file_read(&request),
+		context.runtime.file_read(outside, &request),
 		retried_read_error
 	)?;
 	let bytes = STANDARD.decode(&chunk.data).map_err(|_| {
@@ -230,12 +237,14 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 /// List one page on the caller's fenced Task Pod. Retrying a refused page
 /// preserves its selectors, cursor and file limit.
 pub async fn manifest_page(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	request: &FileManifestRequest,
 ) -> Result<FileManifestResult> {
 	in_pod!(
+		outside,
 		context,
-		context.runtime.file_manifest(request),
+		context.runtime.file_manifest(outside, request),
 		retried_read_error
 	)
 }
@@ -244,15 +253,16 @@ pub async fn manifest_page(
 /// magic signature validation) of a Scratch Space file without downloading the
 /// whole file into worker RAM (ADR 0246).
 pub async fn read_header(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	path: &str,
 	header_bytes: u32,
 ) -> Result<(ManifestFile, Vec<u8>)> {
-	let file = snapshot_file(context, path).await?;
+	let file = snapshot_file(outside, context, path).await?;
 	let head = if file.size == 0 || header_bytes == 0 {
 		Vec::new()
 	} else {
-		read_part_bounded(context, &file, 0, header_bytes).await?
+		read_part_bounded(outside, context, &file, 0, header_bytes).await?
 	};
 	Ok((file, head))
 }
@@ -260,12 +270,13 @@ pub async fn read_header(
 /// Snapshot a single named file. Verify the bytes after the chunked read
 /// against the Runner's manifest so edits during a read cannot mix versions.
 pub async fn read_snapshot(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	path: &str,
 	max_bytes: u64,
 ) -> Result<(String, Vec<u8>)> {
 	use sha2::{Digest as _, Sha256};
-	let file = snapshot_file(context, path).await?;
+	let file = snapshot_file(outside, context, path).await?;
 	if file.size > max_bytes {
 		return Err(Error::Invalid(
 			"Scratch Space file read exceeds its byte limit".into(),
@@ -273,7 +284,7 @@ pub async fn read_snapshot(
 	}
 	let mut bytes = Vec::with_capacity(file.size as usize);
 	while (bytes.len() as u64) < file.size {
-		let block = read_part(context, &file, bytes.len() as u64).await?;
+		let block = read_part(outside, context, &file, bytes.len() as u64).await?;
 		bytes.extend(block);
 	}
 	let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -286,7 +297,11 @@ pub async fn read_snapshot(
 /// The size and SHA-256 of one Scratch Space file, without reading it. Read
 /// it with [`read_part`] and check the digest of what arrives: a file that
 /// changes while it is read is refused with `FILE_CHANGED`.
-pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestFile> {
+pub async fn snapshot_file(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	path: &str,
+) -> Result<ManifestFile> {
 	aidash_domain::registry::rules::validate_path(path)?;
 	let manifest = FileManifestRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
@@ -298,7 +313,7 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 		after: None,
 		missing_ok: false,
 	};
-	let discovered = manifest_page(context, &manifest).await?;
+	let discovered = manifest_page(outside, context, &manifest).await?;
 	match discovered.files.as_slice() {
 		[file] if file.path == path && !discovered.truncated => Ok(file.clone()),
 		_ => Err(Error::Invalid(format!(
@@ -309,12 +324,18 @@ pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestF
 
 /// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
 /// before the end. A file whose size changed is refused with `FILE_CHANGED`.
-pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -> Result<Vec<u8>> {
-	read_part_bounded(context, file, offset, CHUNK_BYTES as u32).await
+pub async fn read_part(
+	outside: &mut crate::OutsideTx,
+	context: &PodContext,
+	file: &ManifestFile,
+	offset: u64,
+) -> Result<Vec<u8>> {
+	read_part_bounded(outside, context, file, offset, CHUNK_BYTES as u32).await
 }
 
 /// As [`read_part`], with a smaller transfer budget for the caller.
 pub async fn read_part_bounded(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	file: &ManifestFile,
 	offset: u64,
@@ -331,8 +352,9 @@ pub async fn read_part_bounded(
 			.min(u64::from(limit)) as u32,
 	};
 	let chunk = in_pod!(
+		outside,
 		context,
-		context.runtime.file_read(&input),
+		context.runtime.file_read(outside, &input),
 		retried_read_error
 	)?;
 	let block = STANDARD.decode(chunk.data).map_err(|_| {
@@ -354,6 +376,7 @@ pub async fn read_part_bounded(
 /// A line search runs for one slice of `limits.search_seconds` and then
 /// answers with what it found and a `next_cursor`; it never refuses for time.
 pub async fn search(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	input: ScratchSearch,
 	limits: crate::ports::capabilities::files::Limits,
@@ -397,7 +420,7 @@ pub async fn search(
 			after: after.map(|position| position.path),
 			missing_ok: false,
 		};
-		let manifest = manifest_page(context, &request).await?;
+		let manifest = manifest_page(outside, context, &request).await?;
 		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
 		let found: Vec<_> = manifest
 			.files
@@ -445,8 +468,9 @@ pub async fn search(
 		seconds: limits.search_seconds,
 	};
 	let found = in_pod!(
+		outside,
 		context,
-		context.runtime.file_search(&request),
+		context.runtime.file_search(outside, &request),
 		retried_read_error
 	)?;
 	let (page, cut) = within_bytes(
@@ -565,6 +589,7 @@ fn glob_matcher(glob: &str) -> Result<regex::Regex> {
 
 /// Apply a claimed Scratch patch or look up the receipt of an earlier dispatch.
 pub async fn patch(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	run_id: &str,
 	patch: String,
@@ -589,13 +614,18 @@ pub async fn patch(
 		apply,
 		patch,
 	};
-	let result = in_pod!(context, context.runtime.file_patch(&request))?;
+	let result = in_pod!(
+		outside,
+		context,
+		context.runtime.file_patch(outside, &request)
+	)?;
 	Ok(json!({"changed": result.changed}))
 }
 
 /// Write bytes to a Scratch Space path in bounded chunks. The file appears
 /// whole, under its final name, only after the last chunk.
 pub async fn write(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	run_id: &str,
 	path: &str,
@@ -615,7 +645,11 @@ pub async fn write(
 			final_chunk: end == bytes.len(),
 			mode,
 		};
-		let written = in_pod!(context, context.runtime.file_write(&request))?;
+		let written = in_pod!(
+			outside,
+			context,
+			context.runtime.file_write(outside, &request)
+		)?;
 		if end == bytes.len() {
 			return Ok(written.size);
 		}
@@ -627,6 +661,7 @@ pub async fn write(
 /// memory at a time. The file appears whole, under its final name, only after
 /// the last chunk, and only when the reader gave exactly `size` bytes.
 pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
+	outside: &mut crate::OutsideTx,
 	context: &PodContext,
 	run_id: &str,
 	path: &str,
@@ -664,7 +699,11 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 			final_chunk,
 			mode,
 		};
-		let written = in_pod!(context, context.runtime.file_write(&request))?;
+		let written = in_pod!(
+			outside,
+			context,
+			context.runtime.file_write(outside, &request)
+		)?;
 		if final_chunk {
 			return Ok(written.size);
 		}
@@ -673,8 +712,8 @@ pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
 }
 
 /// Start the Pod for a tool that needs it at once.
-pub async fn started(context: &PodContext) -> Result<()> {
-	ensure(context).await.map_err(tool_error)
+pub async fn started(outside: &mut crate::OutsideTx, context: &PodContext) -> Result<()> {
+	ensure(outside, context).await.map_err(tool_error)
 }
 
 #[cfg(test)]

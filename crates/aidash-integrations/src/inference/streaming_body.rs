@@ -983,6 +983,7 @@ mod tests {
 		impl aidash_application::provider_access::ProviderAccess for StaticPlanAccess {
 			async fn resolve(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_context: &aidash_application::provider_access::Context,
 				_endpoint: &str,
 				_source: &aidash_application::provider_access::Source,
@@ -995,6 +996,7 @@ mod tests {
 			}
 			async fn check(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_context: &aidash_application::provider_access::Context,
 				_endpoint: &str,
 				_source: &aidash_application::provider_access::Source,
@@ -1003,6 +1005,7 @@ mod tests {
 			}
 			async fn plan_rejected(
 				&self,
+				_outside: &mut aidash_application::OutsideTx,
 				_context: &aidash_application::provider_access::Context,
 				_disposition: aidash_domain::plan_connections::Disposition,
 			) -> Result<bool> {
@@ -1042,13 +1045,21 @@ mod tests {
 			..Default::default()
 		};
 		// 1) Corrupted Scratch source sends 0 bytes upstream.
-		let err = aidash_application::ports::ModelProvider::infer(
-			&provider,
-			req,
-			&aidash_application::ports::NoProgress,
-		)
-		.await
-		.unwrap_err();
+		let err =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					aidash_application::ports::ModelProvider::infer(
+						&provider,
+						outside,
+						req,
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+				},
+			))
+			.await
+			.unwrap_err();
 		assert!(matches!(err, Error::Conflict(ref c) if c == "OBJECT_INTEGRITY"));
 		assert_eq!(hits.load(Ordering::SeqCst), 0);
 
@@ -1091,13 +1102,21 @@ mod tests {
 			content_parts: vec![ContentPart::Handle(Box::new(good_handle))],
 			..Default::default()
 		};
-		let resp = aidash_application::ports::ModelProvider::infer(
-			&retry_provider,
-			req,
-			&aidash_application::ports::NoProgress,
-		)
-		.await
-		.unwrap();
+		let resp =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					aidash_application::ports::ModelProvider::infer(
+						&retry_provider,
+						outside,
+						req,
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+				},
+			))
+			.await
+			.unwrap();
 		assert_eq!(resp.text, "ok");
 		assert_eq!(good_opener.rechecks.load(Ordering::SeqCst), 2);
 		assert_eq!(good_opener.opens.load(Ordering::SeqCst), 2);

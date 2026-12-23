@@ -1,5 +1,9 @@
 //! Catalog Approval Requests under the caller's Tenant transaction (ADR 0096).
-use crate::{Result, registry::EntityRef};
+use crate::{
+	Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	registry::EntityRef,
+};
 use aidash_domain::{
 	identity::catalog_request::{
 		CatalogApprovalRequest as Request, CatalogApprovalRequestState as State,
@@ -8,8 +12,8 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, IntoValue, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SelectStatement,
+	Alias, ColumnRef, Expr, ExprTrait, IntoIden, IntoValue, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr,
 };
 
 struct RequestRow {
@@ -66,21 +70,25 @@ fn domain(row: RequestRow) -> Result<Request> {
 	})
 }
 
-/// Serializes create for one Tenant so the unique open request cannot race.
+/// Serializes create for one Tenant so the unique open request cannot race. Its caller
+/// drafts from documents it has locked already, so a busy key refuses it (ADR 0256 §1.8).
 pub(crate) async fn lock(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 ) -> Result<()> {
-	let query = Query::select()
-		.expr(Expr::cust(
-			"pg_advisory_xact_lock(hashtextextended('catalog-approval-requests:' || $1, 0))",
-		))
-		.to_string(PostgresQueryBuilder);
-	crate::database::native::query(&query)
-		.bind(tenant)
-		.execute(&mut **tx)
-		.await?;
-	Ok(())
+	lock_order::queries::advisory_xact_late(
+		&mut **tx,
+		LockResource::AdvisoryCatalogRequest,
+		LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("catalog-approval-requests:{tenant}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
 }
 
 fn select_request() -> SelectStatement {
@@ -98,11 +106,16 @@ pub(crate) async fn by_id(
 	let query = select_request()
 		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let row: Option<RequestRow> = crate::database::native::query_as(&query)
-		.fetch_optional(&mut **tx)
-		.await?;
+		.to_owned();
+	let row: Option<RequestRow> = lock_order::queries::query_optional_as(
+		&mut **tx,
+		LockResource::CatalogApprovalRequests,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		None,
+		query,
+	)
+	.await?;
 	row.map(domain).transpose()
 }
 
@@ -120,11 +133,22 @@ pub(crate) async fn open_for(
 		.and_where(Expr::col(Alias::new("root_version")).eq(Expr::value(root.version.clone())))
 		.and_where(Expr::col(Alias::new("node")).eq(Expr::value(node.as_str().to_owned())))
 		.and_where(Expr::col(Alias::new("state")).eq(Expr::value(State::Open.as_str())))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let row: Option<RequestRow> = crate::database::native::query_as(&query)
-		.fetch_optional(&mut **tx)
-		.await?;
+		.to_owned();
+	let row: Option<RequestRow> = lock_order::queries::query_optional_as(
+		&mut **tx,
+		LockResource::CatalogApprovalRequests,
+		vec![LockKey::Text(format!(
+			"{}:{}:{}@{}",
+			node.as_str(),
+			requester,
+			root.id,
+			root.version
+		))],
+		LockMode::Update,
+		None,
+		query,
+	)
+	.await?;
 	row.map(domain).transpose()
 }
 
@@ -141,14 +165,26 @@ pub(crate) async fn open_by_root(
 		.and_where(Expr::col(Alias::new("root_version")).eq(Expr::value(root.version.clone())))
 		.and_where(Expr::col(Alias::new("state")).eq(Expr::value(State::Open.as_str())))
 		.order_by(Alias::new("created_at"), Order::Asc)
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	crate::database::native::query_as(&query)
-		.fetch_all(&mut **tx)
-		.await?
-		.into_iter()
-		.map(domain)
-		.collect()
+		.order_by(Alias::new("id"), Order::Asc)
+		.to_owned();
+	lock_order::queries::query_all_as::<RequestRow>(
+		&mut **tx,
+		LockResource::CatalogApprovalRequests,
+		vec![LockKey::Text(format!(
+			"{}:{}@{}",
+			node.as_str(),
+			root.id,
+			root.version
+		))],
+		LockMode::Update,
+		None,
+		query,
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(domain)
+	.collect()
 }
 
 pub(crate) async fn mine(

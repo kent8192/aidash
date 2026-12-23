@@ -6,9 +6,15 @@ fn permitting(origins: &[&str]) -> KeylessAccess {
 }
 
 async fn resolve(access: &KeylessAccess, endpoint: &str) -> Result<Access> {
-	access
-		.resolve(&Context::default(), endpoint, &Source::Keyless)
-		.await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			access
+				.resolve(outside, &Context::default(), endpoint, &Source::Keyless)
+				.await
+		},
+	))
+	.await
 }
 
 #[rstest]
@@ -46,15 +52,22 @@ async fn host_names_are_left_to_the_public_only_resolver() {
 #[tokio::test]
 async fn keyless_access_still_refuses_tenant_sources() {
 	assert!(matches!(
-		permitting(&["http://127.0.0.1:11434"])
-			.resolve(
-				&Context::default(),
-				"http://127.0.0.1:11434/v1",
-				&Source::Tenant {
-					provider: "openrouter".into()
-				},
-			)
-			.await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				permitting(&["http://127.0.0.1:11434"])
+					.resolve(
+						outside,
+						&Context::default(),
+						"http://127.0.0.1:11434/v1",
+						&Source::Tenant {
+							provider: "openrouter".into(),
+						},
+					)
+					.await
+			}
+		))
+		.await,
 		Err(Error::Invalid(_))
 	));
 }
@@ -89,35 +102,77 @@ async fn keyless_data_protection_distinguishes_tenant_endpoints_from_deployment_
 			},
 			..Default::default()
 		};
-		let rejected = KeylessAccess::default()
-			.resolve(&context, "https://model.example/v1", &Source::Keyless)
-			.await
-			.unwrap_err();
+		let rejected = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				KeylessAccess::default()
+					.resolve(
+						outside,
+						&context,
+						"https://model.example/v1",
+						&Source::Keyless,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap_err();
 		assert!(rejected.to_string().contains("forbids Keyless endpoints"));
 		let permitted = permitting(&["http://127.0.0.1:11434"]);
 		assert!(
-			permitted
-				.resolve(&context, "http://127.0.0.1:11434/v1", &Source::Keyless)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("forbids Keyless endpoints")
-		);
-		let deployment = permitted
-			.with_deployment_hosted(PermittedOrigins::parse(["http://127.0.0.1:11434"]).unwrap())
-			.resolve(&context, "http://127.0.0.1:11434/v1", &Source::Keyless)
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					permitted
+						.resolve(
+							outside,
+							&context,
+							"http://127.0.0.1:11434/v1",
+							&Source::Keyless,
+						)
+						.await
+				}
+			))
 			.await
-			.unwrap();
+			.unwrap_err()
+			.to_string()
+			.contains("forbids Keyless endpoints")
+		);
+		let deployment = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				permitted
+					.with_deployment_hosted(
+						PermittedOrigins::parse(["http://127.0.0.1:11434"]).unwrap(),
+					)
+					.resolve(
+						outside,
+						&context,
+						"http://127.0.0.1:11434/v1",
+						&Source::Keyless,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(deployment.keyless, Some(Destination::Permitted));
 	}
 	assert!(
-		KeylessAccess::default()
-			.resolve(
-				&Context::default(),
-				"https://model.example/v1",
-				&Source::Keyless
-			)
-			.await
-			.is_ok()
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				KeylessAccess::default()
+					.resolve(
+						outside,
+						&Context::default(),
+						"https://model.example/v1",
+						&Source::Keyless,
+					)
+					.await
+			}
+		))
+		.await
+		.is_ok()
 	);
 }

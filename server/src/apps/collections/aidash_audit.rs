@@ -89,6 +89,8 @@ pub(super) enum AppSource {
 	Node,
 	NodeAdminister,
 	Thread(Uuid),
+	/// A question or approval a Run waits on, by its own reading rule.
+	HumanRequest(Uuid),
 	Viewer(String),
 	Decision {
 		id: Uuid,

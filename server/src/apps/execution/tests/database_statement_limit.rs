@@ -137,13 +137,16 @@ async fn exhausted_pool_returns_a_retryable_refusal_until_release(
 async fn unanswered_statement_prevents_reuse_and_commit(#[future] database: DatabaseFixture) {
 	let database = database.await;
 	let pool = limited(&database.url);
-	let mut blocker = pool.driver().begin().await.unwrap();
+	let mut blocker = pool.begin(&SCOPE).await.unwrap();
 	let lock = 1127_i64;
-	sqlx::query("SELECT pg_advisory_xact_lock($1)")
-		.bind(lock)
-		.execute(&mut *blocker)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *blocker,
+		aidash_server::database::lock_order::LockResource::AdvisoryMigration,
+		aidash_server::database::lock_order::LockKey::Int(lock),
+		vec![reinhardt::query::Expr::value(lock).into()],
+	)
+	.await
+	.unwrap();
 	let mut tx = pool.begin(&SCOPE).await.unwrap();
 	// Keep the statement pending at PostgreSQL while advancing the client clock.
 	tx.execute("SET LOCAL statement_timeout = 0", vec![])
@@ -151,7 +154,12 @@ async fn unanswered_statement_prevents_reuse_and_commit(#[future] database: Data
 		.unwrap();
 	tokio::time::pause();
 	let unanswered = {
-		let mut waiting = tx.execute("SELECT pg_advisory_xact_lock($1)", vec![lock.into()]);
+		let mut waiting = Box::pin(aidash_server::database::lock_order::advisory_xact(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::AdvisoryMigration,
+			aidash_server::database::lock_order::LockKey::Int(lock),
+			vec![reinhardt::query::Expr::value(lock).into()],
+		));
 		assert!(futures_util::poll!(&mut waiting).is_pending());
 		tokio::time::advance(std::time::Duration::from_secs(31)).await;
 		waiting.await.unwrap_err()

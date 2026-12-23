@@ -60,14 +60,17 @@ impl OpenRouterProvider {
 
 /// Evaluate current catalog evidence and the Tenant requirement for either wire API.
 pub(crate) async fn verified_routes(
+	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
 	config: &ModelConfig,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	request: &ModelRequest,
 ) -> Result<Vec<String>> {
-	let mut media_routes = verified_media_routes(clients, config, access, context, request).await?;
+	let mut media_routes =
+		verified_media_routes(outside, clients, config, access, context, request).await?;
 	let routes = crate::data_protection::zdr_routes(
+		outside,
 		access,
 		context,
 		clients,
@@ -199,6 +202,7 @@ fn evidence_candidates(
 }
 
 async fn verified_media_routes(
+	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
 	config: &ModelConfig,
 	access: &dyn ProviderAccess,
@@ -224,9 +228,13 @@ async fn verified_media_routes(
 	}
 	// Reject expired evidence before spending a catalog round trip.
 	evidence_candidates(config, &formats, chrono::Utc::now())?;
+	let protection =
+		crate::data_protection::context(outside, access, &discovery_context(context, config))
+			.await?;
 	let access = access
 		.resolve(
-			&crate::data_protection::context(access, &discovery_context(context, config)).await?,
+			outside,
+			&protection,
 			&config.endpoint,
 			&Source::configured(&config.provider_credential, &None),
 		)
@@ -261,33 +269,36 @@ async fn verified_media_routes(
 		endpoints = endpoints.bearer_auth(access.bearer.expose_secret());
 		zdr = zdr.map(|request| request.bearer_auth(access.bearer.expose_secret()));
 	}
-	let (endpoints, zdr) = tokio::try_join!(endpoints.send(), async {
-		match zdr {
-			Some(request) => request.send().await.map(Some),
-			None => Ok(None),
-		}
-	})
-	.map_err(crate::keyless::send_error)?;
-	if !endpoints.status().is_success() {
-		return Err(crate::response::provider_rejection(
-			endpoints,
-			config.provider_credential.is_some(),
-		)
-		.await);
-	}
-	let zdr = if let Some(response) = zdr {
-		if !response.status().is_success() {
-			return Err(crate::response::provider_rejection(
-				response,
-				config.provider_credential.is_some(),
-			)
-			.await);
-		}
-		Some(crate::response::json::<Value>(response, 8 * 1024 * 1024).await?)
-	} else {
-		None
-	};
-	let endpoints = crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await?;
+	let (endpoints, zdr) = outside
+		.exclusive(async || {
+			let endpoints = endpoints.send().await.map_err(crate::keyless::send_error)?;
+			let zdr = match zdr {
+				Some(request) => Some(request.send().await.map_err(crate::keyless::send_error)?),
+				None => None,
+			};
+			if !endpoints.status().is_success() {
+				return Err(crate::response::provider_rejection(
+					endpoints,
+					config.provider_credential.is_some(),
+				)
+				.await);
+			}
+			let zdr = if let Some(response) = zdr {
+				if !response.status().is_success() {
+					return Err(crate::response::provider_rejection(
+						response,
+						config.provider_credential.is_some(),
+					)
+					.await);
+				}
+				Some(crate::response::json::<Value>(response, 8 * 1024 * 1024).await?)
+			} else {
+				None
+			};
+			let endpoints = crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await?;
+			Ok::<_, Error>((endpoints, zdr))
+		})
+		.await?;
 	let modalities = endpoints
 		.pointer("/data/architecture/input_modalities")
 		.and_then(Value::as_array)
@@ -552,242 +563,268 @@ pub fn salted_provider_with_media(
 impl ModelProvider for OpenRouterProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
 		let deadline = self.config.request_timeout()?;
 		let streaming = self.config.streaming();
 		let stall = self.config.stream_stall_timeout()?;
-		tokio::time::timeout(deadline, async {
-			request.validate()?;
+		outside
+			.deadline(deadline)
+			.run(async {
+				request.validate()?;
 
-			// Unsupported routes never receive `cache_control` (ADR 0019).
-			if request.cache_breakpoints && !self.config.accepts_cache_breakpoints() {
-				return Err(Error::Invalid(format!(
-					"model {} does not accept cache breakpoints",
-					self.config.model_id
-				)));
-			}
-
-			// Derive the salt before any provider traffic: a node without the
-			// requested key version sends nothing rather than an unsalted request.
-			let salt = request
-				.cache_scope
-				.as_ref()
-				.map(|scope| {
-					self.cache_salt
-						.as_ref()
-						.ok_or_else(|| {
-							Error::Invalid(format!(
-								"Cache Salt Key v{} is not configured on this node",
-								scope.key_version
-							))
-						})?
-						.line(scope)
-				})
-				.transpose()?;
-			let session = routing_session(self.cache_salt.as_ref(), &request)?;
-			for modality in request.content_parts.iter().filter_map(|part| match part {
-				ContentPart::Handle(handle) if handle.is_image() => Some("image"),
-				ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
-				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
-				ContentPart::Audio { .. } => Some("audio"),
-				_ => None,
-			}) {
-				if !self
-					.config
-					.modalities
-					.iter()
-					.any(|available| available == modality)
-				{
+				// Unsupported routes never receive `cache_control` (ADR 0019).
+				if request.cache_breakpoints && !self.config.accepts_cache_breakpoints() {
 					return Err(Error::Invalid(format!(
-						"model {} does not support {modality} input",
+						"model {} does not accept cache breakpoints",
 						self.config.model_id
 					)));
 				}
-			}
-			let context = crate::data_protection::context(
-				self.access.as_ref(),
-				&self.call_context(
-					Operation::Chat,
-					request.max_output_tokens,
-					request.cache_breakpoints,
-					request.provider_tools.clone(),
-				),
-			)
-			.await?;
-			aidash_application::provider_tools::admit_request(
-				&self.config,
-				&context,
-				&request.provider_tools,
-			)?;
-			let media_routes = verified_routes(
-				&self.clients,
-				&self.config,
-				self.access.as_ref(),
-				&context,
-				&request,
-			)
-			.await?;
-			let preferences = self.config.is_openrouter().then(|| {
-				provider_preferences(
-					&self.config,
-					media_routes,
-					context.data_protection.requirement(),
-				)
-			});
-			let controls_envelope =
-				chat_controls_envelope(&self.config, &request, preferences.as_ref(), streaming);
-			validate_provider_tools(&controls_envelope, &request)?;
-			let replayed = closing_replay_opt(
-				&self.config,
-				aidash_domain::model::WireApi::Chat,
-				&controls_envelope,
-				session.clone(),
-				progress,
-			)?;
-			let (wire_body, session, parts_for_stream) = match replayed {
-				Some((body, replay_session)) => {
-					let wire_body =
-						aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
-					cache::observe_wire_body(
-						&wire_body,
-						&[],
-						&request,
-						&self.config.provider,
-						replay_session.as_deref(),
-						self.cache_salt.as_ref(),
-						progress,
-					)?;
-					(wire_body, replay_session, Vec::new())
-				}
-				None => {
-					let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
-						&request,
-						&aidash_domain::provider::wire::ChatWireControls {
-							model: &self.config.model_id,
-							salt: salt.as_deref(),
-							is_openrouter: self.config.is_openrouter(),
-							reasoning_effort: self.config.reasoning_effort,
-							provider_preferences: preferences.as_ref(),
-							session_id: session.as_deref(),
-							explicit_cache_only: self.config.explicit_cache_only(),
-							streaming,
-						},
-					)?;
-					cache::observe_wire_body(
-						&wire_body,
-						&request.content_parts,
-						&request,
-						&self.config.provider,
-						session.as_deref(),
-						self.cache_salt.as_ref(),
-						progress,
-					)?;
-					(wire_body, session, request.content_parts)
-				}
-			};
-			let content_length = wire_body.content_length(&parts_for_stream)?;
-			let prepared_media = streaming_body::prepare_media(
-				&wire_body,
-				&parts_for_stream,
-				self.media_opener.as_deref(),
-			)
-			.await?;
-			let capture_sink = if wire_body.is_text_only()
-				&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
-			{
-				progress.begin_request_capture(
-					aidash_domain::model::WireApi::Chat,
-					&self.config.provider,
-					session.as_deref(),
-					content_length,
-				)
-			} else {
-				None
-			};
-			let access = self
-				.access
-				.resolve(
-					&context,
-					&self.config.endpoint,
-					&Source::configured(&self.config.provider_credential, &None),
-				)
-				.await?;
-			// Drop request-side buffers before constructing and awaiting the response stream.
-			let (body, upload_progress) = streaming_body::build_streaming_body(
-				wire_body,
-				content_length,
-				prepared_media,
-				capture_sink,
-				stall,
-			);
-			drop(parts_for_stream);
-			drop(controls_envelope);
-			drop(preferences);
-			let mut call = self
-				.clients
-				.select(&access)?
-				.post(format!(
-					"{}/chat/completions",
-					access.endpoint.trim_end_matches('/')
-				))
-				// Override only inference, including response-body reads. Other HTTP
-				// traffic retains the shared client's timeout and connection policy.
-				.timeout(deadline);
-			if !access.bearer.expose_secret().is_empty() {
-				call = call.bearer_auth(access.bearer.expose_secret());
-			}
-			let call = streaming_body::apply_streaming_body(call, content_length, body);
-			let started = std::time::Instant::now();
-			let response =
-				streaming_body::send_with_timeouts(call, upload_progress, streaming, stall, stall)
-					.await?;
-			metrics::histogram!("aidash_model_response_headers_seconds")
-				.record(started.elapsed().as_secs_f64());
-			if !response.status().is_success() {
-				return Err(model_rejection_for_exposure(
-					response,
-					&self.config,
-					request.in_history_exposure,
-				)
-				.await);
-			}
-			let result = if streaming {
-				read_stream(response, progress, stall).await
-			} else {
-				parse_openai(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
-			};
-			// Unknown usage is absent, never a zero sample; a truncated or
-			// refused completion is still billed.
-			if let Some(usage) = billed_usage(&result) {
-				for (direction, tokens) in [
-					("input", usage.reported.input_tokens),
-					("output", usage.reported.output_tokens),
-					("input_cached_read", usage.reported.cache_read_tokens),
-					("input_cached_write", usage.reported.cache_write_tokens),
-				] {
-					if let Some(tokens) = tokens {
-						metrics::counter!(
-							"aidash_model_tokens_total",
-							"direction" => direction,
-							"family" => self.config.metric_family()
-						)
-						.increment(tokens);
+
+				// Derive the salt before any provider traffic: a node without the
+				// requested key version sends nothing rather than an unsalted request.
+				let salt = request
+					.cache_scope
+					.as_ref()
+					.map(|scope| {
+						self.cache_salt
+							.as_ref()
+							.ok_or_else(|| {
+								Error::Invalid(format!(
+									"Cache Salt Key v{} is not configured on this node",
+									scope.key_version
+								))
+							})?
+							.line(scope)
+					})
+					.transpose()?;
+				let session = routing_session(self.cache_salt.as_ref(), &request)?;
+				for modality in request.content_parts.iter().filter_map(|part| match part {
+					ContentPart::Handle(handle) if handle.is_image() => Some("image"),
+					ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
+					ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
+					ContentPart::Audio { .. } => Some("audio"),
+					_ => None,
+				}) {
+					if !self
+						.config
+						.modalities
+						.iter()
+						.any(|available| available == modality)
+					{
+						return Err(Error::Invalid(format!(
+							"model {} does not support {modality} input",
+							self.config.model_id
+						)));
 					}
 				}
-			}
-			result
-		})
-		.await
-		.map_err(|_| {
-			Error::upstream(
-				Service::ModelProvider,
-				"call model provider",
-				"model inference timed out",
-			)
-		})?
-		.map_err(|error| name_input_too_large(error, &self.config))
+				let mut context = crate::data_protection::context(
+					outside,
+					self.access.as_ref(),
+					&self.call_context(
+						Operation::Chat,
+						request.max_output_tokens,
+						request.cache_breakpoints,
+						request.provider_tools.clone(),
+					),
+				)
+				.await?;
+				aidash_application::provider_tools::admit_request(
+					&self.config,
+					&context,
+					&request.provider_tools,
+				)?;
+				let media_routes = verified_routes(
+					outside,
+					&self.clients,
+					&self.config,
+					self.access.as_ref(),
+					&context,
+					&request,
+				)
+				.await?;
+				let preferences = self.config.is_openrouter().then(|| {
+					provider_preferences(
+						&self.config,
+						media_routes,
+						context.data_protection.requirement(),
+					)
+				});
+				let controls_envelope =
+					chat_controls_envelope(&self.config, &request, preferences.as_ref(), streaming);
+				validate_provider_tools(&controls_envelope, &request)?;
+				let replayed = closing_replay_opt(
+					&self.config,
+					aidash_domain::model::WireApi::Chat,
+					&controls_envelope,
+					session.clone(),
+					progress,
+				)?;
+				let (wire_body, session, parts_for_stream) = match replayed {
+					Some((body, replay_session)) => {
+						// A captured prefix keeps the markers it was sent with, so
+						// this call needs the authority to send them again. It is only
+						// replayed when this model accepts them.
+						context
+							.inference
+							.as_mut()
+							.expect("inference context")
+							.cache_breakpoints |= aidash_domain::provider::has_breakpoints(&body);
+						let wire_body =
+							aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
+						cache::observe_wire_body(
+							&wire_body,
+							&[],
+							&request,
+							&self.config.provider,
+							replay_session.as_deref(),
+							self.cache_salt.as_ref(),
+							progress,
+						)?;
+						(wire_body, replay_session, Vec::new())
+					}
+					None => {
+						let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
+							&request,
+							&aidash_domain::provider::wire::ChatWireControls {
+								model: &self.config.model_id,
+								salt: salt.as_deref(),
+								is_openrouter: self.config.is_openrouter(),
+								reasoning_effort: self.config.reasoning_effort,
+								provider_preferences: preferences.as_ref(),
+								session_id: session.as_deref(),
+								explicit_cache_only: self.config.explicit_cache_only(),
+								streaming,
+							},
+						)?;
+						cache::observe_wire_body(
+							&wire_body,
+							&request.content_parts,
+							&request,
+							&self.config.provider,
+							session.as_deref(),
+							self.cache_salt.as_ref(),
+							progress,
+						)?;
+						(wire_body, session, request.content_parts)
+					}
+				};
+				let content_length = wire_body.content_length(&parts_for_stream)?;
+				let prepared_media = streaming_body::prepare_media(
+					&wire_body,
+					&parts_for_stream,
+					self.media_opener.as_deref(),
+				)
+				.await?;
+				let capture_sink = if wire_body.is_text_only()
+					&& content_length
+						<= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+				{
+					progress.begin_request_capture(
+						aidash_domain::model::WireApi::Chat,
+						&self.config.provider,
+						session.as_deref(),
+						content_length,
+					)
+				} else {
+					None
+				};
+				let access = self
+					.access
+					.resolve(
+						outside,
+						&context,
+						&self.config.endpoint,
+						&Source::configured(&self.config.provider_credential, &None),
+					)
+					.await?;
+				// Drop request-side buffers before constructing and awaiting the response stream.
+				let (body, upload_progress) = streaming_body::build_streaming_body(
+					wire_body,
+					content_length,
+					prepared_media,
+					capture_sink,
+					stall,
+				);
+				drop(parts_for_stream);
+				drop(controls_envelope);
+				drop(preferences);
+				let mut call = self
+			.clients
+			.select(&access)?
+			.post(format!(
+				"{}/chat/completions",
+				access.endpoint.trim_end_matches('/')
+			))
+			// Override only inference, including response-body reads. Other HTTP
+			// traffic retains the shared client's timeout and connection policy.
+			.timeout(deadline);
+				if !access.bearer.expose_secret().is_empty() {
+					call = call.bearer_auth(access.bearer.expose_secret());
+				}
+				let call = streaming_body::apply_streaming_body(call, content_length, body);
+				let started = std::time::Instant::now();
+				let result = outside
+					.exclusive(async || {
+						let response = streaming_body::send_with_timeouts(
+							call,
+							upload_progress,
+							streaming,
+							stall,
+							stall,
+						)
+						.await?;
+						metrics::histogram!("aidash_model_response_headers_seconds")
+							.record(started.elapsed().as_secs_f64());
+						if !response.status().is_success() {
+							return Err(model_rejection_for_exposure(
+								response,
+								&self.config,
+								request.in_history_exposure,
+							)
+							.await);
+						}
+						if streaming {
+							read_stream(response, progress, stall).await
+						} else {
+							parse_openai(
+								&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?,
+							)
+						}
+					})
+					.await;
+				// Unknown usage is absent, never a zero sample; a truncated or
+				// refused completion is still billed.
+				if let Some(usage) = billed_usage(&result) {
+					for (direction, tokens) in [
+						("input", usage.reported.input_tokens),
+						("output", usage.reported.output_tokens),
+						("input_cached_read", usage.reported.cache_read_tokens),
+						("input_cached_write", usage.reported.cache_write_tokens),
+					] {
+						if let Some(tokens) = tokens {
+							metrics::counter!(
+								"aidash_model_tokens_total",
+								"direction" => direction,
+								"family" => self.config.metric_family()
+							)
+							.increment(tokens);
+						}
+					}
+				}
+				result
+			})
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"model inference timed out",
+				)
+			})?
+			.map_err(|error| name_input_too_large(error, &self.config))
 	}
 }
 
@@ -883,6 +920,28 @@ fn chat_controls_envelope(
 	body
 }
 
+/// Whether a stored request caches exactly as `config` declares. The Run's model
+/// and the extraction model may share a slug and still declare different Cache
+/// Modes, and only the extraction model's own mode may cause a cache write
+/// (ADR 0019, ADR 0115).
+fn caches_as_declared(
+	config: &ModelConfig,
+	wire: aidash_domain::model::WireApi,
+	stored: &Value,
+) -> bool {
+	let marked = match wire {
+		aidash_domain::model::WireApi::Chat => aidash_domain::provider::has_breakpoints(stored),
+		aidash_domain::model::WireApi::Responses => {
+			aidash_domain::provider::responses::has_breakpoints(stored)
+		}
+	};
+	let options = config
+		.explicit_cache_only()
+		.then(|| json!({"mode": "explicit"}));
+	(!marked || config.accepts_cache_breakpoints())
+		&& stored.get("prompt_cache_options") == options.as_ref()
+}
+
 /// Returns `Some((body, session))` only when Closing Extraction reuses a stored
 /// prefix or rebuilds from the Journal; returns `None` for ordinary streaming sends.
 fn closing_replay_opt(
@@ -921,7 +980,11 @@ fn closing_replay_opt(
 	let same_limit = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
 		.into_iter()
 		.all(|key| replay.body.get(key) == fallback.get(key));
-	if !same_requirements || !local_tools || !same_limit {
+	if !same_requirements
+		|| !local_tools
+		|| !same_limit
+		|| !caches_as_declared(config, wire, &replay.body)
+	{
 		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
 			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
 			None => Ok(None),
@@ -992,9 +1055,17 @@ pub fn rebuilt_closing_body(
 			None,
 			aidash_domain::data_protection::Requirement::None,
 		),
-		aidash_domain::provider::InputFormat::Responses => {
+		aidash_domain::provider::InputFormat::Responses if config.uses_plan_connection() => {
 			responses::request_body(config, request, None, None)?
 		}
+		aidash_domain::provider::InputFormat::Responses => responses::openrouter_request_body(
+			config,
+			request,
+			None,
+			None,
+			vec![],
+			aidash_domain::data_protection::Requirement::None,
+		)?,
 	};
 	let (field, appended) = if body["messages"].is_array() {
 		("messages", json!({"role":"user","content":instruction}))

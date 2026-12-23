@@ -15,10 +15,7 @@ use aidash_domain::semantic::{
 	retrieval::Search,
 };
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, ColumnRef, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SimpleExpr,
-};
+use reinhardt::query::{Alias, ColumnRef, Expr, Query, QueryStatementBuilder as _, SimpleExpr};
 use uuid::Uuid;
 
 pub(crate) struct Retrieval<'a, 'scope> {
@@ -124,24 +121,23 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 	async fn configured(&mut self, thread: Uuid) -> Result<Option<Index>> {
 		let lease = &mut *self.entries.lease;
 		let result: NativeResult<Option<native::Index>> = async {
-			let configured: Option<native::Index> = {
-				let query_bind_1 = thread;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("semantic_indexes"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
-				.await?
-			};
-
-			Ok(configured)
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+				.from(Alias::new("semantic_indexes"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ?)".to_owned(),
+					vec![Expr::value(thread).into()],
+				));
+			crate::database::lock_order::queries::query_optional_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticIndexes,
+				vec![crate::database::lock_order::LockKey::Uuid(thread)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await
 		}
 		.await;
 		result
@@ -151,32 +147,32 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 	async fn candidates(&mut self, thread: Uuid) -> Result<Vec<Entry>> {
 		let lease = &mut *self.entries.lease;
 		let result: NativeResult<Vec<native::Entry>> = async {
-			let rows: Vec<native::Entry> = {
-				let query_bind_1 = thread;
-				crate::database::native::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("semantic_entries"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ? AND NOT deleted AND source->>'kind' <> 'working_image' AND (source->>'kind' <> 'attachment_image' OR state = 'READY'))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.order_by_expr(
-							reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(
-								reinhardt::query::Alias::new("id"),
-							)),
-							reinhardt::query::Order::Asc,
-						)
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_all(&mut **lease.tx())
-				.await?
-			};
-
-			Ok(rows)
+			let mut query = reinhardt::query::Query::select();
+			query
+				.expr(reinhardt::query::SimpleExpr::from(
+					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
+				))
+				.from(reinhardt::query::Alias::new("semantic_entries"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ? AND NOT deleted AND source->>'kind' <> 'working_image' AND (source->>'kind' <> 'attachment_image' OR state = 'READY'))".to_owned(),
+					vec![Expr::value(thread).into()],
+				))
+				.order_by_expr(
+					reinhardt::query::SimpleExpr::from(reinhardt::query::Expr::col(
+						reinhardt::query::Alias::new("id"),
+					)),
+					reinhardt::query::Order::Asc,
+				);
+			crate::database::lock_order::queries::query_all_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				Some("id"),
+			)
+			.await
 		}
 		.await;
 		result
@@ -225,16 +221,6 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		)
 		.await?;
 		Ok(Box::new(call))
-	}
-	async fn leave(&mut self) -> Result<()> {
-		self.entries.lease.leave().await.map_err(Into::into)
-	}
-	async fn reenter(&mut self) -> Result<()> {
-		self.entries
-			.lease
-			.rejoin(&self.store)
-			.await
-			.map_err(Into::into)
 	}
 }
 impl From<&native::Search> for Search {

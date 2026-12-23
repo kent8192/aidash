@@ -1,5 +1,4 @@
 use super::*;
-use aidash_runner_protocol::task::{CheckpointObservation, LayerChunk, LayerManifest};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use sha2::{Digest, Sha256};
 use std::{
@@ -262,97 +261,6 @@ fn prune(volume: &Path, receipt: Value) -> Result<()> {
 	}
 	Ok(())
 }
-fn manifest(file: &Path, start: u64) -> Result<Value> {
-	let mut f = regular(file)?;
-	ensure!(start <= f.metadata()?.len(), "invalid offset");
-	f.seek(SeekFrom::Start(start))?;
-	let mut entries = vec![];
-	let mut next = None;
-	for entry in tar::Archive::new(f).entries()? {
-		let mut e = entry?;
-		let path = e.path()?.into_owned();
-		if path == Path::new(".") {
-			continue;
-		}
-		let name = path.strip_prefix(".").unwrap_or(&path);
-		safe(name)?;
-		let mut attrs = HashMap::new();
-		if let Some(ext) = e.pax_extensions()? {
-			for item in ext {
-				let item = item?;
-				attrs.insert(item.key()?.to_string(), item.value()?.to_string());
-			}
-		}
-		let h = e.header();
-		let t = h.entry_type();
-		let link = e.link_name()?.map(|v| v.to_string_lossy().into_owned());
-		let mut row = json!({"path":name});
-		row["kind"] = json!(if t.is_file()
-			|| t.is_hard_link() && attrs.contains_key("AIDASH.file_offset")
-		{
-			let (pos, size) = if t.is_file() {
-				(start + e.raw_file_position(), e.size())
-			} else {
-				let pos = attrs["AIDASH.file_offset"].parse::<u64>()?;
-				let size = attrs
-					.get("AIDASH.file_size")
-					.context("missing size")?
-					.parse::<u64>()?;
-				ensure!(
-					pos.checked_add(size)
-						.is_some_and(|v| v <= start + e.raw_header_position()),
-					"invalid hardlink"
-				);
-				(pos, size)
-			};
-			row["offset"] = json!(pos);
-			row["size"] = json!(size);
-			"file"
-		} else if t.is_character_special()
-			&& h.device_major()? == Some(0)
-			&& h.device_minor()? == Some(0)
-		{
-			"deleted"
-		} else if t.is_dir() {
-			if ["user", "trusted"].iter().any(|k| {
-				attrs
-					.get(&format!("AIDASH.xattr.{k}.overlay.opaque"))
-					.is_some_and(|v| v == "eQ==")
-			}) {
-				"opaque"
-			} else {
-				"directory"
-			}
-		} else {
-			"unsupported"
-		});
-		let xattrs: BTreeMap<_, _> = attrs
-			.iter()
-			.filter_map(|(k, v)| {
-				k.strip_prefix("AIDASH.xattr.")
-					.filter(|n| n.starts_with("user.") && !n.starts_with("user.overlay."))
-					.map(|n| (n, v))
-			})
-			.collect();
-		row["metadata"] = json!({
-		"mode": h.mode()? & 0o7777,
-		"uid": h.uid()?,
-		"gid": h.gid()?,
-		"mtime": match attrs.get("mtime"){Some(n)=>json!(n.parse::<f64>()?),None=>json!(h.mtime()?)},
-		"ctime_ns": attrs.get("AIDASH.ctime_ns").map(|n|n.parse::<i64>()).transpose()?.filter(|n|*n!=0),
-		"fifo": t.is_fifo(),
-		"xattrs": xattrs,
-		"symlink": link.as_ref().filter(|_|t.is_symlink()),
-		"hardlink": link.as_ref().filter(|_|t.is_hard_link()).map(|s|s.strip_prefix("./").unwrap_or(s))
-		});
-		entries.push(row);
-		if entries.len() == 512 {
-			next = Some(start + e.raw_file_position() + e.size().div_ceil(512) * 512);
-			break;
-		}
-	}
-	Ok(json!({"entries":entries,"next":next}))
-}
 pub fn safe(p: &Path) -> Result<()> {
 	ensure!(
 		p.to_str()
@@ -365,53 +273,11 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let live = Path::new("/scratch-system");
 	let offline = Path::new("/task-layer");
 	match args {
-		["create", volume, file] => {
-			let dest = Path::new(file);
-			let parent = dest.parent().context("missing destination")?;
-			directory(parent)?;
-			let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-			archive(Path::new(volume), &mut tmp, false)?;
-			tmp.as_file().sync_all()?;
-			let result = CheckpointObservation {
-				local: true,
-				digest: Some(digest(tmp.path())?),
-				bytes: Some(tmp.as_file().metadata()?.len()),
-				versions: None,
-			};
-			tmp.persist(dest)?;
-			File::open(parent)?.sync_all()?;
-			println!("{}", json!(result))
-		}
 		[] => archive(live, io::stdout().lock(), false)?,
 		["wait", seconds] => sleep(Duration::from_secs(seconds.parse()?)),
 		["archive", volume] => archive(Path::new(volume), io::stdout().lock(), false)?,
-		["manifest", file, offset] => println!(
-			"{}",
-			json!(serde_json::from_value::<LayerManifest>(manifest(
-				Path::new(file),
-				offset.parse()?
-			)?)?)
-		),
 		["restore", volume, file] => restore(Path::new(volume), Path::new(file))?,
 		["prune", volume] => prune(Path::new(volume), serde_json::from_reader(io::stdin())?)?,
-		["read", file, offset, size] => {
-			let mut f = regular(Path::new(file))?;
-			let offset = offset.parse()?;
-			let size = size.parse()?;
-			ensure!(
-				offset <= f.metadata()?.len() && (1..=1 << 20).contains(&size),
-				"invalid archive range"
-			);
-			f.seek(SeekFrom::Start(offset))?;
-			let mut data = vec![];
-			f.take(size).read_to_end(&mut data)?;
-			println!(
-				"{}",
-				json!(LayerChunk {
-					data: B64.encode(data)
-				})
-			);
-		}
 		[
 			action @ ("prune-layer" | "read-layer" | "usage-layer"),
 			binding,
@@ -612,6 +478,40 @@ pub fn publish_tree(stage: tempfile::TempDir, volume: &Path, name: &str) -> Resu
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_volume_without_upper_is_empty_only_before_its_first_start() {
+		let temp = tempfile::tempdir().unwrap();
+		let volume = temp.path().canonicalize().unwrap();
+		fs::write(volume.join(".space-reserve"), "").unwrap();
+		for name in [
+			"lost+found",
+			"operations",
+			"operation-output",
+			"image-root",
+			"scratch",
+		] {
+			fs::create_dir(volume.join(name)).unwrap();
+		}
+		let mut snapshot = Vec::new();
+		archive(&volume, &mut snapshot, true).unwrap();
+		assert!(
+			tar::Archive::new(&snapshot[..])
+				.entries()
+				.unwrap()
+				.next()
+				.is_none()
+		);
+		prune(&volume, json!({})).unwrap();
+		// A live layer, a completion with files or data on the volume needs `upper`.
+		assert!(archive(&volume, io::sink(), false).is_err());
+		assert!(prune(&volume, json!({"shared/file":"digest"})).is_err());
+		let data = volume.join("scratch/data");
+		fs::write(&data, "keep").unwrap();
+		assert!(archive(&volume, io::sink(), true).is_err());
+		assert!(prune(&volume, json!({})).is_err());
+		assert_eq!(fs::read_to_string(data).unwrap(), "keep");
+	}
 
 	#[test]
 	fn pax_mtime_preserves_signed_pre_epoch_fractions() {

@@ -580,7 +580,12 @@ mod exact_routes {
 			},
 			..Default::default()
 		};
-		let result = provider.infer(request, &NoProgress).await;
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, request, &NoProgress).await,
+			))
+			.await;
 		assert_eq!(result.is_ok(), accepted, "{result:?}");
 		assert_eq!(sent.load(Ordering::SeqCst), usize::from(accepted));
 		if accepted {
@@ -663,15 +668,23 @@ mod exact_routes {
 			},
 			..Default::default()
 		};
-		let routes = verified_routes(
-			&test_clients(),
-			&config,
-			&permitting(&endpoint),
-			&context,
-			&request,
-		)
-		.await
-		.unwrap();
+		let routes =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					verified_routes(
+						outside,
+						&test_clients(),
+						&config,
+						&permitting(&endpoint),
+						&context,
+						&request,
+					)
+					.await
+				},
+			))
+			.await
+			.unwrap();
 		assert_eq!(routes, vec!["fixture/us"]);
 	}
 
@@ -772,15 +785,23 @@ mod exact_routes {
 			},
 			..Default::default()
 		};
-		let error = verified_media_routes(
-			&provider.clients,
-			&provider.config,
-			provider.access.as_ref(),
-			&provider.context,
-			&request,
-		)
-		.await
-		.unwrap_err();
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					verified_media_routes(
+						outside,
+						&provider.clients,
+						&provider.config,
+						provider.access.as_ref(),
+						&provider.context,
+						&request,
+					)
+					.await
+				},
+			))
+			.await
+			.unwrap_err();
 		(error, calls.load(Ordering::SeqCst))
 	}
 
@@ -934,15 +955,23 @@ mod exact_routes {
 			max_output_tokens: Some(64),
 			..Default::default()
 		};
-		let error = verified_media_routes(
-			&provider.clients,
-			&provider.config,
-			provider.access.as_ref(),
-			&provider.context,
-			&request,
-		)
-		.await
-		.unwrap_err();
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					verified_media_routes(
+						outside,
+						&provider.clients,
+						&provider.config,
+						provider.access.as_ref(),
+						&provider.context,
+						&request,
+					)
+					.await
+				},
+			))
+			.await
+			.unwrap_err();
 		assert!(matches!(error, Error::ProviderRouteUnavailable { .. }));
 		assert!(
 			error.to_string().contains("approval evidence has expired"),
@@ -1320,11 +1349,21 @@ mod cache_salt {
 		let mut upstream = Upstream::start().await;
 		let request = standalone();
 		for keys in [Some(keys()), None] {
-			upstream
-				.provider(keys)
-				.infer(request.clone(), &aidash_application::ports::NoProgress)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					upstream
+						.provider(keys)
+						.infer(
+							outside,
+							request.clone(),
+							&aidash_application::ports::NoProgress,
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		let bodies = upstream.bodies();
 		assert_eq!(bodies.len(), 2);
@@ -1339,11 +1378,21 @@ mod cache_salt {
 	async fn native_requests_start_system_with_the_tenant_salt() {
 		let mut upstream = Upstream::start().await;
 		let request = native(scope("tenant-a", 1));
-		upstream
-			.provider(Some(keys()))
-			.infer(request.clone(), &aidash_application::ports::NoProgress)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				upstream
+					.provider(Some(keys()))
+					.infer(
+						outside,
+						request.clone(),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		let bodies = upstream.bodies();
 		let body = &bodies[0];
 		// The ADR 0016 derivation: HMAC-SHA256(key secret, Tenant id), 128 bits.
@@ -1382,10 +1431,20 @@ mod cache_salt {
 			scope("tenant-a", 2),
 			scope("tenant-a", 1),
 		] {
-			provider
-				.infer(native(scope), &aidash_application::ports::NoProgress)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(
+							outside,
+							native(scope),
+							&aidash_application::ports::NoProgress,
+						)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		let bodies = upstream.bodies();
 		let lines: Vec<&str> = bodies.iter().map(first_line).collect();
@@ -1408,12 +1467,20 @@ mod cache_salt {
 		#[case] version: u32,
 	) {
 		let mut upstream = Upstream::start().await;
-		let error = upstream
-			.provider(keys)
-			.infer(
-				native(scope("tenant-a", version)),
-				&aidash_application::ports::NoProgress,
-			)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					upstream
+						.provider(keys)
+						.infer(
+							outside,
+							native(scope("tenant-a", version)),
+							&aidash_application::ports::NoProgress,
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(matches!(error, Error::Invalid(_)), "{error:?}");
@@ -1434,17 +1501,34 @@ mod cache_salt {
 		};
 		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
 		// Act
-		provider
-			.infer(marked.clone(), &aidash_application::ports::NoProgress)
-			.await
-			.unwrap();
-		provider
-			.infer(
-				native(scope("tenant-a", 1)),
-				&aidash_application::ports::NoProgress,
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						marked.clone(),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						native(scope("tenant-a", 1)),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		let bodies = upstream.bodies();
 		let ephemeral = json!({"type":"ephemeral"});
@@ -1474,6 +1558,7 @@ mod cache_salt {
 	impl ProviderAccess for Recording {
 		async fn resolve(
 			&self,
+			outside: &mut aidash_application::OutsideTx,
 			context: &Context,
 			endpoint: &str,
 			source: &Source,
@@ -1484,10 +1569,16 @@ mod cache_salt {
 				.unwrap()
 				.push((inference.operations[0], inference.cache_breakpoints));
 			permitting(endpoint)
-				.resolve(context, endpoint, source)
+				.resolve(outside, context, endpoint, source)
 				.await
 		}
-		async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+		async fn check(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &Context,
+			_: &str,
+			_: &Source,
+		) -> Result<()> {
 			unreachable!("inference never preflights a credential")
 		}
 	}
@@ -1522,16 +1613,23 @@ mod cache_salt {
 		)
 		.unwrap();
 		// Act
-		provider
-			.infer(
-				ModelRequest {
-					cache_breakpoints: breakpoints,
-					..native(scope("tenant-a", 1))
-				},
-				&aidash_application::ports::NoProgress,
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						ModelRequest {
+							cache_breakpoints: breakpoints,
+							..native(scope("tenant-a", 1))
+						},
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		assert_eq!(
 			*access.0.lock().unwrap(),
@@ -1543,6 +1641,252 @@ mod cache_salt {
 		assert_eq!(
 			upstream.bodies()[0].to_string().contains("cache_control"),
 			breakpoints
+		);
+	}
+
+	/// Closing Extraction resends a captured prefix with the markers it was
+	/// first sent with, although its own request asks for none. The issuer
+	/// must sign them, or the Cloud Broker refuses the replay (#2149).
+	#[rstest::rstest]
+	#[case::marked(true)]
+	#[case::unmarked(false)]
+	#[tokio::test]
+	async fn a_replayed_chat_prefix_asks_the_issuer_for_the_breakpoints_it_carries(
+		#[case] marked: bool,
+	) {
+		use aidash_domain::{
+			memory::closing::{ReplayRequest, WireRequest},
+			model::WireApi,
+			provider::progress::InferenceProgress,
+		};
+
+		struct Retained(Value);
+		impl InferenceProgressSink for Retained {
+			fn offer(&self, _: InferenceProgress) {}
+			fn replay_request(
+				&self,
+				wire: WireApi,
+				provider: &str,
+				model: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				let retained = WireRequest {
+					provider: provider.into(),
+					wire,
+					body: self.0.to_string(),
+					session: Some("run-session".into()),
+				};
+				Ok(retained
+					.append_user(wire, provider, model, "extract facts")?
+					.map(|body| ReplayRequest {
+						body,
+						session: retained.session,
+					}))
+			}
+		}
+
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let access = Arc::new(Recording(Default::default()));
+		let config = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": upstream.endpoint,
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+		});
+		let provider = salted_provider(
+			test_clients(),
+			serde_json::from_value(config).unwrap(),
+			access.clone(),
+			Default::default(),
+			Some(keys()),
+		)
+		.unwrap();
+		let step = |cache_breakpoints| ModelRequest {
+			cache_breakpoints,
+			max_output_tokens: None,
+			..native(scope("tenant-a", 1))
+		};
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						step(marked),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		let captured = upstream.bodies()[0].clone();
+		// Act
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, step(false), &Retained(captured.clone()))
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		// Assert
+		let replayed = upstream.bodies().pop().unwrap();
+		assert!(replayed.to_string().contains("extract facts"));
+		assert_eq!(replayed["messages"][0], captured["messages"][0]);
+		assert_eq!(
+			access
+				.0
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|(_, breakpoints)| *breakpoints)
+				.collect::<Vec<_>>(),
+			[marked, marked]
+		);
+	}
+
+	/// The Run and Closing Extraction may use two definitions of one slug. Only
+	/// a prefix that caches as the extraction model declares is replayed; any
+	/// other is rebuilt, so the Run's markers never cause a write the
+	/// extraction model turned off (#2149, ADR 0019, ADR 0115).
+	#[rstest::rstest]
+	#[case::same_mode("anthropic/claude-fixture", Some("explicit"), Some("explicit"), true)]
+	#[case::turned_off("anthropic/claude-fixture", Some("explicit"), Some("none"), false)]
+	#[case::undeclared("anthropic/claude-fixture", Some("explicit"), None, false)]
+	#[case::automatic("anthropic/claude-fixture", Some("explicit"), Some("automatic"), false)]
+	#[case::unmarked_run("anthropic/claude-fixture", None, Some("none"), true)]
+	#[case::explicit_only("openai/gpt-6.1-terra", Some("explicit"), Some("explicit"), true)]
+	#[case::explicit_only_off("openai/gpt-6.1-terra", Some("explicit"), Some("none"), false)]
+	#[case::implicit_run("openai/gpt-6.1-terra", None, Some("none"), false)]
+	#[case::implicit_extraction("openai/gpt-6.1-terra", Some("none"), None, false)]
+	fn a_closing_replay_caches_only_as_the_extraction_model_declares(
+		#[case] model_id: &str,
+		#[case] run_mode: Option<&str>,
+		#[case] extraction_mode: Option<&str>,
+		#[case] replayed: bool,
+		#[values(
+			aidash_domain::model::WireApi::Chat,
+			aidash_domain::model::WireApi::Responses
+		)]
+		wire: aidash_domain::model::WireApi,
+	) {
+		use aidash_domain::{
+			memory::closing::{ReplayRequest, WireRequest},
+			model::WireApi,
+			provider::progress::InferenceProgress,
+		};
+
+		struct Closing {
+			retained: WireRequest,
+			rebuilt: Value,
+		}
+		impl InferenceProgressSink for Closing {
+			fn offer(&self, _: InferenceProgress) {}
+			fn replay_request(
+				&self,
+				wire: WireApi,
+				provider: &str,
+				model: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				Ok(self
+					.retained
+					.append_user(wire, provider, model, "extract facts")?
+					.map(|body| ReplayRequest {
+						body,
+						session: self.retained.session.clone(),
+					}))
+			}
+			fn rebuilt_request(
+				&self,
+				_: WireApi,
+				_: &str,
+				_: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				Ok(Some(ReplayRequest {
+					body: self.rebuilt.clone(),
+					session: None,
+				}))
+			}
+		}
+
+		// Arrange
+		let config = |cache_mode: Option<&str>| -> ModelConfig {
+			serde_json::from_value(json!({
+				"provider": "openrouter",
+				"model_id": model_id,
+				"endpoint": "https://openrouter.ai/api/v1",
+				"context_window": 100_000,
+				"provider_max_output_tokens": 1024,
+				"modalities": ["text"],
+				"cost": {},
+				"cache_mode": cache_mode,
+				"wire_api": wire,
+			}))
+			.unwrap()
+		};
+		let body = |config: &ModelConfig, cache_breakpoints| {
+			let request = ModelRequest {
+				cache_breakpoints,
+				max_output_tokens: None,
+				..native(scope("tenant-a", 1))
+			};
+			match wire {
+				WireApi::Chat => {
+					request_body(config, &request, vec![], None, None, Default::default())
+				}
+				WireApi::Responses => responses::openrouter_request_body(
+					config,
+					&request,
+					None,
+					None,
+					vec![],
+					Default::default(),
+				)
+				.unwrap(),
+			}
+		};
+		let marked = |body: &Value| match wire {
+			WireApi::Chat => aidash_domain::provider::has_breakpoints(body),
+			WireApi::Responses => aidash_domain::provider::responses::has_breakpoints(body),
+		};
+		let run = config(run_mode);
+		let sent = body(&run, run.accepts_cache_breakpoints());
+		assert_eq!(marked(&sent), run_mode == Some("explicit"), "{sent}");
+		let extraction = config(extraction_mode);
+		let plain = body(&extraction, false);
+
+		// Act
+		let (actual, session) = closing_replay(
+			&extraction,
+			wire,
+			plain.clone(),
+			None,
+			&Closing {
+				retained: WireRequest {
+					provider: "openrouter".into(),
+					wire,
+					body: sent.to_string(),
+					session: Some("run-session".into()),
+				},
+				rebuilt: plain.clone(),
+			},
+		)
+		.unwrap();
+
+		// Assert
+		assert_eq!(session.is_some(), replayed, "{actual}");
+		assert_eq!(actual.to_string().contains("extract facts"), replayed);
+		assert_eq!(marked(&actual), replayed && marked(&sent), "{actual}");
+		assert_eq!(
+			actual.get("prompt_cache_options"),
+			plain.get("prompt_cache_options")
 		);
 	}
 
@@ -1564,9 +1908,16 @@ mod cache_salt {
 			..native(scope("tenant-a", 1))
 		};
 		// Act
-		let error = upstream
-			.route(Some(keys()), model_id, cache_mode)
-			.infer(marked, &aidash_application::ports::NoProgress)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					upstream
+						.route(Some(keys()), model_id, cache_mode)
+						.infer(outside, marked, &aidash_application::ports::NoProgress)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		// Assert
@@ -1632,10 +1983,16 @@ mod cache_salt {
 			..native(scope("tenant-a", 1))
 		};
 		// Act
-		provider
-			.infer(marked, &aidash_application::ports::NoProgress)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, marked, &aidash_application::ports::NoProgress)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert: system, the attachment the previous step ended on, the last result.
 		let bodies = upstream.bodies();
 		let body = &bodies[0];
@@ -1673,13 +2030,20 @@ mod cache_salt {
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.route(Some(keys()), model, cache_mode);
 		// Act: no request here asks for breakpoints.
-		provider
-			.infer(
-				native(scope("tenant-a", 1)),
-				&aidash_application::ports::NoProgress,
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						native(scope("tenant-a", 1)),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		let bodies = upstream.bodies();
 		assert_eq!(
@@ -1713,9 +2077,16 @@ mod cache_salt {
 			1,
 		)
 		.unwrap();
-		let initial = upstream
-			.route(Some(prior_keys), "vendor/model", None)
-			.infer(request.clone(), &first)
+		let initial =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					upstream
+						.route(Some(prior_keys), "vendor/model", None)
+						.infer(outside, request.clone(), &first)
+						.await
+				},
+			))
 			.await;
 		assert_eq!(initial.is_err(), disconnect);
 		let earlier = first.take().unwrap();
@@ -1732,11 +2103,17 @@ mod cache_salt {
 		);
 		// Recreate the provider as a different worker would, with the same
 		// retained key and a newer current key.
-		upstream
-			.route(Some(keys()), "vendor/model", None)
-			.infer(request, &resumed)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				upstream
+					.route(Some(keys()), "vendor/model", None)
+					.infer(outside, request, &resumed)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		let next = resumed.take().unwrap();
 		assert!(next.evidence.identical_input);
 		assert_eq!(next.snapshot, earlier.snapshot);
@@ -1765,10 +2142,16 @@ mod cache_salt {
 			request("tenant-a", uuid::Uuid::from_u128(8)),
 			request("tenant-b", run),
 		] {
-			provider
-				.infer(request, &aidash_application::ports::NoProgress)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					provider
+						.infer(outside, request, &aidash_application::ports::NoProgress)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 		// Assert
 		let bodies = upstream.bodies();
@@ -1802,16 +2185,23 @@ mod cache_salt {
 		let mut upstream = Upstream::start().await;
 		let provider = upstream.route(Some(keys()), "vendor/model", None);
 		// Act
-		provider
-			.infer(
-				ModelRequest {
-					routing_run: run,
-					..request
-				},
-				&aidash_application::ports::NoProgress,
-			)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						ModelRequest {
+							routing_run: run,
+							..request
+						},
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		assert!(upstream.bodies()[0].get("session_id").is_none());
 	}
@@ -1830,10 +2220,20 @@ mod cache_salt {
 		};
 		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
 		// Act
-		provider
-			.infer(marked.clone(), &aidash_application::ports::NoProgress)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						marked.clone(),
+						&aidash_application::ports::NoProgress,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		// Assert
 		let bodies = upstream.bodies();
 		let body = &bodies[0];
@@ -1933,10 +2333,21 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 	}
 	#[async_trait::async_trait]
 	impl ProviderAccess for ToolAccess {
-		async fn provider_container(&self, context: &Context, _: &Value) -> Result<String> {
+		async fn provider_container(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			context: &Context,
+			_: &Value,
+		) -> Result<String> {
 			Ok(format!("aidash_{}", context.run.unwrap().simple()))
 		}
-		async fn resolve(&self, context: &Context, _: &str, source: &Source) -> Result<Access> {
+		async fn resolve(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			context: &Context,
+			_: &str,
+			source: &Source,
+		) -> Result<Access> {
 			assert!(matches!(source,Source::Tenant { provider } if provider == "openrouter"));
 			self.contexts
 				.lock()
@@ -1948,7 +2359,13 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 				keyless: None,
 			})
 		}
-		async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+		async fn check(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &Context,
+			_: &str,
+			_: &Source,
+		) -> Result<()> {
 			Ok(())
 		}
 	}
@@ -2043,11 +2460,19 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			..Default::default()
 		};
 		assert_eq!(
-			provider
-				.infer(request.clone(), &aidash_application::ports::NoProgress)
-				.await
-				.unwrap()
-				.text,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(
+						outside,
+						request.clone(),
+						&aidash_application::ports::NoProgress
+					)
+					.await
+			))
+			.await
+			.unwrap()
+			.text,
 			"done"
 		);
 		let body = bodies.recv().await.unwrap();
@@ -2072,10 +2497,14 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 		let mut invalid = request;
 		invalid.provider_tools[0].binding.max_tool_calls = 9;
 		assert!(
-			provider
-				.infer(invalid, &aidash_application::ports::NoProgress)
-				.await
-				.is_err()
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider
+					.infer(outside, invalid, &aidash_application::ports::NoProgress)
+					.await
+			))
+			.await
+			.is_err()
 		);
 	}
 	assert_eq!(access.contexts.lock().unwrap().len(), 7);
@@ -2171,7 +2600,10 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 /// instruction, and it is sent without a cache hit.
 #[test]
 fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
-	use aidash_domain::{memory::closing::ReplayRequest, model::WireApi};
+	use aidash_domain::{
+		memory::closing::ReplayRequest,
+		model::{CacheMode, WireApi},
+	};
 
 	struct Rebuilt(ReplayRequest);
 
@@ -2255,6 +2687,14 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 			})
 			.collect::<Vec<_>>();
 		assert!(tool_names.contains(&"file_read"), "{wire:?} {body}");
+		if wire == WireApi::Responses {
+			// OpenRouter's framing, not the ChatGPT plan's (#2149).
+			assert_eq!(body["tools"][0]["type"], "function");
+			assert_eq!(body["tools"][0]["name"], "file_read");
+			for field in ["store", "include"] {
+				assert!(body.get(field).is_none(), "{field} {body}");
+			}
+		}
 		assert!(body["response_format"].is_object() || body["text"]["format"].is_object());
 		assert!(carries("extract facts"), "{wire:?} {body}");
 		let fallback = json!({"model":"fixture","reasoning_effort":"low"});
@@ -2272,6 +2712,36 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 		assert_eq!(actual.1, None, "{wire:?}");
 		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
 		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
+		assert!(actual.0.get("prompt_cache_options").is_none(), "{wire:?}");
+
+		// A rebuild has no marker, so an explicit-only route must still be told
+		// not to write a cache entry of its own (ADR 0115).
+		for mode in [CacheMode::Explicit, CacheMode::None] {
+			let mut config = config.clone();
+			config.model_id = "openai/gpt-6.1-terra".into();
+			config.cache_mode = Some(mode);
+			let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
+			let fallback = json!({"model": config.model_id});
+			let (sent, _) = closing_replay(
+				&config,
+				wire,
+				fallback,
+				None,
+				&Rebuilt(ReplayRequest {
+					body,
+					session: None,
+				}),
+			)
+			.unwrap();
+			assert_eq!(
+				sent["prompt_cache_options"],
+				json!({"mode":"explicit"}),
+				"{wire:?} {mode:?}"
+			);
+			for marker in ["cache_control", "prompt_cache_breakpoint"] {
+				assert!(!sent.to_string().contains(marker), "{sent}");
+			}
+		}
 	}
 }
 

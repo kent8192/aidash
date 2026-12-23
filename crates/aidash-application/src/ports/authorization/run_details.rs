@@ -126,14 +126,21 @@ pub trait RunDetailsScope: Send {
 	async fn memory(&mut self, run: &RunMetadata)
 	-> Result<Option<aidash_domain::memory::Binding>>;
 	async fn media_input_routes(&mut self, run: &RunMetadata) -> Result<Vec<Vec<String>>>;
-	async fn finish(self: Box<Self>, result: Result<RunDetails>) -> Result<RunDetails>;
-	/// Finish a visibility decision that read no diagnostics.
-	async fn finish_visible(
-		self: Box<Self>,
-		result: Result<RunInspection>,
-	) -> Result<RunInspection>;
 }
-#[async_trait]
+/// Work that borrows one [`RunDetailsScope`] and leaves the transaction with its scope.
+pub type RunDetailsScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn RunDetailsScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunDetailsRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn RunDetailsScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		work: RunDetailsScopeWork<'o>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

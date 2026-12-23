@@ -3,23 +3,22 @@
 //! Matches the typed manifest/chunk, durable job-to-execution binding, cancel,
 //! and receipt/ACK contract established by D3/D4 (#1944, #1168, #2054, #2057).
 use crate::{
-	Controller, Reply,
-	admission::Profile,
-	bad,
+	Controller, IsolatedControl, Reply, absent,
+	admission::{DocumentFailure, Profile},
+	bad, changed, conflict,
 	journal::{mkdir, read, save},
+	refusal,
+	refusal::unwritten,
 	unavailable,
 };
-use aidash_runner_protocol::canonical::canonical_json;
-use axum::{
-	Json,
-	body::Bytes,
-	http::{Method, StatusCode, request::Parts},
-	response::{IntoResponse, Response},
-};
+use aidash_runner_protocol::{ExecutionPodErrorCode, canonical::canonical_json, isolated::*};
+use axum::http::StatusCode;
 use base64::{
 	Engine,
 	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use k8s_openapi::api::core::v1::Pod;
+use serde::Serialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,6 +28,7 @@ use std::{
 	path::{Path, PathBuf},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::time::sleep;
 use uuid::Uuid;
 
 const JOURNAL: &str = "journal_eval";
@@ -36,113 +36,75 @@ const DOCUMENT: &str = "document";
 const CHUNK_LIMIT: usize = 4 << 20;
 const RUNNER_DISK_LIMIT_PERCENT: u64 = 90;
 const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+/// How often a running operation looks for space on a full state volume. Only its
+/// worker can record how it ended, so it waits until an operator freed some.
+const SPACE_RETRY: Duration = Duration::from_secs(1);
+const ABSENT_JOB: &str = "unknown Document job";
+const ABSENT_SESSION: &str = "unknown Journal session";
 
+/// Points at which a test holds a submission.
 #[cfg(test)]
-type SettlementHook = (
-	tokio::sync::oneshot::Sender<()>,
-	tokio::sync::oneshot::Receiver<()>,
-);
-
-#[cfg(test)]
-fn settlement_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>
-{
-	static HOOKS: std::sync::OnceLock<
-		std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>,
-	> = std::sync::OnceLock::new();
-	HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Pause {
+	/// The input is claimed, and its digest is not verified yet.
+	Verify,
+	/// The worker saw no cancellation, and its outcome is not recorded yet.
+	Settle,
 }
-
-#[cfg(test)]
-fn verify_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>> {
-	static HOOKS: std::sync::OnceLock<
-		std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>,
-	> = std::sync::OnceLock::new();
-	HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-async fn maybe_pause_during_verify(op: Uuid) {
-	let hook = verify_hooks().lock().unwrap().remove(&op);
-	if let Some((entered, release)) = hook {
-		let _ = entered.send(());
-		let _ = release.await;
-	}
-}
-
-#[cfg(test)]
-async fn maybe_pause_before_final_lock(op: Uuid) {
-	let hook = settlement_hooks().lock().unwrap().remove(&op);
-	if let Some((entered, release)) = hook {
-		let _ = entered.send(());
-		let _ = release.await;
-	}
-}
-
 fn now() -> f64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default()
 		.as_secs_f64()
 }
-fn id(s: &str) -> Reply<Uuid> {
-	let parsed = Uuid::parse_str(s).map_err(|_| bad())?;
-	if parsed.to_string() != s {
-		return Err(bad());
-	}
-	Ok(parsed)
-}
-fn field(body: &V, key: &str) -> Reply<Uuid> {
-	id(body[key].as_str().ok_or_else(bad)?)
-}
 fn persist(path: &Path, value: &V) -> Reply<()> {
-	save(path, value).map_err(|_| unavailable())
+	#[cfg(test)]
+	tests::space(path).map_err(unwritten)?;
+	save(path, value).map_err(unwritten)
 }
-fn json_reply(value: V) -> Reply<Response> {
-	Ok(Json(value).into_response())
+/// The request does not match the operation the Runner holds.
+fn mismatch() -> crate::Failure {
+	conflict("The isolated operation does not match this request")
 }
-fn status_err(code: StatusCode) -> crate::Failure {
-	let mut err = bad();
-	err.0 = code;
-	err
+/// The record at `path`; a missing one is refused with `missing`.
+fn recorded(path: &Path, missing: &str) -> Reply<V> {
+	read(path).map_err(|error| {
+		if error.kind() == std::io::ErrorKind::NotFound {
+			absent(missing)
+		} else {
+			unavailable()
+		}
+	})
 }
-fn disk_full_err(root: &Path) -> crate::Failure {
-	let mut err = bad();
-	err.0 = StatusCode::INSUFFICIENT_STORAGE;
-	err.1.message = format!(
-		"runner_disk_full: the Runner state volume {} lacks staging capacity",
-		root.display()
-	);
-	err
+/// `measured` says what the request would use and the limit it meets (ADR 0146).
+fn disk_full_err(root: &Path, measured: &str) -> crate::Failure {
+	refusal(
+		StatusCode::INSUFFICIENT_STORAGE,
+		ExecutionPodErrorCode::RunnerDiskFull,
+		&format!("the Runner state volume {} {measured}", root.display()),
+	)
 }
-fn intent_digest(job: &V) -> String {
-	let mut map = job.as_object().cloned().unwrap_or_default();
-	map.remove("chunk");
-	map.remove("usage_tenant");
-	if map.get("release_on_ack") == Some(&V::Bool(false)) {
-		map.remove("release_on_ack");
-	}
-	canonical_digest(&V::Object(map))
+fn chunk_too_large() -> crate::Failure {
+	crate::too_large(&format!("an input chunk exceeds {CHUNK_LIMIT} bytes"))
 }
-fn positive_u32(v: &V) -> Reply<u64> {
-	v.as_u64()
-		.filter(|&n| n > 0 && n <= u32::MAX as u64)
-		.ok_or_else(bad)
+/// Identifies a request without its chunk, which is only transport framing.
+fn manifest_digest(request: &impl Serialize) -> Reply<String> {
+	let mut manifest = serde_json::to_value(request).map_err(|_| bad())?;
+	manifest.as_object_mut().ok_or_else(bad)?.remove("chunk");
+	Ok(canonical_digest(&manifest))
+}
+/// Identifies a committed intent. The transport names the Tenant on each send.
+fn intent_digest(job: &DocumentJob) -> Reply<String> {
+	let mut intent = serde_json::to_value(job).map_err(|_| bad())?;
+	let fields = intent.as_object_mut().ok_or_else(bad)?;
+	fields.remove("chunk");
+	fields.remove("usage_tenant");
+	Ok(canonical_digest(&intent))
 }
 fn valid_digest(s: &str) -> bool {
 	s.len() == 64
 		&& s.bytes()
 			.all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-fn valid_output_name(name: &str) -> bool {
-	!name.is_empty()
-		&& name.len() <= 64
-		&& name
-			.as_bytes()
-			.first()
-			.is_some_and(u8::is_ascii_alphanumeric)
-		&& name
-			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 fn canonical_digest(value: &V) -> String {
 	hex::encode(Sha256::digest(canonical_json(value, true)))
@@ -164,15 +126,59 @@ fn result_digest(record: &V) -> String {
 	}
 	canonical_digest(&V::Object(map))
 }
-fn receipt(record: &V) -> Reply<V> {
+/// Settle a record whose writer is confirmed stopped and left no output.
+fn settle(record: &mut V, status: &str, error: V) {
+	record["status"] = json!(status);
+	record["termination_confirmed"] = json!(true);
+	record["writer_frozen"] = json!(false);
+	record["stdout"] = json!("");
+	record["truncated"] = json!(false);
+	record["files"] = json!([]);
+	record["error"] = error;
+	record["completed_at"] = json!(now());
+	record["result_digest"] = json!(result_digest(record));
+}
+/// Keep a record pending: its writer may still run, so it has no result.
+fn leave_unconfirmed(record: &mut V) {
+	record["termination_confirmed"] = json!(false);
+	record["writer_frozen"] = json!(false);
+	if let Some(fields) = record.as_object_mut() {
+		for key in ["files", "stdout", "result_digest"] {
+			fields.remove(key);
+		}
+	}
+}
+fn request_cancel(record: &mut V) {
+	record["cancel"] = json!(true);
+	if matches!(
+		record["status"].as_str(),
+		Some("awaiting_files" | "verifying" | "running")
+	) {
+		record["status"] = json!("cancelling");
+	}
+}
+/// The caller has the result, so only its proof is kept.
+fn acknowledge(record: &mut V) {
+	record["acknowledged"] = json!(true);
+	if let Some(fields) = record.as_object_mut() {
+		fields.remove("files");
+		fields.remove("stdout");
+	}
+}
+fn receipt(record: &V) -> Reply<IsolatedReceipt> {
 	let journal = record["profile"] == JOURNAL;
 	let frozen = record["writer_frozen"] == true;
 	let stopped = record["termination_confirmed"] == true;
 	let acked = record["acknowledged"] == true;
+	// To a caller, the check of the whole input is a part of the run.
+	let status = match record["status"].as_str() {
+		Some("verifying") => json!("running"),
+		_ => record["status"].clone(),
+	};
 	let mut reply = json!({
 		"profile": record["profile"],
 		"operation_id": record["operation_id"],
-		"status": record["status"],
+		"status": status,
 		"writer_frozen": frozen,
 		"termination_confirmed": stopped,
 		"acknowledged": acked,
@@ -182,132 +188,87 @@ fn receipt(record: &V) -> Reply<V> {
 		&& !acked
 	{
 		if result_digest(record) != rd {
-			return Err(status_err(StatusCode::CONFLICT));
+			return Err(mismatch());
 		}
 		reply["result_digest"] = json!(rd);
 		if stopped || (journal && frozen) {
-			reply["stdout"] = record["stdout"].clone();
-			reply["truncated"] = record["truncated"].clone();
-			reply["error"] = record.get("error").cloned().unwrap_or(V::Null);
-			reply["files"] = record
-				.get("files")
-				.cloned()
-				.unwrap_or_else(|| V::Array(vec![]));
+			for key in ["stdout", "truncated", "error"] {
+				reply[key] = record[key].clone();
+			}
+			reply["files"] = record.get("files").cloned().unwrap_or_else(|| json!([]));
 		}
 	}
-	Ok(reply)
+	serde_json::from_value(reply).map_err(|_| unavailable())
 }
-fn check_exact_keys(v: &V, expected: &[&str]) -> Reply<()> {
-	let obj = v.as_object().ok_or_else(bad)?;
-	if obj.len() != expected.len() || !expected.iter().all(|k| obj.contains_key(*k)) {
-		return Err(bad());
-	}
-	Ok(())
-}
-fn document_command(operation: &V) -> Reply<(Vec<String>, Vec<String>)> {
-	let kind = operation["kind"].as_str().ok_or_else(bad)?;
-	let python = vec!["python3".into(), "-I".into()];
-	match kind {
-		"extract" => {
-			check_exact_keys(operation, &["kind", "mode"])?;
-			let mut cmd = python;
-			cmd.push("/opt/aidash/extract.py".into());
-			match &operation["mode"] {
-				V::String(s) if s == "all" => {}
-				V::String(s) if s == "count" => cmd.push("--count".into()),
-				V::Number(_) => cmd.push(positive_u32(&operation["mode"])?.to_string()),
-				_ => return Err(bad()),
+/// Only programs of the image with positional arguments, and the outputs each
+/// may leave. Never a command text.
+fn document_command(operation: &DocumentOperation) -> Reply<(Vec<String>, Vec<String>)> {
+	let python = |script: &str| vec!["python3".to_owned(), "-I".into(), script.into()];
+	let encoded = |options| {
+		serde_json::to_string(options)
+			.ok()
+			.filter(|options| options.len() <= 8192)
+			.ok_or_else(bad)
+	};
+	Ok(match operation {
+		DocumentOperation::Extract { mode } => {
+			let mut cmd = python("/opt/aidash/extract.py");
+			match mode {
+				ExtractMode::Action(ExtractAction::All) => {}
+				ExtractMode::Action(ExtractAction::Count) => cmd.push("--count".into()),
+				ExtractMode::Budget(seconds) => cmd.push(seconds.to_string()),
 			}
-			Ok((cmd, vec!["extracted.txt".into(), "outline.json".into()]))
+			(cmd, vec!["extracted.txt".into(), "outline.json".into()])
 		}
-		"render" | "render_office" => {
-			if kind == "render_office" {
-				check_exact_keys(operation, &["kind", "page", "options", "format"])?;
-			} else {
-				check_exact_keys(operation, &["kind", "page", "options"])?;
-			}
-			let page = positive_u32(&operation["page"])?;
-			if !operation["options"].is_object() {
-				return Err(bad());
-			}
-			let options = serde_json::to_vec(&operation["options"]).map_err(|_| bad())?;
-			if options.len() > 8192 {
-				return Err(bad());
-			}
-			if kind == "render" {
-				Ok((
-					vec![
-						SANDBOX_TOOLS.into(),
-						"render".into(),
-						page.to_string(),
-						URL_SAFE_NO_PAD.encode(options),
-					],
-					vec!["page.png".into()],
-				))
-			} else {
-				let fmt = operation["format"]
-					.as_str()
-					.filter(|f| matches!(*f, "docx" | "xlsx" | "pptx"))
-					.ok_or_else(bad)?;
-				Ok((
-					vec![
-						"/usr/bin/python3".into(),
-						"-I".into(),
-						"/opt/aidash/render_office.py".into(),
-						"/references/original".into(),
-						"/work/document.pdf".into(),
-						fmt.into(),
-						page.to_string(),
-						String::from_utf8(options).map_err(|_| bad())?,
-					],
-					vec!["document.pdf".into()],
-				))
-			}
-		}
-		"documents" => {
-			check_exact_keys(operation, &["kind", "action", "output"])?;
-			let action = operation["action"]
-				.as_str()
-				.filter(|a| matches!(*a, "read" | "create"))
-				.ok_or_else(bad)?;
-			let output = operation["output"]
-				.as_str()
-				.filter(|n| valid_output_name(n))
-				.ok_or_else(bad)?;
-			let ext_ok = if action == "read" {
-				output.ends_with(".txt")
-			} else {
-				[".docx", ".xlsx", ".pptx", ".pdf"]
-					.iter()
-					.any(|ext| output.ends_with(ext))
+		DocumentOperation::Render { page, options } => (
+			vec![
+				SANDBOX_TOOLS.into(),
+				"render".into(),
+				page.to_string(),
+				URL_SAFE_NO_PAD.encode(encoded(options)?),
+			],
+			vec!["page.png".into()],
+		),
+		DocumentOperation::RenderOffice {
+			page,
+			options,
+			format,
+		} => {
+			let format = match format {
+				OfficeFormat::Docx => "docx",
+				OfficeFormat::Xlsx => "xlsx",
+				OfficeFormat::Pptx => "pptx",
 			};
-			if !ext_ok {
+			(
+				vec![
+					"/usr/bin/python3".into(),
+					"-I".into(),
+					"/opt/aidash/render_office.py".into(),
+					"/references/original".into(),
+					"/work/document.pdf".into(),
+					format.into(),
+					page.to_string(),
+					encoded(options)?,
+				],
+				vec!["document.pdf".into()],
+			)
+		}
+		DocumentOperation::Documents { action, output } => {
+			let output = output.as_ref();
+			let (action, extensions) = match action {
+				DocumentAction::Read => ("read", &[".txt"][..]),
+				DocumentAction::Create => ("create", &[".docx", ".xlsx", ".pptx", ".pdf"][..]),
+			};
+			if !extensions.iter().any(|ext| output.ends_with(ext)) {
 				return Err(bad());
 			}
-			let mut cmd = python;
-			cmd.extend([
-				"/opt/aidash/documents.py".into(),
-				action.into(),
-				"/references/original".into(),
-				output.into(),
-			]);
-			Ok((cmd, vec![output.into()]))
+			// Without this, documents.py accepts only sources below /work.
+			let mut cmd = vec!["/usr/bin/env".into(), "AIDASH_ISOLATED_DOCUMENT=1".into()];
+			cmd.extend(python("/opt/aidash/documents.py"));
+			cmd.extend([action.into(), "/references/original".into(), output.into()]);
+			(cmd, vec![output.into()])
 		}
-		_ => Err(bad()),
-	}
-}
-fn check_keys_with_optional(v: &V, required: &[&str], optional: &[&str]) -> Reply<()> {
-	let obj = v.as_object().ok_or_else(bad)?;
-	if !required.iter().all(|k| obj.contains_key(*k)) {
-		return Err(bad());
-	}
-	if !obj
-		.keys()
-		.all(|k| required.contains(&k.as_str()) || optional.contains(&k.as_str()))
-	{
-		return Err(bad());
-	}
-	Ok(())
+	})
 }
 fn stage_chunk(
 	path: &Path,
@@ -316,11 +277,14 @@ fn stage_chunk(
 	total_size: u64,
 	check_disk: impl FnOnce(u64) -> Reply<()>,
 ) -> Reply<u64> {
-	if offset > total_size || data.len() > CHUNK_LIMIT || offset + data.len() as u64 > total_size {
+	if data.len() > CHUNK_LIMIT {
+		return Err(chunk_too_large());
+	}
+	if offset > total_size || offset + data.len() as u64 > total_size {
 		return Err(bad());
 	}
 	if let Some(parent) = path.parent() {
-		mkdir(parent).map_err(|_| unavailable())?;
+		mkdir(parent).map_err(unwritten)?;
 	}
 	let existing_len = match fs::metadata(path) {
 		Ok(meta) => meta.len(),
@@ -328,7 +292,7 @@ fn stage_chunk(
 		Err(_) => return Err(unavailable()),
 	};
 	if offset > existing_len {
-		return Err(status_err(StatusCode::CONFLICT));
+		return Err(mismatch());
 	}
 	if offset == existing_len {
 		check_disk(data.len() as u64)?;
@@ -339,11 +303,11 @@ fn stage_chunk(
 			.create(true)
 			.truncate(false)
 			.open(path)
-			.map_err(|_| unavailable())?;
+			.map_err(unwritten)?;
 		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
 		f.write_all(data)
 			.and_then(|_| f.sync_all())
-			.map_err(|_| unavailable())?;
+			.map_err(unwritten)?;
 		return Ok(f.metadata().map_err(|_| unavailable())?.len());
 	}
 	let mut f = File::options()
@@ -355,26 +319,27 @@ fn stage_chunk(
 	f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
 	let overlap = (existing_len - offset).min(data.len() as u64) as usize;
 	let mut prior = vec![0u8; overlap];
-	if f.read_exact(&mut prior).is_err() || prior != data[..overlap] {
-		return Err(status_err(StatusCode::CONFLICT));
+	f.read_exact(&mut prior).map_err(|_| unavailable())?;
+	if prior != data[..overlap] {
+		return Err(changed());
 	}
 	if data.len() > overlap {
 		check_disk((data.len() - overlap) as u64)?;
 		f.write_all(&data[overlap..])
 			.and_then(|_| f.sync_all())
-			.map_err(|_| unavailable())?;
+			.map_err(unwritten)?;
 	}
 	Ok(f.metadata().map_err(|_| unavailable())?.len())
 }
 fn verify_input_digest(path: &Path, expected_size: u64, expected_digest: &str) -> Reply<()> {
-	let mut f = File::open(path).map_err(|_| status_err(StatusCode::CONFLICT))?;
+	let mut f = File::open(path).map_err(|_| mismatch())?;
 	if f.metadata().map_err(|_| unavailable())?.len() != expected_size {
-		return Err(status_err(StatusCode::CONFLICT));
+		return Err(mismatch());
 	}
 	let mut hasher = Sha256::new();
 	let copied = std::io::copy(&mut f, &mut hasher).map_err(|_| unavailable())?;
 	if copied != expected_size || hex::encode(hasher.finalize()) != expected_digest {
-		return Err(status_err(StatusCode::CONFLICT));
+		return Err(mismatch());
 	}
 	Ok(())
 }
@@ -404,9 +369,28 @@ fn activity(root: &Path) -> std::io::Result<(usize, f64)> {
 	Ok((count, last))
 }
 
+/// One validated submission of either profile.
+struct Submission {
+	operation: Uuid,
+	/// The Journal session, with the Run and the Runner instance it names.
+	session: Option<(Uuid, Uuid, Uuid)>,
+	usage_tenant: String,
+	digest: String,
+	/// Only a document job can be cancelled before it arrives.
+	intent: Option<String>,
+	input_size: u64,
+	input_digest: String,
+	chunk: Option<InputChunk>,
+	release_on_ack: bool,
+	work: Profile,
+}
+
 impl Controller {
 	fn isolated_root(&self) -> PathBuf {
 		self.root.join("isolated")
+	}
+	fn document_path(&self, op: Uuid) -> PathBuf {
+		self.isolated_root().join(format!("document-{op}.json"))
 	}
 	fn isolated_input_path(&self, op: Uuid) -> PathBuf {
 		self.isolated_root().join(format!("{op}.input"))
@@ -423,7 +407,7 @@ impl Controller {
 			return Ok(());
 		}
 		let root = self.isolated_root();
-		mkdir(&root).map_err(|_| unavailable())?;
+		mkdir(&root).map_err(unwritten)?;
 		if let Some(limit) = self.config.get("staging_bytes").and_then(V::as_u64) {
 			let mut staged = 0u64;
 			if let Ok(entries) = fs::read_dir(&root) {
@@ -439,8 +423,10 @@ impl Controller {
 					}
 				}
 			}
-			if staged.saturating_add(incoming) > limit {
-				return Err(disk_full_err(&root));
+			let wanted = staged.saturating_add(incoming);
+			if wanted > limit {
+				let measured = format!("would hold {wanted} staged bytes (limit {limit})");
+				return Err(disk_full_err(&root, &measured));
 			}
 		}
 		if let Ok(st) = rustix::fs::statvfs(&root) {
@@ -452,89 +438,53 @@ impl Controller {
 					.and_then(V::as_u64)
 					.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
 			);
-			if total > 0 && (used + u128::from(incoming)) * 100 > limit_pct * total {
-				return Err(disk_full_err(&root));
+			let wanted = used + u128::from(incoming);
+			if total > 0 && wanted * 100 > limit_pct * total {
+				let share = wanted * 10_000 / total;
+				let measured = format!(
+					"would be {}.{:02}% used (limit {limit_pct}%)",
+					share / 100,
+					share % 100
+				);
+				return Err(disk_full_err(&root, &measured));
 			}
 		}
 		Ok(())
 	}
-	fn validate_document_manifest(
-		&self,
-		job: &V,
-		allow_empty_tenant: bool,
-	) -> Reply<(Vec<String>, Vec<String>, u64, u64, u64, String, bool)> {
-		check_keys_with_optional(
-			job,
-			&[
-				"profile",
-				"operation_id",
-				"usage_tenant",
-				"seconds",
-				"input",
-				"operation",
-				"output_bytes",
-				"disk_bytes",
-			],
-			&["chunk", "release_on_ack"],
-		)?;
-		if job["profile"] != DOCUMENT {
+	/// The limits of a job that are not in its types.
+	fn check_document(&self, job: &DocumentJob) -> Reply<()> {
+		let limits = self.isolated_limits();
+		if !valid_digest(&job.input.digest)
+			|| job.output_bytes.get() > limits.output_bytes
+			|| job.disk_bytes.get() > limits.disk_bytes
+		{
 			return Err(bad());
 		}
-		let _ = field(job, "operation_id")?;
-		let _ = positive_u32(&job["seconds"])?;
-		let tenant = job["usage_tenant"].as_str().ok_or_else(bad)?;
-		if !allow_empty_tenant && tenant.is_empty() {
-			return Err(bad());
-		}
-		let source = &job["input"];
-		check_exact_keys(source, &["path", "size", "digest"])?;
-		if source["path"] != "original" {
-			return Err(bad());
-		}
-		let input_size = source["size"].as_u64().ok_or_else(bad)?;
-		let input_digest = source["digest"]
-			.as_str()
-			.filter(|d| valid_digest(d))
-			.ok_or_else(bad)?
-			.to_owned();
-		let output_bytes = positive_u32(&job["output_bytes"])?;
-		let disk_bytes = positive_u32(&job["disk_bytes"])?;
-		let max_output = self.config["output_bytes"].as_u64().unwrap_or(8 << 20);
-		let max_disk = self.config["working_bytes"].as_u64().unwrap_or(64 << 20);
-		if output_bytes > max_output || disk_bytes > max_disk {
-			return Err(bad());
-		}
-		let release_on_ack = match job.get("release_on_ack") {
-			None => false,
-			Some(v) => v.as_bool().ok_or_else(bad)?,
+		Ok(())
+	}
+	fn isolated_limits(&self) -> DocumentLimits {
+		let limit = |key: &str, default: u32| {
+			self.config[key]
+				.as_u64()
+				.map_or(default, |n| u32::try_from(n).unwrap_or(u32::MAX))
 		};
-		let (args, outputs) = document_command(&job["operation"])?;
-		Ok((
-			args,
-			outputs,
-			output_bytes,
-			disk_bytes,
-			input_size,
-			input_digest,
-			release_on_ack,
-		))
+		DocumentLimits {
+			output_bytes: limit("output_bytes", 8 << 20),
+			disk_bytes: limit("working_bytes", 64 << 20),
+		}
 	}
 	// Called before admission, under exclusive ownership of the journal. A
 	// crashed process cannot adopt stdout from the old exec websocket.
 	pub(crate) async fn recover_isolated(&self) -> anyhow::Result<()> {
-		use anyhow::Context;
 		let instance = self
 			.index()
 			.map_err(|_| anyhow::anyhow!("missing instance"))?
 			.instance;
 		let selector = format!("aidash-isolated=true,aidash-instance={instance}");
 		for pod in self.kube.list(&selector).await? {
-			let name = pod.metadata.name.context("missing isolated pod name")?;
-			anyhow::ensure!(name.starts_with("operation-"), "unexpected isolated pod");
-			let uid = pod.metadata.uid.context("missing isolated pod UID")?;
-			self.kube
-				.delete(&name, &uid, Duration::from_secs(70))
-				.await?;
+			self.stop_isolated_pod(&pod)
+				.await
+				.map_err(|_| anyhow::anyhow!("isolated Pod stop unconfirmed"))?;
 		}
 		let root = self.isolated_root();
 		if root.try_exists()? {
@@ -553,40 +503,25 @@ impl Controller {
 					record["status"].as_str(),
 					Some("verifying" | "running" | "cancelling")
 				) {
-					let retired = if let Some(op) = record["operation_id"]
+					let operation = record["operation_id"]
 						.as_str()
-						.and_then(|s| Uuid::parse_str(s).ok())
-					{
-						self.retire_isolated(op).await.is_ok()
-					} else {
-						true
+						.and_then(|s| Uuid::parse_str(s).ok());
+					let retired = match operation {
+						Some(op) => self.retire_isolated(op).await.is_ok(),
+						None => true,
 					};
-					if retired {
-						if let Some(op) = record["operation_id"]
-							.as_str()
-							.and_then(|s| Uuid::parse_str(s).ok())
-						{
+					if !retired {
+						record["termination_confirmed"] = json!(false);
+					} else {
+						if let Some(op) = operation {
 							self.drop_isolated_files(op);
 						}
-						record["status"] = json!(if record["cancel"] == true {
-							"cancelled"
+						if record["cancel"] == true {
+							settle(&mut record, "cancelled", V::Null);
 						} else {
-							"failed"
-						});
-						record["termination_confirmed"] = json!(true);
-						record["writer_frozen"] = json!(false);
-						record["stdout"] = json!("");
-						record["truncated"] = json!(false);
-						record["files"] = json!([]);
-						record["error"] = if record["cancel"] == true {
-							V::Null
-						} else {
-							json!("runner restarted before completion")
-						};
-						record["completed_at"] = json!(now());
-						record["result_digest"] = json!(result_digest(&record));
-					} else {
-						record["termination_confirmed"] = json!(false);
+							let error = json!("runner restarted before completion");
+							settle(&mut record, "failed", error);
+						}
 					}
 					save(&path, &record)?;
 				}
@@ -594,54 +529,90 @@ impl Controller {
 		}
 		Ok(())
 	}
-	async fn retire_isolated(&self, operation: Uuid) -> Reply<()> {
+	/// Held while the Pod of an operation is created, and while a stop looks for it.
+	pub(crate) fn isolated_start(&self, operation: Uuid) -> Reply<crate::controller::Lock> {
+		self.session_lock(format!("isolated:{operation}"))
+	}
+	/// Whether a stop was recorded for this operation.
+	pub(crate) fn isolated_cancelled(&self, operation: Uuid) -> bool {
+		["document", "query"].iter().any(|prefix| {
+			read(
+				&self
+					.isolated_root()
+					.join(format!("{prefix}-{operation}.json")),
+			)
+			.is_ok_and(|record| record["cancel"] == true)
+		})
+	}
+	/// Stop the writer of an operation and delete its Pod.
+	pub(crate) async fn retire_isolated(&self, operation: Uuid) -> Reply<()> {
 		let name = format!("operation-{operation}");
-		if let Some(pod) = self.kube.get(&name).await.map_err(|_| unavailable())? {
-			let instance = self.index()?.instance.to_string();
-			if pod
-				.metadata
-				.labels
+		let found = {
+			let starting = self.isolated_start(operation)?;
+			let _starting = starting.lock().await;
+			self.kube.get(&name).await.map_err(|_| unavailable())?
+		};
+		let Some(pod) = found else {
+			return Ok(());
+		};
+		let instance = self.index()?.instance.to_string();
+		let owner = pod
+			.metadata
+			.labels
+			.as_ref()
+			.and_then(|l| l.get("aidash-instance"));
+		if owner != Some(&instance) {
+			return Err(unavailable());
+		}
+		self.stop_isolated_pod(&pod).await
+	}
+	/// Only the node guard proves that a started container stopped. Without
+	/// that proof the Pod stays, and a later stop asks again (ADR 0237).
+	async fn stop_isolated_pod(&self, pod: &Pod) -> Reply<()> {
+		let name = pod.metadata.name.as_deref().ok_or_else(unavailable)?;
+		let area = name.strip_prefix("operation-").ok_or_else(unavailable)?;
+		let uid = pod.metadata.uid.as_deref().ok_or_else(unavailable)?;
+		// Until Kubernetes reports a container ID, no writer has started.
+		let container = pod
+			.status
+			.as_ref()
+			.and_then(|s| s.container_statuses.as_ref())
+			.and_then(|l| l.iter().find(|c| c.name == "execution"))
+			.and_then(|c| c.container_id.as_deref())
+			.filter(|id| !id.is_empty());
+		if let Some(container) = container {
+			let node = pod
+				.spec
 				.as_ref()
-				.and_then(|l| l.get("aidash-instance"))
-				!= Some(&instance)
-			{
+				.and_then(|s| s.node_name.as_deref())
+				.ok_or_else(unavailable)?;
+			let container = container
+				.strip_prefix("containerd://")
+				.ok_or_else(unavailable)?;
+			let guard = self.guard_name(node).await?;
+			let image = pod
+				.spec
+				.iter()
+				.flat_map(|s| &s.containers)
+				.find(|c| c.name == "execution")
+				.and_then(|c| c.image.as_deref())
+				.or(self.config["image"].as_str());
+			let term = json!({
+				"action": "terminate",
+				"area_id": area,
+				"pod_uid": uid,
+				"epoch": 1,
+				"image": image,
+				"container_id": container,
+			});
+			if self.guard_call(&guard, &term).await?["termination_confirmed"] != true {
 				return Err(unavailable());
 			}
-			// Terminate via node guard if the container is already bound, then delete Pod.
-			if let (Some(node), Some(uid), Some(cid)) = (
-				pod.spec.as_ref().and_then(|s| s.node_name.as_deref()),
-				pod.metadata.uid.as_deref(),
-				pod.status
-					.as_ref()
-					.and_then(|s| s.container_statuses.as_ref())
-					.and_then(|l| l.iter().find(|c| c.name == "execution"))
-					.and_then(|c| c.container_id.as_deref())
-					.and_then(|s| s.strip_prefix("containerd://")),
-			) && let Ok(guard) = self.guard_name(node).await
-			{
-				let term = json!({
-					"action": "terminate",
-					"area_id": operation.to_string(),
-					"pod_uid": uid,
-					"epoch": 1,
-					"image": self.config["image"],
-					"container_id": cid,
-				});
-				let proof = self.guard_call(&guard, &term).await?;
-				if proof["termination_confirmed"] != true {
-					return Err(unavailable());
-				}
-			}
-			self.kube
-				.delete(
-					&name,
-					&pod.metadata.uid.ok_or_else(unavailable)?,
-					Duration::from_secs(70),
-				)
-				.await
-				.map_err(|_| unavailable())?;
 		}
-		Ok(())
+		self.kube
+			.delete(name, uid, Duration::from_secs(70))
+			.await
+			.map_err(|_| unavailable())
 	}
 	pub(crate) async fn isolated_activity(&self) -> (usize, f64) {
 		let (active, last) = activity(&self.isolated_root()).unwrap_or((1, 0.0));
@@ -652,153 +623,105 @@ impl Controller {
 			.map_or(1, |v| v.len());
 		(active.max(live), last)
 	}
-	async fn submit_isolated(&self, mut b: V, sid: Option<Uuid>) -> Reply<Response> {
-		let obj = b.as_object_mut().ok_or_else(bad)?;
-		let chunk = obj.remove("chunk");
-		if obj.get("release_on_ack") == Some(&V::Bool(false)) {
-			obj.remove("release_on_ack");
-		}
-		let op = field(&b, "operation_id")?;
-		let seconds = positive_u32(&b["seconds"])?;
-		let usage_tenant = b["usage_tenant"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(bad)?
-			.to_owned();
-		let source = &b["input"];
-		check_exact_keys(source, &["path", "size", "digest"])?;
-		let input_size = source["size"].as_u64().ok_or_else(bad)?;
-		let input_digest = source["digest"]
-			.as_str()
-			.filter(|d| valid_digest(d))
-			.ok_or_else(bad)?
-			.to_owned();
-		let request_digest = canonical_digest(&b);
-		let doc_intent_digest = if sid.is_none() {
-			Some(intent_digest(&b))
-		} else {
-			None
-		};
-
-		let (profile, doc_spec, code, journal_meta, release_on_ack) = if let Some(session_id) = sid
+	/// The record of a job this Runner runs. A cancelled one-shot job may have been
+	/// acknowledged meanwhile, and what its worker still wrote goes with it.
+	/// Runs under `isolated_lock`.
+	fn unreleased(&self, operation: Uuid, path: &Path) -> Reply<V> {
+		let record = recorded(path, "the isolated operation was released");
+		if record
+			.as_ref()
+			.is_err_and(|e| *e.code() == ExecutionPodErrorCode::OperationNotFound)
 		{
-			check_exact_keys(
-				&b,
-				&[
-					"profile",
-					"operation_id",
-					"usage_tenant",
-					"seconds",
-					"input",
-					"run_id",
-					"instance",
-					"epoch",
-					"code",
-				],
-			)?;
-			if b["profile"] != JOURNAL || source["path"] != "journal.jsonl" || seconds > 600 {
-				return Err(bad());
+			self.drop_isolated_files(operation);
+		}
+		record
+	}
+	/// Stage a chunk. The last one runs the work and answers its receipt.
+	async fn submit_isolated(&self, submission: Submission) -> Reply<IsolatedReceipt> {
+		let Submission {
+			operation: op,
+			session,
+			usage_tenant,
+			digest,
+			intent,
+			input_size,
+			input_digest,
+			chunk,
+			release_on_ack,
+			work,
+		} = submission;
+		if usage_tenant.is_empty() || !valid_digest(&input_digest) {
+			return Err(bad());
+		}
+		let chunk = match chunk {
+			Some(InputChunk { offset, data }) => {
+				let data = STANDARD.decode(data).map_err(|_| bad())?;
+				if data.len() > CHUNK_LIMIT {
+					return Err(chunk_too_large());
+				}
+				if offset > input_size || offset + data.len() as u64 > input_size {
+					return Err(bad());
+				}
+				Some((offset, data))
 			}
-			positive_u32(&b["epoch"])?;
-			let run_id = field(&b, "run_id")?;
-			let instance = field(&b, "instance")?;
-			let code = b["code"]
-				.as_str()
-				.filter(|s| s.len() <= 65536)
-				.ok_or_else(bad)?
-				.to_owned();
-			(
-				JOURNAL,
-				None,
-				Some(code),
-				Some((session_id, run_id, instance)),
-				false,
-			)
-		} else {
-			let (args, outputs, output_bytes, disk_bytes, _, _, release_on_ack) =
-				self.validate_document_manifest(&b, false)?;
-			(
-				DOCUMENT,
-				Some((args, outputs, output_bytes, disk_bytes)),
-				None,
-				None,
-				release_on_ack,
-			)
+			None => None,
 		};
-
-		let parsed_chunk = if let Some(ch) = chunk {
-			check_exact_keys(&ch, &["offset", "data"])?;
-			let offset = ch["offset"].as_u64().ok_or_else(bad)?;
-			let data = STANDARD
-				.decode(ch["data"].as_str().ok_or_else(bad)?)
-				.map_err(|_| bad())?;
-			if offset > input_size
-				|| data.len() > CHUNK_LIMIT
-				|| offset + data.len() as u64 > input_size
-			{
-				return Err(bad());
-			}
-			Some((offset, data))
-		} else {
-			None
-		};
+		let sid = session.map(|(session, ..)| session);
 
 		let root = self.isolated_root();
-		let prefix = if sid.is_some() { "query" } else { "document" };
+		let (prefix, profile) = if sid.is_some() {
+			("query", JOURNAL)
+		} else {
+			("document", DOCUMENT)
+		};
 		let record_path = root.join(format!("{prefix}-{op}.json"));
 		let input_path = self.isolated_input_path(op);
 
 		{
-			let session_lock = if let Some((session_id, _, _)) = journal_meta {
-				Some(self.session_lock(format!("journal-{session_id}"))?)
-			} else {
-				None
+			let session_lock = match sid {
+				Some(session_id) => Some(self.session_lock(format!("journal-{session_id}"))?),
+				None => None,
 			};
 			let _session_guard = match &session_lock {
 				Some(lock) => Some(lock.lock().await),
 				None => None,
 			};
-			if let Some((session_id, run_id, instance)) = journal_meta {
+			if let Some((session_id, run_id, instance)) = session {
 				let session_path = root.join(format!("session-{session_id}.json"));
-				let binding = match read(&session_path) {
-					Ok(v) => v,
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-						return Ok(StatusCode::NOT_FOUND.into_response());
-					}
-					Err(_) => return Err(unavailable()),
-				};
+				let binding = recorded(&session_path, ABSENT_SESSION)?;
 				let current_instance = self.index()?.instance;
 				if binding["run_id"] != run_id.to_string()
 					|| binding["instance"] != current_instance.to_string()
 					|| instance != current_instance
 					|| binding["closed"] == true
 				{
-					return Ok(StatusCode::CONFLICT.into_response());
+					return Err(mismatch());
 				}
 			}
 			let _guard = self.isolated_lock.lock().await;
 			let mut record = if record_path.try_exists().map_err(|_| unavailable())? {
 				let saved = read(&record_path).map_err(|_| unavailable())?;
 				if let Some(refused) = saved["refused_intent"].as_str() {
-					if sid.is_some() || doc_intent_digest.as_deref() != Some(refused) {
-						return Ok(StatusCode::CONFLICT.into_response());
+					if intent.as_deref() != Some(refused) {
+						return Err(mismatch());
 					}
-					return json_reply(receipt(&saved)?);
+					return receipt(&saved);
 				}
 				if saved["profile"] != profile
 					|| saved["session_id"].as_str() != sid.map(|s| s.to_string()).as_deref()
-					|| saved["digest"] != request_digest
+					|| saved["digest"] != digest
 				{
-					return Ok(StatusCode::CONFLICT.into_response());
+					return Err(mismatch());
 				}
 				saved
 			} else {
+				// A request without a chunk only reads the receipt of earlier work.
+				let Some((offset, _)) = &chunk else {
+					return Err(absent("unknown isolated operation"));
+				};
 				if !self.config["node_guard"].is_object() || !self.admitted() {
 					return Err(unavailable());
 				}
-				let Some((offset, _)) = &parsed_chunk else {
-					return Err(bad());
-				};
 				if *offset != 0 {
 					return Err(bad());
 				}
@@ -811,7 +734,7 @@ impl Controller {
 					"pod_name": format!("operation-{op}"),
 					"session_id": sid.map(|s| s.to_string()),
 					"usage_tenant": usage_tenant,
-					"digest": request_digest,
+					"digest": digest,
 					"release_on_ack": release_on_ack,
 					"status": "awaiting_files",
 					"cancel": false,
@@ -832,7 +755,7 @@ impl Controller {
 
 			let mut needs_verify = false;
 			if record["status"] == "awaiting_files"
-				&& let Some((offset, data)) = parsed_chunk
+				&& let Some((offset, data)) = chunk
 			{
 				if !self.admitted() {
 					return Err(unavailable());
@@ -853,84 +776,42 @@ impl Controller {
 				}
 			}
 			if !needs_verify {
-				return json_reply(receipt(&record)?);
+				return receipt(&record);
 			}
 		}
 
 		#[cfg(test)]
-		maybe_pause_during_verify(op).await;
+		tests::pause(Pause::Verify, op).await;
 
 		let verify_path = input_path.clone();
-		let verify_digest = input_digest.clone();
 		let verified = tokio::task::spawn_blocking(move || {
-			verify_input_digest(&verify_path, input_size, &verify_digest)
+			verify_input_digest(&verify_path, input_size, &input_digest)
 		})
 		.await
 		.map_err(|_| unavailable())?;
 
-		{
-			let _guard = self.isolated_lock.lock().await;
-			let mut record = read(&record_path).map_err(|_| unavailable())?;
-			if record["cancel"] == true {
-				if record["status"] == "cancelled" && record["termination_confirmed"] == true {
-					return json_reply(receipt(&record)?);
+		let refused = loop {
+			match self.begin_work(op, &record_path, &verified).await {
+				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+					sleep(SPACE_RETRY).await;
 				}
-				self.drop_isolated_files(op);
-				record["status"] = json!("cancelled");
-				record["termination_confirmed"] = json!(true);
-				record["writer_frozen"] = json!(false);
-				record["stdout"] = json!("");
-				record["truncated"] = json!(false);
-				record["files"] = json!([]);
-				record["error"] = V::Null;
-				record["completed_at"] = json!(now());
-				record["result_digest"] = json!(result_digest(&record));
-				persist(&record_path, &record)?;
-				return json_reply(receipt(&record)?);
-			}
-			if let Err(err) = verified {
-				record["status"] = json!("cancelled");
-				record["cancel"] = json!(true);
-				record["termination_confirmed"] = json!(true);
-				record["writer_frozen"] = json!(false);
-				record["stdout"] = json!("");
-				record["truncated"] = json!(false);
-				record["files"] = json!([]);
-				record["error"] = V::Null;
-				record["completed_at"] = json!(now());
-				record["result_digest"] = json!(result_digest(&record));
-				persist(&record_path, &record)?;
-				self.drop_isolated_files(op);
-				return Err(err);
-			}
-			if record["status"] != "verifying" {
-				return json_reply(receipt(&record)?);
-			}
-			record["status"] = json!("running");
-			persist(&record_path, &record)?;
-		}
-
-		let exec_profile = if let Some((args, outputs, output_bytes, disk_bytes)) = doc_spec {
-			Profile::Document {
-				input_path: input_path.clone(),
-				input_size,
-				args,
-				outputs,
-				output_bytes,
-				disk_bytes,
-				seconds,
-				output_dir: self.isolated_output_dir(op),
-			}
-		} else {
-			Profile::Query {
-				code: code.unwrap_or_default(),
-				input_path: input_path.clone(),
-				seconds,
+				begun => break begun?,
 			}
 		};
-		let outcome = match self.ephemeral(op, exec_profile).await {
+		if let Some(receipt) = refused {
+			return Ok(receipt);
+		}
+
+		let outcome = match self.ephemeral(op, work).await {
 			Ok(value) => Some(value),
-			Err(_) => {
+			Err(failure) => {
+				let error = match failure.downcast_ref::<DocumentFailure>() {
+					Some(cause) => json!({"code": cause.code, "message": cause.message}),
+					None => json!({
+						"code": "SANDBOX_FAILED",
+						"message": "The isolated sandbox did not complete the operation",
+					}),
+				};
 				let retired = self.retire_isolated(op).await.is_ok();
 				if retired {
 					Some(json!({
@@ -940,16 +821,69 @@ impl Controller {
 						"writer_frozen": false,
 						"termination_confirmed": true,
 						"files": [],
-						"error": "isolated execution failed",
+						"error": error,
 					}))
 				} else {
 					None
 				}
 			}
 		};
+		loop {
+			match self
+				.settle_work(op, sid, &record_path, outcome.as_ref())
+				.await
+			{
+				Err(full) if *full.code() == ExecutionPodErrorCode::RunnerDiskFull => {
+					sleep(SPACE_RETRY).await;
+				}
+				settled => return settled,
+			}
+		}
+	}
+	/// Record that the work of a verified input begins, or answer the receipt of
+	/// an operation that must not run.
+	async fn begin_work(
+		&self,
+		op: Uuid,
+		record_path: &Path,
+		verified: &Reply<()>,
+	) -> Reply<Option<IsolatedReceipt>> {
+		let _guard = self.isolated_lock.lock().await;
+		let mut record = read(record_path).map_err(|_| unavailable())?;
+		if record["cancel"] == true {
+			if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+				return receipt(&record).map(Some);
+			}
+			self.drop_isolated_files(op);
+			settle(&mut record, "cancelled", V::Null);
+			persist(record_path, &record)?;
+			return receipt(&record).map(Some);
+		}
+		if let Err(err) = verified {
+			record["cancel"] = json!(true);
+			settle(&mut record, "cancelled", V::Null);
+			persist(record_path, &record)?;
+			self.drop_isolated_files(op);
+			return Err(err.clone());
+		}
+		if record["status"] != "verifying" {
+			return receipt(&record).map(Some);
+		}
+		record["status"] = json!("running");
+		persist(record_path, &record)?;
+		Ok(None)
+	}
+	/// Publish what the work left, or the cancellation that came first.
+	async fn settle_work(
+		&self,
+		op: Uuid,
+		sid: Option<Uuid>,
+		record_path: &Path,
+		outcome: Option<&V>,
+	) -> Reply<IsolatedReceipt> {
 		let cancelled_in_flight = {
 			let _guard = self.isolated_lock.lock().await;
-			read(&record_path).map_err(|_| unavailable())?["cancel"] == true
+			self.unreleased(op, record_path)?["cancel"] == true
 		};
 		let cancel_retired = if cancelled_in_flight {
 			self.retire_isolated(op).await.is_ok()
@@ -957,53 +891,37 @@ impl Controller {
 			false
 		};
 		#[cfg(test)]
-		maybe_pause_before_final_lock(op).await;
+		tests::pause(Pause::Settle, op).await;
 		let _guard = self.isolated_lock.lock().await;
-		let mut current = read(&record_path).map_err(|_| unavailable())?;
+		let mut current = self.unreleased(op, record_path)?;
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
 		// Preserve an already confirmed terminal cancellation unchanged, and
 		// never claim termination_confirmed or delete staged files until retirement succeeds.
 		if current["cancel"] == true {
 			if current["status"] == "cancelled" && current["termination_confirmed"] == true {
-				return json_reply(receipt(&current)?);
+				// This worker may have copied outputs after the cancellation.
+				self.drop_isolated_files(op);
+				return receipt(&current);
 			}
-			current["writer_frozen"] = json!(false);
 			if cancel_retired {
 				self.drop_isolated_files(op);
-				current["status"] = json!("cancelled");
-				current["termination_confirmed"] = json!(true);
-				current["stdout"] = json!("");
-				current["truncated"] = json!(false);
-				current["files"] = json!([]);
-				current["error"] = V::Null;
-				current["completed_at"] = json!(now());
-				current["result_digest"] = json!(result_digest(&current));
+				settle(&mut current, "cancelled", V::Null);
 			} else {
-				if let Some(obj) = current.as_object_mut() {
-					obj.remove("files");
-					obj.remove("stdout");
-					obj.remove("result_digest");
-				}
+				leave_unconfirmed(&mut current);
 				current["status"] = json!("cancelling");
-				current["termination_confirmed"] = json!(false);
 			}
-			persist(&record_path, &current)?;
-			return json_reply(receipt(&current)?);
+			persist(record_path, &current)?;
+			return receipt(&current);
 		}
 		let Some(outcome) = outcome else {
 			// Execution failed and retirement could not be confirmed: keep pending/unconfirmed
 			// and preserve staged files until retirement succeeds.
-			current["termination_confirmed"] = json!(false);
-			current["writer_frozen"] = json!(false);
-			if let Some(obj) = current.as_object_mut() {
-				obj.remove("files");
-				obj.remove("stdout");
-				obj.remove("result_digest");
-			}
-			persist(&record_path, &current)?;
-			return json_reply(receipt(&current)?);
+			leave_unconfirmed(&mut current);
+			persist(record_path, &current)?;
+			return receipt(&current);
 		};
+		self.save_outputs(op, &outcome["outputs"])?;
 		for key in [
 			"status",
 			"stdout",
@@ -1019,782 +937,346 @@ impl Controller {
 		}
 		current["completed_at"] = json!(now());
 		current["result_digest"] = json!(result_digest(&current));
-		persist(&record_path, &current)?;
-		let _ = fs::remove_file(&input_path);
+		persist(record_path, &current)?;
+		let _ = fs::remove_file(self.isolated_input_path(op));
 		if let Some(session_id) = sid {
-			let sp = root.join(format!("session-{session_id}.json"));
+			let sp = self
+				.isolated_root()
+				.join(format!("session-{session_id}.json"));
 			if let Ok(mut sess) = read(&sp) {
 				sess["completed_at"] = current["completed_at"].clone();
 				let _ = persist(&sp, &sess);
 			}
 		}
-		json_reply(receipt(&current)?)
+		receipt(&current)
+	}
+	/// Keep the output bytes of a stopped operation until its acknowledgement.
+	fn save_outputs(&self, op: Uuid, outputs: &V) -> Reply<()> {
+		let Some(outputs) = outputs.as_object() else {
+			return Ok(());
+		};
+		let dir = self.isolated_output_dir(op);
+		for (object, data) in outputs {
+			let data = data.as_str().and_then(|data| STANDARD.decode(data).ok());
+			let data = data.ok_or_else(unavailable)?;
+			mkdir(&dir)
+				.and_then(|()| {
+					#[cfg(test)]
+					tests::space(&dir)?;
+					fs::write(dir.join(object), data)
+				})
+				.map_err(unwritten)?;
+		}
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl IsolatedControl for Controller {
+	async fn create_session(&self, request: CreateJournalSession) -> Reply<JournalSession> {
+		if !self.admitted() || !self.config["node_guard"].is_object() {
+			return Err(unavailable());
+		}
+		let session = JournalSession {
+			session_id: Uuid::new_v4(),
+			run_id: request.run_id,
+			instance: self.index()?.instance,
+		};
+		let path = format!("session-{}.json", session.session_id);
+		persist(&self.isolated_root().join(path), &json!(session))?;
+		Ok(session)
 	}
 
-	pub(crate) async fn isolated(&self, p: &Parts, body: Bytes) -> Reply<Response> {
-		let parts = p
-			.uri
-			.path()
-			.trim_start_matches('/')
-			.split('/')
-			.collect::<Vec<_>>();
-		let b: V = if body.is_empty() {
-			json!({})
-		} else {
-			serde_json::from_slice(&body).map_err(|_| bad())?
-		};
-		if !b.is_object() {
+	async fn session(&self, session: Uuid) -> Reply<JournalSessionState> {
+		let path = self.isolated_root().join(format!("session-{session}.json"));
+		let binding = recorded(&path, ABSENT_SESSION)?;
+		let instance = self.index()?.instance.to_string();
+		Ok(JournalSessionState {
+			session_id: session,
+			live: binding["closed"] != true && binding["instance"] == instance,
+		})
+	}
+
+	async fn query(&self, session: Uuid, request: JournalQuery) -> Reply<IsolatedReceipt> {
+		let seconds = u64::from(request.seconds.get());
+		if seconds > 600 || request.code.len() > 65536 {
 			return Err(bad());
 		}
+		self.submit_isolated(Submission {
+			operation: request.operation_id,
+			session: Some((session, request.run_id, request.instance)),
+			digest: manifest_digest(&request)?,
+			intent: None,
+			input_size: request.input.size,
+			input_digest: request.input.digest,
+			chunk: request.chunk,
+			usage_tenant: request.usage_tenant,
+			release_on_ack: false,
+			work: Profile::Query {
+				code: request.code,
+				input_path: self.isolated_input_path(request.operation_id),
+				seconds,
+			},
+		})
+		.await
+	}
+
+	async fn acknowledge_query(
+		&self,
+		session: Uuid,
+		ack: JournalAck,
+	) -> Reply<IsolatedAcknowledged> {
+		let op = ack.operation_id;
+		let _guard = self.isolated_lock.lock().await;
+		let path = self.isolated_root().join(format!("query-{op}.json"));
+		let mut record = recorded(&path, "unknown Journal query")?;
+		if record["session_id"] != session.to_string()
+			|| record["writer_frozen"] != true
+			|| record["result_digest"] != ack.result_digest
+		{
+			return Err(mismatch());
+		}
+		receipt(&record)?;
+		acknowledge(&mut record);
+		persist(&path, &record)?;
+		self.drop_isolated_files(op);
+		Ok(IsolatedAcknowledged { acknowledged: true })
+	}
+
+	async fn stop_session(
+		&self,
+		session: Uuid,
+		request: StopJournalSession,
+	) -> Reply<JournalStopped> {
 		let root = self.isolated_root();
-		match (&p.method, parts.as_slice()) {
-			(&Method::POST, ["v2", "journal-eval", "sessions"]) => {
-				check_exact_keys(&b, &["profile", "run_id"])?;
-				if b["profile"] != JOURNAL {
+		let lock = self.session_lock(format!("journal-{session}"))?;
+		let path = root.join(format!("session-{session}.json"));
+		let active_op = {
+			let _session_guard = lock.lock().await;
+			let _isolated_guard = self.isolated_lock.lock().await;
+			let mut binding = recorded(&path, ABSENT_SESSION)?;
+			let current_instance = self.index()?.instance;
+			if binding["run_id"] != request.run_id.to_string()
+				|| binding["instance"] != current_instance.to_string()
+				|| request.instance != current_instance
+			{
+				return Err(mismatch());
+			}
+			binding["closed"] = json!(true);
+			persist(&path, &binding)?;
+			let active_op = binding["operation_id"]
+				.as_str()
+				.and_then(|s| Uuid::parse_str(s).ok());
+			if let Some(op) = active_op {
+				let qpath = root.join(format!("query-{op}.json"));
+				if let Ok(mut q) = read(&qpath) {
+					request_cancel(&mut q);
+					persist(&qpath, &q)?;
+				}
+			}
+			active_op
+		};
+		// Retire outside session_lock and isolated_lock so in-flight
+		// queries or other stops cannot deadlock or block for 600s.
+		if let Some(op) = active_op
+			&& self.retire_isolated(op).await.is_err()
+		{
+			return Ok(JournalStopped {
+				termination_confirmed: false,
+			});
+		}
+		let _session_guard = lock.lock().await;
+		let _isolated_guard = self.isolated_lock.lock().await;
+		if let Some(op) = active_op {
+			let qpath = root.join(format!("query-{op}.json"));
+			if let Ok(mut q) = read(&qpath) {
+				q["termination_confirmed"] = json!(true);
+				if q["status"] == "cancelling" {
+					q["status"] = json!("cancelled");
+				}
+				q["acknowledged"] = json!(true);
+				q["completed_at"] = json!(now());
+				persist(&qpath, &q)?;
+				self.drop_isolated_files(op);
+			}
+		}
+		let mut binding = read(&path).map_err(|_| unavailable())?;
+		binding["termination_confirmed"] = json!(true);
+		binding["completed_at"] = json!(now());
+		persist(&path, &binding)?;
+		Ok(JournalStopped {
+			termination_confirmed: true,
+		})
+	}
+
+	async fn document_limits(&self) -> Reply<DocumentLimits> {
+		Ok(self.isolated_limits())
+	}
+
+	async fn submit_document(&self, job: DocumentJob) -> Reply<IsolatedReceipt> {
+		self.check_document(&job)?;
+		let (args, outputs) = document_command(&job.operation)?;
+		let op = job.operation_id;
+		self.submit_isolated(Submission {
+			operation: op,
+			session: None,
+			digest: manifest_digest(&job)?,
+			intent: Some(intent_digest(&job)?),
+			input_size: job.input.size,
+			input_digest: job.input.digest,
+			chunk: job.chunk,
+			usage_tenant: job.usage_tenant,
+			release_on_ack: job.release_on_ack,
+			work: Profile::Document {
+				input_path: self.isolated_input_path(op),
+				input_size: job.input.size,
+				args,
+				outputs,
+				output_bytes: job.output_bytes.get().into(),
+				disk_bytes: job.disk_bytes.get().into(),
+				seconds: job.seconds.get().into(),
+			},
+		})
+		.await
+	}
+
+	async fn document(&self, operation: Uuid) -> Reply<IsolatedReceipt> {
+		let _guard = self.isolated_lock.lock().await;
+		receipt(&recorded(&self.document_path(operation), ABSENT_JOB)?)
+	}
+
+	async fn cancel_document(
+		&self,
+		op: Uuid,
+		intent: Option<CancelDocumentJob>,
+	) -> Reply<IsolatedReceipt> {
+		let intent = match intent {
+			Some(CancelDocumentJob { instance, job }) => {
+				if job.operation_id != op {
 					return Err(bad());
 				}
-				let run_id = field(&b, "run_id")?;
-				if !self.admitted() || !self.config["node_guard"].is_object() {
-					return Err(unavailable());
+				// The limits of a new job do not apply: they may have shrunk since
+				// this one was sent, and it must still be possible to end it.
+				if !valid_digest(&job.input.digest) {
+					return Err(bad());
 				}
-				let session = Uuid::new_v4();
-				let instance = self.index()?.instance;
-				let binding = json!({
-					"session_id": session.to_string(),
-					"run_id": run_id.to_string(),
-					"instance": instance.to_string(),
+				document_command(&job.operation)?;
+				Some((instance, intent_digest(&job)?, job.release_on_ack))
+			}
+			None => None,
+		};
+		let path = self.document_path(op);
+		{
+			let _guard = self.isolated_lock.lock().await;
+			let current_instance = self.index()?.instance;
+			if !path.try_exists().map_err(|_| unavailable())? {
+				// Another instance has another journal, whose silence proves
+				// nothing, so its cancellation stays absent.
+				let Some((_, refused, release_on_ack)) =
+					intent.filter(|(instance, ..)| *instance == current_instance)
+				else {
+					return Err(absent(ABSENT_JOB));
+				};
+				let mut record = json!({
+					"profile": DOCUMENT,
+					"operation_id": op.to_string(),
+					"pod_name": format!("operation-{op}"),
+					"digest": refused,
+					"refused_intent": refused,
+					"release_on_ack": release_on_ack,
+					"cancel": true,
+					"acknowledged": false,
 				});
-				persist(&root.join(format!("session-{session}.json")), &binding)?;
-				json_reply(binding)
-			}
-			(&Method::GET, ["v2", "journal-eval", "sessions", key]) => {
-				let session = id(key)?;
-				let path = root.join(format!("session-{session}.json"));
-				match read(&path) {
-					Ok(v) => json_reply(v),
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-						Ok(StatusCode::NOT_FOUND.into_response())
-					}
-					Err(_) => Err(unavailable()),
-				}
-			}
-			(&Method::POST, ["v2", "journal-eval", "sessions", key, "query"]) => {
-				let session = id(key)?;
-				self.submit_isolated(b, Some(session)).await
-			}
-			(&Method::POST, ["v2", "journal-eval", "sessions", key, "ack"]) => {
-				let session = id(key)?;
-				check_exact_keys(&b, &["operation_id", "result_digest"])?;
-				let op = field(&b, "operation_id")?;
-				let want = b["result_digest"].as_str().ok_or_else(bad)?;
-				let _guard = self.isolated_lock.lock().await;
-				let path = root.join(format!("query-{op}.json"));
-				let mut record = match read(&path) {
-					Ok(v) => v,
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-						return Ok(StatusCode::NOT_FOUND.into_response());
-					}
-					Err(_) => return Err(unavailable()),
-				};
-				if record["profile"] != JOURNAL
-					|| record["session_id"] != session.to_string()
-					|| record["writer_frozen"] != true
-					|| record["result_digest"].as_str() != Some(want)
-				{
-					return Ok(StatusCode::CONFLICT.into_response());
-				}
-				receipt(&record)?;
-				record["acknowledged"] = json!(true);
-				if let Some(obj) = record.as_object_mut() {
-					obj.remove("stdout");
-					obj.remove("files");
-				}
+				settle(&mut record, "cancelled", V::Null);
 				persist(&path, &record)?;
-				self.drop_isolated_files(op);
-				json_reply(json!({"acknowledged": true}))
+				return receipt(&record);
 			}
-			(&Method::POST, ["v2", "journal-eval", "sessions", key, "stop"]) => {
-				let session = id(key)?;
-				check_exact_keys(&b, &["run_id", "instance"])?;
-				let run_id = field(&b, "run_id")?;
-				let instance = field(&b, "instance")?;
-				let lock = self.session_lock(format!("journal-{session}"))?;
-				let path = root.join(format!("session-{session}.json"));
-				let active_op = {
-					let _session_guard = lock.lock().await;
-					let _isolated_guard = self.isolated_lock.lock().await;
-					let mut binding = match read(&path) {
-						Ok(v) => v,
-						Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-							return Ok(StatusCode::NOT_FOUND.into_response());
-						}
-						Err(_) => return Err(unavailable()),
-					};
-					let current_instance = self.index()?.instance;
-					if binding["run_id"] != run_id.to_string()
-						|| binding["instance"] != current_instance.to_string()
-						|| instance != current_instance
-					{
-						return Ok(StatusCode::CONFLICT.into_response());
+			let mut record = recorded(&path, ABSENT_JOB)?;
+			if let Some(refused) = record["refused_intent"].as_str() {
+				if let Some((instance, wanted, _)) = &intent {
+					if *instance != current_instance {
+						return Err(absent(ABSENT_JOB));
 					}
-					binding["closed"] = json!(true);
-					persist(&path, &binding)?;
-					let active_op = binding["operation_id"]
-						.as_str()
-						.and_then(|s| Uuid::parse_str(s).ok());
-					if let Some(op) = active_op {
-						let qpath = root.join(format!("query-{op}.json"));
-						if let Ok(mut q) = read(&qpath) {
-							q["cancel"] = json!(true);
-							if matches!(
-								q["status"].as_str(),
-								Some("awaiting_files" | "verifying" | "running")
-							) {
-								q["status"] = json!("cancelling");
-							}
-							persist(&qpath, &q)?;
-						}
-					}
-					active_op
-				};
-				// Retire outside session_lock and isolated_lock so in-flight
-				// queries or other stops cannot deadlock or block for 600s.
-				if let Some(op) = active_op
-					&& self.retire_isolated(op).await.is_err()
-				{
-					return json_reply(json!({"termination_confirmed": false}));
-				}
-				let _session_guard = lock.lock().await;
-				let _isolated_guard = self.isolated_lock.lock().await;
-				if let Some(op) = active_op {
-					let qpath = root.join(format!("query-{op}.json"));
-					if let Ok(mut q) = read(&qpath) {
-						q["termination_confirmed"] = json!(true);
-						if matches!(
-							q["status"].as_str(),
-							Some("awaiting_files" | "verifying" | "running" | "cancelling")
-						) {
-							q["status"] = json!("cancelled");
-						}
-						q["acknowledged"] = json!(true);
-						q["completed_at"] = json!(now());
-						persist(&qpath, &q)?;
-						self.drop_isolated_files(op);
+					if wanted != refused {
+						return Err(mismatch());
 					}
 				}
-				let mut binding = read(&path).map_err(|_| unavailable())?;
-				binding["termination_confirmed"] = json!(true);
-				binding["completed_at"] = json!(now());
-				persist(&path, &binding)?;
-				json_reply(json!({"termination_confirmed": true}))
+				return receipt(&record);
 			}
-			(&Method::GET, ["v2", "document-jobs", "limits"]) => {
-				let output_bytes = self.config["output_bytes"]
-					.as_u64()
-					.unwrap_or(8 << 20)
-					.min(u32::MAX as u64);
-				let disk_bytes = self.config["working_bytes"]
-					.as_u64()
-					.unwrap_or(64 << 20)
-					.min(u32::MAX as u64);
-				json_reply(json!({"output_bytes": output_bytes, "disk_bytes": disk_bytes}))
+			if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+				return receipt(&record);
 			}
-			(&Method::POST, ["v2", "document-jobs"]) => self.submit_isolated(b, None).await,
-			(_, ["v2", "document-jobs", key, rest @ ..]) => {
-				let op = id(key)?;
-				let path = root.join(format!("document-{op}.json"));
-				match (&p.method, rest) {
-					(&Method::GET, []) => {
-						let _guard = self.isolated_lock.lock().await;
-						let record = match read(&path) {
-							Ok(v) => v,
-							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-								return Ok(StatusCode::NOT_FOUND.into_response());
-							}
-							Err(_) => return Err(unavailable()),
-						};
-						json_reply(receipt(&record)?)
-					}
-					(&Method::POST, ["cancel"]) => {
-						let typed_cancel = if b.as_object().is_some_and(|m| m.is_empty()) {
-							None
-						} else {
-							check_exact_keys(&b, &["instance", "job"])?;
-							let req_instance = field(&b, "instance")?;
-							let job = &b["job"];
-							if !job.is_object() || field(job, "operation_id")? != op {
-								return Err(bad());
-							}
-							let (_, _, _, _, _, _, release_on_ack) =
-								self.validate_document_manifest(job, true)?;
-							Some((req_instance, intent_digest(job), release_on_ack))
-						};
-						{
-							let _guard = self.isolated_lock.lock().await;
-							let mut record = match read(&path) {
-								Ok(v) => v,
-								Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-									let Some((req_instance, refused, release_on_ack)) =
-										typed_cancel
-									else {
-										return Ok(StatusCode::NOT_FOUND.into_response());
-									};
-									let current_instance = self.index()?.instance;
-									if req_instance != current_instance {
-										return Ok(StatusCode::NOT_FOUND.into_response());
-									}
-									let mut record = json!({
-										"profile": DOCUMENT,
-										"operation_id": op.to_string(),
-										"pod_name": format!("operation-{op}"),
-										"digest": refused,
-										"refused_intent": refused,
-										"release_on_ack": release_on_ack,
-										"status": "cancelled",
-										"cancel": true,
-										"writer_frozen": false,
-										"termination_confirmed": true,
-										"acknowledged": false,
-										"stdout": "",
-										"truncated": false,
-										"files": [],
-										"error": V::Null,
-										"completed_at": now(),
-									});
-									record["result_digest"] = json!(result_digest(&record));
-									persist(&path, &record)?;
-									return json_reply(receipt(&record)?);
-								}
-								Err(_) => return Err(unavailable()),
-							};
-							if record["profile"] != DOCUMENT {
-								return Ok(StatusCode::NOT_FOUND.into_response());
-							}
-							if let Some(refused) = record["refused_intent"].as_str() {
-								if let Some((req_instance, want_intent, _)) = &typed_cancel {
-									if *req_instance != self.index()?.instance {
-										return Ok(StatusCode::NOT_FOUND.into_response());
-									}
-									if want_intent != refused {
-										return Ok(StatusCode::CONFLICT.into_response());
-									}
-								}
-								return json_reply(receipt(&record)?);
-							}
-							if record["status"] == "cancelled"
-								&& record["termination_confirmed"] == true
-							{
-								return json_reply(receipt(&record)?);
-							}
-							record["cancel"] = json!(true);
-							if matches!(
-								record["status"].as_str(),
-								Some("awaiting_files" | "verifying" | "running")
-							) {
-								record["status"] = json!("cancelling");
-							}
-							persist(&path, &record)?;
-						}
-						// Retire outside isolated_lock so in-flight workers cannot deadlock.
-						self.retire_isolated(op).await?;
-						let _guard = self.isolated_lock.lock().await;
-						let mut record = read(&path).map_err(|_| unavailable())?;
-						self.drop_isolated_files(op);
-						if record["status"] != "completed" || record["cancel"] == true {
-							record["status"] = json!("cancelled");
-							record["writer_frozen"] = json!(false);
-							record["stdout"] = json!("");
-							record["truncated"] = json!(false);
-							record["files"] = json!([]);
-							record["error"] = V::Null;
-						}
-						record["termination_confirmed"] = json!(true);
-						record["completed_at"] = json!(now());
-						record["result_digest"] = json!(result_digest(&record));
-						persist(&path, &record)?;
-						json_reply(receipt(&record)?)
-					}
-					(&Method::POST, ["ack"]) => {
-						check_exact_keys(&b, &["result_digest"])?;
-						let want = b["result_digest"].as_str().ok_or_else(bad)?;
-						let _guard = self.isolated_lock.lock().await;
-						let mut record = match read(&path) {
-							Ok(v) => v,
-							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-								return Ok(StatusCode::NOT_FOUND.into_response());
-							}
-							Err(_) => return Err(unavailable()),
-						};
-						let current_receipt = receipt(&record)?;
-						if current_receipt["termination_confirmed"] != true
-							|| record["result_digest"].as_str() != Some(want)
-						{
-							return Ok(StatusCode::CONFLICT.into_response());
-						}
-						self.drop_isolated_files(op);
-						if record["release_on_ack"] == true {
-							let _ = fs::remove_file(&path);
-						} else {
-							record["acknowledged"] = json!(true);
-							if let Some(obj) = record.as_object_mut() {
-								obj.remove("files");
-								obj.remove("stdout");
-							}
-							persist(&path, &record)?;
-						}
-						json_reply(json!({"acknowledged": true}))
-					}
-					(&Method::GET, ["files", file]) => {
-						let _guard = self.isolated_lock.lock().await;
-						let record = match read(&path) {
-							Ok(v) => v,
-							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-								return Ok(StatusCode::NOT_FOUND.into_response());
-							}
-							Err(_) => return Err(unavailable()),
-						};
-						let current_receipt = receipt(&record)?;
-						if current_receipt["termination_confirmed"] != true
-							|| record["result_digest"].is_null()
-						{
-							return Ok(StatusCode::CONFLICT.into_response());
-						}
-						let Some(entry) = current_receipt["files"]
-							.as_array()
-							.and_then(|files| files.iter().find(|f| f["path"] == *file))
-						else {
-							return Ok(StatusCode::NOT_FOUND.into_response());
-						};
-						let offset = p
-							.uri
-							.query()
-							.unwrap_or("")
-							.split('&')
-							.find_map(|s| s.strip_prefix("offset="))
-							.unwrap_or("0")
-							.parse::<u64>()
-							.map_err(|_| bad())?;
-						let size = entry["size"].as_u64().ok_or_else(unavailable)?;
-						if offset > size {
-							return Err(bad());
-						}
-						let object_id = entry["object_id"].as_str().ok_or_else(unavailable)?;
-						let mut f = File::open(self.isolated_output_dir(op).join(object_id))
-							.map_err(|_| status_err(StatusCode::NOT_FOUND))?;
-						f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
-						let mut buf = Vec::new();
-						f.take(CHUNK_LIMIT as u64)
-							.read_to_end(&mut buf)
-							.map_err(|_| unavailable())?;
-						json_reply(json!({
-							"data": STANDARD.encode(&buf),
-							"offset": offset,
-							"size": size,
-							"digest": entry["digest"],
-						}))
-					}
-					_ => Ok(StatusCode::NOT_FOUND.into_response()),
-				}
-			}
-			_ => Ok(StatusCode::NOT_FOUND.into_response()),
+			request_cancel(&mut record);
+			persist(&path, &record)?;
 		}
+		// Retire outside isolated_lock so in-flight workers cannot deadlock.
+		self.retire_isolated(op).await?;
+		let _guard = self.isolated_lock.lock().await;
+		let mut record = read(&path).map_err(|_| unavailable())?;
+		self.drop_isolated_files(op);
+		settle(&mut record, "cancelled", V::Null);
+		persist(&path, &record)?;
+		receipt(&record)
+	}
+
+	async fn acknowledge_document(
+		&self,
+		op: Uuid,
+		ack: DocumentAck,
+	) -> Reply<IsolatedAcknowledged> {
+		let path = self.document_path(op);
+		let _guard = self.isolated_lock.lock().await;
+		let mut record = recorded(&path, ABSENT_JOB)?;
+		if !receipt(&record)?.termination_confirmed || record["result_digest"] != ack.result_digest
+		{
+			return Err(mismatch());
+		}
+		self.drop_isolated_files(op);
+		if record["release_on_ack"] == true {
+			let _ = fs::remove_file(&path);
+		} else {
+			acknowledge(&mut record);
+			persist(&path, &record)?;
+		}
+		Ok(IsolatedAcknowledged { acknowledged: true })
+	}
+
+	async fn document_output(
+		&self,
+		op: Uuid,
+		file: OutputName,
+		offset: u64,
+	) -> Reply<DocumentChunk> {
+		let _guard = self.isolated_lock.lock().await;
+		let record = recorded(&self.document_path(op), ABSENT_JOB)?;
+		let current = receipt(&record)?;
+		if !current.termination_confirmed || record["result_digest"].is_null() {
+			return Err(mismatch());
+		}
+		let output = current
+			.files
+			.unwrap_or_default()
+			.into_iter()
+			.find(|output| output.path == file)
+			.ok_or_else(|| conflict("the Document job wrote no such output"))?;
+		if offset > output.size {
+			return Err(bad());
+		}
+		let mut f = File::open(self.isolated_output_dir(op).join(&output.object_id))
+			.map_err(|_| unavailable())?;
+		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
+		let mut buf = Vec::new();
+		f.take(CHUNK_LIMIT as u64)
+			.read_to_end(&mut buf)
+			.map_err(|_| unavailable())?;
+		Ok(DocumentChunk {
+			data: STANDARD.encode(&buf),
+			offset,
+			size: output.size,
+			digest: output.digest,
+		})
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Watch};
-	use k8s_openapi::{
-		api::{core::v1::Pod, networking::v1::NetworkPolicy},
-		apimachinery::pkg::apis::meta::v1::Status,
-	};
-	use std::sync::{Arc, Mutex};
-
-	#[test]
-	fn document_dispatch_rejects_command_and_page_injection() {
-		for op in [
-			json!({"kind":"shell"}),
-			json!({"kind":"extract","mode":"all","command":"sh"}),
-			json!({"kind":"render","page":"1; id","options":{}}),
-			json!({"kind":"documents","action":"read","output":"../escape.txt"}),
-		] {
-			assert!(document_command(&op).is_err(), "{op}");
-		}
-		let (args, outputs) = document_command(&json!({"kind":"extract","mode":"count"})).unwrap();
-		assert_eq!(args, ["python3", "-I", "/opt/aidash/extract.py", "--count"]);
-		assert_eq!(outputs, ["extracted.txt", "outline.json"]);
-		let (render_args, render_outputs) =
-			document_command(&json!({"kind":"render","page":1,"options":{"dpi":150}})).unwrap();
-		assert_eq!(render_args[0], SANDBOX_TOOLS);
-		assert_eq!(render_args[1], "render");
-		assert_eq!(render_args[2], "1");
-		assert_eq!(render_outputs, ["page.png"]);
-	}
-
-	#[derive(Clone, Default)]
-	struct RaceKube {
-		pods: Arc<Mutex<std::collections::HashMap<String, Pod>>>,
-	}
-
-	#[async_trait::async_trait]
-	impl KubeTransport for RaceKube {
-		fn namespace(&self, _: &str) -> Option<Arc<dyn KubeTransport>> {
-			Some(Arc::new(self.clone()))
-		}
-		async fn create(&self, pod: &Pod) -> anyhow::Result<Pod> {
-			let mut p = pod.clone();
-			p.metadata.uid = Some("00000000-0000-0000-0000-000000000099".into());
-			p.spec.get_or_insert_default().node_name = Some("test".into());
-			p.status = Some(serde_json::from_value(json!({
-				"phase": "Running",
-				"conditions": [{"type": "Ready", "status": "True"}],
-				"containerStatuses": [{
-					"name": "execution",
-					"ready": true,
-					"restartCount": 0,
-					"image": "runner",
-					"imageID": "runner",
-					"containerID": format!("containerd://{}", "a".repeat(64)),
-					"state": {"running": {}}
-				}]
-			}))?);
-			self.pods
-				.lock()
-				.unwrap()
-				.insert(p.metadata.name.clone().unwrap(), p.clone());
-			Ok(p)
-		}
-		async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
-			Ok(self.pods.lock().unwrap().get(name).cloned())
-		}
-		async fn list(&self, labels: &str) -> anyhow::Result<Vec<Pod>> {
-			if labels.contains("guard") {
-				let guard: Pod = serde_json::from_value(json!({
-					"metadata": {"name": "guard", "uid": "guard-uid"},
-					"spec": {"nodeName": "test"},
-					"status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
-				}))?;
-				return Ok(vec![guard]);
-			}
-			Ok(self.pods.lock().unwrap().values().cloned().collect())
-		}
-		async fn delete(&self, name: &str, _: &str, _: Duration) -> anyhow::Result<()> {
-			self.pods.lock().unwrap().remove(name);
-			Ok(())
-		}
-		async fn patch(&self, name: &str, _: V) -> anyhow::Result<Pod> {
-			self.pods
-				.lock()
-				.unwrap()
-				.get(name)
-				.cloned()
-				.ok_or_else(|| anyhow::anyhow!("missing pod"))
-		}
-		async fn resize(&self, name: &str, patch: V) -> anyhow::Result<Pod> {
-			self.patch(name, patch).await
-		}
-		fn watch(&self, _: &str) -> Watch {
-			Box::pin(futures::stream::pending())
-		}
-		async fn apply_policy(&self, _: &NetworkPolicy) -> anyhow::Result<()> {
-			Ok(())
-		}
-		async fn exec(&self, r: Exec) -> Execution {
-			let cmd = r.command.join(" ");
-			let payload = if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
-				json!({"protocol_version":"1.0.0","capabilities":["limits","freeze","read","terminate","v2_limits","v2_ready","node-cache"]})
-			} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
-				json!({"protocol_version":"1.0.0","capabilities":["render","overlay","browser"]})
-			} else if cmd.contains("aidash-node-guard") {
-				let req: V = serde_json::from_slice(&r.input).unwrap_or_default();
-				match req["action"].as_str().unwrap_or("") {
-					"limits" => {
-						json!({"cpu":2.0,"memory_bytes":2147483648_u64,"processes":128,"host_tasks":512,"swap_bytes":0,"working_bytes":4096,"temporary_bytes":4096})
-					}
-					"freeze" => {
-						json!({"writer_frozen":true,"pod_uid":req["pod_uid"],"container_id":req["container_id"]})
-					}
-					"read" => json!({"data": STANDARD.encode(b"ok")}),
-					"terminate" => json!({"termination_confirmed":true}),
-					_ => json!({}),
-				}
-			} else if cmd.contains("probe.py") {
-				json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":true,"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{}})
-			} else if cmd.contains("extract.py") {
-				json!({"state":"ready","units":1,"output":"extracted.txt"})
-			} else {
-				json!({})
-			};
-			Execution {
-				stdout: Output {
-					data: serde_json::to_vec(&payload).unwrap(),
-					truncated: false,
-				},
-				stderr: Output::default(),
-				outcome: Outcome::Remote(Box::new(Status {
-					status: Some("Success".into()),
-					..Default::default()
-				})),
-			}
-		}
-	}
-
-	async fn response_json(resp: Response) -> (StatusCode, V) {
-		let status = resp.status();
-		let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-			.await
-			.unwrap();
-		let value = serde_json::from_slice(&bytes).unwrap_or(V::Null);
-		(status, value)
-	}
-
-	#[tokio::test]
-	async fn worker_settlement_preserves_confirmed_cancellation_receipt() {
-		let root = tempfile::tempdir().unwrap();
-		let cfg = json!({
-			"runtime_class": "runsc",
-			"image": "runner",
-			"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
-			"cpu": 2,
-			"host_tasks": 512,
-			"processes": 128,
-			"memory_bytes": 2147483648_u64,
-			"working_bytes": 4096,
-			"temporary_bytes": 4096,
-			"output_bytes": 4096,
-		});
-		let controller = Arc::new(Controller::new(
-			Arc::new(RaceKube::default()),
-			root.path().into(),
-			cfg,
-		));
-		controller.initialize().await.unwrap();
-
-		let op = Uuid::new_v4();
-		let payload = b"hello";
-		let digest = hex::encode(Sha256::digest(payload));
-		let body = json!({
-			"profile": "document",
-			"operation_id": op,
-			"usage_tenant": "tenant",
-			"seconds": 30,
-			"output_bytes": 1024,
-			"disk_bytes": 2048,
-			"operation": {"kind": "extract", "mode": "count"},
-			"input": {"path": "original", "size": payload.len(), "digest": digest},
-			"chunk": {"offset": 0, "data": STANDARD.encode(payload)},
-		});
-
-		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-		settlement_hooks()
-			.lock()
-			.unwrap()
-			.insert(op, (entered_tx, release_rx));
-
-		let worker_ctrl = Arc::clone(&controller);
-		let worker = tokio::spawn(async move {
-			let resp = worker_ctrl.submit_isolated(body, None).await.unwrap();
-			response_json(resp).await
-		});
-
-		// Pause right after worker sampled `cancel == false`, before final isolated_lock.
-		entered_rx.await.unwrap();
-
-		// Complete cancellation while worker is paused.
-		let cancel_req = axum::http::Request::builder()
-			.method(Method::POST)
-			.uri(format!("/v2/document-jobs/{op}/cancel"))
-			.body(())
-			.unwrap()
-			.into_parts()
-			.0;
-		let (cancel_status, cancel_receipt) = response_json(
-			controller
-				.isolated(&cancel_req, Bytes::from_static(b"{}"))
-				.await
-				.unwrap(),
-		)
-		.await;
-		assert_eq!(cancel_status, StatusCode::OK);
-		assert_eq!(cancel_receipt["status"], "cancelled");
-		assert_eq!(cancel_receipt["termination_confirmed"], true);
-		assert!(cancel_receipt["result_digest"].as_str().is_some());
-
-		// Resume worker settlement: it must keep the confirmed receipt unchanged.
-		let _ = release_tx.send(());
-		let (worker_status, worker_receipt) = worker.await.unwrap();
-		assert_eq!(worker_status, StatusCode::OK);
-		assert_eq!(worker_receipt, cancel_receipt);
-
-		// Subsequent GET must retain that exact same terminal cancelled receipt.
-		let get_req = axum::http::Request::builder()
-			.method(Method::GET)
-			.uri(format!("/v2/document-jobs/{op}"))
-			.body(())
-			.unwrap()
-			.into_parts()
-			.0;
-		let (get_status, get_receipt) =
-			response_json(controller.isolated(&get_req, Bytes::new()).await.unwrap()).await;
-		assert_eq!(get_status, StatusCode::OK);
-		assert_eq!(get_receipt, cancel_receipt);
-	}
-
-	#[tokio::test]
-	async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
-		let root = tempfile::tempdir().unwrap();
-		let kube = RaceKube::default();
-		let cfg = json!({
-			"runtime_class": "runsc",
-			"image": "runner",
-			"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
-			"cpu": 2,
-			"host_tasks": 512,
-			"processes": 128,
-			"memory_bytes": 2147483648_u64,
-			"working_bytes": 4096,
-			"temporary_bytes": 4096,
-			"output_bytes": 4096,
-		});
-		let controller = Arc::new(Controller::new(
-			Arc::new(kube.clone()),
-			root.path().into(),
-			cfg,
-		));
-		controller.initialize().await.unwrap();
-
-		let op_a = Uuid::new_v4();
-		let payload_a = vec![b'X'; 8192];
-		let body_a = json!({
-			"profile": "document",
-			"operation_id": op_a,
-			"usage_tenant": "tenant",
-			"seconds": 30,
-			"output_bytes": 1024,
-			"disk_bytes": 2048,
-			"operation": {"kind": "extract", "mode": "count"},
-			"input": {
-				"path": "original",
-				"size": payload_a.len(),
-				"digest": hex::encode(Sha256::digest(&payload_a)),
-			},
-			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_a)},
-		});
-
-		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-		verify_hooks()
-			.lock()
-			.unwrap()
-			.insert(op_a, (entered_tx, release_rx));
-
-		let ctrl_a = Arc::clone(&controller);
-		let worker_a = tokio::spawn(async move {
-			let resp = ctrl_a.submit_isolated(body_a, None).await.unwrap();
-			response_json(resp).await
-		});
-
-		// Wait until job A is parked in full-file digest verification outside isolated_lock.
-		entered_rx.await.unwrap();
-
-		// Unrelated job B can stage, cancel, and ACK while job A is verifying!
-		let op_b = Uuid::new_v4();
-		let payload_b = b"unrelated-doc";
-		let body_b = json!({
-			"profile": "document",
-			"operation_id": op_b,
-			"usage_tenant": "tenant",
-			"seconds": 30,
-			"output_bytes": 1024,
-			"disk_bytes": 2048,
-			"operation": {"kind": "extract", "mode": "count"},
-			"input": {
-				"path": "original",
-				"size": payload_b.len(),
-				"digest": hex::encode(Sha256::digest(payload_b)),
-			},
-			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_b[..4])},
-		});
-		let (b_stage_status, b_stage) = tokio::time::timeout(Duration::from_secs(3), async {
-			response_json(controller.submit_isolated(body_b, None).await.unwrap()).await
-		})
-		.await
-		.expect("unrelated job blocked by job A digest verification");
-		assert_eq!(b_stage_status, StatusCode::OK);
-		assert_eq!(b_stage["status"], "awaiting_files");
-
-		let cancel_b_req = axum::http::Request::builder()
-			.method(Method::POST)
-			.uri(format!("/v2/document-jobs/{op_b}/cancel"))
-			.body(())
-			.unwrap()
-			.into_parts()
-			.0;
-		let (b_cancel_status, b_cancel) = tokio::time::timeout(Duration::from_secs(3), async {
-			response_json(
-				controller
-					.isolated(&cancel_b_req, Bytes::from_static(b"{}"))
-					.await
-					.unwrap(),
-			)
-			.await
-		})
-		.await
-		.expect("unrelated cancel blocked by job A digest verification");
-		assert_eq!(b_cancel_status, StatusCode::OK);
-		assert_eq!(b_cancel["status"], "cancelled");
-		assert_eq!(b_cancel["termination_confirmed"], true);
-
-		let ack_b_req = axum::http::Request::builder()
-			.method(Method::POST)
-			.uri(format!("/v2/document-jobs/{op_b}/ack"))
-			.body(())
-			.unwrap()
-			.into_parts()
-			.0;
-		let ack_b_body =
-			Bytes::from(json!({"result_digest": b_cancel["result_digest"]}).to_string());
-		let (b_ack_status, b_ack) = tokio::time::timeout(Duration::from_secs(3), async {
-			response_json(controller.isolated(&ack_b_req, ack_b_body).await.unwrap()).await
-		})
-		.await
-		.expect("unrelated ACK blocked by job A digest verification");
-		assert_eq!(b_ack_status, StatusCode::OK);
-		assert_eq!(b_ack["acknowledged"], true);
-
-		// Cancel job A while its verifier is still parked.
-		let cancel_a_req = axum::http::Request::builder()
-			.method(Method::POST)
-			.uri(format!("/v2/document-jobs/{op_a}/cancel"))
-			.body(())
-			.unwrap()
-			.into_parts()
-			.0;
-		let (a_cancel_status, a_cancel) = response_json(
-			controller
-				.isolated(&cancel_a_req, Bytes::from_static(b"{}"))
-				.await
-				.unwrap(),
-		)
-		.await;
-		assert_eq!(a_cancel_status, StatusCode::OK);
-		assert_eq!(a_cancel["status"], "cancelled");
-		assert_eq!(a_cancel["termination_confirmed"], true);
-
-		// Resume job A's verifier: it must NOT dispatch a Pod and must preserve the cancelled receipt.
-		let _ = release_tx.send(());
-		let (a_worker_status, a_worker) = worker_a.await.unwrap();
-		assert_eq!(a_worker_status, StatusCode::OK);
-		assert_eq!(a_worker, a_cancel);
-		assert!(
-			!kube
-				.pods
-				.lock()
-				.unwrap()
-				.contains_key(&format!("operation-{op_a}")),
-			"cancelled job must not dispatch after paused verification"
-		);
-	}
-}
+mod tests;

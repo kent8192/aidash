@@ -30,6 +30,7 @@ fn manifest() -> serde_json::Value {
 			"probe",
 			"sandbox_v2",
 			"stop",
+			"stop-command",
 			"supervise"
 		]
 		.map(String::from)
@@ -192,16 +193,6 @@ fn prepare(args: &[&str]) -> Result<()> {
 	};
 	directory(h)?;
 	directory(v)?;
-	for name in ["scratch", "image-root"] {
-		mkdir(&v.join(name))?
-	}
-	if let Err(e) = reserve(&v.join(".space-reserve"))
-		&& !matches!(
-			e.raw_os_error(),
-			Some(libc::ENOSPC | libc::EDQUOT | libc::EOPNOTSUPP | libc::ENOSYS)
-		) {
-		return Err(e.into());
-	}
 	atomic(
 		&h.join("aidash-pod-helper"),
 		0o755,
@@ -215,17 +206,35 @@ fn prepare(args: &[&str]) -> Result<()> {
 	atomic(&h.join(".guard-waiting"), 0o644, io::empty())?;
 	let start = Instant::now();
 	let ready = h.join(".guard-ready");
-	while start.elapsed() < Duration::from_secs(timeout) {
+	loop {
 		match ready.symlink_metadata() {
 			Ok(m) => {
 				ensure!(m.is_file(), "invalid guard receipt");
-				return Ok(());
+				break;
 			}
-			Err(e) if e.kind() == io::ErrorKind::NotFound => sleep(Duration::from_millis(50)),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => {
+				ensure!(
+					start.elapsed() < Duration::from_secs(timeout),
+					"guard timeout"
+				);
+				sleep(Duration::from_millis(50))
+			}
 			Err(e) => return Err(e.into()),
 		}
 	}
-	bail!("guard timeout")
+	// The Runner opens the gate after it confirmed that the mounted volume is the
+	// Layer's own. Another volume keeps its files.
+	for name in ["scratch", "image-root"] {
+		mkdir(&v.join(name))?
+	}
+	if let Err(e) = reserve(&v.join(".space-reserve"))
+		&& !matches!(
+			e.raw_os_error(),
+			Some(libc::ENOSPC | libc::EDQUOT | libc::EOPNOTSUPP | libc::ENOSYS)
+		) {
+		return Err(e.into());
+	}
+	Ok(())
 }
 fn now() -> f64 {
 	SystemTime::now()
@@ -246,12 +255,11 @@ fn run(args: &[&str]) -> Result<()> {
 		["supervise", a @ ..] => supervise::run(a),
 		[
 			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
-			| "forget" | "stop" | "foldscope" | "room" | "python-check",
+			| "forget" | "stop" | "stop-command" | "foldscope" | "room" | "python-check",
 			..,
 		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
 		["checkpoint", rest @ ..] => checkpoint::run(rest),
-		["task-layer", "manifest", file, offset] => checkpoint::run(&["manifest", file, offset]),
 		["changes", offset, size] | ["system-changes", "read", offset, size] => {
 			changes::read_chunk(Path::new("/scratch-system"), offset.parse()?, size.parse()?)
 		}
@@ -286,7 +294,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","stop-command","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

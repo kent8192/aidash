@@ -1,10 +1,13 @@
 //! Read-only projections of Journal state and current dispatch/Run observations (ADR 0231).
 use super::{
-	DispatchAdmission, QueueItemRecord, QueueItemStatus, SharedOutageHold, SignInHold,
-	WorkQueueState,
+	DispatchAdmission, ProfileHoldRecord, QueueItemRecord, QueueItemStatus, SharedOutageHold,
+	SignInHold, WorkQueueState,
 	execution::{ItemExecution, ItemParticipant, ItemParticipantStatus, ItemPhase},
 };
-use crate::{run_state::WaitResolverSummary, topology::team::deadlock::ProgressOwner};
+use crate::{
+	run_state::WaitResolverSummary, settlement::QueueAdmissionDecision,
+	topology::team::deadlock::ProgressOwner,
+};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -17,8 +20,18 @@ pub enum QueueAdmissionWait {
 	OutageHold(SharedOutageHold),
 	BudgetRefused,
 	CapacityWaiting,
-	DispatchHoldUntil { until: DateTime<Utc> },
-	ConcurrencyWindowFull { running: usize, limit: usize },
+	DispatchHoldUntil {
+		until: DateTime<Utc>,
+	},
+	ConcurrencyWindowFull {
+		running: usize,
+		limit: usize,
+	},
+	/// An input of the item carries an unresolved Deliverable Taint.
+	TaintedInput,
+	/// The Pilot Gate holds the item until its sample is verified or somebody
+	/// decides.
+	PilotGate(Box<QueueAdmissionDecision>),
 }
 
 impl WorkQueueState {
@@ -61,6 +74,17 @@ impl WorkQueueState {
 
 	pub fn admission_wait(&self, admission: DispatchAdmission) -> Option<QueueAdmissionWait> {
 		self.dispatch_slots(admission).err()
+	}
+
+	/// What holds this one item while the queue as a whole may dispatch.
+	fn item_wait(&self, item_id: &str, now: DateTime<Utc>) -> Option<QueueAdmissionWait> {
+		if self.taint_held.contains(item_id) {
+			return Some(QueueAdmissionWait::TaintedInput);
+		}
+		match self.pilot_admission(item_id, now)? {
+			QueueAdmissionDecision::Admit(_) => None,
+			decision => Some(QueueAdmissionWait::PilotGate(Box::new(decision))),
+		}
 	}
 
 	/// Snapshot-only view. Budget and capacity refusals are external observations.
@@ -147,6 +171,8 @@ pub enum ItemWaitResolver {
 		profile: Option<String>,
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// Every profile hold this item still waits for. Other items keep running.
+	ProfileHolds(Vec<ProfileHoldRecord>),
 	ReconciliationRequired,
 	AwaitingCorrection,
 	AwaitingRecovery,
@@ -229,6 +255,16 @@ impl WorkQueueState {
 		match item.status {
 			Completed | Failed | FoldConflict | Cancelled => return Terminal,
 			NeedsReconciliation => return Suspended(Wait::ReconciliationRequired),
+			WaitingSignIn | WaitingApiKey | WaitingOutage if !item.held_by_hold_ids.is_empty() => {
+				return Suspended(Wait::ProfileHolds(
+					self.profile_holds
+						.iter()
+						.filter(|hold| item.held_by_hold_ids.contains(&hold.hold_id))
+						.cloned()
+						.collect(),
+				));
+			}
+			WaitingSignIn | WaitingApiKey => return Suspended(Wait::AwaitingRecovery),
 			WaitingOutage => {
 				if let Some(hold) = &self.sign_in_hold {
 					return Suspended(Wait::QueueAdmission(QueueAdmissionWait::SignInHold(
@@ -255,7 +291,9 @@ impl WorkQueueState {
 		}
 		let admission_activity = || {
 			if item.status == Pending
-				&& let Some(wait) = self.admission_wait(admission)
+				&& let Some(wait) = self
+					.admission_wait(admission)
+					.or_else(|| self.item_wait(&item.item_id, admission.now))
 			{
 				return Suspended(Wait::QueueAdmission(wait));
 			}
@@ -266,7 +304,10 @@ impl WorkQueueState {
 		};
 		match exec.phase {
 			ItemPhase::Pending => admission_activity(),
-			ItemPhase::Running if item.status == Pending => admission_activity(),
+			// A released item keeps its recovery phase until it takes a slot.
+			ItemPhase::Running | ItemPhase::WaitingForRecovery if item.status == Pending => {
+				admission_activity()
+			}
 			// The Conductor's transition pass owns this item next.
 			ItemPhase::Running if !self.stopped && exec.transition_due() => Runnable,
 			ItemPhase::Running => exec.running_activity(runs),

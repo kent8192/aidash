@@ -1150,8 +1150,9 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
 }
 
-/// The Conductor may decline a Topology Request: it writes the reason in the
-/// Thread, asks the person, and the team stays as it was (decisions 53, 56).
+/// The Conductor may decline a Topology Request: `request_reply` records the
+/// reason on the request, the person reads it in the Thread, the Conductor
+/// asks them, and the team stays as it was (decisions 53, 56; ADR 0240).
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_can_decline_a_topology_request_and_say_why(
@@ -1159,7 +1160,9 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	use aidash_server::authorization::services::execution::testing;
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	scenario.runtime.store.set_conductor_requests(true);
 	let (status, posted) = graph_edit(
 		&scenario,
 		&scenario.token,
@@ -1169,18 +1172,108 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
+	let opened = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.expect("the admitted edit opened a Topology Request");
+	let request = opened
+		.ledger
+		.open_requests()
+		.next()
+		.expect("one open request")
+		.id();
+	let reason = "One worker already covers the request.";
+	scenario.respond_with(move |body| {
+		if !run_message_catch_up(body) {
+			return None;
+		}
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		let required = snapshot["run_messages"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|entry| entry["requires_thread_read"] == true)
+			.map(|entry| &entry["record"]["id"])
+			.chain(
+				snapshot["deferred_run_message_reads"]
+					.as_array()
+					.into_iter()
+					.flatten(),
+			);
+		for id in required {
+			if !context["history"].as_array().unwrap().iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == id
+			}) {
+				return Some(call("thread_read", json!({"kind":"message","id":id})));
+			}
+		}
+		Some(say(
+			"Check each outstanding request before ending the turn.",
+		))
+	});
 	scenario.responses.lock().unwrap().extend([
 		call(
 			"thread_read",
 			json!({"kind":"message","id":posted["message_id"]}),
 		),
 		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"request_reply",
+			json!({"request_id":request.to_string(),"message":reason}),
+		),
 		ask_user(
 			"I did not build that team: one worker already covers the request. Keep a single worker?",
 		),
 	]);
 	scenario.until(RunPhase::Waiting).await;
 	assert!(requests_mentioning(&scenario, "The person edited the team") >= 1);
+	let decided = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.unwrap()
+		.ledger;
+	let declined = decided.request(request).unwrap();
+	assert_eq!(
+		declined.outcome(),
+		Some(
+			&aidash_domain::conductor_request::RequestResolutionOutcome::Declined {
+				reason: reason.into()
+			}
+		)
+	);
+	assert!(matches!(
+		declined.delivery(),
+		Some(
+			aidash_domain::conductor_request::DeliveryState::TerminalClosure(
+				aidash_domain::conductor_request::TerminalClosure::PersonOrigin { .. }
+			)
+		)
+	));
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let messages: Vec<String> =
+		sqlx::query_scalar("SELECT content FROM messages WHERE thread_id = $1 OR thread_id IN (SELECT id FROM threads WHERE card_thread_id = $1)")
+			.bind(scenario.thread)
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	let notice = format!("The Conductor declined your Topology Request {request}:\n{reason}");
+	assert!(
+		messages.contains(&notice),
+		"the person reads the reason in the Thread: {messages:?}"
+	);
 	let card = scenario.card().await;
 	assert!(
 		card["topology"].is_null(),
@@ -1408,23 +1501,46 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		vec![],
 	);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
-	let driver = scenario.runtime.store.pool.fixture_driver();
 	// Another Card writer holds every Card until the member has asked.
-	let mut holder = driver.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *holder)
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	let held = sqlx::query(
-		"INSERT INTO card_heads (card_id, tenant) \
-		 SELECT id, tenant FROM threads WHERE id IN \
-		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
-		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	let source = reinhardt::query::Query::select()
+		.columns(["id", "tenant"])
+		.from("threads")
+		.and_where(
+			reinhardt::query::Expr::col("id").in_subquery(
+				reinhardt::query::Query::select()
+					.column("card_thread_id")
+					.from("threads")
+					.and_where(reinhardt::query::Expr::col("card_thread_id").is_not_null())
+					.to_owned(),
+			),
+		)
+		.to_owned();
+	let held = aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::CardHeads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["card_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("card_id")
+						.update_columns(["tenant"])
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut *holder)
 	.await
-	.unwrap()
-	.rows_affected();
+	.unwrap();
 	assert!(held > 0, "the team has a Card");
 	// Only the right to write the Card (ADR 0222). The Card's Thread row
 	// stays free: the Task triggers still lock it until #1847's PR 4, and the
@@ -1432,6 +1548,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let driver = scenario.runtime.store.pool.fixture_driver();
 	let count = |sql: &'static str| async move {
 		sqlx::query_scalar::<_, i64>(sql)
 			.fetch_one(driver)
@@ -1451,8 +1568,9 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	assert_eq!(
 		count(
 			"SELECT count(*) FROM task_executions te JOIN settle_requests sr ON sr.run_id = te.id \
-			 WHERE te.lease_owner IS NULL AND te.causes->'current_wait'->>'kind' = 'settle' \
-			 AND te.phase NOT IN ('COMPLETED','FAILED','CANCELLED')"
+			 WHERE te.lease_owner IS NULL AND te.phase = 'WAITING' \
+			 AND te.pending->'data'->>'reason' = 'settle' \
+			 AND te.pending->'data'->>'request_id' = sr.request_id::text"
 		)
 		.await,
 		1,
@@ -1478,6 +1596,32 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		.await,
 		1,
 		"the Card Writer ended the member's Run"
+	);
+	let member: Uuid = sqlx::query_scalar(
+		"SELECT (data->>'run_id')::uuid FROM events WHERE data->>'settled_by' = 'card_writer' \
+		 AND kind = 'execution.failed'",
+	)
+	.fetch_one(driver)
+	.await
+	.unwrap();
+	let ended = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, member)
+		.await
+		.unwrap();
+	assert_eq!(
+		ended
+			.context
+			.events()
+			.filter(|event| matches!(
+				event,
+				aidash_domain::context::ContextEvent::Assistant { text, .. }
+					if text == "I could not check the report."
+			))
+			.count(),
+		1,
+		"the member's last reply is in its history once"
 	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
@@ -2114,20 +2258,24 @@ async fn a_named_node_seat_runs_the_receivers_visible_agent(
 		.await;
 	assert_eq!(status, 201, "{sibling}");
 	let bn = NodeAddress::parse(sibling["address"].as_str().unwrap()).unwrap();
-	aidash_server::authorization::Authorization {
-		pool: a.store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&bn.node,
-		&aidash_domain::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.0".into(),
-		},
-		0,
-		true,
-		"fixture",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			"acme",
+			&bn.node,
+			&aidash_domain::registry::EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			0,
+			true,
+			"fixture",
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	for (peer, app, node) in [
@@ -2513,6 +2661,116 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		assert_eq!(body["lifted"], true);
 	}
 	assert!(scenario.card().await["send_holds"].is_null());
+}
+
+/// A note larger than its recipient's input room arrives as a reference, not as a
+/// new Attachment, and the recipient reads it back with `thread_read` (#1342).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const HEAD: &str = "LONG-REPORT-HEAD";
+	let team = board_team(&["a", "b"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	// Every Participant uses the Card's model, so this is `b`'s room too.
+	let room = scenario.runtime.run_message_limit(&root).await.unwrap();
+	let long = format!("{HEAD} {}", "x".repeat(room));
+	let note = |content: &str| {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":content}),
+		)
+	};
+	let mut from_a = VecDeque::from([note("Start with this."), note(&long)]);
+	scenario.respond_with(move |request| {
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(read) = required_read(request) {
+			return Some(read);
+		}
+		if run_message_catch_up(request) {
+			return Some(say("The long report was read."));
+		}
+		let next = (participant_id(&request["messages"].to_string()) == Some("a"))
+			.then(|| from_a.pop_front())
+			.flatten();
+		Some(next.unwrap_or_else(|| ask_user("Standing by.")))
+	});
+
+	let files = || async {
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM drive_entries")
+			.fetch_one(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let files_before = files().await;
+
+	// `b` saw the note only through its own read.
+	let read_back = || {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let text = request["messages"].to_string();
+			participant_id(&text) == Some("b") && text.contains(HEAD) && {
+				let context = common::captured_context(request);
+				assert!(
+					context["history"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.any(|event| event["call"]["name"] == "thread_read"),
+					"the note was given inline"
+				);
+				true
+			}
+		})
+	};
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		if read_back() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(read_back(), "{}", last_tool(&scenario).await);
+
+	let store = &scenario.runtime.store;
+	let mut delivered = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		delivered.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|input| input.content == long),
+		);
+	}
+	assert_eq!(delivered.len(), 1, "delivered once");
+	assert!(delivered[0].reference_only);
+	assert!(delivered[0].message_id.is_some());
+	assert_eq!(
+		files().await,
+		files_before,
+		"no file stands in for the note"
+	);
 }
 
 #[rstest::rstest]
@@ -4116,25 +4374,35 @@ async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	None
 }
 
-/// Hold a row-level lock on `run_id` in `task_executions` using Reinhardt Query.
-async fn lock_run_row(holder: &mut sqlx::Transaction<'_, sqlx::Postgres>, run_id: Uuid) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut **holder)
+/// Hold the row of `run_id` in `task_executions`, as a concurrent Writer step would.
+async fn hold_run_row(
+	scenario: &Scenario,
+	run_id: Uuid,
+) -> aidash_server::database::native::Transaction {
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	let lock_sql = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(run_id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock_sql)
-		.fetch_one(&mut **holder)
-		.await
-		.unwrap();
+	let held: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(held, run_id);
+	holder
 }
 
 /// Queue item IDs delivered to the Conductor Run on `card_id` for `queue`.
@@ -4197,15 +4465,7 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 
 	// A second connection holds the recipient's Run row, as a concurrent
 	// Writer step would.
-	let mut holder = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	lock_run_row(&mut holder, collector).await;
+	let holder = hold_run_row(&scenario, collector).await;
 	// Every wait on the held row must be a refusal, never a block: a step
 	// that waits would hold this test's worker until the row is free.
 	let mut escaped = Vec::new();
@@ -4415,15 +4675,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
-	let mut holder = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	lock_run_row(&mut holder, scenario.run).await;
+	let holder = hold_run_row(&scenario, scenario.run).await;
 	let mut escaped = Vec::new();
 	let mut blocked = false;
 	for _ in 0..80 {

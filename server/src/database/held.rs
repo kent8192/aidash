@@ -10,7 +10,6 @@
 //! the ownership rules in `native::ownership`. These reports cover owners
 //! that hold a transaction directly.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 tokio::task_local! {
@@ -62,7 +61,9 @@ fn open_counts() -> std::sync::MutexGuard<'static, HashMap<Flow, u32>> {
 /// mistaken for those of other futures polled by the same task. It still
 /// sees the transactions of the flow it runs inside. Boxed and
 /// not an `async fn`, like [`super::contention::operation`].
+#[cfg(test)]
 pub(crate) fn flow<F: Future>(work: F) -> impl Future<Output = F::Output> {
+	use std::sync::atomic::{AtomicU64, Ordering};
 	static NEXT: AtomicU64 = AtomicU64::new(0);
 	let lineage = Lineage {
 		id: NEXT.fetch_add(1, Ordering::Relaxed),

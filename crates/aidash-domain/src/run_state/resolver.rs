@@ -4,7 +4,12 @@
 //! concrete, typed [`WaitResolver`] naming the mechanism that can advance or
 //! terminate it. A `Paused` Run without a [`PauseOwner`] is unrepresentable.
 use super::{ApprovalRef, FailureTarget, RecoveryState, RunState, WaitingState};
-use crate::{Error, Result, Run, RunControl, RunPhase, intervention};
+use crate::{
+	Error, Result, Run, RunControl, RunPhase,
+	conductor_request::ConductorRequestId,
+	external_agent::{ProfileHoldKind, ProfileWaitSubscription},
+	intervention,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -132,8 +137,19 @@ pub enum HumanWaitKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "watch", rename_all = "snake_case")]
 pub enum ActivationWatchKind {
-	TaskWait { cursor: i64, team_wait: bool },
+	TaskWait {
+		cursor: i64,
+		team_wait: bool,
+	},
 	Dependencies,
+	/// A `task_plan_observe` wait on a registered Duty observation. The Duty
+	/// fires on its own schedule, so unlike a plain `task_wait` it wakes the
+	/// Run without anybody else acting. Only an explicit registration makes a
+	/// watch this kind; a `task_wait` without one stays a generic watch.
+	DutyObservation {
+		observation: Uuid,
+		cursor: i64,
+	},
 }
 
 /// Concrete mechanism responsible for advancing or terminating a suspended Run.
@@ -176,6 +192,24 @@ pub enum WaitResolver {
 	TenantDeletion {
 		deletion_id: Uuid,
 	},
+	/// A Participant waits for the Conductor to decide its open Conductor
+	/// Request (ADR 0240 §2). Only the Conductor moves it on.
+	AwaitingConductorDecision {
+		request_id: ConductorRequestId,
+	},
+	/// The Conductor decided the Participant's request and the host owes the
+	/// reply: the durable `PendingDelivery` record is the resolver until the
+	/// reply reaches the Participant's authorized Run (ADR 0240 §2).
+	PendingConductorDelivery {
+		request_id: ConductorRequestId,
+	},
+	/// A subscription to a Coordinator-owned profile hold (ADR 0252 §6). The
+	/// hold outlives this Run, so cancelling the Run strands no other waiter.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: ProfileHoldKind,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -195,9 +229,15 @@ pub enum WaitResolverSummary {
 	Operation {
 		wake_at: DateTime<Utc>,
 	},
+	/// A generic activation watch: a `task_wait` (its 1-hour ceiling
+	/// included) or Task Plan dependencies.
 	ActivationWatch {
 		wake_at: DateTime<Utc>,
 		team_wait: bool,
+	},
+	/// A watch on a registered Duty observation (`task_plan_observe`).
+	DutyObservation {
+		wake_at: DateTime<Utc>,
 	},
 	CardSettle,
 	Intervention {
@@ -207,6 +247,21 @@ pub enum WaitResolverSummary {
 		recovery: IdentityAutoRecoveryKind,
 	},
 	TenantDeletion,
+	AwaitingConductorDecision,
+	PendingConductorDelivery,
+	ProfileHold {
+		hold: ProfileHoldKind,
+	},
+}
+
+impl From<&ProfileWaitSubscription> for WaitResolver {
+	fn from(wait: &ProfileWaitSubscription) -> Self {
+		Self::ProfileHold {
+			hold_id: wait.hold_id,
+			hold_generation: wait.hold_generation,
+			hold: wait.kind,
+		}
+	}
 }
 
 impl WaitResolver {
@@ -238,6 +293,16 @@ impl WaitResolver {
 					},
 				}
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				hold,
+				..
+			} => Self::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+				hold: *hold,
+			},
 			WaitingState::Human {
 				request_id,
 				answer_by,
@@ -287,6 +352,20 @@ impl WaitResolver {
 				wake_at: *wake_at,
 				watch: ActivationWatchKind::Dependencies,
 			},
+			// Settle Wait is owned by the Card Writer's Settle Request (ADR 0222).
+			WaitingState::Settle { request_id, .. } => Self::CardSettle {
+				request_id: Some(*request_id),
+			},
+		}
+	}
+
+	/// [`Self::from_waiting`] with the Run's recovery state: a Participant's
+	/// Task Wait gated on a Conductor Request is owned by that request (ADR
+	/// 0240 §2), not by the activation watch it parks in.
+	pub fn from_recovered_waiting(wait: &WaitingState, recovery: &RecoveryState) -> Self {
+		match (wait, &recovery.conductor_request) {
+			(WaitingState::TaskWait { .. }, Some(gate)) => gate.resolver(),
+			_ => Self::from_waiting(wait, recovery.team_wait),
 		}
 	}
 
@@ -301,12 +380,49 @@ impl WaitResolver {
 	}
 
 	/// Whether progress depends on a human or Conductor decision rather than an
-	/// automatic timer, operation or scheduled recovery loop.
+	/// automatic timer, operation, scheduled recovery loop or host delivery. An
+	/// allowance outage ends by itself; a sign-in or a missing API key does not.
 	pub fn requires_decision(&self) -> bool {
-		matches!(
-			self,
-			Self::Intervention { .. } | Self::HumanRequest { .. } | Self::CapabilityApproval { .. }
-		)
+		match self {
+			Self::Intervention { .. }
+			| Self::HumanRequest { .. }
+			| Self::CapabilityApproval { .. }
+			| Self::AwaitingConductorDecision { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
+				..
+			} => true,
+			Self::Timer { .. }
+			| Self::Operation { .. }
+			| Self::ActivationWatch { .. }
+			| Self::CardSettle { .. }
+			| Self::IdentityAutoRecovery { .. }
+			| Self::TenantDeletion { .. }
+			| Self::PendingConductorDelivery { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::AllowanceOutage,
+				..
+			} => false,
+		}
+	}
+
+	/// The same watch, backed by the registered Duty observation
+	/// `observation` (`task_plan_observe`). Only a `task_wait` watch can be;
+	/// every other resolver is returned unchanged.
+	pub fn observing_duty(self, observation: Uuid) -> Self {
+		match self {
+			Self::ActivationWatch {
+				wake_at,
+				watch: ActivationWatchKind::TaskWait { cursor, .. },
+			} => Self::ActivationWatch {
+				wake_at,
+				watch: ActivationWatchKind::DutyObservation {
+					observation,
+					cursor,
+				},
+			},
+			other => other,
+		}
 	}
 
 	/// Content-free projection safe to expose across Nodes, lists and WaitGraph.
@@ -324,15 +440,20 @@ impl WaitResolver {
 			},
 			Self::CapabilityApproval { .. } => WaitResolverSummary::CapabilityApproval,
 			Self::Operation { wake_at, .. } => WaitResolverSummary::Operation { wake_at: *wake_at },
-			Self::ActivationWatch { wake_at, watch } => WaitResolverSummary::ActivationWatch {
-				wake_at: *wake_at,
-				team_wait: matches!(
-					watch,
-					ActivationWatchKind::TaskWait {
-						team_wait: true,
-						..
+			Self::ActivationWatch { wake_at, watch } => match watch {
+				ActivationWatchKind::TaskWait { team_wait, .. } => {
+					WaitResolverSummary::ActivationWatch {
+						wake_at: *wake_at,
+						team_wait: *team_wait,
 					}
-				),
+				}
+				ActivationWatchKind::Dependencies => WaitResolverSummary::ActivationWatch {
+					wake_at: *wake_at,
+					team_wait: false,
+				},
+				ActivationWatchKind::DutyObservation { .. } => {
+					WaitResolverSummary::DutyObservation { wake_at: *wake_at }
+				}
 			},
 			Self::CardSettle { .. } => WaitResolverSummary::CardSettle,
 			Self::Intervention { intervention } => WaitResolverSummary::Intervention {
@@ -342,6 +463,11 @@ impl WaitResolver {
 				recovery: *recovery,
 			},
 			Self::TenantDeletion { .. } => WaitResolverSummary::TenantDeletion,
+			Self::AwaitingConductorDecision { .. } => {
+				WaitResolverSummary::AwaitingConductorDecision
+			}
+			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
+			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
 		}
 	}
 }
@@ -359,6 +485,29 @@ pub enum RunActivity {
 }
 
 impl RunActivity {
+	/// Whether the Run is suspended on something other than a person's answer.
+	pub fn waits_on_system(&self) -> bool {
+		match self {
+			Self::Runnable | Self::Terminal { .. } => false,
+			Self::Suspended(resolver) => match resolver {
+				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
+					false
+				}
+				// Another job can end it as well: a sign-in, a new key or a reset allowance.
+				WaitResolver::ProfileHold { .. }
+				| WaitResolver::Timer { .. }
+				| WaitResolver::Operation { .. }
+				| WaitResolver::ActivationWatch { .. }
+				| WaitResolver::CardSettle { .. }
+				| WaitResolver::Intervention { .. }
+				| WaitResolver::IdentityAutoRecovery { .. }
+				| WaitResolver::TenantDeletion { .. }
+				| WaitResolver::AwaitingConductorDecision { .. }
+				| WaitResolver::PendingConductorDelivery { .. } => true,
+			},
+		}
+	}
+
 	/// Derive the authoritative activity and blocking [`WaitResolver`].
 	///
 	/// Precedence when states overlap (ADR 0231 §1):
@@ -384,7 +533,7 @@ impl RunActivity {
 			return Self::Runnable;
 		}
 		if let RunState::Waiting(wait) = state {
-			return Self::Suspended(WaitResolver::from_waiting(wait, recovery.team_wait));
+			return Self::Suspended(WaitResolver::from_recovered_waiting(wait, recovery));
 		}
 		if let Some(placement) = &recovery.placement {
 			return Self::Suspended(WaitResolver::Timer {
@@ -427,19 +576,18 @@ impl WaitingState {
 impl Run {
 	/// Derive [`RunActivity`] from this Run and its explicitly loaded [`PauseOwner`].
 	///
+	/// Settle Wait is read from the state, with the ID of the one Settle
+	/// Request that may end it (ADR 0227 §1).
+	///
 	/// Fails with [`Error::Invalid`] if the Run is `Paused` without a [`PauseOwner`].
-	pub fn activity(
-		&self,
-		pause_owner: Option<PauseOwner>,
-		settle_wait: bool,
-	) -> Result<RunActivity> {
+	pub fn activity(&self, pause_owner: Option<PauseOwner>) -> Result<RunActivity> {
 		if self.phase().is_terminal() {
 			return Ok(RunActivity::Terminal {
 				phase: self.phase(),
 			});
 		}
 		let control = RunControlState::from_parts(self.control, pause_owner)?;
-		let settle_request = settle_wait.then_some(None);
+		let settle_request = self.state.settle_wait().map(|(request, _)| Some(request));
 		Ok(RunActivity::derive(
 			&self.state,
 			&self.recovery,
