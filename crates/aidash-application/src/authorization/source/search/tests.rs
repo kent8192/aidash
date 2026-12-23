@@ -381,6 +381,7 @@ struct JournalLease {
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
 }
+#[async_trait]
 impl JournalRepository for Journal {
 	fn with_scope<'o>(
 		&'o self,

@@ -65,10 +65,10 @@ impl Drop for Scope {
 	}
 }
 impl Repository {
-	fn scope(&self, record: Option<&Record>) -> Box<dyn HomeGenerationScope> {
+	fn scope(&self, record: Option<&Record>) -> Scope {
 		let mut w = self.world.lock().unwrap();
 		w.leases += 1;
-		Box::new(Scope {
+		Scope {
 			world: self.world.clone(),
 			authority: Authority {
 				tenant: "tenant".into(),
@@ -78,7 +78,7 @@ impl Repository {
 			snapshot: w.snapshot.clone(),
 			pending: None,
 			now: self.now,
-		})
+		}
 	}
 }
 #[fixture]

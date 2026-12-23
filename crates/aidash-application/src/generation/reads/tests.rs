@@ -209,6 +209,13 @@ async fn list(repository: &dyn GenerationReads, tenant: &str) -> Result<Vec<Requ
 	))
 	.await
 }
+async fn history(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Vec<History>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::history(outside, repository, tenant, id).await,
+	))
+	.await
+}
 async fn usage(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> Result<Usage> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},

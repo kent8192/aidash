@@ -1,6 +1,9 @@
 use super::*;
 use crate::outside_tx::Within;
-use crate::ports::registry::{DefinitionLookup, workbench::DraftAuthority};
+use crate::ports::registry::{
+	DefinitionLookup,
+	workbench::{DraftAuthority, DraftScope},
+};
 use crate::ports::registry::{DefinitionWriter, workbench::PublicationScope};
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord, ShareRecord};
 use aidash_domain::{
