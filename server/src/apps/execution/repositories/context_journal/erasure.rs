@@ -15,7 +15,7 @@ use crate::{
 		execution::{
 			capabilities::models::CoreOperations,
 			models::subnode_journal::{JournalItem, Stream},
-			repositories::external_agent_history,
+			repositories::{external_agent_history, interventions},
 		},
 		knowledge::repositories::{closing_prefixes, memory_documents::phase2, purge},
 	},
@@ -31,11 +31,13 @@ use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_domain::{
 	ControlSource, RunControlAction, RunPhase,
 	context::{Context, lifecycle::JournalState},
+	run_state::RecoveryState,
 	topology::{QueueItemStatus, journal::ErasedItem},
 };
 use chrono::{Duration, Utc};
 use reinhardt::query::{
 	Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
@@ -403,6 +405,7 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 		.await?;
 	}
 	let context = serde_json::to_value(Context::default())?;
+	let recovery = serde_json::to_value(RecoveryState::default())?;
 	lock_order::execute_update_for_mode(
 		&mut **tx,
 		LockResource::TaskExecutions,
@@ -413,7 +416,21 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 			update
 				.value("context", context)
 				.value("outside_versions", Option::<Value>::None)
-				.value("error", Option::<String>::None)
+				// The kinds stay. Only the texts beside them came from the Run.
+				.value_expr(
+					"causes",
+					Expr::cust(
+						"(causes #- '{terminal_cause,detail}') - 'current_wait' - 'unrecorded_calls'",
+					),
+				)
+				// An ended Run never continues, and Tenant Deletion owns the rest.
+				.value_expr(
+					"pending",
+					SimpleExpr::CustomWithExpr(
+						"jsonb_set(pending, '{recovery}', ?::jsonb) - 'requires'".into(),
+						vec![Expr::value(recovery).into()],
+					),
+				)
 				.and_where(Expr::col("id").eq(Expr::value(run)));
 		},
 	)
@@ -426,6 +443,7 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 	for item in &items {
 		redact_item(tx, item).await?;
 	}
+	interventions::erase_details(&mut **tx, run).await?;
 	remove(tx, LockResource::RunTaskSnapshots, run).await?;
 	redact_operations(tx, run).await?;
 	remove(tx, LockResource::MemoryJournalProofs, run).await?;

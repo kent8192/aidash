@@ -288,6 +288,22 @@ pub(crate) async fn transition_with_id(
 	))
 }
 
+/// Remove the texts of an ended Run's Interventions, for its erasure. The
+/// caller owns the Run row, so no transition writes one meanwhile.
+pub(crate) async fn erase_details(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+	// orm-query-exception: the ORM updates by filter only on an `OrmExecutor`
+	native::query(
+		&Query::update()
+			.table("run_interventions")
+			.value("detail", "[erased]")
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
 /// Non-locking MVCC check for an open Intervention of a specific kind (ADR 0231 §2).
 pub(crate) async fn has_open_kind(
 	tx: &mut dyn TransactionExecutor,

@@ -1742,6 +1742,40 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 		.save_run(&TEST_FIXTURE, &run, worker, RunEventKind::Cancelled)
 		.await
 		.unwrap();
+	let owner = Uuid::new_v4();
+	set(&f.store, LockResource::TaskExecutions, id, |update| {
+		update
+			.value(
+				"causes",
+				json!({
+					"terminal_cause": {"kind": "could_not", "detail": "observation 7"},
+					"unrecorded_calls": [{"tool": "observation 8", "moved_on": true}],
+				}),
+			)
+			.value(
+				"pending",
+				json!({
+					"tenant_deletion": owner,
+					"state_version": 1,
+					"data": {},
+					"recovery": {
+						"retry": null,
+						"early_abandoned_tasks": [{"id": owner, "title": "observation 9"}],
+					},
+				}),
+			);
+	})
+	.await;
+	sqlx::query(
+		"INSERT INTO run_interventions (intervention_id, tenant, run_id, generation, state, kind, \
+		 origin, protection, resolvers, detail) VALUES \
+		 ($1,'acme',$2,1000,'resolved','human','system','none','[]'::jsonb,'observation 10')",
+	)
+	.bind(owner)
+	.bind(id)
+	.execute(db)
+	.await
+	.unwrap();
 	let (uncertain, running) = (Uuid::new_v4(), Uuid::new_v4());
 	for (operation, kind, state) in [
 		(uncertain, aidash_domain::external_agent::TOOL, "uncertain"),
@@ -1829,6 +1863,27 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 			"CANCELLED".into(),
 			true,
 			serde_json::to_value(aidash_domain::context::Context::default()).unwrap()
+		)
+	);
+	let kept: (Value, Value, Vec<String>) = sqlx::query_as(
+		"SELECT causes, pending, ARRAY(SELECT DISTINCT detail FROM run_interventions WHERE \
+		 run_id=$1) FROM task_executions WHERE id=$1",
+	)
+	.bind(id)
+	.fetch_one(db)
+	.await
+	.unwrap();
+	assert_eq!(
+		kept,
+		(
+			json!({"terminal_cause": {"kind": "could_not"}}),
+			json!({
+				"tenant_deletion": owner,
+				"state_version": 1,
+				"data": {},
+				"recovery": {"retry": null},
+			}),
+			vec!["[erased]".to_owned()],
 		)
 	);
 	let task: (Option<Value>, Option<Value>, Option<String>) =
