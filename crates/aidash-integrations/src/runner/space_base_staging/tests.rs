@@ -79,7 +79,7 @@ async fn patch_blob(
 	if runner.failing.load(Ordering::SeqCst) {
 		return StatusCode::INTERNAL_SERVER_ERROR.into_response();
 	}
-	// The Python Runner requires a declared segment length even for the final empty PATCH.
+	// The Runner requires a declared segment length even for the final empty PATCH.
 	if headers.get("content-length").and_then(|v| v.to_str().ok())
 		!= Some(body.len().to_string().as_str())
 	{

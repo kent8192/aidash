@@ -786,6 +786,133 @@ test("Work Queue badges render live metrics and drill down into child item tasks
   expect(edited.load_balancing?.[0].members).toEqual(["slide_author"]);
 });
 
+test("a person resumes or closes a Breaker Hold beside the queue limit", async ({
+  page,
+}) => {
+  const heldDoc: Topology = {
+    participants: [
+      { id: "hub", agent: "em@1.0.0", why: "Coordinate waves" },
+      { id: "reader", agent: "reader@1.0.0", why: "Read page ranges" },
+    ],
+    threads: [
+      {
+        id: "hub-reader",
+        participants: ["hub", "reader"],
+        writers: ["hub", "reader"],
+        ask: [],
+        pass: [
+          ["hub", "reader"],
+          ["reader", "hub"],
+        ],
+        why: "Dispatch and return",
+      },
+    ],
+    entry_points: ["hub"],
+    exit_points: ["hub"],
+    why_entry_exit: "EM owns integration",
+    load_balancing: [
+      {
+        queue: "pages",
+        members: ["reader"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Each page range is read",
+        why: "One reader per range",
+      },
+    ],
+  };
+  const held = {
+    queue: "pages",
+    current_wave: "wave-1",
+    total: 4,
+    pending: 2,
+    running: 0,
+    waiting_outage: 0,
+    completed: 0,
+    failed: 2,
+    fold_conflicts: 0,
+    cancelled: 0,
+    current_concurrency: 0,
+    circuit_broken: true,
+    breaker_hold: {
+      reason:
+        "Circuit breaker tripped after 2 consecutive initial failures (last: Missing output).",
+      failed_items: ["p-01", "p-02"],
+      conductor_resumes_left: 0,
+      person_required: true,
+    },
+    items: [],
+  };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 3, document: heldDoc },
+    queue_limits: [],
+    work_queues: [held],
+  });
+  // Registered after open() so it wins over the fixture's catch-all.
+  const requests: string[] = [];
+  await page.route("**/api/threads/thread-one/queues/pages/*", (route) => {
+    const request = route.request();
+    requests.push(request.method() + " " + new URL(request.url()).pathname);
+    if (request.url().endsWith("/limit"))
+      return route.fulfill({
+        json: {
+          revision: 1,
+          limit: {
+            queue: "pages",
+            max_concurrency: 2,
+            why_limit: "One reader per range",
+            revision: 1,
+            updated_by: "alice",
+            updated_at: "2026-12-17T00:00:00Z",
+          },
+        },
+      });
+    return route.fulfill({
+      json: { ...held, circuit_broken: false, breaker_hold: null },
+    });
+  });
+  await page.getByRole("button", { name: /Work Queue: pages/ }).click();
+  const panel = page.getByRole("region", { name: "Work Queue · pages" });
+  await expect(panel.getByRole("alert")).toContainText(
+    "Held items: p-01, p-02",
+  );
+  await expect(panel.getByRole("alert")).toContainText(
+    "The Conductor has used its resumes.",
+  );
+  const editQueue = async () => {
+    await page.getByRole("button", { name: "Edit topology" }).click();
+    await page.getByText("Participants and Threads", { exact: true }).click();
+    await page.getByLabel("Edit item").selectOption("q/pages");
+  };
+  await editQueue();
+  const hold = page.getByRole("group", { name: "Breaker Hold" });
+  await expect(hold).toContainText("Missing output");
+  // The limit beside it reaches the same queue route.
+  await page.getByLabel("Max concurrency").fill("2");
+  await page.getByLabel("Max concurrency").blur();
+  await expect(page.getByText("The queue limit is saved.")).toBeVisible();
+  // Closing asks first; dismissing it sends nothing.
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await hold.getByRole("button", { name: "Close queue" }).click();
+  await hold.getByRole("button", { name: "Resume queue" }).click();
+  await expect(
+    page.getByText("The queue resumed. Held items run first."),
+  ).toBeVisible();
+  await expect(hold).toBeHidden();
+  // The hold is back after a reload; closing it this time.
+  await page.reload();
+  await page.getByRole("tab", { name: "Graph View" }).click();
+  await editQueue();
+  page.once("dialog", (dialog) => dialog.accept());
+  await hold.getByRole("button", { name: "Close queue" }).click();
+  await expect(page.getByText("The queue is closed.")).toBeVisible();
+  await expect(hold).toBeHidden();
+  expect(requests).toEqual([
+    "PUT /api/threads/thread-one/queues/pages/limit",
+    "POST /api/threads/thread-one/queues/pages/resume",
+    "POST /api/threads/thread-one/queues/pages/close",
+  ]);
+});
 test("the Task plan reveals exact dependencies and submits a structural draft", async ({
   page,
 }) => {

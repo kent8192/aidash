@@ -1,4 +1,5 @@
 //! Provider adapters use native HTTP server and client fixtures.
+#![recursion_limit = "256"] // Layout of nested agent_turns futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)]
 // Fixtures reach the database outside a tenancy scope.
 // The Run fixtures and the adapter fixtures each load the shared upstream

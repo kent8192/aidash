@@ -110,12 +110,12 @@ impl Extension for Adapters {
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Vec<(&'static str, aidash_server::bootstrap::build::Service)> {
 		let store = federation.store.clone();
-		let Ok(settings) = billing::load_settings() else {
+		let Ok(billing) = billing::billing(federation) else {
 			return Vec::new();
 		};
 		vec![(
 			"billing.meter",
-			Box::pin(billing::meter::maintain(store, settings, stopping)),
+			Box::pin(billing::meter::maintain(store, billing, stopping)),
 		)]
 	}
 

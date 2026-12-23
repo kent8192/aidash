@@ -89,7 +89,11 @@ async fn read_hits(
 	for id in ids {
 		let thread = match access.thread(id).await {
 			Ok(thread) => thread,
-			Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => continue,
+			Err(
+				crate::Error::NotFound(_)
+				| crate::Error::Forbidden
+				| crate::Error::ForbiddenBecause(_),
+			) => continue,
 			Err(error) => return Err(error),
 		};
 		if access.decide(&thread, "thread.read").await?
@@ -117,9 +121,14 @@ async fn read_hits(
 	)
 	.fetch_all(&mut **access.tx)
 	.await?;
+	use aidash_domain::provenance::{Content, ContentKind, shows};
+	let ledger =
+		crate::apps::identity::services::run_inputs::ledger(&mut **access.tx, run.id).await?;
 	let mut hits = vec![];
 	for message in rows {
-		if access.message_visible(&message).await? {
+		if shows(&ledger, &Content::new(ContentKind::Message, message.id))
+			&& access.message_visible(&message).await?
+		{
 			crate::apps::identity::models::AuthorizationRunRead::record_sources(
 				&mut **access.tx,
 				run.id,

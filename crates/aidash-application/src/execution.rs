@@ -5,6 +5,7 @@ use aidash_domain::{
 	entities::*,
 	model::ModelConfig,
 	tool::{Continuation, ResultFitting, ToolContract, ToolUseMode, builtin_contract},
+	wait::{BoundedWaitSeconds, ToolContinuation, WaitReceipt},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -98,17 +99,11 @@ pub fn run_message_page(
 				.saturating_add(comma_size)
 				.saturating_add(entry.to_string().len());
 		}
-		if next_size > limit || (!entries.is_empty() && next_content_size > limit) {
-			if entries.is_empty() {
-				if next_size > limit {
-					return Err(Error::Invalid(
-						"run message reference exceeds the model context limit".into(),
-					));
-				}
-			} else {
-				has_more = true;
-				break;
-			}
+		// The first reference is mandatory even if the optional page quota
+		// has been exhausted by fixed instructions. Keep later messages queued.
+		if !entries.is_empty() && (next_size > limit || next_content_size > limit) {
+			has_more = true;
+			break;
 		}
 		encoded_size = next_size;
 		content_size = next_content_size;
@@ -725,7 +720,8 @@ pub fn defer_result(
 	fitting: ResultFitting,
 	call: &aidash_domain::provider::ToolCall,
 	selected_media: Vec<aidash_domain::media::ModelMedia>,
-) -> (ThinkingState, &'static str) {
+) -> (ThinkingState, aidash_domain::run_state::RunEventKind) {
+	use aidash_domain::run_state::RunEventKind;
 	let mut state = ThinkingState {
 		force_thread_read_compaction: true,
 		selected_media,
@@ -734,34 +730,34 @@ pub fn defer_result(
 	let event = match fitting {
 		ResultFitting::ThreadRecord => {
 			state.deferred_thread_read = Some(deferred_thread_read(call));
-			"execution.read_deferred"
+			RunEventKind::ReadDeferred
 		}
 		ResultFitting::SkillText => {
 			state.deferred_skill_read = Some(deferred_skill_read(call));
-			"execution.skill_read_deferred"
+			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::JournalText | ResultFitting::JournalSearch => {
 			state.deferred_skill_read = Some(Box::new(DeferredRead {
 				message: "Retry this Journal read after reducing the retained context; its result envelope did not fit.".into(),
 				call: call.clone(),
 			}));
-			"execution.journal_read_deferred"
+			RunEventKind::JournalReadDeferred
 		}
 		ResultFitting::SkillAsset => {
 			state.deferred_skill_read = Some(deferred_skill_asset_read(call));
-			"execution.skill_read_deferred"
+			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::CapabilityDescription => {
 			state.deferred_skill_read = Some(deferred_capability_description(call));
-			"execution.description_deferred"
+			RunEventKind::DescriptionDeferred
 		}
 		ResultFitting::CapabilitySearch => {
 			state.deferred_skill_read = Some(deferred_capability_search(call));
-			"execution.search_deferred"
+			RunEventKind::SearchDeferred
 		}
 		ResultFitting::Observation => {
 			state.deferred_thread_observation = Some(deferred_thread_observation(call));
-			"execution.observation_deferred"
+			RunEventKind::ObservationDeferred
 		}
 	};
 	(state, event)
@@ -795,7 +791,6 @@ pub fn workspace_observation_event_fits(
 pub fn choose_inference_media(
 	selected_parts: Vec<aidash_domain::provider::ContentPart>,
 	human_parts: Vec<aidash_domain::provider::ContentPart>,
-	headroom: usize,
 	human_batch_present: bool,
 	model: &ModelConfig,
 ) -> (Vec<aidash_domain::provider::ContentPart>, bool) {
@@ -803,7 +798,7 @@ pub fn choose_inference_media(
 	let selected_count = combined.len();
 	combined.extend(human_parts);
 	let defer_selected = human_batch_present
-		&& (media_request_headroom(headroom, &combined, model).is_err()
+		&& (media::check_limits(model, &combined).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {
@@ -815,52 +810,6 @@ pub fn choose_inference_media(
 	)
 }
 
-pub fn media_request_headroom(
-	headroom: usize,
-	parts: &[aidash_domain::provider::ContentPart],
-	model: &ModelConfig,
-) -> Result<()> {
-	media::check_limits(model, parts)?;
-	let request = media::run_media_budget_request(model, Vec::new());
-	request
-		.ensure_fits_with_parts(headroom, parts)
-		.map_err(Into::into)
-}
-
-pub fn encoded_run_message_reservation(messages: &[Value]) -> usize {
-	if messages.is_empty() {
-		return 0;
-	}
-	let estimate = |current: Value| {
-		aidash_domain::provider::ModelRequest {
-			provider_tools: vec![],
-			instructions: String::new(),
-			context: json!({
-				"current":current,
-				"summary":"",
-				"run_message_summary":"",
-				"history":[]
-			})
-			.into(),
-			tools: Vec::new(),
-			max_output_tokens: 0,
-			response_format: None,
-			media_anchors: Default::default(),
-			content_parts: Vec::new(),
-			cache_scope: None,
-			cache_breakpoints: false,
-			tool_choice_none: false,
-			in_history_exposure: false,
-			routing_run: None,
-			disable_provider_transforms: false,
-			input_format: Default::default(),
-			estimate: Default::default(),
-		}
-		.estimated_total_tokens()
-	};
-	estimate(json!({"run_messages":messages})).saturating_sub(estimate(json!({})))
-}
-
 pub fn read_only_after_model_media_selection(name: &str) -> bool {
 	builtin_contract(name)
 		.is_some_and(|contract| contract.behavior.permits(ToolUseMode::MediaPending))
@@ -870,8 +819,7 @@ pub fn pending_selected_media(pending: &ToolCallState) -> Vec<aidash_domain::med
 	pending.selected_media()
 }
 
-pub fn check_model_media_headroom(
-	headroom: usize,
+pub fn validate_selected_media(
 	parts: Vec<aidash_domain::provider::ContentPart>,
 	model: &ModelConfig,
 ) -> Result<()> {
@@ -884,11 +832,15 @@ pub fn check_model_media_headroom(
 			model.model_id
 		)));
 	}
-	request.ensure_fits(headroom).map_err(Into::into)
+	Ok(())
 }
 
 pub fn media_observation_budget(pending: &ToolCallState) -> usize {
-	(pending.request_window / 16).clamp(256, 4096)
+	observation_budget(pending.request_window)
+}
+
+pub(crate) fn observation_budget(window: usize) -> usize {
+	(window / 16).clamp(256, 4096)
 }
 
 pub fn record_media_observation(
@@ -917,22 +869,37 @@ pub fn record_media_observation(
 			end -= 1;
 		}
 	}
+	// Pinned ADR 0203 Runs keep history strictly append-only; removing
+	// already-sent observations without a rewrite boundary breaks the prefix.
+	// Compaction trims them instead.
+	if context.cache_features().rendering {
+		return;
+	}
+	trim_media_observations(context, budget, u64::MAX);
+}
+
+/// Keep the newest model observations within `budget`. Only entries up to
+/// `through` are removed. Returns whether any was.
+pub(crate) fn trim_media_observations(context: &mut Context, budget: usize, through: u64) -> bool {
 	let mut used = 0_usize;
 	let mut remove = Vec::new();
 	for index in (0..context.history.len()).rev() {
-		let event = &context.history[index].event;
+		let entry = &context.history[index];
+		let event = &entry.event;
 		if matches!(event, ContextEvent::ModelMediaObservation { .. }) {
 			let bytes = event.to_string().len();
-			if used.saturating_add(bytes) > budget {
+			if used.saturating_add(bytes) > budget && entry.seq <= through {
 				remove.push(index);
 			} else {
 				used += bytes;
 			}
 		}
 	}
+	let trimmed = !remove.is_empty();
 	for index in remove {
 		context.history.remove(index);
 	}
+	trimmed
 }
 
 pub fn stale_media_pending(
@@ -947,59 +914,61 @@ pub fn response_epoch(revision: i64, step: i32) -> i64 {
 	revision.saturating_add(i64::from(step)).saturating_add(1)
 }
 
-pub enum FrameworkResult {
-	Ordinary,
-	Approval(Uuid),
-	Human(Uuid),
-	Wait(i64),
-	Operation { id: Uuid, seconds: i64 },
-}
-
-impl FrameworkResult {
-	pub fn decode(contract: &ToolContract, output: &Value, input: &Value) -> Result<Self> {
-		#[derive(serde::Deserialize)]
-		struct ApprovalView {
-			approval_id: Uuid,
+/// Read what a tool result directs the Run to do next (ADR 0240 §4).
+///
+/// An approval the call raised always wins. Otherwise the contract's declared
+/// continuation decides; a `Continuation::Wait` result is read under the
+/// `receipt` contract of the call, so a team receipt can never become a Task
+/// Wait and no receipt without a positive wait length suspends the Run.
+pub fn decode_continuation(
+	contract: &ToolContract,
+	output: &Value,
+	input: &Value,
+	receipt: WaitReceipt,
+) -> Result<ToolContinuation> {
+	#[derive(serde::Deserialize)]
+	struct ApprovalView {
+		approval_id: Uuid,
+	}
+	#[derive(serde::Deserialize)]
+	struct HumanView {
+		human_request_id: Option<Uuid>,
+	}
+	#[derive(serde::Deserialize)]
+	#[serde(rename_all = "snake_case")]
+	enum FrameworkStatus {
+		ApprovalRequired,
+		#[serde(other)]
+		Other,
+	}
+	let status = output
+		.get("status")
+		.cloned()
+		.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
+	if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
+		let view: ApprovalView = serde_json::from_value(output.clone())
+			.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
+		return Ok(ToolContinuation::AwaitApproval {
+			approval_id: view.approval_id,
+		});
+	}
+	match contract.behavior.continuation {
+		Continuation::Human => {
+			let view: HumanView = serde_json::from_value(output.clone())?;
+			Ok(view
+				.human_request_id
+				.map_or(ToolContinuation::Continue, |request_id| {
+					ToolContinuation::AwaitHuman { request_id }
+				}))
 		}
-		#[derive(serde::Deserialize)]
-		struct HumanView {
-			human_request_id: Option<Uuid>,
-		}
-		#[derive(serde::Deserialize)]
-		struct WaitView {
-			wait_seconds: Option<i64>,
-		}
-		#[derive(serde::Deserialize)]
-		#[serde(rename_all = "snake_case")]
-		enum FrameworkStatus {
-			ApprovalRequired,
-			#[serde(other)]
-			Other,
-		}
-		let status = output
-			.get("status")
-			.cloned()
-			.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
-		if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
-			let view: ApprovalView = serde_json::from_value(output.clone())
-				.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
-			return Ok(Self::Approval(view.approval_id));
-		}
-		match contract.behavior.continuation {
-			Continuation::Human => {
-				let view: HumanView = serde_json::from_value(output.clone())?;
-				Ok(view.human_request_id.map_or(Self::Ordinary, Self::Human))
-			}
-			Continuation::Wait => {
-				let view: WaitView = serde_json::from_value(output.clone())?;
-				Ok(view.wait_seconds.map_or(Self::Ordinary, Self::Wait))
-			}
-			Continuation::Operation => {
-				let active = matches!(
-					output["status"].as_str(),
-					Some("prepared" | "submitted" | "running" | "cancelling")
-				);
-				let default_wait = if contract.authorization.requirements.contains(
+		Continuation::Wait => ToolContinuation::decode_wait_receipt(receipt, output)
+			.map_err(|error| Error::Invalid(error.to_string())),
+		Continuation::Operation => {
+			use aidash_domain::capabilities::operations::projection::OperationHeader;
+			use serde::Deserialize;
+			let header = OperationHeader::deserialize(output)?;
+			let default_wait =
+				if contract.authorization.requirements.contains(
 					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
 				) {
 					5
@@ -1008,25 +977,25 @@ impl FrameworkResult {
 				} else {
 					300
 				};
-				let seconds = i64::try_from(
-					input["wait_seconds"]
-						.as_u64()
-						.unwrap_or(default_wait)
-						.min(3600),
-				)
-				.expect("bounded wait");
-				if active && seconds > 0 {
-					let id =
-						serde_json::from_value(output["operation_id"].clone()).map_err(|_| {
-							Error::Invalid("operation result is missing a valid ID".into())
-						})?;
-					Ok(Self::Operation { id, seconds })
-				} else {
-					Ok(Self::Ordinary)
+			let seconds = input["wait_seconds"]
+				.as_u64()
+				.unwrap_or(default_wait)
+				.min(3600);
+			match BoundedWaitSeconds::try_new(seconds) {
+				// Zero seconds asks not to wait for the command at all.
+				Ok(poll_after) if header.active() => {
+					let operation_id = header.id().ok_or_else(|| {
+						Error::Invalid("operation result is missing a valid ID".into())
+					})?;
+					Ok(ToolContinuation::AwaitOperation {
+						operation_id,
+						poll_after,
+					})
 				}
+				_ => Ok(ToolContinuation::Continue),
 			}
-			_ => Ok(Self::Ordinary),
 		}
+		_ => Ok(ToolContinuation::Continue),
 	}
 }
 /// Return a complete UTF-8 prefix, including one character when the byte quota is tiny.

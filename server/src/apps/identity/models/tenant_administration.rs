@@ -428,6 +428,25 @@ impl TenantAdministrator {
 			.await
 	}
 
+	/// [`Self::lock`], with the Tenant row locked for a change of its settings.
+	pub(crate) async fn lock_settings(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		exclusive: bool,
+	) -> Result<Snapshot> {
+		let snapshot =
+			super::AuthorizationBundle::lock_snapshot(tx, self.tenant(), exclusive).await?;
+		crate::apps::identity::repositories::embedding_settings::lock_tenant(
+			tx,
+			self.tenant(),
+			crate::database::lock_order::LockMode::Update,
+		)
+		.await?;
+		self.identity
+			.lock_holder(tx, snapshot, Some(&self.policy))
+			.await
+	}
+
 	/// Whether some policy could allow this subject `action`, read before an
 	/// Authority Change raises its flag. One that cannot takes the ordinary lock:
 	/// its check then refuses it, and the Tenant's work never waits for it (ADR 0121).
@@ -537,8 +556,8 @@ impl TenantAdministrator {
 		let Some((evaluation, decision)) = self.denial.lock().expect("denial lock").take() else {
 			return Ok(());
 		};
-		let mut tx = pool.begin(&self.scope()?).await?.into_executor().await?;
-		AuthorizationDecision::append(tx.as_mut(), self.tenant(), &evaluation, &decision).await?;
+		let mut tx = pool.begin_audit(&self.scope()?).await?;
+		AuthorizationDecision::append(&mut *tx, self.tenant(), &evaluation, &decision).await?;
 		tx.commit().await?;
 		Ok(())
 	}
@@ -572,6 +591,31 @@ impl TenantAdministrator {
 }
 
 impl TenantAdministrator {
+	pub(crate) async fn cache_diagnostics(
+		&self,
+		db: &Pool,
+		filters: &crate::apps::execution::repositories::cache_report::Filters,
+	) -> Result<aidash_domain::provider::cache::report::Report> {
+		db.atomic(&self.scope()?, async |tx| {
+			let snapshot = self.lock(tx, false).await?;
+			if !self
+				.allowed(
+					tx,
+					&snapshot,
+					rules::BUDGET_MANAGE,
+					self.tenant(),
+					json!({}),
+				)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			crate::apps::execution::repositories::cache_report::read(tx, self.tenant(), filters)
+				.await
+		})
+		.await
+	}
+
 	/// The Tenant Administrator and Registry actions this caller holds.
 	/// Ordinary members receive no administration actions and no policy details.
 	pub(crate) async fn overview(&self, db: &Pool) -> Result<TenantAdministration> {
@@ -933,14 +977,12 @@ impl TenantAdministrator {
 			if self.own_subjects(tx).await?.contains(&subject) {
 				return Err(Error::Forbidden);
 			}
-			self.require(
-				tx,
+			let (evaluation, decision) = self.authorize(
 				&snapshot,
 				rules::SUBJECT_GROUP_UPDATE,
 				&subject,
 				json!({"groups": input.groups}),
-			)
-			.await?;
+			)?;
 			if rules::replace_assignable_memberships(&mut snapshot.bundle, &subject, &input.groups)?
 			{
 				self.require_remaining_administrator(tx, &snapshot.bundle, None)
@@ -961,6 +1003,7 @@ impl TenantAdministrator {
 					)
 					.await?;
 			}
+			AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision).await?;
 			Ok(Membership {
 				groups: rules::memberships(&snapshot.bundle, &subject),
 				subject,

@@ -80,6 +80,7 @@ impl Supervisor {
 		shutdown: impl Future<Output = ()>,
 		close_admission: impl FnOnce(),
 	) -> Result<()> {
+		// allow-same-task-mux: top-level process supervisor watches OS shutdown signal and JoinSet exits; no DB tx, provider, or Runner work
 		let failure = tokio::select! {
 			// A service may finish after observing the same shutdown signal.
 			// Prefer the ready shutdown branch before treating that exit as failure.

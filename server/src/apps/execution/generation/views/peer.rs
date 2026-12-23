@@ -17,7 +17,12 @@ pub async fn cancel_generation(
 	#[inject] peer: InboundCall,
 	Json(input): Json<foreign::Reference>,
 ) -> ViewResult<Response> {
-	crate::http::json(foreign::cancel_at(runtime, peer.0, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| foreign::cancel_at(outside, runtime, peer.0, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -30,7 +35,12 @@ pub async fn describe_generation(
 	#[inject] peer: InboundCall,
 	Json(input): Json<foreign::Reference>,
 ) -> ViewResult<Response> {
-	crate::http::json(foreign::describe(runtime, peer.0, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| foreign::describe(outside, runtime, peer.0, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(

@@ -28,3 +28,5 @@ pub mod mcp_clients;
 pub mod tenancy;
 
 pub mod tenant_administration;
+
+pub mod time_zones;

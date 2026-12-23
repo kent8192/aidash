@@ -9,7 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, OrmExecutor};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -63,28 +63,30 @@ fn update() -> reinhardt::query::UpdateStatement {
 /// oldest deadline first, and leases them to the caller.
 pub(crate) async fn claim(tx: &mut dyn TransactionExecutor) -> Result<Vec<TenantDeletion>> {
 	let now = database_time(tx).await?;
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new(TenantDeletion::table_name()))
-		.and_where(Expr::col("restored_at").is_null())
-		.and_where(Expr::col("purged_at").is_null())
-		.and_where(Expr::col("purge_after").lte(Expr::value(now)))
-		.and_where(
-			Expr::col("purge_leased_until")
-				.is_null()
-				.or(Expr::col("purge_leased_until").lte(Expr::value(now))),
-		)
-		.order_by(Alias::new("purge_after"), Order::Asc)
-		.limit(CLAIM_BATCH)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	let ids = tx
-		.fetch_all(&sql, convert_values(values))
-		.await?
-		.into_iter()
-		.map(|row| row.get::<Uuid>("id"))
-		.collect::<std::result::Result<Vec<_>, _>>()
-		.map_err(reinhardt::core::exception::Error::from)?;
+	let ids = crate::database::lock_order::locked_ids(
+		tx,
+		crate::database::lock_order::LockResource::TenantDeletions,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new(TenantDeletion::table_name()))
+			.and_where(Expr::col("restored_at").is_null())
+			.and_where(Expr::col("purged_at").is_null())
+			.and_where(Expr::col("purge_after").lte(Expr::value(now)))
+			.and_where(
+				Expr::col("purge_leased_until")
+					.is_null()
+					.or(Expr::col("purge_leased_until").lte(Expr::value(now))),
+			)
+			.order_by(Alias::new("purge_after"), Order::Asc)
+			.order_by(Alias::new("id"), Order::Asc)
+			.limit(CLAIM_BATCH)
+			.to_owned(),
+		"id",
+	)
+	.await?;
 	if ids.is_empty() {
 		return Ok(Vec::new());
 	}
@@ -127,20 +129,25 @@ pub(crate) async fn hold(
 	let lease = deletion
 		.purge_lease
 		.ok_or_else(|| Error::Conflict("the purge holds no lease".into()))?;
-	let (sql, values) = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new(TenantDeletion::table_name()))
-		.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
-		.and_where(Expr::col("restored_at").is_null())
-		.and_where(Expr::col("purged_at").is_null())
-		.and_where(Expr::col("purge_lease").eq(Expr::value(lease)))
-		.and_where(Expr::col("purge_leased_until").gt(Expr::value(now)))
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	if tx
-		.fetch_optional(&sql, convert_values(values))
-		.await?
-		.is_none()
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::TenantDeletions,
+		vec![crate::database::lock_order::LockKey::Uuid(deletion.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new(TenantDeletion::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
+			.and_where(Expr::col("restored_at").is_null())
+			.and_where(Expr::col("purged_at").is_null())
+			.and_where(Expr::col("purge_lease").eq(Expr::value(lease)))
+			.and_where(Expr::col("purge_leased_until").gt(Expr::value(now)))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.is_none()
 	{
 		return Err(Error::Conflict(
 			"the Tenant was restored, purged, or taken over by another purge".into(),

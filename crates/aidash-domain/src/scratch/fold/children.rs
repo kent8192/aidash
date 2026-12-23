@@ -103,6 +103,40 @@ impl FinalChildren {
 	}
 }
 
+/// Lay a retained archive over `work`: the edits the Fold did not publish, then
+/// the parent's side of each conflict. The children's variants stay in the
+/// archive and never show as ordinary files (#1769 T30). `None` when `index` and
+/// `archive` do not belong together; `work` is then unusable.
+#[must_use]
+pub fn restore(index: &[u8], archive: &Files, work: &mut Files) -> Option<()> {
+	#[derive(serde::Deserialize)]
+	struct Index {
+		edits: BTreeMap<String, Option<String>>,
+		parent: BTreeMap<String, Option<String>>,
+	}
+	let index: Index = serde_json::from_slice(index).ok()?;
+	for (path, digest) in index.edits.into_iter().chain(index.parent) {
+		let Some(digest) = digest else {
+			work.remove(&path);
+			continue;
+		};
+		let file = *archive.get(&format!("files/{digest}"))?;
+		if file.to_string() != digest {
+			return None;
+		}
+		// A file and a directory cannot share a name.
+		let below = format!("{path}/");
+		work.retain(|other, _| {
+			!other.starts_with(&below)
+				&& !path
+					.strip_prefix(other.as_str())
+					.is_some_and(|rest| rest.starts_with('/'))
+		});
+		work.insert(path, file);
+	}
+	Some(())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -162,6 +196,46 @@ mod tests {
 		for digest in [older, incoming, later] {
 			assert_eq!(pins[&format!("files/{digest}")], digest);
 		}
+	}
+
+	#[test]
+	fn a_retained_archive_restores_paths_with_the_parents_side_of_conflicts() {
+		let [old, mine, theirs, extra] = [1, 2, 3, 4].map(|n| Digest::from_bytes([n; 32]));
+		let before = Files::from([
+			("kept".into(), old),
+			("removed".into(), old),
+			("both".into(), old),
+			("node".into(), old),
+		]);
+		let after = Files::from([
+			("kept".into(), old),
+			("both".into(), mine),
+			("node/now-a-directory".into(), extra),
+			("published".into(), extra),
+		]);
+		let conflict = ChildConflict {
+			child: Uuid::new_v4(),
+			path: "both".into(),
+			kind: "both_modified".into(),
+			parent_content: Some(mine),
+			child_content: Some(theirs),
+		};
+		let (archive, index) = FinalChildren::from_views(before.clone(), &after, vec![conflict])
+			.leftovers(&BTreeSet::from(["published".into()]))
+			.unwrap();
+		let index = serde_json::to_vec(&index).unwrap();
+		let mut work = before;
+		restore(&index, &archive, &mut work).unwrap();
+		assert_eq!(
+			work,
+			Files::from([
+				("kept".into(), old),
+				("both".into(), mine),
+				("node/now-a-directory".into(), extra),
+			])
+		);
+		// An index whose content the archive lacks restores nothing.
+		assert!(restore(&index, &Files::new(), &mut work).is_none());
 	}
 
 	#[test]

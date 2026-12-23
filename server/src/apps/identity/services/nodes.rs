@@ -9,7 +9,6 @@ use crate::apps::identity::serializers::nodes::{
 	NodeCreation, NodeDeletionRecord, NodeDeletionRequest, NodeLabelUpdate, NodeList, NodeRecord,
 	NodeState,
 };
-use crate::apps::identity::services::access::NativeAccess;
 use crate::apps::identity::services::tenant_administration::TenantAdministrations;
 use crate::authorization::identity::Actor;
 use crate::federation::Federation;
@@ -119,6 +118,7 @@ impl Nodes {
 
 	pub(crate) async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		page: NodeList,
@@ -132,7 +132,7 @@ impl Nodes {
 				let scope = TenancyScope::tenant(&tenant)?;
 				f.store
 					.pool
-					.atomic(&scope, async |tx| {
+					.atomic_with(outside, &scope, async |tx| {
 						super::remote::deployment_administrator::tenant(tx, &tenant).await?;
 						self.records_in(tx, &tenant, &page).await
 					})
@@ -143,24 +143,27 @@ impl Nodes {
 				if identity.tenant != tenant {
 					return Err(Error::Forbidden);
 				}
-				let mut access = NativeAccess::begin(&f.store, &identity).await?;
-				let result = async {
-					let resource = access.resource("node", rules::COLLECTION, json!({}));
-					access
-						.require(
-							&resource,
-							if page.include_deleted {
-								rules::NODE_DELETE
-							} else {
-								rules::NODE_READ
-							},
-						)
-						.await?;
-					let (tx, tenant) = access.tenant_transaction();
-					self.records_in(tx, tenant, &page).await
-				}
-				.await;
-				access.finish(result).await?
+				crate::authorization::access::Access::scoped(
+					outside,
+					&f.store,
+					&identity,
+					async |access| {
+						let resource = access.resource("node", rules::COLLECTION, json!({}));
+						access
+							.require(
+								&resource,
+								if page.include_deleted {
+									rules::NODE_DELETE
+								} else {
+									rules::NODE_READ
+								},
+							)
+							.await?;
+						self.records_in(access.tx.as_mut(), &access.identity.tenant, &page)
+							.await
+					},
+				)
+				.await?
 			}
 		};
 		Ok(rows)
@@ -319,7 +322,7 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
 						origin.require_deployment_administrator(tx, true).await?;
 						let actor = AdministrationActor::DeploymentAdministrator {
 							identity: origin.identity_id,
@@ -832,7 +835,7 @@ async fn agent_create(
 		})
 		.await;
 	match result {
-		Err(Error::Forbidden) => {
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
 			record_denial(f, &tenant, denial.into_inner().expect("denial lock")).await?;
 			Err(Error::Invalid(
 				"the person who started this conversation may not create Nodes in this Tenant (node.create)"

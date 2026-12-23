@@ -6,10 +6,11 @@ use aidash_domain::transactions::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 #[async_trait]
-pub trait ParticipantScope: Send {
+pub trait ParticipantOps: Send {
 	async fn now(&mut self) -> Result<DateTime<Utc>>;
 	async fn lock(&mut self, id: Uuid) -> Result<Option<LocalStatus>>;
 	async fn gate_exclusive(&mut self) -> Result<Option<Uuid>>;
@@ -23,6 +24,10 @@ pub trait ParticipantScope: Send {
 	async fn validate_mutations(&mut self, share: &Share) -> Result<()>;
 	/// Apply mutations and their events in this transaction under its visibility gate.
 	async fn apply_mutations(&mut self, share: &Share) -> Result<()>;
+}
+
+#[async_trait]
+pub trait ParticipantScope: ParticipantOps {
 	/// Success commits. Failure preserves authority auditing or drops the standalone
 	/// transaction for RAII rollback; error identity must survive the boundary.
 	async fn finish(self: Box<Self>, result: Result<LocalStatus>) -> Result<LocalStatus>;
@@ -44,12 +49,16 @@ pub trait ParticipantRepository: Send + Sync {
 	}
 	/// Open a native SERIALIZABLE transaction with physical connection affinity.
 	async fn begin(&self) -> Result<Box<dyn ParticipantScope>>;
-	/// Retain current authority locks in the returned scope's original transaction.
-	async fn admission(
+	/// Retain current authority locks inside a closure-scoped transaction.
+	async fn with_admission(
 		&self,
 		caller: &str,
 		share: &Share,
-	) -> Result<Option<Box<dyn ParticipantScope>>>;
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn ParticipantOps) -> BoxFuture<'s, Result<LocalStatus>>
+				+ Send,
+		>,
+	) -> Result<Option<LocalStatus>>;
 	async fn pending(&self) -> Result<Box<dyn PendingParticipants>>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 	fn wake(&self);

@@ -7,7 +7,7 @@ use aidash_domain::nodes::keys::TrustedDeploymentKeys;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 pub(crate) fn tenant(owner: &ReceivingKeyOwner) -> &aidash_domain::tenancy::TenantName {
@@ -43,11 +43,28 @@ async fn read(
 		.columns(["source_keys", "keys_revision", "revision", "enabled"].map(Alias::new))
 		.from(Alias::new(table))
 		.cond_where(condition);
-	if lock {
-		query.lock(LockType::Update);
-	}
-	let (sql, values) = query.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+	let row = if lock {
+		let ReceivingKeyOwner::Registration {
+			node, source_node, ..
+		} = owner;
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::NodeRegistrations,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{node}:{source_node}"
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(crate::database::native::Row::into_inner)
+	} else {
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		tx.fetch_optional(&sql, convert_values(values)).await?
+	};
+	let Some(row) = row else {
 		return Ok(None);
 	};
 	let failed = reinhardt::core::exception::Error::from;
