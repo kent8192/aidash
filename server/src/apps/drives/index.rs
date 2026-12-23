@@ -1201,7 +1201,9 @@ impl Embedding<'_> {
 						})
 						.await?
 					else {
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::NotGranted,
+						));
 					};
 					let prepared = transport
 						.embedding
@@ -1242,7 +1244,9 @@ impl Embedding<'_> {
 						dispatch.received(Some(&mut *outside), vector).await?;
 					}
 					ended?;
-					vector.ok_or(aidash_application::Error::Forbidden)
+					vector.ok_or(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					))
 				} else {
 					transport.embedding.dispatch = Some(Arc::new(dispatch));
 					transport

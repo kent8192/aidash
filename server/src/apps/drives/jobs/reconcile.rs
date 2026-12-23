@@ -57,7 +57,9 @@ impl Prepared {
 	) -> Result<()> {
 		for id in &self.sources {
 			if !db::source_visible(access, *id).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 		}
 		if self.evidence.is_empty() {
@@ -477,7 +479,9 @@ pub(super) async fn prepare(
 		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 
 	let (drive, grant, mut candidates) = match scan {
 		ScanOutcome::Done => return Ok(prepared),

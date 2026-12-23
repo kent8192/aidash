@@ -167,7 +167,9 @@ pub(crate) async fn card_columns(
 		.node_resource(&node)
 		.await
 		.map_err(|error| match error {
-			crate::Error::NotFound(_) => crate::Error::Forbidden,
+			crate::Error::NotFound(_) => {
+				crate::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+			}
 			other => other,
 		})?;
 	access

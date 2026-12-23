@@ -123,7 +123,9 @@ pub(crate) async fn decide(
 		.pop()
 		.ok_or_else(|| Error::NotFound("index retry not found".into()))?;
 	if !permitted(access, grant, &request).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let tx = access.tx.as_mut();
 	if !lock_request_in(tx, &request).await? {

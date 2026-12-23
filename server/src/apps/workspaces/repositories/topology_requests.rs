@@ -115,7 +115,7 @@ async fn post_locked(
 	let (run, _) = channels::root_execution(lease, thread)
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Conflict("this Thread has no Conductor Run".into()))?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
 	// An admitted Graph View edit opens a Conductor Request under the
 	// contract (ADR 0240 §1).
@@ -359,7 +359,9 @@ async fn authorize_migration_controls(
 		super::topology::require_hold_person(access).await?;
 		let card = access.thread(thread).await?;
 		if card.attributes["owner"].as_str() != Some(access.identity.subject.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 	}
 	if let Some(plan) = &edit.migration {

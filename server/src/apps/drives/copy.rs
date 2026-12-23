@@ -162,7 +162,9 @@ impl CopyPhases for Phases<'_> {
 	type Admitted = Box<Admitted>;
 	type Reader = aidash_application::ports::blob_store::BlobReader;
 	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
-		let mut access = self.access.take().ok_or(Error::Forbidden)?;
+		let mut access = self.access.take().ok_or(Error::Internal(
+			"the copy admission was already taken".into(),
+		))?;
 		let admitted = match admit(
 			self.store,
 			&mut access,
@@ -318,11 +320,14 @@ async fn admit(
 	let pod = pods::context_under_lease(store, access, &metadata, placed, pods::space_refused)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
-	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
+	let space_id = Uuid::parse_str(pod.scratch_space_id())
+		.map_err(|_| Error::Internal("a Task Pod has an unreadable Scratch Space id".into()))?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	// Everyone who can read the Scratch Space must be able to read the file.
 	let Some(readers) = scratch::copy_audience(access, &space).await? else {
 		return Ok(Admission::Answer(copy_would_disclose()));

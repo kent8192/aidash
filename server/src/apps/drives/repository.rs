@@ -183,7 +183,9 @@ pub(crate) async fn drive(
 	let grant = grant(access, node).await?;
 	let drive = by_node(access.tx.as_mut(), &grant.tenant, node, write).await?;
 	if !grant.authority().reads(drive.closed, "") {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	Ok((drive, grant))
 }
@@ -294,7 +296,9 @@ pub(super) async fn find_file(
 ) -> Result<Option<Entry>> {
 	let path = drive::path(path)?;
 	if !grant.authority().reads(drive.closed, path) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	let mut query = snapshot(drive, &grant.tenant, version.unwrap_or(drive.head))?;
 	query.and_where(col("path").eq(Expr::value(path)));
@@ -302,7 +306,9 @@ pub(super) async fn find_file(
 		return Ok(None);
 	};
 	if !producer_readable(access, &grant.tenant, drive.id, entry.file.added_in_version).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	Ok(Some(entry))
 }
@@ -465,7 +471,9 @@ pub(super) async fn publish_checked(
 			));
 		}
 		if !grant.authority().writes(path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::DriveAccessDenied,
+			));
 		}
 	}
 	let tenant = &grant.tenant;
@@ -951,7 +959,9 @@ pub(crate) async fn memory_file(
 		result => result?,
 	};
 	if proof.drive_id != drive.id || !proof.valid() || proof.version > drive.head {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let version = |number: i64| {
 		select("drive_versions", &grant.tenant)
@@ -1011,7 +1021,9 @@ pub(crate) async fn memory_file(
 		return Err(gone());
 	}
 	if !grant.authority().reads(drive.closed, &entry.file.path) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	if let Some(removed) = entry.removed_in_version {
 		// Replacing a file keeps its earlier revisions. A deletion closes the
@@ -1032,7 +1044,9 @@ pub(crate) async fn memory_file(
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		));
 	}
 	Ok((origin, entry.file))
 }

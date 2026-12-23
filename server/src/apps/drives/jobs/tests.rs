@@ -304,7 +304,11 @@ async fn drive_job_renews_during_copy_and_yields_on_contention(database: Databas
 	heartbeat(&f.store, &mut active).await.unwrap();
 	assert_eq!(
 		with_outside(async |outside| before
-			.settle_error(outside, &f.store, Error::Forbidden)
+			.settle_error(
+				outside,
+				&f.store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
 			.await)
 		.await
 		.unwrap(),
@@ -359,9 +363,15 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	// release callback is required to take over.
 	expire(&database, id).await;
 	assert_eq!(
-		with_outside(async |outside| old.settle_error(outside, &store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| old
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	let (next, next_token, deadline) = with_outside(async |outside| {
@@ -374,7 +384,10 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	assert_ne!(next_token, first_token);
 	assert_eq!(next.attempts, 0);
 	assert!(deadline > until);
-	for late in [Error::Internal("late copy error".into()), Error::Forbidden] {
+	for late in [
+		Error::Internal("late copy error".into()),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+	] {
 		assert_eq!(
 			with_outside(async |outside| old.settle_error(outside, &store, late).await)
 				.await
@@ -541,9 +554,15 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	let owner = Claim::new(&current, current_token, deadline);
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	assert_eq!(
-		with_outside(async |outside| stale.settle_error(outside, &store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| stale
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
@@ -558,7 +577,15 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 					.unwrap();
 			})
 		},
-		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await),
+		with_outside(async |outside| {
+			owner
+				.settle_error(
+					outside,
+					&store,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+				)
+				.await
+		}),
 	)
 	.await
 	.unwrap_err();
@@ -566,11 +593,18 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	assert_eq!(saved(&database, job.id).await.state, "pending");
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
-	let failure =
-		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await)
+	let failure = with_outside(async |outside| {
+		owner
+			.settle_error(
+				outside,
+				&store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+			)
 			.await
-			.unwrap()
-			.unwrap();
+	})
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(failure["error_code"], "forbidden");
 	assert_eq!(
 		with_outside(async |outside| {
@@ -756,7 +790,9 @@ impl Publication {
 				},
 			)
 			.await?
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
 		})
 		.await
 	}
@@ -958,9 +994,15 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		Err(Error::Unavailable(_))
 	));
 	assert_eq!(
-		with_outside(async |outside| old.settle_error(outside, &f.store, Error::Forbidden).await)
-			.await
-			.unwrap(),
+		with_outside(async |outside| old
+			.settle_error(
+				outside,
+				&f.store,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied)
+			)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
@@ -1525,7 +1567,11 @@ async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: Datab
 	assert_eq!(
 		with_outside(async |outside| {
 			old_owner
-				.settle_error(outside, &f.store, Error::Forbidden)
+				.settle_error(
+					outside,
+					&f.store,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::DriveAccessDenied),
+				)
 				.await
 		})
 		.await

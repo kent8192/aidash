@@ -80,7 +80,9 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 			query,
 		)
 		.await?
-		.ok_or(Error::Forbidden);
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)

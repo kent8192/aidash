@@ -576,7 +576,11 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 		TENANT,
 		build,
 		part(&entry, &owner, 0),
-		|_| async { Err(aidash_application::Error::Forbidden) },
+		|_| async {
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		},
 	)
 	.await;
 	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
@@ -781,7 +785,9 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 		|dispatch| async move {
 			dispatch.begin(None).await?;
 			dispatch.withdraw(None).await?;
-			Err(aidash_application::Error::Forbidden)
+			Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		},
 	)
 	.await;

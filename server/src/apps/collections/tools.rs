@@ -27,7 +27,7 @@ fn map_tool_error(err: CollectionsError) -> aidash_application::Error {
 			..
 		} => {
 			tracing::debug!(%message, "collection tool refused");
-			aidash_application::Error::Forbidden
+			aidash_application::Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
 		}
 		CollectionsError::Domain {
 			code,
@@ -63,7 +63,9 @@ async fn resolve_caller_identity(
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(aidash_application::Error::Forbidden)?;
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 			.await?

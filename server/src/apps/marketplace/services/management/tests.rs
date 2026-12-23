@@ -74,7 +74,9 @@ async fn a_refusal_is_recorded_when_its_rollback_cannot_be_confirmed(
 					.await
 					.unwrap();
 				assert!(exited);
-				Err::<Value, _>(Error::Forbidden)
+				Err::<Value, _>(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			})
 			.await
 			.map(drop)

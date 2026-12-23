@@ -82,7 +82,11 @@ impl<'a> Lease<'a> {
 		+ 'o,
 	) -> futures_util::future::BoxFuture<'o, Result<T>> {
 		let Actor::Subject(identity) = actor else {
-			return Box::pin(async { Err(Error::Forbidden) });
+			return Box::pin(async {
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
+			});
 		};
 		let identity_owned = identity;
 		Box::pin(async move {
@@ -123,7 +127,9 @@ impl<'a> Lease<'a> {
 		work: impl for<'l, 's> AsyncFnOnce(&'l mut Lease<'s>) -> Result<T>,
 	) -> Result<T> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		Access::scoped(outside, store, &identity, async |access| {
 			Self::authorize_ref(access, thread, action, require_thread_read).await?;

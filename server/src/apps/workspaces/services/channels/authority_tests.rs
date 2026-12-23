@@ -694,7 +694,9 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 						upload_ref.assert_unpublished(db_ref).await;
 						// Simulate a later failure in the protected action after
 						// object adoption.
-						Err::<(), _>(Error::Forbidden)
+						Err::<(), _>(Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::PolicyDenied,
+						))
 					},
 				)
 				.await
