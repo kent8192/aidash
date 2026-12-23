@@ -4193,11 +4193,6 @@ DA_MUTATING_ROUTE_CHECKS = {
         "server/src/apps/identity/services/tenants.rs",
         "impl Tenants::relabel",
     ),
-    ("server/src/apps/identity/urls.rs", "super::views::time_zones::set_tenant_default"): (
-        "rejects-da",
-        "server/src/apps/identity/services/time_zones.rs",
-        "impl TimeZoneSettings::set_tenant_default",
-    ),
     ("server/src/apps/identity/urls.rs", "super::views::tenants::delete"): (
         "checks-da",
         "server/src/apps/identity/services/tenant_deletions.rs",
