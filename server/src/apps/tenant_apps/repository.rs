@@ -1121,15 +1121,6 @@ pub async fn get_app_version(
 		.transpose()
 }
 
-pub async fn get_app_version_by_id(
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	version_id: Uuid,
-) -> Result<Option<StoredAppVersion>> {
-	let versions = list_all_app_versions(tx, tenant).await?;
-	Ok(versions.into_iter().find(|v| v.version_id == version_id))
-}
-
 /// Inserts or updates a `kind = 'app'` version row in `registry`.
 ///
 /// Uses raw `Query` on `registry` directly until Stage 3 adds `DefinitionKind::App`

@@ -1,6 +1,7 @@
 //! Authorized service layer and Viewer Token codec for Tenant Apps (#1658).
 use super::{
 	builtins::{self, BuiltinAppPackage},
+	pod_runtime::{self, WarmApp},
 	repository::{
 		self, ServingVersionRecord, StoredAppVersion, StoredPlacement, StoredPlacementChange,
 	},
@@ -23,9 +24,9 @@ use aidash_application::{
 use aidash_domain::{
 	app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
 	apps::{
-		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, DRAIN_TIMEOUT_SECONDS,
-		PlacementScopeKind, PlacementSpec, ServingVersionDecision, SettingsValidationError,
-		ViewerAccess, decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
+		AppDutyTemplate, AppManifest, AppSource, BundledToolRuntime, PlacementScopeKind,
+		PlacementSpec, ServingVersionDecision, SettingsValidationError, ViewerAccess,
+		decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
 		narrow_allowed_nodes, narrow_viewer_access, validate_placement_settings,
 	},
 	identity::tenant_administration::{
@@ -353,14 +354,6 @@ pub struct MarketplacePackageBundle {
 	pub customized_from: Option<String>,
 }
 
-/// Optional lifecycle callback connecting Serving Version changes, withdrawals,
-/// and 7-day warm requests to `aidash-runtime`'s App Pod manager in Stage 3.
-#[async_trait::async_trait]
-pub trait AppPodLifecycleHook: Send + Sync {
-	async fn pre_warm(&self, tenant: &str, app_id: &str, version_id: Uuid, version: &str);
-	async fn drain_and_stop(&self, tenant: &str, app_id: &str, version: &str, drain_seconds: i64);
-}
-
 /// Derives the HMAC-SHA256 Viewer Token signing key via `collections::scope_token`
 /// so Viewer Tokens, Script tokens, and `boundary.rs` share one key and format.
 pub fn derive_viewer_token_key(seed_key: &[u8; 32]) -> Result<[u8; 32]> {
@@ -614,6 +607,7 @@ pub(crate) fn preview_origin_for(f: &Federation, label: Option<&PreviewLabel>) -
 }
 
 fn serving_dto_for_app(
+	tenant: &str,
 	app_id: &str,
 	builtin: Option<&BuiltinAppPackage>,
 	record: Option<&ServingVersionRecord>,
@@ -625,9 +619,7 @@ fn serving_dto_for_app(
 			selected_by: None,
 			selected_at: None,
 			previous_version: None,
-			pod_status: record
-				.map(|r| r.pod_status.clone())
-				.unwrap_or_else(|| "stopped".to_owned()),
+			pod_status: pod_runtime::status(tenant, app_id, &pkg.manifest.version).to_owned(),
 			always_on: record.is_some_and(|r| r.always_on),
 		});
 	}
@@ -635,11 +627,11 @@ fn serving_dto_for_app(
 	let version = record.version.clone()?;
 	Some(ServingVersionDto {
 		app_id: app_id.to_owned(),
+		pod_status: pod_runtime::status(tenant, app_id, &version).to_owned(),
 		version,
 		selected_by: record.selected_by.clone(),
 		selected_at: record.selected_at,
 		previous_version: record.previous_version.clone(),
-		pod_status: record.pod_status.clone(),
 		always_on: record.always_on,
 	})
 }
@@ -868,7 +860,7 @@ pub async fn list_tenant_apps(
 				version_dtos.push(stored_version_dto(v));
 			}
 			let serving_row = serving_map.get(&app_id);
-			let serving = serving_dto_for_app(&app_id, builtin, serving_row);
+			let serving = serving_dto_for_app(&tenant, &app_id, builtin, serving_row);
 			let app_placements: Vec<AppPlacementDto> = placements
 				.iter()
 				.filter(|p| p.spec.app_id == app_id)
@@ -929,7 +921,6 @@ pub async fn select_serving_version(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
-	hook: Option<&dyn AppPodLifecycleHook>,
 	app_id: &str,
 	version_str: &str,
 ) -> TenantAppsResult<ServingVersionDto> {
@@ -939,7 +930,7 @@ pub async fn select_serving_version(
 			"built-in app serving version follows the Deployment release",
 		));
 	}
-	let (dto, version_id, version) = scoped(outside, f, identity, async |access| {
+	let dto = scoped(outside, f, identity, async |access| {
 		let tenant = identity.tenant.clone();
 		let actor = access.identity.subject.clone();
 		let now = Utc::now();
@@ -987,24 +978,24 @@ pub async fn select_serving_version(
 		};
 		repository::upsert_serving_version(&mut **access.tx, &next).await?;
 		trials::end(&mut **access.tx, &tenant, app_id, &version).await?;
-		Ok((
-			ServingVersionDto {
-				app_id: app_id.to_owned(),
-				version: version.clone(),
-				selected_by: Some(actor),
-				selected_at: Some(now),
-				previous_version,
-				pod_status: "starting".to_owned(),
-				always_on,
-			},
-			version_id,
+		Ok(ServingVersionDto {
+			app_id: app_id.to_owned(),
 			version,
-		))
+			selected_by: Some(actor),
+			selected_at: Some(now),
+			previous_version,
+			pod_status: "starting".to_owned(),
+			always_on,
+		})
 	})
 	.await?;
-	if let Some(hook) = hook {
-		hook.pre_warm(&tenant, app_id, version_id, &version).await;
-	}
+	pod_runtime::warm(
+		&identity.tenant,
+		[WarmApp {
+			app: app_id.to_owned(),
+			version: dto.version.clone(),
+		}],
+	);
 	Ok(dto)
 }
 
@@ -1013,7 +1004,6 @@ pub async fn withdraw_app_version(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
-	hook: Option<&dyn AppPodLifecycleHook>,
 	app_id: &str,
 	version_str: &str,
 	reason: Option<&str>,
@@ -1029,7 +1019,7 @@ pub async fn withdraw_app_version(
 		.filter(|s| !s.is_empty())
 		.unwrap_or("Withdrawn by administrator")
 		.to_owned();
-	let stop_target = scoped(outside, f, identity, async |access| {
+	scoped(outside, f, identity, async |access| {
 		let tenant = identity.tenant.clone();
 		let now = Utc::now();
 		let mut target =
@@ -1056,7 +1046,7 @@ pub async fn withdraw_app_version(
 			target.version_id,
 			&reason,
 		);
-		if let Some(ServingVersionDecision::Unavailable { drain_seconds, .. }) = decision {
+		if let Some(ServingVersionDecision::Unavailable { .. }) = decision {
 			let always_on = existing.as_ref().is_some_and(|e| e.always_on);
 			let previous_version = existing.as_ref().and_then(|e| e.version.clone());
 			let next = ServingVersionRecord {
@@ -1075,21 +1065,12 @@ pub async fn withdraw_app_version(
 				updated_at: now,
 			};
 			repository::upsert_serving_version(&mut **access.tx, &next).await?;
-			Ok(Some(drain_seconds as i64))
-		} else {
-			Ok(None)
 		}
+		Ok(())
 	})
 	.await?;
-	if let (Some(hook), Some(drain_seconds)) = (hook, stop_target) {
-		hook.drain_and_stop(
-			&tenant,
-			app_id,
-			version_str,
-			drain_seconds.min(DRAIN_TIMEOUT_SECONDS),
-		)
-		.await;
-	}
+	// A version that no longer serves may still finish requests in its Pod.
+	pod_runtime::withdraw(outside, &f.store, &identity.tenant, app_id, version_str).await;
 	Ok(())
 }
 
@@ -1137,13 +1118,14 @@ pub async fn set_app_always_on(
 			}
 		};
 		repository::upsert_serving_version(&mut **access.tx, &next).await?;
+		let version = next.version.unwrap_or_default();
 		Ok(ServingVersionDto {
 			app_id: app_id.to_owned(),
-			version: next.version.unwrap_or_default(),
+			pod_status: pod_runtime::status(&tenant, app_id, &version).to_owned(),
+			version,
 			selected_by: next.selected_by,
 			selected_at: next.selected_at,
 			previous_version: next.previous_version,
-			pod_status: next.pod_status,
 			always_on: next.always_on,
 		})
 	})
@@ -1372,7 +1354,8 @@ pub async fn list_placements(
 				})
 				.unwrap_or(placement.spec.app_id.as_str());
 			let serving_row = serving_map.get(&placement.spec.app_id);
-			let serving = serving_dto_for_app(&placement.spec.app_id, builtin, serving_row);
+			let serving =
+				serving_dto_for_app(&tenant, &placement.spec.app_id, builtin, serving_row);
 			out.push(placement_dto(
 				f,
 				&placement,
@@ -1432,7 +1415,12 @@ pub async fn get_placement(
 			repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
 				.await?;
 		let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
-		let serving = serving_dto_for_app(&placement.spec.app_id, builtin, serving_row.as_ref());
+		let serving = serving_dto_for_app(
+			&tenant,
+			&placement.spec.app_id,
+			builtin,
+			serving_row.as_ref(),
+		);
 		Ok(placement_dto(
 			f,
 			&placement,
@@ -1567,7 +1555,7 @@ pub async fn create_placement(
 		let serving_row =
 			repository::get_serving_version(&mut **access.tx, &tenant, &spec.app_id).await?;
 		let builtin = builtins::find_builtin(builtins, &spec.app_id);
-		let serving = serving_dto_for_app(&spec.app_id, builtin, serving_row.as_ref());
+		let serving = serving_dto_for_app(&tenant, &spec.app_id, builtin, serving_row.as_ref());
 		Ok(placement_dto(
 			f,
 			&stored,
@@ -1717,7 +1705,7 @@ pub async fn update_placement(
 		let serving_row =
 			repository::get_serving_version(&mut **access.tx, &tenant, &after.app_id).await?;
 		let builtin = builtins::find_builtin(builtins, &after.app_id);
-		let serving = serving_dto_for_app(&after.app_id, builtin, serving_row.as_ref());
+		let serving = serving_dto_for_app(&tenant, &after.app_id, builtin, serving_row.as_ref());
 		Ok(placement_dto(
 			f,
 			&updated,
@@ -1841,12 +1829,12 @@ pub async fn issue_placement_ticket(
 		let now = Utc::now();
 		let placed = repository::get_placement(&mut **access.tx, &tenant, placement_id).await?;
 		let (placement, trial) = match placed {
-			Some(placement) => (placement, false),
+			Some(placement) => (placement, None),
 			None => {
 				let trial = trials::load(access, placement_id)
 					.await?
 					.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
-				(trial.placement, true)
+				(trial.placement, Some(trial.version.manifest.version))
 			}
 		};
 		let viewer_groups = subject_groups_of(access, &viewer);
@@ -1857,31 +1845,23 @@ pub async fn issue_placement_ticket(
 				aidash_domain::ForbiddenReason::PolicyDenied,
 			)));
 		}
-		let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
+		let app_id = &placement.spec.app_id;
+		let builtin = builtins::find_builtin(builtins, app_id);
 		let serving_row =
-			repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
-				.await?;
-		let pod_status = if trial {
-			"starting".to_owned()
-		} else if builtin.is_some() {
-			serving_row
-				.as_ref()
-				.map(|r| r.pod_status.clone())
-				.unwrap_or_else(|| "stopped".to_owned())
-		} else {
-			match serving_row.as_ref() {
-				Some(row) if row.version_id.is_some() => row.pod_status.clone(),
-				Some(row) if row.pod_status == "withdrawn" => {
-					return Err(TenantAppsError::withdrawn(
-						"this app version has been withdrawn and is unavailable",
-					));
+			repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
+		let pod_status = match &trial {
+			Some(version) => pod_runtime::status(&tenant, app_id, version).to_owned(),
+			None => match serving_dto_for_app(&tenant, app_id, builtin, serving_row.as_ref()) {
+				Some(serving) => serving.pod_status,
+				None => {
+					return Err(TenantAppsError::withdrawn(match serving_row {
+						Some(row) if row.pod_status == "withdrawn" => {
+							"this app version has been withdrawn and is unavailable"
+						}
+						_ => "no serving version is selected for this app",
+					}));
 				}
-				_ => {
-					return Err(TenantAppsError::withdrawn(
-						"no serving version is selected for this app",
-					));
-				}
-			}
+			},
 		};
 		let (preview_id, label) = repository::ensure_app_preview_origin(
 			access.tx.native_mut(),
@@ -1904,13 +1884,13 @@ pub async fn issue_placement_ticket(
 		)
 		.await?;
 		// The Pod of a trial is not started ahead.
-		if !trial {
+		if trial.is_none() {
 			repository::record_recent_open(
 				&mut **access.tx,
 				&tenant,
 				&viewer,
 				placement_id,
-				&placement.spec.app_id,
+				app_id,
 				now,
 			)
 			.await?;
@@ -1968,9 +1948,8 @@ pub async fn warm_recent_placements(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	builtins: &[BuiltinAppPackage],
-	hook: Option<&dyn AppPodLifecycleHook>,
 	node: Option<&str>,
-) -> TenantAppsResult<Vec<(String, Uuid, String)>> {
+) -> TenantAppsResult<()> {
 	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
 	let targets = scoped(outside, f, identity, async |access| {
 		let tenant = identity.tenant.clone();
@@ -2001,31 +1980,26 @@ pub async fn warm_recent_placements(
 			) {
 				continue;
 			}
-			if let Some(pkg) = builtins::find_builtin(builtins, &placement.spec.app_id) {
-				targets.push((
-					pkg.manifest.id.clone(),
-					pkg.version_id,
-					pkg.manifest.version.clone(),
-				));
-				continue;
-			}
-			if let Some(serving) =
-				repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
-					.await? && let (Some(version_id), Some(version)) =
-				(serving.version_id, serving.version)
-			{
-				targets.push((placement.spec.app_id, version_id, version));
+			let app = placement.spec.app_id;
+			let serving = repository::get_serving_version(&mut **access.tx, &tenant, &app).await?;
+			let always_on = serving.as_ref().is_some_and(|row| row.always_on);
+			let version = match builtins::find_builtin(builtins, &app) {
+				Some(package) => Some(package.manifest.version.clone()),
+				None => serving.and_then(|row| row.version),
+			};
+			if let Some(version) = version {
+				targets.push(WarmApp {
+					app,
+					version,
+					always_on,
+				});
 			}
 		}
 		Ok(targets)
 	})
 	.await?;
-	if let Some(hook) = hook {
-		for (app_id, version_id, version) in &targets {
-			hook.pre_warm(&tenant, app_id, *version_id, version).await;
-		}
-	}
-	Ok(targets)
+	pod_runtime::warm(&identity.tenant, targets);
+	Ok(())
 }
 
 #[cfg(test)]
@@ -2059,7 +2033,7 @@ mod tests {
 			app: None,
 			placement: Some(PlacementScope::Node {
 				placement_id: Some(Uuid::nil()),
-				node: NodeName::parse("alpha").unwrap(),
+				node: NodeName::parse("calm-river-abcd1234").unwrap(),
 			}),
 			placement_settings: Value::Object(Default::default()),
 			node: None,

@@ -4,12 +4,13 @@ use crate::apps::collections::service::open_app_access;
 use crate::apps::registry::repositories::script_tools::{
 	InvocationRecord, list_dependencies, list_tests,
 };
-use crate::apps::registry::services::script_calls::{self, script_config};
+use crate::apps::registry::services::screen_calls::{self, ScreenCall};
+use crate::apps::registry::services::script_calls::{self, Call, script_config};
 use crate::apps::registry::services::script_tests::COMMAND_SECONDS;
 use crate::authorization::{catalog, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
 use aidash_domain::duties::scripts::validate_script_tool_ref;
 use aidash_domain::identity::tenant_administration::NODE_READ;
 use aidash_domain::registry::EntityRef;
@@ -114,10 +115,17 @@ pub async fn call_script_tool(
 	let node = node_of(scope, node)?;
 	crate::http::waiting::admit(&identity.tenant)?;
 	let mut access = open_app_access(&f.store, identity).await?;
-	let started =
-		script_calls::start(f, &mut access, scope, &node, &tool, &input, idempotency_key).await;
-	let call = access.finish(started).await?;
-	f.notify.notify_waiters();
+	let call = if scope.caller_kind == AppCallerKind::ViewerToken {
+		let started =
+			screen_calls::start(&mut access, scope, &node, &tool, &input, idempotency_key).await;
+		run_for_screen(f, identity, scope, access.finish(started).await?).await?
+	} else {
+		let started =
+			script_calls::start(f, &mut access, scope, &node, &tool, &input, idempotency_key).await;
+		let call = access.finish(started).await?;
+		f.notify.notify_waiters();
+		call
+	};
 	let ended = script_calls::wait(
 		f,
 		&identity.tenant,
@@ -136,6 +144,36 @@ pub async fn call_script_tool(
 	};
 	access.finish(readable).await?;
 	Ok(result(ended, tool_ref, call.deduplicated))
+}
+
+/// Runs a new call of an app's screen to its end. The tool may change something,
+/// so its ending is recorded even when the caller hangs up.
+async fn run_for_screen(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	started: ScreenCall,
+) -> Result<Call> {
+	let call = started.call.clone();
+	if call.deduplicated {
+		return Ok(call);
+	}
+	let (f, identity, scope) = (f.clone(), identity.clone(), scope.clone());
+	let (done, ended) = tokio::sync::oneshot::channel();
+	crate::database::provider_io::spawn_detached_root_under(
+		f.store.run_drains.service_slot("screen_tools"),
+		move |outside| {
+			Box::pin(async move {
+				let result = screen_calls::run(outside, &f, &identity, &scope, started).await;
+				let _ = done.send(result);
+			})
+		},
+	)
+	.map_err(|_| Error::Unavailable("this server is stopping".into()))?;
+	ended
+		.await
+		.map_err(|_| Error::Internal("the tool call stopped".into()))??;
+	Ok(call)
 }
 
 fn result(record: InvocationRecord, tool: &str, deduplicated: bool) -> ScriptCallResultObject {

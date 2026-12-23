@@ -593,6 +593,15 @@ impl RuntimeTasks {
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			if crate::apps::tenant_apps::pod_runtime::available(&federation.store) {
+				tasks.spawn_service(
+					"app pods",
+					runtime_task(crate::apps::tenant_apps::pod_runtime::run(
+						federation.store.clone(),
+						receiver.clone(),
+					)),
+				);
+			}
 			tasks.spawn_service(
 				"marketplace audience delivery",
 				runtime_task(crate::marketplace::resume_deliveries(

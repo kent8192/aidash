@@ -77,7 +77,7 @@ pub(crate) async fn callable(
 	Ok(config)
 }
 
-fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
+pub(super) fn check_input(input: &Value, config: &ScriptToolConfig) -> Result<()> {
 	matches_schema(input, &config.input_schema).map_err(|reason| {
 		Error::Invalid(format!(
 			"the input does not match the tool's input schema: {reason}"
@@ -125,6 +125,7 @@ pub(crate) async fn runnable(
 }
 
 /// A call that exists now.
+#[derive(Clone)]
 pub(crate) struct Call {
 	pub record: InvocationRecord,
 	/// The same caller had made it before.
@@ -205,10 +206,9 @@ pub(crate) async fn start(
 	let entry = catalog::entry(access, tool, "tool.invoke").await?;
 	let config = script_config(&entry)?;
 	if scope.caller_kind == AppCallerKind::ViewerToken {
-		scope.require_bundled_app(config.bundled_app.as_ref())?;
 		// An app's tool runs in its App Pod, never in a Task Pod (#1657 d8).
-		return Err(Error::Unavailable(
-			"this Deployment has no App Pod to run an app's Script tools in".into(),
+		return Err(Error::Invalid(
+			"an app's screen calls its tools through `callScriptTool`".into(),
 		));
 	}
 	check_input(input, &config)?;

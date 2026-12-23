@@ -27,6 +27,7 @@ RUN set -eux; \
 # Read-only rootfs compatibility: mount a writable tmpfs at /tmp at runtime so
 # Deno's cache directory (DENO_DIR), temporary files (TMPDIR), and the private
 # supervisor<->host Unix socket stay off the immutable container filesystem.
+# Bundled tools use the same launcher and Aidash SDK as in a Task Pod.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TMPDIR=/tmp \
@@ -34,7 +35,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AIDASH_APP_PKG_DIR=/app/pkg \
     AIDASH_API_URL=http://api.aidash.internal/
 
-COPY supervisor.py host.ts /opt/aidash/app_pod/
+COPY runner/script_exec.py /opt/aidash/
+COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash
+COPY runner/sdk/ts /opt/aidash/sdk/ts
+COPY runner/app_pod/supervisor.py runner/app_pod/host.ts runner/app_pod/receive.py runner/app_pod/call_tool.py /opt/aidash/app_pod/
 WORKDIR /opt/aidash/app_pod
 USER 10000:10000
 EXPOSE 8080

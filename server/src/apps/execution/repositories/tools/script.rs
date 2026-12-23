@@ -323,6 +323,23 @@ async fn require_unrevoked(
 	}
 }
 
+/// The claims of a Viewer Token an App Pod passes on (#1658 d8, d22). `None` for
+/// any other credential. A signed token of another kind never leaves Aidash, so
+/// a Pod that shows one is refused.
+fn viewer_claims(signing_key: &[u8], credential: &str, now: i64) -> Result<Option<AppTokenClaims>> {
+	if !scope_token::recognizes(credential) {
+		return Ok(None);
+	}
+	let claims = scope_token::verify_claims_at(signing_key, credential, now)?;
+	if claims.caller_kind == AppCallerKind::ViewerToken {
+		Ok(Some(claims))
+	} else {
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
+	}
+}
+
 /// Verifies a credential that may call the App API. Only the two script kinds
 /// may; an ordinary Run's command is refused.
 async fn script_credential(
@@ -350,8 +367,14 @@ async fn script_credential(
 pub(crate) async fn app_api_active(
 	outside: &mut OutsideTx,
 	store: &Store,
+	signing_key: &[u8],
 	credential: &str,
 ) -> Result<()> {
+	// A request that began with a valid token may outlast it, up to the end its
+	// admission set.
+	if viewer_claims(signing_key, credential, i64::MIN)?.is_some() {
+		return Ok(());
+	}
 	let (row, run) = script_credential(outside, store, credential).await?;
 	store
 		.pool
@@ -383,9 +406,22 @@ pub async fn admit_app_api(
 			"App API token signing key is not configured".into(),
 		));
 	}
+	let now = Utc::now();
+	if let Some(claims) = viewer_claims(signing_key, credential, now.timestamp())? {
+		// The App API checks the viewer, the Placement and the effects itself.
+		return Ok(AppApiAdmission {
+			tenant: claims.tenant,
+			node: String::new(),
+			run_id: None,
+			operation_id: None,
+			tool: None,
+			declared_effects: claims.declared_effects,
+			bearer_token: credential.to_owned(),
+			expires_at: now + MAX_BEARER_TTL,
+		});
+	}
 	let (row, run) = script_credential(outside, store, credential).await?;
 	let tenant = row.tenant;
-	let now = Utc::now();
 	// A request may last as long as its command. Only its start needs the bearer.
 	let expires_at = row
 		.expires
@@ -461,4 +497,68 @@ pub async fn admit_app_api(
 		bearer_token,
 		expires_at,
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::app_api::PlacementScope;
+
+	const KEY: &[u8] = &[7; 32];
+
+	fn viewer(exp: i64) -> AppTokenClaims {
+		AppTokenClaims {
+			tenant: "acme".into(),
+			subject: "alice".into(),
+			caller_kind: AppCallerKind::ViewerToken,
+			app_version_id: Some(Uuid::from_u128(1)),
+			app: Some(EntityRef {
+				id: "acme.board".into(),
+				version: "1.0.0".into(),
+			}),
+			placement: Some(PlacementScope::Node {
+				placement_id: Some(Uuid::from_u128(2)),
+				node: NodeName::parse("calm-river-abcd1234").unwrap(),
+			}),
+			placement_settings: Value::Null,
+			node: None,
+			declared_effects: DeclaredEffects::default(),
+			run_id: None,
+			run_task_id: None,
+			duty_id: None,
+			script_tool_version: None,
+			invocation_id: None,
+			exp,
+		}
+	}
+
+	#[test]
+	fn an_app_pod_calls_only_with_a_viewer_token_that_still_holds() {
+		let token = sign_app_token(KEY, &viewer(100)).unwrap();
+		let claims = viewer_claims(KEY, &token, 99).unwrap().unwrap();
+		assert_eq!(claims.subject, "alice");
+		assert!(viewer_claims(KEY, &token, 101).is_err(), "expired");
+		assert!(viewer_claims(&[8; 32], &token, 99).is_err(), "other key");
+		// A Task Pod's credential is looked up in the database instead.
+		assert!(
+			viewer_claims(KEY, "a-command-credential", 99)
+				.unwrap()
+				.is_none()
+		);
+		// The gateway makes a script's token itself. A Pod never holds one.
+		let script = AppTokenClaims {
+			caller_kind: AppCallerKind::InlineScript,
+			app_version_id: None,
+			app: None,
+			placement: None,
+			node: Some(NodeName::parse("calm-river-abcd1234").unwrap()),
+			run_id: Some(Uuid::from_u128(3)),
+			..viewer(100)
+		};
+		let script = sign_app_token(KEY, &script).unwrap();
+		assert!(matches!(
+			viewer_claims(KEY, &script, 99),
+			Err(Error::ForbiddenBecause(_))
+		));
+	}
 }

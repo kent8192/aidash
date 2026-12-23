@@ -6,8 +6,8 @@ use super::{
 	forwarded_request_header, forwarded_response_header, plain,
 };
 use aidash_application::preview::{
-	AppChangeFeed, AppEventStream, AppNotice, AppProxyTarget, AppStaticAsset, Authority,
-	MAX_PAGE_BYTES,
+	AppChangeFeed, AppEventStream, AppNotice, AppProxyTarget, AppStaticAsset, AppUpstream,
+	Authority, MAX_PAGE_BYTES,
 };
 use aidash_domain::{
 	app_api::AidashDataKind,
@@ -760,9 +760,231 @@ pub(super) async fn serve_static_asset(
 /// Proxies one HTTP request to a Tenant App Pod, injecting the request-scoped
 /// Viewer Token and Placement/Version headers strictly towards the Pod and
 /// stripping `X-Aidash-Viewer-Token` from every response (#1658 d4, d8, d29).
+/// How long a request waits for its App Pod (#1658 d19), like a Live preview.
+const POD_WAIT: Duration = Duration::from_secs(120);
+const POD_POLL: Duration = Duration::from_millis(500);
+/// A page that takes longer to come says so meanwhile.
+const PAGE_WAIT: Duration = Duration::from_secs(2);
+
+/// What a page says instead of the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Waiting {
+	Starting,
+	NoRoom,
+	Failed,
+	Withdrawn,
+}
+
+impl Waiting {
+	fn status(self) -> StatusCode {
+		match self {
+			Self::Starting | Self::NoRoom => StatusCode::SERVICE_UNAVAILABLE,
+			Self::Failed => StatusCode::BAD_GATEWAY,
+			Self::Withdrawn => StatusCode::GONE,
+		}
+	}
+
+	/// The heading and the sentence below it.
+	fn text(self, japanese: bool) -> (&'static str, &'static str) {
+		match (self, japanese) {
+			(Self::Starting, false) => (
+				"Starting the app",
+				"This page opens the app as soon as it is ready.",
+			),
+			(Self::Starting, true) => (
+				"アプリを起動しています",
+				"準備ができると、このままアプリが開きます。",
+			),
+			(Self::NoRoom, false) => (
+				"Waiting for room to start the app",
+				"All other apps are in use. This page keeps trying.",
+			),
+			(Self::NoRoom, true) => (
+				"アプリを起動する空きを待っています",
+				"ほかのアプリがすべて使用中です。空くまで自動で試します。",
+			),
+			(Self::Failed, false) => (
+				"The app does not start",
+				"Your data is untouched. Ask an administrator to look at the app, then try again.",
+			),
+			(Self::Failed, true) => (
+				"アプリを起動できません",
+				"データはそのままです。管理者にアプリの確認を頼んでから、もう一度お試しください。",
+			),
+			(Self::Withdrawn, false) => (
+				"This app was withdrawn",
+				"An administrator withdrew its approval. Your data is untouched.",
+			),
+			(Self::Withdrawn, true) => (
+				"このアプリは取り下げられました",
+				"管理者が承認を取り下げました。データはそのままです。",
+			),
+		}
+	}
+}
+
+/// Loads the page again until the app answers. After two minutes the person
+/// decides whether to go on.
+const WAITING_SCRIPT: &str = r#"(() => {
+	"use strict";
+	const key = "aidash:app-start";
+	const main = document.querySelector("main");
+	const again = document.getElementById("again");
+	const since = () => {
+		const now = Date.now();
+		try {
+			// The first and the last load of this page. A gap means another start.
+			const [first, last] = (sessionStorage.getItem(key) || "").split(" ").map(Number);
+			const start = first > 0 && now - last < 15000 ? first : now;
+			sessionStorage.setItem(key, `${start} ${now}`);
+			return start;
+		} catch {
+			return now;
+		}
+	};
+	const stop = () => {
+		main.removeAttribute("aria-busy");
+		again.hidden = false;
+	};
+	again.addEventListener("click", () => {
+		try {
+			sessionStorage.removeItem(key);
+		} catch {}
+		location.reload();
+	});
+	if (!main.hasAttribute("aria-busy")) return stop();
+	if (Date.now() - since() > 120000) return stop();
+	setTimeout(() => location.reload(), 1500);
+})();"#;
+
+/// Whether the browser shows the answer as a page, rather than putting it into one.
+fn is_navigation(method: &Method, headers: &HeaderMap) -> bool {
+	*method == Method::GET
+		&& !headers.contains_key("hx-request")
+		&& headers
+			.get("sec-fetch-dest")
+			.and_then(|value| value.to_str().ok())
+			.is_some_and(|dest| matches!(dest.trim(), "document" | "iframe"))
+}
+
+/// The page that stands in for an app that cannot answer now, or a short text
+/// for a request that no page shows.
+pub(super) fn waiting(kind: Waiting, method: &Method, headers: &HeaderMap) -> Response<Body> {
+	if !is_navigation(method, headers) {
+		return plain(kind.status(), kind.text(false).0);
+	}
+	let japanese = headers
+		.get(header::ACCEPT_LANGUAGE)
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("ja"));
+	let (title, text) = kind.text(japanese);
+	let (lang, again) = if japanese {
+		("ja", "もう一度試す")
+	} else {
+		("en", "Try again")
+	};
+	let busy = if matches!(kind, Waiting::Starting | Waiting::NoRoom) {
+		" aria-busy=\"true\""
+	} else {
+		""
+	};
+	let script = BASE64.encode(Sha256::digest(WAITING_SCRIPT.as_bytes()));
+	let html = format!(
+		r#"<!doctype html>
+<html lang="{lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root {{ color-scheme: dark; --bg: #0d0f12; --fg: #e7e9ec; --muted: #8b93a1; --line: #323843; --accent: #b5e655; }}
+@media (prefers-color-scheme: light) {{
+	:root {{ color-scheme: light; --bg: #f3f5f7; --fg: #12161b; --muted: #556070; --line: #cdd3db; --accent: #4a7309; }}
+}}
+body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 14px/1.6 "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif; }}
+main {{ max-width: 400px; padding: 24px; text-align: center; }}
+h1 {{ margin: 0 0 6px; font-size: 16px; font-weight: 600; }}
+p {{ margin: 0; color: var(--muted); }}
+button {{ margin-top: 16px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; background: none; color: inherit; font: inherit; cursor: pointer; }}
+main[aria-busy]::before {{ content: ""; display: block; width: 20px; height: 20px; margin: 0 auto 16px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn 0.9s linear infinite; }}
+@keyframes turn {{ to {{ transform: rotate(1turn); }} }}
+@media (prefers-reduced-motion: reduce) {{ main[aria-busy]::before {{ animation-duration: 4s; }} }}
+</style>
+</head>
+<body>
+<main role="status"{busy}>
+<h1>{title}</h1>
+<p>{text}</p>
+<button id="again" type="button" hidden>{again}</button>
+</main>
+<script>{WAITING_SCRIPT}</script>
+</body>
+</html>
+"#
+	);
+	confine(
+		Response::builder()
+			.status(kind.status())
+			.header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+			.header(header::CACHE_CONTROL, "no-store")
+			.header(
+				"content-security-policy",
+				format!(
+					"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{script}'; base-uri 'none'; form-action 'none'"
+				),
+			)
+			.header("referrer-policy", "no-referrer")
+			.header("x-content-type-options", "nosniff")
+			.body(body(Bytes::from(html)))
+			.unwrap(),
+	)
+}
+
+/// Asks for the app until something can answer the request. A page is told soon
+/// that the app is still starting; a request made by a page waits, because the
+/// page would not ask again. Every round checks the viewer again.
+pub(super) async fn resolve(
+	authority: &dyn Authority,
+	host: &str,
+	cookie: &str,
+	method: &Method,
+	path: &str,
+	headers: &HeaderMap,
+) -> Result<Option<AppProxyTarget>, Response<Body>> {
+	let limit = if is_navigation(method, headers) {
+		PAGE_WAIT
+	} else {
+		POD_WAIT
+	};
+	let deadline = tokio::time::Instant::now() + limit;
+	loop {
+		let found = match authority.app(host, cookie, method.as_str(), path).await {
+			Ok(found) => found,
+			Err(aidash_application::Error::Conflict(code)) if code == "APP_WITHDRAWN" => {
+				return Err(waiting(Waiting::Withdrawn, method, headers));
+			}
+			Err(error) => return Err(error_response(error)),
+		};
+		let Some(target) = found else {
+			return Ok(None);
+		};
+		let kind = match &target.upstream {
+			AppUpstream::Static(_) | AppUpstream::Pod { .. } => return Ok(Some(target)),
+			AppUpstream::Starting => Waiting::Starting,
+			AppUpstream::NoRoom => Waiting::NoRoom,
+			AppUpstream::Failed => Waiting::Failed,
+		};
+		if kind == Waiting::Failed || tokio::time::Instant::now() >= deadline {
+			return Err(waiting(kind, method, headers));
+		}
+		tokio::time::sleep(POD_POLL).await;
+	}
+}
+
 pub(super) async fn app_http(
 	client: &reqwest::Client,
 	target: &AppProxyTarget,
+	(address, viewer_token): (&str, &str),
 	request: Request<hyper::body::Incoming>,
 ) -> Response<Body> {
 	let path = request
@@ -775,7 +997,7 @@ pub(super) async fn app_http(
 		Ok(method) => method,
 		Err(_) => return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden"),
 	};
-	let mut forwarded = client.request(method, format!("http://{}{path}", target.upstream));
+	let mut forwarded = client.request(method, format!("http://{address}{path}"));
 	for (name, value) in request.headers() {
 		if forwarded_request_header(name.as_str())
 			&& let Ok(value) = value.to_str()
@@ -783,12 +1005,10 @@ pub(super) async fn app_http(
 			forwarded = forwarded.header(name.as_str(), value);
 		}
 	}
-	if !target.viewer_token.is_empty() {
-		if header::HeaderValue::from_str(&target.viewer_token).is_err() {
-			return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
-		}
-		forwarded = forwarded.header("x-aidash-viewer-token", target.viewer_token.as_str());
+	if header::HeaderValue::from_str(viewer_token).is_err() {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
 	}
+	forwarded = forwarded.header("x-aidash-viewer-token", viewer_token);
 	let placement_id = target.placement_id.to_string();
 	let app_version_id = target.app_version_id.to_string();
 	forwarded = forwarded

@@ -6,6 +6,7 @@
 use super::{
 	builtins::{self, BuiltinAppPackage},
 	models::AppTrialRow,
+	pod_runtime,
 	repository::{self, StoredAppVersion, StoredPlacement},
 	service::{
 		AppPlacementDto, TenantAppsError, TenantAppsResult, can_view_placement_in_node,
@@ -322,7 +323,7 @@ pub async fn open(
 			false,
 			None,
 			None,
-			Some("starting"),
+			Some(pod_runtime::status(&tenant, app_id, version)),
 		);
 		dto.serving_version = Some(target.manifest.version);
 		Ok(dto)
