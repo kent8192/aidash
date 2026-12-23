@@ -1716,16 +1716,17 @@ fn permanent_failure(error: &Error) -> bool {
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
 		Error::ForbiddenBecause(_) => "forbidden",
-		Error::Conflict(_) | Error::ToolRefused(_) => "conflict",
+		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",
-		// A Scratch Space read the job made answered with a typed fault.
+		// A Scratch Space read the job made answered with a typed fault. Every other
+		// typed refusal of a job is a state that does not allow the publication.
 		Error::ToolRefused(refusal) => match refusal.pod_fault().map(|fault| fault.kind()) {
 			Some(FaultKind::Conflict) => "conflict",
 			Some(FaultKind::NotFound) => "not_found",
 			Some(FaultKind::Invalid) => "invalid",
 			Some(FaultKind::Forbidden) => "forbidden",
-			None => "drive_publish_failed",
+			None => "conflict",
 		},
 		_ => "drive_publish_failed",
 	};
