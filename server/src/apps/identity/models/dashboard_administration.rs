@@ -1580,7 +1580,7 @@ impl DashboardDeploymentAdministratorGrant {
 			.ok_or_else(|| Error::NotFound("identity".into()))?;
 		if enabled && identity.disabled_at.is_some() {
 			return Err(Error::Conflict(
-				"the identity of this mapping is disabled".into(),
+				"the identity of this grant is disabled".into(),
 			));
 		}
 		let existing = Self::objects()
