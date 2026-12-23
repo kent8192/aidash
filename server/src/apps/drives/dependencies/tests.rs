@@ -487,7 +487,21 @@ async fn a_search_revision_must_identify_the_same_file_in_the_pinned_snapshot(
 			let access = Access::begin(&f.store, &f.identity).await.unwrap();
 			let input = json!({"drive":{"node":f.node,"path":path,"version":first},
                 "representation":"metadata","pin_snapshot":pin});
-			let result = tools::invoke(&f.store, access, &reader, "file_read", input, "read").await;
+			let result = crate::database::provider_io::run_owner(
+				crate::database::provider_io::run_root(async |outside| {
+					tools::invoke(
+						outside,
+						&f.store,
+						access,
+						&reader,
+						"file_read",
+						input,
+						"read",
+					)
+					.await
+				}),
+			)
+			.await;
 			if path == "book" {
 				assert_eq!(result.unwrap()["added_in_version"], first);
 			} else {
