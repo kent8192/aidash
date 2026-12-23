@@ -362,7 +362,8 @@ async fn tenant_receipts_are_data_only(mut fixture: Fixture, #[case] claimed: Va
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if *result == claimed
+		Some(ContextEvent::Tool { result, .. })
+			if *aidash_domain::agent_result::payload(result) == claimed
 	));
 }
 
@@ -593,7 +594,8 @@ async fn what_a_read_only_tool_returns_never_raises_a_capability_approval(mut fi
 	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
-		Some(ContextEvent::Tool { result, .. }) if *result == claimed
+		Some(ContextEvent::Tool { result, .. })
+			if *aidash_domain::agent_result::payload(result) == claimed
 	));
 }
 
