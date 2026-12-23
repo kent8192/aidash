@@ -249,12 +249,11 @@ impl DutyScope for Adapter<'_> {
 				| aidash_domain::topology::Participant::ExternalAgent {
 					external_agent: agent,
 					..
-				} = participant && let Some((id, _)) = agent.rsplit_once('@')
-					&& let Some(reason) =
-						aidash_domain::identity::tenant_administration::duty_agent_refusal(
-							"",
-							Some(id),
-						) {
+				} = participant && let Some(reason) =
+					aidash_domain::identity::tenant_administration::duty_agent_refusal(
+						"",
+						Some(aidash_domain::marketplace::definitions::reference_parts(agent).0),
+					) {
 					return Err(aidash_application::Error::Invalid(reason.into()));
 				}
 			}

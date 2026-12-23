@@ -902,6 +902,23 @@ impl StepAuthority {
 	}
 }
 
+/// The exact Agent version a Subnode tool names. An Agent without a usable
+/// stable version is reported like an unregistered one, so the Run can correct
+/// the call instead of pausing.
+async fn subnode_agent(lease: &mut Access, reference: &EntityRef) -> Result<EntityRef> {
+	if !reference.is_latest() {
+		return Ok(reference.clone());
+	}
+	match catalog::resolve(lease, reference, "agent", "agent.execute").await {
+		Ok(entry) => Ok(EntityRef::from(&entry)),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Err(Error::NotFound(format!(
+			"no approved stable version of Agent {} is usable on this Node",
+			reference.id
+		))),
+		Err(error) => Err(error),
+	}
+}
+
 fn unavailable_thread_search(thread: Uuid, disabled: bool) -> Value {
 	let mut result = json!({"thread_id":thread, "matches":[], "estimated_tokens":0,
 		"truncated":false, "thread":{"status":"unavailable", "cause":if disabled {"disabled"} else {"missing"}}});
@@ -4458,7 +4475,14 @@ impl WorkerAuthority {
 		}
 		let creator_authority = binding_authority(&usable, &config)?;
 		let mut members = std::collections::BTreeMap::new();
-		for agent in &input.members {
+		// Only exact versions are recorded (ADR 0199).
+		let mut resolved = input.clone();
+		if let Some(leader) = &mut resolved.leader {
+			*leader = subnode_agent(lease, leader).await?;
+		}
+		for agent in &mut resolved.members {
+			*agent = subnode_agent(lease, agent).await?;
+			let agent = &*agent;
 			let entry =
 				catalog::tool_entry(lease, agent, "agent.execute", "subnode_create").await?;
 			crate::marketplace::check_pinned(lease, &entry).await?;
@@ -4492,10 +4516,11 @@ impl WorkerAuthority {
 				card_thread_id: None,
 				creator_authority,
 				members,
+				requested: Some(input),
 			},
 			&run.metadata(),
 			key,
-			input,
+			&resolved,
 		)
 		.await
 		.map_err(Into::into);
@@ -4567,8 +4592,14 @@ impl WorkerAuthority {
 			creator_authority = authority;
 			creator_bindings = Some(bindings);
 		}
+		let added = match command {
+			Command::Add { agent, .. } => Some(subnode_agent(lease, agent).await?),
+			_ => None,
+		};
 		let candidate = match command {
-			Command::Add { agent, .. } => Some((agent, Some("subnode_add_member"))),
+			Command::Add { .. } => added
+				.as_ref()
+				.map(|agent| (agent, Some("subnode_add_member"))),
 			Command::Task { .. } => Some((subnode.leader.as_ref().ok_or(Error::Forbidden)?, None)),
 			_ => None,
 		};
@@ -4694,13 +4725,15 @@ impl WorkerAuthority {
 				.await
 			}
 			Command::Add { id, agent } => {
+				let agent = added.as_ref().unwrap_or(agent);
 				subnodes::add_member(&mut scope, &run.metadata(), *id, agent)
 					.await
 					.map(|()| json!({"added":true}))
 					.map_err(Into::into)
 			}
 			Command::Remove { id, agent } => {
-				subnodes::remove_member(&mut scope, &run.metadata(), *id, agent)
+				let agent = locked.member_reference(agent);
+				subnodes::remove_member(&mut scope, &run.metadata(), *id, &agent)
 					.await
 					.map(|()| json!({"removed":true}))
 					.map_err(Into::into)
