@@ -2615,7 +2615,26 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 		}
 		tick(&worker).await;
 	}
-	assert!(requests_mentioning(&scenario, "send_held") > 0);
+	// The Run reads the refusal as a typed result (#2190).
+	let refusals: Vec<Value> = scenario
+		.requests
+		.lock()
+		.unwrap()
+		.iter()
+		.flat_map(|request| request["messages"].as_array().unwrap().clone())
+		.filter(|message| message["role"] == "tool")
+		.filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+		.filter(|result: &Value| result["error"]["code"] == "send_held")
+		.collect();
+	assert!(!refusals.is_empty());
+	for refusal in refusals {
+		assert_eq!(refusal["status"], "rejected", "{refusal}");
+		assert_eq!(refusal["error"]["may_have_run"], false, "{refusal}");
+		assert_eq!(
+			refusal["error"]["message"], "A Send Hold keeps this message until a person lifts it.",
+			"{refusal}"
+		);
+	}
 	assert_eq!(received_count, 3);
 	let conductor = scenario
 		.runtime
