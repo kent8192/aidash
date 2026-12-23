@@ -177,11 +177,13 @@ enum Scanned {
 
 impl StoredTree {
 	pub async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult> {
-		let regex = request
-			.regex
-			.then(|| fancy_regex::Regex::new(&request.pattern))
-			.transpose()
-			.map_err(|_| refused("invalid regular expression"))?;
+		let regex = if request.regex {
+			let regex = fancy_regex::Regex::new(&request.pattern)
+				.map_err(|_| refused("invalid regular expression"))?;
+			Some(regex)
+		} else {
+			None
+		};
 		let glob = request
 			.glob
 			.as_deref()
