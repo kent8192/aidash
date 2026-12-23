@@ -1157,7 +1157,10 @@ async fn an_app_is_planned_only_with_every_agent_and_its_approval_keeps_the_dige
 	let mut scope = Apps(Fixture::new(vec![stored(false)]), place(None));
 	let before = review(&mut scope, &reference("invoices")).await.unwrap();
 	let mut submitted = submission(&before, &["invoices"]);
-	assert!(matches!(plan(&before, &submitted), Err(Error::Invalid(_))));
+	assert!(matches!(
+		plan(&before, &submitted),
+		Err(Error::Domain(aidash_domain::Error::Invalid(_)))
+	));
 	submitted.items[0].agents = [("check".into(), "checker".into())].into();
 	let planned = plan(&before, &submitted).unwrap();
 	assert_eq!(planned.approvals[0].agents, submitted.items[0].agents);
