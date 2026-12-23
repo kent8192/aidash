@@ -1688,6 +1688,14 @@ async fn pinned_skill_digest_refusal_precedes_dispatch(
 	assert_eq!(live.invocations.load(Ordering::SeqCst), 1);
 }
 
+async fn admit_tool(tool: &dyn ExecutionTool, run: &Run, input: Value) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| tool.admit(outside, run, input).await,
+	))
+	.await
+}
+
 async fn dispatch_tool(
 	tool: &dyn ExecutionTool,
 	run: &Run,
@@ -3072,7 +3080,9 @@ async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
 	};
 	let tools = resolver.tools(&run).await.unwrap();
 	let read = &tools["memory_recall"];
-	let input = read.admit(&run, json!({"query":"project"})).await.unwrap();
+	let input = admit_tool(&**read, &run, json!({"query":"project"}))
+		.await
+		.unwrap();
 	live.authorized.store(false, Ordering::SeqCst);
 	assert!(matches!(
 		dispatch_tool(&**read, &run, input, "loaded").await,
@@ -3121,8 +3131,7 @@ async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_d
 			.any(|cap| cap.alias == "notes_read" && !cap.eager)
 	);
 	let read = &tools["notes_read"];
-	let input = read
-		.admit(&run, json!({"scope":"node","path":"topic"}))
+	let input = admit_tool(&**read, &run, json!({"scope":"node","path":"topic"}))
 		.await
 		.unwrap();
 	live.disable_lookup.store(true, Ordering::SeqCst);
