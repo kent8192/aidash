@@ -773,7 +773,8 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 	assert_eq!(cancelled["stdout"], "");
 	assert_eq!(cancelled["files"], json!([]));
 	// Release the blocked worker; late completion must stay fenced as cancelled.
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
 	let after = server
 		.call(&format!("/v2/document-jobs/{doc_op}"), None)
@@ -864,7 +865,8 @@ async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
 		)
 		.await;
 	assert_eq!(cancel_status, 503);
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
 	let pending = server
 		.call(&format!("/v2/document-jobs/{doc_op}"), None)
@@ -1984,7 +1986,8 @@ async fn journal_stop_interrupts_inflight_query_without_blocking() {
 	.expect("journal /stop blocked behind in-flight /query");
 	assert_eq!(stop_reply["termination_confirmed"], true);
 
-	gate.notify_waiters();
+	// The permit waits for a worker that has not reached the gate yet.
+	gate.notify_one();
 	let _ = timeout(Duration::from_secs(5), query_task).await;
 }
 
