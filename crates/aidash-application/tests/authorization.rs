@@ -1,13 +1,20 @@
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	authorization::{Authorization, Snapshot},
+	outside_tx::Within,
 	ports::{AuthorizationScope, AuthorizationStore, AuthorizationTransaction},
 };
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::json;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
+
+async fn test_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	OutsideTx::with_owner(OutsideTx::with_root(|_| {}, work)).await
+}
 
 #[derive(Default)]
 struct State {
@@ -48,17 +55,38 @@ fn evaluation() -> Evaluation {
 	.unwrap()
 }
 
-#[async_trait]
 impl AuthorizationStore for Store {
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn AuthorizationTransaction>> {
-		assert_eq!(scope, &TenancyScope::tenant("acme").unwrap());
-		self.state.lock().unwrap().begun += 1;
-		Ok(Box::new(Transaction {
-			state: self.state.clone(),
-			decisions: Vec::new(),
-			fail_audit: self.fail_audit,
-			committed: false,
-		}))
+	fn with_transaction<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		scope: &'o TenancyScope,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn AuthorizationTransaction,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			assert_eq!(scope, &TenancyScope::tenant("acme").unwrap());
+			self.state.lock().unwrap().begun += 1;
+			let mut transaction = Transaction {
+				state: self.state.clone(),
+				decisions: Vec::new(),
+				fail_audit: self.fail_audit,
+				committed: false,
+			};
+			let result = work(&mut transaction, PhantomData).await;
+			if result.is_ok() {
+				let mut state = transaction.state.lock().unwrap();
+				state.committed += 1;
+				state.decisions.append(&mut transaction.decisions);
+				transaction.committed = true;
+			}
+			result
+		})
 	}
 }
 
@@ -95,14 +123,6 @@ impl AuthorizationTransaction for Transaction {
 			"replacement is not expected in this fixture".into(),
 		))
 	}
-
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		let mut state = self.state.lock().unwrap();
-		state.committed += 1;
-		state.decisions.append(&mut self.decisions);
-		self.committed = true;
-		Ok(())
-	}
 }
 
 impl Drop for Transaction {
@@ -126,7 +146,8 @@ async fn decision_and_audit_commit_together(#[case] fail_audit: bool, #[case] su
 	}));
 
 	// Act: the worker identity uses exactly the same use case as an HTTP caller.
-	let result = service.evaluate("acme", &evaluation()).await;
+	let result =
+		test_root(async |outside| service.evaluate(outside, "acme", &evaluation()).await).await;
 
 	// Assert: an audit failure cannot expose an unaudited successful decision.
 	assert_eq!(result.is_ok(), succeeds);
@@ -153,7 +174,10 @@ async fn simulation_has_no_decision_audit() {
 		fail_audit: true,
 	}));
 
-	let decision = service.simulate("acme", &evaluation()).await.unwrap();
+	let decision =
+		test_root(async |outside| service.simulate(outside, "acme", &evaluation()).await)
+			.await
+			.unwrap();
 
 	assert!(decision.allowed);
 	assert_eq!(decision.revision, 7);
@@ -169,9 +193,12 @@ async fn invalid_replacement_never_opens_a_transaction() {
 		fail_audit: false,
 	}));
 
-	let result = service
-		.replace("other", 7, bundle(), "deployment_administrator")
-		.await;
+	let result = test_root(async |outside| {
+		service
+			.replace(outside, "other", 7, bundle(), "deployment_administrator")
+			.await
+	})
+	.await;
 
 	assert!(matches!(result, Err(Error::Invalid(_))));
 	assert_eq!(state.lock().unwrap().begun, 0);
@@ -191,23 +218,38 @@ async fn borrowed_authorization_leaves_commit_to_the_protected_effect(
 		state: state.clone(),
 		fail_audit: false,
 	};
-	let mut transaction = store
-		.begin(&TenancyScope::tenant("acme").unwrap())
-		.await
-		.unwrap();
 	let mut input = evaluation();
 	input.action = action.into();
+	let scope = TenancyScope::tenant("acme").unwrap();
 
 	// Act: evaluating through a borrowed scope cannot finish the transaction.
-	let decision = Authorization::evaluate_in(transaction.as_mut(), "acme", &input)
-		.await
-		.unwrap();
+	let decision = test_root(async |outside| {
+		let slot = Arc::new(Mutex::new(None::<Decision>));
+		let slot_for_work = Arc::clone(&slot);
+		let state_for_check = state.clone();
+		store
+			.with_transaction(
+				outside,
+				&scope,
+				Box::new(move |transaction, _within| {
+					Box::pin(async move {
+						let decision =
+							Authorization::evaluate_in(transaction, "acme", &input).await?;
+						assert_eq!(state_for_check.lock().unwrap().committed, 0);
+						assert!(state_for_check.lock().unwrap().decisions.is_empty());
+						*slot_for_work.lock().unwrap() = Some(decision);
+						Ok(())
+					})
+				}),
+			)
+			.await
+			.unwrap();
+		slot.lock().unwrap().take().unwrap()
+	})
+	.await;
 
 	// Assert: both allow and deny remain audited on the caller's boundary.
 	assert_eq!(decision.allowed, allowed);
-	assert_eq!(state.lock().unwrap().committed, 0);
-	assert!(state.lock().unwrap().decisions.is_empty());
-	transaction.commit().await.unwrap();
 	let state = state.lock().unwrap();
 	assert_eq!(state.committed, 1);
 	assert_eq!(state.decisions.len(), 1);

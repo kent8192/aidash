@@ -775,13 +775,11 @@ async fn credential_revocation_serializes_with_thread_mutation(
 	// Pause at the durable event boundary, after the authorized UPDATE and
 	// before commit, to test the actual HTTP mutation rather than a dry run.
 	let mut barrier = app.database.connection.begin().await.unwrap();
-	let lock = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![Expr::value(71003201_i64).into()],
-		))
-		.to_string(PostgresQueryBuilder);
-	barrier.execute(&lock, vec![]).await.unwrap();
+	// Fixture-only LOCK TABLE pauses both event writer policies before publication.
+	barrier
+		.execute("LOCK TABLE public.events IN SHARE MODE", vec![])
+		.await
+		.unwrap();
 	let patch = tokio::spawn({
 		let app = app.clone();
 		let token = token.clone();
@@ -806,7 +804,8 @@ async fn credential_revocation_serializes_with_thread_mutation(
 				vec![],
 			)),
 		)
-		.and_where(Expr::col(Alias::new("wait_event")).eq("advisory"))
+		.and_where(Expr::col(Alias::new("wait_event")).eq("relation"))
+        .and_where(Expr::cust("pid IN (SELECT pid FROM pg_locks WHERE NOT granted AND mode = 'RowExclusiveLock' AND relation = 'public.events'::regclass)"))
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
 	tokio::time::timeout(Duration::from_secs(5), async {
@@ -1195,6 +1194,7 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 	for path in [
 		"/api/authorization/acme/revisions?after=1&limit=1",
 		"/api/authorization/acme/decisions?limit=1",
+		"/api/authorization/acme/decisions?limit=1&include_counts=true",
 		"/api/authorization/unknown/decisions",
 	] {
 		let (status, refused) = get(&app, path).await;

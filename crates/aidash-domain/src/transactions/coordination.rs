@@ -1,4 +1,6 @@
 //! Participant vote ordering and manifest-bound coordinator decisions.
+pub mod resolver;
+
 use super::{
 	CoordinatorDecision, CoordinatorTransition,
 	authority::{Decision, Status},
@@ -34,7 +36,67 @@ pub enum ParticipantPhase {
 	Aborted,
 }
 
+impl Vote {
+	pub fn vote_phase(&self) -> Result<VotePhase> {
+		VotePhase::parse(&self.phase)
+	}
+}
+
+impl LocalStatus {
+	pub fn participant_phase(&self) -> Result<ParticipantPhase> {
+		ParticipantPhase::parse(&self.phase)
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VotePhase {
+	Pending,
+	Reserved,
+	Prepared,
+	Applied,
+	Committed,
+	Aborted,
+}
+
+impl VotePhase {
+	pub fn parse(value: &str) -> Result<Self> {
+		if value == "PENDING" {
+			return Ok(Self::Pending);
+		}
+		Ok(match ParticipantPhase::parse(value)? {
+			ParticipantPhase::Reserved => Self::Reserved,
+			ParticipantPhase::Prepared => Self::Prepared,
+			ParticipantPhase::Applied => Self::Applied,
+			ParticipantPhase::Committed => Self::Committed,
+			ParticipantPhase::Aborted => Self::Aborted,
+		})
+	}
+	pub fn as_str(&self) -> &'static str {
+		match self {
+			Self::Pending => "PENDING",
+			Self::Reserved => ParticipantPhase::Reserved.as_str(),
+			Self::Prepared => ParticipantPhase::Prepared.as_str(),
+			Self::Applied => ParticipantPhase::Applied.as_str(),
+			Self::Committed => ParticipantPhase::Committed.as_str(),
+			Self::Aborted => ParticipantPhase::Aborted.as_str(),
+		}
+	}
+}
+
 impl ParticipantPhase {
+	pub fn parse(value: &str) -> Result<Self> {
+		match value {
+			"RESERVED" => Ok(Self::Reserved),
+			"PREPARED" => Ok(Self::Prepared),
+			"APPLIED" => Ok(Self::Applied),
+			"COMMITTED" => Ok(Self::Committed),
+			"ABORTED" => Ok(Self::Aborted),
+			_ => Err(Error::Conflict(
+				"participant returned an unexpected phase".into(),
+			)),
+		}
+	}
+
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Self::Reserved => "RESERVED",
@@ -53,12 +115,18 @@ pub fn participant_matches(share: &Share, digest: &str, existing: &LocalStatus) 
 		&& existing.manifest == json!(share)
 }
 
-pub fn abortable(existing: &LocalStatus) -> bool {
-	!matches!(existing.phase.as_str(), "APPLIED" | "COMMITTED")
+pub fn abortable(existing: &LocalStatus) -> Result<bool> {
+	Ok(matches!(
+		existing.participant_phase()?,
+		ParticipantPhase::Reserved | ParticipantPhase::Prepared | ParticipantPhase::Aborted
+	))
 }
 
-pub fn commit_ready(existing: &LocalStatus) -> bool {
-	matches!(existing.phase.as_str(), "PREPARED" | "APPLIED")
+pub fn commit_ready(existing: &LocalStatus) -> Result<bool> {
+	Ok(matches!(
+		existing.participant_phase()?,
+		ParticipantPhase::Prepared | ParticipantPhase::Applied
+	))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,50 +145,50 @@ impl ParticipantOperation {
 		}
 	}
 
-	pub fn expected_phase(self, state: &Status) -> &'static str {
+	pub fn expected_phase(self, state: &Status) -> ParticipantPhase {
 		match self {
-			Self::Reserve => "RESERVED",
-			Self::Prepare => "PREPARED",
-			Self::Finish if state.decision.as_deref() == Some("ABORT") => "ABORTED",
-			Self::Finish if state.visible => "COMMITTED",
-			Self::Finish => "APPLIED",
+			Self::Reserve => ParticipantPhase::Reserved,
+			Self::Prepare => ParticipantPhase::Prepared,
+			Self::Finish if state.decision.as_deref() == Some("ABORT") => ParticipantPhase::Aborted,
+			Self::Finish if state.visible => ParticipantPhase::Committed,
+			Self::Finish => ParticipantPhase::Applied,
 		}
 	}
 }
 
 /// Reserve every pending participant before preparing the first reservation.
-/// Commit publication waits for all applications; finalization waits for visibility.
+/// Validate the entire snapshot even when an earlier vote needs work.
 pub fn next_participant<'a>(
 	state: &Status,
 	votes: &'a [Vote],
-) -> Option<(&'a Vote, ParticipantOperation)> {
-	if state.decision.is_none() {
-		votes
-			.iter()
-			.find(|vote| vote.phase == "PENDING")
-			.map(|vote| (vote, ParticipantOperation::Reserve))
-			.or_else(|| {
-				votes
-					.iter()
-					.find(|vote| vote.phase == "RESERVED")
-					.map(|vote| (vote, ParticipantOperation::Prepare))
-			})
-	} else if state.decision.as_deref() == Some("ABORT") {
-		votes
-			.iter()
-			.find(|vote| vote.phase != "ABORTED")
-			.map(|vote| (vote, ParticipantOperation::Finish))
-	} else if !state.visible {
-		votes
-			.iter()
-			.find(|vote| !matches!(vote.phase.as_str(), "APPLIED" | "COMMITTED"))
-			.map(|vote| (vote, ParticipantOperation::Finish))
-	} else {
-		votes
-			.iter()
-			.find(|vote| vote.phase != "COMMITTED")
-			.map(|vote| (vote, ParticipantOperation::Finish))
+) -> Result<Option<(&'a Vote, ParticipantOperation)>> {
+	use VotePhase::*;
+	let mut selected = None;
+	let mut reserved = None;
+	for vote in votes {
+		let phase = vote.vote_phase()?;
+		match (state.decision.as_deref(), state.visible, phase) {
+			(None, false, Pending) => {
+				selected.get_or_insert((vote, ParticipantOperation::Reserve));
+			}
+			(None, false, Reserved) => {
+				reserved.get_or_insert((vote, ParticipantOperation::Prepare));
+			}
+			(None, false, Prepared)
+			| (Some("ABORT"), false, Aborted)
+			| (Some("COMMIT"), false, Applied | Committed)
+			| (Some("COMMIT"), true, Committed) => {}
+			(Some("ABORT"), false, _) | (Some("COMMIT"), _, _) => {
+				selected.get_or_insert((vote, ParticipantOperation::Finish));
+			}
+			_ => {
+				return Err(Error::Conflict(
+					"inconsistent coordinator decision and vote".into(),
+				));
+			}
+		}
 	}
+	Ok(selected.or(reserved))
 }
 
 /// A participant acknowledges its own share; the digest binds it to every
@@ -140,7 +208,7 @@ pub fn validate_acknowledgement(
 			"participant acknowledged another manifest".into(),
 		));
 	}
-	if response.phase != operation.expected_phase(state) {
+	if response.participant_phase()? != operation.expected_phase(state) {
 		return Err(Error::Conflict(
 			"participant returned an unexpected phase".into(),
 		));
@@ -164,27 +232,44 @@ pub fn next_transition(
 	state: &Status,
 	votes: &[Vote],
 ) -> Result<(CoordinatorTransition, &'static str)> {
-	if state.decision.is_none() {
-		if !votes.iter().all(|vote| vote.phase == "PREPARED") {
-			return Err(Error::Conflict(
-				"commit requires every prepared vote".into(),
-			));
+	let (allowed, change, detail, error): (&[VotePhase], _, _, _) =
+		match (state.decision.as_deref(), state.visible) {
+			(None, false) => (
+				&[VotePhase::Prepared],
+				CoordinatorTransition::Decide(CoordinatorDecision::Commit),
+				"",
+				"commit requires every prepared vote",
+			),
+			(Some("COMMIT"), false) => (
+				&[VotePhase::Applied, VotePhase::Committed],
+				CoordinatorTransition::Publish,
+				"every participant durably applied commit",
+				"visibility requires every applied vote",
+			),
+			(Some("COMMIT"), true) => (
+				&[VotePhase::Committed],
+				CoordinatorTransition::Complete,
+				"every participant finalized",
+				"completion requires every committed vote",
+			),
+			(Some("ABORT"), false) => (
+				&[VotePhase::Aborted],
+				CoordinatorTransition::Complete,
+				"every participant finalized",
+				"completion requires every aborted vote",
+			),
+			_ => {
+				return Err(Error::Conflict(
+					"invalid coordinator decision or visibility".into(),
+				));
+			}
+		};
+	for vote in votes {
+		if !allowed.contains(&vote.vote_phase()?) {
+			return Err(Error::Conflict(error.into()));
 		}
-		Ok((
-			CoordinatorTransition::Decide(CoordinatorDecision::Commit),
-			"",
-		))
-	} else if state.decision.as_deref() == Some("COMMIT") && !state.visible {
-		Ok((
-			CoordinatorTransition::Publish,
-			"every participant durably applied commit",
-		))
-	} else {
-		Ok((
-			CoordinatorTransition::Complete,
-			"every participant finalized",
-		))
 	}
+	Ok((change, detail))
 }
 
 #[cfg(test)]

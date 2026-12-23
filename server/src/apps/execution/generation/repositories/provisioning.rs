@@ -11,8 +11,8 @@ use aidash_application::{
 	authorization::Snapshot,
 	ports::generation::{
 		provisioning::{
-			GenerationActivationScope, GenerationActivationSession, GenerationProvisionRead,
-			GenerationProvisioning, GenerationTerminalSession,
+			GenerationActivationScope, GenerationProvisionRead, GenerationProvisioning,
+			GenerationTerminalScope,
 		},
 		publication::GenerationPublication,
 	},
@@ -31,13 +31,13 @@ use uuid::Uuid;
 pub(crate) struct NativeProvisioning {
 	pub runtime: Federation,
 }
-struct Activation {
-	runtime: Federation,
-	access: Access,
+struct Activation<'a> {
+	runtime: &'a Federation,
+	access: &'a mut Access,
 }
-struct Terminal {
-	runtime: Federation,
-	transaction: crate::database::native::Transaction,
+struct Terminal<'a> {
+	runtime: &'a Federation,
+	transaction: &'a mut crate::database::native::Transaction,
 }
 
 /// Whether another chain of the root person who generated the agent of the
@@ -57,7 +57,7 @@ impl GenerationProvisioning for NativeProvisioning {
 	}
 	async fn dispatch_remote(&self) -> aidash_application::Result<()> {
 		crate::apps::execution::repositories::node_cancellations::reconcile(&self.runtime).await?;
-		crate::authorization::execution::conductor::plan::node_stops::reconcile(&self.runtime)
+		crate::authorization::execution::conductor::journal::reconcile::reconcile(&self.runtime)
 			.await?;
 		crate::generation::remote::dispatch::reconcile(&self.runtime)
 			.await
@@ -65,13 +65,23 @@ impl GenerationProvisioning for NativeProvisioning {
 			.map_err(Into::into)
 	}
 	async fn reconcile_foreign(&self) -> aidash_application::Result<()> {
-		crate::generation::foreign::reconcile(&self.runtime)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| crate::generation::foreign::reconcile(outside, &self.runtime).await,
+		))
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
 	}
 	async fn reconcile_retirements(&self) -> aidash_application::Result<()> {
-		Ok(super::lifecycle::retirement_cleanup::reconcile(&self.runtime.store).await?)
+		Ok(
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					super::lifecycle::retirement_cleanup::reconcile(outside, &self.runtime.store)
+						.await
+				},
+			))
+			.await?,
+		)
 	}
 	async fn begin_read(&self) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
 		let visibility = VisibilityEpoch::begin_for(&self.runtime.store, "provisioning").await?;
@@ -80,66 +90,128 @@ impl GenerationProvisioning for NativeProvisioning {
 			_visibility: visibility,
 		}))
 	}
-	async fn visible_shared(&self, job: &Request) -> aidash_application::Result<bool> {
+	async fn visible_shared(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		job: &Request,
+	) -> aidash_application::Result<bool> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: job.credential_id,
 			tenant: job.tenant.clone(),
 			subject: job.root_subject.clone(),
 		};
-		let mut access = Access::begin(&self.runtime.store, &identity).await?;
-		access.subjects = job.subject_chain.clone();
-		let result = job.visible(&mut access).await;
-		access
-			.finish_deciding(result)
-			.await
-			.map_err(aidash_application::Error::from)
+		let subjects = job.subject_chain.clone();
+		Access::scoped_deciding(outside, &self.runtime.store, &identity, async |access| {
+			access.subjects = subjects;
+			job.visible(access).await
+		})
+		.await
+		.map_err(aidash_application::Error::from)
 	}
-	async fn begin_activation(
-		&self,
-		job: &Request,
-	) -> aidash_application::Result<Box<dyn GenerationActivationSession>> {
+	fn with_activation<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		job: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationActivationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let runtime = &self.runtime;
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: job.credential_id,
 			tenant: job.tenant.clone(),
 			subject: job.root_subject.clone(),
 		};
-		let mut access = Access::begin_exclusive(&self.runtime.store, &identity).await?;
-		crate::apps::execution::repositories::node_cancellations::require_generation_open(
-			&mut **access.tx,
-			job.id,
-		)
-		.await?;
-		if job.is_local() {
-			crate::apps::execution::repositories::node_cancellations::require_task_open(
-				&mut **access.tx,
-				job.task_id,
-			)
-			.await?;
-		}
-		crate::apps::execution::models::subnode_journal::batch::begin(&mut **access.tx).await?;
-		Ok(Box::new(Activation {
-			runtime: self.runtime.clone(),
-			access,
-		}))
+		let fut = Access::scoped_boxed_exclusive(
+			outside,
+			&runtime.store,
+			&identity,
+			true,
+			move |access, _within| {
+				Box::pin(async move {
+					crate::apps::execution::repositories::node_cancellations::require_generation_open(
+						&mut **access.tx,
+						job.id,
+					)
+					.await?;
+					if job.is_local() {
+						crate::apps::execution::repositories::node_cancellations::require_task_open(
+							&mut **access.tx,
+							job.task_id,
+						)
+						.await?;
+					}
+					crate::apps::execution::models::subnode_journal::batch::begin(&mut **access.tx)
+						.await?;
+					let mut scope = Activation { runtime, access };
+					let result = work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from);
+					crate::apps::execution::models::subnode_journal::batch::finish(
+						&mut **scope.access.tx,
+						result,
+					)
+					.await
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
-	async fn begin_terminal(
-		&self,
-		job: &Request,
-	) -> aidash_application::Result<Box<dyn GenerationTerminalSession>> {
-		let mut transaction = self
-			.runtime
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(&job.tenant)?)
-			.await?;
-		Authorization::load_with_mode(&mut transaction, &job.tenant, true).await?;
-		crate::apps::execution::models::subnode_journal::batch::begin(&mut *transaction).await?;
-		Ok(Box::new(Terminal {
-			runtime: self.runtime.clone(),
-			transaction,
-		}))
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		job: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationTerminalScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let runtime = &self.runtime;
+		let tenant = job.tenant.clone();
+		Box::pin(async move {
+			let scope = TenancyScope::tenant(&tenant)?;
+			runtime
+				.store
+				.pool
+				.scoped_boxed(outside, &scope, move |transaction, _within| {
+					Box::pin(async move {
+						Authorization::load_with_mode(transaction, &tenant, true).await?;
+						crate::apps::execution::models::subnode_journal::batch::begin(
+							&mut **transaction,
+						)
+						.await?;
+						let mut terminal = Terminal {
+							runtime,
+							transaction,
+						};
+						let result = work(&mut terminal, std::marker::PhantomData)
+							.await
+							.map_err(Error::from);
+						crate::apps::execution::models::subnode_journal::batch::finish(
+							&mut **terminal.transaction,
+							result,
+						)
+						.await
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
 	}
 	async fn completion_ready(&self, job: &Request) -> aidash_application::Result<bool> {
 		crate::apps::knowledge::repositories::engine_jobs::completion_ready(
@@ -180,16 +252,16 @@ impl GenerationProvisionRead for Read {
 	}
 }
 
-impl Activation {
+impl Activation<'_> {
 	fn publication(&mut self) -> super::publication::NativePublication<'_> {
 		super::publication::NativePublication {
-			runtime: &self.runtime,
-			access: &mut self.access,
+			runtime: self.runtime,
+			access: self.access,
 		}
 	}
 }
 #[async_trait]
-impl GenerationPublication for Activation {
+impl GenerationPublication for Activation<'_> {
 	fn node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
@@ -228,21 +300,7 @@ impl GenerationPublication for Activation {
 	}
 }
 #[async_trait]
-impl GenerationActivationSession for Activation {
-	async fn finish(
-		mut self: Box<Self>,
-		result: aidash_application::Result<()>,
-	) -> aidash_application::Result<()> {
-		let result = crate::apps::execution::models::subnode_journal::batch::finish(
-			&mut **self.access.tx,
-			result.map_err(Error::from),
-		)
-		.await;
-		self.access.finish(result).await.map_err(Into::into)
-	}
-}
-#[async_trait]
-impl GenerationActivationScope for Activation {
+impl GenerationActivationScope for Activation<'_> {
 	async fn bindings(
 		&mut self,
 		entry: &aidash_domain::registry::Entry,
@@ -269,13 +327,13 @@ impl GenerationActivationScope for Activation {
 	}
 	async fn visible_row(&mut self, job: &Request) -> aidash_application::Result<bool> {
 		aidash_application::generation::visibility::visible_row(
-			&mut crate::bootstrap::generation_visibility_scope(&mut self.access),
+			&mut crate::bootstrap::generation_visibility_scope(self.access),
 			job,
 		)
 		.await
 	}
 	async fn require_request(&mut self, job: &Request) -> aidash_application::Result<()> {
-		let resource = crate::generation::resource(&self.access, &job.policy_id);
+		let resource = crate::generation::resource(self.access, &job.policy_id);
 		self.access
 			.require(&resource, "generation.request")
 			.await
@@ -318,7 +376,7 @@ impl GenerationActivationScope for Activation {
 		reference: &EntityRef,
 		action: &str,
 	) -> aidash_application::Result<Entry> {
-		catalog::entry(&mut self.access, reference, action)
+		catalog::entry(self.access, reference, action)
 			.await
 			.map_err(Into::into)
 	}
@@ -330,7 +388,7 @@ impl GenerationActivationScope for Activation {
 		reason: &str,
 	) -> aidash_application::Result<()> {
 		crate::generation::lifecycle::transition(
-			&self.runtime,
+			self.runtime,
 			&mut self.access.tx,
 			job,
 			status,
@@ -342,10 +400,10 @@ impl GenerationActivationScope for Activation {
 		.map_err(Into::into)
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
-		execution::delegate_in(&self.runtime, &mut self.access, task, agent).await?;
+		execution::delegate_in(self.runtime, self.access, task, agent).await?;
 		crate::authorization::execution::conductor::teams::generated(
-			&mut self.access,
-			&self.runtime,
+			self.access,
+			self.runtime,
 			task,
 			agent,
 		)
@@ -355,14 +413,14 @@ impl GenerationActivationScope for Activation {
 }
 
 #[async_trait]
-impl GenerationTerminalSession for Terminal {
+impl GenerationTerminalScope for Terminal<'_> {
 	async fn load(&mut self, tenant: &str, id: Uuid) -> aidash_application::Result<Request> {
-		crate::generation::lifecycle::load(&mut self.transaction, tenant, id)
+		crate::generation::lifecycle::load(self.transaction, tenant, id)
 			.await
 			.map_err(Into::into)
 	}
 	async fn run_phase(&mut self, job: &Request) -> aidash_application::Result<Option<String>> {
-		let f = &self.runtime;
+		let f = self.runtime;
 		let tx = &mut self.transaction;
 		let phase: Option<String> = {
 			let query_bind_1 = job.task_id;
@@ -407,7 +465,7 @@ impl GenerationTerminalSession for Terminal {
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
-		.scalar_one(&mut *self.transaction)
+		.scalar_one(&mut **self.transaction)
 		.await?;
 		Ok(used)
 	}
@@ -419,8 +477,8 @@ impl GenerationTerminalSession for Terminal {
 		reason: &str,
 	) -> aidash_application::Result<()> {
 		crate::generation::lifecycle::transition(
-			&self.runtime,
-			&mut self.transaction,
+			self.runtime,
+			self.transaction,
 			job,
 			status,
 			actor,
@@ -429,14 +487,5 @@ impl GenerationTerminalSession for Terminal {
 		.await
 		.map(|_| ())
 		.map_err(Into::into)
-	}
-	async fn finish(
-		mut self: Box<Self>,
-		result: aidash_application::Result<()>,
-	) -> aidash_application::Result<()> {
-		result?;
-		crate::apps::execution::models::subnode_journal::batch::flush(&mut *self.transaction)
-			.await?;
-		self.transaction.commit().await.map_err(Into::into)
 	}
 }

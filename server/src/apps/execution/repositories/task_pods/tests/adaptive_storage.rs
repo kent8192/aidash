@@ -1,34 +1,29 @@
 use super::*;
+use crate::apps::execution::models::task_pods::TaskLayerCommand;
 use aidash_application::ports::capabilities::runner::RunnerTransport;
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Runner {
 	layers: Mutex<Vec<Value>>,
-	requests: Mutex<Vec<Value>>,
 }
 
 #[async_trait::async_trait]
 impl RunnerTransport for Runner {
 	async fn request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
-		body: Option<&Value>,
+		_body: Option<&Value>,
 	) -> aidash_application::Result<Value> {
 		match (method, path) {
 			("GET", "/v2/storage-capacity") => Ok(json!({
 				"adaptive":true,"unit_bytes":1_u64<<30,"minimum_bytes":1_u64<<30,
 				"largest_free_bytes":4_u64<<30,"layers":self.layers.lock().unwrap().clone(),
 			})),
-			("POST", "/v3/task-pods/expand") => {
-				self.requests.lock().unwrap().push(body.unwrap().clone());
-				// Lost response after the durable reservation.
-				Err(aidash_application::Error::Conflict(
-					"Runner disconnected".into(),
-				))
-			}
 			_ => panic!("unexpected Runner call {method} {path}"),
 		}
 	}
@@ -86,19 +81,67 @@ async fn start(
 	};
 	cluster::observe(
 		store,
-		&runner
-			.request("GET", "/v2/storage-capacity", None)
-			.await
-			.unwrap(),
+		std::time::Instant::now(),
+		&crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				runner
+					.request(outside, "GET", "/v2/storage-capacity", None)
+					.await
+			},
+		))
+		.await
+		.unwrap(),
 	);
+	ensure_base(store, tenant, space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(store, &mut tx, tenant, space, task.id, &settings)
 		.await
 		.unwrap()
 		.unwrap();
 	assert_eq!(placed.capacity.storage_bytes, 2 << 30);
+	// Only a running Pod with a lease is reconciled.
+	let generation = placed.fence.pod_generation.get();
+	super::ingest(
+		&mut tx,
+		&placed,
+		&super::pod_report(&placed, generation, super::started(true)),
+	)
+	.await;
+	// The Runner's poll renews the 30-second lease while the Pod runs; hold
+	// it for the length of the test instead.
+	let mut pod = super::pod_row(&mut tx, placed.fence.pod_id).await;
+	pod.lease_expires_at = Some(Utc::now() + chrono::Duration::hours(1));
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &pod)
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 	(space, task.id, placed)
+}
+
+/// The growth targets the outbox holds, oldest first, by Task Layer. The
+/// outbox sends them to `/v3/task-pods/expand` after the reservation commits.
+async fn expansions(store: &Store) -> Vec<(Uuid, u64)> {
+	let mut tx = store
+		.pool
+		.begin(&TenancyScope::Deployment(
+			DeploymentScopeReason::CapabilityMaintenance,
+		))
+		.await
+		.unwrap();
+	let mut rows = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_id().is_not_null())
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	rows.sort_by_key(|row| row.created_at);
+	rows.into_iter()
+		.filter_map(|row| {
+			let target = row.command.0["ExpandVolume"]["target"].as_u64()?;
+			Some((row.layer_id?, target))
+		})
+		.collect()
 }
 
 #[rstest::rstest]
@@ -111,9 +154,11 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 	let runner = Runner::default();
 	let policy = crate::config::ScratchOperatorPolicy::default();
 	let poll = async || {
-		storage::reconcile::poll(&store, &runner, &policy)
-			.await
-			.unwrap()
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+		))
+		.await
+		.unwrap()
 	};
 	let (space, task, placed) = start(&db, &store, "acme", &runner).await;
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
@@ -132,8 +177,10 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 		tx.commit().await.unwrap();
 		layer
 	};
-	let now = Utc::now().timestamp();
+	// A reading counts only while it is at most 30 seconds old when the poll
+	// reads it, so each one is `age` seconds old now, not at the test start.
 	let report = |age: i64, requested: u64, provisioned: u64, capacity: u64| {
+		let now = Utc::now().timestamp();
 		*runner.layers.lock().unwrap() = vec![json!({
 			"pod_id":placed.fence.pod_id,"generation":placed.fence.pod_generation,
 			"layer_id":placed.layer_id,"claim_uid":"same-claim","pool_id":"same-pool",
@@ -205,6 +252,9 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.unwrap()
 			.is_some()
 	);
+	// The hold lifts after ten recovered seconds on the server's clock: the
+	// Layer machine times it from the first recovered sample it applied.
+	tokio::time::sleep(std::time::Duration::from_secs(10)).await;
 	report(0, 3, 3, 2950);
 	poll().await;
 	assert!(
@@ -214,9 +264,7 @@ async fn small_start_reserves_once_and_waits_for_the_mount_before_resuming(
 			.is_none()
 	);
 	assert_eq!(get().await.storage_bytes, 3 << 30);
-	let calls = runner.requests.lock().unwrap();
-	assert_eq!(calls.len(), 1);
-	assert_eq!(calls[0]["target_bytes"], 3_u64 << 30);
+	assert_eq!(expansions(&store).await, [(placed.layer_id, 3_u64 << 30)]);
 }
 
 #[rstest::rstest]
@@ -254,18 +302,21 @@ async fn competing_spaces_share_pool_slots_and_charge_each_increment_once(
 		})
 		.collect();
 	let policy = crate::config::ScratchOperatorPolicy::default();
-	storage::reconcile::poll(&store, &runner, &policy)
-		.await
-		.unwrap();
-	storage::reconcile::poll(&store, &runner, &policy)
-		.await
-		.unwrap();
-	let calls = runner.requests.lock().unwrap();
-	assert_eq!(calls.len(), 3);
-	for (call, index) in calls.iter().zip([4, 3, 2]) {
-		assert_eq!(call["layer_id"], json!(placements[index].0.layer_id));
-		assert_eq!(call["target_bytes"], 3_u64 << 30);
-	}
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+	))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+	))
+	.await
+	.unwrap();
+	let calls = expansions(&store).await;
+	assert_eq!(
+		calls,
+		[4, 3, 2].map(|index| (placements[index].0.layer_id, 3_u64 << 30))
+	);
 }
 
 #[rstest::rstest]
@@ -352,9 +403,11 @@ async fn startup_pins_legacy_layers_once_without_shrinking_them(
 	let (store, _root) = setup(&db).await;
 	let runner = Runner::default();
 	let policy = crate::config::ScratchOperatorPolicy::default();
-	storage::pin_existing(&store, &policy.task_pods)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::pin_existing(outside, &store, &policy.task_pods).await,
+	))
+	.await
+	.unwrap();
 	let (_, _, placed) = start(&db, &store, "acme", &runner).await;
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let fetch = async || {
@@ -379,17 +432,102 @@ async fn startup_pins_legacy_layers_once_without_shrinking_them(
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	storage::pin_existing(&store, &policy.task_pods)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::pin_existing(outside, &store, &policy.task_pods).await,
+	))
+	.await
+	.unwrap();
 	let pinned = fetch().await;
 	assert_eq!(pinned.storage_bytes, old.storage_bytes);
 	assert_eq!(pinned.storage_ceiling_bytes, Some(old.storage_bytes));
 	let mut changed = policy.task_pods;
 	changed.defaults.storage_bytes = Some(32 << 30);
-	storage::pin_existing(&store, &changed).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::pin_existing(outside, &store, &changed).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		fetch().await.storage_ceiling_bytes,
 		pinned.storage_ceiling_bytes
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_pressure_requires_the_complete_physical_pool_and_visits_other_pools(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
+	let runner = Runner::default();
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	let (_, _, reserved) = start(&db, &store, "acme", &runner).await;
+	let (_, _, peer) = start(&db, &store, "bravo", &runner).await;
+	let (_, _, other) = start(&db, &store, "cedar", &runner).await;
+	let reading = |p: &TaskPlacement, pool: &str| {
+		json!({
+			"pod_id":p.fence.pod_id,"generation":p.fence.pod_generation,"layer_id":p.layer_id,
+			"claim_uid":p.layer_id.to_string(),"pool_id":pool,"free_bytes":4_u64<<30,
+			"observed_at":Utc::now().timestamp(),"capacity_bytes":1950_u64<<20,
+			"used_bytes":1700_u64<<20,"available_bytes":200_u64<<20,
+			"requested_bytes":2_u64<<30,"provisioned_bytes":2_u64<<30
+		})
+	};
+	*runner.layers.lock().unwrap() = vec![reading(&reserved, "north")];
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+	))
+	.await
+	.unwrap();
+	let growth = 3_u64 << 30;
+	assert_eq!(expansions(&store).await, [(reserved.layer_id, growth)]);
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let mut holder = store.control_pool.begin(&scope).await.unwrap();
+	let held = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
+		&mut *holder,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			reserved.layer_id,
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(reserved.layer_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(held.pending_bytes, Some(1 << 30));
+	*runner.layers.lock().unwrap() = vec![reading(&peer, "north"), reading(&other, "south")];
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+		)),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(
+		expansions(&store).await,
+		[(reserved.layer_id, growth), (other.layer_id, growth)]
+	);
+	holder.rollback().await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| storage::reconcile::poll(outside, &store, &runner, &policy).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		expansions(&store).await,
+		[
+			(reserved.layer_id, growth),
+			(other.layer_id, growth),
+			(peer.layer_id, growth)
+		]
 	);
 }

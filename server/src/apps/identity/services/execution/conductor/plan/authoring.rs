@@ -1,11 +1,12 @@
 //! Snapshot a Task Plan for the author and register the result in its transaction.
 use super::{read, visible_cards, write};
+use crate::apps::workspaces::models::Publisher;
 use crate::{
 	Error, Result,
 	apps::{
 		registry::repositories::requests::TenantRegistration,
 		workspaces::{
-			models::{Message, Thread},
+			models::Thread,
 			repositories::{channels, conducted},
 		},
 	},
@@ -68,7 +69,8 @@ pub(crate) async fn request(
 		return Ok(false);
 	}
 	let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-	if !owner && visible_cards(access, &state.subnodes).await?.len() != state.subnodes.len() {
+	if !owner && visible_cards(access, thread, &state.subnodes).await?.len() != state.subnodes.len()
+	{
 		return Err(Error::Forbidden);
 	}
 	let (run, task) = channels::root_execution_in(access, thread)
@@ -150,6 +152,7 @@ pub(crate) async fn request(
 		run.id,
 		&notice,
 		notice_key.clone(),
+		None,
 		None,
 	)
 	.await?;
@@ -238,7 +241,9 @@ pub(crate) async fn complete(
 		let owner = requester.thread(run.thread_id).await?.attributes["owner"]
 			== requester.identity.subject;
 		if !owner
-			&& visible_cards(&mut requester, &state.subnodes).await?.len() != state.subnodes.len()
+			&& visible_cards(&mut requester, run.thread_id, &state.subnodes)
+				.await?
+				.len() != state.subnodes.len()
 		{
 			return Err(Error::Forbidden);
 		}
@@ -259,16 +264,22 @@ pub(crate) async fn complete(
 	};
 	write(access, run.thread_id, &state).await?;
 	let result = json!({"id":saved.id,"version":saved.version,"name":pending.name});
-	Message::append_keyed(
+	let draft_msg = format!(
+		"Saved Playbook draft {} ({}@{}).",
+		pending.name, saved.id, saved.version
+	);
+	let draft_key = format!("playbook-draft-saved:{}", pending.id);
+	crate::apps::workspaces::models::Message::publish_message(
 		&mut **access.tx,
-		run.thread_id,
-		"system",
-		&format!(
-			"Saved Playbook draft {} ({}@{}).",
-			pending.name, saved.id, saved.version
-		),
-		&format!("playbook-draft-saved:{}", pending.id),
-		None,
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: "system",
+			content: &draft_msg,
+			key: Some(&draft_key),
+			publisher: Publisher::System,
+			cause: None,
+		},
+		aidash_domain::provenance::Audience::Thread(run.thread_id),
 	)
 	.await?;
 	f.store

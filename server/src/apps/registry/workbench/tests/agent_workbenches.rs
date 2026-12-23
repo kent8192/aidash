@@ -521,9 +521,11 @@ async fn draft_conflict_register_and_factual_inspection(
 			.is_none()
 	);
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		0
 	);
 	let incident_path = format!(
@@ -560,9 +562,11 @@ async fn draft_conflict_register_and_factual_inspection(
 	}
 	.unwrap();
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		1
 	);
 	let (_, expired) = common::get(&app, alice_token, &incident_path).await;

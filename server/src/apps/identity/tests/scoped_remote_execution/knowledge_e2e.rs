@@ -52,42 +52,21 @@ fn reflection_input(model_request: &Value) -> Option<Value> {
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
-async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
+async fn e2e_knowledge_remote_memory_reads_home_and_refuses_unverifiable_writes(
 	#[future(awt)]
 	#[with(true, false, false, true, (false, false, 32), false, false, false, true, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
 	let native = p.native.as_ref().unwrap();
-	let unit = Uuid::new_v4();
-	let text = "Rhodium is the marker written by the remote researcher";
-	let change = json!({
-		"operation":"add","id":unit,
-		"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","entities":[],"evidence":[],"links":[]}
-	});
-	p.model.material_calls.lock().await.extend([
-		("memory_mutate".into(), json!({"changes":[change]})),
-		(
-			"memory_recall".into(),
-			json!({"text":"Rhodium","time":null,"kinds":[],"max_tokens":8192}),
-		),
-		(
-			"memory_reflect".into(),
-			json!({"text":"Rhodium research","time":null,"kinds":[],"max_tokens":8192}),
-		),
-	]);
+	let unit: Uuid = serde_json::from_value(native["private"].clone()).unwrap();
+	p.model.material_calls.lock().await.push_back((
+		"memory_recall".into(),
+		json!({"text":"research","time":null,"kinds":[],"max_tokens":8192}),
+	));
 
-	let written = receiver_material::read_result(&p, 1).await;
-	assert_eq!(written[0]["id"], json!(unit), "{written}");
-	assert_eq!(written[0]["bank"], native["bank"], "{written}");
-	// This fixture steps the workers explicitly. Index the newly written unit on
-	// the Home before the receiver asks for its next context and tool recall.
-	aidash_server::semantic::worker::sweep(&p.a.store)
-		.await
-		.unwrap();
-	let recalled = receiver_material::read_result(&p, 2).await;
+	let recalled = receiver_material::read_result(&p, 1).await;
 	assert_eq!(recalled["result"], "recall", "{recalled}");
 	assert_eq!(recalled["value"]["status"], "ready", "{recalled}");
 	assert!(
@@ -95,18 +74,23 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|row| row["id"] == json!(unit) && row["content"]["text"] == text),
+			.any(|row| row["id"] == json!(unit)
+				&& row["content"]["text"]
+					.as_str()
+					.unwrap()
+					.starts_with("Native private claim")),
 		"{recalled}"
 	);
-	let reflected = receiver_material::read_result(&p, 3).await;
-	assert_eq!(reflected["result"], "reflection", "{reflected}");
-	assert_eq!(
-		reflected["value"]["text"], "The report cites an admitted participant fact.",
-		"{reflected}"
-	);
-	let evidence = reflected["value"]["evidence"].as_array().unwrap();
-	assert_eq!(evidence.len(), 1, "{reflected}");
-	assert_eq!(evidence[0]["bank"], native["bank"], "{reflected}");
+	// The Home has no local Run whose model can authorize a reflection.
+	// The peer cannot fall back to a Registry role or the receiver's credential.
+	let (status,refused)=common::peer_request(
+        &p.aa,(&p.b,"acme"),&node_of(&p.a).parse().unwrap(),"",
+        "/federation/v0.1/scoped/execution/commands",
+        json!({"grant_id":p.grant,"admission_id":p.admission,"operation":"memory_reflect","data":{
+            "run_id":p.admission,"key":"no-home-model","query":{"text":"research","time":null,"kinds":[],"max_tokens":8192}
+        }}),
+    ).await;
+	assert_eq!(status, 403, "{refused}");
 
 	// ADR 0126: the Home writes only what it can verify into the participant bank.
 	let peer_mutate = async |key: &str, changes: Value| {
@@ -140,7 +124,7 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	let (status, body) = peer_mutate(
 		"refuse-remote-journal",
 		json!([{"operation":"add","id":journal,"content":content(
-			"Cites the remote Journal","unverified",
+			"Cites the remote Journal","recorded",
 			json!([{"kind":"journal_range","run_id":p.admission,"from_seq":0,"through_seq":1}]),
 		)}]),
 	)
@@ -157,20 +141,13 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	)
 	.await;
 	assert_eq!(status, 403, "{body}");
-	// ADR 0057: a resumed Run repeats its call under the same key and gets the same write.
+	// A replay cannot acquire authority to write a fact without a Home Journal.
 	let replayed = Uuid::new_v4();
-	let replay = json!([{"operation":"add","id":replayed,"content":content("Replayed receiver fact","unverified",json!([]))}]);
-	let (status, first) = peer_mutate("replayed-write", replay.clone()).await;
-	assert_eq!(status, 200, "{first}");
-	let (status, again) = peer_mutate("replayed-write", replay).await;
-	assert_eq!(status, 200, "{again}");
-	assert_eq!(again, first);
-	let (status, corrected) = peer_mutate(
-		"correct-own-write",
-		json!([{"operation":"correct","id":replayed,"expected_revision":1,"content":content("Corrected receiver fact","unverified",json!([]))}]),
-	)
-	.await;
-	assert_eq!(status, 200, "{corrected}");
+	for _ in 0..2 {
+		let (status,body) = peer_mutate("replayed-write",json!([{"operation":"add","id":replayed,"content":content("Replayed receiver fact","recorded",json!([]))}])).await;
+		assert_eq!(status, 400, "{body}");
+		assert!(body.to_string().contains("does not hold the Journal"));
+	}
 	let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
 		"SELECT id, revision, deleted FROM memory_units WHERE id = ANY($1) ORDER BY revision",
 	)
@@ -178,9 +155,9 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	.fetch_all(p.a.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(rows, [(replayed, 2, false)]);
+	assert!(rows.is_empty(), "{rows:?}");
 
-	// The reflection's model call is charged to the participant bank and visible to its owner.
+	// The owner can inspect charges for the participant bank.
 	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
@@ -212,7 +189,7 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	let provider = p._msw_provider.as_ref().unwrap();
 	let calls = provider.all_calls().len();
 	let (status, empty_budget) = operate(json!({
-		"action":"recall", "query":{"text":"Rhodium","time":null,"kinds":[],"max_tokens":0}
+		"action":"recall", "query":{"text":"research","time":null,"kinds":[],"max_tokens":0}
 	}))
 	.await;
 	assert_eq!(status, 200, "{empty_budget}");
@@ -258,11 +235,10 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 				.and_then(|body| reflection_input(&body))
 		})
 		.collect::<Vec<_>>();
-	assert_eq!(reflection.len(), 1);
-	let context = reflection[0]["context"].as_array().unwrap();
-	assert!(!context.is_empty());
-	assert!(context.iter().all(|row| row["bank"] == native["bank"]));
-	assert!(provider.calls_to("/v1/embeddings").count() > 0);
+	assert!(
+		reflection.is_empty(),
+		"a refused peer reflection cannot dispatch a model"
+	);
 	provider.verify();
 	p.close().await;
 }
@@ -333,7 +309,6 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_deleted_content(
 	#[future(awt)]
@@ -404,8 +379,6 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 	assert_eq!(past.len(), 1, "{past:?}");
 	assert_eq!(past[0]["content"], initial["value"][0]["content"]);
 
-	// The deletion preview in #928 applies only to Built-in Memory. An owner
-	// can still inspect an ordinary bank's readable revision before and after deletion.
 	let impact = async || {
 		let (status, body) = common::post(
 			&p.aa,
@@ -418,7 +391,9 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 		assert_eq!(body["units"].as_array().unwrap().len(), 1, "{body}");
 		let row = &body["units"][0];
 		assert_eq!(row["id"], unit, "{row}");
-		assert!(row.get("person_deletion").is_none(), "{row}");
+		if !row["readable_revision"].is_null() {
+			assert!(row["person_deletion"].is_object(), "{row}");
+		}
 		assert!(
 			!body.to_string().contains("Corrected research claim"),
 			"{body}"
@@ -481,7 +456,6 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	#[future(awt)]
@@ -519,7 +493,7 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Assigned research","description":"Use the participant memory"}),
+		json!({"parent_id":p.task,"title":"Assigned research","description":"Use the participant memory"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{open}");

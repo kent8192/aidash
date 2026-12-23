@@ -26,15 +26,18 @@ use serde_json::json;
 use uuid::Uuid;
 
 pub async fn assign(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn GenerationAssignments,
 	task_id: Uuid,
 	policy_id: &str,
 	reason: &str,
 	validation: &DefinitionValidation,
 ) -> Result<Assignment> {
-	let mut scope = repository.begin().await?;
-	let result = assign_in(scope.as_mut(), task_id, policy_id, reason, validation).await;
-	let assignment = scope.finish(result).await?;
+	let assignment =
+		crate::ports::generation::assignment::in_scope(repository, outside, move |scope, _| {
+			Box::pin(async move { assign_in(scope, task_id, policy_id, reason, validation).await })
+		})
+		.await?;
 	repository.notify();
 	Ok(assignment)
 }
@@ -458,6 +461,7 @@ pub async fn create_in_drafted(
 	let mut definition = template;
 	definition.id = format!("generated-{}", id.simple());
 	definition.binding_normalization = None;
+	definition.omit_explicit_prompt_cache();
 	if !definition.tags.iter().any(|t| t == "generated") {
 		definition.tags.push("generated".into());
 	}

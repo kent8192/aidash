@@ -20,8 +20,11 @@ pub async fn list(
 	Path(id): Path<Uuid>,
 	Query(query): Query<HistoryQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(history::page(&runtime, actor, id, query).await)
-		.map(|response| response.with_header("Cache-Control", "no-store"))
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| history::page(outside, &runtime, actor, id, query).await,
+	))
+	.await;
+	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
 }
 
 #[get(
@@ -34,8 +37,11 @@ pub async fn get(
 	#[inject] actor: Actor,
 	Path((id, exchange)): Path<(Uuid, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(history::get(&runtime, actor, id, exchange).await)
-		.map(|response| response.with_header("Cache-Control", "no-store"))
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| history::get(outside, &runtime, actor, id, exchange).await,
+	))
+	.await;
+	crate::http::json(result).map(|response| response.with_header("Cache-Control", "no-store"))
 }
 
 #[put(
@@ -49,5 +55,9 @@ pub async fn put(
 	Path((id, exchange)): Path<(Uuid, Uuid)>,
 	Json(report): Json<Report>,
 ) -> ViewResult<Response> {
-	crate::http::json(history::write(&runtime, actor, id, exchange, report).await)
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| history::write(outside, &runtime, actor, id, exchange, report).await,
+	))
+	.await;
+	crate::http::json(result)
 }

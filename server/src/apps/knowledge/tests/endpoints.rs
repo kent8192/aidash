@@ -602,42 +602,50 @@ async fn corpus_digest_changes_with_entries_but_not_with_the_index_revision(
 	assert_json(member.post(&format!("/api/threads/{other}/semantic/entries"), &json!({"key":"memory","expected_revision":0,"source":{"kind":"memory","text":"elsewhere"},"metadata":{}}), "json").await.unwrap(), 200);
 	let unchanged = digest().await.unwrap();
 	// A memory unit mutation bumps only its bank's revision.
-	use aidash_server::database::native;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use aidash_server::database::lock_order::{self, LockKey, LockResource};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	let bank = Uuid::now_v7();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_banks"))
-			.columns(["id", "home", "tenant", "thread_id", "revision"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(bank))
-					.expr(Expr::value(store.deployment.as_str()))
-					.expr(Expr::cust(format!(
-						"(SELECT tenant FROM threads WHERE id = '{thread}')"
-					)))
-					.expr(Expr::value(thread))
-					.expr(Expr::value(1_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_fresh_row(
+		tx.as_mut(),
+		LockResource::MemoryBanks,
+		LockKey::Uuid(bank),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "home", "tenant", "thread_id", "revision"].map(Alias::new))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(bank))
+						.expr(Expr::value(store.deployment.as_str()))
+						.expr(Expr::cust(format!(
+							"(SELECT tenant FROM threads WHERE id = '{thread}')"
+						)))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let shared_bank = digest().await.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_banks"))
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-			.and_where(Expr::col("id").eq(Expr::value(bank)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for(
+		tx.as_mut(),
+		LockResource::MemoryBanks,
+		vec![LockKey::Uuid(bank)],
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+				.and_where(Expr::col("id").eq(Expr::value(bank)));
+		},
 	)
-	.execute(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let mutated_bank = digest().await.unwrap();
 	// Assert
 	assert_ne!(inserted, empty);

@@ -1,10 +1,17 @@
 //! Resolve all dependencies under one current scope; never return a partial graph.
-use crate::{Error, Result, ports::marketplace::DefinitionScope, registry::DefinitionValidation};
+use crate::{
+	Error, Result,
+	ports::marketplace::DefinitionScope,
+	registry::{DefinitionValidation, apply_new_definition_defaults},
+};
 use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
 	registry::rules::overlay_config,
-	registry::{AgentConfig, EntityRef, Entry},
+	registry::{
+		AgentConfig, EntityRef, Entry,
+		fields::{AGENT_INSTALLATION, MODEL_INSTALLATION, OnInstall, SOURCE_INSTALLATION},
+	},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,15 +318,15 @@ pub(super) async fn resolve_with(
 	// Configuration may tune local behavior, but executable references must
 	// pass through the exact dependency bindings below (including tool kind).
 	let protected: &[&str] = match entry.kind.as_str() {
-		"agent" => &[
-			"model",
-			"bindings",
-			"remove_default",
-			"cluster",
-			"schema_version",
-			"tools",
-			"skills",
-		],
+		"agent" => {
+			require_overridable(AGENT_INSTALLATION, config)?;
+			// Fields that named dependencies before Agent Bindings.
+			&["cluster", "schema_version", "tools", "skills"]
+		}
+		"model" => {
+			require_overridable(MODEL_INSTALLATION, config)?;
+			&[]
+		}
 		"tool" if aidash_domain::tool::legacy_config(&entry.config)?.is_some() => {
 			&["transport", "node_id", "agent"]
 		}
@@ -343,9 +350,16 @@ pub(super) async fn resolve_with(
 		_ => &[],
 	};
 	if protected.iter().any(|field| config.get(*field).is_some()) {
-		return Err(Error::Invalid(
-			"dependency references require bindings, not configuration overrides".into(),
-		));
+		return Err(requires_binding());
+	}
+	if matches!(entry.kind.as_str(), "memory" | "source")
+		&& let Some(declaration) = config.get("context_source")
+		&& !declaration.is_null()
+	{
+		if !declaration.is_object() {
+			return Err(Error::Invalid("context_source must be an object".into()));
+		}
+		require_overridable(SOURCE_INSTALLATION, declaration)?;
 	}
 	if entry.kind == "tool"
 		&& aidash_domain::tool::legacy_config(&entry.config)?.is_none()
@@ -458,6 +472,10 @@ pub(super) async fn resolve_with(
 			target,
 		});
 	}
+	// The copy is a new definition of this Tenant, so it pins its policies like
+	// any registration. This comes before the typed rewrite, which writes the
+	// meaning of an omitted policy instead.
+	apply_new_definition_defaults(&mut entry);
 	rewrite(&mut entry, &bindings, node)?;
 	let mut roots = refs(&entry, node).map_err(|_| Error::Forbidden)?;
 	roots.extend(bindings.iter().map(|b| (b.target.clone(), String::new())));
@@ -508,6 +526,30 @@ pub(super) async fn resolve_with(
 	}
 	Ok((entry, graph.iter().map(reference).collect(), bindings))
 }
+fn requires_binding() -> Error {
+	Error::Invalid("dependency references require bindings, not configuration overrides".into())
+}
+
+/// Refuse an override of any field the installer may not set. Unknown keys are
+/// left to the strict definition schema, which rejects them after the overlay.
+fn require_overridable(table: &[(&str, OnInstall)], config: &Value) -> Result<()> {
+	for (field, class) in table {
+		if config.get(*field).is_none() {
+			continue;
+		}
+		match class {
+			OnInstall::Overridable => {}
+			OnInstall::Dependency => return Err(requires_binding()),
+			OnInstall::Protected => {
+				return Err(Error::Invalid(format!(
+					"installation config cannot override {field}"
+				)));
+			}
+		}
+	}
+	Ok(())
+}
+
 /// Maps each Tenant Secret a package declares to the installing Tenant's own.
 fn fill_secrets(
 	entry: &mut Entry,

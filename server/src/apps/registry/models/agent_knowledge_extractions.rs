@@ -49,6 +49,10 @@ pub struct AgentKnowledgeExtraction {
 	/// Until when a worker holds the extraction.
 	#[field(null = true)]
 	pub claimed_until: Option<DateTime<Utc>>,
+	/// The last claim. It outlives a lapse, so the worker that made it can still
+	/// save its result; a new claim, a cancellation or a result replaces it.
+	#[field(null = true)]
+	pub claim_id: Option<Uuid>,
 	/// How many times in a row the extraction waited on something outside
 	/// the document; its next wait doubles, to at most an hour.
 	#[field]

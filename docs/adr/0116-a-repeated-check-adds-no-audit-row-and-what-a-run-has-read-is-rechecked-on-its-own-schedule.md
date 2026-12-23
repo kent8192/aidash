@@ -1,5 +1,7 @@
 # A repeated check adds no audit row, and what a Run has read is rechecked on its own schedule
 
+Amended by ADR 0221 (2026-12-15, #1733): the Read Recheck accepts only reads that reached the Run as a Run Input or that it wrote, and it walks producers along Run Inputs only, never along Thread membership.
+
 Amended by ADR 0129 (2026-11-11): a Read Recheck that cannot reach a Node records the miss as unconfirmed, and a Live preview waits instead of serving.
 Decided on 2026-11-07 for #758 and #752. One build of 11 Runs wrote 38 million Authorization Decisions, 15 GB and nearly the whole database, and platform time passed model time. Measured by which checks each commit contained, 56 % of the rows came from Egress, 24 % from the sweep over running commands, 19 % from worker boundaries, and 0.14 % from people alone. The cause was a getter: `run_for_interaction` walks everything a Run has read, and every Egress request and sweep pass called it. `decide` also always wrote, so checking and recording were one step.
 
@@ -99,3 +101,24 @@ Apply the first-read requirement to a workload comparable to the reported nine p
 - A Continuation Check also keeps `workspace.read`, which costs no statement beyond the owner it already loads.
 - The last check time lives in the loop's memory. A restart adds one check, and checks at once, so a revocation made during downtime is found immediately.
 - Amends ADR 0054, ADR 0070 and ADR 0112.
+
+## Amendment on 2026-12-16 for auxiliary denials
+
+A worker can ask the same policy question for many sources in a single
+step. Keep Read Coalescing for allowed reads. Count equivalent auxiliary
+denials within a step, keeping the Tenant, Run or Remote Grant, subject,
+action, resource, policy revision and reason distinct. Record each actual
+request refusal and each denial that stops a Run separately. An
+unconfirmed answer is never a denial.
+
+Count evaluations separately from reuse of a verdict. Checking once and
+reusing the answer for 359 other entries gives one evaluation and 359
+reuses. A new Read Recheck evaluates again.
+
+Make the first denial durable immediately. Append increments before any
+external effect and at step end. Retries cannot add the same increment
+twice. A reader that already passed the first record can then see the
+increments. On interruption the saved counts are lower bounds. This
+admits loss of recent unsaved counts while keeping required evidence
+durable before an effect. Older clients see decisions only. They must
+never interpret a count update as another refusal.
