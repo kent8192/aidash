@@ -520,8 +520,7 @@ fn a_run_that_ends_with_an_outstanding_request_waits_for_the_reply() {
 #[test]
 fn an_item_participant_asks_only_inside_its_own_attempt() {
 	let (mut state, mut events) = setup(2);
-	let start = take(&state);
-	events.push(accept(&mut state, start));
+	events.extend(take(&mut state));
 	let entry = state.queues["q"].state.items["0"].entry.clone();
 	let seat_task = Uuid::from_u128(0xd0);
 	let seat_run = Uuid::from_u128(0xd1);
@@ -975,8 +974,7 @@ fn a_rebound_item_seat_keeps_its_requests_under_the_new_task() {
 #[test]
 fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
 	let (mut state, mut events) = setup(2);
-	let start = take(&state);
-	events.push(accept(&mut state, start));
+	events.extend(take(&mut state));
 	let seat = |number: u128| Uuid::from_u128(0xd0 + number * 0x10);
 	let scope = |number: u128| ItemScope {
 		queue: "q".into(),
