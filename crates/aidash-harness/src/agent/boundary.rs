@@ -457,11 +457,7 @@ impl Explain for CallError {
 					.map_or_else(|_| refusal.to_string(), |value| value.to_string()),
 			),
 			Self::NotFound(words) => quoting(
-				Explanation::new(
-					agent_code!("not_found"),
-					statement!("What the call names was not found."),
-					FailsAgain,
-				),
+				aidash_domain::forbidden::not_found(),
 				QuoteAuthor::Untyped,
 				words,
 			),

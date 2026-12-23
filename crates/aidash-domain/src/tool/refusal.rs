@@ -1,4 +1,5 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
+use crate::ForbiddenReason;
 use crate::agent_result::{
 	AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
 };
@@ -146,15 +147,7 @@ impl Explain for ReceiptRefusal {
 	fn explain(&self) -> Explanation {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
-			// The same words for a missing file and a forbidden one, so neither is disclosed.
-			Self::DriveAccess => Explanation::new(
-				agent_code!("drive_access_refused"),
-				statement!(
-					"This Node refused this Drive call. Drive tools read only paths that a Drive \
-					 Read Grant of this Agent covers, on the Run's own Node."
-				),
-				SameCall::FailsAgain,
-			),
+			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
 		}
 	}
 }
