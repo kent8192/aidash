@@ -23,46 +23,56 @@ pub async fn deliver_cancel(
 }
 
 pub async fn terminate(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
 	status: &str,
 ) -> Result<()> {
-	let mut scope = repository.begin_terminal(requested).await?;
-	let result = async {
-		let job = scope.load(&requested.tenant, requested.id).await?;
-		if matches!(
-			job.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
-			scope
-				.transition(
-					&job,
-					status,
-					"generation-service",
-					"foreign generation lifecycle reconciled",
-				)
-				.await?;
-		}
-		Ok(())
-	}
-	.await;
-	scope.finish(result).await?;
+	repository
+		.with_terminal(
+			outside,
+			requested,
+			Box::new(move |scope, _| {
+				Box::pin(async move {
+					let job = scope.load(&requested.tenant, requested.id).await?;
+					if matches!(
+						job.status.as_str(),
+						"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
+					) {
+						scope
+							.transition(
+								&job,
+								status,
+								"generation-service",
+								"foreign generation lifecycle reconciled",
+							)
+							.await?;
+					}
+					Ok(())
+				})
+			}),
+		)
+		.await?;
 	repository.notify();
 	Ok(())
 }
 
 pub async fn cancel_at(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ForeignGenerationMaintenance,
 	source: &str,
 	id: Uuid,
 ) -> Result<bool> {
 	if let Some(job) = repository.cancel_job(source, id).await? {
-		terminate(repository, &job, "STOPPED").await?;
+		terminate(outside, repository, &job, "STOPPED").await?;
 	}
 	Ok(true)
 }
 
-pub async fn reconcile(repository: &dyn ForeignGenerationMaintenance) -> Result<()> {
+pub async fn reconcile(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ForeignGenerationMaintenance,
+) -> Result<()> {
 	let visibility = repository.begin_visibility().await?;
 	let pending = repository.pending().await?;
 	drop(visibility);
@@ -87,7 +97,7 @@ pub async fn reconcile(repository: &dyn ForeignGenerationMaintenance) -> Result<
 			"EXPIRED"
 		};
 		// A busy Tenant waits for the next pass, without holding up other Tenants' jobs.
-		match terminate(repository, &job, status).await {
+		match terminate(outside, repository, &job, status).await {
 			Err(Error::PolicyBusy { .. }) => {}
 			result => result?,
 		}

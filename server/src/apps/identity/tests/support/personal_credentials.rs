@@ -4,7 +4,10 @@ use aidash_application::{
 	provider_credentials::Store,
 	tenant_secrets::{Ownership, Put as SecretPut},
 };
-use aidash_server::federation::Federation;
+use aidash_server::{
+	database::{run_owner, run_root},
+	federation::Federation,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -60,22 +63,27 @@ pub async fn seed(f: &Federation, tenant: &str, subject: &str) -> Contents {
 		)
 		.await
 		.unwrap();
-	let client = clients(f)
-		.put(
-			tenant,
-			subject,
-			None,
-			Put {
-				owner: Ownership::Me,
-				issuer: "https://auth.example.test".into(),
-				provider: None,
-				client_id: "client".into(),
-				client_secret: Some("client-lifecycle-canary".into()),
-				expected_revision: 0,
-			},
-		)
-		.await
-		.unwrap();
+	let service = clients(f);
+	let client = run_owner(run_root(async |outside| {
+		service
+			.put(
+				outside,
+				tenant,
+				subject,
+				None,
+				Put {
+					owner: Ownership::Me,
+					issuer: "https://auth.example.test".into(),
+					provider: None,
+					client_id: "client".into(),
+					client_secret: Some("client-lifecycle-canary".into()),
+					expected_revision: 0,
+				},
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let store = &f.store.provider_credentials.as_ref().unwrap().store;
 	Contents {
 		secret_resource: store.secret_resource(secret.id),

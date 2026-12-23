@@ -29,7 +29,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde::de::DeserializeOwned;
@@ -164,11 +164,11 @@ impl GrantScope for Scope {
 					route.asking_run,
 				)
 				.await?;
-			let run = self
-				.runtime
-				.store
-				.run(&self.access.tenancy()?, parent_run)
-				.await?;
+			let run = crate::apps::execution::models::RunInput::read_run(
+				&mut **self.access.tx,
+				parent_run,
+			)
+			.await?;
 			let (parent, _) = Box::pin(crate::authorization::peer::admission::worker_lease(
 				&self.runtime,
 				&run.metadata(),
@@ -354,75 +354,53 @@ impl GrantScope for Scope {
 			.map_err(Into::into)
 	}
 	async fn command_lock(&mut self, id: Uuid) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let access = &mut *self.access;
-			{
-				let query_bind_1 = id.to_string();
-				crate::database::native::query(
-					&reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(PG_ADVISORY_XACT_LOCK(HASHTEXTEXTENDED(?, 71003801)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+		use reinhardt::query::IntoIden;
+		crate::database::lock_order::advisory_xact(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AdvisoryRemoteGrantCommand,
+			crate::database::lock_order::LockKey::Uuid(id),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![
+					Expr::value(id.to_string()).into(),
+					Expr::value(71_003_801_i64).into(),
+				],
+			)],
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn current_grant(&mut self, id: Uuid) -> Result<Grant> {
-		let result: NativeResult<GrantRow> = async {
-			let access = &mut *self.access;
-			Ok({
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("authorization_remote_grants"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map(Into::into).map_err(Into::into)
+		let row: GrantRow = crate::database::lock_order::queries::query_one_as(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?;
+		Ok(row.into())
 	}
 	async fn locked_task(&mut self, id: Uuid) -> Result<Task> {
-		let result: NativeResult<Task> = async {
-			let access = &mut *self.access;
-			Ok({
-				let query_bind_1 = id;
-				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+		crate::database::lock_order::queries::query_one_record(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await
+		.map_err(Into::into)
 	}
 
 	async fn insert_grant(
@@ -589,24 +567,21 @@ impl GrantScope for Scope {
 				let query_bind_2 = task_id;
 				let query_bind_3 = &identity.tenant;
 				let query_bind_4 = &identity.subject;
-				crate::database::native::query_as(
-					&Query::select()
+				crate::database::lock_order::queries::query_optional_as::<GrantRow>(
+					&mut **access.tx,
+					crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+					vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
 						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
 						.from(Alias::new("authorization_remote_grants"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND task_id = ? AND tenant = ? AND root_subject = ?)"
-								.to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-								Expr::value(query_bind_3.to_owned()).into(),
-								Expr::value(query_bind_4.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+						.and_where(Expr::col("task_id").eq(Expr::value(query_bind_2)))
+						.and_where(Expr::col("tenant").eq(Expr::value(query_bind_3)))
+						.and_where(Expr::col("root_subject").eq(Expr::value(query_bind_4)))
+						.to_owned(),
 				)
-				.fetch_optional(&mut **access.tx)
 				.await?
 			})
 		}
@@ -750,16 +725,19 @@ pub(crate) async fn revoke_for_node_in(
 	tenant: &str,
 	id: Uuid,
 ) -> NativeResult<()> {
-	let grant: GrantRow = crate::database::native::query_as(
-		&Query::select()
+	let grant: GrantRow = crate::database::lock_order::queries::query_one_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(Alias::new("authorization_remote_grants"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("tenant").eq(tenant))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	if !grant.revoked {
 		revoke_in(tx, tenant, id).await?;

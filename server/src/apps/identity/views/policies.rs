@@ -4,7 +4,7 @@ use crate::apps::identity::policy::Evaluation;
 use crate::apps::identity::serializers::policies::{
 	AuthorizationPage, AuthorizationUpdate, CatalogApprovals, CatalogImpactQuery, CatalogInput,
 	CatalogMailPreference, CatalogQuery, CatalogRequestDecline, CatalogRequestInput,
-	CatalogRequestPage, CatalogReviewQuery, CredentialInput, CredentialPage,
+	CatalogRequestPage, CatalogReviewQuery, CredentialInput, CredentialPage, DecisionPage,
 };
 use crate::apps::identity::services::policies::PolicyAdministration;
 use crate::authorization::identity::Actor;
@@ -28,7 +28,12 @@ pub async fn catalog(
 	Path(tenant): Path<String>,
 	Query(query): Query<CatalogQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.catalog(actor, tenant, query.node).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.catalog(outside, actor, tenant, query.node).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -42,7 +47,12 @@ pub async fn set_catalog(
 	Path(tenant): Path<String>,
 	Json(input): Json<CatalogInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.set_catalog(actor, tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.set_catalog(outside, actor, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -57,9 +67,14 @@ pub async fn approve_catalog(
 	Json(input): Json<CatalogApprovals>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.approve(actor, tenant, input.node, input.approvals)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.approve(outside, actor, tenant, input.node, input.approvals)
+					.await
+			},
+		))
+		.await,
 	)
 }
 
@@ -74,7 +89,12 @@ pub async fn catalog_review(
 	Path(tenant): Path<String>,
 	Query(query): Query<CatalogReviewQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.review(actor, tenant, query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.review(outside, actor, tenant, query).await,
+		))
+		.await,
+	)
 }
 
 /// What withdrawing one approved version would stop, read before the decision.
@@ -89,7 +109,16 @@ pub async fn catalog_impact(
 	Path(tenant): Path<String>,
 	Query(query): Query<CatalogImpactQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.withdrawal_impact(actor, tenant, query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.withdrawal_impact(outside, actor, tenant, query)
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -103,7 +132,12 @@ pub async fn submit_catalog_review(
 	Path(tenant): Path<String>,
 	Json(input): Json<aidash_application::authorization::catalog::review::ApprovalReviewSubmission>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.submit_review(actor, tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.submit_review(outside, actor, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -117,7 +151,12 @@ pub async fn create_catalog_request(
 	Path(tenant): Path<String>,
 	Json(input): Json<CatalogRequestInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.create_request(actor, tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.create_request(outside, actor, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -130,7 +169,12 @@ pub async fn withdraw_catalog_request(
 	#[inject] actor: crate::authorization::identity::Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.withdraw_request(actor, tenant, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.withdraw_request(outside, actor, tenant, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -144,7 +188,16 @@ pub async fn decline_catalog_request(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<CatalogRequestDecline>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.decline_request(actor, tenant, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.decline_request(outside, actor, tenant, id, input)
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -158,7 +211,12 @@ pub async fn catalog_requests_mine(
 	Path(tenant): Path<String>,
 	Query(page): Query<CatalogRequestPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.mine_requests(actor, tenant, page).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.mine_requests(outside, actor, tenant, page).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -172,7 +230,12 @@ pub async fn catalog_requests_pending(
 	Path(tenant): Path<String>,
 	Query(page): Query<CatalogRequestPage>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.pending_requests(actor, tenant, page).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.pending_requests(outside, actor, tenant, page).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -185,7 +248,12 @@ pub async fn catalog_requests_pending_count(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.pending_request_count(actor, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.pending_request_count(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -198,7 +266,16 @@ pub async fn catalog_mail_preference(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.catalog_mail_preference(actor, tenant, None).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.catalog_mail_preference(outside, actor, tenant, None)
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -213,9 +290,14 @@ pub async fn set_catalog_mail_preference(
 	Json(input): Json<CatalogMailPreference>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.catalog_mail_preference(actor, tenant, Some(input))
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.catalog_mail_preference(outside, actor, tenant, Some(input))
+					.await
+			},
+		))
+		.await,
 	)
 }
 
@@ -292,7 +374,11 @@ pub async fn replace(
 	Path(tenant): Path<String>,
 	Json(input): Json<AuthorizationUpdate>,
 ) -> ViewResult<Response> {
-	match service.replace(actor, origin, tenant, input).await {
+	match crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| service.replace(outside, actor, origin, tenant, input).await,
+	))
+	.await
+	{
 		Ok((status, value)) => crate::http::json_status(Ok(value), status),
 		Err(error) => Ok(error.http_response()),
 	}
@@ -305,10 +391,16 @@ pub async fn replace(
 )]
 pub async fn evaluate(
 	#[inject] service: Depends<PolicyAdministration>,
+	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 	Json(input): Json<Evaluation>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.evaluate(tenant, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.evaluate(outside, origin, tenant, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -351,7 +443,7 @@ pub async fn decisions(
 	#[inject] actor: Actor,
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
-	Query(page): Query<AuthorizationPage>,
+	Query(page): Query<DecisionPage>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.decisions(actor, origin, tenant, page).await)
 }

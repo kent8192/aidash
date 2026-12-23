@@ -18,7 +18,11 @@ impl PageProvider for Fixture {
 			Ok(())
 		}
 	}
-	async fn fetch(&self, url: &Url) -> std::result::Result<ExtractedPage, Failure> {
+	async fn fetch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		url: &Url,
+	) -> std::result::Result<ExtractedPage, Failure> {
 		let paginated = !self.pages_without_text.is_empty();
 		Ok(ExtractedPage {
 			url: url.to_string(),
@@ -48,6 +52,14 @@ impl PageProvider for Fixture {
 	}
 }
 
+async fn run_read(provider: &dyn PageProvider, input: &Value) -> Result<Value> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| read(outside, provider, input).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn a_long_page_is_read_in_parts_and_a_missing_part_is_refused() {
 	let provider = Fixture {
@@ -55,7 +67,7 @@ async fn a_long_page_is_read_in_parts_and_a_missing_part_is_refused() {
 		pages_without_text: vec![],
 		line: None,
 	};
-	let first = read(&provider, &json!({"url":"https://example.com/a"}))
+	let first = run_read(&provider, &json!({"url":"https://example.com/a"}))
 		.await
 		.unwrap();
 	assert_eq!(first["status"], "ok");
@@ -63,14 +75,14 @@ async fn a_long_page_is_read_in_parts_and_a_missing_part_is_refused() {
 	let parts = first["data"]["parts"].as_u64().unwrap();
 	assert!(parts > 1);
 	assert!(first["data"]["text"].as_str().unwrap().len() <= MAX_PART_BYTES);
-	let last = read(
+	let last = run_read(
 		&provider,
 		&json!({"url":"https://example.com/a","part":parts}),
 	)
 	.await
 	.unwrap();
 	assert_eq!(last["status"], "ok");
-	let beyond = read(
+	let beyond = run_read(
 		&provider,
 		&json!({"url":"https://example.com/a","part":parts + 1}),
 	)
@@ -86,7 +98,7 @@ async fn pages_without_text_are_listed_and_bad_input_is_refused() {
 		pages_without_text: vec![2, 3],
 		line: None,
 	};
-	let read_pdf = read(&provider, &json!({"url":"https://example.com/a.pdf"}))
+	let read_pdf = run_read(&provider, &json!({"url":"https://example.com/a.pdf"}))
 		.await
 		.unwrap();
 	assert_eq!(read_pdf["data"]["pages_without_text"], json!([2, 3]));
@@ -96,10 +108,10 @@ async fn pages_without_text_are_listed_and_bad_input_is_refused() {
 		json!({"url":"https://example.com/","document_id":"x"}),
 		json!({}),
 	] {
-		let refused = read(&provider, &input).await.unwrap();
+		let refused = run_read(&provider, &input).await.unwrap();
 		assert_eq!(refused["error"]["code"], "invalid_input", "{input}");
 	}
-	let internal = read(&provider, &json!({"url":"https://internal/x"}))
+	let internal = run_read(&provider, &json!({"url":"https://internal/x"}))
 		.await
 		.unwrap();
 	assert_eq!(internal["error"]["code"], "non_public_destination");
@@ -128,11 +140,11 @@ async fn every_part_of_escaped_text_fits_the_result_bound(
 	let url = format!("https://example.com/{}", "a".repeat(2000));
 
 	// Act
-	let first = read(&provider, &json!({"url":url})).await.unwrap();
+	let first = run_read(&provider, &json!({"url":url})).await.unwrap();
 	let parts = first["data"]["parts"].as_u64().unwrap();
 	let mut text = String::new();
 	for part in 1..=parts {
-		let result = read(&provider, &json!({"url":url,"part":part}))
+		let result = run_read(&provider, &json!({"url":url,"part":part}))
 			.await
 			.unwrap();
 

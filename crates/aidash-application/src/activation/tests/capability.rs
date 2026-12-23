@@ -48,7 +48,10 @@ fn wrote_nothing(repository: &Repository) -> bool {
 #[case::tool_batch_state(PersistedCapability::ToolBatchState)]
 #[case::degraded_context(PersistedCapability::DegradedContext)]
 #[case::event_wait(PersistedCapability::EventWait)]
+#[case::wait_continuation(PersistedCapability::WaitContinuation)]
 #[case::unassigned_abandonment(PersistedCapability::UnassignedAbandonment)]
+#[case::conductor_requests(PersistedCapability::ConductorRequests)]
+#[case::public_skill_rendering(PersistedCapability::PublicSkillRendering)]
 #[tokio::test]
 async fn an_old_worker_leaves_a_gated_run_untouched_until_a_capable_one_claims_it(
 	repository: Repository,
@@ -90,7 +93,7 @@ async fn a_resumed_outage_is_claimed_only_by_workers_that_can_read_its_retry_sta
 		short_retries_exhausted: true,
 	});
 	row.pending = run
-		.worker_snapshot("execution.outage_resumed")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageResumed)
 		.unwrap()
 		.pending;
 	*repository.0.run.lock().unwrap() = Some(row);
@@ -103,6 +106,54 @@ async fn a_resumed_outage_is_claimed_only_by_workers_that_can_read_its_retry_sta
 	let claimed = lease_as(&repository).await.unwrap();
 	assert!(claimed.recovery.outage.unwrap().short_retries_exhausted);
 	assert!(claimed.recovery.retry.is_none());
+}
+
+/// Every capability a worker built before #2014 advertises: it renders Skill
+/// source envelopes with their integrity pins.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
+#[rstest]
+#[tokio::test]
+async fn a_run_rendered_without_skill_pins_is_never_resumed_by_a_pinned_renderer(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: a new worker dispatched the Run's Skill envelopes without their
+	// pins (#2014) and saved the marker before the provider saw them.
+	let mut row = raw(now);
+	let mut run = row.decode().unwrap();
+	run.recovery.public_skill_rendering = true;
+	row.pending = run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::SkillRenderingPinned)
+		.unwrap()
+		.pending;
+	*repository.0.run.lock().unwrap() = Some(row);
+
+	// Act: a rollback or mixed rollout puts the pinned renderer back.
+	deploy(&repository, PINNED_SKILL_WORKER);
+	for _ in 0..3 {
+		assert!(lease_as(&repository).await.is_none());
+	}
+
+	// Assert: it never compares its pinned rendering with the public witness or
+	// sends the pins again; the Run waits for a capable worker instead.
+	assert!(wrote_nothing(&repository));
+	deploy(&repository, NEW_WORKER);
+	let claimed = lease_as(&repository).await.unwrap();
+	assert!(claimed.recovery.public_skill_rendering);
 }
 
 #[rstest]
@@ -148,7 +199,12 @@ async fn a_notification_for_a_gated_run_backs_off_instead_of_renotifying_at_once
 	deploy(&repository, OLD_WORKER);
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: recorded and deferred a few seconds out; the Run is not leased or failed.
 	assert!(matches!(handoff, Handoff::Recorded));
@@ -162,7 +218,12 @@ async fn a_notification_for_a_gated_run_backs_off_instead_of_renotifying_at_once
 
 	// Act: the redelivered notification reaches a capable worker.
 	deploy(&repository, NEW_WORKER);
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert!(matches!(handoff, Handoff::Claimed(..)));
@@ -212,7 +273,12 @@ async fn a_notification_for_undeclared_newer_state_backs_off_instead_of_renotify
 		.envelope(repository.node_id());
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: deferred a few seconds out, like a declared requirement; nothing written.
 	assert!(matches!(handoff, Handoff::Recorded));
@@ -286,7 +352,12 @@ async fn a_notification_for_a_cancelled_gated_run_finishes_the_cancellation_with
 	deploy(&repository, OLD_WORKER);
 
 	// Act
-	let handoff = claim(&repository, &envelope).await.unwrap();
+	let handoff = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert: cancellation delivery took over and the obligation is not held back by the
 	// capability retry delay.

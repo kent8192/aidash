@@ -152,10 +152,19 @@ impl DecisionAuthority for FixtureDecision {
 
 #[async_trait]
 impl DecisionJournal for FixtureDecision {
-	async fn recover(&self, _: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		Ok(vec![])
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		if self
 			.backend
 			.0
@@ -173,13 +182,18 @@ impl DecisionJournal for FixtureDecision {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &DispatchPermit,
 		_: Option<&BTreeMap<String, Probability>>,
 		_: AttemptStatus,
 	) -> Result<()> {
 		Ok(())
 	}
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()> {
 		self.backend.record("decision.approval");
 		self.backend
 			.0
@@ -219,6 +233,7 @@ impl DecisionProvider for FixtureDecision {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: usize,
 		_request: &PreparedRequest,
 		_: Uuid,
@@ -236,6 +251,7 @@ struct FixtureDispatch {
 impl PreparedDispatch for FixtureDispatch {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut aidash_application::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		let Some(decider) = self.backend.0.approval_decider else {
 			unexpected("approval decision")

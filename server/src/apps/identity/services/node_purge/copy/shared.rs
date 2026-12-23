@@ -34,15 +34,24 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.column(Alias::new("shared_revision"))
 		.from(Alias::new("cell_node_copies"))
 		.and_where(claim())
-		.lock_exclusive()
-		.to_string(PostgresQueryBuilder);
-	let Some(receipt) = native::query(&receipt).fetch_optional(&mut *dst).await? else {
+		.to_owned();
+	let Some(receipt) = crate::database::lock_order::query_optional(
+		&mut *dst,
+		crate::database::lock_order::LockResource::CellNodeCopies,
+		vec![crate::database::lock_order::LockKey::Text(node.to_owned())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		receipt,
+		None,
+	)
+	.await?
+	else {
 		return Err(Error::Unavailable(
 			"Node is not ready for a home update".into(),
 		));
 	};
 	let current: Option<Uuid> = receipt.try_get("shared_revision")?;
-	let mut src = home.begin_serializable(&scope).await?;
+	let mut src = home.serializable_in_cell(&scope).await?;
 	if crate::apps::identity::repositories::tenant_deletions::is_deleted(&mut *src, tenant).await? {
 		return Err(Error::TenantDeleted);
 	}

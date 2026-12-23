@@ -1,11 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
-import { setup } from "./collaboration-fixture";
+import { fixture, setup } from "./collaboration-fixture";
 import {
   builtInApprovalDecider,
   defaultNode,
   defaultExecutionSettings,
   emptyOrgChart,
+  routeTenantActions,
 } from "./registry-fixture";
 
 const access = { kind: "subject", tenant: "alpha", subject: "alice" };
@@ -1467,6 +1468,389 @@ test("the Deployment locks plan usage while the Tenant can edit its other settin
   expect((await saving).postDataJSON()).toMatchObject({
     forbid_keyless_endpoints: true,
     forbid_plan_connections: false,
+  });
+});
+
+test.describe("Tenant decision history", () => {
+  const acme = { id: "fixture-mapping", tenant: "acme", subject: "alice" };
+  const reader = {
+    tenant: "acme",
+    revision: 3,
+    subject: "acme-drive-reader",
+    action: "node.administer",
+    resource_kind: "node",
+    resource_id: defaultNode.name,
+    run: "c7000000-0000-4000-8000-000000000001",
+    remote_grant: null,
+    created_at: "2026-12-16T10:00:00Z",
+  };
+  const denial = {
+    ...reader,
+    sequence: 31,
+    decision: {
+      allowed: false,
+      reason: "explicit_deny",
+      matched_policies: ["deny-administration"],
+      effective_roles: [],
+      revision: 3,
+    },
+  };
+  const first = {
+    ...denial,
+    kind: "auxiliary_denial",
+    counts: {
+      tenant: "acme",
+      sequence: 31,
+      decision_sequence: 31,
+      step_id: "c7000000-0000-4000-8000-000000000002",
+      group_id: "c7000000-0000-4000-8000-000000000003",
+      increment: 0,
+      evaluations: 1,
+      reuses: 0,
+      total_evaluations: 1,
+      total_reuses: 0,
+      complete: false,
+      created_at: reader.created_at,
+    },
+  };
+  const update = {
+    ...reader,
+    sequence: 34,
+    created_at: "2026-12-16T10:00:01Z",
+    kind: "auxiliary_increment",
+    reason: "explicit_deny",
+    counts: {
+      ...first.counts,
+      sequence: 34,
+      increment: 1,
+      evaluations: 0,
+      reuses: 359,
+      total_reuses: 359,
+      created_at: "2026-12-16T10:00:01Z",
+    },
+  };
+  // The final marker contributes no new checks. It carries the saved totals.
+  const final = {
+    ...update,
+    sequence: 38,
+    created_at: "2026-12-16T10:00:02Z",
+    counts: {
+      ...update.counts,
+      sequence: 38,
+      increment: 2,
+      reuses: 0,
+      complete: true,
+      created_at: "2026-12-16T10:00:02Z",
+    },
+  };
+  const allowed = {
+    ...reader,
+    sequence: 1,
+    run: null,
+    subject: "alice",
+    action: "node.use",
+    created_at: "2026-12-16T09:59:00Z",
+    decision: {
+      allowed: true,
+      reason: "allowed",
+      matched_policies: ["use-node"],
+      effective_roles: [],
+      revision: 3,
+    },
+  };
+
+  function history(page: Page) {
+    return page.locator("section.panel").filter({
+      has: page.getByRole("heading", {
+        name: "Decision audit history",
+        exact: true,
+      }),
+    });
+  }
+
+  type HistoryRows = readonly { tenant: string; sequence: number }[];
+  async function serveHistory(
+    page: Page,
+    mapping: typeof acme,
+    records: () => HistoryRows | Promise<HistoryRows>,
+  ) {
+    const base = `/api/authorization/${mapping.tenant}`;
+    await page.route(
+      (url) =>
+        url.pathname === base + "/decisions" ||
+        url.pathname === base + "/safety-stops",
+      async (route) => {
+        const request = route.request();
+        const context = request.headers()["x-aidash-context"];
+        if (context !== `mapping:${mapping.tenant}:${mapping.id}`)
+          return route.fulfill({ status: 403, json: { error: "Forbidden" } });
+        expect(request.method()).toBe("GET");
+        const url = new URL(request.url());
+        if (url.pathname.endsWith("/safety-stops"))
+          return route.fulfill({ json: [] });
+        const query = url.searchParams;
+        expect(query.get("include_counts")).toBe("true");
+        expect(query.get("after")).toMatch(/^\d+$/);
+        const after = Number(query.get("after"));
+        const limit = Number(query.get("limit"));
+        expect(limit).toBe(25);
+        const events = await records();
+        expect(events.every((row) => row.tenant === mapping.tenant)).toBe(true);
+        return route.fulfill({
+          json: events.filter((row) => row.sequence > after).slice(0, limit),
+        });
+      },
+    );
+  }
+
+  async function member(
+    page: Page,
+    action: "credential.read" | "decision.read" = "decision.read",
+  ) {
+    await setup(page, {
+      locale: "en-US",
+      subject: true,
+      tenantActions: [action],
+      withoutWork: true,
+    });
+  }
+
+  test("a Tenant member with only credential.read cannot open decision history", async ({
+    page,
+  }) => {
+    await member(page, "credential.read");
+    await page.route("**/api/authorization/acme/credentials**", (route) =>
+      route.fulfill({ json: [] }),
+    );
+    let reads = 0;
+    await page.route("**/api/authorization/acme/decisions**", (route) => {
+      reads++;
+      return route.fulfill({ status: 403, json: { error: "Forbidden" } });
+    });
+    await page.goto("/trust?view=authorization");
+    await expect(
+      page.getByRole("heading", { name: "Subject credentials", exact: true }),
+    ).toBeVisible();
+    await expect(history(page)).toHaveCount(0);
+    expect(reads).toBe(0);
+  });
+
+  test("shows the saved lower bound and final totals when a page starts with a count update", async ({
+    page,
+  }) => {
+    await member(page);
+    // Fill the first page with ordinary decisions and the first denial.
+    // Other Tenants can consume sequence numbers between these events.
+    const reads = Array.from({ length: 24 }, (_, i) => ({
+      ...allowed,
+      sequence: i + 1,
+    }));
+    await serveHistory(page, acme, () => [...reads, first, update, final]);
+    await page.goto("/creator");
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: "Trust", exact: true })
+      .click();
+    await page
+      .getByRole("button", { name: "Access and accounts", exact: true })
+      .click();
+    const panel = history(page);
+    const summaries = panel.locator("summary");
+    const initial =
+      "Auxiliary check denied #31 · Lower bound · Evaluations 1 · Reuses 0";
+    await expect(summaries).toHaveCount(25);
+    await expect(summaries.last()).toContainText(initial);
+    await expect(summaries.last()).toBeVisible();
+    await expect(
+      panel.getByText(/last saved totals are lower bounds/),
+    ).toBeVisible();
+    const nextPage = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        url.pathname === "/api/authorization/acme/decisions" &&
+        url.searchParams.get("after") === "31"
+      );
+    });
+    await panel.getByRole("button", { name: "Next page" }).click();
+    await nextPage;
+
+    await expect(summaries).toHaveCount(2);
+    await expect(summaries).toContainText([
+      "Count update for check #31 · Lower bound · Evaluations 1 · Reuses 359",
+      "Count update for check #31 · Final total · Evaluations 1 · Reuses 359",
+    ]);
+    await expect(summaries.first()).not.toContainText("Final total");
+    await expect(summaries.last()).not.toContainText("Lower bound");
+    await expect(summaries.getByText("Denied", { exact: true })).toHaveCount(0);
+    await expect(
+      panel.getByRole("button", { name: "Next page" }),
+    ).toBeDisabled();
+    await summaries.last().click();
+    const details = panel.locator("details[open] pre");
+    await expect(details).toBeVisible();
+    await expect(details).toContainText('"reuses": 0');
+    await expect(details).toContainText('"total_reuses": 359');
+    await expect(details).toContainText('"complete": true');
+
+    await panel.getByRole("button", { name: "Previous page" }).click();
+    await expect(summaries.last()).toContainText(initial);
+    await expect(summaries.filter({ hasText: "Final total" })).toHaveCount(0);
+  });
+
+  test("leaves an update with a missing saved total unrecognized", async ({
+    page,
+  }) => {
+    await member(page);
+    // A partial payload must not turn a zero delta into a zero final total.
+    const incomplete = {
+      ...final,
+      counts: { ...final.counts, total_reuses: undefined },
+    };
+    await serveHistory(page, acme, () => [first, update, incomplete]);
+    await page.goto("/trust?view=authorization");
+    const summaries = history(page).locator("summary");
+    await expect(summaries).toHaveCount(3);
+    await expect(summaries.nth(1)).toContainText(
+      "Lower bound · Evaluations 1 · Reuses 359",
+    );
+    const unknown = summaries.last();
+    await expect(unknown).toContainText("Unrecognized audit entry");
+    await expect(unknown).toContainText("acme-drive-reader · node.administer");
+    await expect(unknown).not.toContainText(
+      /Final total|Lower bound|Evaluations|Reuses|Denied|Allowed/,
+    );
+  });
+
+  test("a legacy response preserves verdicts and never promotes a lower bound to a final total", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await member(page);
+    let legacy = false;
+    await serveHistory(page, acme, () =>
+      legacy ? [allowed, denial] : [allowed, first, update],
+    );
+    await page.goto("/trust?view=authorization");
+    const summaries = history(page).locator("summary");
+    await expect(summaries.last()).toContainText(
+      "Lower bound · Evaluations 1 · Reuses 359",
+    );
+
+    // The same denied decision can arrive without count metadata on refresh.
+    legacy = true;
+    await page.clock.fastForward(5_100);
+    await expect(summaries).toHaveCount(2);
+    await expect(
+      summaries.first().getByText("Allowed", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      summaries.last().getByText("Denied", { exact: true }),
+    ).toBeVisible();
+    await expect(summaries.last()).toContainText(
+      "acme-drive-reader · node.administer",
+    );
+    await expect(
+      summaries.filter({
+        hasText: /Final total|Lower bound|Evaluations|Reuses|Unrecognized/,
+      }),
+    ).toHaveCount(0);
+  });
+
+  test("switching Tenant hides the previous audit details while the new history loads", async ({
+    page,
+  }) => {
+    await member(page);
+    // Keep the subject name and decision.read constant across the switch.
+    // The selected Tenant alone determines which records may be shown.
+    const beta = { id: "beta-mapping", tenant: "beta", subject: "alice" };
+    const context = `mapping:${beta.tenant}:${beta.id}`;
+    await page.route("**/auth/session", (route) =>
+      route.fulfill({
+        json: {
+          id: "fixture-browser-session",
+          deployment_administrator: false,
+          mappings: [acme, beta],
+        },
+      }),
+    );
+    const { deployment, next_cursors } = fixture();
+    await routeTenantActions(page, ["decision.read"], {
+      tenant: beta.tenant,
+      deployment: deployment.id,
+    });
+    await page.route(/\/api\/(session|state)(\?|$)/, (route) => {
+      const request = route.request();
+      if (request.headers()["x-aidash-context"] !== context)
+        return route.fallback();
+      const access = {
+        kind: "subject",
+        tenant: beta.tenant,
+        subject: beta.subject,
+      };
+      if (new URL(request.url()).pathname === "/api/session")
+        return route.fulfill({ json: { access, node_id: deployment.id } });
+      return route.fulfill({
+        json: {
+          access,
+          deployment,
+          next_cursors,
+          threads: [],
+          tasks: [],
+          runs: [],
+          registry: [],
+          events: [],
+          artifacts: [],
+          conversations: [],
+          human_requests: [],
+          installations: [],
+          unconfirmed: [],
+        },
+      });
+    });
+    await serveHistory(page, acme, () => [first, update]);
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await serveHistory(page, beta, async () => {
+      await pending;
+      return [
+        { ...allowed, tenant: "beta", subject: "beta-reviewer", sequence: 42 },
+      ];
+    });
+    await page.goto("/trust?view=authorization");
+    const panel = history(page);
+    await panel.locator("summary").last().click();
+    const openRecord = panel.locator("details[open] pre");
+    await expect(openRecord).toBeVisible();
+    await expect(openRecord).toContainText("acme-drive-reader");
+    const oldReader = page.getByText("acme-drive-reader", { exact: false });
+    const loading = page.waitForRequest(
+      (request) =>
+        new URL(request.url()).pathname ===
+          "/api/authorization/beta/decisions" &&
+        request.headers()["x-aidash-context"] === context,
+    );
+    try {
+      await page
+        .getByRole("button", { name: "Account settings", exact: true })
+        .click();
+      await page
+        .getByRole("combobox", { name: "Choose the authority for this tab" })
+        .selectOption(context);
+      await loading;
+      await expect(panel).toBeVisible();
+      await expect(oldReader).toHaveCount(0);
+      await expect(panel.locator("summary")).toHaveCount(0);
+    } finally {
+      release();
+    }
+    await expect(panel.locator("summary")).toHaveCount(1);
+    await expect(panel.locator("summary")).toContainText(
+      "beta-reviewer · node.use",
+    );
+    await expect(oldReader).toHaveCount(0);
+    await expect(panel.locator("details[open]")).toHaveCount(0);
   });
 });
 

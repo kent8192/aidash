@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-	Error,
-	ports::semantic::run_context::{RunSemanticJournal, RunSemanticScope},
-};
+use crate::{Error, ports::semantic::run_context::RunSemanticScope};
 use aidash_domain::{
 	TaskStatus,
 	semantic::results::{Match, SearchResult},
@@ -30,10 +27,6 @@ struct State {
 }
 struct Repository(Arc<Mutex<State>>);
 struct Scope(Arc<Mutex<State>>);
-struct Journal {
-	state: Arc<Mutex<State>>,
-	committed: bool,
-}
 impl State {
 	fn record(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
@@ -45,12 +38,13 @@ impl State {
 		Ok(())
 	}
 }
-impl Drop for Scope {
-	fn drop(&mut self) {
-		self.0.lock().unwrap().calls.push("source_release".into());
-	}
+/// The dependency journal, rolled back unless it committed.
+struct Dependencies {
+	state: Arc<Mutex<State>>,
+	staged: Vec<(Uuid, i64)>,
+	committed: bool,
 }
-impl Drop for Journal {
+impl Drop for Dependencies {
 	fn drop(&mut self) {
 		if !self.committed {
 			self.state
@@ -59,6 +53,11 @@ impl Drop for Journal {
 				.calls
 				.push("journal_rollback".into());
 		}
+	}
+}
+impl Drop for Scope {
+	fn drop(&mut self) {
+		self.0.lock().unwrap().calls.push("source_release".into());
 	}
 }
 #[fixture]
@@ -152,11 +151,9 @@ impl RunSemanticRepository for Repository {
 	fn remote(&self) -> bool {
 		self.0.lock().unwrap().remote
 	}
-	async fn suspend(&self) -> Result<()> {
-		self.0.lock().unwrap().record("suspend")
-	}
 	async fn remote_context(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,
@@ -181,10 +178,25 @@ impl RunSemanticRepository for Repository {
 		Ok(Box::new(Scope(self.0.clone())))
 	}
 }
+async fn retrieve(
+	repository: &dyn RunSemanticRepository,
+	task: &Task,
+	inputs: &[(InputRead, String)],
+	budget: usize,
+	degrade: bool,
+) -> Result<Option<Value>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::retrieve(outside, repository, task, inputs, budget, degrade).await,
+	))
+	.await
+}
+
 #[async_trait]
 impl RunSemanticScope for Scope {
 	async fn retrieve(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		query: &str,
 		budget: usize,
 		_partial: bool,
@@ -205,31 +217,33 @@ impl RunSemanticScope for Scope {
 			None => ThreadContext::Retrieved(state.local.clone()),
 		})
 	}
-	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>> {
+	async fn record_dependencies(
+		&mut self,
+		_outside: &mut crate::OutsideTx,
+		entries: &[(Uuid, i64)],
+	) -> Result<()> {
 		self.0.lock().unwrap().record("journal_begin")?;
-		Ok(Box::new(Journal {
+		let mut dependencies = Dependencies {
 			state: self.0.clone(),
+			staged: vec![],
 			committed: false,
-		}))
-	}
-}
-#[async_trait]
-impl RunSemanticJournal for Journal {
-	async fn record(&mut self, entry: Uuid, revision: i64) -> Result<()> {
-		let pending = {
-			let mut state = self.state.lock().unwrap();
-			state.record("entry")?;
-			state.records.push((entry, revision));
-			state.pending == Some("entry")
 		};
-		if pending {
-			std::future::pending::<()>().await;
+		for &(entry, revision) in entries {
+			let pending = {
+				let mut state = self.0.lock().unwrap();
+				state.record("entry")?;
+				dependencies.staged.push((entry, revision));
+				state.pending == Some("entry")
+			};
+			if pending {
+				std::future::pending::<()>().await;
+			}
 		}
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.state.lock().unwrap().record("journal_commit")?;
-		self.committed = true;
+		let mut state = self.0.lock().unwrap();
+		state.record("journal_commit")?;
+		state.records.append(&mut dependencies.staged);
+		drop(state);
+		dependencies.committed = true;
 		Ok(())
 	}
 }
@@ -253,7 +267,7 @@ async fn local_context_commits_every_dependency_before_releasing_source_authorit
 	assert_eq!(state.records, vec![(id(6), 2), (id(7), 3), (id(6), 2)]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(123));
 	assert_eq!(
@@ -361,27 +375,23 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 		expected
 	);
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.calls, vec!["suspend", "remote", "refresh"]);
+	assert_eq!(state.calls, vec!["remote", "refresh"]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(17));
 	assert!(state.records.is_empty());
 }
 #[rstest]
 #[tokio::test]
-async fn an_empty_task_and_no_inputs_keep_the_original_single_newline_query(
-	repository: Repository,
-	mut task: Task,
-) {
+async fn an_empty_task_and_no_inputs_send_an_empty_query(repository: Repository, mut task: Task) {
 	task.title.clear();
 	task.description.clear();
 	retrieve(&repository, &task, &[], 1, false).await.unwrap();
-	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some("\n"));
+	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some(""));
 }
 #[rstest]
-#[case::suspend("suspend")]
 #[case::home("remote")]
 #[case::refresh("refresh")]
 #[tokio::test]
@@ -407,7 +417,7 @@ async fn a_remote_boundary_fault_returns_no_context_and_never_falls_back_locally
 		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
 		format!("{boundary} fault")
 	);
-	let expected = ["suspend", "remote", "refresh"];
+	let expected = ["remote", "refresh"];
 	let last = expected.iter().position(|s| *s == boundary).unwrap();
 	assert_eq!(repository.0.lock().unwrap().calls, expected[..=last]);
 }
@@ -445,6 +455,7 @@ async fn failed_local_journaling_cannot_disclose_retrieved_text(
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"remote".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 	if journal_exists {
 		assert_eq!(
 			&state.calls[state.calls.len() - 2..],
@@ -482,6 +493,7 @@ async fn cancelled_context_acquisition_releases_the_retained_source_and_provisio
 		journal_exists
 	);
 	assert!(!state.calls.contains(&"journal_commit".into()));
+	assert!(state.records.is_empty(), "{:?}", state.records);
 }
 #[rstest]
 #[case::degrades(true)]

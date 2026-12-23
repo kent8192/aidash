@@ -81,7 +81,20 @@ pub(super) async fn check(
 				Expr::col("phase")
 					.is_not_in(["COMPLETED", "FAILED", "CANCELLED"])
 					.and(Expr::col("control").ne(Expr::value("CANCELLED")))
-					.or(Expr::col("lease_until").gt(Expr::value(now))),
+					.or(Expr::exists(
+						Query::select()
+							.expr(Expr::value(1_i32))
+							.from(Alias::new("run_leases"))
+							.and_where(
+								Expr::col((Alias::new("run_leases"), Alias::new("run_id")))
+									.equals((Alias::new("task_executions"), Alias::new("id"))),
+							)
+							.and_where(
+								Expr::col((Alias::new("run_leases"), Alias::new("until")))
+									.gt(Expr::value(now)),
+							)
+							.to_owned(),
+					)),
 			),
 		"awaits Run cancellation and worker lease drain",
 	)

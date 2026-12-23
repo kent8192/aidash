@@ -1,19 +1,41 @@
 //! Maintenance scopes own the existing native transaction and object ownership fences.
-use crate::Result;
+use crate::{OutsideTx, Result};
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingReferenceRelease {
+	pub revision: i64,
+	pub instance: Value,
+	pub operation: Uuid,
+	pub dispatch_pending: bool,
+	pub original: Value,
+	pub document_job: Value,
+}
+
 #[async_trait]
 pub trait ReclamationRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn ReclamationScope + '_>>;
+	async fn reclaim_or_prepare(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+	) -> Result<Option<PendingReferenceRelease>>;
+	async fn finish_reference_release(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+		pending: &PendingReferenceRelease,
+	) -> Result<()>;
+	async fn reclaim_working(&self, outside: &mut OutsideTx, id: Uuid) -> Result<()>;
 	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>>;
 	async fn working(&self, after: Uuid) -> Result<Vec<Uuid>>;
 	/// Stops Run-owned Journal kernels after their Run ends.
 	async fn journal(&self, _cursor: &mut Uuid) -> Result<()> {
 		Ok(())
 	}
-	async fn orphans(&self) -> Result<()>;
+	async fn orphans(&self, outside: &mut OutsideTx) -> Result<()>;
 	/// Releases Federation holds whose Retention Rules period has ended so that
 	/// the objects they kept become reclaimable. A later release is a no-op.
 	/// Deletes Preview tickets and viewing sessions whose lifetime ended. A
@@ -34,6 +56,4 @@ pub trait ReclamationScope: Send {
 	async fn working_tenant(&mut self, id: Uuid) -> Result<Option<String>>;
 	async fn erase(&mut self, tenant: &str, id: Uuid) -> Result<()>;
 	async fn update(&mut self, record: &mut Record) -> Result<()>;
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
-	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<()>;
 }

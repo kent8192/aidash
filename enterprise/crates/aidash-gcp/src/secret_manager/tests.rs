@@ -599,3 +599,73 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 		Err(Error::Unavailable(_))
 	));
 }
+
+/// An interrupted write continues with the secret it created, and a deletion
+/// leaves nothing behind that a late version could land on.
+#[tokio::test]
+async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
+	use axum::{
+		Json, Router,
+		body::Bytes,
+		http::{Method, StatusCode, Uri},
+	};
+	use std::collections::BTreeMap;
+	use std::sync::{Arc, Mutex};
+	let secrets = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+	let held = secrets.clone();
+	let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
+		let held = held.clone();
+		async move {
+			let answer = |status: StatusCode, value: Value| {
+				(status, [("Metadata-Flavor", "Google")], Json(value))
+			};
+			if uri.path() == "/token" {
+				let token = json!({"access_token":"metadata","expires_in":3600});
+				return answer(StatusCode::OK, token);
+			}
+			let mut held = held.lock().unwrap();
+			if let Some(name) = uri.query().and_then(|q| q.strip_prefix("secretId=")) {
+				if held.contains_key(name) {
+					return answer(StatusCode::CONFLICT, json!({}));
+				}
+				held.insert(name.into(), serde_json::from_slice(&body).unwrap());
+				return answer(StatusCode::OK, json!({}));
+			}
+			let name = uri.path().rsplit('/').next().unwrap().to_owned();
+			match (method, held.get(&name).cloned()) {
+				(Method::GET, Some(secret)) => answer(StatusCode::OK, secret),
+				(Method::DELETE, Some(_)) => {
+					held.remove(&name);
+					answer(StatusCode::OK, json!({}))
+				}
+				_ => answer(StatusCode::NOT_FOUND, json!({})),
+			}
+		}
+	});
+	let (url, _server) = serve(app).await;
+	let mut store = SecretManager::new("byok-project".into(), "dev".into()).unwrap();
+	store.api = format!("{url}/v1");
+	store.metadata = format!("{url}/token");
+	let id = Uuid::now_v7();
+	let resource = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	// An interrupted write continues with the secret it created.
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store.delete("alpha", &resource).await.unwrap();
+	assert!(secrets.lock().unwrap().is_empty());
+	let late = store
+		.add_client_version(
+			"alpha",
+			&resource,
+			ClientBinding {
+				configured_resource: None,
+				issuer: "https://auth.example.test".into(),
+				client_id: "client-id".into(),
+				redirect_uri: None,
+			},
+			&"late-client-secret".into(),
+		)
+		.await;
+	assert!(late.is_err(), "{late:?}");
+	store.delete("alpha", &resource).await.unwrap();
+}

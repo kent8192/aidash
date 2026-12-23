@@ -19,7 +19,12 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	response(service.list(actor, tenant).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/oauth-clients/{id}",
@@ -31,7 +36,12 @@ pub async fn get_record(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	response(service.get(actor, tenant, id).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get(outside, actor, tenant, id).await,
+		))
+		.await,
+	)
 }
 #[put(
 	"/api/tenants/{tenant}/oauth-clients",
@@ -44,7 +54,12 @@ pub async fn put_collection(
 	Path(tenant): Path<String>,
 	Json(input): Json<Write>,
 ) -> ViewResult<Response> {
-	response(service.put(actor, tenant, None, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.put(outside, actor, tenant, None, input).await,
+		))
+		.await,
+	)
 }
 #[put(
 	"/api/tenants/{tenant}/oauth-clients/{id}",
@@ -57,7 +72,12 @@ pub async fn put_record(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<Write>,
 ) -> ViewResult<Response> {
-	response(service.put(actor, tenant, Some(id), input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.put(outside, actor, tenant, Some(id), input).await,
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/oauth-clients/{id}",
@@ -69,7 +89,12 @@ pub async fn delete_record(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	response(service.delete(actor, tenant, id).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.delete(outside, actor, tenant, id).await,
+		))
+		.await,
+	)
 }
 #[get(
 	"/api/tenants/{tenant}/connection-scope-ceilings/{resource}",
@@ -81,7 +106,12 @@ pub async fn ceiling(
 	#[inject] actor: Actor,
 	Path((tenant, resource)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	response(service.ceiling(actor, tenant, resource).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.ceiling(outside, actor, tenant, resource).await,
+		))
+		.await,
+	)
 }
 #[put(
 	"/api/tenants/{tenant}/connection-scope-ceilings/{resource}",
@@ -94,7 +124,16 @@ pub async fn put_ceiling(
 	Path((tenant, resource)): Path<(String, String)>,
 	Json(input): Json<CeilingWrite>,
 ) -> ViewResult<Response> {
-	response(service.put_ceiling(actor, tenant, resource, input).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.put_ceiling(outside, actor, tenant, resource, input)
+					.await
+			},
+		))
+		.await,
+	)
 }
 #[delete(
 	"/api/tenants/{tenant}/connection-scope-ceilings/{resource}",
@@ -106,5 +145,14 @@ pub async fn delete_ceiling(
 	#[inject] actor: Actor,
 	Path((tenant, resource)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	response(service.delete_ceiling(actor, tenant, resource).await)
+	response(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.delete_ceiling(outside, actor, tenant, resource)
+					.await
+			},
+		))
+		.await,
+	)
 }
