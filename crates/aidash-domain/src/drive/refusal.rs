@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// A condition the Drive raises under fixed text. The site that raises it uses
-/// [`reason`](Self::reason), so the HTTP API keeps its words and a tool reads the same site
-/// back as this variant.
+/// A condition only a Drive tool call meets. The site that finds it raises the variant, so no
+/// code is ever read back from the words of an error. Sites the HTTP API shares stay plain
+/// errors and reach a tool as a quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveReason {
@@ -29,7 +29,6 @@ pub enum DriveReason {
 	FileSearchLimit,
 	SemanticSearchLimit,
 	GlobTooLong,
-	FilePath,
 	CursorInvalid,
 	CursorStale,
 	FileChanged,
@@ -37,8 +36,6 @@ pub enum DriveReason {
 	VersionPinned,
 	EmbeddingChanged,
 	ObjectIntegrity,
-	PublicationUnconfirmed,
-	UploadClaimed,
 	FileSizeRange,
 	CsvKeys,
 	SelectorPaths,
@@ -46,76 +43,7 @@ pub enum DriveReason {
 	NoTaskGeneration,
 	RunNotActive,
 	RuntimeUnavailable,
-}
-
-impl DriveReason {
-	const ALL: [Self; 27] = [
-		Self::Selector,
-		Self::PageWithoutImage,
-		Self::PageImageByteRange,
-		Self::ReadRange,
-		Self::NotUtf8,
-		Self::ModelInputImage,
-		Self::DigestChanged,
-		Self::FileSearchLimit,
-		Self::SemanticSearchLimit,
-		Self::GlobTooLong,
-		Self::FilePath,
-		Self::CursorInvalid,
-		Self::CursorStale,
-		Self::FileChanged,
-		Self::CopiedFileChanged,
-		Self::VersionPinned,
-		Self::EmbeddingChanged,
-		Self::ObjectIntegrity,
-		Self::PublicationUnconfirmed,
-		Self::UploadClaimed,
-		Self::FileSizeRange,
-		Self::CsvKeys,
-		Self::SelectorPaths,
-		Self::NoExecutionPod,
-		Self::NoTaskGeneration,
-		Self::RunNotActive,
-		Self::RuntimeUnavailable,
-	];
-
-	/// The text the raising site puts in its error.
-	pub fn reason(self) -> &'static str {
-		match self {
-			Self::Selector => "provide only the Drive file selector",
-			Self::PageWithoutImage => "page applies only to representation=page_image",
-			Self::PageImageByteRange => "a page image has no byte range",
-			Self::ReadRange => "invalid Drive read range",
-			Self::NotUtf8 => "Drive file is not readable as UTF-8 at that offset",
-			Self::ModelInputImage => "model_input requires an image and its exact digest",
-			Self::DigestChanged => "Drive file digest changed",
-			Self::FileSearchLimit => "invalid Drive file search limit or query",
-			Self::SemanticSearchLimit => "invalid Drive search query or limit",
-			Self::GlobTooLong => "Drive glob exceeds 1024 bytes",
-			Self::FilePath => "invalid Drive file path",
-			Self::CursorInvalid => "INVALID_CURSOR",
-			Self::CursorStale => "STALE_CURSOR",
-			Self::FileChanged => "FILE_CHANGED",
-			Self::CopiedFileChanged => "FILE_CHANGED: the Drive file changed while it was copied",
-			Self::VersionPinned => "Run already pinned a different Drive version",
-			Self::EmbeddingChanged => "Drive embedding changed during the query",
-			Self::ObjectIntegrity => "OBJECT_INTEGRITY",
-			Self::PublicationUnconfirmed => "DRIVE_PUBLICATION_UNCONFIRMED",
-			Self::UploadClaimed => "UPLOAD_CLAIMED",
-			Self::FileSizeRange => "Drive file size is out of range",
-			Self::CsvKeys => "csv_keys must name selected CSV files and nonempty columns",
-			Self::SelectorPaths => "Drive selector must name one or more paths",
-			Self::NoExecutionPod => "Drive publishing requires an Execution Pod",
-			Self::NoTaskGeneration => "Drive source has no Task generation",
-			Self::RunNotActive => "RUN_NOT_ACTIVE",
-			Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE: no Execution Pod",
-		}
-	}
-
-	/// The condition whose raising site used `reason`.
-	pub fn read(reason: &str) -> Option<Self> {
-		Self::ALL.into_iter().find(|known| known.reason() == reason)
-	}
+	DuplicateBasePath,
 }
 
 impl Explain for DriveReason {
@@ -178,11 +106,6 @@ impl Explain for DriveReason {
 				statement!("A Drive glob is at most 1024 bytes."),
 				FailsAgain,
 			),
-			Self::FilePath => (
-				agent_code!("drive_path_invalid"),
-				statement!("The path is not a valid Drive file path."),
-				FailsAgain,
-			),
 			Self::CursorInvalid => (
 				agent_code!("invalid_cursor"),
 				statement!("The cursor is not one a Drive search returned."),
@@ -220,16 +143,6 @@ impl Explain for DriveReason {
 				statement!("The stored bytes of the Drive file failed an integrity check."),
 				Unknown,
 			),
-			Self::PublicationUnconfirmed => (
-				agent_code!("drive_publication_unconfirmed"),
-				statement!("The publication of this Drive file is not confirmed yet."),
-				MaySucceed,
-			),
-			Self::UploadClaimed => (
-				agent_code!("upload_claimed"),
-				statement!("Another operation holds the bytes of this Drive file."),
-				MaySucceed,
-			),
 			Self::FileSizeRange => (
 				agent_code!("drive_file_size"),
 				statement!("A file is too large for a Drive."),
@@ -264,6 +177,11 @@ impl Explain for DriveReason {
 				agent_code!("runtime_unavailable"),
 				statement!("This Run has no Execution Pod."),
 				MaySucceed,
+			),
+			Self::DuplicateBasePath => (
+				agent_code!("drive_base_path_duplicate"),
+				statement!("base_version names the same Drive path more than once."),
+				FailsAgain,
 			),
 		};
 		Explanation::new(code, message, same_call)
@@ -303,6 +221,19 @@ pub enum DriveRefusal {
 	NotFound,
 	/// The Scratch Space the call reads or writes refused it.
 	ScratchAccess,
+	/// A regular expression or glob that does not compile.
+	PatternInvalid {
+		detail: String,
+	},
+	/// A Task may not complete without a file it declared.
+	ByproductMissing {
+		detail: String,
+	},
+	/// A Root Task may not complete while an exchanged file has no retained Drive copy.
+	ExchangeNotArchived {
+		job: Uuid,
+		detail: String,
+	},
 	Reason(DriveReason),
 	/// An argument refused for a reason that has no fixed text.
 	Invalid {
@@ -351,6 +282,35 @@ impl Explain for DriveRefusal {
 				FailsAgain,
 			),
 			Self::Reason(reason) => reason.explain(),
+			Self::PatternInvalid { detail } => quoting(
+				Explanation::new(
+					agent_code!("drive_pattern_invalid"),
+					statement!("The search pattern does not compile; the reason is quoted here."),
+					FailsAgain,
+				),
+				detail,
+			),
+			Self::ByproductMissing { detail } => quoting(
+				Explanation::new(
+					agent_code!("drive_byproduct_missing"),
+					statement!(
+						"A file the Task declares as a byproduct is not in the Node Drive. The Task and the file are quoted here."
+					),
+					SameCall::MaySucceed,
+				),
+				detail,
+			),
+			Self::ExchangeNotArchived { job, detail } => quoting(
+				Explanation::new(
+					agent_code!("drive_exchange_not_archived"),
+					statement!(
+						"The file exchange Drive archive {job} has no retained copy of an exchanged file. The path and the job state are quoted here.",
+						job = *job
+					),
+					SameCall::MaySucceed,
+				),
+				detail,
+			),
 			Self::Invalid { detail } => quoting(
 				Explanation::new(
 					agent_code!("drive_invalid_input"),
@@ -496,6 +456,12 @@ impl Explain for DataRefusal {
 	}
 }
 
+impl From<DriveRefusal> for Box<ReceiptRefusal> {
+	fn from(refusal: DriveRefusal) -> Self {
+		Self::new(ReceiptRefusal::Data(DataRefusal::Drive(refusal)))
+	}
+}
+
 impl DataRefusal {
 	/// The receipt status that says what is known about the call's effect.
 	fn status(&self) -> &'static str {
@@ -507,6 +473,9 @@ impl DataRefusal {
 				DriveRefusal::Access
 				| DriveRefusal::NotFound
 				| DriveRefusal::ScratchAccess
+				| DriveRefusal::PatternInvalid { .. }
+				| DriveRefusal::ByproductMissing { .. }
+				| DriveRefusal::ExchangeNotArchived { .. }
 				| DriveRefusal::Reason(_)
 				| DriveRefusal::Invalid { .. }
 				| DriveRefusal::Conflict { .. }

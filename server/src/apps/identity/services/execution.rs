@@ -2682,7 +2682,7 @@ impl WorkerAuthority {
 				.await
 			{
 				// This receiver takes no files. The answer still has to arrive.
-				Err(Error::Refused(_) | Error::Invalid(_)) => {}
+				Err(Error::Refused(_) | Error::ToolRefused(_) | Error::Invalid(_)) => {}
 				other => delivered = Some(other?),
 			}
 		}
@@ -2694,7 +2694,7 @@ impl WorkerAuthority {
 					.conduct(outside, f, run, "work_return", input, &key)
 					.await
 				{
-					Err(Error::Refused(_)) => return Ok(Returned::Refused),
+					Err(Error::Refused(_) | Error::ToolRefused(_)) => return Ok(Returned::Refused),
 					other => other?,
 				}
 			}

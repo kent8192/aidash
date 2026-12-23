@@ -4,7 +4,6 @@
 use super::repository::{self as db, Drive, Grant, Provenance, Publication};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{drive::Change, ports::blob_store::BlobReader};
-use aidash_domain::drive::refusal::DriveReason;
 use aidash_domain::drive::{self, BaseVersion, PublishBase};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -44,14 +43,14 @@ pub(super) async fn publish(
 		"drive_id": drive.id, "path": path, "base_version": spec.base_version, "index": spec.index
 	});
 	if let Some(previous) = file.claim {
-		let unconfirmed = || Error::Conflict(DriveReason::PublicationUnconfirmed.reason().into());
+		let unconfirmed = || Error::Conflict("DRIVE_PUBLICATION_UNCONFIRMED".into());
 		if previous != claim {
 			// Older claims did not bind the base or indexing choice. Do not
 			// infer either from a later manifest, or trust a partial match.
 			if previous == json!({"drive_id": drive.id, "path": path}) {
 				return Err(unconfirmed());
 			}
-			return Err(Error::Conflict(DriveReason::UploadClaimed.reason().into()));
+			return Err(Error::Conflict("UPLOAD_CLAIMED".into()));
 		}
 		return db::publication_receipt(access.tx.as_mut(), drive, &grant.tenant, spec.upload_id)
 			.await?
@@ -105,7 +104,7 @@ pub(crate) async fn open(
 		.file
 		.digest
 		.parse()
-		.map_err(|_| Error::Conflict(DriveReason::ObjectIntegrity.reason().into()))?;
+		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	store
 		.capabilities
 		.blob_store()

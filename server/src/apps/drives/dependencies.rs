@@ -130,7 +130,7 @@ pub(super) async fn version(
 		.to_owned();
 	if let Some(pin) = db::rows::<Pin>(access.tx.as_mut(), &query).await?.pop() {
 		if requested.is_some_and(|v| v != pin.version) {
-			return Err(Error::Conflict(DriveReason::VersionPinned.reason().into()));
+			return Err(super::tools::because(DriveReason::VersionPinned));
 		}
 		Ok((pin.version, true))
 	} else {

@@ -16,11 +16,11 @@ fn a_cursor_round_trips_for_the_same_query_only() {
 	assert_eq!(SearchCursor::decode(&encoded, "q").unwrap(), cursor());
 	assert!(matches!(
 		SearchCursor::decode(&encoded, "other"),
-		Err(Error::Conflict(_))
+		Err(Error::ToolRefused(_))
 	));
 	assert!(matches!(
 		SearchCursor::decode("%%%", "q"),
-		Err(Error::Invalid(_))
+		Err(Error::ToolRefused(_))
 	));
 }
 
@@ -129,7 +129,12 @@ async fn a_drive_image_is_encoded_as_it_is_read() {
 	"drive_access_refused"
 )]
 #[case::scratch(Error::ScratchAccessDenied("revoked"), "scratch_access_denied")]
-#[case::raised(Error::Conflict("STALE_CURSOR".into()), "stale_cursor")]
+#[case::raised(
+	because(aidash_domain::drive::refusal::DriveReason::CursorStale),
+	"stale_cursor"
+)]
+// Words are quoted, never read back into a code.
+#[case::words(Error::Conflict("STALE_CURSOR".into()), "drive_conflict")]
 #[case::pattern(Error::Invalid("regex parse error".into()), "drive_invalid_input")]
 #[case::state(Error::Conflict("Drive version exhausted".into()), "drive_conflict")]
 fn a_drive_error_is_a_typed_receipt(#[case] error: Error, #[case] code: &str) {

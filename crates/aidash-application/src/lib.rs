@@ -81,6 +81,7 @@ impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::ForbiddenBecause(reason) => Self::ForbiddenBecause(reason),
+			aidash_domain::Error::ToolRefused(refusal) => Self::ToolRefused(refusal),
 			error => Self::Domain(error),
 		}
 	}
@@ -148,6 +149,10 @@ pub enum Error {
 	/// The Conductor thinks again with the denial as Goal feedback.
 	#[error(transparent)]
 	ConductorWaitDenied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// See [`aidash_domain::Error::ToolRefused`]. Nothing ran, so the harness answers the call
+	/// with a `rejected` result.
+	#[error("{}", .0.message())]
+	ToolRefused(Box<aidash_domain::tool::ReceiptRefusal>),
 	/// The build's admission gate refused new work; the code is shown to the caller.
 	#[error("{0}")]
 	Refused(String),
@@ -371,7 +376,11 @@ impl Error {
 		self.is_forbidden()
 			|| matches!(
 				self,
-				Self::Conflict(_) | Self::Invalid(_) | Self::NotFound(_) | Self::Unauthorized
+				Self::Conflict(_)
+					| Self::Invalid(_)
+					| Self::NotFound(_)
+					| Self::ToolRefused(_)
+					| Self::Unauthorized
 			)
 	}
 	pub fn forbidden_reason(&self) -> Option<aidash_domain::ForbiddenReason> {

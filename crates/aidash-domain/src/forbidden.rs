@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// The internal reason carried by `Error::ForbiddenBecause`.
 ///
 /// HTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An
-/// Agent reads why a resource it can see was refused (ADR 0255); for one it cannot see, the words
+/// Agent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words
 /// are those of a resource that does not exist. A refusal whose reason is not known stays
 /// `Error::Forbidden`, so there is no variant for an unspecified one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

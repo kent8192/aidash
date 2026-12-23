@@ -901,6 +901,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::RunHidden(_)
 		| NativeError::RemoteExecutionRefused(_)
 		| NativeError::Refused(_)
+		| NativeError::ToolRefused(_)
 		// The harness turns a denied wait into Goal Feedback; one that escapes
 		// it is a refusal the same step cannot overturn by retrying.
 		| NativeError::ConductorWaitDenied(_)

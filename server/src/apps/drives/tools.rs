@@ -41,21 +41,35 @@ fn hidden(error: &Error) -> bool {
 /// The Drive refusal `error` stands for, or `None` for a failure that is not the call's to
 /// answer, such as a database that does not respond.
 pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
-	let raised = |reason: &str| DriveReason::read(reason).map(DriveRefusal::Reason);
 	Some(match error {
+		Error::ToolRefused(refusal) => match refusal.as_ref() {
+			ReceiptRefusal::Data(DataRefusal::Drive(refusal)) => refusal.clone(),
+			_ => return None,
+		},
 		// What is hidden from the caller reads as what is not there.
 		Error::Forbidden | Error::ForbiddenBecause(_) if hidden(error) => DriveRefusal::NotFound,
 		Error::Forbidden | Error::ForbiddenBecause(_) => DriveRefusal::Access,
-		Error::Invalid(reason) => raised(reason).unwrap_or_else(|| DriveRefusal::Invalid {
+		// Raised below the tool or shared with the HTTP API: the words are quoted, not read.
+		Error::Invalid(reason) => DriveRefusal::Invalid {
 			detail: reason.clone(),
-		}),
-		Error::Conflict(reason) => raised(reason).unwrap_or_else(|| DriveRefusal::Conflict {
+		},
+		Error::Conflict(reason) => DriveRefusal::Conflict {
 			detail: reason.clone(),
-		}),
+		},
 		Error::NotFound(_) => DriveRefusal::NotFound,
 		Error::ScratchAccessDenied(_) => DriveRefusal::ScratchAccess,
 		_ => return None,
 	})
+}
+
+/// The error of a Drive call refused before it had any effect.
+pub(super) fn raise(refusal: DriveRefusal) -> Error {
+	Error::ToolRefused(refusal.into())
+}
+
+/// [`raise`] for a condition with fixed words.
+pub(super) fn because(reason: DriveReason) -> Error {
+	raise(DriveRefusal::Reason(reason))
 }
 
 /// The receipt of a Drive call refused with `error`, when `error` is a refusal.
@@ -183,7 +197,7 @@ impl Read {
 	pub(crate) fn ready(self) -> Result<Value> {
 		match self {
 			Self::Ready(value) => Ok(value),
-			Self::Draw { .. } => Err(Error::Conflict(DriveReason::FileChanged.reason().into())),
+			Self::Draw { .. } => Err(because(DriveReason::FileChanged)),
 		}
 	}
 }
@@ -202,7 +216,7 @@ pub(crate) async fn read(
 			&& input.attachment_id.is_none()
 			&& input.scope.is_none()
 	}) else {
-		return Err(Error::Invalid(DriveReason::Selector.reason().into()));
+		return Err(because(DriveReason::Selector));
 	};
 	let prefix = input.snapshot_prefix.unwrap_or(false);
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
@@ -235,7 +249,7 @@ pub(crate) async fn read(
 	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
 		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
 		if drawn.is_some() {
-			return Err(Error::Conflict(DriveReason::FileChanged.reason().into()));
+			return Err(because(DriveReason::FileChanged));
 		}
 		return Ok(Read::Ready(
 			json!({"status":"absent","path":path,"version":version}),
@@ -245,7 +259,7 @@ pub(crate) async fn read(
 	// source grant. Keep the original entry as well as the page digest.
 	let drawn = match drawn {
 		Some((expected, _)) if expected != entry.id => {
-			return Err(Error::Conflict(DriveReason::FileChanged.reason().into()));
+			return Err(because(DriveReason::FileChanged));
 		}
 		Some((_, page)) => Some(page),
 		None => None,
@@ -265,22 +279,18 @@ pub(crate) async fn read(
 		.as_ref()
 		.is_some_and(|expected| expected != &entry.file.digest)
 	{
-		return Err(Error::Conflict(DriveReason::DigestChanged.reason().into()));
+		return Err(because(DriveReason::DigestChanged));
 	}
 	db::record_reads(access, run, [entry.id]).await?;
 	if (input.page.is_some() || input.visual.is_some())
 		&& input.representation != Some(Representation::PageImage)
 	{
-		return Err(Error::Invalid(
-			DriveReason::PageWithoutImage.reason().into(),
-		));
+		return Err(because(DriveReason::PageWithoutImage));
 	}
 	match input.representation.unwrap_or(Representation::Text) {
 		Representation::PageImage => {
 			if input.offset.is_some() || input.max_bytes.is_some() {
-				return Err(Error::Invalid(
-					DriveReason::PageImageByteRange.reason().into(),
-				));
+				return Err(because(DriveReason::PageImageByteRange));
 			}
 			let model = run
 				.context
@@ -301,7 +311,7 @@ pub(crate) async fn read(
 			let size = entry.file.size as u64;
 			let limit = input.max_bytes.unwrap_or(64 * 1024);
 			if offset > size || !(1..=1024 * 1024).contains(&limit) {
-				return Err(Error::Invalid(DriveReason::ReadRange.reason().into()));
+				return Err(because(DriveReason::ReadRange));
 			}
 			let (start, text) = if offset == size {
 				(offset, String::new())
@@ -332,7 +342,7 @@ pub(crate) async fn read(
 			if input.expected_digest.as_deref() != Some(entry.file.digest.as_str())
 				|| !entry.file.media_type.starts_with("image/")
 			{
-				return Err(Error::Invalid(DriveReason::ModelInputImage.reason().into()));
+				return Err(because(DriveReason::ModelInputImage));
 			}
 			Ok(Read::Ready(
 				json!({"status": "completed", "metadata": entry.file, "selection": {
@@ -383,7 +393,7 @@ fn drive_text_range(
 	eof: bool,
 ) -> Result<(usize, &str)> {
 	fn invalid() -> Error {
-		Error::Invalid(DriveReason::NotUtf8.reason().into())
+		because(DriveReason::NotUtf8)
 	}
 	let mut start = requested;
 	while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -554,13 +564,13 @@ impl SearchCursor {
 	}
 	pub(super) fn decode(encoded: &str, query: &str) -> Result<Self> {
 		use base64::Engine as _;
-		let invalid = || Error::Invalid(DriveReason::CursorInvalid.reason().into());
+		let invalid = || because(DriveReason::CursorInvalid);
 		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
 			.decode(encoded)
 			.map_err(|_| invalid())?;
 		let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
 		if cursor.query != query {
-			return Err(Error::Conflict(DriveReason::CursorStale.reason().into()));
+			return Err(because(DriveReason::CursorStale));
 		}
 		Ok(cursor)
 	}
@@ -575,11 +585,15 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 	let input: ToolFileSearch = serde_json::from_value(input)?;
 	let limit = input.limit.unwrap_or(50);
 	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
-		return Err(Error::Invalid(DriveReason::FileSearchLimit.reason().into()));
+		return Err(because(DriveReason::FileSearchLimit));
 	}
 	let matcher = match input.mode {
 		SearchMode::Regex => Some(
-			regex::Regex::new(&input.query).map_err(|error| Error::Invalid(error.to_string()))?,
+			regex::Regex::new(&input.query).map_err(|error| {
+				raise(DriveRefusal::PatternInvalid {
+					detail: error.to_string(),
+				})
+			})?,
 		),
 		_ => None,
 	};
@@ -904,7 +918,7 @@ pub(super) async fn encode_image(
 
 fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 	if pattern.len() > 1024 {
-		return Err(Error::Invalid(DriveReason::GlobTooLong.reason().into()));
+		return Err(because(DriveReason::GlobTooLong));
 	}
 	let mut regex = String::from("^");
 	let mut chars = pattern.chars().peekable();
@@ -917,7 +931,11 @@ fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 		}
 	}
 	regex.push('$');
-	regex::Regex::new(&regex).map_err(|error| Error::Invalid(error.to_string()))
+	regex::Regex::new(&regex).map_err(|error| {
+		raise(DriveRefusal::PatternInvalid {
+			detail: error.to_string(),
+		})
+	})
 }
 
 #[cfg(test)]

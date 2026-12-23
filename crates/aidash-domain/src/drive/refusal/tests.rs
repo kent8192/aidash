@@ -11,14 +11,6 @@ fn read(refusal: DataRefusal) -> Value {
 }
 
 #[rstest]
-fn every_reason_reads_back_from_its_own_words() {
-	for reason in DriveReason::ALL {
-		assert_eq!(DriveReason::read(reason.reason()), Some(reason));
-	}
-	assert_eq!(DriveReason::read("Drive embedding changed; retry"), None);
-}
-
-#[rstest]
 #[case(
 	DriveReason::Selector,
 	"drive_selector_invalid",
@@ -70,11 +62,6 @@ fn every_reason_reads_back_from_its_own_words() {
 	"A Drive glob is at most 1024 bytes."
 )]
 #[case(
-	DriveReason::FilePath,
-	"drive_path_invalid",
-	"The path is not a valid Drive file path."
-)]
-#[case(
 	DriveReason::CursorInvalid,
 	"invalid_cursor",
 	"The cursor is not one a Drive search returned."
@@ -110,16 +97,6 @@ fn every_reason_reads_back_from_its_own_words() {
 	"The stored bytes of the Drive file failed an integrity check."
 )]
 #[case(
-	DriveReason::PublicationUnconfirmed,
-	"drive_publication_unconfirmed",
-	"The publication of this Drive file is not confirmed yet."
-)]
-#[case(
-	DriveReason::UploadClaimed,
-	"upload_claimed",
-	"Another operation holds the bytes of this Drive file."
-)]
-#[case(
 	DriveReason::FileSizeRange,
 	"drive_file_size",
 	"A file is too large for a Drive."
@@ -150,6 +127,11 @@ fn every_reason_reads_back_from_its_own_words() {
 	"runtime_unavailable",
 	"This Run has no Execution Pod."
 )]
+#[case(
+	DriveReason::DuplicateBasePath,
+	"drive_base_path_duplicate",
+	"base_version names the same Drive path more than once."
+)]
 fn a_drive_condition_has_its_own_code_and_words(
 	#[case] reason: DriveReason,
 	#[case] code: &str,
@@ -169,6 +151,12 @@ fn a_drive_condition_has_its_own_code_and_words(
 #[case::invalid(DriveRefusal::Invalid { detail: "d".into() }, "drive_invalid_input")]
 #[case::conflict(DriveRefusal::Conflict { detail: "d".into() }, "drive_conflict")]
 #[case::disclose(DriveRefusal::CopyWouldDisclose, "copy_would_disclose")]
+#[case::pattern(DriveRefusal::PatternInvalid { detail: "d".into() }, "drive_pattern_invalid")]
+#[case::byproduct(DriveRefusal::ByproductMissing { detail: "d".into() }, "drive_byproduct_missing")]
+#[case::archive(
+	DriveRefusal::ExchangeNotArchived { job: Uuid::nil(), detail: "d".into() },
+	"drive_exchange_not_archived"
+)]
 fn a_drive_refusal_before_any_effect_is_rejected(
 	#[case] refusal: DriveRefusal,
 	#[case] code: &str,
@@ -176,6 +164,17 @@ fn a_drive_refusal_before_any_effect_is_rejected(
 	let result = read(DataRefusal::Drive(refusal));
 	assert_eq!(result["status"], "rejected", "{result}");
 	assert_eq!(result["error"]["code"], code, "{result}");
+}
+
+#[rstest]
+fn a_drive_refusal_raised_as_an_error_reads_the_same_as_its_receipt() {
+	let refusal: Box<ReceiptRefusal> = DriveRefusal::Access.into();
+	let error = crate::Error::ToolRefused(refusal.clone());
+	assert_eq!(error.to_string(), refusal.message());
+	assert_eq!(
+		serde_json::to_value(AgentResult::rejected(&*refusal)).unwrap(),
+		read(DataRefusal::Drive(DriveRefusal::Access))
+	);
 }
 
 #[rstest]

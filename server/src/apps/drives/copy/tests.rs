@@ -79,7 +79,9 @@ impl CopyPhases for Script {
 		self.ran.push("complete");
 		self.completion
 			.clone()
-			.ok_or_else(|| Error::Conflict("RUN_NOT_ACTIVE".into()))
+			.ok_or_else(|| {
+				super::super::tools::because(aidash_domain::drive::refusal::DriveReason::RunNotActive)
+			})
 	}
 	fn destination(&self, _: &()) -> String {
 		"shared/drive/a.txt".into()
@@ -143,7 +145,7 @@ async fn a_copy_refused_on_its_second_admission_is_emptied() {
 
 #[rstest]
 #[case::run_stopped(false, "run_not_active")]
-#[case::write_failed(true, "object_integrity")]
+#[case::write_failed(true, "drive_conflict")]
 #[tokio::test]
 async fn a_copy_that_fails_after_its_bytes_began_is_emptied(
 	#[case] stream_fails: bool,

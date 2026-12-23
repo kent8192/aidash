@@ -234,7 +234,7 @@ impl CopyPhases for Phases<'_> {
 		reader: aidash_application::ports::blob_store::BlobReader,
 	) -> Result<u64> {
 		let size = u64::try_from(admitted.entry.file.size)
-			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+			.map_err(|_| super::tools::because(DriveReason::ObjectIntegrity))?;
 		files::write_stream(
 			outside,
 			&admitted.pod,
@@ -333,7 +333,7 @@ async fn admit(
 
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
-		return Err(Error::Conflict(DriveReason::RunNotActive.reason().into()));
+		return Err(super::tools::because(DriveReason::RunNotActive));
 	}
 	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 	let node = store.deployment.parse_tool_node(&input.drive.node)?;
@@ -350,14 +350,14 @@ async fn admit(
 				json!({"status":"absent","path":path,"version":version}),
 			));
 		}
-		return Err(Error::NotFound("Drive file not found".into()));
+		return Err(super::tools::raise(DriveRefusal::NotFound));
 	};
 	// A copy can be the Task's first Pod use, so it places the Task Pod, with
 	// no transaction open: the first pass hands the placement to the lease's
 	// owner and the next checks what it placed.
 	let pod = pods::context_under_lease(store, access, &metadata, placed, pods::space_refused)
 		.await?
-		.ok_or_else(|| Error::Conflict(DriveReason::RuntimeUnavailable.reason().into()))?;
+		.ok_or_else(|| super::tools::because(DriveReason::RuntimeUnavailable))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
@@ -447,9 +447,7 @@ async fn complete(
 		Admission::Answer(value) => return Ok(value),
 	};
 	if now.entry.id != copied.entry.id || now.digest != copied.digest {
-		return Err(Error::Conflict(
-			DriveReason::CopiedFileChanged.reason().into(),
-		));
+		return Err(super::tools::because(DriveReason::CopiedFileChanged));
 	}
 	let value = json!({
 		"status": "completed",
