@@ -2741,9 +2741,7 @@ impl Access {
 		if disposed
 			&& let Some(starts) = starts
 			&& let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
-				Box::pin(async move {
-					starts.after_commit(outside).await;
-				})
+				starts.after_commit(outside)
 			})
 			.await
 		{
