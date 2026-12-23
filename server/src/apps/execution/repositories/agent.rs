@@ -1514,11 +1514,12 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_message_media(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		self.guard
-			.human_message_media(&self.federation.store, messages, model)
+			.human_message_media(outside, &self.federation.store, messages, model)
 			.await
 			.map_err(Into::into)
 	}

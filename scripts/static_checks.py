@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes|held-blob-io] [--root DIR]
 """
 
 import argparse
@@ -2552,7 +2552,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/services/worker.rs", "run"): 1,
     ("server/src/apps/knowledge/services/worker.rs", "sweep"): 1,
     ("server/src/apps/registry/services/knowledge.rs", "create"): 1,
-    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 1,
+    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 2,
     ("server/src/apps/registry/workbench/services/test.rs", "start"): 2,
     ("server/src/apps/workspaces/services/management.rs", "task_call_acknowledge"): 1,
     ("server/src/apps/workspaces/services/reopening.rs", "judge"): 2,
@@ -2590,6 +2590,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("enterprise/server/src/billing/service.rs", "consent"): 1,
     ("enterprise/server/src/billing/service.rs", "reconcile_tier_changes"): 1,
     ("server/src/apps/drives/index.rs", "rebuild_pending"): 1,
+    ("server/src/apps/collections/drive_content.rs", "drive_content"): 1,
     ("server/src/apps/drives/views.rs", "browse_inner"): 1,
     ("server/src/apps/drives/views.rs", "download"): 1,
     ("server/src/apps/drives/views.rs", "mutation"): 1,
@@ -3137,6 +3138,138 @@ def check_outside_tx_roots(
                         f"scripts/static_checks.py: stale {table_name} entry {key!r}: "
                         f"expected {count}, observed {actual} (ADR 0234)"
                     )
+    return errors
+
+
+# Object content I/O of the server that does not go through a read or write proving that no
+# transaction is open (`StoredBlob`, `AttachmentBytes`, `FencedBlobs` with an
+# `OutsideTx`). The lists only shrink: a new site belongs outside its
+# transaction, and a site that is gone must leave its list.
+HELD_BLOB_IO_ROOTS = ("server/src", "enterprise")
+HELD_BLOB_IO_CALL = re.compile(
+    r"\bblob_io_beside_siblings\s*(?:::\s*<[^;{}()]*>\s*)?\("
+    r"|\.\s*(?:put_held|store_verified_held|begin_object|begin_object_converting)\s*\("
+    r"|\b(?:blobs|blob_store)\s*\(\s*\)(?:\s*\.\s*await)?\s*\??\s*\.\s*"
+    r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+    r"|\bcapabilities\s*\.\s*(?:read|read_range|read_chunk)\s*\("
+    r"|\bspace_base\s*::\s*read_manifest\s*\("
+)
+# A name bound to the store, whatever it is called: `let x = ….blob_store()…`
+# or a parameter or field `x: &dyn BlobStore`.
+HELD_BLOB_IO_BINDING = re.compile(
+    r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*[^;{}]*?\bblob_store\s*\(\s*\)"
+    r"|\b(\w+)\s*:\s*(?:&\s*(?:'\w+\s+)?)?(?:(?:std::sync::)?Arc\s*<\s*)?dyn\s+(?:\w+\s*::\s*)*BlobStore\b"
+)
+HELD_BLOB_IO_SITES = {
+    "asserts that no transaction is open; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/drives/jobs/reconcile.rs", "resolve", "get"): 1,
+        ("server/src/apps/federation/remote/services/home_files.rs", "deliver_completion_attachments", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "hash", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues/pilot/reader.rs", "manifest", "read_manifest"): 1,
+        ("server/src/apps/execution/repositories/task_pods/fold.rs", "load_base_with", "read_manifest"): 1,
+        ("server/src/apps/execution/repositories/task_pods/fold.rs", "blob_with", "get"): 1,
+        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "stream_verified_blob", "get"): 1,
+        ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "spool_reserved_blob", "get"): 1,
+    },
+    "after its last transaction, on the owner's OutsideTx; typed with the BlobStore seal (#2101, #1903)": {
+        ("server/src/apps/identity/services/tenant_purge.rs", "release_objects", "delete_tenant"): 1,
+    },
+    "on a task of its own beside a transaction (ADR 0255)": {
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "abandon_isolated", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "inspect_copy", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/task_pods/outbox.rs", "stage_snapshot", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/identity/services/node_purge/objects.rs", "erase", "blob_io_beside_siblings"): 1,
+    },
+    "under the step lease until AuthoritySlot::active is gone (#2015 8f-2)": {
+        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "resolve_manifest_path", "get"): 1,
+        ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "load_space_manifest", "read_manifest"): 1,
+        ("server/src/apps/execution/capabilities/services/skills.rs", "under_step_lease", "read"): 1,
+        ("server/src/apps/execution/repositories/approvals.rs", "read", "read"): 1,
+        ("server/src/apps/execution/repositories/capability_projection.rs", "read", "read"): 1,
+        ("server/src/apps/execution/repositories/operations/reconciliation.rs", "read_chunk", "read_chunk"): 1,
+        ("server/src/apps/execution/repositories/goal_evidence.rs", "shell_observation", "read_range"): 2,
+    },
+    "between the writes of one transaction (#2015 8f-3)": {
+        ("server/src/apps/execution/repositories/capability_objects.rs", "begin_object", "begin_object_converting"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "put", "begin_object"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "seal_in", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "store_verified_held", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/execution/repositories/capability_objects/transfer.rs", "put_held", "store_verified_held"): 1,
+        ("server/src/apps/execution/repositories/transfer.rs", "put_staging", "begin_object_converting"): 1,
+        ("server/src/apps/execution/repositories/transfer.rs", "read_file", "read"): 1,
+        ("server/src/apps/execution/repositories/skills.rs", "read_skill_file", "read"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "begin_object_converting"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "post_message", "read"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "begin_object_converting"): 1,
+        ("server/src/apps/identity/services/remote/execution/deliveries.rs", "stage_completion", "read"): 1,
+        ("server/src/apps/uploads/service.rs", "transfer", "put_held"): 1,
+        ("server/src/apps/uploads/service.rs", "receive_attachment", "blob_io_beside_siblings"): 1,
+        ("server/src/apps/workspaces/services/attachments.rs", "read_upload", "get"): 1,
+    },
+    "the untyped reads the entries above go through (#2015 8f-2)": {
+        ("server/src/apps/execution/repositories/capability_objects.rs", "open_object", "get"): 1,
+        ("server/src/apps/execution/repositories/capability_objects.rs", "read_range", "get"): 1,
+    },
+}
+
+
+def _held_blob_io_calls(clean):
+    """Every HELD_BLOB_IO_CALL and every untyped call on a name bound to the store."""
+    found = {match.start(): match.group(0) for match in HELD_BLOB_IO_CALL.finditer(clean)}
+    names = {a or b for a, b in HELD_BLOB_IO_BINDING.findall(clean)}
+    if names:
+        bound = re.compile(
+            rf"\b(?:{'|'.join(sorted(names))})\s*(?:\.\s*as_ref\s*\(\s*\)\s*)?\.\s*"
+            r"(?:get|exists|put_if_absent|put_stream|delete|delete_tenant)\s*\("
+        )
+        found.update((match.start(), match.group(0)) for match in bound.finditer(clean))
+    return sorted(found.items())
+
+
+def _held_blob_io_name(call):
+    """The method or function a HELD_BLOB_IO_CALL match calls."""
+    return re.search(r"(\w+)\s*(?:::\s*<.*>\s*)?\($", call, re.S).group(1)
+
+
+def check_held_blob_io(root, *, sites=None, check_stale=None):
+    """Keep object content I/O outside database transactions (ADR 0234, ADR 0255)."""
+    if sites is None:
+        sites = HELD_BLOB_IO_SITES
+    if check_stale is None:
+        check_stale = (root / OUTSIDE_TX_ROOT_DEF).is_file()
+    expected = {
+        key: (count, reason) for reason, group in sites.items() for key, count in group.items()
+    }
+    seen = {}
+    for rel, path in rust_files_under(root, *HELD_BLOB_IO_ROOTS):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if HELD_BLOB_IO_CALL.search(raw) is None and HELD_BLOB_IO_BINDING.search(raw) is None:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        calls = _held_blob_io_calls(clean)
+        spans = _function_spans(clean) if calls else []
+        for start, call in calls:
+            key = (rel, _enclosing_fn(spans, start), _held_blob_io_name(call))
+            seen.setdefault(key, []).append(clean.count("\n", 0, start) + 1)
+    errors = []
+    for key, lines in sorted(seen.items(), key=str):
+        count = expected.get(key, (0, None))[0]
+        for line in lines[count:]:
+            errors.append(
+                f"{key[0]}:{line}: `{key[2]}` moves object bytes without proving that no "
+                "transaction is open; end the transaction first and use StoredBlob, "
+                "AttachmentBytes or FencedBlobs with an OutsideTx (ADR 0234)"
+            )
+    if check_stale:
+        for key, (count, reason) in sorted(expected.items(), key=str):
+            actual = len(seen.get(key, ()))
+            if actual < count:
+                errors.append(
+                    f"scripts/static_checks.py: stale HELD_BLOB_IO_SITES[{reason!r}] entry {key!r}: "
+                    f"expected {count}, observed {actual}; lower it"
+                )
     return errors
 
 
@@ -5449,7 +5582,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2904
+FORBIDDEN_BASELINE = 2893
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -6553,6 +6686,7 @@ CHECKS = {
     "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "held-blob-io": check_held_blob_io,
     "outside-deadlines": check_outside_deadlines,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,

@@ -200,6 +200,7 @@ pub(crate) mod capability_areas;
 pub(crate) mod sessions;
 
 pub(crate) mod files;
+pub(crate) mod stored_files;
 
 pub(crate) mod capacity_limits;
 pub(crate) mod goal_evidence;

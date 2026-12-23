@@ -1067,6 +1067,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn human_message_media(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_messages: &[(i64, Uuid)],
 		_model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {

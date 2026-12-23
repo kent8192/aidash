@@ -1091,8 +1091,16 @@ async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut mo
 	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
 }
 
+/// How the metadata path finds an attachment's bytes.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+	/// In the row, which gives their first bytes.
+	Inline,
+	/// In the blob store, which is read once the batch is resolved.
+	Stored,
+}
 /// The same attachments through the metadata path, which reads no content.
-struct Metas(Scope);
+struct Metas(Scope, Held);
 #[async_trait]
 impl MediaAttachments for Metas {
 	async fn attachments(&mut self, _: Uuid, _: Uuid) -> Result<Vec<MediaAttachment>> {
@@ -1104,6 +1112,7 @@ impl MediaAttachments for Metas {
 		message: Uuid,
 	) -> Result<Option<Vec<crate::ports::execution::media::MediaAttachmentMeta>>> {
 		let rows = self.0.attachments(thread, message).await?;
+		let held = self.1;
 		Ok(Some(
 			rows.into_iter()
 				.map(|file| crate::ports::execution::media::MediaAttachmentMeta {
@@ -1112,7 +1121,8 @@ impl MediaAttachments for Metas {
 					media_type: file.media_type,
 					sha256: file.sha256,
 					size_bytes: file.size_bytes,
-					header: file.content.into_iter().take(12).collect(),
+					header: (held == Held::Inline)
+						.then(|| file.content.into_iter().take(12).collect()),
 					source: aidash_domain::media::MediaSource::LegacyInlineAttachment {
 						attachment_id: file.id,
 						message_id: message,
@@ -1152,7 +1162,7 @@ async fn what_the_model_is_not_shown_is_referenced_after_the_media(
 	mut model: ModelConfig,
 	#[case] reads: Reads,
 	#[case] shown: &[&str],
-	#[values(false, true)] handles: bool,
+	#[values(None, Some(Held::Inline), Some(Held::Stored))] handles: Option<Held>,
 ) {
 	match reads {
 		Reads::Text => {
@@ -1180,8 +1190,8 @@ async fn what_the_model_is_not_shown_is_referenced_after_the_media(
 		vec![document("late.bin", "application/octet-stream")],
 	);
 	let messages = [(7, id(1)), (9, id(2))];
-	let output = if handles {
-		load(&mut Metas(scope), id(10), &messages, &model).await
+	let output = if let Some(held) = handles {
+		load(&mut Metas(scope, held), id(10), &messages, &model).await
 	} else {
 		load(&mut scope, id(10), &messages, &model).await
 	}
@@ -1189,6 +1199,19 @@ async fn what_the_model_is_not_shown_is_referenced_after_the_media(
 	assert_eq!(output.through_seq, Some(9));
 	assert!(!output.has_more);
 	assert_eq!(output.references.len(), shown.len());
+	// Stored media the model is not shown still has its first bytes checked;
+	// a file that is no media has no signature to check.
+	let withheld: Vec<_> = output
+		.withheld
+		.iter()
+		.map(|handle| handle.media_type.as_str())
+		.collect();
+	let unchecked: Vec<_> = [("saved.png", "image/png"), ("saved.mp3", "audio/mpeg")]
+		.into_iter()
+		.filter(|(name, _)| handles == Some(Held::Stored) && !shown.contains(name))
+		.map(|(_, media_type)| media_type)
+		.collect();
+	assert_eq!(withheld, unchecked);
 	let (media, notices) = output.parts.split_at(shown.len() * 2);
 	for ((pair, (_, reference)), name) in media.chunks(2).zip(&output.references).zip(shown) {
 		assert_eq!(reference.name, *name);

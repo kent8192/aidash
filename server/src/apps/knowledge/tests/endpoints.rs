@@ -908,7 +908,7 @@ async fn memory_reconciliation_audit_undo_and_counter_evidence_over_http(
 	);
 	let other_token =
 		crate::endpoint::subject_credential(&app.runtime.store, tenant, "other").await;
-	let other = crate::endpoint::api_client_from_url(&app.server.url);
+	let other = reinhardt::test::fixtures::api_client_from_url(&app.server.url);
 	other
 		.set_header("Authorization", &format!("Bearer {other_token}"))
 		.await

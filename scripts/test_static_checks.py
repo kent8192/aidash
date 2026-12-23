@@ -2699,6 +2699,74 @@ class OutsideTxRootsTests(unittest.TestCase):
         self.assertTrue(any("stale OUTSIDE_TX_WITH_ROOT_SITES" in e for e in errors), errors)
 
 
+class HeldBlobIoTests(unittest.TestCase):
+    SITE = "server/src/apps/files.rs"
+
+    def errors(self, source, **options):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(self.SITE, source)
+        return static_checks.check_held_blob_io(tree.root, **{"sites": {}, **options})
+
+    def test_untyped_and_held_calls_fail(self):
+        for call in (
+            "draft.blobs().get(tenant, digest, None)",
+            "store.capabilities.blob_store().await?.get(tenant, digest, None)",
+            "blob_store()\n        .await?\n        .exists(tenant, digest)",
+            "store.capabilities.read_chunk(access, &file, 0)",
+            "blob_io_beside_siblings(move |outside| work(outside))",
+            "blob_io_beside_siblings::<Vec<u8>>(work)",
+            "runtime.put_held(transfer, input)",
+            "aidash_application::scratch::space_base::read_manifest(blobs, tenant, digest, 1)",
+        ):
+            with self.subTest(call=call):
+                errors = self.errors(f"async fn f() {{\n    {call}.await;\n}}\n")
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith(f"{self.SITE}:2:"), errors)
+
+    def test_untyped_calls_on_any_name_bound_to_the_store_fail(self):
+        for bound in (
+            "fn f(store: &dyn BlobStore) {\n",
+            "fn f(store: Arc<dyn aidash_application::ports::blob_store::BlobStore>) {\n",
+            "struct Copy<'a> { store: &'a dyn BlobStore }\nfn f() {\n",
+            "fn f() {\n    let store = runtime\n        .capabilities\n        .blob_store()\n        .await?;\n",
+        ):
+            for call in ("get(t, d, None)", "delete_tenant(t)", "put_if_absent(t, d, 1, input)"):
+                with self.subTest(bound=bound, call=call):
+                    errors = self.errors(f"async {bound}    store\n        .{call}.await;\n}}\n")
+                    self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(self.errors("fn f(store: &Store) { store.get(1); }\n"), [])
+
+    def test_typed_reads_other_receivers_comments_and_tests_pass(self):
+        self.assertEqual(
+            self.errors(
+                "async fn f(blobs: &dyn BlobStore) {\n"
+                "    // blobs.get(tenant, digest, None)\n"
+                '    let text = "blobs.get(1)";\n'
+                "    StoredBlob::new(tenant, digest, size).read(store, outside, 0..1).await;\n"
+                "    blobs.read_generation(outside, tenant, digest, generation, None, &mut out).await;\n"
+                "    map.get(key);\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    async fn g() { blobs.get(tenant, digest, None).await; }\n"
+                "}\n"
+            ),
+            [],
+        )
+
+    def test_a_listed_site_covers_its_count_only(self):
+        sites = {"step lease": {(self.SITE, "f", "get"): 1}}
+        one = "    draft.blobs().get(tenant, digest, None).await;\n"
+        self.assertEqual(self.errors(f"async fn f() {{\n{one}}}\n", sites=sites), [])
+        errors = self.errors(f"async fn f() {{\n{one}{one}}}\n", sites=sites)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertTrue(errors[0].startswith(f"{self.SITE}:3:"), errors)
+        errors = self.errors(f"async fn g() {{\n{one}}}\n", sites=sites, check_stale=True)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("stale HELD_BLOB_IO_SITES['step lease']", errors[1])
+
+
 class TaskIsolationTests(unittest.TestCase):
     def test_rejects_mux_spawn_root_and_tx_owner_violations(self):
         tree = Tree()

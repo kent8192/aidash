@@ -125,6 +125,10 @@ impl ToolSlots {
 pub struct HumanMediaBatch {
 	pub references: Vec<(i64, aidash_domain::media::MediaReference)>,
 	pub parts: Vec<ContentPart>,
+	/// Stored images and audio that `parts` only refers to. Their first bytes
+	/// are still to be checked: content that does not match its declared type
+	/// stops the step, also for a model that is not shown it.
+	pub withheld: Vec<aidash_domain::media::MediaHandle>,
 	pub through_seq: Option<i64>,
 	pub has_more: bool,
 }
@@ -1117,6 +1121,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
+		outside: &mut crate::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;

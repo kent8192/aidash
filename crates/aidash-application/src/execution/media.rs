@@ -338,6 +338,18 @@ pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 	}
 	load(scope, thread, messages, model).await
 }
+fn original_handle(
+	meta: &crate::ports::execution::media::MediaAttachmentMeta,
+) -> aidash_domain::media::MediaHandle {
+	aidash_domain::media::MediaHandle {
+		media_type: meta.media_type.clone(),
+		size_bytes: meta.size_bytes as u64,
+		sha256: meta.sha256.clone(),
+		source: meta.source.clone(),
+		rendition: aidash_domain::media::MediaRendition::Original,
+		anchor: None,
+	}
+}
 pub async fn load<S: MediaAttachments + ?Sized>(
 	scope: &mut S,
 	thread: Uuid,
@@ -356,6 +368,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	// References to the attachments the model is not shown. They follow the
 	// media, whose labels and contents pair up with `references` by position.
 	let mut notices = Vec::new();
+	let mut not_shown = Vec::new();
+	let mut withheld = Vec::new();
 	let unavailable = || Error::MediaRouteUnavailable {
 		model: model.model_id.clone(),
 		candidates: Vec::new(),
@@ -387,14 +401,20 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				}
 				// Validate only the 12-byte magic header signature and metadata
 				// without loading full attachment bytes into worker memory (ADR 0246).
-				if ContentPart::modality_for_media_type(&meta.media_type).is_ok() {
-					aidash_domain::provider::validate_media_header(&meta.media_type, &meta.header)?;
+				let is_media = ContentPart::modality_for_media_type(&meta.media_type).is_ok();
+				if let Some(header) = &meta.header
+					&& is_media
+				{
+					aidash_domain::provider::validate_media_header(&meta.media_type, header)?;
 				}
 				if !aidash_domain::media::valid_sha256_hex(&meta.sha256) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}
 				if !shows(model, &meta.media_type) {
 					notices.push(refer_meta(&meta));
+					if is_media && meta.header.is_none() {
+						not_shown.push(original_handle(&meta));
+					}
 					continue;
 				}
 				accepted_handles.push((*seq, *id, meta));
@@ -406,6 +426,11 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				})
 				.ok_or_else(unavailable)?;
 				notices.extend(left.iter().map(|(_, _, meta)| refer_meta(meta)));
+				not_shown.extend(
+					left.iter()
+						.filter(|(_, _, meta)| meta.header.is_none())
+						.map(|(_, _, meta)| original_handle(meta)),
+				);
 				accepted_handles = kept;
 				choice = select_renditions_meta(model, &accepted_handles);
 			}
@@ -439,14 +464,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 						.await?
 						.ok_or_else(|| Error::NotFound("WAV rendition unavailable".into()))?
 				} else {
-					aidash_domain::media::MediaHandle {
-						media_type: meta.media_type.clone(),
-						size_bytes: meta.size_bytes as u64,
-						sha256: meta.sha256.clone(),
-						source: meta.source.clone(),
-						rendition: aidash_domain::media::MediaRendition::Original,
-						anchor: None,
-					}
+					original_handle(meta)
 				};
 				proposed.push(run_message_label(*sequence, &meta.filename));
 				proposed.push(ContentPart::Handle(Box::new(handle)));
@@ -461,6 +479,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			}
 			parts = proposed;
 			parts.extend(notices.iter().cloned());
+			withheld.clone_from(&not_shown);
 			references = proposed_references;
 			through_seq = Some(*seq);
 			continue;
@@ -552,6 +571,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	Ok(HumanMediaBatch {
 		references,
 		parts,
+		withheld,
 		through_seq,
 		has_more,
 	})
