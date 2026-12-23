@@ -1016,6 +1016,7 @@ async fn a_registration_of_a_disabled_identity_is_not_approved(
 	.await;
 
 	assert_eq!(refused.status(), 409);
+	common::cleanup(fixture.f, &fixture.url, &fixture.schema).await;
 }
 
 #[rstest::rstest]
