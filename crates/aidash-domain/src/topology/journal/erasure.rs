@@ -126,7 +126,7 @@ impl ErasedItem {
 	fn quoted_in<'a>(&self, texts: impl IntoIterator<Item = &'a mut String>) -> bool {
 		texts
 			.into_iter()
-			.fold(false, |changed, text| self.quoted(text) || changed)
+			.fold(false, |changed, text| self.quoted(text) | changed)
 	}
 }
 
@@ -141,7 +141,7 @@ fn redact(text: &mut String) -> bool {
 fn redact_all<'a>(texts: impl IntoIterator<Item = &'a mut String>) -> bool {
 	texts
 		.into_iter()
-		.fold(false, |changed, text| redact(text) || changed)
+		.fold(false, |changed, text| redact(text) | changed)
 }
 
 /// Every text of an execution. The pattern names each field, so that a new one
