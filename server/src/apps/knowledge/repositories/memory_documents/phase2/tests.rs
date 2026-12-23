@@ -659,7 +659,7 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 	assert!(retired.revoked);
 
 	// 3. `scope_topic_hints` reads up to 200 (slug, title) pairs from INDEX.md.
-	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()], &BTreeSet::new())
 		.await
 		.unwrap()
 		.topics;
@@ -907,7 +907,7 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 	let rebuilt = active(&mut tx, &target).await.unwrap();
 	assert_eq!(rebuilt.title, "Runbook");
 	assert_eq!(rebuilt.metadata.0["summary"], "all steps");
-	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()], &BTreeSet::new())
 		.await
 		.unwrap()
 		.topics;
@@ -928,7 +928,7 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 			.contains("Runbook")
 	);
 	assert!(
-		scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
+		scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()], &BTreeSet::new())
 			.await
 			.unwrap()
 			.topics
@@ -1168,9 +1168,15 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 		(vec!["carol", "bob"], vec!["open"], &refs[..1]),
 	] {
 		let subjects: Vec<String> = subjects.into_iter().map(str::to_owned).collect();
-		let hints = scope_topic_hints(&mut tx, TENANT, &MemoryScope::Tenant, &subjects)
-			.await
-			.unwrap();
+		let hints = scope_topic_hints(
+			&mut tx,
+			TENANT,
+			&MemoryScope::Tenant,
+			&subjects,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap();
 		let mut slugs: Vec<_> = hints.topics.into_iter().map(|hint| hint.slug).collect();
 		slugs.sort();
 		assert_eq!(slugs, wanted, "{subjects:?}");

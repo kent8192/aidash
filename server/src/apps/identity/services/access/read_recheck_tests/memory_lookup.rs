@@ -454,10 +454,42 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 	let f = fixture(database.await, 0).await;
 	let restricted = private_fixture_thread(&f).await;
 	let scope = MemoryScope::Personal(PersonalOwner::Subject("reader".into()));
-	for (n, path, thread, third_party) in [
-		(1, "topics/restricted.md", restricted, true),
-		(2, "topics/open.md", restricted, false),
-		(3, "topics/other.md", f.thread, true),
+	let origin = |restricted, run: Option<Uuid>| json!({"scope":scope,"third_party_restricted":restricted,"origin_run_id":run});
+	let reads_restricted = finished_run(&f).await;
+	sqlx::query("INSERT INTO authorization_run_reads(run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,'acme',$2,'message',$3)")
+		.bind(reads_restricted)
+		.bind(restricted)
+		.bind(Uuid::new_v4())
+		.execute(f.driver())
+		.await
+		.unwrap();
+	for (n, path, metadata) in [
+		(
+			1,
+			"topics/restricted.md",
+			json!({"origin":origin(true, None),"thread_id":restricted}),
+		),
+		(
+			2,
+			"topics/open.md",
+			json!({"origin":origin(false, None),"thread_id":restricted}),
+		),
+		(
+			3,
+			"topics/other.md",
+			json!({"origin":origin(true, None),"thread_id":f.thread}),
+		),
+		// The Run worked elsewhere and only read the Thread.
+		(
+			4,
+			"topics/read.md",
+			json!({"origin":origin(true, Some(reads_restricted)),"thread_id":f.thread}),
+		),
+		(
+			5,
+			"topics/amended.md",
+			json!({"thread_id":f.thread,"restricted_threads":[f.thread, restricted]}),
+		),
 	] {
 		let document = f.document(n, path, "text").await;
 		sqlx::query("UPDATE memory_documents SET scope_kind='personal', owner_kind='subject', owner_id='reader' WHERE id=$1").bind(document).execute(f.driver()).await.unwrap();
@@ -465,7 +497,7 @@ async fn personal_memory_of_a_restricted_thread_follows_the_right_to_read_it(
 		sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,$3)")
 			.bind(source)
 			.bind(source.to_string())
-			.bind(json!({"origin":{"scope":scope,"third_party_restricted":third_party},"third_party_restricted":third_party,"thread_id":thread}))
+			.bind(metadata)
 			.execute(f.driver())
 			.await
 			.unwrap();

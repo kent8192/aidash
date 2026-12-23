@@ -178,6 +178,14 @@ fn declarations_before_conductor_requests_keep_their_bytes() {
 	}
 }
 
+/// Tools of the develop seed that the build no longer declares.
+const RETIRED_TOOLS: [&str; 4] = [
+	"aidash.artifact_publish",
+	"aidash.memory_mutate",
+	"aidash.memory_recall",
+	"aidash.memory_reflect",
+];
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -203,7 +211,7 @@ fn compare_develop_builtin_declarations() {
 		if !seen.insert(old.id.clone()) {
 			continue;
 		}
-		if old.id == "aidash.artifact_publish" {
+		if RETIRED_TOOLS.contains(&old.id.as_str()) {
 			assert!(!current.iter().any(|entry| entry.id == old.id));
 			continue;
 		}
@@ -916,7 +924,7 @@ async fn seeding_a_develop_registry_preserves_every_existing_declaration() {
 			writer.definition(&entry.id, &entry.version).await.unwrap(),
 			entry
 		);
-		if entry.kind == "tool" && entry.id != "aidash.artifact_publish" {
+		if entry.kind == "tool" && !RETIRED_TOOLS.contains(&entry.id.as_str()) {
 			let reference = EntityRef {
 				id: entry.id.clone(),
 				version: entry.version.clone(),

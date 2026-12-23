@@ -7,6 +7,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[model(app_label = "knowledge", table_name = "memory_remote_read_gates")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryRemoteReadGate {
+	#[field(primary_key = true)]
+	pub grant_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	/// Written by the retired unit engine only.
+	#[field(null = true)]
+	pub deletion_notices: Option<Json<Value>>,
+	/// The index rows that the Run got at its start. Null before the start.
+	#[field(null = true)]
+	pub start_delivery: Option<Json<Vec<aidash_domain::memory::l0::DeliveredDocument>>>,
+}
+
 #[model(app_label = "knowledge", table_name = "memory_model_operations")]
 #[derive(Serialize, Deserialize)]
 pub struct MemoryModelOperation {

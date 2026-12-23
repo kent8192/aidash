@@ -398,7 +398,7 @@ async fn seed_structured_episode(
 		)
 		.await
 		.unwrap();
-	let fact_id = episode_fact_id(source_id, 1, scope, 0);
+	let fact_id = episode_fact_id(source_id, 1, scope, 0, text);
 	let mut doc = Address {
 		tenant: TENANT,
 		scope,

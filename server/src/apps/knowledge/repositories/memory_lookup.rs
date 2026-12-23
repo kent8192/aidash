@@ -1,7 +1,9 @@
 //! Scope and generation are applied before search, including to metadata.
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
 use super::memory_documents::phase2::fences;
-use crate::apps::knowledge::models::memory_documents::MemorySource;
+use crate::apps::knowledge::models::{
+	memory_documents::MemorySource, memory_records::MemoryRemoteReadGate,
+};
 use crate::{
 	Error, Result,
 	database::{
@@ -728,7 +730,7 @@ pub(crate) async fn index_at_revision(
 pub(crate) type Proof = (Option<String>, ProvenanceRef);
 
 /// The restricted sources among these that a person learned into their own
-/// memory, each with the Thread it came from.
+/// memory, each with every Thread it rests on.
 ///
 /// A Duty's memory passes to whoever takes the Duty over (ADR 0142), and a
 /// participant's is bound to its grant, so neither rests on one person's view of
@@ -738,7 +740,7 @@ pub(crate) async fn restricted_threads(
 	tx: &mut native::Transaction,
 	tenant: &str,
 	ids: BTreeSet<Uuid>,
-) -> Result<Vec<(Uuid, Option<Uuid>)>> {
+) -> Result<Vec<(Uuid, BTreeSet<Uuid>)>> {
 	if ids.is_empty() {
 		return Ok(vec![]);
 	}
@@ -748,25 +750,55 @@ pub(crate) async fn restricted_threads(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(FrameworkError::from)?;
-	Ok(sources
+	let mut found = vec![];
+	let mut runs = BTreeSet::new();
+	for source in sources {
+		let meta = &source.metadata.0;
+		if let Some(threads) = meta.get("restricted_threads").filter(|v| !v.is_null()) {
+			found.push((source.id, None, serde_json::from_value(threads.clone())?));
+			continue;
+		}
+		let origin = &meta["origin"];
+		let restricted =
+			meta["third_party_restricted"] == true || origin["third_party_restricted"] == true;
+		let elsewhere = matches!(
+			serde_json::from_value(origin["scope"].clone()),
+			Ok(MemoryScope::Personal(
+				PersonalOwner::Duty { .. } | PersonalOwner::RemoteParticipant { .. }
+			))
+		);
+		let run: Option<Uuid> = serde_json::from_value(origin["origin_run_id"].clone())?;
+		if !restricted || elsewhere || (source.source_kind == "drive" && run.is_none()) {
+			continue;
+		}
+		// Without a Thread nobody can show that the source is still readable.
+		let thread: Uuid = serde_json::from_value(meta["thread_id"].clone()).unwrap_or_default();
+		runs.extend(run);
+		found.push((source.id, run, BTreeSet::from([thread])));
+	}
+	// What a Run read in other Threads can be in its Episode too.
+	let mut read = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
+	if !runs.is_empty() {
+		// orm-query-exception: the ORM cannot select distinct pairs, and a Run
+		// has one row for every message that it read
+		let query = Query::select()
+			.distinct()
+			.columns(["run_id", "thread_id"].map(Alias::new))
+			.from(Alias::new("authorization_run_reads"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("run_id").is_in(runs.iter().map(|id| Expr::value(*id))))
+			.to_string(PostgresQueryBuilder);
+		for row in native::query(&query).fetch_all(&mut **tx).await? {
+			read.entry(row.try_get("run_id")?)
+				.or_default()
+				.insert(row.try_get("thread_id")?);
+		}
+	}
+	Ok(found
 		.into_iter()
-		.filter(|source| {
-			let meta = &source.metadata.0;
-			let origin = &meta["origin"];
-			let restricted =
-				meta["third_party_restricted"] == true || origin["third_party_restricted"] == true;
-			let elsewhere = matches!(
-				serde_json::from_value(origin["scope"].clone()),
-				Ok(MemoryScope::Personal(
-					PersonalOwner::Duty { .. } | PersonalOwner::RemoteParticipant { .. }
-				))
-			);
-			let own_file = source.source_kind == "drive" && origin["origin_run_id"].is_null();
-			restricted && !elsewhere && !own_file
-		})
-		.map(|source| {
-			let thread = serde_json::from_value(source.metadata.0["thread_id"].clone()).ok();
-			(source.id, thread)
+		.map(|(id, run, mut threads)| {
+			threads.extend(run.and_then(|run| read.get(&run)).into_iter().flatten());
+			(id, threads)
 		})
 		.collect())
 }
@@ -933,18 +965,16 @@ pub(crate) async fn fixed_start(
 	tenant: &str,
 	grant: Uuid,
 ) -> Result<Option<Vec<DeliveredDocument>>> {
-	let fixed: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("start_delivery"))
-			.from(Alias::new("memory_remote_read_gates"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
-			.and_where(Expr::col("start_delivery").is_not_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?;
-	Ok(fixed.map(serde_json::from_value).transpose()?)
+	let gate = MemoryRemoteReadGate::objects()
+		.filter(MemoryRemoteReadGate::field_tenant().eq(tenant))
+		.filter(MemoryRemoteReadGate::field_grant_id().eq(grant))
+		.all_with_executor(tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	Ok(gate
+		.and_then(|gate| gate.start_delivery)
+		.map(|start| start.0))
 }
 
 /// Fix the start delivery of a grant, an empty one included. It never changes
@@ -957,6 +987,7 @@ pub(crate) async fn fix_start(
 	documents: &[DeliveredDocument],
 ) -> Result<()> {
 	super::remote_memory_reads::open_gate(tx, grant).await?;
+	// orm-query-exception: the ORM cannot update a row only while a column is null
 	let fixed = native::query(
 		&Query::update()
 			.table(Alias::new("memory_remote_read_gates"))

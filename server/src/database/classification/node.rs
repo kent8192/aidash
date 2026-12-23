@@ -231,7 +231,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_remote_execution"
 		| "authorization_remote_outputs"
 		| "authorization_remote_grant_reads" => Link("grant_id", Grant),
-		"memory_remote_document_reads" => Link("grant_id", Grant),
+		"memory_remote_document_reads" | "memory_remote_read_gates" => Link("grant_id", Grant),
 		"semantic_remote_reads" => SourceReads,
 		"semantic_remote_operations" => SemanticJournals,
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),

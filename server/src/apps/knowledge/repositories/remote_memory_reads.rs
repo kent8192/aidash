@@ -152,6 +152,7 @@ pub(super) async fn open_gate(tx: &mut dyn TransactionExecutor, grant: Uuid) -> 
 	)
 	.execute(&mut *tx)
 	.await?;
+	// orm-query-exception: `lock_order` adds the row lock to this query
 	let mut gate_query = Query::select();
 	gate_query
 		.column(Alias::new("grant_id"))

@@ -10,7 +10,10 @@ use crate::database::leased_settlement::{
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{
 	Error, Result,
-	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
+	apps::knowledge::services::{
+		memory_learning::{self, DutyPin, LearningStage},
+		memory_lookup::live::LiveSources,
+	},
 	database::native,
 	store::Store,
 };
@@ -1184,7 +1187,22 @@ async fn topic_hints(
 	target: &aidash_domain::memory::documents::MemoryScope,
 ) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
 	let subjects = lease.require_access()?.subjects.clone();
-	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
+	let mut live = LiveSources::default();
+	let mut hints =
+		phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects, live.lost()).await?;
+	live.check(lease.require_access()?, hints.sources.iter().copied())
+		.await?;
+	// Leaving a row out can let another one in, which has to be checked as well.
+	while hints
+		.sources
+		.iter()
+		.any(|source| live.lost().contains(&source.source_id))
+	{
+		hints =
+			phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects, live.lost()).await?;
+		live.check(lease.require_access()?, hints.sources.iter().copied())
+			.await?;
+	}
 	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
 	Ok(hints.topics)
 }

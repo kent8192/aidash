@@ -37,5 +37,12 @@ VALUES
             "bindings": [{"kind": "tool", "target": {"registry_deployment": "aidash://fixture", "id": "aidash.memory_repl", "version": "1.0.0"}}],
             "remove_default": ["memory_reflect", "task_create", "memory_recall", "memory_mutate"]
         }
+    }'),
+    ('acme', 'mkt-agent', '1.0.0', 'agent', '{
+        "id": "mkt-agent", "version": "1.0.0", "kind": "agent", "installation": {"contract": "1"},
+        "config": {
+            "model": {"id": "model", "version": "1.0.0"}, "instructions": "Work",
+            "bindings": [], "remove_default": ["memory_mutate"]
+        }
     }');
 SET session_replication_role = origin;

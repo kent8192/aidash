@@ -827,6 +827,11 @@ pub(crate) async fn persist(
 		.boundaries
 		.iter()
 		.all(|b| matches!(b, Publication::Own | Publication::Tenant));
+	// The text can repeat what another person controls, so it stays readable
+	// only as long as its writer can open these Threads.
+	let restricted_threads = (doc.owner_kind.as_deref() == Some("subject")
+		&& inputs.boundaries.contains(&Publication::Restricted))
+	.then_some(&inputs.threads);
 	let source = Source {
 		id: Uuid::new_v4(),
 		tenant: doc.tenant.clone(),
@@ -845,7 +850,8 @@ pub(crate) async fn persist(
 		metadata: json!({
 			"run_id":reader.run, "thread_id":reader.thread, "owner_subject":reader.subject,
 			"node":doc.node, "publishable":publishable,
-			"drive_entries":inputs.drive_entries, "read_threads":inputs.threads
+			"drive_entries":inputs.drive_entries, "read_threads":inputs.threads,
+			"restricted_threads":restricted_threads
 		})
 		.into(),
 	};

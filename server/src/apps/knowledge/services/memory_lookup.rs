@@ -26,7 +26,7 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 pub(crate) mod l0;
-mod live;
+pub(crate) mod live;
 
 /// Live check covering both Tenant `disabled_preinstalled_tools` and Agent
 /// `remove_default` exclusions for Internal Preinstalled `Memory Lookup`,

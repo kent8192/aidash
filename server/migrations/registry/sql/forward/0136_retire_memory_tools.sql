@@ -28,9 +28,12 @@ LANGUAGE sql IMMUTABLE STRICT AS $$
      )) ELSE '{}'::jsonb END)
 $$;
 
+-- An Agent installed from the Marketplace is rewritten like any other.
+ALTER TABLE public.registry DISABLE TRIGGER marketplace_registry_fence;
 UPDATE public.registry SET metadata = pg_temp.aidash_retire_memory_tools(metadata)
 WHERE kind = 'agent' AND jsonb_typeof(metadata->'config') = 'object'
  AND metadata IS DISTINCT FROM pg_temp.aidash_retire_memory_tools(metadata);
+ALTER TABLE public.registry ENABLE TRIGGER marketplace_registry_fence;
 UPDATE public.registry_requests SET request = pg_temp.aidash_retire_memory_tools(request)
 WHERE request->>'kind' = 'agent' AND jsonb_typeof(request->'config') = 'object'
  AND request IS DISTINCT FROM pg_temp.aidash_retire_memory_tools(request);
