@@ -42,15 +42,35 @@ async fn pending(_: Key, _: String) -> crate::Result<bool> {
 
 async fn listen(key: &Key, state: &str) -> u16 {
 	let (port, bound) = bind(None).await;
-	assert!(install(
-		key.clone(),
-		hex_digest(state),
-		bound,
-		Instant::now() + Duration::from_secs(900),
-		ORIGIN.into(),
-		pending,
-	));
+	let installed = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			install(
+				outside,
+				key.clone(),
+				hex_digest(state),
+				bound,
+				Instant::now() + Duration::from_secs(900),
+				ORIGIN.into(),
+				pending,
+			)
+		}),
+	)
+	.await;
+	assert!(installed);
 	port
+}
+
+async fn wait_closed(port: u16) {
+	for _ in 0..64 {
+		if TcpStream::connect((LOOPBACK_HOST, port)).await.is_err() {
+			return;
+		}
+		tokio::task::yield_now().await;
+	}
+	assert!(
+		TcpStream::connect((LOOPBACK_HOST, port)).await.is_err(),
+		"listener on port {port} stayed open"
+	);
 }
 
 fn receipt(page: &str) -> &str {
@@ -104,12 +124,7 @@ async fn a_late_close_or_poll_cannot_take_the_replacement() {
 	let key = key(Uuid::new_v4());
 	let first_port = listen(&key, "s1").await;
 	let second_port = listen(&key, "s2").await;
-	tokio::task::yield_now().await;
-	assert!(
-		TcpStream::connect((LOOPBACK_HOST, first_port))
-			.await
-			.is_err()
-	);
+	wait_closed(first_port).await;
 	let response = get(second_port, "/auth/callback?code=c&state=s2").await;
 	let proof = receipt(&response);
 	close(&key, &hex_digest("s1"));
@@ -143,14 +158,22 @@ async fn concurrent_starts_compete_for_the_last_socket_and_a_capture_releases_it
 	assert_eq!(redirect(bind_on(sockets.clone(), 0).await).0, PASTE_PORT);
 	let key = key(Uuid::new_v4());
 	let id = hex_digest("s");
-	assert!(install(
-		key.clone(),
-		id.clone(),
-		Some(bound),
-		Instant::now() + Duration::from_secs(900),
-		ORIGIN.into(),
-		pending,
-	));
+	let (install_key, install_id) = (key.clone(), id.clone());
+	let installed = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			install(
+				outside,
+				install_key,
+				install_id,
+				Some(bound),
+				Instant::now() + Duration::from_secs(900),
+				ORIGIN.into(),
+				pending,
+			)
+		}),
+	)
+	.await;
+	assert!(installed);
 	let response = get(port, "/auth/callback?code=c&state=s").await;
 	assert!(bind_on(sockets.clone(), 0).await.is_some());
 	assert!(captured(&key, &id, receipt(&response)).is_some());
@@ -163,26 +186,40 @@ async fn a_delayed_reservation_only_gets_the_time_left_on_the_row() {
 	let (port, bound) = bind(None).await;
 	let deadline = Instant::now() + Duration::from_secs(900);
 	tokio::time::advance(Duration::from_secs(898)).await;
-	assert!(install(
-		key.clone(),
-		hex_digest("s"),
-		bound,
-		deadline,
-		ORIGIN.into(),
-		pending,
-	));
+	let install_key = key.clone();
+	let installed = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			install(
+				outside,
+				install_key,
+				hex_digest("s"),
+				bound,
+				deadline,
+				ORIGIN.into(),
+				pending,
+			)
+		}),
+	)
+	.await;
+	assert!(installed);
 	tokio::time::advance(Duration::from_secs(3)).await;
-	tokio::task::yield_now().await;
-	assert!(TcpStream::connect((LOOPBACK_HOST, port)).await.is_err());
+	wait_closed(port).await;
 	let (port, bound) = bind(None).await;
-	assert!(!install(
-		key,
-		hex_digest("late"),
-		bound,
-		deadline,
-		ORIGIN.into(),
-		pending,
-	));
+	let installed_late = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			install(
+				outside,
+				key,
+				hex_digest("late"),
+				bound,
+				deadline,
+				ORIGIN.into(),
+				pending,
+			)
+		}),
+	)
+	.await;
+	assert!(!installed_late);
 	assert!(TcpStream::connect((LOOPBACK_HOST, port)).await.is_err());
 }
 
@@ -203,21 +240,34 @@ async fn replacement_on_another_replica_retires_a_retained_receipt() {
 	let key = key(Uuid::new_v4());
 	let (port, bound) = bind(None).await;
 	let (current, observed) = tokio::sync::watch::channel(hex_digest("first"));
-	assert!(install(
-		key.clone(),
-		hex_digest("first"),
-		bound,
-		Instant::now() + Duration::from_secs(900),
-		ORIGIN.into(),
-		move |_, id| std::future::ready(Ok(id == *observed.borrow())),
-	));
+	let install_key = key.clone();
+	let installed = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async move |outside| {
+			install(
+				outside,
+				install_key,
+				hex_digest("first"),
+				bound,
+				Instant::now() + Duration::from_secs(900),
+				ORIGIN.into(),
+				move |_, id| std::future::ready(Ok(id == *observed.borrow())),
+			)
+		}),
+	)
+	.await;
+	assert!(installed);
 	let response = get(port, "/auth/callback?code=c&state=first").await;
 	let proof = receipt(&response);
 	assert!(captured(&key, &hex_digest("first"), proof).is_some());
 	tokio::time::pause();
 	current.send(hex_digest("second")).unwrap();
 	tokio::time::advance(Duration::from_secs(3)).await;
-	tokio::task::yield_now().await;
+	for _ in 0..64 {
+		if captured(&key, &hex_digest("first"), proof).is_none() {
+			break;
+		}
+		tokio::task::yield_now().await;
+	}
 	assert!(captured(&key, &hex_digest("first"), proof).is_none());
 }
 
@@ -228,8 +278,7 @@ async fn disconnect_only_retires_attempts_deleted_by_its_transaction() {
 	let port = listen(&first, "deleted").await;
 	let retained = listen(&other, "unrelated").await;
 	disconnect(&HashSet::from([hex_digest("deleted")]));
-	tokio::task::yield_now().await;
-	assert!(TcpStream::connect((LOOPBACK_HOST, port)).await.is_err());
+	wait_closed(port).await;
 	let response = get(retained, "/auth/callback?code=c&state=unrelated").await;
 	assert!(response.starts_with("HTTP/1.1 200"));
 	close(&other, &hex_digest("unrelated"));

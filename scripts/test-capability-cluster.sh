@@ -26,9 +26,10 @@ cleanup() {
   if [[ -n "$runner_pid" ]]; then kill "$runner_pid" 2>/dev/null || true; fi
   if [[ -f "$state/private/owner.json" ]]; then
     node="$cluster-control-plane"
-    if docker exec "$node" test -f /var/lib/aidash-test-loop; then
+    if docker exec "$node" test -f /var/lib/aidash-scratch-volumes.json; then
       kubectl --kubeconfig "$state/private/kubeconfig" delete namespace aidash-sandbox --timeout=120s
-      docker exec "$node" sh -eu -c 'vgremove -y "$1" && losetup -d "$(cat /var/lib/aidash-test-loop)"' sh "${cluster//-/_}" || evidence_status=1
+      # Detach only devices whose label matches the record; loop numbers are shared by every node.
+      docker exec "$node" python3 -I /opt/aidash/kind_scratch_volumes.py release || evidence_status=1
     fi
     kind delete cluster --name "$cluster" || evidence_status=1
   fi

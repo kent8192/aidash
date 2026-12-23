@@ -124,3 +124,6 @@ fn ambiguous_scalar_or_unmapped_tuple_is_rejected() {
 		matches!(<(i64,i64)>::decode(&row, &["left", "right", "unselected"]), Err(Error::Invalid(reason)) if reason == "tuple projection requires explicit columns")
 	);
 }
+
+mod outside_tx;
+pub(crate) use outside_tx::DelayProxy;

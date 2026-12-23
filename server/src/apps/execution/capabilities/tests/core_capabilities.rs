@@ -1,3 +1,5 @@
+// Nested futures of the Router and the Duty tests exceed the default query depth.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
@@ -98,10 +100,11 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	let path = root
 		.join("tenants")
 		.join(tenant_hash)
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
-		.join(digest);
+		.join(digest)
+		.join("g1");
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
 		.unwrap();
@@ -109,11 +112,12 @@ async fn fixture_blob(pool: &sqlx::PgPool, root: &std::path::Path, digest: &str,
 	sqlx::query(
 		&Query::insert()
 			.into_table(Alias::new("core_blobs"))
-			.columns(["tenant", "digest", "size"].map(Alias::new))
+			.columns(["tenant", "digest", "size", "storage_generation"].map(Alias::new))
 			.values(vec![
 				"acme".into(),
 				digest.into(),
 				(bytes.len() as i64).into(),
+				1_i64.into(),
 			])
 			.unwrap()
 			.on_conflict(
@@ -180,7 +184,7 @@ impl CoreFixture {
 				&Query::select()
 					.column(Alias::new("data"))
 					.from(Alias::new("core_records"))
-					.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
+					.and_where(Expr::col(Alias::new("kind")).eq("journal_session"))
 					.and_where(
 						Expr::col(Alias::new("state")).is_in(["initial", "frozen", "running"]),
 					)
@@ -191,6 +195,9 @@ impl CoreFixture {
 			.unwrap();
 
 			for session in sessions {
+				if session["profile"] != "journal_eval" {
+					continue;
+				}
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
 					.f
@@ -201,9 +208,10 @@ impl CoreFixture {
 					.await
 					.unwrap()
 					.post(format!(
-						"{}/v1/sessions/{sid}/stop",
+						"{}/v2/journal-eval/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
+					.json(&json!({"run_id":session["run"],"instance":session["runner_instance"]}))
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await
@@ -849,6 +857,8 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_ne!(skills[0]["skill_id"], skills[1]["skill_id"]);
 	assert_ne!(skills[0]["origin"], skills[1]["origin"]);
 	assert!(!list.to_string().contains("Load this only"));
+	// #1844: a pinned Skill is selected by its ID alone, so no digest is listed.
+	assert!(skills.iter().all(|skill| skill.get("digest").is_none()));
 	let (status, page) = request(
 		&c.app,
 		&c.token,
@@ -877,7 +887,7 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 		&c.token,
 		"POST",
 		&format!("{base}/load"),
-		json!({"skill_id":skill["skill_id"],"expected_digest":skill["digest"]}),
+		json!({"skill_id":skill["skill_id"]}),
 	)
 	.await;
 	assert_eq!(status, 200, "{loaded}");
@@ -888,31 +898,28 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 			.contains("Load this only")
 	);
 	assert_eq!(loaded["skill"]["license"], "MIT");
-	let (status,read)=request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","max_chars":1})).await;
+	let (status, read) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/read"),
+		json!({"skill_id":skill["skill_id"],"path":"references/guide.md","max_chars":1}),
+	)
+	.await;
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
-	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
 	assert_eq!(status, 200, "{tail}");
 	assert_eq!(tail["content"], "京\n");
 	assert_eq!(tail["truncated"], false);
-	for (path, digest, expected) in [
-		("references/guide.md", "stale", 409),
-		(
-			"../scripts/analyze.py",
-			skill["digest"].as_str().unwrap(),
-			400,
-		),
+	for input in [
+		json!({"skill_id":skill["skill_id"],"digest":"stale","path":"references/guide.md"}),
+		json!({"skill_id":skill["skill_id"],"path":"../scripts/analyze.py"}),
 	] {
-		let (status, result) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("{base}/read"),
-			json!({"skill_id":skill["skill_id"],"digest":digest,"path":path}),
-		)
-		.await;
-		assert_eq!(status, expected, "{result}");
+		let (status, result) =
+			request(&c.app, &c.token, "POST", &format!("{base}/read"), input).await;
+		assert_eq!(status, 400, "{result}");
 	}
 	let (_, area) = request(
 		&c.app,
@@ -1094,20 +1101,24 @@ async fn withdrawing_the_agents_approval_stops_an_approved_request_before_it_is_
 		})
 		.unwrap()
 		.revision;
-	authorization
-		.set_catalog(
-			"acme",
-			&run.node,
-			&aidash_server::registry::EntityRef {
-				id: run.agent_id.clone(),
-				version: run.agent_version.clone(),
-			},
-			revision,
-			false,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&run.node,
+				&aidash_server::registry::EntityRef {
+					id: run.agent_id.clone(),
+					version: run.agent_version.clone(),
+				},
+				revision,
+				false,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let WorkerControl { stop, receiver } = worker_control;
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),
@@ -1216,6 +1227,10 @@ mod runtime_fault_tests;
 #[cfg(feature = "capability-runtime-tests")]
 #[path = "core_capabilities/task_layer_room.rs"]
 mod task_layer_room_tests;
+
+#[cfg(feature = "capability-runtime-tests")]
+#[path = "core_capabilities/task_layer_lifecycle.rs"]
+mod task_layer_lifecycle_tests;
 
 #[path = "core_capabilities/configuration.rs"]
 mod configuration_tests;

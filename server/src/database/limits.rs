@@ -6,6 +6,7 @@
 //! ever. The deadline is read from the pool's own connect options, so derived
 //! pools inherit it and a pool without a limit has no deadline either.
 use super::fair_share::{FairShare, Permit, pool_busy};
+use super::native::poison::Remembering;
 use crate::{Error, Result};
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
@@ -21,7 +22,14 @@ use reinhardt::query::{
 	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, Values,
 };
 use sqlx::postgres::PgConnectOptions;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+	future::Future,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
 
 const SETTING: &str = "statement_timeout";
 const LIMIT_ENV: &str = "AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS";
@@ -82,17 +90,34 @@ pub(super) fn pool_backend(
 	pool: sqlx::PgPool,
 	name: Option<&'static str>,
 	fair: Option<Arc<FairShare>>,
-) -> Arc<dyn DatabaseBackend> {
+	publication: crate::apps::execution::models::event_records::publication::Mode,
+) -> Arc<Bounded> {
 	let deadline = deadline(pool.connect_options().as_ref());
+	pool_backend_with_deadline(pool, name, fair, publication, deadline)
+}
+
+pub(super) fn pool_backend_with_deadline(
+	pool: sqlx::PgPool,
+	name: Option<&'static str>,
+	fair: Option<Arc<FairShare>>,
+	publication: crate::apps::execution::models::event_records::publication::Mode,
+	deadline: Option<Duration>,
+) -> Arc<Bounded> {
 	let size = pool.options().get_max_connections() as usize;
+	let connect_options = pool.connect_options();
 	// Always wrapped, even with no deadline or name: the Visibility Epoch
 	// check (ADR 0153) lives here.
 	Arc::new(Bounded {
 		inner: PostgresBackend::new(pool),
+		connect_options,
+		active: Arc::default(),
 		deadline,
 		name,
 		size,
 		fair,
+		publication,
+		#[cfg(test)]
+		begin_pause: std::sync::Mutex::default(),
 	})
 }
 
@@ -152,10 +177,151 @@ fn unanswered() -> reinhardt::core::exception::Error {
 	.into()
 }
 
+pub(crate) const UNCONFIRMED_ROLLBACK_CODE: &str = "transaction_rollback_unconfirmed";
+
+fn classify_code(code: &str) -> Option<DatabaseErrorKind> {
+	if code.len() == 5 && (code.starts_with("08") || code.starts_with("57P0")) {
+		Some(DatabaseErrorKind::Connection)
+	} else if code == "57014" {
+		Some(DatabaseErrorKind::Timeout)
+	} else {
+		None
+	}
+}
+
+fn database_error_kind(source: &(dyn std::error::Error + 'static)) -> DatabaseErrorKind {
+	let mut current = Some(source);
+	while let Some(error) = current {
+		if let Some(framework) = error.downcast_ref::<reinhardt::core::exception::Error>()
+			&& let Some(db) = framework.database_error()
+		{
+			if matches!(
+				db.kind(),
+				DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+			) {
+				return db.kind();
+			}
+			if let Some(kind) = db.code().and_then(classify_code) {
+				return kind;
+			}
+		}
+		if let Some(db) = error.downcast_ref::<DatabaseError>() {
+			if matches!(
+				db.kind(),
+				DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+			) {
+				return db.kind();
+			}
+			if let Some(kind) = db.code().and_then(classify_code) {
+				return kind;
+			}
+		}
+		if let Some(crate_error) = error.downcast_ref::<crate::Error>() {
+			match crate_error {
+				crate::Error::Framework(framework) => {
+					if let Some(db) = framework.database_error() {
+						if matches!(
+							db.kind(),
+							DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+						) {
+							return db.kind();
+						}
+						if let Some(kind) = db.code().and_then(classify_code) {
+							return kind;
+						}
+					}
+				}
+				crate::Error::Database(sqlx_error) => match sqlx_error {
+					sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+						return DatabaseErrorKind::Connection;
+					}
+					sqlx::Error::PoolTimedOut => return DatabaseErrorKind::Timeout,
+					sqlx::Error::Database(db) => {
+						if let Some(kind) = db.code().as_deref().and_then(classify_code) {
+							return kind;
+						}
+					}
+					_ => {}
+				},
+				_ => {}
+			}
+		}
+		if let Some(sqlx_error) = error.downcast_ref::<sqlx::Error>() {
+			match sqlx_error {
+				sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+					return DatabaseErrorKind::Connection;
+				}
+				sqlx::Error::PoolTimedOut => return DatabaseErrorKind::Timeout,
+				sqlx::Error::Database(db) => {
+					if let Some(kind) = db.code().as_deref().and_then(classify_code) {
+						return kind;
+					}
+				}
+				_ => {}
+			}
+		}
+		current = error.source();
+	}
+	DatabaseErrorKind::Transaction
+}
+
+fn strongest_kind(left: DatabaseErrorKind, right: DatabaseErrorKind) -> DatabaseErrorKind {
+	match (left, right) {
+		(DatabaseErrorKind::Connection, _) | (_, DatabaseErrorKind::Connection) => {
+			DatabaseErrorKind::Connection
+		}
+		(DatabaseErrorKind::Timeout, _) | (_, DatabaseErrorKind::Timeout) => {
+			DatabaseErrorKind::Timeout
+		}
+		_ => DatabaseErrorKind::Transaction,
+	}
+}
+
+pub(super) fn unconfirmed_rollback(
+	cause: reinhardt::core::exception::Error,
+) -> reinhardt::core::exception::Error {
+	if cause
+		.database_error()
+		.is_some_and(|db| db.code() == Some(UNCONFIRMED_ROLLBACK_CODE))
+	{
+		return cause;
+	}
+	let kind = database_error_kind(&cause);
+	DatabaseError::new(kind, "transaction rollback unconfirmed")
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(cause)
+		.into()
+}
+
+pub(super) fn unconfirmed_rollback_with(
+	cause: impl std::error::Error + Send + Sync + 'static,
+	rollback_error: impl std::error::Error + Send + Sync + 'static,
+) -> reinhardt::core::exception::Error {
+	let kind = strongest_kind(
+		database_error_kind(&cause),
+		database_error_kind(&rollback_error),
+	);
+	DatabaseError::new(kind, "transaction rollback unconfirmed")
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(cause)
+		.into()
+}
+
+/// An operation refused on a root whose earlier transaction was not proven
+/// closed. Nothing was opened, and a fresh root may retry it.
+pub(super) fn refused_after_unconfirmed(
+	refusal: aidash_application::outside_tx::UnconfirmedDisposal,
+) -> reinhardt::core::exception::Error {
+	DatabaseError::new(DatabaseErrorKind::Connection, refusal.to_string())
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(refusal)
+		.into()
+}
+
 async fn timed<T>(
 	deadline: impl Into<Option<Duration>>,
-	work: impl Future<Output = DriverResult<T>>,
-) -> std::result::Result<DriverResult<T>, tokio::time::error::Elapsed> {
+	work: impl Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
 	match deadline.into() {
 		Some(deadline) if UNLIMITED.try_with(|_| ()).is_err() => {
 			tokio::time::timeout(deadline, work).await
@@ -173,12 +339,48 @@ async fn bounded<T>(
 		.unwrap_or_else(|_| Err(unanswered()))
 }
 
+/// The time left for the next database step: the pool's own limit, or less inside
+/// a settlement attempt, whose absolute deadline covers all of its steps (#2016).
+fn within(limit: Option<Duration>) -> Option<Duration> {
+	let settlement = super::leased_settlement::active().map(|deadline| deadline.remaining());
+	match (limit, settlement) {
+		(Some(limit), Some(settlement)) => Some(limit.min(settlement)),
+		(limit, settlement) => limit.or(settlement),
+	}
+}
+
+/// How long the answer to a COMMIT or ROLLBACK is waited for at least, also when a
+/// settlement has less time left. A settlement's budget (200 ms by default) bounds
+/// waits that can be tried again. The end of a transaction cannot: once it is sent,
+/// giving up only turns a slow answer into an unknown outcome or into locks that
+/// may still be held, and its owner has to look that up. An answer later than this
+/// is no longer a busy disk but a lost connection.
+const END_ANSWER: Duration = Duration::from_secs(5);
+
+/// The time to wait for the answer to a COMMIT or ROLLBACK.
+fn within_end(limit: Option<Duration>) -> Option<Duration> {
+	match (limit, within(limit)) {
+		(Some(limit), Some(left)) => Some(left.max(END_ANSWER).min(limit)),
+		(None, left) => left.map(|left| left.max(END_ANSWER)),
+		(limit, None) => limit,
+	}
+}
+
+/// Refuse a COMMIT that a settlement attempt has no time left to wait for. The
+/// caller rolls back, so the attempt is known not to have been committed.
+pub(super) fn time_to_commit() -> DriverResult<()> {
+	match super::leased_settlement::active() {
+		Some(deadline) if deadline.remaining().as_millis() == 0 => Err(unanswered()),
+		_ => Ok(()),
+	}
+}
+
 fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowStream<'a> {
 	Box::pin(futures_util::stream::unfold(
 		Some(stream),
 		move |state| async move {
 			let mut stream = state?;
-			match bounded(deadline, async { Ok(stream.next().await) }).await {
+			match bounded(within(deadline), async { Ok(stream.next().await) }).await {
 				Ok(Some(row)) => Some((row, Some(stream))),
 				Ok(None) => None,
 				Err(error) => Some((Err(error), None)),
@@ -192,15 +394,18 @@ fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowS
 /// closure: `async_trait` futures cannot name the closure's lifetimes.
 macro_rules! checked {
 	($self:ident, $tx:ident => $call:expr) => {
-		if super::visibility::current().is_some() {
-			let mut $tx = $self.start($self.inner.begin()).await?;
+		if super::visibility::required() {
+			let mut $tx = $self.start(None).await?;
 			return match $call.await {
 				Ok(value) => {
 					$tx.commit().await?;
 					Ok(value)
 				}
 				Err(error) => {
-					let _ = $tx.rollback().await;
+					if let Err(rollback_error) = $tx.rollback().await {
+						tracing::warn!(%rollback_error, "rolling back a checked autocommit statement failed");
+						return Err(unconfirmed_rollback_with(error, rollback_error));
+					}
 					Err(error)
 				}
 			};
@@ -208,12 +413,19 @@ macro_rules! checked {
 	};
 }
 
-struct Bounded {
+pub(super) struct Bounded {
 	inner: PostgresBackend,
+	connect_options: Arc<PgConnectOptions>,
+	active: Arc<AtomicUsize>,
 	deadline: Option<Duration>,
 	name: Option<&'static str>,
 	size: usize,
 	fair: Option<Arc<FairShare>>,
+	publication: crate::apps::execution::models::event_records::publication::Mode,
+	/// Holds the next tracked `BEGIN` of this pool only, so that a parallel test
+	/// cannot consume it.
+	#[cfg(test)]
+	begin_pause: std::sync::Mutex<Option<TestBeginPause>>,
 }
 
 /// Name what ran out (ADR 0152, ADR 0153): a pool that could not hand out a
@@ -253,52 +465,387 @@ fn connections_exhausted() -> reinhardt::core::exception::Error {
 	.into()
 }
 
-impl Bounded {
-	async fn admit(&self) -> DriverResult<Option<Permit>> {
-		match &self.fair {
-			Some(fair) => Ok(Some(fair.borrow().await?)),
-			None => Ok(None),
+// Control and fixture pools have no fair-share gate. Track their owners
+// too, so an independent child never queues behind a saturated parent.
+struct Admission {
+	active: Arc<AtomicUsize>,
+	_permit: Option<Permit>,
+}
+
+impl Drop for Admission {
+	fn drop(&mut self) {
+		self.active.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// Keep SQLx's error as the source: [`named_acquire_error`] looks for it, and a
+/// log must name the cause.
+fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
+	let code = match &error {
+		sqlx::Error::Database(db) => db.code().map(|code| code.into_owned()),
+		_ => None,
+	};
+	let kind = match &error {
+		sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+			DatabaseErrorKind::Connection
 		}
+		sqlx::Error::PoolTimedOut => DatabaseErrorKind::Timeout,
+		_ => code
+			.as_deref()
+			.and_then(classify_code)
+			.unwrap_or(DatabaseErrorKind::Transaction),
+	};
+	let message = match &error {
+		sqlx::Error::Database(db) => db.message().to_owned(),
+		other => other.to_string(),
+	};
+	let mut mapped = DatabaseError::new(kind, message);
+	if let Some(code) = code {
+		mapped = mapped.with_code(code);
+	}
+	mapped.with_source(error).into()
+}
+
+/// No connection was handed out, so no transaction can be open.
+pub(crate) const NOT_OPENED_CODE: &str = "database_connection_not_opened";
+
+/// Marks an error as raised before `BEGIN` was sent, whatever SQLSTATE it
+/// carries. A connection or timeout kind otherwise means that a disposal is
+/// unconfirmed.
+#[derive(Debug, thiserror::Error)]
+#[error("no transaction was opened")]
+struct NeverOpened(#[source] reinhardt::core::exception::Error);
+
+/// Whether `error` was raised before `BEGIN` was sent.
+pub(super) fn never_opened(error: &DatabaseError) -> bool {
+	std::error::Error::source(error).is_some_and(|source| source.is::<NeverOpened>())
+}
+
+/// Name an acquisition failure and mark that nothing was opened. A SQLSTATE,
+/// such as 57P03 while PostgreSQL starts, stays the error's code.
+fn not_opened(
+	name: Option<&str>,
+	size: usize,
+	error: reinhardt::core::exception::Error,
+) -> reinhardt::core::exception::Error {
+	let error = named_acquire_error(name, size, error);
+	let Some((kind, message, code)) = error.database_error().map(|error| {
+		(
+			error.kind(),
+			error.message().to_owned(),
+			error.code().unwrap_or(NOT_OPENED_CODE).to_owned(),
+		)
+	}) else {
+		return error;
+	};
+	DatabaseError::new(kind, message)
+		.with_code(code)
+		.with_source(NeverOpened(error))
+		.into()
+}
+
+#[cfg(test)]
+pub(super) struct TestBeginPause {
+	pub(super) entered: Arc<tokio::sync::Notify>,
+	pub(super) proceed: Arc<tokio::sync::Notify>,
+}
+
+struct Guarded<F> {
+	// Declared before `future` so cancellation inserts `disposal` into
+	// `IN_FLIGHT` before dropping `conn` triggers SQLx's rollback/after_release.
+	disposal: Option<super::disposal::PendingDisposal>,
+	future: F,
+}
+
+struct Opening {
+	// Declared before `tx` so cancellation during `visibility::check_in`
+	// inserts `disposal` into `IN_FLIGHT` before dropping `tx`.
+	disposal: Option<super::disposal::PendingDisposal>,
+	tx: BoundedTransaction,
+}
+
+impl Opening {
+	/// Roll back a transaction whose first check failed with `error`, and return
+	/// the error its caller gets.
+	async fn abandon(
+		self,
+		error: reinhardt::core::exception::Error,
+	) -> reinhardt::core::exception::Error {
+		let Self { mut disposal, tx } = self;
+		if let Some(d) = disposal.as_mut() {
+			d.register_before_terminal();
+		}
+		if let Err(rollback_error) = Box::new(tx).rollback().await {
+			tracing::warn!(%rollback_error, "rolling back after visibility check failed");
+			return unconfirmed_rollback_with(error, rollback_error);
+		}
+		if let Some(d) = disposal.as_mut() {
+			d.confirm();
+		}
+		error
+	}
+}
+
+impl Bounded {
+	#[cfg(test)]
+	pub(super) fn pause_next_begin(&self, pause: TestBeginPause) {
+		*self
+			.begin_pause
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+	}
+
+	async fn admit(&self) -> DriverResult<Admission> {
+		let independent = super::native::ownership::independent()?;
+		let permit = match &self.fair {
+			Some(fair) if independent => Some(fair.continuation()?),
+			Some(fair) => Some(fair.borrow().await?),
+			None => None,
+		};
+		let previous = self.active.fetch_add(1, Ordering::Relaxed);
+		let admission = Admission {
+			active: self.active.clone(),
+			_permit: permit,
+		};
+		if independent && previous >= self.size {
+			return Err(pool_busy(self.name.unwrap_or("unnamed"), self.size));
+		}
+		Ok(admission)
 	}
 
 	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
-		let _permit = self.admit().await?;
-		bounded(self.deadline, work)
+		let _permit = bounded(within(None), self.admit()).await?;
+		bounded(within(self.deadline), work)
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))
 	}
 
-	async fn start(
-		&self,
-		work: impl Future<Output = DriverResult<Box<dyn TransactionExecutor>>>,
-	) -> DriverResult<Box<dyn TransactionExecutor>> {
-		let permit = self.admit().await?;
-		let inner = bounded(self.deadline, work)
-			.await
-			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
-		let mut tx = BoundedTransaction {
-			inner,
-			deadline: self.deadline,
-			unanswered: false,
-			_permit: permit,
-		};
-		// Under a unit of work, the first statements take the gate's shared
-		// lock and compare the epoch (ADR 0153).
-		if let Some((task, label)) = super::visibility::current()
-			&& let Err(error) = super::visibility::check_in(&mut tx, task, label).await
-		{
-			let _ = Box::new(tx).rollback().await;
-			return Err(error);
-		}
-		Ok(Box::new(tx))
+	/// Keep the concrete owner for native callers. ORM entry points erase it
+	/// only after the same visibility check and cancellation guard are installed.
+	pub(super) async fn open(&self, serializable: bool) -> DriverResult<Box<Remembering>> {
+		let isolation = serializable.then_some(IsolationLevel::Serializable);
+		self.start(isolation).await
 	}
 
-	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
-		debug_assert!(
-			super::visibility::current().is_none(),
-			"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction"
+	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0257).
+	/// It reads one repeatable snapshot. A unit of work, or a child task that
+	/// inherited its parent's epoch, has that snapshot checked against the
+	/// Visibility Epoch (ADR 0153) like any other transaction, but without the
+	/// gate's lock: nothing that commits later can show up in a snapshot that was
+	/// already checked.
+	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
+		let (mut opening, _) = self.begin_physical(None).await?;
+		// PostgreSQL requires SET TRANSACTION before any other statement.
+		let ready = async {
+			opening
+				.tx
+				.execute(
+					"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+					vec![],
+				)
+				.await?;
+			super::visibility::check_snapshot(&mut opening.tx).await
+		}
+		.await;
+		if let Err(error) = ready {
+			return Err(opening.abandon(error).await);
+		}
+		let Opening { disposal, tx } = opening;
+		Ok(Box::new(Remembering::new_with_disposal(
+			Box::new(tx),
+			disposal,
+		)))
+	}
+
+	async fn start(&self, isolation: Option<IsolationLevel>) -> DriverResult<Box<Remembering>> {
+		let (opening, identified) = self.begin_physical(isolation).await?;
+		self.finish_start(opening, identified).await
+	}
+
+	/// Send `BEGIN`, and say whether the backend was identified before it.
+	async fn begin_physical(
+		&self,
+		isolation: Option<IsolationLevel>,
+	) -> DriverResult<(Opening, bool)> {
+		let permit = bounded(within(None), self.admit()).await?;
+		if super::disposal::should_track() {
+			return Ok((self.begin_tracked(permit, isolation).await?, true));
+		}
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
+		let limit = within(self.deadline);
+		let inner = match isolation {
+			Some(level) => bounded(limit, self.inner.begin_with_isolation(level)).await,
+			None => bounded(limit, self.inner.begin()).await,
+		}
+		.map_err(|error| named_acquire_error(self.name, self.size, error))?;
+		Ok((
+			Opening {
+				disposal: None,
+				tx: BoundedTransaction {
+					_held: super::provider_io::Held::enter(),
+					inner,
+					deadline: self.deadline,
+					unanswered: false,
+					_permit: permit,
+				},
+			},
+			false,
+		))
+	}
+
+	/// Acquire the connection and capture exact backend identity *before*
+	/// sending `BEGIN` so cancellation anywhere in `BEGIN`, `visibility::check_in`,
+	/// `stage_events`, or `scope::enter` retains the exact `DisposalKey` and
+	/// supervisor `DisposalHold` until physical rollback completes (ADR 0234).
+	async fn begin_tracked(
+		&self,
+		permit: Admission,
+		isolation: Option<IsolationLevel>,
+	) -> DriverResult<Opening> {
+		let mut conn = bounded(within(self.deadline), async {
+			self.inner.pool().acquire().await.map_err(map_sqlx_error)
+		})
+		.await
+		.map_err(|error| not_opened(self.name, self.size, error))?;
+
+		let mut select = Query::select();
+		super::disposal::select_backend_identity(&mut select);
+		let lookup = select.to_string(PostgresQueryBuilder);
+		let row: super::disposal::BackendIdentityRow = bounded(within(self.deadline), async {
+			sqlx::query_as(&lookup)
+				.fetch_one(&mut *conn)
+				.await
+				.map_err(map_sqlx_error)
+		})
+		.await
+		.map_err(|error| not_opened(self.name, self.size, error))?;
+		let identity = row.into_identity();
+		let mut disposal = super::disposal::take_slot_with_probe(
+			identity,
+			Some(Arc::clone(&self.connect_options)),
 		);
-		Box::pin(
+
+		#[cfg(test)]
+		{
+			let pause = self
+				.begin_pause
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.take();
+			if let Some(pause) = pause {
+				pause.entered.notify_one();
+				pause.proceed.notified().await;
+			}
+		}
+
+		// From here on the caller's deadline waits (ADR 0234).
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
+
+		// Mark `begin_pending` before issuing `BEGIN` so either a deadline
+		// timeout or outer cancellation (where SQLx's `transaction_depth` is
+		// still 0 and `Rollback::drop` queues nothing) causes `after_release`
+		// to roll back any orphaned `BEGIN` before returning the connection.
+		if let Some(d) = disposal.as_mut() {
+			d.mark_begin_pending();
+		}
+
+		let statement = isolation.map(|level| {
+			std::borrow::Cow::Owned(format!(
+				"BEGIN ISOLATION LEVEL {}",
+				level.to_sql(DatabaseType::Postgres)
+			))
+		});
+		// Own the connection-bearing future *outside* `tokio::time::timeout` so
+		// `Elapsed` lets us call `register_before_terminal()` before dropping
+		// `conn` can trigger SQLx's background `run_after_release` hook.
+		let mut guarded = Guarded {
+			disposal,
+			future: Box::pin(sqlx::Transaction::begin(conn, statement)),
+		};
+		let tx = match timed(within(self.deadline), &mut guarded.future).await {
+			Ok(Ok(tx)) => {
+				if let Some(d) = guarded.disposal.as_mut() {
+					d.clear_begin_pending();
+				}
+				tx
+			}
+			Ok(Err(sqlx_error)) => {
+				let error = map_sqlx_error(sqlx_error);
+				if !super::native::is_unconfirmed_disposal_framework(&error)
+					&& let Some(mut disposal) = guarded.disposal.take()
+				{
+					disposal.confirm();
+				} else if let Some(d) = guarded.disposal.as_mut() {
+					d.register_before_terminal();
+				}
+				return Err(named_acquire_error(self.name, self.size, error));
+			}
+			Err(_elapsed) => {
+				if let Some(d) = guarded.disposal.as_mut() {
+					d.register_before_terminal();
+				}
+				return Err(named_acquire_error(self.name, self.size, unanswered()));
+			}
+		};
+		let inner: Box<dyn TransactionExecutor> =
+			Box::new(reinhardt::db::backends::dialect::postgres::PgTransactionExecutor::new(tx));
+		Ok(Opening {
+			disposal: guarded.disposal.take(),
+			tx: BoundedTransaction {
+				_held: super::provider_io::Held::enter(),
+				inner,
+				deadline: self.deadline,
+				unanswered: false,
+				_permit: permit,
+			},
+		})
+	}
+
+	async fn finish_start(
+		&self,
+		mut opening: Opening,
+		already_identified: bool,
+	) -> DriverResult<Box<Remembering>> {
+		// Under a unit of work (or a parent-correlated child task carrying an
+		// expected Visibility Epoch), the first statements take the gate's
+		// shared lock and compare the epoch (ADR 0153, ADR 0234).
+		let visibility_error = match super::visibility::current() {
+			Some((task, label)) => super::visibility::check_in(&mut opening.tx, task, label)
+				.await
+				.err(),
+			None => super::visibility::check_expected_in(&mut opening.tx)
+				.await
+				.err(),
+		};
+		if let Some(error) = visibility_error {
+			return Err(opening.abandon(error).await);
+		}
+		let Opening { disposal, tx } = opening;
+		let mut owner = Box::new(Remembering::new_with_disposal(Box::new(tx), disposal));
+		if let Err(error) = owner
+			.stage_events(self.publication, &self.connect_options, already_identified)
+			.await
+		{
+			if let Err(rollback_error) = owner.rollback().await {
+				tracing::warn!(%rollback_error, "rolling back after event staging failed");
+				return Err(unconfirmed_rollback_with(error, rollback_error));
+			}
+			return Err(error);
+		}
+		Ok(owner)
+	}
+
+	/// An autocommit stream has no transaction to compare the Visibility Epoch
+	/// in, so a caller that is checked is refused instead of reading unchecked.
+	fn stream<'a>(&'a self, stream: RowStream<'a>) -> DriverResult<RowStream<'a>> {
+		if super::visibility::required() {
+			return Err(DatabaseError::new(
+				DatabaseErrorKind::Unsupported,
+				"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction",
+			)
+			.into());
+		}
+		Ok(Box::pin(
 			futures_util::stream::once(async move {
 				let permit = self.admit().await?;
 				Ok::<_, reinhardt::core::exception::Error>(
@@ -310,7 +857,7 @@ impl Bounded {
 				)
 			})
 			.try_flatten(),
-		)
+		))
 	}
 }
 
@@ -327,7 +874,7 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_generated(built, chunk_size, context)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	fn database_type(&self) -> DatabaseType {
 		self.inner.database_type()
@@ -434,7 +981,7 @@ impl DatabaseBackend for Bounded {
 		chunk_size: usize,
 	) -> DriverResult<RowStream<'a>> {
 		let stream = self.inner.fetch_stream(sql, params, chunk_size)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	fn fetch_stream_with_context<'a>(
 		&'a self,
@@ -446,7 +993,7 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_with_context(sql, params, chunk_size, context)?;
-		Ok(self.stream(stream))
+		self.stream(stream)
 	}
 	async fn fetch_optional(
 		&self,
@@ -481,17 +1028,16 @@ impl DatabaseBackend for Bounded {
 			.await
 	}
 	async fn begin(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin()).await
+		Ok(self.start(None).await?)
 	}
 	async fn begin_write(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin_write()).await
+		Ok(self.start(Some(IsolationLevel::ReadCommitted)).await?)
 	}
 	async fn begin_with_isolation(
 		&self,
 		isolation_level: IsolationLevel,
 	) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin_with_isolation(isolation_level))
-			.await
+		Ok(self.start(Some(isolation_level)).await?)
 	}
 	/// `DatabaseConnection::into_postgres` finds the pool through this.
 	fn as_any(&self) -> &dyn std::any::Any {
@@ -505,7 +1051,9 @@ struct BoundedTransaction {
 	/// Once the deadline passed, the connection is gone in all but name: nothing
 	/// more is sent on it, and dropping it returns its pool slot.
 	unanswered: bool,
-	_permit: Option<Permit>,
+	_permit: Admission,
+	// Count the physical transaction through commit, rollback or cancellation.
+	_held: super::provider_io::Held,
 }
 
 impl BoundedTransaction {
@@ -517,7 +1065,12 @@ impl BoundedTransaction {
 		if *gone {
 			return Err(unanswered());
 		}
-		match timed(deadline, work).await {
+		let limit = within(deadline);
+		// Nothing was sent, so the connection can still roll back in order.
+		if limit.is_some_and(|limit| limit.is_zero()) {
+			return Err(unanswered());
+		}
+		match timed(limit, work).await {
 			Ok(result) => result,
 			Err(_) => {
 				*gone = true;
@@ -800,14 +1353,19 @@ impl TransactionExecutor for BoundedTransaction {
 		if self.unanswered {
 			return Err(unanswered());
 		}
-		bounded(self.deadline, self.inner.commit()).await
+		// Once sent, a COMMIT without an answer may have taken effect.
+		// `Publication::committed` reports it as unknown, never as retryable.
+		bounded(within_end(self.deadline), self.inner.commit()).await
 	}
 	async fn rollback(self: Box<Self>) -> DriverResult<()> {
-		// The server rolls back on its own once the connection is gone.
+		// The server rolls back on its own once the connection is gone, but
+		// disposal has not been confirmed before returning here.
 		if self.unanswered {
-			return Ok(());
+			return Err(unconfirmed_rollback(unanswered()));
 		}
-		bounded(self.deadline, self.inner.rollback()).await
+		// Only an answered ROLLBACK proves that the locks are gone, so it gets the
+		// time a COMMIT gets, also when a settlement has none left.
+		bounded(within_end(self.deadline), self.inner.rollback()).await
 	}
 	async fn savepoint(&mut self, name: &str) -> DriverResult<()> {
 		Self::call(

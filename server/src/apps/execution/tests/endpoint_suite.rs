@@ -1,4 +1,5 @@
 //! Django-style endpoint suites live beside the application they exercise.
+#![recursion_limit = "256"] // Layout of conducted_threads test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/endpoint.rs"]
 mod endpoint;
@@ -60,6 +61,9 @@ mod authorization_openapi;
 mod authorization_policies;
 #[path = "../../identity/tests/tenant_authority.rs"]
 mod tenant_authority;
+
+#[path = "../../drives/tests/publication.rs"]
+mod drive_publication;
 
 #[path = "../../workspaces/tests/channel_attachments.rs"]
 mod channel_attachments;

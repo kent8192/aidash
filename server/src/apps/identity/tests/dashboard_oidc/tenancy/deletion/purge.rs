@@ -508,20 +508,38 @@ async fn a_purge_step_that_meets_a_restore_deletes_nothing(
 	let mut claimed = tenant_purge::claim(&d.federation.store).await.unwrap();
 	assert_eq!(claimed.len(), 1);
 	let deletion = claimed.remove(0);
-	let pool = d.federation.store.pool.fixture_driver();
-	let mut restore = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM tenant_deletions WHERE id = $1 FOR UPDATE")
-		.bind(deletion.id)
-		.execute(&mut *restore)
+	let mut restore = d
+		.federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		restore.as_mut(),
+		aidash_server::database::lock_order::LockResource::TenantDeletions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			deletion.id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("tenant_deletions"))
+			.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(deletion.id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	let store = d.federation.store.clone();
 	let purge = tokio::spawn(async move { tenant_purge::purge_tenant(&store, deletion).await });
 	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 	assert!(!purge.is_finished(), "the step must wait for the row lock");
 
 	// Act
-	sqlx::query(
+	aidash_server::database::native::query(
 		"UPDATE tenant_deletions SET restored_at = now(), restored_by_kind = 'deployment_administrator', \
 		 purge_lease = NULL, purge_leased_until = NULL WHERE tenant = $1 AND restored_at IS NULL",
 	)
@@ -561,10 +579,11 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 			.path()
 			.join("tenants")
 			.join(&hash)
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
-			.join(&digest);
+			.join(&digest)
+			.join("g1");
 		let temporary = directory
 			.path()
 			.join("temporary")

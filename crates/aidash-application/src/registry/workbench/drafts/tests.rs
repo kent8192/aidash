@@ -1,5 +1,9 @@
 use super::*;
-use crate::ports::registry::{DefinitionLookup, workbench::DraftAuthority};
+use crate::outside_tx::Within;
+use crate::ports::registry::{
+	DefinitionLookup,
+	workbench::{DraftAuthority, DraftScope},
+};
 use crate::ports::registry::{DefinitionWriter, workbench::PublicationScope};
 use aidash_domain::registry::workbench::{RegistrationEvidence, RegistrationRecord, ShareRecord};
 use aidash_domain::{
@@ -9,9 +13,109 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
+
+async fn create(repository: &Repository, input: CreateDraft) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::create(repository, outside, input).await,
+	))
+	.await
+}
+async fn save(repository: &Repository, id: Uuid, input: SaveDraft) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::save(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn list(repository: &Repository, page: DraftPage) -> Result<Vec<Draft>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::list(repository, outside, page).await,
+	))
+	.await
+}
+async fn get(repository: &Repository, id: Uuid) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::get(repository, outside, id).await,
+	))
+	.await
+}
+async fn duplicate(repository: &Repository, id: Uuid, input: RevisionInput) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::duplicate(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn share(repository: &Repository, id: Uuid, input: ShareInput) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::share(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn shares(repository: &Repository, id: Uuid) -> Result<Vec<DraftShare>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::shares(repository, outside, id).await,
+	))
+	.await
+}
+async fn transfer(repository: &Repository, id: Uuid, input: TransferInput) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::transfer(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn archive(repository: &Repository, id: Uuid, input: ArchiveInput) -> Result<Draft> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::archive(repository, outside, id, input).await,
+	))
+	.await
+}
+async fn pub_register(
+	repository: &Repository,
+	validation: &crate::registry::DefinitionValidation,
+	id: Uuid,
+	input: RevisionInput,
+) -> Result<aidash_domain::registry::workbench::Registration> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| publication::register(repository, outside, validation, id, input).await,
+	))
+	.await
+}
+async fn pub_validate(
+	repository: &Repository,
+	validation: &crate::registry::DefinitionValidation,
+	id: Uuid,
+	input: RevisionInput,
+) -> Result<aidash_domain::registry::workbench::Validation> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| publication::validate(repository, outside, validation, id, input).await,
+	))
+	.await
+}
+async fn pub_versions(
+	repository: &Repository,
+	id: Uuid,
+) -> Result<Vec<aidash_domain::registry::workbench::RegisteredVersion>> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| publication::versions(repository, outside, id).await,
+	))
+	.await
+}
 #[fixture]
 fn draft() -> Draft {
 	Draft {
@@ -64,6 +168,25 @@ impl Repository {
 	fn logs(&self) -> Vec<String> {
 		self.log.lock().unwrap().clone()
 	}
+	fn make_scope(&self) -> Scope {
+		Scope {
+			denied_dependency: None,
+			definitions: crate::test_support::builtin_entries("aidash://node")
+				.into_iter()
+				.chain(self.definitions.clone())
+				.map(|entry| ((entry.id.clone(), entry.version.clone()), entry))
+				.collect(),
+			draft: self.draft.clone(),
+			log: self.log.clone(),
+			deny: self.deny,
+			pages: self.pages.clone(),
+			deployment_administrator: self.deployment_administrator,
+			previous: self.previous,
+			completed: self.completed,
+			inserted: self.inserted,
+			fail_documents: self.fail_documents,
+		}
+	}
 }
 struct Scope {
 	definitions: std::collections::BTreeMap<(String, String), Entry>,
@@ -83,9 +206,7 @@ impl Scope {
 		self.log.lock().unwrap().push(value.into());
 	}
 }
-#[async_trait]
 impl DraftRepository for Repository {
-	type Scope = Scope;
 	fn principal(&self) -> Principal {
 		if self.deployment_administrator {
 			return Principal::DeploymentAdministrator;
@@ -98,46 +219,71 @@ impl DraftRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://node"
 	}
-	async fn begin(&self) -> Result<Scope> {
-		self.log.lock().unwrap().push("begin".into());
-		Ok(Scope {
-			denied_dependency: None,
-			definitions: crate::test_support::builtin_entries("aidash://node")
-				.into_iter()
-				.chain(self.definitions.clone())
-				.map(|entry| ((entry.id.clone(), entry.version.clone()), entry))
-				.collect(),
-			draft: self.draft.clone(),
-			log: self.log.clone(),
-			deny: self.deny,
-			pages: self.pages.clone(),
-			deployment_administrator: self.deployment_administrator,
-			previous: self.previous,
-			completed: self.completed,
-			inserted: self.inserted,
-			fail_documents: self.fail_documents,
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.log.lock().unwrap().push("begin".into());
+			let mut scope = self.make_scope();
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				self.log.lock().unwrap().push("commit".into());
+			}
+			result
 		})
 	}
-	async fn embed_reference_images(
-		&self,
-		reference: &aidash_domain::registry::EntityRef,
-		images: &[aidash_domain::registry::knowledge::ValidatedImage],
-	) -> Result<(Entry, Vec<Vec<f32>>)> {
-		self.log.lock().unwrap().push("image-embedding".into());
-		if self.fail_image_embedding {
-			return Err(Error::upstream(
-				crate::upstream::Service::Semantic,
-				"embed images",
-				"embedding unavailable",
-			));
-		}
-		let entry = self
-			.definitions
-			.iter()
-			.find(|entry| entry.id == reference.id && entry.version == reference.version)
-			.cloned()
-			.ok_or(Error::Forbidden)?;
-		Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
+	fn with_publication_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		_preview: Option<&Entry>,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PublicationScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.log.lock().unwrap().push("begin".into());
+			let mut scope = self.make_scope();
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				self.log.lock().unwrap().push("commit".into());
+			}
+			result
+		})
+	}
+	fn embed_reference_images<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		reference: &'o aidash_domain::registry::EntityRef,
+		images: &'o [aidash_domain::registry::knowledge::ValidatedImage],
+	) -> BoxFuture<'o, Result<(Entry, Vec<Vec<f32>>)>> {
+		Box::pin(async move {
+			self.log.lock().unwrap().push("image-embedding".into());
+			if self.fail_image_embedding {
+				return Err(Error::upstream(
+					crate::upstream::Service::Semantic,
+					"embed images",
+					"embedding unavailable",
+				));
+			}
+			let entry = self
+				.definitions
+				.iter()
+				.find(|entry| entry.id == reference.id && entry.version == reference.version)
+				.cloned()
+				.ok_or(Error::Forbidden)?;
+			Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
+		})
 	}
 }
 #[async_trait]
@@ -292,10 +438,6 @@ impl DraftScope for Scope {
 		self.draft.revision += 1;
 		Ok(())
 	}
-	async fn commit(self) -> Result<()> {
-		self.record("commit");
-		Ok(())
-	}
 }
 #[rstest]
 #[tokio::test]
@@ -384,7 +526,7 @@ async fn same_agent_id_at_another_version_still_requires_dependency_authority(
 	mut entry: Entry,
 ) {
 	let repository = Repository::new(draft.clone());
-	let mut scope = repository.begin().await.unwrap();
+	let mut scope = repository.make_scope();
 	let mut model = scope.definition("model", "2.0.0").await.unwrap();
 	model.id = entry.id.clone();
 	let reference = aidash_domain::registry::EntityRef {
@@ -542,7 +684,7 @@ async fn incomplete_cursor_does_not_query_a_page(draft: Draft) {
 		.to_string(),
 		"draft cursor requires both timestamp and ID"
 	);
-	assert_eq!(repository.logs(), ["begin"]);
+	assert!(repository.logs().is_empty());
 }
 #[rstest]
 #[tokio::test]
@@ -1008,7 +1150,7 @@ async fn publication_embeds_all_reference_images_before_writes(
 	let mut repository = Repository::new(draft.clone());
 	repository.fail_image_embedding = fail;
 	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
-	let result = publication::register(
+	let result = pub_register(
 		&repository,
 		&validation(),
 		draft.id,
@@ -1059,7 +1201,7 @@ async fn publication_checks_evidence_before_definition_and_event(mut draft: Draf
 	draft.entry = serde_json::to_value(entry).unwrap();
 	let mut repository = Repository::new(draft.clone());
 	repository.completed = true;
-	let registered = publication::register(
+	let registered = pub_register(
 		&repository,
 		&validation(),
 		draft.id,
@@ -1106,7 +1248,7 @@ async fn existing_version_cannot_be_rebound(
 		behavioral_tested: true,
 	});
 	assert_eq!(
-		publication::register(
+		pub_register(
 			&repository,
 			&validation(),
 			draft.id,
@@ -1137,7 +1279,7 @@ async fn repeat_registration_preserves_original_test_evidence(mut draft: Draft, 
 		json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]);
 	let mut repository = Repository::new(draft.clone());
 	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
-	let mut preview = repository.begin().await.unwrap();
+	let mut preview = repository.make_scope();
 	let saved =
 		super::super::validate_content(&mut preview, &validation(), &draft, repository.node_id())
 			.await
@@ -1151,7 +1293,7 @@ async fn repeat_registration_preserves_original_test_evidence(mut draft: Draft, 
 	repository.completed = true;
 	repository.inserted = false;
 	repository.fail_image_embedding = true;
-	let registered = publication::register(
+	let registered = pub_register(
 		&repository,
 		&validation(),
 		draft.id,
@@ -1179,7 +1321,7 @@ async fn private_document_failure_prevents_registration_and_commit(mut draft: Dr
 	let mut repository = Repository::new(draft.clone());
 	repository.fail_documents = true;
 	assert_eq!(
-		publication::register(
+		pub_register(
 			&repository,
 			&validation(),
 			draft.id,
@@ -1211,7 +1353,7 @@ async fn private_document_failure_prevents_registration_and_commit(mut draft: Dr
 #[tokio::test]
 async fn advisory_validation_reports_content_failure_after_read_commit(draft: Draft) {
 	let repository = Repository::new(draft.clone());
-	let checked = publication::validate(
+	let checked = pub_validate(
 		&repository,
 		&validation(),
 		draft.id,
@@ -1232,7 +1374,7 @@ async fn version_history_includes_unregistered_adopted_source(mut draft: Draft, 
 	draft.source_id = Some("managed".into());
 	draft.source_version = Some("0.9.0".into());
 	let repository = Repository::new(draft.clone());
-	let versions = publication::versions(&repository, draft.id).await.unwrap();
+	let versions = pub_versions(&repository, draft.id).await.unwrap();
 	assert_eq!(versions.len(), 1);
 	assert_eq!(versions[0].entry.version, "0.9.0");
 	assert_eq!(versions[0].draft_revision, None);
@@ -1263,7 +1405,7 @@ async fn reference_image_version_history_uses_the_canonical_private_digest(
 	draft.source_version = Some("1.0.0".into());
 	let mut repository = Repository::new(draft.clone());
 	repository.definitions.push(source);
-	let versions = publication::versions(&repository, draft.id).await.unwrap();
+	let versions = pub_versions(&repository, draft.id).await.unwrap();
 	assert_eq!(versions.len(), 1);
 	assert_eq!(
 		versions[0].draft_knowledge_digest,
@@ -1325,7 +1467,7 @@ async fn generated_document_sources_follow_current_draft_content(
 	};
 	let mut repository = Repository::new(draft.clone());
 	repository.definitions = vec![old_source.clone(), explicit.clone()];
-	let mut scope = repository.begin().await.unwrap();
+	let mut scope = repository.make_scope();
 	let validated = crate::registry::workbench::validate_content(
 		&mut scope,
 		&validation(),
@@ -1334,7 +1476,7 @@ async fn generated_document_sources_follow_current_draft_content(
 	)
 	.await
 	.unwrap();
-	let registered = publication::register(
+	let registered = pub_register(
 		&repository,
 		&validation(),
 		draft.id,

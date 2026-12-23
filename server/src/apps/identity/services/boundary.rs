@@ -143,8 +143,19 @@ impl AccessBoundary {
 		}
 		let token = bearer(&request.headers);
 		let mut binding = runtime.store.pool.clone();
+		let mut app_token = false;
 		let actor = if let Some(caller) = request.extensions.get::<super::configurator::Caller>() {
 			Actor::Subject(caller.identity)
+		} else if let Some(token) =
+			token.filter(|token| crate::apps::collections::scope_token::recognizes(token))
+		{
+			if !matches!(request.uri.path(), "/api/app" | "/api/app/drive/content") {
+				return Err(Error::Forbidden);
+			}
+			let (identity, scope) = crate::apps::collections::scope_token::verify(runtime, token)?;
+			request.extensions.insert(scope);
+			app_token = true;
+			Actor::Subject(identity)
 		} else if let Some(token) =
 			token.filter(|token| deployment_administrator_token::recognizes(token))
 		{
@@ -185,7 +196,7 @@ impl AccessBoundary {
 			request.extensions.insert(origin);
 			actor
 		};
-		if let Actor::Subject(identity) = &actor {
+		if !app_token && let Actor::Subject(identity) = &actor {
 			// Even identity-only endpoints that do not open an Access transaction
 			// are new protected operations. User-issued bearer credentials retain
 			// their original source Mapping and must check the common authority.
@@ -268,9 +279,9 @@ impl Middleware for AccessBoundary {
 			if let (Some(origin), Some(registration)) = (browser.as_ref(), registration_decision)
 				&& request.method != Method::GET
 			{
-				// A decision locks the registration's identity for update in its own
-				// transaction, while the Deployment Administrator lease below holds a shared lock on
-				// the Deployment Administrator's identity: deciding one's own request could never finish.
+				// Nobody decides their own registration. Every other write checks the
+				// Deployment Administrator's grant in the transaction that writes
+				// (ADR 0234), so no transaction of this boundary is open beside it.
 				let identity = runtime
 					.store
 					.pool
@@ -282,31 +293,12 @@ impl Middleware for AccessBoundary {
 					return Err(Error::Forbidden);
 				}
 			}
-			let mut deployment_administrator_lease =
-				if matches!(actor, Some(Actor::DeploymentAdministrator))
-					&& request.method != Method::GET
-					&& request.method != Method::HEAD
-					&& request.method != Method::OPTIONS
-					&& let Some(origin) = browser
-				{
-					// Deployment Administrator grants are Deployment-wide.
-					let mut lease = runtime.store.pool.begin(&TenancyScope::NoTenant).await?;
-					origin
-						.require_deployment_administrator(&mut lease, true)
-						.await?;
-					Some(lease)
-				} else {
-					None
-				};
 			let _visibility = if self.visibility {
 				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
 			} else {
 				None
 			};
 			let mut response = next.handle(request).await?;
-			if let Some(lease) = deployment_administrator_lease.take() {
-				lease.commit().await?;
-			}
 			if matches!(
 				self.requirement,
 				Requirement::Authenticated

@@ -3,7 +3,7 @@ use super::{
 	SandboxRepository,
 	execution::{ExecutionRepository, ExecutionScope},
 };
-use crate::{Result, ports::ModelProvider};
+use crate::{OutsideTx, Result, outside_tx::Within, ports::ModelProvider};
 use aidash_domain::{
 	model::ModelConfig,
 	registry::workbench::{
@@ -12,8 +12,9 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 #[async_trait]
 pub trait AdmissionScope: ExecutionScope {
@@ -28,9 +29,46 @@ pub trait AdmissionScope: ExecutionScope {
 		conversation: Value,
 	) -> Result<TestSession>;
 }
-#[async_trait]
+/// Work that borrows one [`AdmissionScope`] and leaves the transaction with its scope.
+pub type AdmissionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn AdmissionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait AdmissionRepository: ExecutionRepository + SandboxRepository {
-	async fn begin_admission(&self) -> Result<Box<dyn AdmissionScope + '_>>;
+	fn with_admission<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: AdmissionScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+}
+
+pub async fn with_admission<'o, T: Send + 'static>(
+	repository: &'o dyn AdmissionRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn AdmissionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_admission(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("admission scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("admission scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("admission scope lost its value".into()))
 }
 pub trait SandboxModels: Send + Sync {
 	fn provider(

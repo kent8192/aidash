@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::harness::Harness;
+use reinhardt::query::ExprTrait as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 #[path = "../../execution/tests/support/fixtures.rs"]
@@ -51,13 +52,33 @@ async fn thread_live_runs_continue_to_an_older_paused_run(
 		.fetch_one(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	sqlx::query(
-		"UPDATE task_executions SET control = 'PAUSED', updated_at = now() - interval '30 days' WHERE id = $1",
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(old)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control"), "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(old)),
+				);
+		},
 	)
-	.bind(old)
-	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	for _ in 0..50 {
 		let (status, task) = common::request(
 			&app,
@@ -300,8 +321,38 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 		resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 	}));
 	let pending = aidash_domain::run_state::encode(&waiting, &Default::default()).unwrap();
-	sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1, created_at = now() - interval '30 days', updated_at = now() - interval '30 days' WHERE id = $2")
-		.bind(pending).bind(run_id).execute(f.store.pool.fixture_driver()).await.unwrap();
+	let mut tx = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("phase"), "WAITING")
+				.value(reinhardt::query::Alias::new("pending"), pending)
+				.value_expr(
+					reinhardt::query::Alias::new("created_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("updated_at"),
+					reinhardt::query::Expr::cust("now() - interval '30 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let count = || async {
 		sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM authorization_decisions")
 			.fetch_one(f.store.pool.fixture_driver())
@@ -325,13 +376,36 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 			let thread = thread["id"].as_str().unwrap();
 			if !measurements.is_empty() {
 				// Add older history while keeping the current windows identical.
-				sqlx::query(
-					"UPDATE threads SET created_at = created_at - interval '1 year' WHERE id = $1",
+				let thread_id = Uuid::parse_str(thread).unwrap();
+				let mut tx = f
+					.store
+					.pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await
+					.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(
+						thread_id,
+					)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value_expr(
+								reinhardt::query::Alias::new("created_at"),
+								reinhardt::query::Expr::cust("created_at - interval '1 year'"),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(thread_id)),
+							);
+					},
 				)
-				.bind(Uuid::parse_str(thread).unwrap())
-				.execute(f.store.pool.fixture_driver())
 				.await
 				.unwrap();
+				tx.commit().await.unwrap();
 			}
 			let (status, run) = common::request(
 				&app,
@@ -345,10 +419,60 @@ async fn state_decisions_stay_bounded_when_threads_and_runs_double(
 		}
 		// Align the Task, Run, and Conversation windows with the Thread window,
 		// so both measurements reference the same set of recent Threads.
-		sqlx::query("UPDATE tasks SET created_at = threads.created_at FROM threads WHERE tasks.thread_id = threads.id AND tasks.tenant = 'acme'")
-			.execute(f.store.pool.fixture_driver()).await.unwrap();
-		sqlx::query("UPDATE task_executions SET updated_at = tasks.created_at FROM tasks WHERE task_executions.task_id = tasks.id AND task_executions.tenant = 'acme' AND task_executions.id <> $1")
-			.bind(run_id).execute(f.store.pool.fixture_driver()).await.unwrap();
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("created_at"),
+						reinhardt::query::Expr::cust(
+							"(SELECT created_at FROM threads WHERE threads.id = tasks.thread_id)",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("tenant")
+							.eq(reinhardt::query::Expr::value("acme")),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("updated_at"),
+						reinhardt::query::Expr::cust(
+							"(SELECT created_at FROM tasks WHERE tasks.id = task_executions.task_id)",
+						),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("tenant")
+							.eq(reinhardt::query::Expr::value("acme")),
+					)
+					.and_where(
+						reinhardt::query::Expr::col("id").ne(reinhardt::query::Expr::value(run_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		sqlx::query("UPDATE conversations SET created_at = threads.created_at FROM threads WHERE conversations.thread_id = threads.id AND conversations.tenant = threads.tenant AND conversations.tenant = 'acme'")
 			.execute(f.store.pool.fixture_driver()).await.unwrap();
 		// Hold the independent event projection constant while changing the sizes

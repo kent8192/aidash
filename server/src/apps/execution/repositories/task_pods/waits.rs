@@ -1,13 +1,26 @@
 //! Why a Task waits for room for its Task Pod, and for how long (#1384
 //! decisions 10 and 11, #1503).
 use super::super::super::models::task_pods::{TaskLayer, TaskPod};
-use crate::{Result, database::native::Transaction};
-use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
-use aidash_domain::scratch::execution_pod::PodCapacity;
+use crate::{
+	Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::Transaction,
+	},
+	store::Store,
+};
+use aidash_application::{
+	ports::capabilities::execution_pod::ExecutionPodSettings,
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
+use aidash_domain::scratch::{
+	execution_pod::PodCapacity,
+	lifecycle::{CheckpointState, LayerState, MaterializationState},
+};
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as DbError,
-	db::orm::Model,
+	db::{backends::TransactionExecutor, orm::Model},
 	query::{
 		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 		QueryStatementBuilder as _,
@@ -58,6 +71,13 @@ impl WaitKind {
 		}
 	}
 
+	/// The capacity deadline governs only shortages. A Task waiting for its
+	/// own checkpoint, or its Checkpoint Tree, waits on progress instead
+	/// (ADR 0255 §3c).
+	const fn shortage(self) -> bool {
+		!matches!(self, Self::Checkpoint)
+	}
+
 	fn parse(value: &str) -> Self {
 		match value {
 			"cluster" => Self::Cluster,
@@ -102,6 +122,14 @@ struct StoredWait {
 	since: DateTime<Utc>,
 }
 
+/// A wait keeps its start while a shortage follows a shortage; a change
+/// between a shortage and a checkpoint wait starts the clock afresh.
+fn kept_since(existing: Option<&StoredWait>, kind: WaitKind, now: DateTime<Utc>) -> DateTime<Utc> {
+	existing
+		.filter(|wait| wait.kind.shortage() == kind.shortage())
+		.map_or(now, |wait| wait.since)
+}
+
 pub(super) fn gib(bytes: u64) -> String {
 	let tenths = bytes.saturating_mul(10) / (1 << 30);
 	format!("{}.{} GiB", tenths / 10, tenths % 10)
@@ -128,6 +156,9 @@ async fn current(tx: &mut Transaction, task: Uuid) -> Result<Option<StoredWait>>
 	}))
 }
 
+/// Write the wait; every caller computes `since` with `kept_since` or carries
+/// one it read. The checkpoint an earlier wait pinned stays: a shortage that
+/// comes between does not send the Task to a newer one (ADR 0255 §2c).
 async fn upsert(
 	tx: &mut Transaction,
 	tenant: &str,
@@ -136,20 +167,48 @@ async fn upsert(
 	kind: WaitKind,
 	reason: &str,
 ) -> Result<()> {
+	write(tx, tenant, task, since, kind, reason, None).await
+}
+
+/// `pin` replaces the pinned checkpoint, with none when it holds `None`.
+async fn write(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+	since: DateTime<Utc>,
+	kind: WaitKind,
+	reason: &str,
+	pin: Option<Option<Uuid>>,
+) -> Result<()> {
+	let mut changed = vec!["since", "reason", "kind"];
+	if pin.is_some() {
+		changed.push("checkpoint_id");
+	}
 	crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("execution_task_capacity_waits"))
-			.columns(["task_id", "tenant", "since", "reason", "kind"].map(Alias::new))
+			.columns(
+				[
+					"task_id",
+					"tenant",
+					"since",
+					"reason",
+					"kind",
+					"checkpoint_id",
+				]
+				.map(Alias::new),
+			)
 			.values_panic([
 				Expr::value(task),
 				Expr::value(tenant.to_owned()),
 				Expr::value(since),
 				Expr::value(reason.to_owned()),
 				Expr::value(kind.as_str().to_owned()),
+				Expr::value(pin.flatten()),
 			])
 			.on_conflict(
 				OnConflict::columns(["task_id"])
-					.update_columns(["reason", "kind"])
+					.update_columns(changed)
 					.to_owned(),
 			)
 			.to_string(PostgresQueryBuilder),
@@ -160,30 +219,25 @@ async fn upsert(
 }
 
 /// The layers a person may discard to free room: unsaved ones, and missing
-/// volumes whose preservation is blocked, with why (#1710).
+/// volumes whose copies are being recovered, with why (#1710).
 async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<Discardable> {
-	let mut found: Discardable = TaskLayer::objects()
+	Ok(TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_unsaved_at().is_not_null())
-		.filter(TaskLayer::field_discarded_at().is_null())
+		.filter(TaskLayer::field_state().is_in([
+			LayerState::Unsaved.as_str(),
+			LayerState::Recovering.as_str(),
+		]))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.into_iter()
-		.map(|layer| (layer.id, None))
-		.collect();
-	found.extend(
-		TaskLayer::objects()
-			.filter(TaskLayer::field_scratch_space_id().eq(space))
-			.filter(TaskLayer::field_preservation_blocked().is_not_null())
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.into_iter()
-			.filter(super::unsaved::stuck)
-			.map(|layer| (layer.id, layer.preservation_blocked)),
-	);
-	Ok(found)
+		.filter(super::unsaved::discardable)
+		.map(|layer| {
+			let why = (layer.state == LayerState::Recovering.as_str())
+				.then(|| "its volume is missing and its saved copies are being checked".to_owned());
+			(layer.id, why)
+		})
+		.collect())
 }
 
 /// Discardable layers; a blocked preservation carries its reason.
@@ -234,11 +288,7 @@ pub(crate) async fn record_with_live(
 		});
 	}
 	if kind == WaitKind::Checkpoint {
-		let since = existing.map_or_else(Utc::now, |wait| wait.since);
-		let reason =
-			"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
-		upsert(tx, tenant, task, since, kind, &reason).await?;
-		return Ok(CapacityWait { since, reason });
+		return record_checkpoint(tx, tenant, task, None).await;
 	}
 	let now = Utc::now();
 	let pods = TaskPod::objects()
@@ -278,12 +328,170 @@ pub(crate) async fn record_with_live(
 			let named = named_holders(&pods, task);
 			let details = details(tx, &named).await?;
 			let unsaved = unsaved_layers(tx, space).await?;
-			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked, now)
+			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked)
 		}
 	};
-	let since = existing.map_or(now, |wait| wait.since);
+	let since = kept_since(existing.as_ref(), kind, now);
 	upsert(tx, tenant, task, since, kind, &reason).await?;
 	Ok(CapacityWait { since, reason })
+}
+
+/// Record that `task` waits for a checkpoint: the one it pinned, when it
+/// asked for a copy, or its own Layer's save. Run in the placement
+/// transaction, which holds the Space lock.
+pub(crate) async fn record_checkpoint(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+	checkpoint: Option<Uuid>,
+) -> Result<CapacityWait> {
+	let existing = current(tx, task).await?;
+	if let Some(existing) = existing.as_ref().filter(|wait| wait.kind.holds()) {
+		return Ok(CapacityWait {
+			since: existing.since,
+			reason: existing.reason.clone(),
+		});
+	}
+	let since = kept_since(existing.as_ref(), WaitKind::Checkpoint, Utc::now());
+	let reason =
+		"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
+	write(
+		tx,
+		tenant,
+		task,
+		since,
+		WaitKind::Checkpoint,
+		&reason,
+		Some(checkpoint),
+	)
+	.await?;
+	Ok(CapacityWait { since, reason })
+}
+
+/// The checkpoint `task` pinned on its first checkpoint wait, if any, whatever
+/// it waits for now. Inheritance stays on it while it is still saved or being
+/// captured, so a parent that keeps saving newer checkpoints cannot starve the
+/// waiter (ADR 0255 §2c). The pin goes with the wait, once the Task is placed.
+pub(crate) async fn pinned_checkpoint(tx: &mut Transaction, task: Uuid) -> Result<Option<Uuid>> {
+	Ok(crate::database::native::query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column("checkpoint_id")
+			.from("execution_task_capacity_waits")
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten())
+}
+
+/// Whether the checkpoint `task` pinned is still on its way: its capture is
+/// outstanding, or it is saved and its Checkpoint Tree is being built. Such a
+/// wait ends on progress, not on the capacity deadline (ADR 0255 §3c); an
+/// unpinned one, or one whose checkpoint stopped, keeps the deadline.
+pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	let progressing = crate::database::native::query_scalar::<i32>(
+		&Query::select()
+			.expr(Expr::value(1))
+			.from("execution_task_capacity_waits")
+			.inner_join(
+				"execution_layer_checkpoints",
+				Expr::col(("execution_layer_checkpoints", "id"))
+					.equals(("execution_task_capacity_waits", "checkpoint_id")),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "task_id")).eq(Expr::value(task)),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "kind"))
+					.eq(WaitKind::Checkpoint.as_str()),
+			)
+			.cond_where(
+				reinhardt::query::Condition::any()
+					.add(
+						Expr::col(("execution_layer_checkpoints", "state"))
+							.eq(CheckpointState::Pending.as_str())
+							.and(Expr::col(("execution_layer_checkpoints", "requested")).eq(true)),
+					)
+					.add(
+						Expr::col(("execution_layer_checkpoints", "state"))
+							.eq(CheckpointState::Saved.as_str())
+							.and(
+								Expr::col(("execution_layer_checkpoints", "materialization_state"))
+									.eq(MaterializationState::Pending.as_str()),
+							),
+					),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(progressing.is_some())
+}
+
+/// Let every Task that waits for `checkpoint` try its placement again now
+/// instead of after its backoff (ADR 0255 §3c). Called once the checkpoint's
+/// tree is ready or failed for good. A Run that is recording its retry at this
+/// moment, or a crash before this commits, costs only the rest of that backoff:
+/// the retry stored with the Run still comes.
+pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let runs = lock_order::queries::query_all(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::SkipLocked),
+		Query::select()
+			.column(("task_executions", "id"))
+			.from("task_executions")
+			.inner_join(
+				"execution_task_capacity_waits",
+				Expr::col(("execution_task_capacity_waits", "task_id"))
+					.equals(("task_executions", "task_id")),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "checkpoint_id"))
+					.eq(Expr::value(checkpoint)),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "kind"))
+					.eq(WaitKind::Checkpoint.as_str()),
+			)
+			.and_where(Expr::col(("task_executions", "lease_owner")).is_null())
+			.and_where(Expr::cust(
+				"(task_executions.pending #>> '{recovery,retry,at}')::timestamptz > clock_timestamp()",
+			))
+			.to_owned(),
+		Some(&["task_executions"]),
+		Some("id"),
+	)
+	.await?
+	.into_iter()
+	.map(|row| row.try_get::<Uuid>("id"))
+	.collect::<Result<Vec<_>>>()?;
+	if !runs.is_empty() {
+		lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			runs.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+						),
+					)
+					.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)));
+			},
+		)
+		.await?;
+	}
+	tx.commit().await
 }
 
 fn preserves_existing_on_report(existing: WaitKind, incoming: WaitKind) -> bool {
@@ -318,13 +526,13 @@ pub(crate) async fn record_reported(
 	{
 		return Ok(());
 	}
-	let since = existing.map_or(now, |wait| wait.since);
+	let since = kept_since(existing.as_ref(), kind, now);
 	upsert(tx, tenant, task, since, kind, reason).await
 }
 
 /// Record or refresh a Task Layer storage write hold wait for `task`.
 ///
-/// Preserves the existing `WaitKind::Storage` wait's `since` timestamp so
+/// Preserves the start of the capacity wait it refreshes or replaces so
 /// work queues and notices keep the full wait duration, and never overwrites
 /// `WaitKind::Returned`.
 pub(crate) async fn record_storage(
@@ -344,10 +552,9 @@ pub(crate) async fn record_storage(
 			reason: returned.reason.clone(),
 		});
 	}
-	let since = existing
-		.as_ref()
-		.filter(|wait| wait.kind == WaitKind::Storage)
-		.map_or(now, |wait| wait.since);
+	// A Storage hold keeps its start; so does any capacity wait it replaces,
+	// as it always has.
+	let since = kept_since(existing.as_ref(), WaitKind::Storage, now);
 	upsert(tx, tenant, task, since, WaitKind::Storage, reason).await?;
 	Ok(CapacityWait {
 		since,
@@ -387,7 +594,7 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 }
 
 /// A healthy renewal or a confirmed absence clears the Runner's wait.
-pub(super) async fn clear_reported(tx: &mut Transaction, task: Uuid) -> Result<()> {
+pub(super) async fn clear_reported(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	clear_kinds(
 		tx,
 		task,
@@ -415,7 +622,7 @@ pub(crate) async fn clear_placement_wait(tx: &mut Transaction, task: Uuid) -> Re
 }
 
 async fn clear_kinds(
-	tx: &mut Transaction,
+	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 	kinds: impl IntoIterator<Item = WaitKind>,
 ) -> Result<()> {
@@ -426,7 +633,7 @@ async fn clear_kinds(
 			.and_where(Expr::col("kind").is_in(kinds.into_iter().map(WaitKind::as_str)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }
@@ -491,10 +698,29 @@ pub(super) async fn blocks_placement(
 	tx: &mut Transaction,
 	task: Uuid,
 	has_live_pod: bool,
+	mode: super::PlacementMode,
 ) -> Result<bool> {
-	Ok(current(tx, task)
+	let mut query = Query::select();
+	query
+		.column("kind")
+		.from("execution_task_capacity_waits")
+		.and_where(Expr::col("task_id").eq(Expr::value(task)));
+	let kind: Option<String> = if matches!(mode, super::PlacementMode::Tool { .. }) {
+		lock_order::scalar_optional(
+			&mut **tx,
+			LockResource::ExecutionTaskCapacityWaits,
+			vec![LockKey::Uuid(task)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			query,
+		)
 		.await?
-		.is_some_and(|wait| kind_blocks_placement(wait.kind, has_live_pod)))
+	} else {
+		crate::database::native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut **tx)
+			.await?
+	};
+	Ok(kind.is_some_and(|kind| kind_blocks_placement(WaitKind::parse(&kind), has_live_pod)))
 }
 
 /// What a Task holding room is doing, for the reason a waiting Task reads.
@@ -653,9 +879,8 @@ fn describe(
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &Discardable,
-	now: DateTime<Utc>,
 ) -> String {
-	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new(), now)
+	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
 }
 
 fn describe_with_live(
@@ -665,7 +890,6 @@ fn describe_with_live(
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
-	now: DateTime<Utc>,
 ) -> String {
 	let budget = settings.capacity();
 	let size = settings.task_capacity.unwrap_or_default();
@@ -676,8 +900,8 @@ fn describe_with_live(
 		memory_bytes: settings.task_reservation.start_memory_bytes,
 		storage_bytes: if own.is_some() { 0 } else { size.storage_bytes },
 	};
-	let used = super::occupied(pods, now);
-	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod, now)) {
+	let used = super::occupied(pods);
+	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod)) {
 		return "The Task is waiting for its lost Pod to retire before reusing its reservation."
 			.into();
 	}
@@ -746,11 +970,17 @@ mod tests {
 			.reservation_cpu_millis(Some(250))
 			.reservation_memory_bytes(Some(512 << 20))
 			.ready_since(None)
+			.base_update(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
-			.gone_at(None)
 			.lease_expires_at(None)
 			.last_active_at(Utc::now())
+			.uid(None)
+			.node(None)
+			.ready(false)
+			.stop_at(None)
+			.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+			.ensured_at(None)
 			.finish()
 	}
 
@@ -803,10 +1033,9 @@ mod tests {
 				(lost_layer, None),
 				(
 					stuck_layer,
-					Some("A prior Runner archive location is unconfirmed".to_owned()),
+					Some("its volume is missing and its saved copies are being checked".to_owned()),
 				),
 			]),
-			Utc::now(),
 		);
 		assert!(
 			reason.contains(&format!(
@@ -824,7 +1053,7 @@ mod tests {
 		);
 		assert!(
 			reason.contains(&format!(
-				"Task {}…: 20.0 GiB (preservation blocked: A prior Runner archive location is unconfirmed — discarding frees 20.0 GiB)",
+				"Task {}…: 20.0 GiB (preservation blocked: its volume is missing and its saved copies are being checked — discarding frees 20.0 GiB)",
 				&stuck.to_string()[..8]
 			)),
 			"{reason}"
@@ -840,7 +1069,6 @@ mod tests {
 
 	#[test]
 	fn describe_with_live_reports_live_holder_with_reservation_and_lost_retirement() {
-		let now = Utc::now();
 		let blocker = Uuid::new_v4();
 		let waiter = Uuid::new_v4();
 		let card = Uuid::new_v4();
@@ -886,7 +1114,6 @@ mod tests {
 			&details,
 			&HashMap::new(),
 			&HashSet::from([blocker]),
-			now,
 		);
 		assert!(
 			reason.contains("CPU 0 mCPU free of 1000, 500 needed"),
@@ -894,8 +1121,12 @@ mod tests {
 		);
 		assert!(reason.contains("live process prevents release"), "{reason}");
 
+		// A lost Pod whose end was not proved still holds its reservation.
 		let mut lost_own = pod(waiter, Uuid::new_v4(), "lost");
-		lost_own.last_active_at = now;
+		lost_own.generation = 2;
+		lost_own.retiring = reinhardt::db::orm::Json(
+			serde_json::json!([{"generation": 1, "uid": null, "node": null}]),
+		);
 		let retiring = describe_with_live(
 			&[lost_own],
 			waiter,
@@ -903,7 +1134,6 @@ mod tests {
 			&HashMap::new(),
 			&HashMap::new(),
 			&HashSet::new(),
-			now,
 		);
 		assert!(
 			retiring.contains("waiting for its lost Pod to retire"),

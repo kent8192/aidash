@@ -31,7 +31,8 @@ pub struct Gate {
 
 impl Gate {
 	/// The Tier that covers `tenant` now, on Cloud. Other Offerings set no
-	/// Tier limit.
+	/// Tier limit. A change of Tier in flight narrows the Node limit to the
+	/// smaller of both Tiers.
 	async fn tier(
 		&self,
 		tenant: &aidash_domain::tenancy::TenantName,
@@ -58,9 +59,18 @@ impl Gate {
 			Utc::now(),
 		)
 		.map_err(|denied| aidash_application::Error::Conflict(denied.code().into()))?;
-		Ok(Some(match cover {
+		let mut tier = match cover {
 			Cover::Free(tier) | Cover::Paid(tier) => tier.clone(),
-		}))
+		};
+		// The facts were read before the Subscription, so a change that ended in
+		// between shows in the Subscription.
+		if let Some(pending) = facts
+			.pending_tier
+			.and_then(|pending| self.settings.paid(&pending))
+		{
+			tier.nodes = tier.nodes.min(pending.nodes);
+		}
+		Ok(Some(tier))
 	}
 }
 

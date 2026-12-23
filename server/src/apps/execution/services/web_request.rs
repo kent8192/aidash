@@ -26,8 +26,16 @@ impl Tool for WebRequest {
 		false
 	}
 
-	async fn invoke(&self, ctx: &ToolContext, input: Value, _key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		_key: &str,
+	) -> Result<Value> {
 		let authority = ctx.home.tool_authority().ok_or(Error::Forbidden)?;
-		authority.web_request(&ctx.store, &ctx.run, input).await
+		authority
+			.web_request(outside, &ctx.store, &ctx.run, input)
+			.await
 	}
 }
