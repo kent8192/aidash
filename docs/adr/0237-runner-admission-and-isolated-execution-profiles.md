@@ -23,6 +23,7 @@ The Runner executes the image's guest probe directly in a disposable admission P
 
 - **Task execution** runs commands against the Task Layer with the Task's Egress policy and Background process lifecycle.
 - **Journal evaluation** runs within one Run as UID 10000 with no network and a read-only root and mounts. Read the latest authorized export for each evaluation. Freeze writers before verifying and accepting the result.
+  Each evaluation has its own Pod and keeps no variables (#2196). The current export arrives with every call, so one call can hold the whole computation. Nothing withdrawn can survive in a kernel, and no idle kernel holds memory. The cost is that a later call cannot reuse an expensive intermediate result. One Pod per session would keep it, but needs idle expiry and a stop on every authority change.
 - **Document processing** runs a fixed extractor on isolated read-only input. Bound the output and confirm termination before releasing resources.
 
 ## Settle work the Runner has no record of

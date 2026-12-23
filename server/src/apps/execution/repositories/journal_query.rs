@@ -20,6 +20,8 @@ const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 const DISCARD_PENDING: &str = "discard_pending";
 const DISCARDED: &str = "discarded";
+/// Matches no authority, so the session it marks is never used again.
+const SESSION_REPLACED: &str = "session_replaced";
 
 fn record_id(run: Uuid) -> Uuid {
 	let digest = Sha256::digest([b"aidash.journal.session/1:".as_slice(), run.as_bytes()].concat());
@@ -229,7 +231,6 @@ impl JournalSessions for Admission<'_> {
 		self.record.data["file_id"] = Value::Null;
 		self.record.data["pending"] = json!(false);
 		self.record.data["receipt_pending"] = json!(false);
-		self.record.data["fresh"] = json!(true);
 		self.record.data["discarded_call_result"] = Value::Null;
 		self.record.state = "ready".into();
 		Ok(())
@@ -367,8 +368,18 @@ async fn attempt(
 		range,
 	};
 	let tenant = access.identity.tenant.clone();
-	let expected = open_record(&mut access, run.id).await?;
+	let mut expected = open_record(&mut access, run.id).await?;
 	let ready = receipt_ready(access.tx.native_mut(), &expected).await?;
+	if expected.state == "ready"
+		&& expected.data["fingerprint"] != journal_query::fingerprint(&authority)
+		&& expected.data["fingerprint"] != SESSION_REPLACED
+	{
+		// The stop below closes this session on the Runner even when its reply
+		// is lost. Commit that first, so a later call under the old authority
+		// stops it again instead of using a closed session.
+		expected.data["fingerprint"] = json!(SESSION_REPLACED);
+		core_records::update(&mut access, &mut expected).await?;
+	}
 	access.finish(Ok(())).await?;
 	let mut scope = Admission {
 		transport: &transport,
@@ -388,29 +399,6 @@ async fn attempt(
 	}
 	if scope.record.data["profile"] != "journal_eval" {
 		scope.record.data["fingerprint"] = json!("legacy_session");
-	} else if scope.record.data["key"] != key
-		&& scope.record.data["pending"] != true
-		&& scope.record.data["fresh"] != true
-		&& scope.record.state == "ready"
-		&& let Some(session) = scope.record.data["session_id"].as_str()
-		&& !scope.record.data["operation_id"].is_null()
-	{
-		let live = match transport
-			.request(
-				outside,
-				"GET",
-				&format!("{}/{session}", isolated::SESSIONS),
-				None,
-			)
-			.await
-		{
-			Ok(session) => session["live"] == true,
-			Err(error) if isolated::lost(&error) => false,
-			Err(error) => return Err(error),
-		};
-		if !live {
-			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
-		}
 	}
 	let opened = journal_query::open_session(outside, &mut scope, &authority).await?;
 	let session = match opened {
@@ -477,7 +465,7 @@ async fn attempt(
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
 		.ok_or(Error::Forbidden)?;
-	let admitted = scope.record;
+	let mut admitted = scope.record;
 	access.finish(Ok(())).await?;
 	let cell = Cell {
 		operation,
@@ -495,7 +483,7 @@ async fn attempt(
 	let mut observed = match runner::submit(outside, &transport, &prepared).await {
 		Ok(observed) => observed,
 		Err(error) => {
-			return Err(settle_lost(store, outside, run, &transport, &admitted, error).await?);
+			return Err(settle_lost(store, outside, run, &transport, &mut admitted, error).await?);
 		}
 	};
 	let deadline = tokio::time::Instant::now()
@@ -516,7 +504,9 @@ async fn attempt(
 		observed = match runner::query(outside, &transport, &prepared, None).await {
 			Ok(observed) => observed,
 			Err(error) => {
-				return Err(settle_lost(store, outside, run, &transport, &admitted, error).await?);
+				return Err(
+					settle_lost(store, outside, run, &transport, &mut admitted, error).await?,
+				);
 			}
 		};
 	}
@@ -526,7 +516,7 @@ async fn attempt(
 			if matches!(
 				observed["status"].as_str(),
 				Some("failed" | "cancelled" | "uncertain")
-			) && !reset_failed(store, outside, run, &transport, &admitted).await?
+			) && !reset_failed(store, outside, run, &transport, &mut admitted).await?
 			{
 				// The kernel may still run. Fence the operation for
 				// reclamation and let the Run continue with a call error.
@@ -569,7 +559,6 @@ async fn attempt(
 		return Err(changed());
 	}
 	record.data["pending"] = json!(false);
-	record.data["fresh"] = json!(false);
 	record.data["result_digest"] = observed["result_digest"].clone();
 	record.data["receipt_pending"] = json!(true);
 	core_records::update(&mut access, &mut record).await?;
@@ -659,33 +648,37 @@ async fn finish_discard(
 }
 
 /// Stop the kernel of a cell the Runner reported as failed, cancelled or
-/// uncertain. Returns `false`, without changing the record, when the Runner
-/// does not confirm the stop.
+/// uncertain. Returns `false` when the Runner does not confirm the stop; the
+/// operation stays pending. The Runner can close the session and its reply still
+/// be lost, so the record stops matching any authority before the stop is sent:
+/// the next call then stops the session again and starts a new one.
 async fn reset_failed(
 	store: &Store,
 	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
-	admitted: &Record,
+	admitted: &mut Record,
 ) -> Result<bool> {
 	let mut access = authorized(store, run).await?;
-	let expected = core_records::get(&mut access, admitted.id, "journal_session").await?;
-	if !unchanged(&expected, admitted) {
+	let mut failed = core_records::get(&mut access, admitted.id, "journal_session").await?;
+	if !unchanged(&failed, admitted) {
 		return Err(changed());
 	}
+	failed.data["fingerprint"] = json!("cell_failed");
+	core_records::update(&mut access, &mut failed).await?;
 	access.finish(Ok(())).await?;
-	let session = serde_json::from_value(expected.data["session_id"].clone())?;
-	if !stop_session(outside, transport, &expected, session).await? {
+	*admitted = failed;
+	let session = serde_json::from_value(admitted.data["session_id"].clone())?;
+	if !stop_session(outside, transport, admitted, session).await? {
 		return Ok(false);
 	}
 	let mut access = authorized(store, run).await?;
-	let mut record = core_records::get(&mut access, expected.id, "journal_session").await?;
-	if !unchanged(&record, &expected) {
+	let mut record = core_records::get(&mut access, admitted.id, "journal_session").await?;
+	if !unchanged(&record, admitted) {
 		return Err(changed());
 	}
 	record.data["pending"] = json!(false);
 	record.data["receipt_pending"] = json!(false);
-	record.data["fingerprint"] = json!("cell_failed");
 	core_records::update(&mut access, &mut record).await?;
 	access.finish(Ok(())).await?;
 	Ok(true)
@@ -698,7 +691,7 @@ async fn settle_lost(
 	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
-	admitted: &Record,
+	admitted: &mut Record,
 	error: Error,
 ) -> Result<Error> {
 	if isolated::lost(&error) && !reset_failed(store, outside, run, transport, admitted).await? {
