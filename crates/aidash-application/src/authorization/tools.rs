@@ -4,8 +4,8 @@ use crate::{
 	capabilities::approvals::{CALL_UNAPPROVED, INVOKE},
 	ports::authorization::tools::AgentToolRepository,
 };
-use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::{call::CallRefusal, task::TaskRefusal};
 use aidash_domain::{
 	RunMetadata,
 	exposure::{self, CapabilityIdentity},
@@ -167,9 +167,7 @@ fn named<T>(
 	action: Option<&str>,
 ) -> Result<T> {
 	result.map_err(|error| match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
-			refused(call, check, action)
-		}
+		Error::ForbiddenBecause(_) | Error::Unauthorized => refused(call, check, action),
 		error => error,
 	})
 }
@@ -583,9 +581,7 @@ pub async fn authorize(
 						.explicitly_denied(&resource, "federation.execute")
 						.await?;
 					let decision = scope.require(&resource, "federation.execute").await;
-					if denied
-						&& matches!(decision, Err(Error::Forbidden | Error::ForbiddenBecause(_)))
-					{
+					if denied && matches!(decision, Err(Error::ForbiddenBecause(_))) {
 						return Err(Error::ToolRefused(CallRefusal::TargetNodeDenied.refused()));
 					}
 					named(
@@ -849,7 +845,7 @@ pub async fn filter<T: Send>(
 		let resource = scope.resource("tool", &grant, json!({}));
 		match scope.require(&resource, "tool.invoke").await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				tools.remove(&name);
 			}
 			Err(error) => return Err(error),
@@ -935,9 +931,7 @@ async fn protected_resource(
 				// does not exist, the same answer for both.
 				let task = if named_task {
 					task.map_err(|error| match error {
-						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
-							task_not_found()
-						}
+						Error::ForbiddenBecause(_) | Error::NotFound(_) => task_not_found(),
 						// Named Task refusals are recoverable errors at the tool gate.
 						Error::Refused(message) => Error::Invalid(message),
 						error => error,

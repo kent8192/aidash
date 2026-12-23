@@ -125,12 +125,12 @@ async fn deletion_preview(
 			};
 			let resource = match access.thread(thread).await {
 				Ok(resource) => resource,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			match access.require(&resource, "thread.read").await {
 				Ok(()) => runs_to_notify += 1,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+				Err(Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -231,7 +231,7 @@ async fn readable(
 ) -> Result<bool> {
 	match scope(store, lease, &unit.bank, "memory.read").await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -261,7 +261,7 @@ async fn supported(lease: &mut Lease<'_>, unit: &aidash_domain::memory::Unit) ->
 	.await
 	{
 		Ok(()) => Ok(true),
-		Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
+		Err(Error::Conflict(_) | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -273,7 +273,7 @@ async fn unexpired(
 ) -> Result<Option<aidash_domain::memory::Policy>> {
 	match units::unexpired(lease, unit).await {
 		Ok(policy) => Ok(Some(policy)),
-		Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(None),
+		Err(Error::Conflict(_) | Error::ForbiddenBecause(_)) => Ok(None),
 		Err(error) => Err(error),
 	}
 }

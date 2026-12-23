@@ -642,7 +642,6 @@ pub(crate) async fn receive_from_node(
 				Ok(_) => Ok(true),
 				Err(
 					aidash_application::Error::NotFound(_)
-					| aidash_application::Error::Forbidden
 					| aidash_application::Error::ForbiddenBecause(_),
 				) => Ok(false),
 				Err(error) => Err(error.into()),

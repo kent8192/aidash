@@ -48,8 +48,6 @@ fn a_collection_error_names_its_refusal(
 fn an_authority_refusal_stays_an_error(#[case] error: CollectionsError) {
 	assert!(matches!(
 		map_tool_error(error),
-		Stop::Error(
-			aidash_application::Error::Forbidden | aidash_application::Error::ForbiddenBecause(_)
-		)
+		Stop::Error(aidash_application::Error::ForbiddenBecause(_))
 	));
 }

@@ -2535,7 +2535,7 @@ impl Access {
 				.flatten(),
 		};
 		match (&error, silent) {
-			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -2699,8 +2699,7 @@ impl Access {
 			let refused = finisher.denied()
 				|| matches!(
 					result,
-					Err(Error::Forbidden
-						| Error::ForbiddenBecause(_)
+					Err(Error::ForbiddenBecause(_)
 						| Error::AuthorityRefused(_)
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
@@ -2792,7 +2791,7 @@ impl AuditFinisher {
 			.then(|| self.unavailable_peers.first())
 			.flatten();
 		match (&error, silent) {
-			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
+			(Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -3045,7 +3044,7 @@ impl Access {
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
 		match outcome {
 			Ok(true) => Ok(RowVisibility::Visible),
-			Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Ok(false) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				Ok(match self.take_row_silence() {
 					Some(node) => RowVisibility::Unconfirmed(node),
 					None => RowVisibility::Hidden,

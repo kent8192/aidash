@@ -1490,8 +1490,7 @@ async fn project_with_status(
 			}
 			Ok(_) => {}
 			Err(
-				error @ (Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				error @ (Error::ForbiddenBecause(_)
 				| Error::NotFound(_)
 				| Error::NodeUnreachable { .. }),
 			) => {

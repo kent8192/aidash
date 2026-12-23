@@ -394,7 +394,6 @@ pub(super) async fn plan_files(
 		Err(
 			Error::NotFound(_)
 			| Error::Conflict(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_),
 		) => {
@@ -497,7 +496,6 @@ async fn inspect_work_file(
 			Err(
 				Error::NotFound(_)
 				| Error::Conflict(_)
-				| Error::Forbidden
 				| Error::ForbiddenBecause(_)
 				| Error::Unavailable(_),
 			) => return Ok(StorageProbe::Unavailable),
@@ -552,7 +550,6 @@ async fn inspect_live_pod(
 		Err(
 			Error::NotFound(_)
 			| Error::Conflict(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unavailable(_)
 			| Error::Invalid(_),

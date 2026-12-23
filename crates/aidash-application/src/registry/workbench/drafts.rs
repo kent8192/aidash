@@ -117,7 +117,7 @@ pub async fn list<R: DraftRepository>(
 				for row in rows {
 					match authorize(scope, &row, "agent_draft.read", true).await {
 						Ok(()) => visible.push(row),
-						Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+						Err(Error::ForbiddenBecause(_)) => {}
 						Err(error) => return Err(error),
 					}
 					if visible.len() == 100 {

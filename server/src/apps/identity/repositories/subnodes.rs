@@ -842,15 +842,14 @@ pub(crate) async fn usable_tool_bindings(
 				match crate::marketplace::check_pinned(access, &entry).await {
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
-						crate::Error::Forbidden
-						| crate::Error::ForbiddenBecause(_)
+						crate::Error::ForbiddenBecause(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+			Err(crate::Error::ForbiddenBecause(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),

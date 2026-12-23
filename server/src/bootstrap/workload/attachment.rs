@@ -122,12 +122,7 @@ impl Attacher {
 		.await;
 		match result {
 			Ok(call) => self.forwarder.send(request, call).await,
-			Err(
-				Error::Unauthorized
-				| Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::NotFound(_),
-			) => denied(),
+			Err(Error::Unauthorized | Error::ForbiddenBecause(_) | Error::NotFound(_)) => denied(),
 			Err(Error::Invalid(code)) if code == "secret_unavailable" => {
 				refused(StatusCode::FAILED_DEPENDENCY, "secret_unavailable")
 			}

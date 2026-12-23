@@ -91,8 +91,7 @@ const READ_HOLD: &str = "A source or its read authority could not be verified.";
 fn unavailable(err: Error) -> Result<Decision> {
 	match err {
 		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::NotFound(_)
 		| Error::Unavailable(_)
 		| Error::OrchestrationUnavailable => Ok(Decision::Hold(READ_HOLD)),

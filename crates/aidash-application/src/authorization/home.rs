@@ -3,8 +3,8 @@ use crate::{
 	Error, OutsideTx, Result, TaskGroup,
 	ports::authorization::home::{HomeRepository, HomeScope},
 };
-use aidash_domain::coordination::task::TaskRefusal;
 use aidash_domain::ForbiddenReason;
+use aidash_domain::coordination::task::TaskRefusal;
 use aidash_domain::{
 	NewTask, Task, TaskStatus,
 	federation::{
@@ -432,10 +432,7 @@ fn semantic_failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		// The error comes from the peer's status reply, whose 404 used to read as `Forbidden`.
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
-		| Error::Unauthorized
-		| Error::NotFound(_) => Failure::Authority,
+		Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_) => Failure::Authority,
 		Error::Invalid(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -457,7 +454,7 @@ pub async fn list<R: HomeRepository + 'static>(
 	.await;
 	let (grants, requester_denied) = match finish(scope, result).await {
 		Ok(grants) => (grants, false),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => (vec![], true),
+		Err(Error::ForbiddenBecause(_)) => (vec![], true),
 		Err(error) => return Err(error),
 	};
 	let has_requester_grants = !grants.is_empty();
@@ -481,7 +478,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			tracing::warn!(%error, "holder grant lookup failed");
 			vec![]
 		}
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) if task_read_denied => vec![],
+		Err(Error::ForbiddenBecause(_)) if task_read_denied => vec![],
 		Err(error) => return Err(error),
 	};
 	let semaphore = Arc::new(Semaphore::new(HOME_GRANT_PAGE));
@@ -821,7 +818,7 @@ async fn holder_may_decline<R: HomeRepository>(
 	}
 	.await;
 	match finish(scope, result).await {
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_)) => Ok(false),
 		result => result,
 	}
 }
@@ -860,8 +857,7 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 		Error::RemoteExecutionRefused(reason) => {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
@@ -1008,9 +1004,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	let result = async {
 		// For the model, a missing task and one the Run may not see read the same.
 		let task = scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
-				super::worker_tasks::task_not_visible()
-			}
+			Error::ForbiddenBecause(_) if by_tool => super::worker_tasks::task_not_visible(),
 			error => error,
 		})?;
 		let resource = scope.task_resource(&task).await?;

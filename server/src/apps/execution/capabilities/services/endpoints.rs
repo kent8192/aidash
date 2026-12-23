@@ -107,7 +107,7 @@ async fn with_viewer_run_access<T>(
 			.run_for_interaction(id)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 					Error::NotFound("run unavailable".into())
 				}
 				error => error,
@@ -161,7 +161,7 @@ pub(crate) async fn areas(
 		for area in rows.into_iter().take(50) {
 			match sessions::authorize(access, &area, "file.read").await {
 				Ok(()) => items.push(area),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -303,7 +303,10 @@ fn answer_person(output: &aidash_domain::capabilities::files::Envelope) -> Resul
 		FaultKind::Invalid => Error::Invalid(end.sentence()),
 		FaultKind::Conflict => Error::Conflict(end.sentence()),
 		FaultKind::NotFound => Error::NotFound(end.sentence()),
-		FaultKind::Forbidden => Error::Forbidden,
+		// Only a withdrawn authority ends a command as forbidden.
+		FaultKind::Forbidden => {
+			Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+		}
 	})
 }
 
@@ -1178,7 +1181,7 @@ pub(crate) async fn reference_list(
 		for id in ids.into_iter().take(50) {
 			match super::references::inspect(access, id).await {
 				Ok(v) => items.push(v),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(e) => return Err(e),
 			}
 		}
@@ -1292,9 +1295,7 @@ async fn may_stop(
 	{
 		Ok(_) => Ok(true),
 		Err(
-			aidash_application::Error::Forbidden
-			| aidash_application::Error::ForbiddenBecause(_)
-			| aidash_application::Error::NotFound(_),
+			aidash_application::Error::ForbiddenBecause(_) | aidash_application::Error::NotFound(_),
 		) => Ok(false),
 		Err(error) => Err(error.into()),
 	}

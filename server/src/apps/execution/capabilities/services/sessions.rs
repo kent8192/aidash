@@ -76,9 +76,7 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 	}
 	match authorize(access, &area, "file.read").await {
 		Ok(()) => Ok(true),
-		Err(
-			crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_),
-		) => Ok(false),
+		Err(crate::Error::ForbiddenBecause(_) | crate::Error::NotFound(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

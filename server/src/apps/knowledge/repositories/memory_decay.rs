@@ -549,7 +549,7 @@ async fn live_supported_evidence(
 		}
 
 		let policy = match units::unexpired(lease, &support).await {
-			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+			Err(Error::Conflict(_) | Error::ForbiddenBecause(_)) => continue,
 			result => result?,
 		};
 		match units::current(
@@ -566,7 +566,7 @@ async fn live_supported_evidence(
 					return Ok(supported);
 				}
 			}
-			Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+			Err(Error::Conflict(_) | Error::ForbiddenBecause(_)) => continue,
 			Err(error) => return Err(error),
 		}
 	}
@@ -711,7 +711,7 @@ pub(crate) async fn sweep(
 		.await;
 		match result {
 			Ok(n) => processed += n,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
+			Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}

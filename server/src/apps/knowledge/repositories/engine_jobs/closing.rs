@@ -574,8 +574,7 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 				let _permit = permit;
 				if let Err(error) = schedule_run(outside, &store, id).await {
 					match error {
-						Error::Forbidden
-						| Error::ForbiddenBecause(_)
+						Error::ForbiddenBecause(_)
 						| Error::CredentialForbidden(_)
 						| Error::Conflict(_) => {}
 						_ => {

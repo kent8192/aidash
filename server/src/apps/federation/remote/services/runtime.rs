@@ -769,12 +769,7 @@ impl Home {
 		{
 			Ok(Some(grant)) => grant,
 			Ok(None)
-			| Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::Unauthorized
-				| Error::NotFound(_),
-			) => {
+			| Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 				return Ok(None);
 			}
 			Err(error) => return Err(error),
@@ -817,12 +812,7 @@ impl Home {
 			.await
 			{
 				Ok(value) => value,
-				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::NotFound(_),
-				) => {
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized | Error::NotFound(_)) => {
 					return Ok(None);
 				}
 				Err(error) => return Err(error),
@@ -855,8 +845,7 @@ impl Home {
 				if op == aidash_domain::identity::commands::connections::CALL
 					&& !matches!(
 						error,
-						Error::Forbidden
-							| Error::ForbiddenBecause(_)
+						Error::ForbiddenBecause(_)
 							| Error::TenantDeleted
 							| Error::Unauthorized | Error::AuthorityRefused(_)
 							| Error::Refused(_) | Error::ToolRefused(_)

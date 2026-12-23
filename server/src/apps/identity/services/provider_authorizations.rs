@@ -301,9 +301,7 @@ impl ProviderAuthorizations {
 						let reason = match error {
 							Error::Invalid(_) => "rejected",
 							Error::Conflict(_) => "conflict",
-							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
-								"forbidden"
-							}
+							Error::ForbiddenBecause(_) | Error::Unauthorized => "forbidden",
 							_ => "unavailable",
 						};
 						tracing::warn!(

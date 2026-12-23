@@ -1319,10 +1319,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 	.expect_err("poisoned transaction must not commit");
 	assert!(
 		poison_err.to_string().contains("cancelled")
-			|| matches!(
-				poison_err,
-				Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)
-			),
+			|| matches!(poison_err, Error::Conflict(_) | Error::ForbiddenBecause(_)),
 		"unexpected poison error: {poison_err:?}"
 	);
 	assert_eq!(crate::database::provider_io::open(), 0);

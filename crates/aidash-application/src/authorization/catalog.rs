@@ -53,8 +53,7 @@ pub async fn resolve(
 		let admitted = match entry(scope, &EntityRef::from(candidate), action).await {
 			Ok(admitted) => admitted,
 			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::AuthorityRefused(_)
 				| Error::Refused(_)
 				| Error::ToolRefused(_),
@@ -63,7 +62,7 @@ pub async fn resolve(
 		};
 		match scope.check_pinned(&admitted).await {
 			Ok(()) => return Ok(admitted),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+			Err(Error::ForbiddenBecause(_)) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -235,7 +234,7 @@ async fn current_definition(
 			.require(&resource, action)
 			.await
 			.map_err(|error| match error {
-				error @ (Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				error @ (Error::ForbiddenBecause(_)) => {
 					tool.map_or(error, |tool| policy_refusal(tool, action))
 				}
 				error => error,
@@ -272,7 +271,7 @@ pub async fn list(scope: &mut dyn CatalogScope, search: &Search) -> Result<Vec<E
 			scope.remember(&reference);
 			match scope.check_pinned(&entry).await {
 				Ok(()) => entries.push(entry),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+				Err(Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}

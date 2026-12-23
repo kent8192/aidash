@@ -56,12 +56,7 @@ async fn reader(access: &mut Access, thread: Uuid, person: &str) -> Result<bool>
 	.await
 	{
 		Ok(()) => {}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::AuthorityRefused(_),
-		) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
 			return Ok(false);
 		}
 		Err(error) => return Err(error),
@@ -192,8 +187,7 @@ pub(super) async fn check(
 						}
 						Ok(_) => (),
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
+							Error::ForbiddenBecause(_)
 							| Error::TaskModel(_)
 							| Error::Refused(_)
 							| Error::ToolRefused(_)
@@ -208,8 +202,7 @@ pub(super) async fn check(
 							"Choose an Agent visible and usable on this Node.",
 						),
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
+							Error::ForbiddenBecause(_)
 							| Error::Refused(_)
 							| Error::ToolRefused(_)
 							| Error::AuthorityRefused(_)

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// HTTP callers and other Nodes read plain `forbidden`, with or without a reason (ADR 0120). An
 /// Agent reads why a resource it can see was refused (ADR 0258); for one it cannot see, the words
-/// are those of a resource that does not exist. A refusal whose reason is not known stays
-/// `Error::Forbidden`, so there is no variant for an unspecified one.
+/// are those of a resource that does not exist. Every refusal states one, so there is no
+/// variant for an unspecified reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForbiddenReason {

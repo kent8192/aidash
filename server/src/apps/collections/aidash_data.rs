@@ -1410,8 +1410,7 @@ pub async fn list_drive(
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
-						Err(Error::NotFound(_))
-						| Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+						Err(Error::NotFound(_)) | Err(Error::ForbiddenBecause(_)) => continue,
 						Err(err) => return Err(err),
 					};
 					let target_version = version.unwrap_or(drive.head);
@@ -3104,7 +3103,7 @@ pub async fn mark_notification_read(
 }
 
 /// Resolves the single Run recorded in a Record Version's provenance directly by ID (#1866 d11).
-/// Refuses with `Error::Forbidden` if `aidash:runs` is undeclared (Decision 6).
+/// Refuses with `Error::ForbiddenBecause` if `aidash:runs` is undeclared (Decision 6).
 pub async fn load_run_for_version(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -3242,7 +3241,7 @@ pub async fn load_run_for_version(
 
 /// Resolves exact Drive Versions referenced in a Record Version's evidence list (#1866 d11).
 /// Queries `drive_versions JOIN drives` directly by ID (no 100-version cap and no cross-Drive collision).
-/// Refuses with `Error::Forbidden` if `aidash:drive` is undeclared (Decision 6).
+/// Refuses with `Error::ForbiddenBecause` if `aidash:drive` is undeclared (Decision 6).
 pub async fn load_evidence_drive_versions(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -3358,7 +3357,7 @@ pub async fn load_evidence_drive_versions(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			let visible =
@@ -3686,7 +3685,7 @@ pub(super) async fn sources_visible(
 				let (drive, grant) =
 					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
 						Ok(pair) => pair,
-						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+						Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 							return Ok(false);
 						}
 						Err(error) => return Err(error),
@@ -3774,7 +3773,7 @@ pub(super) async fn sources_visible(
 		let (drive, grant) = match drive_repo::drive(access, &NodeName::parse(&name)?, false).await
 		{
 			Ok(pair) => pair,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
+			Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				return Ok(false);
 			}
 			Err(error) => return Err(error),

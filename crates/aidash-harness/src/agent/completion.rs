@@ -84,7 +84,6 @@ impl Executor<'_> {
 				}
 				Err(
 					error @ (Error::BudgetExhausted { .. }
-					| Error::Forbidden
 					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::TransactionPending),
@@ -116,7 +115,6 @@ impl Executor<'_> {
 					}
 					Err(
 						error @ (Error::BudgetExhausted { .. }
-						| Error::Forbidden
 						| Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::TransactionPending),

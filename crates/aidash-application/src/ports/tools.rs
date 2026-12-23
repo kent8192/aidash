@@ -41,7 +41,7 @@ pub struct PluginServer {
 }
 
 /// Why a server could not be listed, beyond a refused destination
-/// ([`Error::Forbidden`](crate::Error::Forbidden)) and the deadline the caller enforces.
+/// ([`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause)) and the deadline the caller enforces.
 /// [`Display`](std::fmt::Display) is the cause code a Run's findings carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ListFailure {
@@ -95,7 +95,7 @@ impl McpSessionMemoryShort {
 /// Implementations keep one
 /// session per Run and server, reopen it when it is missing, and never fail a Run for its absence.
 ///
-/// A refused destination is [`Error::Forbidden`](crate::Error::Forbidden). `list` reports every
+/// A refused destination is [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause). `list` reports every
 /// ordinary failure as a [`ListFailure`] (through `From`). Authentication challenges use
 /// structured [`Error::Invalid`](crate::Error::Invalid) values with a canonical resource,
 /// so the Run can retain a connection finding and re-list after consent.
@@ -224,7 +224,7 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The gates a bound shell call passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on the `mcp_stdio` operation, and the
 	/// Sandboxed tool usage gate. A refusal is
-	/// [`Error::Refused`](crate::Error::Refused) or [`Error::Forbidden`](crate::Error::Forbidden).
+	/// [`Error::Refused`](crate::Error::Refused) or [`Error::ForbiddenBecause`](crate::Error::ForbiddenBecause).
 	async fn admit_call(&self) -> Result<()>;
 	/// The files of the Tenant's stored plugin copy.
 	async fn plugin_files(&self, digest: &str) -> Result<Vec<PluginFile>>;

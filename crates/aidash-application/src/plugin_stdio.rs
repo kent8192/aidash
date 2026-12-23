@@ -564,10 +564,7 @@ impl RunStdio {
 			match self.host.admit_call().await {
 				Ok(()) => {}
 				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
-					| Error::Unauthorized
-					| Error::AuthorityRefused(_),
+					Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AuthorityRefused(_),
 				) => {
 					return Err(Setup::new(REFUSED));
 				}

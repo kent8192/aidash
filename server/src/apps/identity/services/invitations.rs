@@ -137,10 +137,8 @@ impl Invitations {
 
 	/// Audits a Tenant Administrator's denial after its transaction rolled back.
 	async fn finish<T>(&self, issuer: &Issuer, result: Result<T>) -> Result<T> {
-		if let (
-			Issuer::TenantAdministrator(administrator),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)),
-		) = (issuer, &result)
+		if let (Issuer::TenantAdministrator(administrator), Err(Error::ForbiddenBecause(_))) =
+			(issuer, &result)
 		{
 			administrator
 				.record_denial(&self.runtime.store.pool)
@@ -408,7 +406,7 @@ impl Invitations {
 				self.runtime.config.dashboard_policy(),
 			) {
 				Ok(administrator) => Arc::new(administrator),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+				Err(Error::ForbiddenBecause(_) | Error::Unauthorized) => {
 					continue;
 				}
 				Err(error) => return Err(error),
@@ -419,8 +417,7 @@ impl Invitations {
 			{
 				Ok(snapshot) => snapshot,
 				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::CredentialForbidden(_)
 					| Error::AccountSuspended { .. },
@@ -694,7 +691,6 @@ fn approval_refusal(error: &Error) -> bool {
 			| Error::Conflict(_)
 			| Error::NotFound(_)
 			| Error::Unauthorized
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::Unprocessable(_)
 			| Error::Refused(_)

@@ -279,12 +279,7 @@ async fn enroll(
 		}
 		match super::super::repositories::external_memory::require_scope(access, scope).await {
 			Ok(()) => {}
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::AuthorityRefused(_)
-				| Error::NotFound(_),
-			) => {
+			Err(Error::ForbiddenBecause(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
 				awaiting.push(Awaiting::ExternalConnection {
 					root: scope.tool.clone(),
 				});
@@ -391,12 +386,9 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::AuthorityRefused(_)
-			| Error::NotFound(_),
-		) => Ok(None),
+		Err(Error::ForbiddenBecause(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+			Ok(None)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -448,9 +440,7 @@ async fn prepare_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(
-				Error::Invalid(_) | Error::Forbidden | Error::ForbiddenBecause(_) | Error::Plan(_),
-			) => {
+			Err(Error::Invalid(_) | Error::ForbiddenBecause(_) | Error::Plan(_)) => {
 				return Ok(PreparedPayer::Unavailable);
 			}
 			Err(error) => return Err(error),

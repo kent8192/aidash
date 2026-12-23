@@ -55,7 +55,7 @@ pub trait BrowserHost: Send + Sync {
 	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<PodContext>>;
 	/// The gates a bound sandbox tool passes at dispatch: capabilities admission, a writable
 	/// Subnode, `tool.invoke` for the Run's principals on this browser operation, and the
-	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::Forbidden`].
+	/// Sandboxed tool usage gate. A refusal is [`Error::Refused`] or [`Error::ForbiddenBecause`].
 	async fn admit_call(&self, tool: &str) -> Result<()>;
 	/// The person this Run acts for on this Node: the person at the root of its chain, for a
 	/// Run with local authority. `None` for a Run delegated through Federation or without a

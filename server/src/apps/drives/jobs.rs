@@ -1705,8 +1705,7 @@ fn permanent_failure(error: &Error) -> bool {
 	!crate::apps::execution::repositories::blob_fencing::is_deleting(error)
 		&& matches!(
 			error,
-			Error::Forbidden
-				| Error::ForbiddenBecause(_)
+			Error::ForbiddenBecause(_)
 				| Error::Conflict(_)
 				| Error::Invalid(_)
 				| Error::NotFound(_)
@@ -1716,7 +1715,7 @@ fn permanent_failure(error: &Error) -> bool {
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
-		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden",
+		Error::ForbiddenBecause(_) => "forbidden",
 		Error::Conflict(_) | Error::ToolRefused(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",

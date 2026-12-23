@@ -35,8 +35,7 @@ use uuid::Uuid;
 /// retried either ([`after_effect`]).
 fn authority_gone_after_effect(error: Error) -> Error {
 	match error {
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::CredentialForbidden(_)
 		| Error::CredentialUnauthorized(_) => {
@@ -94,13 +93,7 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 		Error::Invalid(_) => (400, BlockedCause::Invalid),
 		Error::Conflict(_) => (409, BlockedCause::Conflict),
 		Error::NotFound(_) => (404, BlockedCause::NotFound),
-		Error::Forbidden => (403, BlockedCause::Forbidden { reason: None }),
-		Error::ForbiddenBecause(reason) => (
-			403,
-			BlockedCause::Forbidden {
-				reason: Some(*reason),
-			},
-		),
+		Error::ForbiddenBecause(reason) => (403, BlockedCause::Forbidden { reason: *reason }),
 		Error::ScratchAccessDenied(_) => (403, BlockedCause::ScratchAccessDenied),
 		_ => return Err(error),
 	};
@@ -1884,7 +1877,7 @@ impl WorkerAuthority {
 						access.audit = audit;
 						match readable {
 							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+							Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 								return Ok(copy_would_disclose());
 							}
 							Err(error) => return Err(error),
@@ -2034,7 +2027,7 @@ impl WorkerAuthority {
 				.await
 			{
 				Ok(result) => Ok(result),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked_in_work(
+				Err(Error::ForbiddenBecause(_)) => blocked_in_work(
 					name,
 					key,
 					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
@@ -2446,8 +2439,7 @@ impl WorkerAuthority {
 					match details::visible_within(federation, &mut access, producer).await {
 						Ok(original) => original,
 						Err(
-							aidash_application::Error::Forbidden
-							| aidash_application::Error::ForbiddenBecause(_)
+							aidash_application::Error::ForbiddenBecause(_)
 							| aidash_application::Error::NotFound(_),
 						) => continue,
 						Err(error) => return Err(error.into()),
@@ -4675,15 +4667,14 @@ impl WorkerAuthority {
 					match crate::marketplace::check_pinned(lease, &entry).await {
 						Ok(()) => usable.bindings.push(binding.clone()),
 						Err(
-							Error::Forbidden
-							| Error::ForbiddenBecause(_)
+							Error::ForbiddenBecause(_)
 							| Error::NotFound(_)
 							| Error::AuthorityRefused(_),
 						) => {}
 						Err(error) => return Err(error),
 					}
 				}
-				Err(Error::Forbidden | Error::ForbiddenBecause(_))
+				Err(Error::ForbiddenBecause(_))
 				| Err(Error::NotFound(_))
 				| Err(Error::AuthorityRefused(_)) => {}
 				Err(error) => return Err(error),
@@ -5294,7 +5285,7 @@ impl WorkerAuthority {
 			.delegation_task_read(task, &run.metadata())
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) => not_visible(),
+				Error::ForbiddenBecause(_) => not_visible(),
 				error => error,
 			})?;
 		if record.thread_id != run.thread_id {
@@ -6830,7 +6821,10 @@ mod blocked_tests {
 	#[case::invalid(Error::Invalid("detail".into()), "blocked_invalid_input")]
 	#[case::conflict(Error::Conflict("detail".into()), "blocked_by_state")]
 	#[case::not_found(Error::NotFound("detail".into()), "not_found")]
-	#[case::forbidden(Error::Forbidden, "blocked_forbidden")]
+	#[case::forbidden(
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+		"policy_denied"
+	)]
 	#[case::typed(Error::ToolRefused(CallRefusal::UnknownTool.refused()), "unknown_tool")]
 	fn a_blocked_call_names_its_case(#[case] error: Error, #[case] code: &str) {
 		let receipt = blocked("key", error).unwrap();

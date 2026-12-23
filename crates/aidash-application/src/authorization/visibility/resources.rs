@@ -142,7 +142,7 @@ pub enum TaskRefusal {
 	Outputs,
 }
 /// [`task_read`] that says which check refused. A missing Task is still
-/// [`Error::Forbidden`].
+/// [`Error::ForbiddenBecause`].
 pub async fn task_read_explained(
 	scope: &mut dyn ResourceAccessScope,
 	id: Uuid,

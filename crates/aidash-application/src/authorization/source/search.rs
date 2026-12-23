@@ -28,7 +28,7 @@ use uuid::Uuid;
 pub fn failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => Failure::Authority,
+		Error::ForbiddenBecause(_) | Error::Unauthorized => Failure::Authority,
 		Error::Invalid(_)
 		| Error::NotFound(_)
 		| Error::Domain(aidash_domain::Error::Invalid(_)) => Failure::Configuration,

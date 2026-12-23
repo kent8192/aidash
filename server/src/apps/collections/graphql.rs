@@ -53,7 +53,7 @@ pub struct GraphqlContext {
 
 fn map_app_error(err: Error) -> async_graphql::Error {
 	let code = match err {
-		Error::Forbidden | Error::ForbiddenBecause(_) => "FORBIDDEN",
+		Error::ForbiddenBecause(_) => "FORBIDDEN",
 		Error::Unauthorized => "UNAUTHORIZED",
 		Error::NotFound(_) => "NOT_FOUND",
 		Error::Conflict(_) => "CONFLICT",

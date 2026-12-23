@@ -161,10 +161,9 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 		}
 		let lines = match self.export(scope, reader_run, target_run, None).await {
 			Ok(lines) => lines,
-			Err(
-				aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_),
-			) if reader_run != target_run && range.is_some() => {
+			Err(aidash_application::Error::ForbiddenBecause(_))
+				if reader_run != target_run && range.is_some() =>
+			{
 				self.export(scope, reader_run, target_run, range).await?
 			}
 			Err(error) => return Err(error),

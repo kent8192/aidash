@@ -339,7 +339,6 @@ pub(super) async fn replay(
 				Ok(_)
 				| Err(
 					Error::NotFound(_)
-					| Error::Forbidden
 					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::AuthorityRefused(_),

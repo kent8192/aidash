@@ -32,10 +32,7 @@ pub enum BlockedCause {
 	Invalid,
 	Conflict,
 	NotFound,
-	/// `reason` is absent when the check did not name one.
-	Forbidden {
-		reason: Option<ForbiddenReason>,
-	},
+	Forbidden { reason: ForbiddenReason },
 	ScratchAccessDenied,
 }
 
@@ -131,14 +128,7 @@ impl Explain for Refusal {
 				// No quote: absent and hidden read the same.
 				BlockedCause::NotFound => crate::forbidden::not_found(),
 				// No quote: the words of an authority check can tell what is hidden.
-				BlockedCause::Forbidden {
-					reason: Some(reason),
-				} => reason.explain(),
-				BlockedCause::Forbidden { reason: None } => Explanation::new(
-					agent_code!("blocked_forbidden"),
-					statement!("The Run's authority did not allow the call."),
-					FailsAgain,
-				),
+				BlockedCause::Forbidden { reason } => reason.explain(),
 				BlockedCause::ScratchAccessDenied => quoting(
 					agent_code!("scratch_access_denied"),
 					statement!(

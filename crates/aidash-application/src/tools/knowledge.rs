@@ -177,7 +177,7 @@ mod tests {
 
 	#[rstest]
 	#[case::memory(Error::MemoryClosed)]
-	#[case::authority(Error::Forbidden)]
+	#[case::authority(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied))]
 	#[case::outage(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()))]
 	#[case::unconfirmed_stop(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()))]
 	fn a_wait_and_an_authority_refusal_stay_errors(#[case] error: Error) {

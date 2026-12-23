@@ -477,7 +477,7 @@ async fn a_refused_origin_records_its_refusal_after_its_transaction_ended(
 		origin.deny("registry.read").await;
 		assert!(matches!(
 			prepared.resolve_origins(outside).await.map(|_| ()),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_))
+			Err(Error::ForbiddenBecause(_))
 		));
 		assert_eq!(open(), 0);
 	}))
@@ -589,7 +589,7 @@ async fn an_origin_check_follows_what_was_withdrawn_after_the_callers_lease(
 		}
 		assert!(matches!(
 			models.require_origins(outside, Some(&model)).await,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_))
+			Err(Error::ForbiddenBecause(_))
 		));
 		assert_eq!(open(), 0);
 	}))
@@ -703,13 +703,8 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 			)
 			.await
 		};
-		let forbidden = |result| {
-			matches!(
-				result,
-				Err(aidash_application::Error::Forbidden
-					| aidash_application::Error::ForbiddenBecause(_))
-			)
-		};
+		let forbidden =
+			|result| matches!(result, Err(aidash_application::Error::ForbiddenBecause(_)));
 
 		let request = origin.stop_generated_agent().await;
 		// The Run itself still resolves: only the check before the attempt refuses.
@@ -814,8 +809,7 @@ async fn a_prepared_embedding_is_refused_when_its_generated_agent_stops_before_t
 		let result = embedding::PendingEmbedding::embed(Box::new(call), outside).await;
 		assert!(matches!(
 			result,
-			Err(aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_))
+			Err(aidash_application::Error::ForbiddenBecause(_))
 		));
 		assert_eq!(origin.attempts().await, 0);
 	}))
@@ -915,8 +909,7 @@ async fn a_reservation_decides_again_in_the_transaction_that_charges(
 		// Assert
 		assert!(matches!(
 			stopped,
-			Err(aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_))
+			Err(aidash_application::Error::ForbiddenBecause(_))
 		));
 		assert_eq!(open(), 0);
 	}))
@@ -960,10 +953,7 @@ async fn a_refusal_before_dispatch_returns_the_memory_call_to_its_operation(
 				Allowance { calls: 1 },
 			)
 			.await;
-		assert!(matches!(
-			result,
-			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
-		));
+		assert!(matches!(result, Err(crate::Error::ForbiddenBecause(_))));
 	}))
 	.await;
 	assert_eq!(origin.attempts().await, 0);

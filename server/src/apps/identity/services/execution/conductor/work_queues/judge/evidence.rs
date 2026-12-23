@@ -470,7 +470,7 @@ pub(super) async fn assemble(
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
 			Ok(storage::Check::Unavailable)
-			| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
+			| Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
 			Err(e) => return Err(e),
 		}
 	}

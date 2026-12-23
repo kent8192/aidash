@@ -251,8 +251,7 @@ impl DashboardAuthority {
 			Err(error)
 				if !matches!(
 					error,
-					Error::Forbidden
-						| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 						| Error::IdentityDisabled
 						| Error::AccountSuspended { .. }
 						| Error::IdentityStatusUnavailable

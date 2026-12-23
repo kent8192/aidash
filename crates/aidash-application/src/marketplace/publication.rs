@@ -418,14 +418,12 @@ pub async fn preview(
 				document_digest,
 			})
 		}
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
-			Ok(aidash_domain::marketplace::PublicationPreview {
-				allowed: false,
-				version: None,
-				document_digest: None,
-				document: None,
-			})
-		}
+		Err(Error::ForbiddenBecause(_)) => Ok(aidash_domain::marketplace::PublicationPreview {
+			allowed: false,
+			version: None,
+			document_digest: None,
+			document: None,
+		}),
 		Err(e) => Err(e),
 	}
 }

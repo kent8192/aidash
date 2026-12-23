@@ -545,10 +545,8 @@ fn federation_unavailable() -> BoundaryFailure {
 pub fn map_application_error(error: &Error) -> BoundaryFailure {
 	match error {
 		Error::ForbiddenBecause(reason) => map_authority_reason(*reason),
-		// A refusal that names no reason is still a refusal by policy.
-		Error::Forbidden | Error::Unauthorized => {
-			BoundaryFailure::Authority(ForbiddenReason::PolicyDenied)
-		}
+		// An unauthenticated caller is refused by policy.
+		Error::Unauthorized => BoundaryFailure::Authority(ForbiddenReason::PolicyDenied),
 		Error::IdentityDisabled | Error::AccountSuspended { .. } => {
 			BoundaryFailure::Authority(ForbiddenReason::AccountSuspended)
 		}

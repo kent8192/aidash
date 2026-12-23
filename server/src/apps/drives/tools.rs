@@ -47,8 +47,8 @@ pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
 			_ => return None,
 		},
 		// What is hidden from the caller reads as what is not there.
-		Error::Forbidden | Error::ForbiddenBecause(_) if hidden(error) => DriveRefusal::NotFound,
-		Error::Forbidden | Error::ForbiddenBecause(_) => DriveRefusal::Access,
+		Error::ForbiddenBecause(_) if hidden(error) => DriveRefusal::NotFound,
+		Error::ForbiddenBecause(_) => DriveRefusal::Access,
 		// Raised below the tool or shared with the HTTP API: the words are quoted, not read.
 		Error::Invalid(reason) => DriveRefusal::Invalid {
 			detail: reason.clone(),
@@ -637,7 +637,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(_) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				continue;
 			}
 			Err(error) => return Err(error),

@@ -231,8 +231,7 @@ pub(super) async fn schedule(
 		match result {
 			Ok(())
 			| Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -323,8 +322,7 @@ async fn scan(
 			match memory_learning::authorize_duty(store, access, &node, &consolidation).await {
 				Ok(_) => resume_consolidation(access, &consolidation).await?,
 				Err(
-					Error::Forbidden
-					| Error::ForbiddenBecause(_)
+					Error::ForbiddenBecause(_)
 					| Error::CredentialForbidden(_)
 					| Error::BudgetExhausted { .. }
 					| Error::Plan(_),
@@ -350,10 +348,7 @@ async fn scan(
 		match scheduled {
 			Ok(())
 			| Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::CredentialForbidden(_)
-				| Error::Conflict(_),
+				Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Conflict(_),
 			) => {}
 			Err(error) if error.is_transient_database() => return Err(error),
 			Err(error) => {
@@ -369,8 +364,7 @@ async fn scan(
 		match enqueued {
 			Ok(())
 			| Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
+				Error::ForbiddenBecause(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },

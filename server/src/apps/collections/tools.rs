@@ -57,7 +57,9 @@ fn map_tool_error(err: CollectionsError) -> Stop {
 			Stop::Refused(match code {
 				CollectionsErrorCode::Forbidden => {
 					tracing::debug!(%message, "collection tool refused");
-					return Stop::Error(aidash_application::Error::Forbidden);
+					return Stop::Error(aidash_application::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				CollectionsErrorCode::NotFound => CollectionRefusal::NotFound,
 				CollectionsErrorCode::VersionConflict => version_conflict(message, details),

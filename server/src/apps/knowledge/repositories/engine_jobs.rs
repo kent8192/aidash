@@ -696,19 +696,14 @@ async fn schedule_run_once(
 			let scope = store.thread_tenancy(run.thread_id).await?;
 			Lease::scoped_within(outside, store, &scope, async |lease| work(lease).await).await
 		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::CredentialForbidden(_)
-			| Error::Conflict(_),
-		) => {
+		Err(Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			return Ok(None);
 		}
 		Err(e) => return Err(e),
 	};
 	match result {
 		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
+		Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
 		Err(e) => Err(e),
 	}
 }
@@ -1226,12 +1221,9 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				("pending", Some("sources_changed_during_call"), true)
 			}
 		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::CredentialForbidden(_)
-			| Error::Conflict(_),
-		) => ("blocked", Some("authority_or_source_changed"), true),
+		Err(Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			("blocked", Some("authority_or_source_changed"), true)
+		}
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
 		Err(
 			Error::Invalid(_)
@@ -1476,12 +1468,9 @@ impl Claimed<'_> {
 			memory_learning::duty_authority(self.store, access, &node, duty).await
 		};
 		match authorized {
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::CredentialForbidden(_)
-				| Error::Plan(_),
-			) => Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())),
+			Err(Error::ForbiddenBecause(_) | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()))
+			}
 			result => result,
 		}
 	}

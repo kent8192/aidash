@@ -1740,7 +1740,7 @@ async fn ranked_hits(
 		let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
 		let grant = match db::grant(access, &node).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(_) | Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				continue;
 			}
 			Err(error) => return Err(error),

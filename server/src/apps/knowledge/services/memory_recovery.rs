@@ -728,8 +728,7 @@ async fn finish(
 				match validate_writer(outside, store, &unit, policy).await {
 					Ok(()) => continue,
 					Err(
-						Error::Forbidden
-						| Error::ForbiddenBecause(_)
+						Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::Conflict(_)
 						| Error::Invalid(_),

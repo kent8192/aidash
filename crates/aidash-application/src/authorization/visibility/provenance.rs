@@ -51,7 +51,7 @@ async fn registry_read_block(
 	for reference in scope.registry_entries(run).await? {
 		match scope.catalog_read(run, &reference).await {
 			Ok(()) => {}
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Some(reference)),
+			Err(Error::ForbiddenBecause(_)) => return Ok(Some(reference)),
 			Err(error) => return Err(error),
 		}
 	}

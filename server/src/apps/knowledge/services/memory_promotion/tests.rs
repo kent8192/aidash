@@ -1071,7 +1071,7 @@ async fn promotion_enforces_multi_party_block_and_target_authorization(
 			},
 		)
 		.await,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_))
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 

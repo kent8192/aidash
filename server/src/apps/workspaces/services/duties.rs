@@ -198,7 +198,7 @@ impl DutyScope for Adapter<'_> {
 	async fn sees_thread(&mut self, thread: Uuid) -> aidash_application::Result<bool> {
 		let resource = match self.access.thread(thread).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Err(Error::NotFound(_) | Error::ForbiddenBecause(_)) => {
 				return Ok(false);
 			}
 			Err(error) => return Err(error.into()),
@@ -449,8 +449,7 @@ impl DutyScope for Adapter<'_> {
 			// Explain why the replacement cannot open, as before the default
 			// space replaced the deleted Thread's own one (#991, ADR 0145).
 			Err(
-				error @ (aidash_application::Error::Forbidden
-				| aidash_application::Error::ForbiddenBecause(_)
+				error @ (aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::NotFound(_)),
 			) => {
 				let space = crate::apps::workspaces::repositories::scratch::read(
@@ -1546,8 +1545,7 @@ fn refusal_code(message: &str) -> bool {
 /// claim rolls back and the next pass tries the same tick again.
 fn classify(error: &Error) -> Option<Miss> {
 	match error {
-		Error::Forbidden
-		| Error::ForbiddenBecause(_)
+		Error::ForbiddenBecause(_)
 		| Error::AccountSuspended { .. }
 		| Error::NotFound(_)
 		| Error::Invalid(_)
@@ -1581,7 +1579,6 @@ pub(super) fn requester_refused(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::CredentialUnauthorized(_)
-			| Error::Forbidden
 			| Error::ForbiddenBecause(_)
 			| Error::CredentialForbidden(_)
 			| Error::AccountSuspended { .. }
@@ -1692,7 +1689,7 @@ async fn fire(
 		.await
 		{
 			Ok(()) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::ThreadDeleted,
 					"the Duty's Thread was deleted".into(),
@@ -1735,7 +1732,7 @@ async fn fire(
 		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
+			Err(error @ (Error::NotFound(_) | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::AgentVersionUnusable,
 					format!(

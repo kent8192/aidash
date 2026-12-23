@@ -45,7 +45,7 @@ async fn may_manage(
 				.await
 				.map(|()| true)
 				.or_else(|error| match error {
-					Error::Forbidden | Error::ForbiddenBecause(_) => Ok(false),
+					Error::ForbiddenBecause(_) => Ok(false),
 					other => Err(other),
 				})
 		} else {

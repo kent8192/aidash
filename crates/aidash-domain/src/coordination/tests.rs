@@ -18,11 +18,6 @@ fn words() -> String {
 	"blocked_by_state",
 	"The current state did not allow the call; the reason is quoted here."
 )]
-#[case::forbidden(
-	Refusal::Blocked { cause: BlockedCause::Forbidden { reason: None }, words: words() },
-	"blocked_forbidden",
-	"The Run's authority did not allow the call."
-)]
 #[case::scratch(
 	Refusal::Blocked { cause: BlockedCause::ScratchAccessDenied, words: words() },
 	"scratch_access_denied",
@@ -110,7 +105,7 @@ fn each_case_has_its_code_and_text(
 }
 
 #[rstest]
-#[case::hidden(BlockedCause::Forbidden { reason: Some(ForbiddenReason::NotVisible) })]
+#[case::hidden(BlockedCause::Forbidden { reason: ForbiddenReason::NotVisible })]
 #[case::absent(BlockedCause::NotFound)]
 fn a_hidden_resource_reads_as_absent_and_is_not_quoted(#[case] cause: BlockedCause) {
 	let refusal = Refusal::Blocked {

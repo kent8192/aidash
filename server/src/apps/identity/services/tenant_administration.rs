@@ -151,7 +151,7 @@ impl TenantAdministrations {
 		administrator: &TenantAdministrator,
 		result: Result<T>,
 	) -> Result<T> {
-		if matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))) {
+		if matches!(result, Err(Error::ForbiddenBecause(_))) {
 			administrator
 				.record_denial(&self.runtime.store.pool)
 				.await?;

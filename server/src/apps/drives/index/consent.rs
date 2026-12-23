@@ -41,7 +41,7 @@ async fn permitted(access: &mut Access, grant: &db::Grant, request: &Pending) ->
 	}
 	match db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await {
 		Ok(visible) => verified(access, visible),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => verified(access, false),
+		Err(Error::ForbiddenBecause(_)) => verified(access, false),
 		Err(error) => Err(error),
 	}
 }
@@ -217,7 +217,7 @@ pub(super) async fn with_requester<T>(
 			access.durable_audit = true;
 			match check(access, request).await {
 				Ok(Some(node)) => work(access, node).await.map(Outcome::Checked),
-				Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				Ok(None) | Err(Error::ForbiddenBecause(_)) => {
 					end(access.tx.as_mut(), request).await?;
 					Ok(Outcome::Lost)
 				}
@@ -228,9 +228,7 @@ pub(super) async fn with_requester<T>(
 	.await
 	{
 		Ok(outcome) => outcome,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_))
-			if !entered.load(std::sync::atomic::Ordering::Relaxed) =>
-		{
+		Err(Error::ForbiddenBecause(_)) if !entered.load(std::sync::atomic::Ordering::Relaxed) => {
 			store
 				.pool
 				.atomic_with(

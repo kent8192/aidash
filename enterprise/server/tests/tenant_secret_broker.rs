@@ -918,7 +918,11 @@ impl aidash_application::egress::EgressScopes for GatewayScopes {
 				},
 				None,
 			),
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
+			}
 		};
 		Ok(aidash_application::egress::ExternalAdmission::Admitted(
 			Box::new(aidash_application::egress::Admission {

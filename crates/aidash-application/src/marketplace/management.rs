@@ -53,7 +53,7 @@ pub async fn browse(
 			.await;
 			let summary = match result {
 				Ok(s) => s,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
+				Err(Error::ForbiddenBecause(_)) => continue,
 				Err(e) => return Err(e),
 			};
 			// Search only public summary fields, never configuration/dependency IDs.
@@ -120,7 +120,7 @@ pub async fn sources(
 			.await;
 			match readable {
 				Ok(entry) => sources.push(entry),
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+				Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 			if sources.len() == input.limit {
@@ -185,7 +185,7 @@ pub async fn list_installations(
 		let install: Installation = serde_json::from_value(document)?;
 		match installations::view(scope, &install.id, None, node).await {
 			Ok(view) => visible.push(view),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
+			Err(Error::ForbiddenBecause(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}

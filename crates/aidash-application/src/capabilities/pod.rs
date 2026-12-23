@@ -854,12 +854,9 @@ pub async fn drive(
 				.await?;
 			return Ok(());
 		}
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::Unauthorized,
-		) if operation.state == "prepared" => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Unauthorized)
+			if operation.state == "prepared" =>
+		{
 			repository
 				.save_attempt(
 					outside,
@@ -878,12 +875,7 @@ pub async fn drive(
 		// through this Run: its authority was revoked (the Read Recheck stops the
 		// Run's processes) or its Scratch Space is gone. Retrying would keep it
 		// active forever, so it ends with an unknown outcome.
-		Err(
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::NotFound(_)
-			| Error::Unauthorized,
-		) => {
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_) | Error::Unauthorized) => {
 			if operation.input["background"] == true
 				&& let Some(reply) = repository
 					.background_after_context_lost(outside, &operation)

@@ -192,7 +192,7 @@ impl Scope for Reads<'_> {
 	async fn visible_run(&mut self, id: Uuid) -> Result<Option<RunInspection>> {
 		match self.run_row(id).await {
 			Ok(run) => Ok(Some(run)),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(None),
+			Err(Error::ForbiddenBecause(_)) => Ok(None),
 			Err(error) => Err(error),
 		}
 	}

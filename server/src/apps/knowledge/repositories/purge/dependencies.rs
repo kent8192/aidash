@@ -156,12 +156,7 @@ pub(super) async fn erase(
 			Ok(()) => continue,
 			// A replacement policy can make a pending candidate's old Run
 			// support oversized or otherwise unprovable. Erase its quotation.
-			Err(
-				Error::Forbidden
-				| Error::ForbiddenBecause(_)
-				| Error::Conflict(_)
-				| Error::Invalid(_),
-			) => {}
+			Err(Error::ForbiddenBecause(_) | Error::Conflict(_) | Error::Invalid(_)) => {}
 			Err(error) => return Err(error),
 		}
 		impact.banks.insert(*bank);
@@ -190,7 +185,7 @@ pub(super) async fn erase(
 			.await
 			{
 				Ok(()) => false,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => true,
+				Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => true,
 				Err(error) => return Err(error),
 			};
 		if withdrawn {

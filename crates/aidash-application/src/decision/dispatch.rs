@@ -197,10 +197,7 @@ fn validate_recovered_answers(prior: &RecoveredAttempt, request: &PreparedReques
 }
 
 pub(super) fn error_reason(error: &Error, origin: Reason) -> Reason {
-	if matches!(
-		error,
-		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized
-	) {
+	if matches!(error, Error::ForbiddenBecause(_) | Error::Unauthorized) {
 		Reason::Forbidden
 	} else {
 		origin

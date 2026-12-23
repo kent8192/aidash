@@ -196,7 +196,7 @@ pub(crate) async fn recall(
 		let outcome = match read {
 			Ok(outcome) => outcome,
 			// A published bank this chain may not read is left out; the Agent's own bank is not.
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) if !own => {
+			Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) if !own => {
 				continue;
 			}
 			Err(error) => return Err(error),

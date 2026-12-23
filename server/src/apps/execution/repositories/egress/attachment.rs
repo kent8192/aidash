@@ -225,7 +225,7 @@ async fn authorize_in(
 			.connection_material(tx, scope_id, run, resource, &definition)
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+				Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 					Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
 				}
 				other => other,

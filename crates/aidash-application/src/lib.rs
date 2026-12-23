@@ -165,23 +165,21 @@ pub enum Error {
 	Refused(String),
 	#[error("unauthorized")]
 	Unauthorized,
-	#[error("forbidden")]
-	Forbidden,
-	/// A refusal that knows why. Callers read it exactly like [`Error::Forbidden`]; only code and
-	/// logs inside this Node see the reason. A branch on `Forbidden` takes both variants.
+	/// A refusal and why it was made. HTTP callers and other Nodes read plain `forbidden`; only
+	/// code and logs inside this Node see the reason.
 	#[error("forbidden")]
 	ForbiddenBecause(aidash_domain::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and
-	/// the check. Everywhere else it is a [`Error::Forbidden`].
+	/// the check. Everywhere else it is a [`Error::ForbiddenBecause`].
 	#[error("forbidden")]
 	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
 	/// A person may resume the Run, but something it read stands in the way.
 	#[error("{0}")]
 	ResumeBlocked(aidash_domain::run_state::RunReadsBlock),
 	/// A person's policy allows the Run, but something it read hides it. It says
-	/// why; everywhere else a hidden Run is a plain [`Error::Forbidden`].
+	/// why; everywhere else a hidden Run is refused like any other.
 	#[error("forbidden")]
 	RunHidden(aidash_domain::run_state::RunReadsBlock),
 	#[error("{0}")]
@@ -366,11 +364,11 @@ pub enum Error {
 }
 
 impl Error {
-	/// [`Error::Forbidden`], with or without a reason. Refusals that callers see differently,
+	/// [`Error::ForbiddenBecause`], here or in the domain. Refusals that callers see differently,
 	/// such as [`Error::AuthorityRefused`], are not included.
 	pub fn is_forbidden(&self) -> bool {
 		match self {
-			Self::Forbidden | Self::ForbiddenBecause(_) => true,
+			Self::ForbiddenBecause(_) => true,
 			Self::Domain(error) => error.is_forbidden(),
 			_ => false,
 		}

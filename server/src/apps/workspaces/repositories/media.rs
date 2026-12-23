@@ -884,7 +884,6 @@ fn attachment_unavailable(error: &crate::Error) -> bool {
 	matches!(
 		error,
 		crate::Error::NotFound(_)
-			| crate::Error::Forbidden
 			| crate::Error::ForbiddenBecause(_)
 			| crate::Error::Unauthorized
 			| crate::Error::AuthorityRefused(_)
@@ -1799,7 +1798,6 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				Ok(bytes) => bytes,
 				Err(
 					aidash_application::Error::NotFound(_)
-					| aidash_application::Error::Forbidden
 					| aidash_application::Error::ForbiddenBecause(_)
 					| aidash_application::Error::Unauthorized
 					| aidash_application::Error::AuthorityRefused(_),

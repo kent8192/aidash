@@ -47,7 +47,7 @@ pub(crate) async fn run_receipt(
 	.await;
 	if matches!(
 		&result,
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::RemoteSemantic(_))
+		Err(Error::ForbiddenBecause(_) | Error::RemoteSemantic(_))
 	) {
 		// A denied reader cannot erase another subject's valid cache. Recheck the
 		// original worker authority after releasing the reader's transaction.

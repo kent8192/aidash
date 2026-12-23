@@ -83,9 +83,7 @@ pub async fn recheck(
 				entry: Box::new(entry),
 				seat: Box::new(seat),
 			}),
-			Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
-				Ok(UseRecheck::Blocked(seat.entry))
-			}
+			Ok(_) | Err(Error::ForbiddenBecause(_)) => Ok(UseRecheck::Blocked(seat.entry)),
 			Err(error) => Err(error),
 		};
 	}
@@ -128,7 +126,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(Err(reference)),
+		Err(Error::ForbiddenBecause(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -186,7 +184,7 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Err(Error::ForbiddenBecause(_)) => {
 				return Ok(UseRecheck::Blocked(saved.identity.local()));
 			}
 			Err(error) => return Err(error),

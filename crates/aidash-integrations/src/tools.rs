@@ -276,7 +276,7 @@ impl ToolTransport for HttpTools {
 				// to the broker: the endpoint must still be one this call may use.
 				let endpoint_client = match self.client(endpoint) {
 					Ok(client) => client,
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+					Err(Error::ForbiddenBecause(_)) => {
 						return Ok(tool_policy_refusal());
 					}
 					Err(error) => return Err(error),
@@ -656,7 +656,7 @@ pub(crate) fn tool_service_failure(error: Error, replay_safe: bool) -> Result<Va
 				Ok(status_receipt(status, body, status >= 500))
 			}
 		}
-		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
+		Error::ForbiddenBecause(_) => Ok(tool_policy_refusal()),
 		other => Err(other),
 	}
 }

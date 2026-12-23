@@ -115,7 +115,7 @@ pub async fn drive_content(
 			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &node_name, false).await {
 				Ok(pair) => pair,
-				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Err("forbidden")),
+				Err(Error::ForbiddenBecause(_)) => return Ok(Err("forbidden")),
 				Err(err) => return Err(err),
 			};
 			let entry =
@@ -123,7 +123,7 @@ pub async fn drive_content(
 					.await
 				{
 					Ok(entry) => entry,
-					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+					Err(Error::ForbiddenBecause(_)) => {
 						return Ok(Err("forbidden"));
 					}
 					Err(err) => return Err(err),

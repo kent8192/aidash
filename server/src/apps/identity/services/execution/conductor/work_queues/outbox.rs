@@ -677,7 +677,7 @@ async fn verify_recipient_permissions(
 			reader.finish_borrow().await?;
 			return check;
 		}
-		Ok(None) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
+		Ok(None) | Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
 	}
 	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {
@@ -778,7 +778,7 @@ async fn can_read_message(
 	.await;
 	reader.context = saved_ctx;
 	match check.map_err(|error| reader.named(error)) {
-		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
+		Err(Error::ForbiddenBecause(_) | Error::NotFound(_)) => Ok(false),
 		other => other,
 	}
 }

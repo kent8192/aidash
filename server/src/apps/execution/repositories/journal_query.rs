@@ -568,8 +568,7 @@ async fn attempt(
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::ToolRefused(KnowledgeRefusal::JournalGenerationChanged.boxed())),
 		Err(
-			error @ (Error::Forbidden
-			| Error::ForbiddenBecause(_)
+			error @ (Error::ForbiddenBecause(_)
 			| Error::JournalExpired
 			| Error::AccountSuspended { .. }),
 		) => Some(error),

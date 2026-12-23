@@ -87,10 +87,9 @@ impl DebitRefusal {
 				Some(Self::Inactive)
 			}
 			Error::Refused(code) if code == "egress_budget_exhausted" => Some(Self::ScopeBudget),
-			Error::Forbidden
-			| Error::ForbiddenBecause(_)
-			| Error::Unauthorized
-			| Error::AuthorityRefused(_) => Some(Self::Forbidden),
+			Error::ForbiddenBecause(_) | Error::Unauthorized | Error::AuthorityRefused(_) => {
+				Some(Self::Forbidden)
+			}
 			_ => None,
 		}
 	}

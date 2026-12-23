@@ -171,14 +171,14 @@ pub async fn delegate(
 		match scope.own_task_read(task).await {
 			Ok(Ok(record)) => record,
 			Ok(Err(refusal)) => return Err(own_task_refused(task, &refusal)),
-			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Err(Error::ForbiddenBecause(_)) => {
 				return Err(task_not_visible());
 			}
 			Err(error) => return Err(error),
 		}
 	} else {
 		scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden | Error::ForbiddenBecause(_) => task_not_visible(),
+			Error::ForbiddenBecause(_) => task_not_visible(),
 			error => error,
 		})?
 	};

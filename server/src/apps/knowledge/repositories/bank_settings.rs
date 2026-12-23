@@ -619,8 +619,7 @@ pub(crate) async fn apply_set(lease: &mut Lease<'_>, prepared: PreparedSet) -> R
 				)
 				.await
 				{
-					Ok(())
-					| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
+					Ok(()) | Err(Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 					Err(Error::Invalid(_)) => {
 						return Err(Error::Conflict(
 							"replacement memory policy is below existing provenance".into(),
