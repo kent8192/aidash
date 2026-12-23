@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod refusal;
+
 pub const TRASH_DAYS: i64 = 30;
 
 pub fn path(value: &str) -> Result<&str> {
@@ -18,7 +20,9 @@ pub fn path(value: &str) -> Result<&str> {
 		|| value == "private"
 		|| value.starts_with("private/") && value.split('/').count() < 3
 	{
-		return Err(Error::Invalid("invalid Drive file path".into()));
+		return Err(Error::Invalid(
+			refusal::DriveReason::FilePath.reason().into(),
+		));
 	}
 	Ok(value)
 }
