@@ -413,12 +413,27 @@ async fn a_dropped_ticket_frees_its_probe_while_the_outage_row_is_locked(
 				releases: drains.service_slot("outage_gate_release"),
 			};
 			// The caller is cancelled while its release cannot take the row yet.
-			let mut blocker = pool.fixture_driver().begin().await.unwrap();
-			sqlx::query("SELECT id FROM dependency_outages WHERE id = $1 FOR UPDATE")
-				.bind(&representative.id)
-				.execute(&mut *blocker)
+			let mut blocker = pool
+				.begin(&TenancyScope::tenant("acme").unwrap())
 				.await
 				.unwrap();
+			lock_order::query_one(
+				&mut *blocker,
+				LockResource::DependencyOutages,
+				vec![LockKey::Text(representative.id.clone())],
+				LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("dependency_outages"))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						reinhardt::query::Expr::col("id"),
+						representative.id.as_str(),
+					))
+					.to_owned(),
+			)
+			.await
+			.unwrap();
 			drop(held);
 			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 			blocker.rollback().await.unwrap();
