@@ -4,6 +4,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub mod call;
+pub mod configuration;
 pub mod migration;
 pub mod plan;
 pub mod queue;
@@ -91,6 +92,7 @@ pub enum Refusal {
 	Subnode(crate::subnodes::Refusal),
 	TeamTool(team::TeamToolRefusal),
 	Call(call::CallRefusal),
+	Configurator(configuration::ConfiguratorRefusal),
 	Plan(plan::PlanRefusal),
 	Queue(queue::QueueRefusal),
 	Migration(migration::MigrationRefusal),
@@ -245,6 +247,7 @@ impl Explain for Refusal {
 			Self::Subnode(refusal) => refusal.explain(),
 			Self::TeamTool(refusal) => refusal.explain(),
 			Self::Call(refusal) => refusal.explain(),
+			Self::Configurator(refusal) => refusal.explain(),
 			Self::Plan(refusal) => refusal.explain(),
 			Self::Queue(refusal) => refusal.explain(),
 			Self::Migration(refusal) => refusal.explain(),
