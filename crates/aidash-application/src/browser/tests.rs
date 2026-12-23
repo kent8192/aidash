@@ -55,7 +55,11 @@ fn gone() -> ExecutionPodError {
 
 #[async_trait]
 impl ExecutionPodRuntime for Pod {
-	async fn ensure(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
+	async fn ensure(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &ExecutionPodSettings,
+	) -> PodResult<PodReceipt> {
 		self.call("ensure");
 		Ok(PodReceipt {
 			protocol: "aidash-runner/2".into(),
@@ -65,7 +69,11 @@ impl ExecutionPodRuntime for Pod {
 			image_changed: false,
 		})
 	}
-	async fn browser_start(&self, request: &BrowserStartRequest) -> PodResult<BrowserStarted> {
+	async fn browser_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &BrowserStartRequest,
+	) -> PodResult<BrowserStarted> {
 		self.call("browser_start");
 		self.starts.lock().unwrap().push(request.clone());
 		Ok(BrowserStarted {
@@ -74,7 +82,11 @@ impl ExecutionPodRuntime for Pod {
 			display: ":99".into(),
 		})
 	}
-	async fn browser_call(&self, request: &BrowserCallRequest) -> PodResult<BrowserCallResult> {
+	async fn browser_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		request: &BrowserCallRequest,
+	) -> PodResult<BrowserCallResult> {
 		self.call("browser_call");
 		self.forwarded.lock().unwrap().push(request.clone());
 		self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -84,13 +96,21 @@ impl ExecutionPodRuntime for Pod {
 			})
 		})
 	}
-	async fn browser_state(&self, _: &str) -> PodResult<BrowserState> {
+	async fn browser_state(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<BrowserState> {
 		self.call("browser_state");
 		Ok(BrowserState {
 			storage_state: self.state.lock().unwrap().clone().expect("a state"),
 		})
 	}
-	async fn browser_stop(&self, _: &str) -> PodResult<BrowserStopped> {
+	async fn browser_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<BrowserStopped> {
 		self.call("browser_stop");
 		if *self.stop_fails.lock().unwrap() {
 			return Err(ExecutionPodError::Remote {
@@ -103,76 +123,159 @@ impl ExecutionPodRuntime for Pod {
 			storage_state: self.state.lock().unwrap().clone(),
 		})
 	}
-	async fn execute(&self, _: &CommandRequest) -> PodResult<CommandResult> {
+	async fn execute(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn result(&self, _: &str) -> PodResult<CommandResult> {
+	async fn result(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn cancel_waiting(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn cancel_waiting(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn backgrounds(&self, _: &str) -> PodResult<BackgroundProcesses> {
+	async fn backgrounds(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<BackgroundProcesses> {
 		unimplemented!()
 	}
-	async fn stop_background(&self, _: &str) -> PodResult<CommandResult> {
+	async fn stop_background(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+	) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn python_start(&self, _: &PythonStartRequest) -> PodResult<PythonSession> {
+	async fn python_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &PythonStartRequest,
+	) -> PodResult<PythonSession> {
 		unimplemented!()
 	}
-	async fn stop_run(&self, _: &str, _: &str, _: RunStopReason) -> PodResult<Vec<String>> {
+	async fn stop_run(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: RunStopReason,
+	) -> PodResult<Vec<String>> {
 		unimplemented!()
 	}
-	async fn background_log(&self, _: &LogRequest) -> PodResult<LogChunk> {
+	async fn background_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &LogRequest,
+	) -> PodResult<LogChunk> {
 		unimplemented!()
 	}
-	async fn file_read(&self, _: &FileReadRequest) -> PodResult<FileChunk> {
+	async fn file_read(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FileReadRequest,
+	) -> PodResult<FileChunk> {
 		unimplemented!()
 	}
-	async fn file_search(&self, _: &FileSearchRequest) -> PodResult<FileSearchResult> {
+	async fn file_search(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FileSearchRequest,
+	) -> PodResult<FileSearchResult> {
 		unimplemented!()
 	}
-	async fn file_patch(&self, _: &FilePatchRequest) -> PodResult<FilePatchResult> {
+	async fn file_patch(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FilePatchRequest,
+	) -> PodResult<FilePatchResult> {
 		unimplemented!()
 	}
-	async fn file_write(&self, _: &FileWriteRequest) -> PodResult<FileWriteResult> {
+	async fn file_write(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FileWriteRequest,
+	) -> PodResult<FileWriteResult> {
 		unimplemented!()
 	}
-	async fn file_manifest(&self, _: &FileManifestRequest) -> PodResult<FileManifestResult> {
+	async fn file_manifest(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &FileManifestRequest,
+	) -> PodResult<FileManifestResult> {
 		unimplemented!()
 	}
-	async fn preview_start(&self, _: &PreviewStartRequest) -> PodResult<PreviewTarget> {
+	async fn preview_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &PreviewStartRequest,
+	) -> PodResult<PreviewTarget> {
 		unimplemented!()
 	}
-	async fn preview_stop(&self, _: &str) -> PodResult<()> {
+	async fn preview_stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn mcp_start(&self, _: &McpStartRequest) -> PodResult<McpSession> {
+	async fn mcp_start(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &McpStartRequest,
+	) -> PodResult<McpSession> {
 		unimplemented!()
 	}
-	async fn mcp_call(&self, _: &McpCallRequest) -> PodResult<McpCallResult> {
+	async fn mcp_call(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &McpCallRequest,
+	) -> PodResult<McpCallResult> {
 		unimplemented!()
 	}
-	async fn mcp_stop(&self, _: &str) -> PodResult<()> {
+	async fn mcp_stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn python_cell(&self, _: &CommandRequest) -> PodResult<CommandResult> {
+	async fn python_cell(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &CommandRequest,
+	) -> PodResult<CommandResult> {
 		unimplemented!()
 	}
-	async fn python_stop(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn python_stop(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn change_log(&self, _: &str, _: u64, _: u32) -> PodResult<ChangeLogChunk> {
+	async fn change_log(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: u64,
+		_: u32,
+	) -> PodResult<ChangeLogChunk> {
 		unimplemented!()
 	}
-	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
+	async fn viewer_heartbeat(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+	) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn stop(&self, _: &str) -> PodResult<()> {
+	async fn stop(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn delete(&self, _: &str) -> PodResult<()> {
+	async fn delete(&self, _outside: &mut crate::OutsideTx, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
 }
@@ -224,7 +327,7 @@ impl Host {
 
 #[async_trait]
 impl BrowserHost for Host {
-	async fn pod(&self) -> Result<Option<PodContext>> {
+	async fn pod(&self, _: &mut crate::OutsideTx) -> Result<Option<PodContext>> {
 		Ok(Some(PodContext {
 			admission: None,
 			runtime: self.pod.clone(),
@@ -288,9 +391,25 @@ async fn call(
 	tool: &str,
 	input: Value,
 ) -> Result<Value> {
-	sessions
-		.invoke(run(), host.clone(), tool, input, "key")
-		.await
+	let run = run();
+	let host = host.clone();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			sessions
+				.invoke(outside, run, host, tool, input, "key")
+				.await
+		},
+	))
+	.await
+}
+
+async fn close_browser(sessions: &BrowserSessions, run: Uuid) {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sessions.close(outside, run).await,
+	))
+	.await
 }
 
 #[tokio::test]
@@ -351,7 +470,7 @@ async fn a_run_without_a_person_loads_and_saves_nothing() {
 	call(&sessions, &host, "browser_snapshot", json!({}))
 		.await
 		.unwrap();
-	sessions.close(run()).await;
+	close_browser(&sessions, run()).await;
 
 	// Assert
 	assert_eq!(pod.starts.lock().unwrap()[0].storage_state, None);
@@ -371,8 +490,8 @@ async fn closing_stops_the_browser_and_saves_its_state_against_what_was_loaded()
 	*pod.state.lock().unwrap() = Some(cookie("new"));
 
 	// Act
-	sessions.close(run()).await;
-	sessions.close(run()).await;
+	close_browser(&sessions, run()).await;
+	close_browser(&sessions, run()).await;
 
 	// Assert
 	assert_eq!(*signins.stored.lock().unwrap(), Some(cookie("new")));
@@ -406,9 +525,9 @@ async fn an_unconfirmed_stop_keeps_the_session_for_a_later_close() {
 	*pod.stop_fails.lock().unwrap() = true;
 
 	// Act
-	sessions.close(run()).await;
+	close_browser(&sessions, run()).await;
 	*pod.stop_fails.lock().unwrap() = false;
-	sessions.close(run()).await;
+	close_browser(&sessions, run()).await;
 
 	// Assert
 	assert_eq!(
@@ -440,7 +559,7 @@ async fn a_handover_asks_the_person_with_the_screen_token_and_saves_the_state_wh
 	call(&sessions, &host, "browser_snapshot", json!({}))
 		.await
 		.unwrap();
-	sessions.close(run()).await;
+	close_browser(&sessions, run()).await;
 
 	// Assert
 	let requests = host.requests.lock().unwrap().clone();

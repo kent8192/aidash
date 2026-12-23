@@ -99,6 +99,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated())
 			.endpoint(super::views::tenant_administration::set_subnode_limits)
 			.with_route_middleware(AccessBoundary::authenticated())
+			.endpoint(super::views::tenant_administration::cache_diagnostics)
+			.with_route_middleware(AccessBoundary::administered())
 			.endpoint(super::views::tenant_administration::overview)
 			.with_route_middleware(AccessBoundary::administered())
 			.endpoint(super::views::tenant_administration::invitation_approvals)

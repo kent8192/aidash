@@ -21,7 +21,14 @@ pub async fn configure_agent(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::configure_agent(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::configure_agent(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -34,7 +41,12 @@ pub async fn areas(
 	#[inject] actor: Actor,
 	Query(page): Query<AreaQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::areas(service.runtime.clone(), actor, Query(page)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::areas(outside, service.runtime.clone(), actor, Query(page)).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -47,7 +59,12 @@ pub async fn area_for_run(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::area_for_run(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::area_for_run(outside, service.runtime.clone(), actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -64,7 +81,14 @@ pub async fn file_read(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::file_read(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::file_read(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -81,7 +105,14 @@ pub async fn file_search(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::file_search(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::file_search(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post("/api/executions/{id}/shell", name = "!core_shell", auth = "protected")]
@@ -94,7 +125,12 @@ pub async fn shell(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::shell(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::shell(outside, service.runtime.clone(), actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -111,7 +147,14 @@ pub async fn apply_patch(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::apply_patch(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::apply_patch(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -128,7 +171,14 @@ pub async fn shell_poll(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::shell_poll(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::shell_poll(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -145,7 +195,14 @@ pub async fn shell_cancel(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::shell_cancel(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::shell_cancel(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -158,7 +215,12 @@ pub async fn session(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::session(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::session(outside, service.runtime.clone(), actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -175,7 +237,12 @@ pub async fn steer(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::steer(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::steer(outside, service.runtime.clone(), actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -188,7 +255,12 @@ pub async fn skill_import(
 	#[inject] actor: Actor,
 	Json(input): Json<crate::skill_import::ImportRequest>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::skill_import(service.runtime.clone(), actor, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::skill_import(outside, service.runtime.clone(), actor, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -205,7 +277,14 @@ pub async fn skill_list(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::skill_list(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::skill_list(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -222,7 +301,14 @@ pub async fn skill_load(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::skill_load(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::skill_load(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -239,7 +325,14 @@ pub async fn skill_read(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::skill_read(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::skill_read(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -267,7 +360,21 @@ pub async fn thread_run(
 		.map(str::to_owned)
 		.ok_or_else(|| FrameworkError::Validation("missing agent path".into()))?;
 
-	crate::http::json(api::thread_run(service.runtime.clone(), actor, (thread, agent), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::thread_run(
+					outside,
+					service.runtime.clone(),
+					actor,
+					(thread, agent),
+					input,
+				)
+				.await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -284,7 +391,14 @@ pub async fn outbound_get(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::outbound_get(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::outbound_get(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -298,7 +412,15 @@ pub async fn outbound_history(
 	Path(id): Path<Uuid>,
 	Query(page): Query<Page>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::outbound_history(service.runtime.clone(), actor, id, Query(page)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::outbound_history(outside, service.runtime.clone(), actor, id, Query(page))
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -311,7 +433,14 @@ pub async fn approval_list(
 	#[inject] actor: Actor,
 	Query(query): Query<ApprovalQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::approval_list(service.runtime.clone(), actor, Query(query)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::approval_list(outside, service.runtime.clone(), actor, Query(query)).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -328,7 +457,14 @@ pub async fn approval_decide(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::approval_decide(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::approval_decide(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -345,7 +481,14 @@ pub async fn approval_revoke(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::approval_revoke(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::approval_revoke(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -362,7 +505,14 @@ pub async fn grant_revoke(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::grant_revoke(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::grant_revoke(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -379,7 +529,12 @@ pub async fn python(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::python(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| api::python(outside, service.runtime.clone(), actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -396,7 +551,14 @@ pub async fn python_poll(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::python_poll(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::python_poll(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -413,7 +575,14 @@ pub async fn python_cancel(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::python_cancel(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::python_cancel(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 /// Make a finished upload (`POST /api/uploads`, tus 1.0) a Reference file.
@@ -426,7 +595,14 @@ pub async fn reference_create(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::reference_create(service.runtime.clone(), actor, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_create(outside, service.runtime.clone(), actor, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -439,7 +615,14 @@ pub async fn reference_inspect(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::reference_inspect(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_inspect(outside, service.runtime.clone(), actor, id).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -452,7 +635,14 @@ pub async fn reference_revocation(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::reference_revocation(service.runtime.clone(), actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_revocation(outside, service.runtime.clone(), actor, id).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -469,7 +659,14 @@ pub async fn reference_revoke(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::reference_revoke(service.runtime.clone(), actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_revoke(outside, service.runtime.clone(), actor, id, input).await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -484,7 +681,13 @@ pub async fn reference_download(
 	Query(input): Query<Offset>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		api::reference_download(service.runtime.clone(), actor, id, Query(input)).await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_download(outside, service.runtime.clone(), actor, id, Query(input))
+					.await
+			},
+		))
+		.await,
 	)
 }
 
@@ -512,12 +715,18 @@ pub async fn command_output_download(
 	Query(input): Query<Offset>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		api::command_output_download(
-			service.runtime.clone(),
-			actor,
-			(id, operation, file),
-			Query(input),
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::command_output_download(
+					outside,
+					service.runtime.clone(),
+					actor,
+					(id, operation, file),
+					Query(input),
+				)
+				.await
+			},
+		))
 		.await,
 	)
 }
@@ -533,7 +742,15 @@ pub async fn operation_history(
 	Path(id): Path<Uuid>,
 	Query(page): Query<Page>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::operation_history(service.runtime.clone(), actor, id, Query(page)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::operation_history(outside, service.runtime.clone(), actor, id, Query(page))
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[get("/api/references", name = "!reference_list", auth = "protected")]
@@ -542,7 +759,14 @@ pub async fn reference_list(
 	#[inject] actor: Actor,
 	Query(page): Query<Page>,
 ) -> ViewResult<Response> {
-	crate::http::json(api::reference_list(service.runtime.clone(), actor, Query(page)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::reference_list(outside, service.runtime.clone(), actor, Query(page)).await
+			},
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -559,7 +783,14 @@ pub async fn thread_delete(
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::thread_delete(service.runtime.clone(), actor, thread, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				api::thread_delete(outside, service.runtime.clone(), actor, thread, input).await
+			},
+		))
+		.await,
+	)
 }
 
 use crate::authorization::identity::Actor;

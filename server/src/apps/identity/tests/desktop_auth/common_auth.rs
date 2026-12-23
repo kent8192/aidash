@@ -5,6 +5,7 @@ use aidash_integrations::authentication::{
 		self,
 		authentication_validity_server::{AuthenticationValidity, AuthenticationValidityServer},
 		session_revocation_server::{SessionRevocation, SessionRevocationServer},
+		source_lifecycle_server::{SourceLifecycle, SourceLifecycleServer},
 	},
 };
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
@@ -27,8 +28,29 @@ struct AuthenticationPeer {
 	browser_expired: Arc<AtomicBool>,
 	global_logout: Arc<AtomicBool>,
 	method_count_reads: Arc<AtomicUsize>,
+	lifecycle: Arc<std::sync::Mutex<Lifecycle>>,
+}
+#[derive(Default)]
+struct Lifecycle {
+	/// Ends every Deployment Administrator grant while a restoration is made.
+	revoke: Option<sqlx::PgPool>,
+	unavailable_withdrawals: usize,
+	restored: Vec<(String, String)>,
+	withdrawn: Vec<(String, String)>,
 }
 impl AuthenticationPeer {
+	fn new(source: Uuid) -> Self {
+		Self {
+			source,
+			account: Uuid::new_v4(),
+			browser: Uuid::new_v4(),
+			desktop: Uuid::new_v4(),
+			browser_expired: Arc::new(false.into()),
+			global_logout: Arc::new(false.into()),
+			method_count_reads: Arc::new(AtomicUsize::new(0)),
+			lifecycle: Default::default(),
+		}
+	}
 	fn validity(&self, active: bool) -> proto::ValidityResponse {
 		proto::ValidityResponse {
 			active,
@@ -109,6 +131,43 @@ impl SessionRevocation for AuthenticationPeer {
 		}))
 	}
 }
+#[tonic::async_trait]
+impl SourceLifecycle for AuthenticationPeer {
+	async fn restore_identity(
+		&self,
+		request: Request<proto::RestoreIdentityRequest>,
+	) -> Result<Response<proto::RevocationResponse>, Status> {
+		let request = request.into_inner();
+		let revoke = self.lifecycle.lock().unwrap().revoke.clone();
+		if let Some(pool) = revoke {
+			sqlx::query("UPDATE dashboard_deployment_administrator_grants SET enabled = false")
+				.execute(&pool)
+				.await
+				.unwrap();
+		}
+		self.lifecycle
+			.lock()
+			.unwrap()
+			.restored
+			.push((request.external_identity_id, request.restoration_id));
+		Ok(Response::new(proto::RevocationResponse { completed: true }))
+	}
+	async fn withdraw_restoration(
+		&self,
+		request: Request<proto::WithdrawRestorationRequest>,
+	) -> Result<Response<proto::RevocationResponse>, Status> {
+		let request = request.into_inner();
+		let mut lifecycle = self.lifecycle.lock().unwrap();
+		if lifecycle.unavailable_withdrawals > 0 {
+			lifecycle.unavailable_withdrawals -= 1;
+			return Err(Status::unavailable("private fixture failure"));
+		}
+		lifecycle
+			.withdrawn
+			.push((request.external_identity_id, request.restoration_id));
+		Ok(Response::new(proto::RevocationResponse { completed: true }))
+	}
+}
 struct RpcServer(tokio::task::JoinHandle<Result<(), tonic::transport::Error>>);
 impl Drop for RpcServer {
 	fn drop(&mut self) {
@@ -116,29 +175,12 @@ impl Drop for RpcServer {
 	}
 }
 
-// The Cloud broker must save the newly issued common-auth Desktop session,
-// rather than silently coupling its 90-day lifetime to the browser's 12 hours.
-#[rstest::rstest]
-#[tokio::test]
-async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expiry(
-	#[from(desktop_runtime)] runtime: common::RuntimeFuture,
-) {
-	let owner = runtime.await;
-	let (mut f, url, schema) = owner.parts();
-	let source: Uuid =
-		sqlx::query_scalar("SELECT identity_id FROM dashboard_sessions WHERE NOT desktop")
-			.fetch_one(f.store.pool.driver())
-			.await
-			.unwrap();
-	let peer = AuthenticationPeer {
-		source,
-		account: Uuid::new_v4(),
-		browser: Uuid::new_v4(),
-		desktop: Uuid::new_v4(),
-		browser_expired: Arc::new(false.into()),
-		global_logout: Arc::new(false.into()),
-		method_count_reads: Arc::new(AtomicUsize::new(0)),
-	};
+/// Serves `peer` over mTLS as the common authentication service of `f`, and
+/// makes the fixture's browser session one of its sessions.
+async fn attach(
+	f: &mut aidash_server::federation::Federation,
+	peer: &AuthenticationPeer,
+) -> RpcServer {
 	let update = Query::update()
 		.table(Alias::new("dashboard_sessions"))
 		.value(Alias::new("provider_sid"), peer.browser.to_string())
@@ -171,10 +213,11 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 		.unwrap();
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("https://{}", listener.local_addr().unwrap());
-	let _server = RpcServer(tokio::spawn(
+	let rpc = RpcServer(tokio::spawn(
 		server
 			.add_service(AuthenticationValidityServer::new(peer.clone()))
 			.add_service(SessionRevocationServer::new(peer.clone()))
+			.add_service(SourceLifecycleServer::new(peer.clone()))
 			.serve_with_incoming(TcpListenerStream::new(listener)),
 	));
 	let (cert, key) = leaf(false);
@@ -204,6 +247,25 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 		.store
 		.clone()
 		.with_dashboard_policy(f.config.dashboard_policy());
+	rpc
+}
+
+// The Cloud broker must save the newly issued common-auth Desktop session,
+// rather than silently coupling its 90-day lifetime to the browser's 12 hours.
+#[rstest::rstest]
+#[tokio::test]
+async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expiry(
+	#[from(desktop_runtime)] runtime: common::RuntimeFuture,
+) {
+	let owner = runtime.await;
+	let (mut f, url, schema) = owner.parts();
+	let source: Uuid =
+		sqlx::query_scalar("SELECT identity_id FROM dashboard_sessions WHERE NOT desktop")
+			.fetch_one(f.store.pool.driver())
+			.await
+			.unwrap();
+	let peer = AuthenticationPeer::new(source);
+	let _server = attach(&mut f, &peer).await;
 	let mut app = common::application(f.clone()).await;
 	// The broker assertions observe each redirect, as desktop_fixture does.
 	// A network client follows the anonymous redirect into the upstream login.
@@ -262,5 +324,97 @@ async fn common_auth_desktop_keeps_its_own_session_after_browser_logout_and_expi
 			.status(),
 		StatusCode::UNAUTHORIZED
 	);
+	common::cleanup(f, &url, &schema).await;
+}
+
+// The administrator's grant ends while the authentication service restores the
+// source. The restoration must be undone there, also when that fails at first.
+#[rstest::rstest]
+#[case::kept(false)]
+#[case::revoked(true)]
+#[tokio::test]
+async fn a_restoration_is_withdrawn_when_its_administrator_is_revoked_meanwhile(
+	#[from(desktop_runtime)] runtime: common::RuntimeFuture,
+	#[case] revoked: bool,
+) {
+	let owner = runtime.await;
+	let (mut f, url, schema) = owner.parts();
+	let source: Uuid = sqlx::query_scalar("SELECT identity_id FROM dashboard_sessions")
+		.fetch_one(f.store.pool.driver())
+		.await
+		.unwrap();
+	let target = Uuid::new_v4();
+	sqlx::query("INSERT INTO dashboard_identities (id, issuer, subject, disabled_at) VALUES ($1, 'https://accounts.google.com', 'stopped-fixture', clock_timestamp())")
+		.bind(target)
+		.execute(f.store.pool.driver())
+		.await
+		.unwrap();
+	let peer = AuthenticationPeer::new(source);
+	{
+		let mut lifecycle = peer.lifecycle.lock().unwrap();
+		lifecycle.revoke = revoked.then(|| f.store.pool.driver().clone());
+		lifecycle.unavailable_withdrawals = 1;
+	}
+	let _server = attach(&mut f, &peer).await;
+	let app = common::application(f.clone()).await;
+	let restored = request(
+		&app,
+		"POST",
+		&format!("/api/dashboard/identities/{target}/restore"),
+		&[
+			("cookie", COOKIE),
+			("origin", ORIGIN),
+			("x-aidash-csrf", "desktop-csrf"),
+			("x-aidash-context", "deployment_administrator"),
+		],
+		String::new(),
+	)
+	.await;
+	let expected = if revoked {
+		StatusCode::FORBIDDEN
+	} else {
+		StatusCode::NO_CONTENT
+	};
+	assert_eq!(restored.status(), expected);
+	let unsettled = async || -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM identity_restorations")
+			.fetch_one(f.store.pool.driver())
+			.await
+			.unwrap()
+	};
+	assert_eq!(unsettled().await, i64::from(revoked));
+
+	// The first withdrawal failed; a later pass makes it from the record.
+	sqlx::query("UPDATE identity_restorations SET settle_at = clock_timestamp()")
+		.execute(f.store.pool.driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		aidash_server::dashboard_auth::settle_restorations(&f)
+			.await
+			.unwrap(),
+		0
+	);
+
+	assert_eq!(unsettled().await, 0);
+	let disabled: bool = sqlx::query_scalar(
+		"SELECT disabled_at IS NOT NULL FROM dashboard_identities WHERE id = $1",
+	)
+	.bind(target)
+	.fetch_one(f.store.pool.driver())
+	.await
+	.unwrap();
+	assert_eq!(disabled, revoked);
+	{
+		let lifecycle = peer.lifecycle.lock().unwrap();
+		assert_eq!(lifecycle.restored.len(), 1);
+		assert_eq!(lifecycle.restored[0].0, target.to_string());
+		let withdrawn = if revoked {
+			&lifecycle.restored[..]
+		} else {
+			&[]
+		};
+		assert_eq!(lifecycle.withdrawn, withdrawn);
+	}
 	common::cleanup(f, &url, &schema).await;
 }

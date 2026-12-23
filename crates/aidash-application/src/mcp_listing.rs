@@ -16,7 +16,23 @@ pub struct Page<T> {
 }
 
 /// Count encoded bytes without allocating a second copy of the page.
-struct Remaining(usize);
+pub(crate) struct Remaining(usize);
+
+impl Remaining {
+	pub(crate) fn new(limit: usize) -> Self {
+		Self(limit)
+	}
+
+	pub(crate) fn account<T: Serialize>(&mut self, page: &Page<T>) -> Result<(), ListFailure> {
+		serde_json::to_writer(self, page).map_err(|error| {
+			if error.is_io() {
+				ListFailure::ListingTooLarge
+			} else {
+				ListFailure::InvalidResponse
+			}
+		})
+	}
+}
 
 impl io::Write for Remaining {
 	fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -42,16 +58,10 @@ where
 	tokio::time::timeout(MCP_LIST_TIMEOUT, async {
 		let mut tools = Vec::new();
 		let mut cursor = None;
-		let mut remaining = Remaining(MAX_LISTED_SCHEMA_BYTES);
+		let mut remaining = Remaining::new(MAX_LISTED_SCHEMA_BYTES);
 		loop {
 			let page = fetch(cursor).await?;
-			serde_json::to_writer(&mut remaining, &page).map_err(|error| {
-				if error.is_io() {
-					ListFailure::ListingTooLarge
-				} else {
-					ListFailure::InvalidResponse
-				}
-			})?;
+			remaining.account(&page)?;
 			tools.extend(page.tools);
 			cursor = page.next_cursor;
 			if cursor.is_none() {

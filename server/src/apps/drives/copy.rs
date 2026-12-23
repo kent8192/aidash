@@ -8,6 +8,7 @@
 //! held, and a second short transaction checks the Run and the disclosure
 //! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
+use crate::apps::execution::repositories::operations::pods::OutsideDone;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
@@ -56,15 +57,23 @@ enum Admission {
 	Answer(Value),
 }
 
-pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) -> Result<Value> {
+pub(super) async fn copy(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Copy,
+	placed: Option<OutsideDone>,
+) -> Result<Value> {
 	let mut phases = Phases {
 		store,
 		access: Some(access),
 		run,
 		input,
+		placed,
 		tenant: String::new(),
 	};
-	three_phases(&mut phases).await
+	three_phases(outside, &mut phases).await
 }
 
 /// The three phases of a copy, apart so their order can be checked without a
@@ -79,15 +88,27 @@ trait CopyPhases: Send {
 	/// Open the Drive file. Nothing has reached the destination yet.
 	async fn open(&mut self, admitted: &Self::Admitted) -> Result<Self::Reader>;
 	/// Phase 2, with no transaction open: stream the bytes.
-	async fn stream(&mut self, admitted: &Self::Admitted, reader: Self::Reader) -> Result<u64>;
+	async fn stream(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+		reader: Self::Reader,
+	) -> Result<u64>;
 	/// Phase 3, in a second short transaction: admit the copy again and record
 	/// its result.
 	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
 	/// Leave the destination empty.
-	async fn empty(&mut self, admitted: &Self::Admitted) -> Result<()>;
+	async fn empty(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+	) -> Result<()>;
 }
 
-async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
+async fn three_phases<P: CopyPhases>(
+	outside: &mut aidash_application::OutsideTx,
+	phases: &mut P,
+) -> Result<Value> {
 	let admitted = match phases.admit().await? {
 		Ok(admitted) => admitted,
 		Err(answer) => return Ok(answer),
@@ -98,7 +119,7 @@ async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
 	let copied = match phases.open(&admitted).await {
 		Ok(reader) => {
 			began = true;
-			phases.stream(&admitted, reader).await
+			phases.stream(outside, &admitted, reader).await
 		}
 		Err(error) => Err(error),
 	};
@@ -116,7 +137,7 @@ async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
 			Ok(value)
 		}
 		other if began => {
-			if let Err(error) = phases.empty(&admitted).await {
+			if let Err(error) = phases.empty(outside, &admitted).await {
 				tracing::warn!(%error, "a refused Drive copy could not be emptied");
 			}
 			other
@@ -131,6 +152,8 @@ struct Phases<'a> {
 	access: Option<Access>,
 	run: &'a Run,
 	input: Copy,
+	/// The Task Pod the lease's owner placed for this copy, if it has.
+	placed: Option<OutsideDone>,
 	tenant: String,
 }
 
@@ -140,7 +163,16 @@ impl CopyPhases for Phases<'_> {
 	type Reader = aidash_application::ports::blob_store::BlobReader;
 	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
 		let mut access = self.access.take().ok_or(Error::Forbidden)?;
-		let admitted = match admit(self.store, &mut access, self.run, &self.input, true).await {
+		let admitted = match admit(
+			self.store,
+			&mut access,
+			self.run,
+			&self.input,
+			self.placed.as_ref(),
+			true,
+		)
+		.await
+		{
 			Ok(Admission::Copy(admitted)) => admitted,
 			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
 			Err(error) => return access.finish(Err(error)).await,
@@ -160,12 +192,14 @@ impl CopyPhases for Phases<'_> {
 	}
 	async fn stream(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: &Box<Admitted>,
 		reader: aidash_application::ports::blob_store::BlobReader,
 	) -> Result<u64> {
 		let size = u64::try_from(admitted.entry.file.size)
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		files::write_stream(
+			outside,
 			&admitted.pod,
 			&self.run.id.to_string(),
 			&admitted.path,
@@ -182,13 +216,18 @@ impl CopyPhases for Phases<'_> {
 			&self.tenant,
 			self.run,
 			&self.input,
+			self.placed.as_ref(),
 			admitted,
 			written,
 		)
 		.await
 	}
-	async fn empty(&mut self, admitted: &Box<Admitted>) -> Result<()> {
-		empty(admitted, self.run).await.map(|_| ())
+	async fn empty(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Box<Admitted>,
+	) -> Result<()> {
+		empty(outside, admitted, self.run).await.map(|_| ())
 	}
 }
 
@@ -199,25 +238,30 @@ async fn finish(
 	tenant: &str,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
 ) -> Result<Value> {
 	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
-	let mut access = crate::apps::identity::services::execution::access_for_run(
+	let mut access = crate::apps::identity::services::execution::required_access_for_run(
 		store,
 		&current.metadata(),
 		false,
 	)
-	.await?
-	.ok_or(Error::Forbidden)?;
-	let result = complete(store, &mut access, &current, input, copied, written).await;
+	.await?;
+	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
 	access.finish(result).await
 }
 
 /// Leave the destination empty, so a copy that was refused or failed after
 /// its bytes moved discloses nothing.
-async fn empty(copied: &Admitted, run: &Run) -> Result<u64> {
+async fn empty(
+	outside: &mut aidash_application::OutsideTx,
+	copied: &Admitted,
+	run: &Run,
+) -> Result<u64> {
 	files::write_stream(
+		outside,
 		&copied.pod,
 		&run.id.to_string(),
 		&copied.path,
@@ -236,6 +280,7 @@ async fn admit(
 	access: &mut Access,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	check_storage_hold: bool,
 ) -> Result<Admission> {
 	use crate::apps::{
@@ -274,8 +319,10 @@ async fn admit(
 		}
 		return Err(Error::NotFound("Drive file not found".into()));
 	};
-	// A copy can be the Task's first Pod use, so it places the Task Pod.
-	let pod = pods::tool_context(store, access, &metadata)
+	// A copy can be the Task's first Pod use, so it places the Task Pod, with
+	// no transaction open: the first pass hands the placement to the lease's
+	// owner and the next checks what it placed.
+	let pod = pods::context_under_lease(store, access, &metadata, placed, pods::space_refused)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
@@ -305,7 +352,7 @@ async fn admit(
 		access.audit = audit;
 		match visible {
 			Ok(true) => {}
-			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => {
+			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 				return Ok(Admission::Answer(copy_would_disclose()));
 			}
 			Err(error) => return Err(error),
@@ -355,11 +402,12 @@ async fn complete(
 	access: &mut Access,
 	run: &Run,
 	input: &Copy,
+	placed: Option<&OutsideDone>,
 	copied: &Admitted,
 	written: u64,
 ) -> Result<Value> {
 	use crate::apps::execution::capabilities::sessions;
-	let now = match admit(store, access, run, input, false).await? {
+	let now = match admit(store, access, run, input, placed, false).await? {
 		Admission::Copy(now) => now,
 		// Another call with the same key finished first, or the copy would now
 		// disclose the file; the caller empties a refused copy.

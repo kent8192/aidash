@@ -31,7 +31,12 @@ pub async fn thread_runs(
 	Path(id): Path<Uuid>,
 	Query(q): Query<crate::apps::execution::serializers::management::ThreadRunListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.thread_runs(actor, id, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.thread_runs(outside, actor, id, q).await,
+		))
+		.await,
+	)
 }
 
 /// Reads one page of candidates. Filtered rows can leave a short page with a cursor.
@@ -49,7 +54,12 @@ pub async fn task_runs(
 	Path(id): Path<Uuid>,
 	Query(q): Query<RunListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.task_runs(actor, id, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.task_runs(outside, actor, id, q).await,
+		))
+		.await,
+	)
 }
 
 /// Reads one page of Human Request candidates; filtered rows can leave a cursor on a short page.
@@ -63,7 +73,12 @@ pub async fn human_requests(
 	#[inject] actor: Actor,
 	Query(q): Query<HumanListQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.human_requests(actor, q).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.human_requests(outside, actor, q).await,
+		))
+		.await,
+	)
 }
 
 #[get("/api/state", name = "state", auth = "protected")]
@@ -116,7 +131,12 @@ pub async fn run_subnodes(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.run_subnodes(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.run_subnodes(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 #[post(
 	"/api/subnodes/{id}/dissolve",
@@ -128,7 +148,12 @@ pub async fn subnode_dissolve(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.dissolve_subnode(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.dissolve_subnode(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -142,7 +167,12 @@ pub async fn run_control(
 	Path(id): Path<Uuid>,
 	Json(input): Json<ControlInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.run_control(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.run_control(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 /// The caller's Runs that an Account suspension paused, which

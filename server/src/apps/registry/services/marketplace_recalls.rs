@@ -34,10 +34,36 @@ pub async fn run(runtime: Federation, mut stopping: watch::Receiver<bool>) -> Re
 		if *stopping.borrow() {
 			return Ok(());
 		}
-		tokio::select! {
-		 result=synchronize(&runtime)=>if result.is_err(){tracing::warn!("Marketplace Recall synchronization unavailable; retained stops remain active");},
-		 _=stopping.changed()=>return Ok(()),
+		let sync_runtime = runtime.clone();
+		let mut sync = Box::pin(crate::database::provider_io::try_isolated_task(
+			async move { synchronize(&sync_runtime).await },
+		));
+		loop {
+			match tokio::time::timeout(std::time::Duration::from_millis(200), &mut sync).await {
+				Ok(Ok(result)) => {
+					if result.is_err() {
+						tracing::warn!(
+							"Marketplace Recall synchronization unavailable; retained stops remain active"
+						);
+					}
+					break;
+				}
+				Ok(Err(_)) => return Ok(()),
+				Err(_) => {
+					if *stopping.borrow() {
+						return Ok(());
+					}
+				}
+			}
 		}
-		tokio::select! {_=stopping.changed()=>return Ok(()),_=tokio::time::sleep(std::time::Duration::from_secs(runtime.config.marketplace.poll_seconds))=>{}}
+		if tokio::time::timeout(
+			std::time::Duration::from_secs(runtime.config.marketplace.poll_seconds),
+			stopping.changed(),
+		)
+		.await
+		.is_ok()
+		{
+			return Ok(());
+		}
 	}
 }

@@ -43,11 +43,19 @@ impl BindingResolver for PinnedResolver {
 				"Run Agent differs from its Binding snapshot".into(),
 			));
 		}
+		let agent = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
+		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some() {
+			if binding.excluded_reason.is_some()
+				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+			{
 				continue;
 			}
 			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
@@ -55,14 +63,16 @@ impl BindingResolver for PinnedResolver {
 				self.authority.check_metadata(run, binding).await?;
 				continue;
 			}
-			if optional_tool(&snapshot.agent, &binding.identity) {
+			if optional_tool(&snapshot.agent, &binding.identity)
+				|| super::super::system::switchable(&binding.definition)
+			{
 				// A disabled page reader or unapproved Runner tool stays out of
 				// the model's tools. Check availability again at the next step.
 				let (check, _) =
 					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
 						.await;
 				match check {
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					result => result?,
 				}
 			} else {
@@ -162,9 +172,15 @@ impl ExecutionTool for BoundTool {
 	fn validate_input(&self, input: &Value) -> Result<()> {
 		validate_bound_input(&self.binding, input)
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
-		let admitted = self.admit(run, input).await?;
-		self.dispatch(run, admitted, key).await
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.dispatch(outside, run, admitted, key).await
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
 		if !batchable(&self.contract.behavior) {
@@ -174,7 +190,12 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut narrowed).ok()?;
 		self.inner.concurrent_call(&narrowed)
 	}
-	async fn admit(&self, run: &Run, mut input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		mut input: Value,
+	) -> Result<Value> {
 		if run.id != self.run
 			|| run
 				.context
@@ -195,8 +216,19 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut input)?;
 		Ok(input)
 	}
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
-		self.inner.invoke(run, admitted, key).await
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
+		// A Tool Batch can be admitted before the administrator switches
+		// a loaded tool off. Check again at the actual dispatch boundary.
+		if super::super::system::switchable(&self.binding.definition) {
+			self.authority.check(run, &self.binding).await?;
+		}
+		self.inner.invoke(outside, run, admitted, key).await
 	}
 }
 
@@ -222,7 +254,7 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
 				_ => None,
 			};
-			if let Some(value) = requested
+			if let Some(value) = requested.filter(|value| !value.is_null())
 				&& !value
 					.as_str()
 					.is_some_and(aidash_domain::registry::rules::valid_digest)
@@ -254,6 +286,27 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 		inner.description = "Declare your own Task's outcome. Call with could_not and a reason only when a blocker outside your control, such as missing access, missing information or a failing tool, prevents the work; the amount of remaining work is not such a blocker. Ask a person if you need a decision or permission. Your last declaration takes effect when you give your final answer.".into();
 	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
+	}
+	if binding.definition.config["provider"] == aidash_domain::tool::preinstalled::MEMORY_PROVIDER {
+		let detail = match operation.as_str() {
+			"memory_list" => {
+				" Returns data.entries (path, title, revision), cursor and truncated. Use node only with Node scope."
+			}
+			"memory_grep" => concat!(
+				" Returns data.entries with first hit per document, 1-based LF lines and snippet. Continue with cursor.",
+				" Limit 1-20. Filter by fact, preference, procedure or failure and RFC3339 validity overlap.",
+				" Literal search uses NFKC and Unicode lowercase unless case_sensitive.",
+				" POSIX ERE preserves width and uses Unicode simple folding unless case_sensitive, ASCII named classes,",
+				" LF anchors, no backreferences or lookarounds. No synonyms in regex mode.",
+				" A truncated scan is incomplete."
+			),
+			"memory_read" => concat!(
+				" Returns untrusted data.text, inclusive 1-based LF lines and revision.",
+				" Resume with next_line as from_line and char_offset (Unicode scalars, default 0)."
+			),
+			_ => "",
+		};
+		inner.description.push_str(detail);
 	}
 	inner
 }
@@ -343,7 +396,13 @@ impl ExecutionTool for ProviderOwnedTool {
 	fn specification(&self) -> ToolSpec {
 		self.spec.clone()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		Err(Error::Invalid(
 			"Provider tools execute only inside the model request".into(),
 		))

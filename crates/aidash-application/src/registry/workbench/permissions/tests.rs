@@ -1,10 +1,25 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::permissions::PermissionScope;
 use aidash_domain::{policy::Decision, registry::Entry};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use rstest::rstest;
+use std::marker::PhantomData;
 use std::sync::Mutex;
 use uuid::Uuid;
+
+async fn inspect(
+	repository: &Repository,
+	reference: EntityRef,
+	input: PermissionInput,
+) -> Result<PermissionContext> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::inspect(repository, outside, reference, input).await,
+	))
+	.await
+}
 
 #[derive(Default)]
 struct State {
@@ -66,7 +81,6 @@ fn input() -> PermissionInput {
 	}
 }
 
-#[async_trait]
 impl PermissionRepository for Repository {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
@@ -74,11 +88,34 @@ impl PermissionRepository for Repository {
 	fn node_id(&self) -> &str {
 		"aidash://local"
 	}
-	async fn begin(&self) -> Result<Box<dyn PermissionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		s.active = true;
-		s.calls.push("begin".into());
-		Ok(Box::new(Scope(self)))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PermissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				s.active = true;
+				s.calls.push("begin".into());
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.committed = true;
+				s.calls.push("commit".into());
+			}
+			drop(scope);
+			result
+		})
 	}
 }
 
@@ -223,13 +260,6 @@ impl PermissionScope for Scope<'_> {
 			.owner
 			.clone()
 			.map(crate::ports::authorization::threads::ThreadOwner::person))
-	}
-
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.0.state.lock().unwrap();
-		s.committed = true;
-		s.calls.push("commit".into());
-		Ok(())
 	}
 }
 
