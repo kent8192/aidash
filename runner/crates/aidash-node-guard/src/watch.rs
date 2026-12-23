@@ -1,6 +1,6 @@
 use super::*;
 use host::{Execution, Runsc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const TICK: Duration = Duration::from_millis(200);
 const CLEANUP_BATCH_LIMIT: usize = 64;

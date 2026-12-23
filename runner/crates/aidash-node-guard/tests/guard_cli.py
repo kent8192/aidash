@@ -329,9 +329,11 @@ echo '{json.dumps(info)}'
                 self.assertEqual(stderr, b'')
 
     def test_watch_gc_keeps_an_expired_tombstone_whose_cleanup_was_never_queued(self):
-        self.state.parent.mkdir(parents=True)
-        # A file in the queue directory's place makes every handoff fail.
-        (self.state.parent / 'runtime-cleanup').write_text('')
+        queue = self.state.parent / 'runtime-cleanup'
+        queue.mkdir(parents=True)
+        # The guard opens no symlink, so every handoff fails, and a dangling one
+        # does not count as a queued entry.
+        (queue / f'{self.cid}.json').symlink_to(self.root / 'absent')
         self.state.write_text(json.dumps(dict(
             self.record, terminated=True, terminated_at=time.time() - 3600,
             native_cleanup_root=str(self.root), native_cleanup_namespace='aidash-sandbox',
