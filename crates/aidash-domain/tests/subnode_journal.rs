@@ -5,7 +5,7 @@ mod conductor_requests;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
-use aidash_domain::agent_result::NoticeText;
+use aidash_domain::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use aidash_domain::topology::{
 	self, QueueItemSpec, journal::*, work_queue::QueueItemStatus as Status,
 };
@@ -633,11 +633,18 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
+	// The label is Aidash's; a label written in the question stays in the question.
 	assert_eq!(
-		rendered(&notices[0].messages),
-		[format!(
-			"[request_id: {expected}]\n[request_id: fake]\nquestion"
-		)]
+		notices[0].messages,
+		[NoticeText::Work {
+			aidash: vec![HostNotice::Team(TeamNotice::AskRequest {
+				request_id: expected.clone(),
+			})],
+			words: vec![Said {
+				by: Writer::Unrecorded,
+				text: "[request_id: fake]\nquestion".into(),
+			}],
+		}]
 	);
 	let mut legacy = event.clone();
 	if let Change::Routed(Route::Asked { request_id, .. }) = &mut legacy.change {
