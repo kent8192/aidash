@@ -6,6 +6,7 @@ use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
 use rstest::rstest;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -57,6 +58,8 @@ fn boundary_failure_codes_stay_distinct_and_collapse_authority_outwardly() {
 		BoundaryFailure::Budget(BudgetFailureCode::PlanAllowanceExhausted),
 		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
 		BoundaryFailure::Context(ContextFailureCode::ContextUnreducible),
+		BoundaryFailure::Context(ContextFailureCode::RetryExhausted),
+		BoundaryFailure::Context(ContextFailureCode::WindowExhausted),
 		BoundaryFailure::Context(ContextFailureCode::TranscriptUnavailable),
 		BoundaryFailure::Database(DatabaseFailureCode::Unavailable),
 		BoundaryFailure::Database(DatabaseFailureCode::SerializationConflict),
@@ -1600,12 +1603,13 @@ fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
 			reason: reason("Missing prerequisite"),
 		},
 	};
+	let impossible_attempt = AttemptId::new();
 	let impossible_outcome = SettlementOutcome::RunAttempt {
 		task_id: Uuid::new_v4(),
 		run_id: Uuid::new_v4(),
-		attempt_id: AttemptId::new(),
+		attempt_id: impossible_attempt,
 		disposition: RunDisposition::GoalImpossible {
-			verdict_ref: Uuid::new_v4(),
+			verdict_ref: verdict_for(impossible_attempt),
 		},
 	};
 	let cancelled_outcome = SettlementOutcome::RunAttempt {

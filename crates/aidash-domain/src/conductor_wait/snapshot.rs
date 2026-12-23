@@ -35,7 +35,7 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 	pub fn evaluate(
 		&self,
 		intent: ConductorWaitIntent,
-	) -> Result<ConductorWaitPermit<'_>, ConductorWaitDenial> {
+	) -> Result<ConductorWaitPermit<'_>, Box<ConductorWaitDenial>> {
 		let card = self.ledger.card();
 		let (denied, allowed, awaits) = match intent {
 			ConductorWaitIntent::Resolve(wait) => {
@@ -75,7 +75,7 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		if denial.is_empty() {
 			Ok(ConductorWaitPermit::grant(card, allowed))
 		} else {
-			Err(denial)
+			Err(Box::new(denial))
 		}
 	}
 }

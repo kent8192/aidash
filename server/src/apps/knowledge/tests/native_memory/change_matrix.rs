@@ -735,7 +735,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	};
 
 	// Act: preview
-	let before = impact(&store, &actor, query.clone()).await.unwrap();
+	let before =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query.clone()).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert!(before.complete);
@@ -777,7 +782,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	)
 	.await
 	.unwrap();
-	let after = impact(&store, &actor, query.clone()).await.unwrap();
+	let after =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query.clone()).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert_eq!(after.units[0].readable_revision, Some(2));
@@ -812,7 +822,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	)
 	.await
 	.unwrap();
-	let hidden = impact(&store, &actor, query).await.unwrap();
+	let hidden =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(outside, &store, &actor, query).await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert!(hidden.units[0].runs.is_empty());
@@ -886,17 +901,22 @@ async fn impact_answers_a_foreign_unit_like_an_unknown_id(
 	let unknown = Uuid::now_v7();
 
 	// Act
-	let view = impact(
-		&store,
-		&actor,
-		ImpactQuery {
-			provider: builtin_memory(),
-			bank: shared,
-			units: vec![foreign.id, unknown],
-		},
-	)
-	.await
-	.unwrap();
+	let view =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			impact(
+				outside,
+				&store,
+				&actor,
+				ImpactQuery {
+					provider: builtin_memory(),
+					bank: shared,
+					units: vec![foreign.id, unknown],
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	for unit in &view.units {

@@ -336,6 +336,7 @@ impl DashboardRegistrationRequest {
 	/// approves only into its own Tenant, and only a Registration Request it may
 	/// see; it creates the subject with `groups` or re-approves
 	/// the subject that External Identity was previously mapped to.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn approve(
 		db: &Pool,
 		id: Uuid,

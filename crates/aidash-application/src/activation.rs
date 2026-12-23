@@ -1034,7 +1034,6 @@ pub async fn claim(
 
 /// Judge one delivery inside the caller's transaction. Report nothing here: the
 /// transaction can still fail to commit (ADR 0220).
-
 pub async fn claim_with_scope(
 	scope: &mut dyn ClaimScope,
 	node_id: &str,

@@ -61,7 +61,7 @@ impl WorkQueueState {
 		if self.stopped || gate.is_closed() {
 			return Ok(Vec::new());
 		}
-		if !gate.is_active() && !(occasion.enqueued && self.items.len() > config.threshold()) {
+		if !(gate.is_active() || occasion.enqueued && self.items.len() > config.threshold()) {
 			return Ok(Vec::new());
 		}
 		let waiting: Vec<String> = self
@@ -246,7 +246,7 @@ mod tests {
 
 	fn tell(queue: &mut WorkQueueState, input: &PilotGateInput, now: DateTime<Utc>) {
 		let events = queue
-			.decide_pilot(&queue_id(), input, |_| true, now)
+			.decide_pilot_with_corrections(&queue_id(), input, |_| true, now)
 			.unwrap();
 		queue.record_pilot(&queue_id(), &events).unwrap();
 	}
@@ -292,7 +292,8 @@ mod tests {
 			events[0],
 			PilotGateEvent::PilotGateActivated { .. }
 		));
-		assert!(gate(&queue).knows_wave("two"));
+		// The gate counts waves by identity. "two" is only the name people see.
+		assert!(gate(&queue).knows_wave(&queue.items[&id(11)].wave));
 		assert_eq!(gate(&queue).sample_item(), Some(id(1).as_str()));
 		assert!(
 			observe(&mut queue, MOVED, "collector", t(2)).is_empty(),

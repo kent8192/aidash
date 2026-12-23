@@ -154,7 +154,7 @@ impl DecisionAuthority for FixtureDecision {
 impl DecisionJournal for FixtureDecision {
 	async fn recover(
 		&self,
-		_: &mut crate::OutsideTx,
+		_: &mut aidash_application::OutsideTx,
 		_: Uuid,
 		_: &Boundary,
 	) -> Result<Vec<RecoveredAttempt>> {
@@ -162,7 +162,7 @@ impl DecisionJournal for FixtureDecision {
 	}
 	async fn reserve(
 		&self,
-		_: &mut crate::OutsideTx,
+		_: &mut aidash_application::OutsideTx,
 		record: &DispatchRecord,
 	) -> Result<Reservation> {
 		if self
@@ -182,7 +182,7 @@ impl DecisionJournal for FixtureDecision {
 	}
 	async fn finish_attempt(
 		&self,
-		_: &mut crate::OutsideTx,
+		_: &mut aidash_application::OutsideTx,
 		_: &DispatchPermit,
 		_: Option<&BTreeMap<String, Probability>>,
 		_: AttemptStatus,
@@ -191,7 +191,7 @@ impl DecisionJournal for FixtureDecision {
 	}
 	async fn commit_approval(
 		&self,
-		_: &mut crate::OutsideTx,
+		_: &mut aidash_application::OutsideTx,
 		evidence: &ApprovalEvidence,
 	) -> Result<()> {
 		self.backend.record("decision.approval");

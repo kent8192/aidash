@@ -42,19 +42,8 @@ pub(crate) fn transient_reason(error: &Error) -> &'static str {
 }
 
 /// Run `attempt` until it succeeds or fails with an error that waiting
-/// cannot fix. `what` names the work in the reports.
-pub(crate) fn transient<T, Attempt, Fut>(
-	what: &'static str,
-	attempt: Attempt,
-) -> impl Future<Output = Result<T>>
-where
-	Attempt: FnMut() -> Fut,
-	Fut: Future<Output = Result<T>>,
-{
-	until(what, transient_error, attempt)
-}
-
-/// Like [`transient`], also waiting out the errors `retryable` accepts.
+/// cannot fix and `retryable` does not accept. `what` names the work in the
+/// reports.
 pub(crate) async fn until<T, Attempt, Fut>(
 	what: &'static str,
 	retryable: impl Fn(&Error) -> bool,

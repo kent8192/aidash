@@ -40,19 +40,19 @@ pub trait InspectionScope: Send {
 		revision: i64,
 	) -> Result<Vec<TestObservation>>;
 }
+/// Work that borrows one [`InspectionScope`] and leaves the transaction with its scope.
+pub type InspectionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn InspectionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait InspectionRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn InspectionScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: InspectionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 

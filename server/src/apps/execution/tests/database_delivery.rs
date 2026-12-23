@@ -247,10 +247,19 @@ async fn egress_event_obeys_the_atomic_gate_without_directory_or_gate_privileges
 	assert_eq!(events.len(), 1);
 	assert_eq!(events[0].data["source"], "egress");
 	let mut denied = egress.begin(&scope).await.unwrap();
-	let error = native::query_scalar::<bool>(&lock)
-		.scalar_one(&mut *denied)
-		.await
-		.unwrap_err();
+	let error = aidash_server::database::lock_order::scalar_one::<bool>(
+		&mut *denied,
+		aidash_server::database::lock_order::LockResource::AtomicGate,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column("singleton")
+			.from("atomic_gate")
+			.to_owned(),
+	)
+	.await
+	.unwrap_err();
 	assert!(error.has_database_code("42501"), "{error:?}");
 	denied.rollback().await.unwrap();
 }

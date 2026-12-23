@@ -716,6 +716,8 @@ impl<'a> Executor<'a> {
 			};
 			dispatch.push((offset, tool, input, fixable[offset]));
 		}
+		// Lives only from the race to its match, so its size costs nothing.
+		#[allow(clippy::large_enum_variant)]
 		enum BatchEvent {
 			Interrupted,
 			/// A child ended without a result: it panicked or was aborted.
@@ -1644,6 +1646,8 @@ impl<'a> Executor<'a> {
 				});
 			}
 			let progress = std::sync::Arc::new(cache::Silent(probe));
+			// Lives only from the race to its match, so its size costs nothing.
+			#[allow(clippy::large_enum_variant)]
 			enum SummaryRace {
 				Interrupted(Result<InferenceInterruption>),
 				Completed {
@@ -3445,6 +3449,8 @@ impl<'a> Executor<'a> {
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
+					// Lives only from the race to its match, so its size costs nothing.
+					#[allow(clippy::large_enum_variant)]
 					enum StepRace {
 						Interrupted(Result<InferenceInterruption>),
 						Revoked,
@@ -3474,7 +3480,7 @@ impl<'a> Executor<'a> {
 					) {
 						return Err(Error::Conflict(error.to_string()));
 					}
-					let (recheck, refusal) = InferenceRecheck::start(outside, guard).await?;
+					let (recheck, refusal) = InferenceRecheck::start(outside, guard, Some(std::sync::Arc::clone(&progress))).await?;
 					if let Some(refusal) = refusal
 						&& let Err(error) = group.try_spawn_with_context(
 							outside,
@@ -6260,9 +6266,13 @@ struct InferenceRecheck {
 
 impl InferenceRecheck {
 	/// Starts the watch and returns it with the signal of its first refusal.
+	/// `progress` is what another task stores while the provider answers. The
+	/// watch closes it itself: every task woken by the signal runs later, and
+	/// the flusher could store more output of a refused Run in between.
 	async fn start(
 		outside: &mut aidash_application::OutsideTx,
 		guard: Option<&dyn ExecutionAuthority>,
+		progress: Option<std::sync::Arc<progress::ProgressBuffer>>,
 	) -> Result<(Self, Option<tokio::sync::oneshot::Receiver<()>>)> {
 		let Some(guard) = guard else {
 			return Ok((Self::default(), None));
@@ -6274,6 +6284,11 @@ impl InferenceRecheck {
 		group
 			.try_spawn_with_context(outside, independent_child_context(), async move {
 				let error = watch.await;
+				if error.is_some()
+					&& let Some(progress) = progress
+				{
+					progress.close();
+				}
 				let _ = refused.send(());
 				error
 			})
@@ -6339,6 +6354,7 @@ fn capture_declared_coverage(context: &mut Context, tools: &Tools, inference: bo
 }
 
 /// Source-specific adapters share fitting, prepared-state reuse and deferral.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_tool_result(
 	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
@@ -6582,6 +6598,7 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 
 /// A bound Authority Change needs the Run's lease to validate and narrow
 /// the call. Dispatch then needs that lease released to change policy.
+#[allow(clippy::too_many_arguments)]
 async fn invoke_sequential(
 	outside: &mut aidash_application::OutsideTx,
 	tool: &dyn ExecutionTool,

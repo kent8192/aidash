@@ -486,6 +486,7 @@ pub(crate) async fn try_place(
 	.await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn allocate(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,

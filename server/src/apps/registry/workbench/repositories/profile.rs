@@ -67,7 +67,7 @@ impl ProfileRepository for Repository<'_> {
 		let actions = self.tenant_actions();
 		Box::pin(async move {
 			actions.check_binding(pool).await?;
-			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			let tenancy = actor.tenancy()?;
 			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
 				Box::pin(async move {
 					let mut scope = Scope {

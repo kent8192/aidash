@@ -54,6 +54,20 @@ pub trait DraftScope: DraftAuthority {
 	async fn transfer(&mut self, id: Uuid, owner: &str) -> Result<()>;
 	async fn archive(&mut self, id: Uuid, archived: bool) -> Result<()>;
 }
+/// Work that borrows one [`PublicationScope`] and leaves the transaction with its scope.
+pub type PublicationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn PublicationScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
+/// Work that borrows one [`DraftScope`] and leaves the transaction with its scope.
+pub type DraftScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait DraftRepository: Send + Sync {
 	fn principal(&self) -> Principal;
 	fn node_id(&self) -> &str;
@@ -61,25 +75,14 @@ pub trait DraftRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn DraftScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: DraftScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Publication may carry approvals; the preview identifies a possible source.
 	fn with_publication_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
 		_preview: Option<&Entry>,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn PublicationScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: PublicationScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Embed after the preflight scope is committed, before the write scope opens.
 	fn embed_reference_images<'o>(

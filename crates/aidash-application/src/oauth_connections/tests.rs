@@ -652,9 +652,11 @@ async fn oauth_connections_leave_no_secret_when_the_authority_ended_before_the_c
 		.await;
 	assert!(matches!(refused, Err(Error::Forbidden)));
 	assert!(f.repo.rows.lock().await.rows.is_empty());
-	assert!(
-		f.secrets.0.lock().unwrap().is_empty(),
-		"the unused resource is deleted"
+	let client = f.repo.clients.lock().unwrap()[0].secret_resource.clone();
+	assert_eq!(
+		f.secrets.0.lock().unwrap().keys().collect::<Vec<_>>(),
+		[&client],
+		"only the registered client keeps a resource"
 	);
 
 	let begin = f.begin().await;
@@ -799,8 +801,11 @@ async fn oauth_connections_a_failed_registration_keeps_only_a_stored_client_secr
 	assert_eq!(begun.is_ok(), stored);
 	let clients = f.repo.clients.lock().unwrap().clone();
 	assert_eq!(clients.len(), usize::from(stored));
+	// A begun connection holds a resource of its own.
+	let connections = f.repo.rows.lock().await.rows.len();
+	assert_eq!(connections, usize::from(stored));
 	let secrets = f.secrets.0.lock().unwrap();
-	assert_eq!(secrets.len(), clients.len());
+	assert_eq!(secrets.len(), clients.len() + connections);
 	for client in clients {
 		assert!(
 			secrets[&client.secret_resource]

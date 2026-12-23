@@ -15,7 +15,7 @@ use crate::apps::execution::repositories::blob_fencing::{self, staging};
 use crate::database::sweep;
 use aidash_application::OutsideTx;
 use aidash_application::ports::blob_store::{
-	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob, StorageGeneration,
+	BlobStore, FencedBlobs as _, PutResult, StagedBlob, StorageGeneration,
 };
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode,
@@ -907,9 +907,28 @@ async fn run_layer_with_outside(
 					},
 				)))
 			};
-			let stream = match runner.snapshot_stream(outside, &body, &placement).await {
-				Ok(stream) => stream,
-				Err(error) if refused(&error, ExecutionPodErrorCode::LayerGone) => {
+			// Two-phase publication (ADR 0255 §1b): read the archive, stage it,
+			// reserve its digest and publish it to the reserved generation on
+			// one isolated task root that lends the token; the answer's
+			// transaction promotes it.
+			let staged = stage_snapshot(
+				store,
+				runner,
+				body,
+				placement,
+				current.layer.tenant.clone(),
+				layer_id,
+			)
+			.await?;
+			let (digest, bytes, reservations) = match staged {
+				SnapshotStaging::Ready {
+					digest,
+					bytes,
+					reservations,
+				} => (digest, bytes, reservations),
+				SnapshotStaging::Refused(error)
+					if refused(&error, ExecutionPodErrorCode::LayerGone) =>
+				{
 					return Ok(Outcome::Answered(Some(volume_gone(
 						&current,
 						slot.layer.claim_uid.clone(),
@@ -919,31 +938,15 @@ async fn run_layer_with_outside(
 				// Another generation's Pod of this row still lives on the
 				// Runner's side; it goes before the snapshot can be taken, so
 				// the refusal is not the Layer's failure.
-				Err(error) if refused(&error, ExecutionPodErrorCode::StaleGeneration) => {
+				SnapshotStaging::Refused(error)
+					if refused(&error, ExecutionPodErrorCode::StaleGeneration) =>
+				{
 					return Ok(failed(false));
 				}
-				Err(error) => {
+				SnapshotStaging::Refused(error) => {
 					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot failed");
 					return Ok(failed(!unreachable(&error)));
 				}
-			};
-			// Two-phase publication (ADR 0255 §1b): stage the stream, reserve
-			// its digest and publish it to the reserved generation on one
-			// isolated task root that lends the token; the answer's
-			// transaction promotes it.
-			let staged = stage_snapshot(
-				store,
-				current.layer.tenant.clone(),
-				layer_id,
-				Box::pin(stream),
-			)
-			.await?;
-			let (digest, bytes, reservations) = match staged {
-				SnapshotStaging::Ready {
-					digest,
-					bytes,
-					reservations,
-				} => (digest, bytes, reservations),
 				SnapshotStaging::Failed => return Ok(failed(true)),
 				SnapshotStaging::Deferred => return Ok(Outcome::Repeat(backoff(row.attempts))),
 			};
@@ -1123,6 +1126,8 @@ enum SnapshotStaging {
 		bytes: u64,
 		reservations: staging::Reservations,
 	},
+	/// The Runner took no snapshot.
+	Refused(ExecutionPodError),
 	/// Staging, publication or verification failed: the save failed.
 	Failed,
 	/// A retryable refusal (a deleting marker, a full Tenant, a lost
@@ -1130,21 +1135,29 @@ enum SnapshotStaging {
 	Deferred,
 }
 
-/// Stage `stream`, reserve its digest and publish it to the reserved
+/// Stage the Layer's archive, reserve its digest and publish it to the reserved
 /// generation, all outside any transaction on one isolated task root. The
 /// outbox runs sibling commands on its own task, so it never holds a token.
 async fn stage_snapshot(
 	store: &Store,
+	runner: aidash_integrations::runner::RunnerHttp,
+	body: serde_json::Value,
+	placement: TaskPlacement,
 	tenant: String,
 	layer_id: Uuid,
-	stream: BlobReader,
 ) -> Result<SnapshotStaging> {
-	let blobs = store.capabilities.blob_store().await?;
 	let runtime = store.capabilities.clone();
 	let pool = store.control_pool.clone();
 	crate::database::provider_io::blob_io_beside_siblings(move |outside| {
 		Box::pin(async move {
-			let staged = match blobs.stage_stream(outside, &tenant, stream).await {
+			let stream = match runner.snapshot_stream(outside, &body, &placement).await {
+				Ok(stream) => stream,
+				Err(error) => return Ok(SnapshotStaging::Refused(error)),
+			};
+			// Only now: a Runner that lost the Layer says so even while the
+			// blob store cannot open.
+			let blobs = runtime.blob_store().await?;
+			let staged = match stream.stage_into(blobs.as_ref(), &tenant).await {
 				Ok(staged) => staged,
 				Err(error) => {
 					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot upload failed");

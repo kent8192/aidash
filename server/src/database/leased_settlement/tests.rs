@@ -240,16 +240,16 @@ fn expiry_and_generation_reentry_close_redispatch_windows() {
 	for state in AttemptState::ALL {
 		assert_eq!(
 			state.on_reenter_generation(Some(existing)),
-			ReentryAction::ReuseAttempt(existing)
+			ReentryAction::Reuse(existing)
 		);
 	}
 	assert_eq!(
 		AttemptState::ReservedNeverDispatched.on_reenter_generation(None),
-		ReentryAction::MayAllocateInitialAttempt
+		ReentryAction::MayAllocate
 	);
 	assert_eq!(
 		AttemptState::DispatchAuthorized.on_reenter_generation(None),
-		ReentryAction::RetainWithoutNewAttempt
+		ReentryAction::Retain
 	);
 }
 

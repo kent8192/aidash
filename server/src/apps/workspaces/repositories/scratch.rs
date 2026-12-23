@@ -1104,6 +1104,7 @@ struct InactiveThreadWipe {
 	generation: i64,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ClaimedThreadWipe {
 	None,
 	Inactive(InactiveThreadWipe),

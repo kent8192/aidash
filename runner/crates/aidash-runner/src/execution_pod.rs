@@ -526,6 +526,14 @@ impl Controller {
 			let lost = self.amend(id, |r| self.settle_lost(r)).await?;
 			return Ok(Look::Recorded(lost));
 		}
+		// A command shares its supervisor with the process it left running, and that
+		// process has no time limit. So an expired command is stopped only when it
+		// has no result yet.
+		if reason == Some("timed_out")
+			&& let Proof::Ended(receipt) = self.saved(&record, &pod).await?
+		{
+			return Ok(Look::Ended { record, receipt });
+		}
 		let mut asked = true;
 		if let Some(reason) = reason {
 			record = self
@@ -551,6 +559,12 @@ impl Controller {
 			Proof::Missing if asked => Ok(Look::Recorded(record)),
 			Proof::Missing => Err(fail("stop_failed")),
 		}
+	}
+	/// The result an operation has saved. The helper answers null without one, so
+	/// any failure leaves it unknown whether there is one.
+	async fn saved(&self, record: &Value, pod: &str) -> Reply<Proof> {
+		let id = field(record, "operation_id")?;
+		Ok(proof(record, self.helper(pod, &["result", id]).await?))
 	}
 	/// Stop the interpreter of a session, until a receipt proves that it ended.
 	async fn stop_interpreter(&self, session: &str) -> Reply<()> {

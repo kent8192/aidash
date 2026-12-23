@@ -59,7 +59,7 @@ impl NativeRepository {
 		)
 		.await
 		{
-			return Err(tx.abandon(error.into()).await.into());
+			return Err(tx.abandon(error).await.into());
 		}
 		Ok(Box::new(NativeScope {
 			tx,

@@ -453,6 +453,13 @@ impl Replacement {
 type Allowance =
 	Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>;
 
+/// What a reserved index call sends with. One value, because a closure that
+/// takes the trait objects themselves cannot be shown `Send`.
+pub(crate) struct Reserved {
+	pub(crate) dispatch: Option<Dispatch>,
+	pub(crate) allowance: Allowance,
+}
+
 pub(crate) async fn run_reserved_index(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -462,14 +469,20 @@ pub(crate) async fn run_reserved_index(
 	) -> aidash_application::Result<Allowance>,
 	invoke: impl AsyncFnOnce(
 		&mut aidash_application::OutsideTx,
-		Option<Dispatch>,
-		Allowance,
+		Reserved,
 	) -> aidash_application::Result<Vec<f32>>,
 ) -> aidash_application::Result<Vec<f32>> {
 	// A saved vector or blocked switch bypasses the reservation entirely.
 	run_index(store, replacement, |dispatch| async move {
 		let allowance = reserve(outside).await?;
-		invoke(outside, dispatch, allowance).await
+		invoke(
+			outside,
+			Reserved {
+				dispatch,
+				allowance,
+			},
+		)
+		.await
 	})
 	.await
 }

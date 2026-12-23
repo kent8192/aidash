@@ -59,6 +59,16 @@ pub trait GenerationControlScope: GenerationLifecycleScope {
 	/// Decide `catalog.approve` on the version the request would publish.
 	async fn decide_catalog(&mut self, job: &Request) -> Result<bool>;
 }
+/// Work that borrows one [`GenerationControlScope`] and leaves the transaction with its scope.
+pub type GenerationControlScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationControlScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationControls: Send + Sync {
 	fn principal(&self) -> &Principal;
@@ -75,14 +85,7 @@ pub trait GenerationControls: Send + Sync {
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
 		scope: &'o TenancyScope,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationControlScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationControlScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	fn notify(&self);
 }

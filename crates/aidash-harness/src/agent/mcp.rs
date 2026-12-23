@@ -497,6 +497,7 @@ impl Executor<'_> {
 		Ok(json!({"error":code}))
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn mcp_live_input(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -596,6 +597,7 @@ impl Executor<'_> {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn mcp_input(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -767,6 +769,7 @@ impl Executor<'_> {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn mcp_sample(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -874,6 +877,8 @@ impl Executor<'_> {
 			)
 			.await;
 			let progress = Arc::new(progress);
+			// Lives only from the race to its match, so its size costs nothing.
+			#[allow(clippy::large_enum_variant)]
 			enum SamplingRace {
 				Interrupted,
 				Revoked,
@@ -900,7 +905,8 @@ impl Executor<'_> {
 				}) {
 				return Err(Error::Conflict(error.to_string()));
 			}
-			let (recheck, refusal) = InferenceRecheck::start(outside, Some(call.guard)).await?;
+			let (recheck, refusal) =
+				InferenceRecheck::start(outside, Some(call.guard), None).await?;
 			if let Some(refusal) = refusal
 				&& let Err(error) =
 					group.try_spawn_with_context(outside, independent_child_context(), async move {

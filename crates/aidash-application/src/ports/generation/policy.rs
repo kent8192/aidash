@@ -38,6 +38,16 @@ pub trait PolicySession: Send {
 	) -> Result<()>;
 	async fn load(&mut self, tenant: &str, id: &str, exclusive: bool) -> Result<Policy>;
 }
+/// Work that borrows one [`PolicySession`] and leaves the transaction with its scope.
+pub type PolicySessionWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn PolicySession,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait GenerationPolicies: Send + Sync {
 	fn principal(&self) -> &Principal;
@@ -47,14 +57,7 @@ pub trait GenerationPolicies: Send + Sync {
 		outside: &'o mut crate::OutsideTx,
 		scope: &'o TenancyScope,
 		exclusive: bool,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn PolicySession,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: PolicySessionWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }
 

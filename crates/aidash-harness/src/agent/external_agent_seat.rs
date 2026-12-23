@@ -467,6 +467,7 @@ struct SeatStep<'a> {
 impl Executor<'_> {
 	/// Execute one worker step for a direct External Agent seat without
 	/// invoking any Aidash LLM model.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn advance_external_agent_seat(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -659,7 +660,7 @@ impl Executor<'_> {
 		}
 		step.home.claim(&task, step.entry).await?;
 		step.home.transition(TaskStatus::Running).await?;
-		self.advance(outside, run, step, None).await
+		self.advance_seat(outside, run, step, None).await
 	}
 
 	async fn survey(&self, run: &Run, last: Option<&SeatTurn>) -> Result<Survey> {
@@ -677,7 +678,7 @@ impl Executor<'_> {
 	}
 
 	/// Start the next turn, or deliver the Task's answer and end or wait.
-	async fn advance(
+	async fn advance_seat(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
@@ -842,7 +843,9 @@ impl Executor<'_> {
 	) -> Result<()> {
 		let survey = self.survey(run, Some(turn)).await?;
 		if matches!(&turn.origin, SeatOrigin::Ask(id) if !survey.is_open(id)) {
-			return self.advance(outside, run, step, Some(turn.clone())).await;
+			return self
+				.advance_seat(outside, run, step, Some(turn.clone()))
+				.await;
 		}
 		self.start_turn(run, step, Some(turn), turn.origin.clone(), &survey, true)
 			.await
@@ -991,9 +994,10 @@ impl Executor<'_> {
 			}
 			_ => {}
 		}
-		self.advance(outside, run, step, Some(turn)).await
+		self.advance_seat(outside, run, step, Some(turn)).await
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn send_answer(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
@@ -1510,7 +1514,9 @@ mod tests {
 
 	#[test]
 	fn a_withdrawn_ask_is_neither_answered_nor_mixed_into_other_work() {
-		let inputs = vec![ask(1, "gone", "MARKER-GONE"), input(2, "k2", "context")];
+		// Context for the team is read on the next turn and starts none.
+		let key = format!("{}k2", aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
+		let inputs = vec![ask(1, "gone", "MARKER-GONE"), input(2, &key, "context")];
 		let survey = Survey::new(work(&[], false), inputs.clone(), None);
 		assert_eq!(survey.next(None), None);
 		assert!(!survey.waits_for_an_ask());

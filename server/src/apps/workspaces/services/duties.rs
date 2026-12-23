@@ -1155,7 +1155,7 @@ pub(crate) async fn start_with(
 	)
 	.await?
 	{
-		return Err(Error::ConductorWaitDenied(Box::new(denial)));
+		return Err(Error::ConductorWaitDenied(denial));
 	}
 	continuation.install(&mut run.recovery);
 	run.suspend(|resume| WaitingState::TaskWait {
@@ -1931,6 +1931,7 @@ async fn skipped_tick(
 /// Records a tick that started nothing, in a transaction of its own after the
 /// start rolled back. It is never retried silently: a refused start is a
 /// failed or skipped tick with its reason (#557, carried from #540).
+#[allow(clippy::too_many_arguments)]
 async fn record_miss(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
@@ -2102,7 +2103,7 @@ fn refuse_configurator_duty(caller: &str, agent: Option<&EntityRef>) -> Result<(
 /// up Duties too (#1012). Its approval was already decided by that person's
 /// Approval Mode and Approval Rules before the call ran.
 pub async fn agent_tool(
-	outside: &mut OutsideTx,
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 	key: &str,
