@@ -68,7 +68,7 @@ pub(super) fn is_runner_outage(error: &Error) -> bool {
 fn by_content(data: &Value) -> Value {
 	let mut data = data.clone();
 	for (list, file) in [
-		("/transcript/first_readings", "/observation/file"),
+		("/aidash_item_evidence/checks", "/observation/file"),
 		("/aidash_item_evidence/verified_read_backs", "/file"),
 	] {
 		for entry in data
@@ -608,11 +608,14 @@ mod tests {
 			let file =
 				json!({"path": "out.txt", "version": version, "source": source, "digest": digest});
 			json!({
-				"transcript": {"first_readings": [
-					{"requirement": {}, "satisfied": true, "observation": {"file": file, "participant": "reader"}},
-					{"requirement": {}, "satisfied": false, "observation": null},
-				]},
-				"aidash_item_evidence": {"verified_read_backs": [{"participant": "reader", "file": file}]},
+				"transcript": {"first_readings": [{"participant": "reader", "source": "task_pod"}]},
+				"aidash_item_evidence": {
+					"checks": [
+						{"requirement": {}, "satisfied": true, "observation": {"file": file, "participant": "reader"}},
+						{"requirement": {}, "satisfied": false, "observation": null},
+					],
+					"verified_read_backs": [{"participant": "reader", "file": file}],
+				},
 			})
 		};
 		let pod = by_content(&data("pod:1:1:a", "task_pod", "a"));
