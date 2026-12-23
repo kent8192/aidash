@@ -2,7 +2,7 @@
 use super::coordination::Coordinator;
 use crate::{
 	Error, Result,
-	ports::transactions::participation::{ParticipantRepository, ParticipantScope},
+	ports::transactions::participation::{ParticipantOps, ParticipantRepository, ParticipantScope},
 };
 use aidash_domain::transactions::{
 	coordination::{LocalStatus, ParticipantPhase, abortable, commit_ready, participant_matches},
@@ -55,11 +55,13 @@ impl Participant {
 	}
 
 	async fn expire_reserved(
-		scope: &mut dyn ParticipantScope,
+		scope: &mut dyn ParticipantOps,
 		share: &Share,
 		existing: &LocalStatus,
 	) -> Result<Option<LocalStatus>> {
-		if existing.phase != "RESERVED" || share.deadline > scope.now().await? {
+		if existing.participant_phase()? != ParticipantPhase::Reserved
+			|| share.deadline > scope.now().await?
+		{
 			return Ok(None);
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -71,10 +73,7 @@ impl Participant {
 	}
 
 	/// Abort a RESERVED participant whose deadline passed; the caller holds its gate.
-	async fn abort_reserved(
-		scope: &mut dyn ParticipantScope,
-		share: &Share,
-	) -> Result<LocalStatus> {
+	async fn abort_reserved(scope: &mut dyn ParticipantOps, share: &Share) -> Result<LocalStatus> {
 		scope.release_gate(false).await?;
 		scope.transition(share.id, ParticipantPhase::Aborted).await
 	}
@@ -91,19 +90,32 @@ impl Participant {
 			return scope.finish(Ok(row)).await;
 		}
 		scope.rollback().await?;
-		if let Some(mut scope) = self.repository.admission(caller, share).await? {
-			let result = self.reserve_in(scope.as_mut(), caller, share).await;
-			self.repository
-				.fault(share.id, "participant.reserve.before")
-				.await?;
-			let row = scope.finish(result).await?;
+		let share_for_admission = share.clone();
+		let repo_for_admission = Arc::clone(&self.repository);
+		if let Some(row) = self
+			.repository
+			.with_admission(
+				caller,
+				share,
+				Box::new(move |scope| {
+					Box::pin(async move {
+						let result = Self::reserve_in(scope, &share_for_admission).await;
+						repo_for_admission
+							.fault(share_for_admission.id, "participant.reserve.before")
+							.await?;
+						result
+					})
+				}),
+			)
+			.await?
+		{
 			self.repository
 				.fault(share.id, "participant.reserve.after")
 				.await?;
 			Ok(row)
 		} else {
 			let mut scope = self.repository.begin().await?;
-			let row = self.reserve_in(scope.as_mut(), caller, share).await?;
+			let row = Self::reserve_in(scope.as_mut(), share).await?;
 			self.repository
 				.fault(share.id, "participant.reserve.before")
 				.await?;
@@ -115,12 +127,7 @@ impl Participant {
 		}
 	}
 
-	async fn reserve_in(
-		&self,
-		scope: &mut dyn ParticipantScope,
-		_caller: &str,
-		share: &Share,
-	) -> Result<LocalStatus> {
+	async fn reserve_in(scope: &mut dyn ParticipantOps, share: &Share) -> Result<LocalStatus> {
 		if let Some(existing) = scope.lock(share.id).await? {
 			Self::check(&existing, share)?;
 			return Ok(Self::expire_reserved(scope, share, &existing)
@@ -159,7 +166,7 @@ impl Participant {
 			.await?
 			.ok_or_else(|| Error::Conflict("participant was not reserved".into()))?;
 		Self::check(&existing, share)?;
-		if existing.phase != "RESERVED" {
+		if existing.participant_phase()? != ParticipantPhase::Reserved {
 			return scope.finish(Ok(existing)).await;
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -201,10 +208,10 @@ impl Participant {
 		}
 		if decision == "ABORT" {
 			if let Some(existing) = existing {
-				if !abortable(&existing) {
+				if !abortable(&existing)? {
 					return Err(Error::Conflict("commit cannot be aborted".into()));
 				}
-				if existing.phase == "ABORTED" {
+				if existing.participant_phase()? == ParticipantPhase::Aborted {
 					return scope.finish(Ok(existing)).await;
 				}
 				if scope.gate_exclusive().await? != Some(share.id) {
@@ -231,10 +238,10 @@ impl Participant {
 		}
 		let existing = existing
 			.ok_or_else(|| Error::Conflict("commit requires a prepared participant".into()))?;
-		if existing.phase == "COMMITTED" {
+		if existing.participant_phase()? == ParticipantPhase::Committed {
 			return scope.finish(Ok(existing)).await;
 		}
-		if !commit_ready(&existing) {
+		if !commit_ready(&existing)? {
 			return Err(Error::Conflict(
 				"commit requires a prepared participant".into(),
 			));
@@ -244,7 +251,7 @@ impl Participant {
 				"participant lost its visibility barrier".into(),
 			));
 		}
-		if existing.phase == "PREPARED" {
+		if existing.participant_phase()? == ParticipantPhase::Prepared {
 			scope.apply_mutations(share).await?;
 			scope
 				.transition(share.id, ParticipantPhase::Applied)
@@ -282,7 +289,7 @@ impl Participant {
 		let mut completed = 0;
 		for row in pending.rows() {
 			let share: Share = serde_json::from_value(row.manifest.clone())?;
-			if row.phase == "RESERVED" {
+			if row.participant_phase()? == ParticipantPhase::Reserved {
 				let mut scope = self.repository.begin().await?;
 				if let Some(existing) = scope.lock(share.id).await? {
 					Self::check(&existing, &share)?;

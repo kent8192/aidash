@@ -11,6 +11,7 @@ enum Use {
 	Audit,
 	Lease,
 	Cell,
+	Beside,
 }
 
 tokio::task_local! {
@@ -26,8 +27,50 @@ pub(in crate::database) fn independent() -> reinhardt::db::backends::error::Resu
 		)
 		.with_code("nested_transaction")
 		.into()),
-		Ok(Use::Audit | Use::Lease | Use::Cell) => Ok(true),
+		Ok(Use::Audit | Use::Lease | Use::Cell | Use::Beside) => Ok(true),
 	}
+}
+
+/// How long a transaction opened [`beside`] waits for a connection.
+pub(in crate::database) const BESIDE_ADMISSION: std::time::Duration =
+	std::time::Duration::from_secs(2);
+/// How long a statement of a transaction opened [`beside`] waits for a lock.
+pub(in crate::database) const BESIDE_LOCK_LIMIT: std::time::Duration =
+	std::time::Duration::from_millis(500);
+
+/// Whether the running future works [`beside`] a transaction it keeps open.
+pub(in crate::database) fn is_beside() -> bool {
+	matches!(USE.try_with(|mode| *mode), Ok(Use::Beside))
+}
+
+/// Run `work` beside a transaction the caller keeps open, such as a Tool's
+/// Task Pod placement next to the Tool's authority (ADR 0220). Each
+/// transaction `work` opens owns itself and commits on its own. It waits at
+/// most [`BESIDE_ADMISSION`] for a connection and [`BESIDE_LOCK_LIMIT`] for
+/// each lock, so it never waits on a resource that is released only when
+/// the caller's transaction ends. A refusal surfaces as a transient database
+/// error, and the caller ends its transaction before it tries again.
+///
+/// The held-transaction reports do not count this work, since its waits are
+/// bounded. `aidash_beside_seconds`, labelled by `site`, records how long it
+/// ran instead, so time spent beside held rows stays visible (#1847).
+/// Boxed and not an `async fn`, so that callers do not carry its state.
+pub(crate) fn beside<F: Future>(site: &'static str, work: F) -> impl Future<Output = F::Output> {
+	let work = USE.scope(Use::Beside, Box::pin(work));
+	async move {
+		let started = std::time::Instant::now();
+		let output = work.await;
+		metrics::histogram!("aidash_beside_seconds", "site" => site)
+			.record(started.elapsed().as_secs_f64());
+		output
+	}
+}
+
+/// Whether the transaction being opened is an independent audit.
+#[cfg(any(debug_assertions, test))]
+pub(in crate::database) fn auditing() -> bool {
+	USE.try_with(|mode| matches!(mode, Use::Audit))
+		.unwrap_or(false)
 }
 
 pub(crate) async fn borrowed<F: Future>(work: F) -> F::Output {
@@ -39,35 +82,48 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 }
 
 impl Pool {
-	pub(crate) async fn begin_audit(&self, scope: &TenancyScope) -> Result<Transaction> {
-		let mut audit = USE.scope(Use::Audit, self.begin(scope)).await?;
-		// An audit cursor, a unique key or a reference can be held by the
-		// caller. Fail before disclosure or dispatch if evidence cannot commit.
-		crate::database::authority_change::limit_locks(
-			&mut *audit,
-			std::time::Duration::from_secs(1),
+	#[track_caller]
+	pub(crate) fn begin_audit<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		let site = std::panic::Location::caller();
+		async move {
+			let mut audit = USE.scope(Use::Audit, self.open(scope, false, site)).await?;
+			// An audit cursor, a unique key or a reference can be held by the
+			// caller. Fail before disclosure or dispatch if evidence cannot commit.
+			crate::database::authority_change::limit_locks(
+				&mut *audit,
+				std::time::Duration::from_secs(1),
+			)
+			.await?;
+			Ok(audit)
+		}
+	}
+
+	#[track_caller]
+	pub(crate) fn begin_under_lease<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		USE.scope(
+			Use::Lease,
+			self.open(scope, false, std::panic::Location::caller()),
 		)
-		.await?;
-		Ok(audit)
 	}
 
-	pub(crate) async fn begin_under_lease(&self, scope: &TenancyScope) -> Result<Transaction> {
-		USE.scope(Use::Lease, self.begin(scope)).await
-	}
-
-	pub(crate) async fn begin_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
-		in_other_cell(self.begin(scope)).await
+	#[track_caller]
+	pub(crate) fn begin_in_cell<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		in_other_cell(self.open(scope, false, std::panic::Location::caller()))
 	}
 
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
 		in_other_cell(self.begin_serializable(scope)).await
 	}
-
-	pub(crate) async fn atomic_in_cell<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
-	) -> Result<T> {
-		in_other_cell(self.atomic(scope, work)).await
-	}
 }
+
+#[cfg(test)]
+mod tests;

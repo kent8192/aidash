@@ -53,6 +53,11 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 	async fn catalog_read(&mut self, run: Uuid, reference: &EntityRef) -> Result<()>;
 	async fn remote_reads(&mut self, run: Uuid) -> Result<RemoteReads>;
 	async fn semantic_reads(&mut self, run: Uuid) -> Result<bool>;
+	/// Whether App API Aidash data reads recorded under `run` remain readable
+	/// to the current reader (#1866 d4, d14).
+	async fn app_reads_visible(&mut self, _run: Uuid) -> Result<bool> {
+		Ok(true)
+	}
 	/// Why the [`Self::semantic_reads`] that just refused did, when the refusal came from the
 	/// sources of a recalled Built-in Memory fact. Taking it clears it.
 	fn take_memory_cause(&mut self) -> Option<MemoryCause> {

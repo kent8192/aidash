@@ -216,7 +216,7 @@ async fn every_attempt_records_exactly_one_outcome(
 					&TEST_FIXTURE,
 					&completed(leased, included),
 					worker,
-					"model.completed",
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
 				)
 				.await
 				.unwrap();
@@ -234,7 +234,7 @@ async fn every_attempt_records_exactly_one_outcome(
 						&TEST_FIXTURE,
 						&completed(leased, included),
 						worker,
-						"model.completed"
+						aidash_domain::run_state::RunEventKind::ModelCompleted,
 					)
 					.await,
 				Err(Error::StaleInference)
@@ -254,7 +254,12 @@ async fn every_attempt_records_exactly_one_outcome(
 			let mut failed = leased;
 			failed.state = RunState::Failed(TerminalState {});
 			c.f.store
-				.save_run(&TEST_FIXTURE, &failed, worker, "execution.failed")
+				.save_run(
+					&TEST_FIXTURE,
+					&failed,
+					worker,
+					aidash_domain::run_state::RunEventKind::Failed,
+				)
 				.await
 				.unwrap();
 		}
@@ -268,13 +273,38 @@ async fn every_attempt_records_exactly_one_outcome(
 				)
 				.await
 				.unwrap();
+			let pool = c.f.store.pool.fixture_driver();
+			sqlx::query(
+				"UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id=$1",
+			)
+			.bind(c.run.id)
+			.execute(pool)
+			.await
+			.unwrap();
+			let mut renewal = pool.begin().await.unwrap();
+			sqlx::query(
+				"UPDATE run_leases SET until = now() + interval '1 minute' WHERE run_id=$1",
+			)
+			.bind(c.run.id)
+			.execute(&mut *renewal)
+			.await
+			.unwrap();
+			assert_eq!(
+				tokio::time::timeout(Duration::from_secs(5), c.f.store.close_orphaned_inference())
+					.await
+					.unwrap()
+					.unwrap(),
+				0
+			);
+			assert_eq!(c.outcome(attempt).await, (None, None));
+			renewal.commit().await.unwrap();
 			assert_eq!(c.f.store.close_orphaned_inference().await.unwrap(), 0);
 			c.f.store
 				.save_run(
 					&TEST_FIXTURE,
 					&completed(leased, included),
 					worker,
-					"model.completed",
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
 				)
 				.await
 				.unwrap();
@@ -399,7 +429,7 @@ async fn dashboard_projections_omit_inference_markers(
 			&TEST_FIXTURE,
 			&completed(leased, included),
 			worker,
-			"model.completed",
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
 		)
 		.await
 		.unwrap();

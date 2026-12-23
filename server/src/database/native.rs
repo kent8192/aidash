@@ -9,6 +9,7 @@ use reinhardt::db::backends::{DatabaseConnection, QueryValue, TransactionExecuto
 use reinhardt::db::orm::AtomicTransaction;
 use reinhardt::db::orm::connection::{DatabaseConnectionLease, QueryRow};
 use serde::de::{DeserializeOwned, IntoDeserializer};
+use std::panic::Location;
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
 /// PostgreSQL gives each writing savepoint its own xmin, including after
@@ -42,6 +43,9 @@ pub struct Pool {
 	backend: Arc<super::limits::Bounded>,
 	driver: sqlx::PgPool,
 	fair: Option<Arc<super::fair_share::FairShare>>,
+	// One permit per connection, shared by every clone. Only a Cross-Cell plan
+	// takes them, so that it never waits for a connection it did not reserve.
+	cross_cell: Arc<tokio::sync::Semaphore>,
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
@@ -56,12 +60,10 @@ impl From<sqlx::PgPool> for Pool {
 }
 impl Pool {
 	pub(super) fn new(driver: sqlx::PgPool, name: Option<&'static str>, fair: bool) -> Self {
-		let fair = fair.then(|| {
-			Arc::new(super::fair_share::FairShare::new(
-				driver.options().get_max_connections() as usize,
-			))
-		});
+		let size = driver.options().get_max_connections() as usize;
+		let fair = fair.then(|| Arc::new(super::fair_share::FairShare::new(size)));
 		Self {
+			cross_cell: Arc::new(tokio::sync::Semaphore::new(size)),
 			backend: super::limits::pool_backend(
 				driver.clone(),
 				name,
@@ -100,6 +102,10 @@ impl Pool {
 			Some(deadline),
 		);
 		self
+	}
+	#[cfg(test)]
+	pub(super) fn pause_next_begin(&self, pause: super::limits::TestBeginPause) {
+		self.backend.pause_next_begin(pause);
 	}
 	pub(crate) fn with_dashboard_policy(
 		mut self,
@@ -163,8 +169,10 @@ impl Pool {
 			max: self.driver.options().get_max_connections(),
 		}
 	}
-	pub(in crate::database) fn same_backend(&self, other: &Self) -> bool {
-		Arc::ptr_eq(&self.backend, &other.backend)
+	/// What a Cross-Cell plan reserves this pool's connections with. Two clones
+	/// of one pool return the same semaphore.
+	pub(in crate::database) fn cross_cell_permits(&self) -> &Arc<tokio::sync::Semaphore> {
+		&self.cross_cell
 	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
@@ -201,24 +209,131 @@ impl Pool {
 
 	/// Open a transaction in `scope`. The scope is fixed for the transaction's
 	/// lifetime; savepoints inherit it.
-	pub async fn begin(&self, scope: &TenancyScope) -> Result<Transaction> {
-		self.open(scope, false).await
+	///
+	/// The caller's location names the transaction in `pg_stat_activity`, so a
+	/// lock refusal can be traced to the transaction that held the row (#1847).
+	#[track_caller]
+	pub fn begin<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		self.open(scope, false, Location::caller())
 	}
 	/// Like [`Self::begin`], at the serializable isolation level.
-	pub async fn begin_serializable(&self, scope: &TenancyScope) -> Result<Transaction> {
-		self.open(scope, true).await
+	#[track_caller]
+	pub fn begin_serializable<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		self.open(scope, true, Location::caller())
 	}
-	async fn open(&self, scope: &TenancyScope, serializable: bool) -> Result<Transaction> {
-		let mut executor = self
-			.operation(scope, || self.backend.open(serializable))
-			.await?;
-		if let Err(error) = super::scope::enter(executor.as_mut(), scope).await {
+	/// Open a PostgreSQL `READ ONLY` snapshot transaction (ADR 0257).
+	/// Returns [`ReadOnlyTx`], which exposes neither writes, row locks, savepoints,
+	/// nor advisory locks.
+	#[track_caller]
+	pub fn begin_read_only<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<ReadOnlyTx>> + use<'a> {
+		self.open_read_only(scope, Location::caller())
+	}
+	/// Capability-bound read in a `READ ONLY` snapshot for ADR 0234 callers. It
+	/// writes nothing, so it always ends with a rollback.
+	#[track_caller]
+	pub(crate) fn read_only_with<'a, T: 'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut ReadOnlyTx) -> Result<T> + 'a,
+	) -> impl Future<Output = Result<T>> + 'a {
+		let site = Location::caller();
+		async move {
+			with_disposal_fence(outside, "Pool::read_only_with", async || {
+				let mut tx = match self.open_read_only(scope, site).await {
+					Ok(tx) => tx,
+					Err(error) => {
+						let disposed = !is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let value = borrowed(async { work(&mut tx).await }).await;
+				let disposed = match tx.rollback().await {
+					Ok(()) => true,
+					Err(error) => {
+						tracing::warn!(%error, "ending a read-only operation failed");
+						false
+					}
+				};
+				(value, disposed)
+			})
+			.await
+		}
+	}
+	async fn open_read_only(
+		&self,
+		scope: &TenancyScope,
+		site: &'static Location<'static>,
+	) -> Result<ReadOnlyTx> {
+		super::held::before_open();
+		let beside = ownership::is_beside();
+		let admitted = self.operation(scope, || self.backend.open_read_only());
+		let mut executor = if beside {
+			match tokio::time::timeout(ownership::BESIDE_ADMISSION, admitted).await {
+				Ok(opened) => opened?,
+				Err(_) => return Err(beside_admission_refused()),
+			}
+		} else {
+			admitted.await?
+		};
+		let name = super::contention::application_name(Some(site));
+		if let Err(error) = super::scope::enter(executor.as_mut(), scope, Some(&name)).await {
 			if let Err(rollback_error) = executor.rollback().await {
 				tracing::warn!(%rollback_error, "rolling back a failed scope entry failed");
 				return Err(super::limits::unconfirmed_rollback_with(error, rollback_error).into());
 			}
 			return Err(error);
 		}
+		executor.name(name, self.clone(), scope.clone());
+		Ok(ReadOnlyTx { executor })
+	}
+	async fn open(
+		&self,
+		scope: &TenancyScope,
+		serializable: bool,
+		site: &'static Location<'static>,
+	) -> Result<Transaction> {
+		super::held::before_open();
+		let beside = ownership::is_beside();
+		let admitted = self.operation(scope, || self.backend.open(serializable));
+		let mut executor = if beside {
+			match tokio::time::timeout(ownership::BESIDE_ADMISSION, admitted).await {
+				Ok(opened) => opened?,
+				Err(_) => return Err(beside_admission_refused()),
+			}
+		} else {
+			admitted.await?
+		};
+		let name = super::contention::application_name(Some(site));
+		let entered: Result<()> = async {
+			super::scope::enter(executor.as_mut(), scope, Some(&name)).await?;
+			if beside {
+				crate::database::authority_change::limit_locks(
+					executor.as_mut(),
+					ownership::BESIDE_LOCK_LIMIT,
+				)
+				.await?;
+			}
+			Ok(())
+		}
+		.await;
+		if let Err(error) = entered {
+			if let Err(rollback_error) = executor.rollback().await {
+				tracing::warn!(%rollback_error, "rolling back a failed scope entry failed");
+				return Err(super::limits::unconfirmed_rollback_with(error, rollback_error).into());
+			}
+			return Err(error);
+		}
+		executor.name(name, self.clone(), scope.clone());
 		executor.recovery = self.memory_recovery();
 		Ok(Transaction::new(
 			executor,
@@ -226,17 +341,72 @@ impl Pool {
 			Some(scope.clone()),
 		))
 	}
-	/// Capability-bound version of [`Self::scoped`] for ADR 0234 callers.
-	pub async fn scoped_with<T>(
-		&self,
-		outside: &mut OutsideTx,
+	/// Capability-bound version of [`Self::scoped`] for callers whose future
+	/// must be `Send` across a higher-ranked callback borrowing outer state.
+	pub fn scoped_boxed<'o, T: Send + 'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
 		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
-	) -> Result<T> {
-		with_disposal_fence(outside, "Pool::scoped_with", async || {
-			self.scoped_disposing(scope, work).await
+		work: impl for<'t> FnOnce(
+			&'t mut Transaction,
+			aidash_application::outside_tx::Within<'t, 'o>,
+		) -> futures_util::future::BoxFuture<'t, Result<T>>
+		+ Send
+		+ 'o,
+	) -> futures_util::future::BoxFuture<'o, Result<T>> {
+		let scope = scope.clone();
+		let operation: futures_util::future::BoxFuture<'o, (Result<T>, bool)> =
+			Box::pin(async move {
+				self.operation(&scope, || async {
+					let mut tx = match self.begin(&scope).await {
+						Ok(tx) => tx,
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+					let value = match borrowed(work(&mut tx, std::marker::PhantomData)).await {
+						Ok(value) => value,
+						Err(cause) => {
+							let disposed = match tx.rollback().await {
+								Ok(()) => true,
+								Err(error) => {
+									tracing::warn!(%error, "rolling back a failed operation failed");
+									false
+								}
+							};
+							return (Err(cause), disposed);
+						}
+					};
+					match tx.commit().await {
+						Ok(()) => (Ok(value), true),
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							(Err(error), disposed)
+						}
+					}
+				})
+				.await
+			});
+		Box::pin(async move {
+			with_disposal_fence(outside, "Pool::scoped_boxed", async move || operation.await).await
 		})
-		.await
+	}
+	/// Capability-bound version of [`Self::scoped`] for ADR 0234 callers.
+	#[track_caller]
+	pub fn scoped_with<'a, T: 'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
+	) -> impl Future<Output = Result<T>> + 'a {
+		let site = Location::caller();
+		async move {
+			with_disposal_fence(outside, "Pool::scoped_with", async || {
+				self.scoped_disposing(scope, site, work).await
+			})
+			.await
+		}
 	}
 	/// Capability-bound version of [`Self::atomic`] for ADR 0234 callers.
 	pub async fn atomic_with<T>(
@@ -274,20 +444,25 @@ impl Pool {
 	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
 	/// succeeds. An error rolls the transaction back.
-	pub async fn scoped<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
-	) -> Result<T> {
-		self.scoped_disposing(scope, work).await.0
+	#[track_caller]
+	pub fn scoped<'a, T: 'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
+	) -> impl Future<Output = Result<T>> + 'a {
+		let run = self.scoped_disposing(scope, Location::caller(), work);
+		async move { run.await.0 }
 	}
-	async fn scoped_disposing<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
-	) -> (Result<T>, bool) {
-		self.operation(scope, || async {
-			let mut tx = match self.begin(scope).await {
+	/// [`Self::scoped`], also telling whether the transaction's connection was
+	/// confirmed closed. `site` names the transaction.
+	fn scoped_disposing<'a, T: 'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+		site: &'static Location<'static>,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
+	) -> impl Future<Output = (Result<T>, bool)> + 'a {
+		self.operation(scope, move || async move {
+			let mut tx = match self.open(scope, false, site).await {
 				Ok(tx) => tx,
 				Err(error) => {
 					let disposed = !is_unconfirmed_disposal(&error);
@@ -318,7 +493,6 @@ impl Pool {
 				}
 			}
 		})
-		.await
 	}
 	/// Run `work` in a Reinhardt ORM transaction opened in `scope`.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
@@ -327,20 +501,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic(async |tx| {
-					borrowed(async {
-						super::scope::enter(tx, scope).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// Like [`Self::atomic`], acquiring write intent before the first read.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
@@ -349,20 +527,24 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection())?;
-			lease
-				.handle()
-				.atomic_write(async |tx| {
-					borrowed(async {
-						super::scope::enter(tx, scope).await?;
-						work(tx).await
+		let ended = self
+			.operation(scope, || async {
+				let lease = DatabaseConnectionLease::register(self.connection())?;
+				lease
+					.handle()
+					.atomic_write(async |tx| {
+						borrowed(async {
+							let name = super::contention::application_name(None);
+							super::scope::enter(tx, scope, Some(&name)).await?;
+							work(tx).await
+						})
+						.await
 					})
 					.await
-				})
-				.await
-		})
-		.await
+			})
+			.await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	/// An executor that runs each statement in its own transaction opened in
 	/// `scope`, for a single statement that needs no surrounding transaction.
@@ -380,7 +562,11 @@ impl Pool {
 		outside: &'a mut OutsideTx,
 		scope: &'a TenancyScope,
 	) -> InScope<'a> {
-		outside.assert_current_task("Pool::in_scope_with");
+		// A root with an unconfirmed disposal is refused when the statement
+		// runs, where there is a result to carry the refusal.
+		if outside.require_disposed("Pool::in_scope_with").is_ok() {
+			outside.assert_current_task("Pool::in_scope_with");
+		}
 		InScope {
 			pool: self,
 			scope,
@@ -479,6 +665,9 @@ impl Transaction {
 	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
 		self.scope.as_deref()
 	}
+	pub(super) fn lock_tracker(&mut self) -> &mut super::lock_order::Tracker {
+		&mut self.active_mut().order
+	}
 	pub(crate) fn savepoint_mark(&mut self) -> SavepointMark {
 		self.active_mut().mark()
 	}
@@ -522,10 +711,26 @@ impl Transaction {
 		&self.pool
 	}
 	pub async fn commit(self) -> Result<()> {
-		self.into_owner()?.finish().await
+		let ended = self.into_owner()?.finish().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		ended
 	}
 	pub async fn rollback(self) -> Result<()> {
-		Ok(self.into_owner()?.rollback().await?)
+		let ended = self.into_owner()?.rollback().await;
+		aidash_application::outside_tx::exchange_may_continue().await;
+		Ok(ended?)
+	}
+	/// Roll back after `cause` and wait for it, so that a transaction whose
+	/// setup failed is disposed of before its caller goes on. The returned error
+	/// says when the rollback could not be confirmed.
+	pub(crate) async fn abandon(self, cause: Error) -> Error {
+		match self.rollback().await {
+			Ok(()) => cause,
+			Err(rollback_error) => {
+				tracing::warn!(%rollback_error, "rolling back a failed setup failed");
+				super::limits::unconfirmed_rollback_with(cause, rollback_error).into()
+			}
+		}
 	}
 	pub(crate) fn observe_memory(&mut self, unit: &aidash_domain::memory::Unit) -> Result<()> {
 		self.pool.require_memory_serving()?;
@@ -563,8 +768,51 @@ impl AsMut<dyn TransactionExecutor> for Transaction {
 	}
 }
 
+/// PostgreSQL `READ ONLY` snapshot transaction (ADR 0257).
+/// Intentionally exposes only read fetches and transaction termination:
+/// no writes, no row-locking helpers, no savepoints, and no advisory locks.
+pub struct ReadOnlyTx {
+	executor: Box<poison::Remembering>,
+}
+
+impl ReadOnlyTx {
+	pub(crate) async fn fetch_one(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<reinhardt::db::backends::Row> {
+		Ok(TransactionExecutor::fetch_one(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn fetch_optional(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<Option<reinhardt::db::backends::Row>> {
+		Ok(TransactionExecutor::fetch_optional(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn fetch_all(
+		&mut self,
+		sql: &str,
+		params: Vec<QueryValue>,
+	) -> Result<Vec<reinhardt::db::backends::Row>> {
+		Ok(TransactionExecutor::fetch_all(self.executor.as_mut(), sql, params).await?)
+	}
+
+	pub(crate) async fn rollback(self) -> Result<()> {
+		Ok(self.executor.rollback().await?)
+	}
+}
+
 pub struct Row(reinhardt::db::backends::Row);
 impl Row {
+	pub(crate) fn from_backend(row: reinhardt::db::backends::Row) -> Self {
+		Self(row)
+	}
+	pub(crate) fn into_inner(self) -> reinhardt::db::backends::Row {
+		self.0
+	}
 	pub fn try_get<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
 		let native = self
 			.0
@@ -745,6 +993,9 @@ pub(crate) async fn with_disposal_fence<T>(
 	operation: &'static str,
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
 ) -> Result<T> {
+	outside
+		.require_disposed(operation)
+		.map_err(super::limits::refused_after_unconfirmed)?;
 	let fence = outside.disposal_fence(operation);
 	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
 	let remaining = slot.clone();
@@ -755,7 +1006,8 @@ pub(crate) async fn with_disposal_fence<T>(
 				remaining
 					.lock()
 					.unwrap_or_else(std::sync::PoisonError::into_inner)
-					.is_some()
+					.as_ref()
+					.is_some_and(|fence| !fence.is_sibling())
 			},
 			async || super::disposal::scope(slot, work).await,
 		)
@@ -774,8 +1026,13 @@ pub(super) fn is_unconfirmed_disposal_framework(
 		}
 		if matches!(
 			db.code(),
-			Some(super::fair_share::POOL_BUSY_CODE | super::limits::CONNECTIONS_EXHAUSTED_CODE)
-		) {
+			Some(
+				super::fair_share::POOL_BUSY_CODE
+					| super::limits::CONNECTIONS_EXHAUSTED_CODE
+					| super::limits::NOT_OPENED_CODE
+			)
+		) || super::limits::never_opened(db)
+		{
 			return false;
 		}
 		matches!(
@@ -1053,8 +1310,22 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+/// A transaction [`beside`] a held one found no connection in time. The
+/// caller ends its own transaction before it tries again (ADR 0220).
+fn beside_admission_refused() -> Error {
+	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+	metrics::counter!("aidash_beside_admissions_refused_total").increment(1);
+	let error: reinhardt::core::exception::Error = DatabaseError::new(
+		DatabaseErrorKind::Timeout,
+		"No database connection was free beside the held transaction. Retry.",
+	)
+	.with_code(super::fair_share::POOL_BUSY_CODE)
+	.into();
+	error.into()
+}
+
 pub(super) mod ownership;
-pub(crate) use ownership::{borrowed, in_other_cell};
+pub(crate) use ownership::{beside, borrowed, in_other_cell};
 pub(super) mod poison;
 pub(crate) use poison::SavepointMark;
 #[cfg(test)]

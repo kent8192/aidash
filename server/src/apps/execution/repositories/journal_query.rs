@@ -1,5 +1,6 @@
 //! Run-owned state for the isolated Journal Query kernel.
 use crate::{authorization::access::Access, database::native::Transaction, store::Store};
+use aidash_application::capabilities::journal_query::runner as isolated;
 use aidash_application::{
 	Error, Result,
 	ports::capabilities::{
@@ -30,14 +31,14 @@ fn record_id(run: Uuid) -> Uuid {
 async fn acknowledge_runner(
 	outside: &mut aidash_application::OutsideTx,
 	transport: &dyn RunnerTransport,
-	operation: &str,
+	sid: Uuid,
 	proof: Value,
 ) -> Result<()> {
 	let reply = transport
 		.request(
 			outside,
 			"POST",
-			&format!("/v1/operations/{operation}/ack"),
+			&format!("{}/{sid}/ack", isolated::SESSIONS),
 			Some(&proof),
 		)
 		.await?;
@@ -48,20 +49,21 @@ async fn acknowledge_runner(
 }
 
 async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
-	let phase: Option<String> = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("phase"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("control").eq("ACTIVE"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut phase_query = Query::select();
+	phase_query
+		.column(Alias::new("phase"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(Expr::col("control").eq("ACTIVE"));
+	let phase: Option<String> = crate::database::lock_order::scalar_optional(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		phase_query,
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
@@ -70,9 +72,12 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 }
 
 async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
-	crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)
+	crate::apps::identity::services::execution::required_access_for_run(
+		store,
+		&run.metadata(),
+		true,
+	)
+	.await
 }
 
 async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {
@@ -141,8 +146,17 @@ async fn send_receipt(
 	let operation = record.data["operation_id"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-	acknowledge_runner(outside, transport, operation, json!({"digest":digest})).await
+	if record.data["profile"] != "journal_eval" {
+		return Err(Error::Forbidden);
+	}
+	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
+	acknowledge_runner(
+		outside,
+		transport,
+		sid,
+		json!({"operation_id":operation,"result_digest":record.data["result_digest"]}),
+	)
+	.await
 }
 
 /// The admission port stages changes on a detached copy. Only a fresh
@@ -155,6 +169,16 @@ struct Admission<'a> {
 
 #[async_trait]
 impl JournalSessions for Admission<'_> {
+	async fn create(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+		instance: &str,
+	) -> Result<Uuid> {
+		let id = isolated::create(outside, self.transport, run, instance).await?;
+		self.record.data["runner_instance"] = json!(instance);
+		Ok(id)
+	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		if run != self.run {
 			return Err(Error::Forbidden);
@@ -183,14 +207,7 @@ impl JournalSessions for Admission<'_> {
 			DISCARDED => return Ok(true),
 			_ => {}
 		}
-		stop_session(
-			outside,
-			self.transport,
-			&self.record,
-			session,
-			self.record.data["receipt_pending"] == true,
-		)
-		.await
+		stop_session(outside, self.transport, &self.record, session).await
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
@@ -198,7 +215,7 @@ impl JournalSessions for Admission<'_> {
 		}
 		self.record.data["session_id"] = json!(session.id);
 		self.record.data["fingerprint"] = json!(session.fingerprint);
-		self.record.data["runner_instance"] = Value::Null;
+		self.record.data["profile"] = json!("journal_eval");
 		self.record.data["key"] = Value::Null;
 		self.record.data["digest"] = Value::Null;
 		self.record.data["operation_id"] = Value::Null;
@@ -217,59 +234,11 @@ async fn stop_session(
 	transport: &dyn RunnerTransport,
 	record: &Record,
 	session: Uuid,
-	acknowledge: bool,
 ) -> Result<bool> {
-	let mut cancelled = None;
-	if record.data["pending"] == true {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-		let instance = record.data["runner_instance"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let observed = transport
-			.request(
-				outside,
-				"POST",
-				&format!("/v1/operations/{operation}/cancel"),
-				Some(&json!({"digest":digest,"instance":instance})),
-			)
-			.await?;
-		if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
-			return Ok(false);
-		}
-		cancelled = Some(observed);
-	}
-	let expected = record.data["runner_instance"]
-		.as_str()
-		.map(|instance| json!({"instance":instance}));
-	let stopped = transport
-		.request(
-			outside,
-			"POST",
-			&format!("/v1/sessions/{session}/stop"),
-			expected.as_ref(),
-		)
-		.await?;
-	if stopped["termination_confirmed"] != true {
+	if record.data["profile"] != "journal_eval" {
 		return Ok(false);
 	}
-	if cancelled.is_some() || acknowledge {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-		let mut proof = json!({"digest":digest});
-		if let Some(output_digest) = cancelled
-			.as_ref()
-			.and_then(|observed| observed["output_digest"].as_str())
-		{
-			proof["output_digest"] = json!(output_digest);
-		}
-		acknowledge_runner(outside, transport, operation, proof).await?;
-	}
-	Ok(true)
+	isolated::stop(outside, transport, session, &record.data).await
 }
 
 /// Bytes of cell text a result may carry within the Deployment's output
@@ -326,6 +295,9 @@ pub(crate) async fn execute(
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
 	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
+	let snapshot =
+		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
+			.await?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
 		outside,
@@ -334,9 +306,6 @@ pub(crate) async fn execute(
 		true,
 	)
 	.await?;
-	let snapshot =
-		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
-			.await?;
 	let export = aidash_domain::context::journal_export::to_jsonl(&snapshot.lines).into_bytes();
 	if export.len() as u64 >= profile.working_bytes {
 		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
@@ -381,7 +350,9 @@ pub(crate) async fn execute(
 			));
 		}
 	}
-	if scope.record.data["key"] != key
+	if scope.record.data["profile"] != "journal_eval" {
+		scope.record.data["fingerprint"] = json!("legacy_session");
+	} else if scope.record.data["key"] != key
 		&& scope.record.data["pending"] != true
 		&& scope.record.data["fresh"] != true
 		&& scope.record.state == "ready"
@@ -389,7 +360,12 @@ pub(crate) async fn execute(
 		&& !scope.record.data["operation_id"].is_null()
 	{
 		let live = transport
-			.request(outside, "GET", &format!("/v1/sessions/{session}"), None)
+			.request(
+				outside,
+				"GET",
+				&format!("{}/{session}", isolated::SESSIONS),
+				None,
+			)
 			.await?;
 		if live["live"] != true {
 			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
@@ -452,13 +428,11 @@ pub(crate) async fn execute(
 		scope.record.data["digest"] = json!(digest);
 		scope.record.data["operation_id"] = json!(Uuid::new_v4());
 		scope.record.data["runner_instance"] = health["instance"].clone();
-		scope.record.data["file_id"] = json!(Uuid::new_v4());
 		scope.record.data["epoch"] = json!(epoch);
 		scope.record.data["pending"] = json!(true);
 		core_records::update(&mut access, &mut scope.record).await?;
 	}
 	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
-	let file: Uuid = serde_json::from_value(scope.record.data["file_id"].clone())?;
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
 		.ok_or(Error::Forbidden)?;
@@ -469,15 +443,15 @@ pub(crate) async fn execute(
 		area: run.id,
 		session,
 		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?,
-		file,
 		epoch,
-		key_digest: &digest,
 		tenant: &tenant,
 		code,
 		seconds: profile.operation_seconds,
 		export: &export,
 	};
-	let mut observed = runner::submit(outside, &transport, &cell).await?;
+	// Digest the export once; every chunk and poll below reuses the manifest.
+	let prepared = cell.prepare();
+	let mut observed = runner::submit(outside, &transport, &prepared).await?;
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(profile.maximum_seconds.saturating_add(90));
 	while matches!(
@@ -489,13 +463,11 @@ pub(crate) async fn execute(
 				"JOURNAL_OPERATION_PENDING",
 				"The Runner did not settle the Journal Query before the wait expired. No cell output is available. The kernel is being stopped.",
 			);
-			discard_operation(store, run.id, &admitted, Some(&output)).await?;
+			discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-		observed = transport
-			.request(outside, "GET", &format!("/v1/operations/{operation}"), None)
-			.await?;
+		observed = runner::query(outside, &transport, &prepared, None).await?;
 	}
 	let output = match runner::output(&observed, text_limit) {
 		Ok(output) => output,
@@ -511,7 +483,7 @@ pub(crate) async fn execute(
 					"JOURNAL_TERMINATION_UNCONFIRMED",
 					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
 				);
-				discard_operation(store, run.id, &admitted, Some(&output)).await?;
+				discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 				return Ok(output);
 			}
 			return Err(error);
@@ -525,11 +497,16 @@ pub(crate) async fn execute(
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
-		Err(error @ (Error::Forbidden | Error::AccountSuspended { .. })) => Some(error),
+		Err(
+			error @ (Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::JournalExpired
+			| Error::AccountSuspended { .. }),
+		) => Some(error),
 		Err(error) => return Err(error),
 	};
 	if let Some(withdrawn) = withdrawn {
-		if discard_operation(store, run.id, &admitted, None).await? {
+		if discard_operation(outside, store, run.id, &admitted, None).await? {
 			recover(store, outside, &transport, record_id(run.id), run.id, false).await?;
 		}
 		return Err(withdrawn);
@@ -542,6 +519,7 @@ pub(crate) async fn execute(
 	}
 	record.data["pending"] = json!(false);
 	record.data["fresh"] = json!(false);
+	record.data["result_digest"] = observed["result_digest"].clone();
 	record.data["receipt_pending"] = json!(true);
 	core_records::update(&mut access, &mut record).await?;
 	access.finish(Ok(())).await?;
@@ -552,22 +530,25 @@ async fn lock_record(
 	tx: &mut crate::database::native::Transaction,
 	id: Uuid,
 ) -> Result<Option<Record>> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, QueryStatementBuilder as _,
-	};
-	crate::database::native::query_as(
-		&super::sessions::select("core_records")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("kind").eq("journal_session"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let query = super::sessions::select("core_records")
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("kind").eq("journal_session"))
+		.to_owned();
+	crate::database::lock_order::queries::query_optional_as::<Record>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreRecords,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
 	)
-	.fetch_optional(&mut **tx)
 	.await
 	.map_err(Into::into)
 }
 
 async fn discard_operation(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: Uuid,
 	expected: &Record,
@@ -576,30 +557,33 @@ async fn discard_operation(
 	// The original Subject may already be suspended. Invalidate only the
 	// matching pending operation, and commit before contacting the Runner.
 	let id = record_id(run);
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(mut record) = lock_record(&mut tx, id).await? else {
-		return Ok(false);
-	};
-	if record.data["run"] != json!(run)
-		|| !unchanged(&record, expected)
-		|| record.data["pending"] != true
-		|| record.state != "ready"
-	{
-		return Ok(false);
-	}
-	record.state = DISCARD_PENDING.into();
-	if let Some(result) = call_result {
-		// Preserve the error across worker recovery and keep the operation
-		// fenced until reclamation confirms the kernel stopped.
-		record.data["fingerprint"] = json!("cell_abandoned");
-		record.data["discarded_call_result"] = result.clone();
-	} else {
-		record.data["fingerprint"] = json!("output_withdrawn");
-		record.data["pending"] = json!(false);
-	}
-	core_records::update_committed(&mut tx, &mut record).await?;
-	tx.commit().await?;
-	Ok(true)
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			let Some(mut record) = lock_record(tx, id).await? else {
+				return Ok(false);
+			};
+			if record.data["run"] != json!(run)
+				|| !unchanged(&record, expected)
+				|| record.data["pending"] != true
+				|| record.state != "ready"
+			{
+				return Ok(false);
+			}
+			record.state = DISCARD_PENDING.into();
+			if let Some(result) = call_result {
+				// Preserve the error across worker recovery and keep the operation
+				// fenced until reclamation confirms the kernel stopped.
+				record.data["fingerprint"] = json!("cell_abandoned");
+				record.data["discarded_call_result"] = result.clone();
+			} else {
+				record.data["fingerprint"] = json!("output_withdrawn");
+				record.data["pending"] = json!(false);
+			}
+			core_records::update_committed(tx, &mut record).await?;
+			Ok(true)
+		})
+		.await
 }
 
 async fn finish_discard(
@@ -614,7 +598,7 @@ async fn finish_discard(
 	record.data["runner_instance"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	if !stop_session(outside, transport, record, session, true).await? {
+	if !stop_session(outside, transport, record, session).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
 	record.data["pending"] = json!(false);
@@ -639,15 +623,7 @@ async fn reset_failed(
 	}
 	access.finish(Ok(())).await?;
 	let session = serde_json::from_value(expected.data["session_id"].clone())?;
-	if !stop_session(
-		outside,
-		transport,
-		&expected,
-		session,
-		expected.data["receipt_pending"] == true,
-	)
-	.await?
-	{
+	if !stop_session(outside, transport, &expected, session).await? {
 		return Ok(false);
 	}
 	let mut access = authorized(store, run).await?;
@@ -760,20 +736,21 @@ async fn cleanup_record(
 	run: Uuid,
 	terminal: bool,
 ) -> Result<Option<Record>> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 	if terminal {
-		let phase: Option<String> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("phase"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut phase_query = Query::select();
+		phase_query
+			.column(Alias::new("phase"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)));
+		let phase: Option<String> = crate::database::lock_order::scalar_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			phase_query,
 		)
-		.scalar_optional(&mut **tx)
 		.await?;
 		if !is_terminal(phase.as_deref()) {
 			return Ok(None);
@@ -802,9 +779,12 @@ async fn recover(
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let expected = cleanup_record(&mut tx, id, run, terminal).await?;
-	tx.commit().await?;
+	let expected = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			cleanup_record(tx, id, run, terminal).await
+		})
+		.await?;
 	let Some(expected) = expected else {
 		return Ok(());
 	};
@@ -817,15 +797,7 @@ async fn recover(
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
 			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
-			if !stop_session(
-				outside,
-				transport,
-				&expected,
-				session,
-				expected.data["operation_id"].is_string(),
-			)
-			.await?
-			{
+			if !stop_session(outside, transport, &expected, session).await? {
 				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
@@ -833,27 +805,30 @@ async fn recover(
 		}
 	}
 
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(current) = cleanup_record(&mut tx, id, run, terminal).await? else {
-		return Ok(());
-	};
-	if !unchanged(&current, &expected) {
-		return Ok(());
-	}
-	if terminal {
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("core_records"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-	} else {
-		core_records::update_committed(&mut tx, &mut result).await?;
-	}
-	tx.commit().await?;
-	Ok(())
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			let Some(current) = cleanup_record(tx, id, run, terminal).await? else {
+				return Ok(());
+			};
+			if !unchanged(&current, &expected) {
+				return Ok(());
+			}
+			if terminal {
+				crate::database::native::query(
+					&Query::delete()
+						.from_table(Alias::new("core_records"))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+			} else {
+				core_records::update_committed(tx, &mut result).await?;
+			}
+			Ok(())
+		})
+		.await
 }
 
 #[cfg(test)]
@@ -893,7 +868,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn absent_runner_operation_is_not_an_acknowledgement() {
-		let proof = json!({"digest":"intent"});
+		let proof = json!({"operation_id":Uuid::new_v4(),"result_digest":"intent"});
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
 			|_| {},
 			async |outside| {
@@ -901,7 +876,7 @@ mod tests {
 					acknowledge_runner(
 						outside,
 						&Transport(json!({"status":"absent"})),
-						"op",
+						Uuid::new_v4(),
 						proof.clone(),
 					)
 					.await
@@ -911,7 +886,7 @@ mod tests {
 					acknowledge_runner(
 						outside,
 						&Transport(json!({"acknowledged":true})),
-						"op",
+						Uuid::new_v4(),
 						proof,
 					)
 					.await

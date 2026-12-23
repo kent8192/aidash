@@ -415,7 +415,7 @@ impl Host {
 
 #[async_trait]
 impl StdioPluginHost for Host {
-	async fn pod(&self) -> Result<Option<StdioPod>> {
+	async fn pod(&self, _: &mut crate::OutsideTx) -> Result<Option<StdioPod>> {
 		Ok(Some(StdioPod {
 			admission: None,
 			browser_credential: String::new(),

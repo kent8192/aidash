@@ -7,7 +7,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, IntoIden, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, IntoIden, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
@@ -84,13 +84,23 @@ impl Message {
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
-		if lock {
-			query.lock(LockType::Share);
-		}
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
+		let row = if lock {
+			crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::Messages,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				None,
+			)
 			.await?
+			.map(crate::database::native::Row::into_inner)
+		} else {
+			let (sql, values) = query.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?
+		};
+		Ok(row
 			.map(|row| serde_json::from_value(QueryRow::from_backend_row(row).data))
 			.transpose()?)
 	}

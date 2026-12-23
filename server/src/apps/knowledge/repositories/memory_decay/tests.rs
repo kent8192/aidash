@@ -188,53 +188,69 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		)
 		.await
 		.unwrap();
-	let index = crate::semantic::service::get_index(&store, &administrator(&store).await, thread)
+	let admin = administrator(&store).await;
+	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
+		let index = crate::semantic::service::get_index(outside, &store, &admin, thread)
+			.await
+			.unwrap();
+		crate::semantic::service::configure(
+			outside,
+			&store,
+			&admin,
+			other.id,
+			crate::semantic::ConfigureIndex {
+				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
+				spec: serde_json::from_value(index.spec.clone()).unwrap(),
+			},
+		)
 		.await
 		.unwrap();
-	crate::semantic::service::configure(
-		&store,
-		&administrator(&store).await,
-		other.id,
-		crate::semantic::ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec: serde_json::from_value(index.spec).unwrap(),
-		},
-	)
-	.await
-	.unwrap();
+		index
+	}))
+	.await;
+	let _ = index;
 	let operation_id = Uuid::now_v7();
 	let mut requests = Vec::new();
 	let mut provenance = Vec::new();
 	for thread in [thread, other.id] {
-		let bank = memory::create_participant(
-			&store,
-			&administrator(&store).await,
-			thread,
-			memory::CreateParticipant {
-				agent: reference("a"),
-			},
-		)
+		let admin = administrator(&store).await;
+		let bank = crate::database::run_owner(crate::database::run_root(async |outside| {
+			memory::create_participant(
+				outside,
+				&store,
+				&admin,
+				thread,
+				memory::CreateParticipant {
+					agent: reference("a"),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap()
 		.bank;
 		let id = Uuid::now_v7();
 		// Built-in Memory admits a fact only with Journal provenance.
 		let journal = journal_range(&store, run(&store, &bank).await).await;
-		memory::mutate(
-			&store,
-			&administrator(&store).await,
-			mutation(
-				&bank,
-				Change::Add {
-					id,
-					content: Content {
-						evidence: vec![journal.clone()],
-						..content("Concurrent receipt reservation")
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			memory::mutate(
+				outside,
+				&store,
+				&admin,
+				mutation(
+					&bank,
+					Change::Add {
+						id,
+						content: Content {
+							evidence: vec![journal.clone()],
+							..content("Concurrent receipt reservation")
+						},
 					},
-				},
-			),
-		)
+				),
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 		provenance.push(journal);
@@ -273,15 +289,33 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-	let mut baseline = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let unit_before = units::load(&mut baseline, losing_id, false)
-		.await
-		.unwrap()
-		.unwrap();
-	let losing_bank = repository::bank_id(&mut baseline, &requests[1].bank, false)
-		.await
-		.unwrap()
-		.unwrap();
+	let (unit_before, bank_before, losing_bank) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |baseline| {
+				let unit_before = units::load(baseline, losing_id, false)
+					.await
+					.unwrap()
+					.unwrap();
+				let losing_bank = repository::bank_id(baseline, &requests[1].bank, false)
+					.await
+					.unwrap()
+					.unwrap();
+				let bank_before: i64 = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("revision"))
+						.from(Alias::new("memory_banks"))
+						.and_where(Expr::col("id").eq(Expr::value(losing_bank)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **baseline.tx())
+				.await
+				.unwrap();
+				Ok((unit_before, bank_before, losing_bank))
+			})
+			.await
+			.unwrap()
+		}))
+		.await;
 	let bank_revision = || {
 		Query::select()
 			.column(Alias::new("revision"))
@@ -289,48 +323,72 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 			.and_where(Expr::col("id").eq(Expr::value(losing_bank)))
 			.to_string(PostgresQueryBuilder)
 	};
-	let bank_before: i64 = native::query_scalar(&bank_revision())
-		.scalar_one(&mut **baseline.tx())
+	let (winner_ready_tx, winner_ready_rx) = tokio::sync::oneshot::channel();
+	let (winner_go_tx, winner_go_rx) = tokio::sync::oneshot::channel();
+	let winner_store = store.clone();
+	let winner_request = requests[0].clone();
+	let winner_bounds = bounds.clone();
+	let winner_provenance = provenance[0].clone();
+	let winner_task = tokio::spawn(async move {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &winner_store, &TEST_FIXTURE, async |winner| {
+				competing_receipt_request(
+					&winner_store,
+					winner,
+					&winner_request,
+					winner_kind,
+					&winner_bounds,
+					&winner_provenance,
+				)
+				.await
+				.unwrap();
+				winner_ready_tx.send(()).unwrap();
+				winner_go_rx.await.unwrap();
+				if commit_winner {
+					Ok(())
+				} else {
+					Err(Error::Conflict("abandoned control".into()))
+				}
+			})
+			.await
+		}))
 		.await
-		.unwrap();
-	baseline.finish(Ok(())).await.unwrap();
-	let mut winner = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	competing_receipt_request(
-		&store,
-		&mut winner,
-		&requests[0],
-		winner_kind,
-		&bounds,
-		&provenance[0],
-	)
-	.await
-	.unwrap();
+	});
+	winner_ready_rx.await.unwrap();
 	let (send, receive) = tokio::sync::oneshot::channel();
-	let contender = async {
-		let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-		let pid: i32 = native::query_scalar(
-			&Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					Alias::new("pg_backend_pid").into_iden(),
-					vec![],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **lease.tx())
+	let contender_store = store.clone();
+	let contender_request = requests[1].clone();
+	let contender_bounds = bounds.clone();
+	let contender_provenance = provenance[1].clone();
+	let contender = tokio::spawn(async move {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &contender_store, &TEST_FIXTURE, async |lease| {
+				let pid: i32 = native::query_scalar(
+					&Query::select()
+						.expr(SimpleExpr::FunctionCall(
+							Alias::new("pg_backend_pid").into_iden(),
+							vec![],
+						))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **lease.tx())
+				.await
+				.unwrap();
+				send.send(pid).unwrap();
+				competing_receipt_request(
+					&contender_store,
+					lease,
+					&contender_request,
+					contender_kind,
+					&contender_bounds,
+					&contender_provenance,
+				)
+				.await
+			})
+			.await
+		}))
 		.await
-		.unwrap();
-		send.send(pid).unwrap();
-		let result = competing_receipt_request(
-			&store,
-			&mut lease,
-			&requests[1],
-			contender_kind,
-			&bounds,
-			&provenance[1],
-		)
-		.await;
-		lease.finish(result).await
-	};
+	});
 	let release = async {
 		let pid = receive.await.unwrap();
 		tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -361,16 +419,16 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		})
 		.await
 		.expect("contender must pass the empty receipt read and wait on the reservation");
+		winner_go_tx.send(()).unwrap();
+		let winner_result = winner_task.await.unwrap();
 		if commit_winner {
-			winner.finish(Ok(())).await.unwrap();
+			winner_result.unwrap();
 		} else {
-			let result: Result<()> = winner
-				.finish(Err(Error::Conflict("abandoned control".into())))
-				.await;
-			assert!(matches!(result, Err(Error::Conflict(_))));
+			assert!(matches!(winner_result, Err(Error::Conflict(_))));
 		}
 	};
 	let (result, ()) = tokio::join!(contender, release);
+	let result = result.unwrap();
 	let after: Option<(bool, Option<DateTime<Utc>>)> = native::query_as(&retention())
 		.columns(&["pinned", "reactivated_at"])
 		.fetch_optional(store.pool.in_scope(&TEST_FIXTURE))
@@ -381,15 +439,20 @@ async fn concurrent_receipt_writers_respect_the_winning_transaction_and_rollback
 		.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let unit_after = units::load(&mut lease, losing_id, false)
-		.await
-		.unwrap()
-		.unwrap();
-	let bank_after: i64 = native::query_scalar(&bank_revision())
-		.scalar_one(&mut **lease.tx())
-		.await
-		.unwrap();
+	let (unit_after, bank_after) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+				let unit_after = units::load(lease, losing_id, false).await.unwrap().unwrap();
+				let bank_after: i64 = native::query_scalar(&bank_revision())
+					.scalar_one(&mut **lease.tx())
+					.await
+					.unwrap();
+				Ok((unit_after, bank_after))
+			})
+			.await
+			.unwrap()
+		}))
+		.await;
 	if commit_winner {
 		assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
 		assert_eq!(
@@ -461,123 +524,160 @@ async fn local_usage_deduplicates_runs_across_revisions_and_rolls_back_with_fail
 		65_536,
 	)
 	.await;
-	let bank = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
+	let admin = administrator(&store).await;
+	let bank = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&admin,
+			thread,
+			memory::CreateParticipant {
+				agent: reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap()
 	.bank;
 	let id = Uuid::now_v7();
 	// Built-in Memory admits a fact only with Journal provenance.
 	let journal = journal_range(&store, run(&store, &bank).await).await;
-	let admitted = memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Add {
-				id,
-				content: Content {
-					evidence: vec![journal.clone()],
-					..content("Usage follows the Unit identity")
+	let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(
+			outside,
+			&store,
+			&admin,
+			mutation(
+				&bank,
+				Change::Add {
+					id,
+					content: Content {
+						evidence: vec![journal.clone()],
+						..content("Usage follows the Unit identity")
+					},
 				},
-			},
-		),
-	)
+			),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let first = run(&store, &bank).await;
 	for _ in 0..2 {
-		let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-		let result = super::super::memory_reads::record(&mut lease, first, &admitted).await;
-		lease.finish(result).await.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+				super::super::memory_reads::record(lease, first, &admitted).await
+			})
+			.await
+			.unwrap();
+		}))
+		.await;
 	}
 	assert_eq!(deliveries(&store, id).await, Some(1));
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_unit_retention"))
-			.value(
-				Alias::new("dormant_policy"),
-				serde_json::to_value(builtin_memory()).unwrap(),
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_unit_retention"))
+					.value(
+						Alias::new("dormant_policy"),
+						serde_json::to_value(builtin_memory()).unwrap(),
+					)
+					.and_where(Expr::col("unit_id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
 			)
-			.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **lease.tx())
-	.await
-	.unwrap();
-	assert!(
-		super::super::memory_reads::visible(&mut lease, first)
+			.execute(&mut **lease.tx())
 			.await
-			.unwrap()
-	);
-	assert_eq!(
-		units::load(&mut lease, id, false).await.unwrap().unwrap(),
-		admitted[0]
-	);
-	lease.finish(Ok(())).await.unwrap();
-	let corrected = memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Correct {
-				id,
-				expected_revision: 1,
-				content: Content {
-					evidence: vec![journal.clone()],
-					..content("Same Unit next revision")
+			.unwrap();
+			assert!(
+				super::super::memory_reads::visible(lease, first)
+					.await
+					.unwrap()
+			);
+			assert_eq!(
+				units::load(lease, id, false).await.unwrap().unwrap(),
+				admitted[0]
+			);
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
+	let corrected = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(
+			outside,
+			&store,
+			&admin,
+			mutation(
+				&bank,
+				Change::Correct {
+					id,
+					expected_revision: 1,
+					content: Content {
+						evidence: vec![journal.clone()],
+						..content("Same Unit next revision")
+					},
 				},
-			},
-		),
-	)
+			),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	// Built-in Memory keeps a Run's read of the old revision valid (#852
 	// decision 8), and the same Run reading the next revision is still one
 	// Delivery of the same Unit.
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let result = super::super::memory_reads::record(&mut lease, first, &corrected).await;
-	lease.finish(result).await.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			super::super::memory_reads::record(lease, first, &corrected).await
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
 	assert_eq!(deliveries(&store, id).await, Some(1));
 	let second = run(&store, &bank).await;
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let bank_id = repository::bank_id(&mut lease, &bank, false)
-		.await
-		.unwrap()
-		.unwrap();
-	super::ensure(&mut lease, bank_id, id).await.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_unit_retention"))
-			.value(
-				Alias::new("dormant_policy"),
-				serde_json::to_value(builtin_memory()).unwrap(),
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			let bank_id = repository::bank_id(lease, &bank, false)
+				.await
+				.unwrap()
+				.unwrap();
+			super::ensure(lease, bank_id, id).await.unwrap();
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_unit_retention"))
+					.value(
+						Alias::new("dormant_policy"),
+						serde_json::to_value(builtin_memory()).unwrap(),
+					)
+					.and_where(Expr::col("unit_id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
 			)
-			.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **lease.tx())
-	.await
-	.unwrap();
-	let result = super::super::memory_reads::record(&mut lease, second, &corrected).await;
-	lease.finish(result).await.unwrap();
+			.execute(&mut **lease.tx())
+			.await
+			.unwrap();
+			super::super::memory_reads::record(lease, second, &corrected).await
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
 	assert_eq!(deliveries(&store, id).await, Some(2));
 	// Rolling back the enclosing completed-Delivery transaction rolls back Usage too.
 	let third = run(&store, &bank).await;
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	super::super::memory_reads::record(&mut lease, third, &corrected)
+	let _: Result<()> = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+			super::super::memory_reads::record(lease, third, &corrected)
+				.await
+				.unwrap();
+			Err(Error::Conflict("abandoned delivery".into()))
+		})
 		.await
-		.unwrap();
-	let _: Result<()> = lease
-		.finish(Err(Error::Conflict("abandoned delivery".into())))
-		.await;
+	}))
+	.await;
 	assert_eq!(deliveries(&store, id).await, Some(2));
 }
 
@@ -589,34 +689,43 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 ) {
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
-	let bank = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
+	let admin = administrator(&store).await;
+	let bank = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&admin,
+			thread,
+			memory::CreateParticipant {
+				agent: reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap()
 	.bank;
 	let id = Uuid::now_v7();
 	// Built-in Memory admits a fact only with Journal provenance.
 	let journal = journal_range(&store, run(&store, &bank).await).await;
-	memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Add {
-				id,
-				content: Content {
-					evidence: vec![journal],
-					..content("Person-controlled Pinning")
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(
+			outside,
+			&store,
+			&admin,
+			mutation(
+				&bank,
+				Change::Add {
+					id,
+					content: Content {
+						evidence: vec![journal],
+						..content("Person-controlled Pinning")
+					},
 				},
-			},
-		),
-	)
+			),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let authorization = crate::authorization::Authorization {
@@ -634,16 +743,15 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 		.await
 		.unwrap();
 	for role in ["a", "m", "e"] {
-		authorization
-			.set_catalog(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(role),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}

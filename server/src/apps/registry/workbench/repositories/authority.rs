@@ -129,12 +129,7 @@ impl TenantActions {
 		action: &str,
 		id: &str,
 	) -> crate::Result<()> {
-		let Actor::Subject(identity) = &self.actor else {
-			return Err(crate::Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(crate::Error::Forbidden);
-		}
+		let identity = self.actor.in_tenant(tenant)?;
 		let snapshot = identity.lock_native(&mut *tx, false, policy).await?;
 		let evaluation = Evaluation {
 			subject: identity.subject.clone(),
@@ -162,10 +157,21 @@ impl TenantActions {
 		let Some((evaluation, decision)) = self.denial.lock().expect("denial lock").take() else {
 			return Ok(());
 		};
-		let tenant = &evaluation.resource.tenant;
-		let mut audit = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		AuthorizationDecision::append(&mut audit, tenant, &evaluation, &decision).await?;
-		audit.commit().await?;
-		Ok(())
+		let tenant = evaluation.resource.tenant.clone();
+		let scope = TenancyScope::tenant(&tenant)?;
+		let pool = pool.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &scope, async |tx| {
+					AuthorizationDecision::append(tx, &tenant, &evaluation, &decision).await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value
 	}
 }

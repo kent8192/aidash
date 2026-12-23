@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use uuid::Uuid;
+mod outcomes;
+pub use outcomes::*;
+
+pub fn release_skill_id(source: &crate::registry::bindings::QualifiedRef) -> Uuid {
+	Uuid::new_v5(&Uuid::NAMESPACE_URL, source.resource_id().as_bytes())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SkillMetadata {
@@ -122,10 +128,12 @@ pub struct SkillList {
 	pub cursor: Option<usize>,
 	pub limit: Option<usize>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SkillLoad {
+#[schemars(rename = "SkillLoad")]
+pub struct SkillLoadCall {
 	pub skill_id: Uuid,
+	/// Leave this out: skill_id selects the Skill this Run pinned. A given digest must match it exactly.
 	pub expected_digest: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]

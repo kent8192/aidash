@@ -489,13 +489,20 @@ impl PodOperationRepository for Repository {
 	async fn load(&self, _: Uuid) -> Result<PodOperation> {
 		Ok(self.operation.lock().unwrap().clone())
 	}
-	async fn context(&self, _: &PodOperation) -> Result<PodContext> {
+	async fn context(&self, _: &mut crate::OutsideTx, _: &PodOperation) -> Result<PodContext> {
 		if let Some(error) = self.context_error.lock().unwrap().take() {
 			return Err(error);
 		}
 		Ok(context(self.runtime.clone()))
 	}
-	async fn save(&self, _: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool> {
+	async fn save(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool> {
 		let mut operation = self.operation.lock().unwrap();
 		if operation.state != expected {
 			return Ok(false);
