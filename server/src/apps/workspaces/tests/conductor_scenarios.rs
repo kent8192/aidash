@@ -2225,13 +2225,9 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		);
 		// A direct Pass carries a delivery reference. The wave belongs to
 		// the source queue and is not a second manifest sent to the Node.
-		let delivery: Uuid = source_task
-			.description
-			.lines()
-			.find_map(|line| line.strip_prefix("delivery_ref: "))
-			.expect("Node receives the released result reference")
-			.parse()
-			.unwrap();
+		let delivery: Uuid = *conductor_requests::delivery_refs(&source_task.description)
+			.first()
+			.expect("Node receives the released result reference");
 		let route: Value = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column("node_handoff")
@@ -2343,7 +2339,8 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 	assert!(matches!(status, 401 | 403 | 404), "{denied}");
 	let pinned = if host_return {
 		let handed = a.store.task(&TEST_FIXTURE, child).await.unwrap();
-		let reference: Value = serde_json::from_str(&handed.description).unwrap();
+		let reference =
+			conductor_requests::quoted_fields(&handed.description, "host_returned").unwrap();
 		assert_eq!(reference["returned_by"], "host");
 		let selected = &reference["completion_message_id"];
 		let worker = a

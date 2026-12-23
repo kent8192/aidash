@@ -6,6 +6,7 @@
 //!   recovery exhaustion) while holding open item Asks, without synthesizing
 //!   implicit replies, forcing judgment, or stalling unaffected siblings.
 
+use super::conductor_requests::{delivery_refs, seat_marker, unquoted};
 use super::*;
 use aidash_domain::{Task, TaskStatus, run_input::TEAM_NOTICE_PREFIX};
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
@@ -172,18 +173,11 @@ fn user_text_leaves(body: &Value) -> Vec<String> {
 
 fn extract_delivery_refs(body: &Value) -> Vec<Uuid> {
 	let mut seen = BTreeSet::new();
-	let mut ordered = Vec::new();
-	for leaf in user_text_leaves(body) {
-		for line in leaf.lines() {
-			if let Some(raw) = line.trim().strip_prefix("delivery_ref:")
-				&& let Ok(id) = Uuid::parse_str(raw.trim())
-				&& seen.insert(id)
-			{
-				ordered.push(id);
-			}
-		}
-	}
-	ordered
+	user_text_leaves(body)
+		.iter()
+		.flat_map(|leaf| delivery_refs(leaf))
+		.filter(|id| seen.insert(*id))
+		.collect()
 }
 
 fn tool_results_for(body: &Value, tool_name: &str) -> Vec<Value> {
@@ -240,11 +234,12 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 }
 
 fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+	let text = &unquoted(text);
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
 		.filter_map(|id| {
-			let marker = format!("Your Participant id is {id}.");
+			let marker = seat_marker(id);
 			let ordinary = text.find(&marker);
 			let queued = own
 				.filter(|name| *name == id)
@@ -457,7 +452,7 @@ async fn wait_and_answer_human(s: &Scenario, prompt_needle: &str, answer: &str) 
 /// All Runs belonging to Participant `seat` under this scenario's Card.
 async fn member_runs_for_seat(s: &Scenario, seat: &str) -> Vec<(Task, Run)> {
 	let store = &s.runtime.store;
-	let marker = format!("Your Participant id is {seat}.");
+	let marker = seat_marker(seat);
 	let sql = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
@@ -610,7 +605,7 @@ async fn assert_undelivered_blockage_visible(
 	let cond_notified = conductor_received(
 		s,
 		conductor_prompts,
-		&["Work Queue delivery blocked", recipient, item_id],
+		&["work_queue_delivery_blocked", recipient, item_id],
 	)
 	.await;
 	assert!(

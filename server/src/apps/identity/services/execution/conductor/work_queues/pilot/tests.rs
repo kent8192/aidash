@@ -2152,7 +2152,7 @@ fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
 		access.finish(Ok(())).await.unwrap();
 		assert_eq!(card.gate().await.epoch(), Some(epoch));
 		assert_eq!(
-			card.conductor_notices(&format!("with team {}", card.thread))
+			card.conductor_notices(&format!("for team {}", card.thread))
 				.await,
 			1
 		);

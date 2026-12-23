@@ -448,7 +448,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	);
 	assert!(f.current_files().await.is_empty());
 	let message = f.complete(f.parent.id).await;
-	assert!(message.contains(&format!("Child Task {last} Fold conflicts:")));
+	assert!(message.contains(&format!("files of child Task {last} were Folded except")));
 	assert!(message.contains(&format!("{conflict} (add_add)")));
 	assert_eq!(
 		f.current_files().await,
@@ -537,7 +537,7 @@ static LONG_IGNORE: [u8; (1 << 20) + 1] = [b'#'; (1 << 20) + 1];
 /// that Task's Fold: a conflicting or refused Fold, or the loss of the Layer
 /// before it. None of them releases the item as done.
 #[rstest::rstest]
-#[case::conflict(Ending::Conflict, "Fold conflicts:")]
+#[case::conflict(Ending::Conflict, "Aidash notice [fold_conflicts]")]
 #[case::refused(Ending::Refused, "Task Layer retained: .gitignore")]
 #[case::cleared(Ending::Cleared, fold::NOT_FOLDED)]
 fn an_item_waits_for_the_fold_of_its_own_task(
@@ -733,10 +733,12 @@ async fn a_stint_takes_a_childs_refused_fold_over(#[future] database: DatabaseFi
 	f.complete(child).await;
 	f.refuse_fold(child).await;
 
-	let told = |notices: Vec<String>| {
-		notices
-			.iter()
-			.any(|notice| notice.contains(&format!("Child Task {child} did not hand over")))
+	let told = |notices: Vec<aidash_domain::agent_result::PodNotice>| {
+		notices.iter().any(|notice| {
+			aidash_domain::agent_result::Notify::notice(notice)
+				.render()
+				.contains(&format!("Child Task {child} did not hand over"))
+		})
 	};
 	let start = || stint::start_task(&f.store, f.parent.id, "acme", Uuid::new_v4());
 	assert!(told(start().await.unwrap()));
@@ -1218,7 +1220,7 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	assert!(
 		message
 			.text
-			.contains(&format!("Child Task {last} Fold conflicts:"))
+			.contains(&format!("files of child Task {last} were Folded except"))
 	);
 	assert_eq!(f.current_files().await["shared/first"], digest);
 	assert_eq!(complete().await.unwrap().1.text, message.text);

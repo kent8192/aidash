@@ -437,16 +437,21 @@ async fn lost_outcome_notices(
 	conductor: Uuid,
 	candidate: &JudgeCandidate,
 ) -> usize {
-	let about = format!(
-		"Judgment Hold (outcome unknown) for {}/{} (generation {}",
-		candidate.queue_name, candidate.item_id, candidate.exec.judge_generation
-	);
+	let item = format!(r#""item_id":"{}""#, candidate.item_id);
+	let generation = format!(r#""generation":{},"#, candidate.exec.judge_generation);
+	let named = format!(r#""generation":{}}}"#, candidate.exec.judge_generation);
 	store
 		.run_inputs(scope, conductor)
 		.await
 		.unwrap()
 		.iter()
-		.filter(|entry| entry.content.contains(&about))
+		.filter(|entry| {
+			entry
+				.content
+				.contains("Aidash notice [judgment_outcome_unknown]")
+				&& entry.content.contains(&item)
+				&& (entry.content.contains(&generation) || entry.content.contains(&named))
+		})
 		.count()
 }
 

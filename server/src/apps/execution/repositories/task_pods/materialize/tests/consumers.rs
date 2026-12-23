@@ -21,6 +21,7 @@ use super::inheritance::{
 use super::*;
 use crate::apps::{execution::models::task_pods::TaskLayer, workspaces::models::Message};
 use aidash_application::{scratch::space_base::SpaceBaseRepository as _, tenancy::TenancyScope};
+use aidash_domain::agent_result::{Notify, PodNotice};
 use aidash_domain::{
 	deliverable::Completion,
 	scratch::{
@@ -271,7 +272,7 @@ async fn stowed_ready(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) 
 	(task, layer, ready(rig, id).await)
 }
 
-async fn start_stint(store: &Store, task: Uuid) -> Vec<String> {
+async fn start_stint(store: &Store, task: Uuid) -> Vec<PodNotice> {
 	stint::start_task(store, task, "acme", Uuid::new_v4())
 		.await
 		.unwrap()
@@ -462,7 +463,7 @@ async fn a_fold_publishes_every_eligible_kind_of_member(
 		);
 	}
 	assert!(
-		text.contains("Not Folded (outside the Fold Scope): /work/outside.txt"),
+		text.contains("Aidash notice [not_folded]") && text.contains("\"/work/outside.txt\""),
 		"{text}"
 	);
 	let row = layer_row(&rig, task).await.unwrap();
@@ -503,7 +504,7 @@ async fn a_rebase_respects_every_kind_of_member(#[future] database: DatabaseFixt
 	let taken = advance(&rig, next.clone(), &[b"other"]).await;
 	let (store, blobs) = counted(&rig).await;
 
-	assert_eq!(start_stint(&store, task).await, Vec::<String>::new());
+	assert_eq!(start_stint(&store, task).await, Vec::<PodNotice>::new());
 
 	let rebased = rig.rows(layer).await.layer;
 	assert_eq!(rebased.space_ancestor_id, Some(taken.id));
@@ -523,13 +524,16 @@ async fn a_rebase_respects_every_kind_of_member(#[future] database: DatabaseFixt
 		panic!("expected one notice, got {notices:?}");
 	};
 	assert!(
-		notice.starts_with("Task Layer remains pinned to its previous Space Base."),
-		"{notice}"
+		matches!(notice, PodNotice::RebaseConflicts { .. }),
+		"{notice:?}"
 	);
 	for path in covered {
 		assert!(
-			notice.contains(&format!("{dir}/{path} (file_directory)")),
-			"{notice}"
+			notice
+				.notice()
+				.render()
+				.contains(&format!("{dir}/{path} (file_directory)")),
+			"{notice:?}"
 		);
 	}
 	let pinned = rig.rows(layer).await.layer;
@@ -697,7 +701,7 @@ async fn an_uninstalled_patch_means_the_same_to_every_consumer(
 	let mut next = seeded(&rig);
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	advance(&rig, next.clone(), &[b"other"]).await;
-	assert_eq!(start_stint(&store, task).await, Vec::<String>::new());
+	assert_eq!(start_stint(&store, task).await, Vec::<PodNotice>::new());
 	let rebased = rig.rows(layer).await.layer;
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 	assert_ne!(rebased.patch_version_id, before);
@@ -714,7 +718,7 @@ async fn an_uninstalled_patch_means_the_same_to_every_consumer(
 	for contents in [b"patched".as_slice(), b"newer"] {
 		next.insert("patched.txt".into(), sha(contents));
 		advance(&rig, next.clone(), &[contents]).await;
-		assert_eq!(start_stint(&store, task).await, Vec::<String>::new());
+		assert_eq!(start_stint(&store, task).await, Vec::<PodNotice>::new());
 		let row = rig.rows(layer).await.layer;
 		assert_eq!(row.patch_version_id, None);
 		assert_eq!(files_of(&rig, row.base_version_id).await, next);
@@ -888,7 +892,7 @@ async fn a_rebase_holds_no_lock_while_it_uploads(
 		assert_clean(&rig, &blobs, &bytes).await;
 		return;
 	}
-	assert_eq!(started.unwrap(), Vec::<String>::new());
+	assert_eq!(started.unwrap(), Vec::<PodNotice>::new());
 	let rebased = rig.rows(layer).await.layer;
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 	let patch = files_of(&rig, rebased.patch_version_id.unwrap()).await;
@@ -1043,7 +1047,11 @@ async fn a_pending_fold_settles_once_its_tree_is_ready(#[future] database: Datab
 
 	assert!(!rig.rows(layer).await.layer.fold_pending);
 	assert_eq!(current_files(&rig).await, eligible(&rig));
-	assert!(message(&rig, id).await.contains("Not Folded"));
+	assert!(
+		message(&rig, id)
+			.await
+			.contains("Aidash notice [not_folded]")
+	);
 }
 
 /// A Fold whose tree will never be built ends: the Completion Message says
@@ -1285,7 +1293,7 @@ async fn a_patch_for_a_volume_never_mounted_is_folded(#[future] database: Databa
 	rig.step(layer, observed(&placed, lost, now), now).await;
 	let path = format!("{}/child.txt", home(&rig));
 	finished_child(&rig, task, &path, b"child").await;
-	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());
+	assert_eq!(start_stint(&rig.store, task).await, Vec::<PodNotice>::new());
 	let patched = rig.rows(layer).await.layer;
 	assert!(patched.has_volume && patched.claim_uid.is_none());
 	assert!(patched.patch_version_id.is_some());
@@ -1377,10 +1385,7 @@ async fn a_rebase_stays_pinned_until_its_tree_is_ready(#[future] database: Datab
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	advance(&rig, next.clone(), &[b"other"]).await;
 	let pinned = async || {
-		assert_eq!(
-			start_stint(&rig.store, task).await,
-			[stint::TREE_PIN_NOTICE]
-		);
+		assert_eq!(start_stint(&rig.store, task).await, [PodNotice::TreePin]);
 		assert_eq!(
 			rig.rows(layer).await.layer.base_version_id,
 			before.base_version_id
@@ -1408,7 +1413,7 @@ async fn a_rebase_stays_pinned_until_its_tree_is_ready(#[future] database: Datab
 	set_retained_limit(&rig, None).await;
 	maintain(&rig.store, FAST).await.unwrap();
 	drain(&rig).await;
-	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());
+	assert_eq!(start_stint(&rig.store, task).await, Vec::<PodNotice>::new());
 	let rebased = rig.rows(layer).await.layer;
 	assert_eq!(files_of(&rig, rebased.base_version_id).await, next);
 }
@@ -1427,10 +1432,7 @@ async fn a_rebase_without_a_tree_stays_pinned_and_does_not_ask_again(
 	let mut next = seeded(&rig);
 	next.insert("shared/new.txt".into(), sha(b"other"));
 	advance(&rig, next, &[b"other"]).await;
-	assert_eq!(
-		start_stint(&rig.store, task).await,
-		[stint::TREE_PIN_NOTICE]
-	);
+	assert_eq!(start_stint(&rig.store, task).await, [PodNotice::TreePin]);
 	drain(&rig).await;
 	let failed = checkpoint(&rig, layer, copy).await;
 	assert_eq!(
@@ -1444,8 +1446,12 @@ async fn a_rebase_without_a_tree_stays_pinned_and_does_not_ask_again(
 			panic!("expected one notice, got {notices:?}");
 		};
 		assert!(
-			notice.contains("cannot be read (legacy_unreconstructable"),
-			"{notice}"
+			matches!(
+				notice,
+				PodNotice::CheckpointUnreadable { error }
+					if error.starts_with("legacy_unreconstructable")
+			),
+			"{notice:?}"
 		);
 		assert!(materialize_commands(&rig).await.is_empty());
 	}

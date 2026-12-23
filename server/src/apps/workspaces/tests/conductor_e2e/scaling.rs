@@ -526,15 +526,16 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 				i.content == "Collected result 1." && i.idempotency_key.starts_with("team-notice:")
 			} else {
 				i.content
-					.starts_with(r#"Work Queue "big" item "i01" did not settle:"#)
+					.starts_with("Aidash notice [work_queue_item_not_settled]")
 					&& i.content.contains("The item cannot be done.")
 			}
 		});
 		if result
-			&& inputs
-				.iter()
-				.any(|i| i.content.starts_with(r#"Work Queue "big" wave "#))
-		{
+			&& inputs.iter().any(|i| {
+				i.content
+					.starts_with("Aidash notice [work_queue_wave_settled]")
+					&& i.content.contains(r#""queue":"big""#)
+			}) {
 			break inputs;
 		}
 		assert!(
@@ -555,12 +556,16 @@ async fn planned_queue_notices_bind_messages_in_the_conductors_thread(
 		.snapshot(&TEST_FIXTURE, scenario.thread)
 		.await
 		.unwrap();
-	assert!(inputs.iter().any(|i| i.content.starts_with("Work Queue ")));
+	assert!(
+		inputs
+			.iter()
+			.any(|i| i.content.starts_with("Aidash notice [work_queue_"))
+	);
 	// Every team notice the Conductor receives, including queue notices without
 	// a recipient (#1530), must be readable from its own Thread.
 	for input in &inputs {
-		let queue_notice =
-			input.content.starts_with("Work Queue ") || input.content == "Task batch finished.";
+		let queue_notice = input.content.starts_with("Aidash notice [work_queue_")
+			|| input.content == "Task batch finished.";
 		if !queue_notice && !input.idempotency_key.starts_with("team-notice:") {
 			continue;
 		}

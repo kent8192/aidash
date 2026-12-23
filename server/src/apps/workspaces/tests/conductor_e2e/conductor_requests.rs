@@ -211,65 +211,75 @@ struct Notice {
 
 /// `text` with JSON string escapes undone, so a note quoted inside a tool
 /// result or a snapshot matches as plain text.
-fn unquoted(text: &str) -> String {
+pub(super) fn unquoted(text: &str) -> String {
 	text.replace("\\n", "\n").replace("\\\"", "\"")
 }
 
 /// Every Conductor Request notice in `text`, in the order they arrived.
 fn notices(text: &str) -> Vec<Notice> {
-	let text = &unquoted(text);
-	let mut found = Vec::new();
-	for (marker, kind) in [
-		(
-			"Conductor Question creq-",
-			ConductorRequestKind::ConductorQuestion,
-		),
-		(
-			"Topology Request creq-",
-			ConductorRequestKind::TopologyRequest,
-		),
-	] {
-		for (at, _) in text.match_indices(marker) {
-			let start = at + marker.len();
-			let hex: String = text[start..]
-				.chars()
-				.take_while(char::is_ascii_hexdigit)
-				.collect();
-			if hex.len() != 32 {
-				continue;
-			}
-			// Only a notice names its origin; a reply quoting the ID does not.
-			let Some((from, body)) = text[start + 32..]
-				.strip_prefix(" from ")
-				.and_then(|rest| rest.split_once(":\n"))
-			else {
-				continue;
-			};
-			let how = body
-				.split_once("The requester waits until you decide.")
-				.and_then(|(_, how)| how.lines().next())
-				.unwrap_or("");
-			let proposal = how
-				.split_once("proposal=\"")
-				.map(|(_, id)| id.chars().take(36).collect());
-			found.push((
-				at,
-				Notice {
-					kind,
-					id: format!("creq-{hex}"),
-					from: from.to_owned(),
-					proposal,
-				},
-			));
-		}
-	}
-	found.sort_by_key(|(at, _)| *at);
 	let mut ids = BTreeSet::new();
-	found
-		.into_iter()
-		.map(|(_, notice)| notice)
+	unquoted(text)
+		.split("Aidash notice [conductor_request_opened]")
+		.skip(1)
+		.filter_map(|block| {
+			// The first quote names the request.
+			let named = block.lines().find_map(|line| line.strip_prefix("> "))?;
+			let named: Value = serde_json::Deserializer::from_str(named)
+				.into_iter()
+				.next()?
+				.ok()?;
+			let from = &named["from"];
+			let from = match (from["participant"].as_str(), from["queue"].as_str()) {
+				(Some(participant), Some(queue)) => format!(
+					"{participant} (item {queue}/{}, attempt {})",
+					from["item"].as_str()?,
+					from["attempt"]
+				),
+				(Some(participant), None) => participant.to_owned(),
+				(None, _) => "a person (Graph View)".to_owned(),
+			};
+			Some(Notice {
+				kind: serde_json::from_value(named["kind"].clone()).ok()?,
+				id: named["request_id"].as_str()?.to_owned(),
+				from,
+				proposal: named["proposal"].as_str().map(str::to_owned),
+			})
+		})
 		.filter(|notice| ids.insert(notice.id.clone()))
 		.collect()
+}
+
+/// Whether `text` holds an Aidash notice `code` that names `id` and quotes `words`.
+pub(super) fn told(text: &str, code: &str, id: impl std::fmt::Display, words: &str) -> bool {
+	let id = id.to_string();
+	unquoted(text)
+		.split("Aidash notice [")
+		.any(|notice| notice.starts_with(code) && notice.contains(&id) && notice.contains(words))
+}
+
+/// The delivery references named by the result notices in `text`.
+pub(super) fn delivery_refs(text: &str) -> Vec<Uuid> {
+	text.split("has delivery_ref ")
+		.skip(1)
+		.filter_map(|tail| tail.get(..36)?.parse().ok())
+		.collect()
+}
+
+/// The fields quoted by the first Aidash notice `code` in `text`.
+pub(super) fn quoted_fields(text: &str, code: &str) -> Option<Value> {
+	let text = unquoted(text);
+	let (_, notice) = text.split_once(&format!("Aidash notice [{code}]"))?;
+	let (_, quote) = notice.split_once("\n> ")?;
+	serde_json::Deserializer::from_str(quote)
+		.into_iter()
+		.next()?
+		.ok()
+}
+
+/// How the notice of a seat names its Participant. Match it in `unquoted` text
+/// when the text is JSON.
+pub(super) fn seat_marker(id: &str) -> String {
+	json!({"participant_id": id}).to_string()
 }
 
 /// The notices a brain has already acted on.
@@ -468,7 +478,7 @@ fn origin_run(request: &ConductorRequest) -> Uuid {
 /// The Runs of Participant `id` across the Card's Subnodes.
 async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
 	let store = &s.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	let mut runs = Vec::new();
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		if run.id == s.run {
@@ -735,22 +745,33 @@ async fn a_reply_wakes_the_asking_participant_at_once(
 			.all(|text| !text.contains("The Conductor answered")),
 		"{a:?}"
 	);
-	assert!(a[1].contains(&format!(
-		"The Conductor answered your Conductor Question {}:\nSection 2 matters most.",
-		question.id()
-	)));
-	assert!(a[2].contains(&format!(
-		"The Conductor declined your Topology Request {}:\nOne reviewer is enough.",
-		topology.id()
-	)));
+	assert!(told(
+		&a[1],
+		"conductor_answered",
+		question.id(),
+		"Section 2 matters most."
+	));
+	assert!(told(
+		&a[2],
+		"conductor_declined",
+		topology.id(),
+		"One reviewer is enough."
+	));
 	assert!(
 		shared.lock().unwrap().tools["a"]
 			.iter()
 			.any(|tool| tool == "conductor_ask")
 	);
 	let conductor_text = conductor_prompts(&shared).join("\n");
-	assert!(conductor_text.contains(&format!("Conductor Question {} from a:", question.id())));
-	assert!(conductor_text.contains(&format!("Topology Request {} from a:", topology.id())));
+	let opened = notices(&conductor_text);
+	for id in [question.id().to_string(), topology.id().to_string()] {
+		assert!(
+			opened
+				.iter()
+				.any(|notice| notice.id == id && notice.from == "a"),
+			"{conductor_text}"
+		);
+	}
 	assert_eq!(events(&s, "conductor_request.opened").await.len(), 2);
 	assert_eq!(events(&s, "conductor_request.resolved").await.len(), 2);
 	let stored = stored(&s).await.unwrap();
@@ -817,10 +838,12 @@ async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
 		request.delivery(),
 		Some(DeliveryState::Delivered { .. })
 	));
-	assert!(prompts(&shared, "w")[1].contains(&format!(
-		"The Conductor declined your Topology Request {}:\nThe plan already covers the review.",
-		request.id()
-	)));
+	assert!(told(
+		&prompts(&shared, "w")[1],
+		"conductor_declined",
+		request.id(),
+		"The plan already covers the review."
+	));
 	assert!(
 		conductor_prompts(&shared).iter().any(|text| text.contains(
 			"The call does not say why the proposal is rejected, which its proposer reads."
@@ -1099,15 +1122,12 @@ async fn an_approval_wait_holds_the_request_until_the_approved_change_resolves_i
 		))
 	));
 	assert_eq!(s.card().await["topology"]["revision"], 1);
-	assert!(
-		card_messages(&s)
-			.await
-			.iter()
-			.any(|text| text.starts_with(&format!(
-				"The Conductor resolved your Topology Request {}",
-				open[0]
-			)))
-	);
+	assert!(card_messages(&s).await.iter().any(|text| told(
+		text,
+		"conductor_resolved_by_change",
+		&open[0],
+		""
+	)));
 }
 
 /// 6. A reply that cannot reach its Participant now is owed, not lost; an
@@ -1289,9 +1309,7 @@ async fn a_participant_wait_after_the_reply_does_not_wait(
 		.unwrap();
 	let note = late.expect_err("a delivered request is never waited on");
 	assert!(
-		note.contains(&format!(
-			"The Conductor answered your Conductor Question {id}:\nStart with page 2."
-		)),
+		told(&note, "conductor_answered", &id, "Start with page 2."),
 		"{note}"
 	);
 	drive(&s, "the Participant resumes", || async {
@@ -1342,13 +1360,12 @@ async fn a_request_after_the_conductor_waited_leaves_a_durable_wake(
 		entry(&owed.ledger, &id).conductor_wake(),
 		&ConductorWake::Pending
 	);
-	let notice = format!("Conductor Question {id} from a:");
-	assert!(
-		!inputs(&s, s.run)
-			.await
+	let id_text = id.to_string();
+	assert!(!inputs(&s, s.run).await.iter().any(|input| {
+		notices(&input.content)
 			.iter()
-			.any(|input| input.content.contains(&notice))
-	);
+			.any(|notice| notice.id == id_text)
+	}));
 	defer_inputs(&s, s.run, false).await;
 	testing::reconcile_pass(&s.runtime).await.unwrap();
 	let woken = stored(&s).await.unwrap();
@@ -1360,12 +1377,11 @@ async fn a_request_after_the_conductor_waited_leaves_a_durable_wake(
 		"{:?}",
 		woken.ledger
 	);
-	assert!(
-		inputs(&s, s.run)
-			.await
+	assert!(inputs(&s, s.run).await.iter().any(|input| {
+		notices(&input.content)
 			.iter()
-			.any(|input| input.content.contains(&notice))
-	);
+			.any(|notice| notice.id == id_text)
+	}));
 	drive(&s, "the Conductor wakes and answers", || async {
 		open_ids(&ledger(&s).await).is_empty()
 	})
@@ -2157,7 +2173,7 @@ async fn a_send_hold_stops_the_fourth_identical_question_until_lifted(
 	let mut lifted = false;
 	s.before_reply(move |body| {
 		let text = extract_messages(body).0;
-		let held = text.contains("send_held") && text.contains("Your Participant id is a.");
+		let held = text.contains("send_held") && unquoted(&text).contains(&seat_marker("a"));
 		if !held || std::mem::replace(&mut lifted, true) {
 			return None;
 		}
@@ -2447,21 +2463,20 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 		.find(|text| text.contains("this is attempt 2"))
 		.unwrap();
 	assert!(
-		successor.contains(&format!(
-			"The Migration answers what you asked the Conductor: {}",
-			moved.id()
-		)),
+		told(
+			&successor,
+			"conductor_request_answered_by_migration",
+			moved.id(),
+			""
+		),
 		"{successor}"
 	);
 	// What the old Run had asked arrives as that Run's own text (ADR 0221),
 	// so the successor's access is rechecked along it.
-	let asked = format!("What you asked the Conductor in {}:", moved.id());
-	assert!(
-		produced_by(&s, old)
-			.await
-			.iter()
-			.any(|text| text.starts_with(&asked))
-	);
+	let asked = moved.id().to_string();
+	assert!(produced_by(&s, old).await.iter().any(|text| {
+		text.starts_with("Aidash notice [asked_conductor_earlier]") && text.contains(&asked)
+	}));
 	// The Ask the reader had open before the move reaches its successor.
 	drive(&s, "the carried Ask is answered", || async {
 		prompts(&shared, "reader/page-2")
@@ -2941,10 +2956,12 @@ async fn an_open_graph_view_request_blocks_a_planless_completion(
 			TerminalClosure::PersonOrigin { .. }
 		))
 	));
-	assert!(card_messages(&s).await.iter().any(|text| text
-		== &format!(
-			"The Conductor declined your Topology Request {id}:\nOne worker already covers the request."
-		)));
+	assert!(card_messages(&s).await.iter().any(|text| told(
+		text,
+		"conductor_declined",
+		&id,
+		"One worker already covers the request."
+	)));
 	assert!(s.card().await["topology"].is_null());
 }
 
@@ -3006,7 +3023,10 @@ async fn a_legacy_item_request_reaches_the_conductor_from_its_own_run(
 		produced_by(&s, seat.expect("the reader's item Run"))
 			.await
 			.iter()
-			.any(|text| text.starts_with("Topology Request from reader in Work Queue"))
+			.any(
+				|text| text.starts_with("Aidash notice [topology_requested]")
+					&& text.contains(r#""from":"reader""#)
+			)
 	);
 }
 
@@ -3125,13 +3145,14 @@ async fn a_return_that_leaves_held_work_goes_on_at_once(
 		],
 		"entry_points":["a","c"],"exit_points":["a","c"],"why_entry_exit":why
 	});
-	/// The request ID in the header above `ask`.
+	/// The request ID in the notice above `ask`.
 	fn request_of(text: &str, ask: &str) -> String {
+		let text = unquoted(text);
 		let at = text.find(ask).expect("the helper holds the Ask");
-		let (_, header) = text[..at]
-			.rsplit_once("[request_id: ")
-			.expect("a keyed Ask has a header");
-		header.split(']').next().unwrap().to_owned()
+		let (_, named) = text[..at]
+			.rsplit_once(r#""request_id":""#)
+			.expect("a keyed Ask has a notice");
+		named.split('"').next().unwrap().to_owned()
 	}
 	let answer = |ask: &'static str, content: &'static str| -> Turn {
 		Box::new(move |text: &str| {

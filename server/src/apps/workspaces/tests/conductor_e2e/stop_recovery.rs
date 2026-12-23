@@ -4,6 +4,7 @@
 //! Most scenarios hand work to one parked member (a `research` Participant
 //! waiting on a person's question), so the Conductor sleeps in a team wait and
 //! nothing else moves until the test acts.
+use super::conductor_requests::quoted_fields;
 use super::*;
 use aidash_domain::{RunState, WaitingState, context::ContextEvent};
 use aidash_server::authorization::services::execution::StepAuthority;
@@ -1484,8 +1485,12 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		.context
 		.events()
 		.filter(|event| {
-			matches!(event,
-		ContextEvent::GoalFeedback{instruction} if instruction.contains("You still hold work."))
+			matches!(
+				event,
+				ContextEvent::GoalFeedback {
+					notice: aidash_domain::agent_result::GoalNotice::HoldingWork { .. }
+				}
+			)
 		})
 		.count();
 	assert_eq!(notices, 2);
@@ -1504,7 +1509,16 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 			.unwrap()
 			.into_iter()
 			.filter(|input| input.idempotency_key.starts_with(&prefix))
-			.map(|input| serde_json::from_str::<Value>(&input.content).unwrap())
+			.map(|input| {
+				assert!(
+					input
+						.content
+						.contains("Ended without work_return; the host returned its last message."),
+					"{}",
+					input.content
+				);
+				quoted_fields(&input.content, "host_returned").unwrap()
+			})
 			.collect::<Vec<_>>()
 	};
 	if corrected {
@@ -1557,8 +1571,7 @@ async fn orphaned_work_and_host_return_wake_the_conductor(
 		host_returns().await,
 		[json!({
 			"returned_by":"host",
-			"completion_message_id":completion,
-			"notice":"Ended without work_return; the host returned its last message."
+			"completion_message_id":completion
 		})]
 	);
 	scenario.responses.lock().unwrap().push_front(call(

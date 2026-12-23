@@ -4,12 +4,17 @@ use super::{
 };
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::NoticeText;
 use aidash_domain::{
 	NewTask, Thread,
 	nodes::DeploymentId,
 	run_input::TEAM_NOTICE_PREFIX,
 	run_state::{ReadyState, RunState, encode},
 };
+
+fn ready() -> [NoticeText; 1] {
+	[NoticeText::Words("ready".into())]
+}
 use reinhardt::db::orm::Model;
 use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde_json::json;
@@ -106,14 +111,14 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	for earlier in [false, true] {
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		if earlier {
-			notify_run_caused(&store, &mut tx, first, "ready", key(first), None)
+			notify_run_caused(&store, &mut tx, first, &ready(), key(first), None)
 				.await
 				.unwrap();
 		}
 		tx.savepoint("delivery").await.unwrap();
 		let error = timeout(
 			Duration::from_secs(5),
-			notify_run_caused(&store, &mut tx, busy, "ready", key(busy), None),
+			notify_run_caused(&store, &mut tx, busy, &ready(), key(busy), None),
 		)
 		.await
 		.expect("queue waited for a busy Run")
@@ -145,7 +150,7 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	for _ in 0..2 {
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		for id in [first, busy] {
-			notify_run_caused(&store, &mut tx, id, "ready", key(id), None)
+			notify_run_caused(&store, &mut tx, id, &ready(), key(id), None)
 				.await
 				.unwrap();
 		}
@@ -283,7 +288,9 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 			&store,
 			&mut tx,
 			to,
-			"Topology Request: a wider review.",
+			&[NoticeText::Words(
+				"Topology Request: a wider review.".into(),
+			)],
 			format!("{TEAM_NOTICE_PREFIX}wq-topo-req:{to}"),
 			participant,
 			None,
@@ -294,7 +301,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 	let carried = |id: &str, producer, text: &str| CarriedText {
 		id: id.into(),
 		producer: Some(producer),
-		text: text.into(),
+		text: NoticeText::Words(text.into()),
 	};
 	let texts = [
 		carried("asked:1", participant, "Which format?"),

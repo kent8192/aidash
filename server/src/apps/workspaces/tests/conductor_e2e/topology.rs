@@ -2,6 +2,7 @@
 //! 0192, 0194). Every test drives the real worker, the scripted provider and
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
+use super::conductor_requests::{delivery_refs, seat_marker, told, unquoted};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -225,15 +226,17 @@ async fn graph_edit(
 	.await
 }
 
-fn participant_id(text: &str) -> Option<&str> {
+fn participant_id(text: &str) -> Option<String> {
 	// A request may quote other Participants' ids; its own comes first.
-	["Your Participant id is ", "Participant ID: "]
+	let text = unquoted(text);
+	[r#"{"participant_id":""#, "Participant ID: "]
 		.into_iter()
 		.filter_map(|marker| text.split_once(marker))
 		.min_by_key(|(before, _)| before.len())
 		.and_then(|(_, tail)| {
 			tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
 				.next()
+				.map(str::to_owned)
 		})
 }
 
@@ -1274,9 +1277,10 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 			.await
 			.unwrap();
 	tx.commit().await.unwrap();
-	let notice = format!("The Conductor declined your Topology Request {request}:\n{reason}");
 	assert!(
-		messages.contains(&notice),
+		messages
+			.iter()
+			.any(|text| told(text, "conductor_declined", &request, reason)),
 		"the person reads the reason in the Thread: {messages:?}"
 	);
 	let card = scenario.card().await;
@@ -1380,7 +1384,7 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 /// Every Run input delivered to the Runs of Participant `id`.
 pub(super) async fn member_inputs(scenario: &Scenario, id: &str) -> Vec<String> {
 	let store = &scenario.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	let mut inputs = Vec::new();
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		if run.id == scenario.run {
@@ -1757,13 +1761,14 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			.any(|text| text.contains("Check the totals.")),
 		"the addressee received the work"
 	);
-	let note = "Board note from b: Check the totals.";
+	let note = r#""from":"b""#;
 	for id in hear {
 		assert!(
-			member_inputs(&scenario, id)
-				.await
-				.iter()
-				.any(|text| text.contains(note)),
+			member_inputs(&scenario, id).await.iter().any(|text| {
+				text.contains("Aidash notice [board_note]")
+					&& text.contains(note)
+					&& text.contains("Check the totals.")
+			}),
 			"{id} should hear the post"
 		);
 	}
@@ -1772,7 +1777,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 			!member_inputs(&scenario, id)
 				.await
 				.iter()
-				.any(|text| text.contains("Board note from")),
+				.any(|text| text.contains("Aidash notice [board_note]")),
 			"{id} should not hear the post"
 		);
 	}
@@ -1781,7 +1786,7 @@ async fn a_boards_wake_mode_decides_who_hears_a_post(
 		!member_inputs(&scenario, "c")
 			.await
 			.iter()
-			.any(|text| text.contains("Board note from b:")),
+			.any(|text| text.contains("Aidash notice [board_note]")),
 	);
 }
 
@@ -2729,7 +2734,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 		if run_message_catch_up(request) {
 			return Some(say("The long report was read."));
 		}
-		let next = (participant_id(&request["messages"].to_string()) == Some("a"))
+		let next = (participant_id(&request["messages"].to_string()).as_deref() == Some("a"))
 			.then(|| from_a.pop_front())
 			.flatten();
 		Some(next.unwrap_or_else(|| ask_user("Standing by.")))
@@ -2747,7 +2752,7 @@ async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
 	let read_back = || {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let text = request["messages"].to_string();
-			participant_id(&text) == Some("b") && text.contains(HEAD) && {
+			participant_id(&text).as_deref() == Some("b") && text.contains(HEAD) && {
 				let context = common::captured_context(request);
 				assert!(
 					context["history"]
@@ -2933,7 +2938,7 @@ async fn an_unbounded_back_pass_reports_the_ceiling_and_takes_the_break_path(
 		linker(card).is_some()
 			&& scenario.requests.lock().unwrap().iter().any(|request| {
 				let messages = request["messages"].to_string();
-				messages.contains("Your Participant id is c.")
+				unquoted(&messages).contains(&seat_marker("c"))
 					&& messages.contains("Forward after the limit.")
 			})
 	})
@@ -3174,16 +3179,12 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	let delivery = inputs
 		.iter()
 		.find(|text| text.contains("The draft was checked."))
-		.and_then(|text| {
-			text.lines()
-				.find_map(|line| line.strip_prefix("delivery_ref: "))
-		})
+		.and_then(|text| delivery_refs(text).first().map(ToString::to_string))
 		.expect("collector receives the checked draft and its delivery reference");
-	Uuid::parse_str(delivery).unwrap();
 	let requests = scenario.requests.lock().unwrap();
 	for (seat, text) in [
 		("Participant ID: finish", "Check the final draft."),
-		("Your Participant id is collect.", delivery),
+		(seat_marker("collect").as_str(), delivery.as_str()),
 	] {
 		assert!(
 			requests.iter().any(|request| {
@@ -3243,13 +3244,15 @@ async fn adding_a_pass_without_writer_rights_cannot_publish_to_the_read_only_lin
 		if !request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		let text = request["messages"].to_string();
-		let id = text.split("Topology Request ").find_map(|tail| {
-			tail.split_once(" from a: Send a copy")?
-				.0
-				.parse::<Uuid>()
-				.ok()
-		})?;
+		let text = unquoted(&request["messages"].to_string());
+		let id = text
+			.split("Aidash notice [topology_requested]")
+			.skip(1)
+			.filter(|notice| notice.contains("Send a copy"))
+			.find_map(|notice| {
+				let (_, message) = notice.split_once(r#""message":""#)?;
+				message.get(..36)?.parse::<Uuid>().ok()
+			})?;
 		Some(call(
 			"topology_apply",
 			json!({"document":change.take()?,"revision":1,"request":id}),
@@ -3339,7 +3342,7 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("b") => Some(say(if messages.contains("Item ID: one") {
 				"First checked."
 			} else {
@@ -3478,7 +3481,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is lead.") && messages.contains(answer)
+			unquoted(&messages).contains(&seat_marker("lead")) && messages.contains(answer)
 		})
 	})
 	.await;
@@ -3500,9 +3503,12 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	let (header, body) = ask.split_once('\n').unwrap();
 	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
 	assert_eq!(body, "Check the amount.");
+	let ask_id = header
+		.trim_start_matches("[request_id: ")
+		.trim_end_matches(']');
 	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
-		let messages = request["messages"].to_string();
-		messages.contains(header) && messages.contains(&format!("Your Participant id is {sender}."))
+		let messages = unquoted(&request["messages"].to_string());
+		messages.contains(ask_id) && messages.contains(&seat_marker(&sender))
 	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
@@ -4132,7 +4138,7 @@ async fn open_reviews(
 		}) {
 			return Some(reply);
 		}
-		let next = match participant_id(&messages) {
+		let next = match participant_id(&messages).as_deref() {
 			Some("collect") => collect.pop_front(),
 			Some(lead) if lead.starts_with("lead-") => {
 				drafts.get_mut(lead).and_then(VecDeque::pop_front)
@@ -4382,7 +4388,7 @@ async fn an_initial_review_failure_settles_once_it_is_final(
 /// The Run of the team seat `id`, once it has one.
 async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	let store = &scenario.runtime.store;
-	let marker = format!("Your Participant id is {id}.");
+	let marker = seat_marker(id);
 	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
 		if run.id == scenario.run {
 			continue;
@@ -4664,7 +4670,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 		}) {
 			return Some(reply);
 		}
-		let next = match participant_id(&messages) {
+		let next = match participant_id(&messages).as_deref() {
 			Some(lead) if lead.starts_with("lead-") => {
 				drafts.get_mut(lead).and_then(VecDeque::pop_front)
 			}
@@ -4916,7 +4922,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		match participant_id(&messages) {
+		match participant_id(&messages).as_deref() {
 			Some("draft") => drafts.pop_front(),
 			Some("collect") => Some(call("work_return", json!({"content":"Collected."}))),
 			_ => children.pop_front(),
@@ -4925,7 +4931,8 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			participant_id(&messages) == Some("collect") && messages.contains("Final checks done.")
+			participant_id(&messages).as_deref() == Some("collect")
+				&& messages.contains("Final checks done.")
 		})
 	})
 	.await;
@@ -4938,7 +4945,7 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 	);
 	let saw = |seat: &str, body: &str| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
-			let messages = request["messages"].to_string();
+			let messages = unquoted(&request["messages"].to_string());
 			messages.contains(seat) && messages.contains(body)
 		})
 	};
@@ -4946,15 +4953,9 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		"Participant ID: review",
 		"This participant closes a loop."
 	));
-	assert!(saw(
-		"Participant ID: review",
-		"Before completing this queue item"
-	));
+	assert!(saw("Participant ID: review", "no pass has chosen it"));
 	assert!(saw("Participant ID: finish", "Finish the review."));
-	assert_eq!(
-		saw("Your Participant id is draft.", "Revise the draft."),
-		again
-	);
+	assert_eq!(saw(&seat_marker("draft"), "Revise the draft."), again);
 	assert_eq!(saw("Participant ID: review", "rounds are used up"), again);
 	let link = card["thread_ids"]["draft-review"].as_str().unwrap();
 	let (status, history) = common::get(
