@@ -199,17 +199,21 @@ impl World {
 			.into_iter()
 			.find(|binding| binding.entry_id == id && binding.entry_version == version)
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&node.node,
-				&entity(id, version),
-				current.revision,
-				enabled,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&node.node,
+					&entity(id, version),
+					current.revision,
+					enabled,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	async fn add_policies(&self, subject: Option<&str>, policies: Vec<Value>) {
@@ -449,7 +453,7 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	};
 	assert!(harness.worker_once().await.unwrap());
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.error);
+	assert_eq!(paused.control.as_str(), "PAUSED", "{:?}", paused.causes);
 	let blocked = || async {
 		f.store
 			.events(&TEST_FIXTURE, 0, None, 1000)

@@ -13,10 +13,13 @@ struct Sessions {
 
 #[async_trait]
 impl JournalSessions for Sessions {
+	async fn create(&mut self, _: &mut crate::OutsideTx, _: Uuid, _: &str) -> Result<Uuid> {
+		Ok(Uuid::new_v4())
+	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		Ok(self.rows.get(&run).cloned())
 	}
-	async fn stop(&mut self, session: Uuid) -> Result<bool> {
+	async fn stop(&mut self, _outside: &mut crate::OutsideTx, session: Uuid) -> Result<bool> {
 		self.stopped.push(session);
 		Ok(self.confirm)
 	}
@@ -40,6 +43,14 @@ fn authority(run: Uuid, generation: &str) -> Authority {
 	}
 }
 
+async fn run_open(scope: &mut dyn JournalSessions, authority: &Authority) -> Result<OpenSession> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| open_session(outside, scope, authority).await,
+	))
+	.await
+}
+
 #[tokio::test]
 async fn narrowing_a_range_does_not_reuse_the_wider_heap() {
 	let run = Uuid::new_v4();
@@ -59,7 +70,7 @@ async fn narrowing_a_range_does_not_reuse_the_wider_heap() {
 	let mut narrowed = old;
 	narrowed.range = Some((4, 7));
 	assert!(matches!(
-		open_session(&mut scope, &narrowed).await.unwrap(),
+		run_open(&mut scope, &narrowed).await.unwrap(),
 		OpenSession::Reset { .. }
 	));
 	assert_eq!(scope.stopped, vec![old_id]);
@@ -82,17 +93,17 @@ async fn withdrawal_stops_the_old_heap_before_the_next_cell_can_use_a_fresh_one(
 		confirm: false,
 	};
 	let now = authority(run, "after");
-	assert!(open_session(&mut scope, &now).await.is_err());
+	assert!(run_open(&mut scope, &now).await.is_err());
 	assert_eq!(scope.rows[&run].id, old_id);
 	scope.confirm = true;
-	let OpenSession::Reset { session_id } = open_session(&mut scope, &now).await.unwrap() else {
+	let OpenSession::Reset { session_id } = run_open(&mut scope, &now).await.unwrap() else {
 		panic!("expected reset")
 	};
 	assert_ne!(session_id, old_id);
 	assert_eq!(scope.stopped, vec![old_id, old_id]);
 	let OpenSession::Ready {
 		session_id: resumed,
-	} = open_session(&mut scope, &now).await.unwrap()
+	} = run_open(&mut scope, &now).await.unwrap()
 	else {
 		panic!("expected fresh session")
 	};
@@ -108,11 +119,10 @@ async fn another_run_does_not_reuse_the_first_runs_heap() {
 	};
 	let one = authority(Uuid::new_v4(), "same");
 	let two = authority(Uuid::new_v4(), "same");
-	let OpenSession::Ready { session_id: first } = open_session(&mut scope, &one).await.unwrap()
-	else {
+	let OpenSession::Ready { session_id: first } = run_open(&mut scope, &one).await.unwrap() else {
 		panic!()
 	};
-	let OpenSession::Ready { session_id: second } = open_session(&mut scope, &two).await.unwrap()
+	let OpenSession::Ready { session_id: second } = run_open(&mut scope, &two).await.unwrap()
 	else {
 		panic!()
 	};

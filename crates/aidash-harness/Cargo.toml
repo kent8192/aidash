@@ -25,6 +25,9 @@ metrics.workspace = true
 whatlang = "0.18"
 
 [dev-dependencies]
-aidash-domain = { workspace = true, features = ["token-encodings"] }
+aidash-domain.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+] }

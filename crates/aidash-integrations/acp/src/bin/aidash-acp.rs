@@ -16,16 +16,69 @@ use aidash_acp::{
 	stdio_permissions::StdioPermissions,
 };
 
+#[path = "helpers/files.rs"]
+mod files;
+#[path = "helpers/sign_in.rs"]
+mod sign_in;
+
 const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-	let [adapters, profile, work]: [PathBuf; 3] = env::args_os()
-		.skip(1)
+	use aidash_runner_protocol::version::{AcpManifest, AcpProtocolVersion, SemVer};
+	let args: Vec<_> = env::args_os().skip(1).collect();
+	if args.len() != 3 {
+		match args.first().and_then(|arg| arg.to_str()) {
+			Some("--version") if args.len() == 1 => {
+				println!("aidash-acp {}", env!("CARGO_PKG_VERSION"));
+				return Ok(());
+			}
+			Some("--capabilities") if args.len() == 1 => {
+				let manifest = AcpManifest {
+					protocol_version: AcpProtocolVersion(SemVer {
+						major: 1,
+						minor: 0,
+						patch: 0,
+					}),
+					capabilities: ["account_sign_in", "job_files", "acp_process"]
+						.map(String::from)
+						.into(),
+				};
+				println!("{}", serde_json::to_string(&manifest)?);
+				return Ok(());
+			}
+			Some("files") => {
+				if files::run(&args[1..]).is_err() {
+					eprintln!("External Agent file transfer failed");
+					std::process::exit(1);
+				}
+				return Ok(());
+			}
+			Some("account-sign-in") => {
+				if let Err(code) = sign_in::run(&args[1..]).await {
+					std::process::exit(code);
+				}
+				return Ok(());
+			}
+			_ => {}
+		}
+	}
+	let [adapters, profile, work]: [PathBuf; 3] = args
+		.into_iter()
 		.map(PathBuf::from)
 		.collect::<Vec<_>>()
 		.try_into()
 		.map_err(|_| "expected adapter, profile and workspace directory arguments")?;
+	let session_dir = env::var_os("AIDASH_ACP_SESSION_DIR")
+		.map(|value| {
+			let path = PathBuf::from(value);
+			if path.is_absolute() {
+				Ok(path)
+			} else {
+				Err("invalid ACP session directory")
+			}
+		})
+		.transpose()?;
 	let authentication_challenge_file = env::var_os("AIDASH_ACP_AUTH_CHALLENGE_FILE")
 		.map(|value| {
 			let path = PathBuf::from(value);
@@ -50,6 +103,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		adapters: &adapters,
 		profile: &profile,
 		work: &work,
+		session: session_dir.as_deref(),
 		authentication_challenge_file: authentication_challenge_file.as_deref(),
 		proxy,
 	};

@@ -221,12 +221,31 @@ async fn state_latency_with_665_threads_and_670_runs(
 				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 			}));
 		let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-		sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1 WHERE id = $2")
-			.bind(pending)
-			.bind(run)
-			.execute(db)
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		{
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(*run)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("phase"), "WAITING")
+						.value(Alias::new("pending"), pending)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(*run)));
+				},
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
 	}
 	// Messages on the newest Tasks.
 	let tasks: Vec<(Uuid, Uuid)> = sqlx::query_as(

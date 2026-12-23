@@ -16,6 +16,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) struct Repository {
@@ -29,8 +30,10 @@ impl ManagementRepository for Repository {
 		identity: &ExecutionPrincipal,
 		manifest: &Manifest,
 	) -> Result<Status> {
-		let repository = crate::bootstrap::transaction_authority_repository(&self.runtime);
-		control::submit(&repository, identity, manifest).await
+		let repository = Arc::new(crate::bootstrap::transaction_authority_repository(
+			&self.runtime,
+		));
+		control::submit(repository, identity, manifest).await
 	}
 	async fn candidates(
 		&self,
@@ -60,7 +63,9 @@ impl ManagementRepository for Repository {
 		action: &str,
 	) -> Result<()> {
 		control::manage(
-			&crate::bootstrap::transaction_authority_repository(&self.runtime),
+			Arc::new(crate::bootstrap::transaction_authority_repository(
+				&self.runtime,
+			)),
 			identity,
 			state,
 			action,

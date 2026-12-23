@@ -1,0 +1,125 @@
+{
+  "identities": [
+    {
+      "request": {
+        "code": "日本語🚀\n",
+        "timeout_seconds": 5,
+        "extra": [
+          1.25,
+          -2,
+          1.0
+        ]
+      },
+      "wire": "{\"code\":\"\\u65e5\\u672c\\u8a9e\\ud83d\\ude80\\n\",\"extra\":[1.25,-2,1.0],\"timeout_seconds\":5}",
+      "sha256": "a3b0be5cb804a48be19195cb189de167120271b1c263381c86288efbeb036fae"
+    },
+    {
+      "request": {
+        "code": "日本語🚀\n",
+        "timeout_seconds": 5,
+        "extra": [
+          1.25,
+          -2,
+          1.0
+        ],
+        "proxy_credential": "one"
+      },
+      "wire": "{\"code\":\"\\u65e5\\u672c\\u8a9e\\ud83d\\ude80\\n\",\"extra\":[1.25,-2,1.0],\"timeout_seconds\":5}",
+      "sha256": "a3b0be5cb804a48be19195cb189de167120271b1c263381c86288efbeb036fae"
+    },
+    {
+      "request": {
+        "code": "日本語🚀\n",
+        "timeout_seconds": 5,
+        "extra": [
+          1.25,
+          -2,
+          1.0
+        ],
+        "proxy_credential": "two"
+      },
+      "wire": "{\"code\":\"\\u65e5\\u672c\\u8a9e\\ud83d\\ude80\\n\",\"extra\":[1.25,-2,1.0],\"timeout_seconds\":5}",
+      "sha256": "a3b0be5cb804a48be19195cb189de167120271b1c263381c86288efbeb036fae"
+    },
+    {
+      "request": {
+        "code": "日本語🚀\n",
+        "timeout_seconds": 5,
+        "extra": [
+          1.25,
+          -2,
+          1.0
+        ],
+        "cwd": null
+      },
+      "wire": "{\"code\":\"\\u65e5\\u672c\\u8a9e\\ud83d\\ude80\\n\",\"cwd\":null,\"extra\":[1.25,-2,1.0],\"timeout_seconds\":5}",
+      "sha256": "ff9db63d35421e51ef5128b6b462d9d52157df336f9433aeef7017126ed98ff7"
+    }
+  ],
+  "proofs": [
+    {
+      "result": {
+        "status": "completed",
+        "exit_code": 7,
+        "protocol_version": "2.0.0",
+        "added_minor_field": {
+          "ignored": true
+        },
+        "message": "終了🚀"
+      },
+      "wire": "{\"added_minor_field\":{\"ignored\":true},\"exit_code\":7,\"message\":\"\\u7d42\\u4e86\\ud83d\\ude80\",\"protocol_version\":\"2.0.0\",\"status\":\"completed\"}",
+      "key": "public-fixture-key",
+      "auth": "6c49bc40664cff97ffb26d18ec31651d416be01b19a3981629edc431e334b5dd"
+    },
+    {
+      "result": {
+        "status": "completed",
+        "exit_code": 7,
+        "protocol_version": "2.9.0",
+        "added_minor_field": {
+          "ignored": true
+        },
+        "message": "終了🚀"
+      },
+      "wire": "{\"added_minor_field\":{\"ignored\":true},\"exit_code\":7,\"message\":\"\\u7d42\\u4e86\\ud83d\\ude80\",\"protocol_version\":\"2.9.0\",\"status\":\"completed\"}",
+      "key": "public-fixture-key",
+      "auth": "ec919e11abc8abf64f27167b3bcbd65f25d6ccc30ec629c4a45c4a9755bf3ba8"
+    }
+  ],
+  "allocation": {
+    "receipt": {
+      "protocol": "aidash-allocation/1",
+      "allocation_id": "00000000-0000-0000-0000-00000000000f",
+      "runner_instance": "00000000-0000-0000-0000-000000000010",
+      "tenant": "東京🚀",
+      "area_id": "00000000-0000-0000-0000-000000000011",
+      "epoch": 1,
+      "operation_id": "00000000-0000-0000-0000-000000000003",
+      "started_at": "2026-01-01T00:00:00Z",
+      "ended_at": "2026-01-01T00:00:05Z",
+      "evidence": {
+        "pod_uid": "00000000-0000-0000-0000-00000000000f",
+        "start_time": "2026-01-01T00:00:00Z",
+        "containers": [
+          {
+            "name": "execution",
+            "finished_at": "2026-01-01T00:00:05Z"
+          }
+        ]
+      }
+    },
+    "wire": "{\"allocation_id\":\"00000000-0000-0000-0000-00000000000f\",\"area_id\":\"00000000-0000-0000-0000-000000000011\",\"ended_at\":\"2026-01-01T00:00:05Z\",\"epoch\":1,\"evidence\":{\"containers\":[{\"finished_at\":\"2026-01-01T00:00:05Z\",\"name\":\"execution\"}],\"pod_uid\":\"00000000-0000-0000-0000-00000000000f\",\"start_time\":\"2026-01-01T00:00:00Z\"},\"operation_id\":\"00000000-0000-0000-0000-000000000003\",\"protocol\":\"aidash-allocation/1\",\"runner_instance\":\"00000000-0000-0000-0000-000000000010\",\"started_at\":\"2026-01-01T00:00:00Z\",\"tenant\":\"東京🚀\"}",
+    "sha256": "780775d23b9b78286a4a26d1992616df7a113f64590a066af0d18b8bb3b30684"
+  },
+  "journal": {
+    "record": {
+      "operation_id": "00000000-0000-0000-0000-000000000003",
+      "status": "interrupted",
+      "outcome": "unknown",
+      "request_digest": "a3b0be5cb804a48be19195cb189de167120271b1c263381c86288efbeb036fae",
+      "message": "中断🚀",
+      "exit_code": null
+    },
+    "wire": "{\"exit_code\":null,\"message\":\"\\u4e2d\\u65ad\\ud83d\\ude80\",\"operation_id\":\"00000000-0000-0000-0000-000000000003\",\"outcome\":\"unknown\",\"request_digest\":\"a3b0be5cb804a48be19195cb189de167120271b1c263381c86288efbeb036fae\",\"status\":\"interrupted\"}"
+  }
+}

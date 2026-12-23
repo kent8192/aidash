@@ -122,10 +122,7 @@ task's `fixture_agent` behavior using only that content. When compaction drops
 a correction, the probe cannot see it and answers with the stale value, which
 the oracle then catches. Its token counts (one token per byte), synthetic
 prices and simulated prefix cache are deterministic; they test accounting,
-request shape and Usage Records, not provider prices. Reporting at least one
-token per byte keeps a calibrated Request Estimate (ADR 0017, capped at the
-byte estimate) equal to the conservative one, so compaction decisions do not
-drift as Usage Records accumulate. Memory embeddings are 8-dimension hash
+request shape and Usage Records, not provider prices. Provider-reported input anchors the next soft compaction check. Memory embeddings are 8-dimension hash
 vectors with no semantic similarity. The deterministic tier skips the dedicated
 recovery diagnostics; it does not establish live recovery quality. The provider rejects
 a request larger than the model's declared window with an OpenRouter-style
@@ -393,6 +390,9 @@ reports `explicit-projection` and `prompt-cache` as unavailable there, and
 refuses to select them; explicit caching is measured by live runs on
 OpenRouter models.
 
+The runner registers an arm with `prompt_cache: explicit` by omitting the
+field, which means the same; new Agents may only write `off` (ADR 0115).
+
 The corpus retains retired projection arms for replaying historical results.
 Live Runs require Native (ADR 0144).
 
@@ -555,9 +555,8 @@ verifier results, and for fixture traces the whole answer.
 
 Usage follows ADR 0018: each token field is reported as `known` plus an
 `unknown` count, never with unknown values as zero; a Run with any unknown
-attempt has no total. Actual (`input_tokens`) and estimated
-(`estimated_tokens`, the pinned Request Estimate) are separate, cache reads and
-writes are breakdowns of input, and cost is split into known nanocredits and
+attempt has no total. New attempts leave legacy `estimated_tokens` null.
+Cache reads and writes are breakdowns of input. Cost is split into known nanocredits and
 uncertain attempts.
 
 `aggregates[]` gives, per task, comparison and arm, the attempted count, every

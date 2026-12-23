@@ -30,12 +30,25 @@ pub(crate) async fn completion_ready(store: &Store, job: &Request) -> Result<boo
 	else {
 		return Ok(true);
 	};
-	let Some(bank) = schedule_run(store, run.id).await? else {
+	let store_for_work = store.clone();
+	let run_id = run.id;
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			let Some(bank) = schedule_run(outside, &store_for_work, run_id).await? else {
+				return Ok::<_, crate::Error>(None);
+			};
+			// A persisted claim arbitrates with the independent janitor. Provider I/O
+			// holds neither the retirement transaction nor the generation request lock.
+			process(outside, &store_for_work, run_id).await?;
+			Ok(Some(bank))
+		})
+	})
+	.await
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	let Some(bank) = output.value? else {
 		return Ok(true);
 	};
-	// A persisted claim arbitrates with the independent janitor. Provider I/O
-	// holds neither the retirement transaction nor the generation request lock.
-	process(store, run.id).await?;
 	let state: String = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("state"))

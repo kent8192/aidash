@@ -27,15 +27,24 @@ pub(crate) async fn verify(f: Federation, admitted: Admitted, input: Input) -> R
 		&input.reference,
 		&admitted.receiver.to_string(),
 	)?;
-	let mut access = super::access(&f, &admitted).await?;
-	access.set_node(admitted.receiver.node.clone());
-	let result = aidash_application::federation::dependencies::verify_peer(
-		&mut crate::bootstrap::dependency_scope(&mut access),
-		&input.reference,
-	)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async move |outside| {
+			let admitted_for_work = admitted.clone();
+			super::with_access(outside, &f, &admitted, false, move |access, _within| {
+				Box::pin(async move {
+					access.set_node(admitted_for_work.receiver.node.clone());
+					aidash_application::federation::dependencies::verify_peer(
+						&mut crate::bootstrap::dependency_scope(access),
+						&input.reference,
+					)
+					.await
+					.map_err(Into::into)
+				})
+			})
+			.await
+		},
+	))
 	.await
-	.map_err(Into::into);
-	access.finish(result).await
 }
 
 impl Access {

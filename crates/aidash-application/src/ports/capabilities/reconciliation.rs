@@ -1,5 +1,5 @@
 //! Each reconciliation scope owns one native authority transaction until finish.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -7,11 +7,14 @@ use aidash_domain::{
 		operations::{
 			MountedFile,
 			reconciliation::{Area, Limits, Snapshot},
+			runner::HealthProfile,
 		},
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 /// A request of an External Agent harness for permission, as its Runner reports it.
 #[derive(Debug, Clone)]
@@ -36,20 +39,141 @@ pub enum PermissionVerdict {
 	Pending,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalAgentGatewayTarget {
+	pub tenant: String,
+	pub subject: String,
+	pub owner: aidash_domain::external_agent::SecretOwnerScope,
+	pub timeout_seconds: u64,
+}
+
 pub struct Loaded {
 	pub run: RunMetadata,
 	pub area: Area,
 	pub operation: Snapshot,
 }
+/// Work that borrows one [`OperationReconciliationScope`] and leaves the transaction with its scope.
+pub type OperationReconciliationScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn OperationReconciliationScope,
+			Within<'s, 'o>,
+		) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
-	async fn begin(
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		snapshot: &'o Snapshot,
+		work: OperationReconciliationScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+	async fn withdraw(&self, outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()>;
+	fn health_profile(&self) -> Result<HealthProfile>;
+	async fn read_external_material(
 		&self,
-		snapshot: &Snapshot,
-	) -> Result<Box<dyn OperationReconciliationScope + '_>>;
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()>;
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_source: &crate::external_agent::ResolvedMaterial,
+		_offset: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn retain_external_artifacts(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_snapshot: &Snapshot,
+		_runner: &dyn super::runner::RunnerTransport,
+		_job: Uuid,
+		_files: &[crate::external_agent::TransferFile],
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Pre-validate the Claude API key Tenant Secret outside any database
+	/// transaction (ADR 0234).
+	async fn check_external_agent_claude_gateway(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: Uuid,
+		_tenant: &str,
+		_subject: &str,
+		_owner: aidash_domain::external_agent::SecretOwnerScope,
+	) -> Result<()> {
+		Err(crate::Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		))
+	}
 }
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn OperationReconciliationRepository,
+	outside: &'o mut OutsideTx,
+	snapshot: &'o Snapshot,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn OperationReconciliationScope,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			snapshot,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("reconciliation scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("reconciliation scope slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
+}
+/// Whether an Operation drives the account's sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInStart {
+	Own,
+	/// Another job is signing in to the same account.
+	Busy,
+	/// The credentials are newer than the ones that were refused.
+	Renewed,
+}
+
+/// What an Operation that waits for another job's sign-in finds out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInWait {
+	Waiting,
+	/// The other job stopped, and this Operation drives the sign-in now.
+	Own,
+	/// The account signed in.
+	Renewed,
+	/// A person declined the sign-in for everyone who waits.
+	Declined,
+}
+
+/// How a sign-in job ended. Only `Declined` is a person's refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInEnd {
+	SignedIn,
+	Declined,
+	/// Nobody completed it in time, or the job failed.
+	Expired,
+	/// The Operation that drove it was cancelled. Someone else must take over.
+	Abandoned,
+}
+
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
@@ -57,28 +181,23 @@ pub trait OperationReconciliationScope: Send {
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
+	/// Authorization basis of the Run currently loaded in this reconciliation scope (ADR 0252).
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		Ok(aidash_domain::external_agent::ExternalAgentAuthorizationBasis::ToolDelegation)
+	}
+	/// Verify active `agent.execute` Catalog Approval and pinned installation for
+	/// a direct External Agent seat without requiring `permits(TOOL)` (ADR 0252).
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
-	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value>;
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
 	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
-	async fn read_external_material(
-		&mut self,
-		_source: &crate::external_agent::ResolvedMaterial,
-		_offset: u64,
-	) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
-	}
-	async fn retain_external_artifacts(
-		&mut self,
-		_job: Uuid,
-		_files: &[crate::external_agent::TransferFile],
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
 	async fn record_external_agent_history(
 		&mut self,
 		_run: Uuid,
@@ -95,18 +214,64 @@ pub trait OperationReconciliationScope: Send {
 	) -> Result<Uuid> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
-		Err(crate::Error::Forbidden)
-	}
+	/// Claim the account's one sign-in for `job`. A sign-in that another job
+	/// already drives serves this Operation too, so only its owner asks a person.
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInStart>;
+	/// Subscribe the Run of a direct seat to the sign-in that another job drives,
+	/// under the refused `operation`.
+	async fn external_agent_join_sign_in(
+		&mut self,
+		operation: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<()>;
+	/// Wait for the sign-in that another job drives. The first call subscribes
+	/// `operation`; later ones tell how that subscription was settled.
+	async fn external_agent_await_sign_in(
+		&mut self,
+		operation: Uuid,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInWait>;
+	/// `operation` was cancelled while it waited.
+	async fn external_agent_leave_sign_in(&mut self, operation: Uuid) -> Result<()>;
+	/// Record how the sign-in `job` ended, and settle everyone who waits for it.
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		job: Uuid,
+		request: Option<Uuid>,
+		harness: aidash_domain::external_agent::Harness,
+		end: SignInEnd,
+	) -> Result<()>;
+	/// The Run's person's current credential generation for `harness`.
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64>;
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)
 	}
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth
 	}
-	async fn external_agent_claude_gateway(
+	/// The Gateway target for a Claude Code job, and whose API key it uses. An
+	/// Operation that was already sent keeps the owner in `pinned`.
+	async fn external_agent_claude_gateway_target(
+		&mut self,
+		_pinned: Option<aidash_domain::external_agent::SecretOwnerScope>,
+	) -> Result<Option<ExternalAgentGatewayTarget>> {
+		Ok(None)
+	}
+	async fn external_agent_claude_gateway_token(
 		&mut self,
 		_operation: Uuid,
+		_target: &ExternalAgentGatewayTarget,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		Ok(None)
 	}
@@ -125,5 +290,4 @@ pub trait OperationReconciliationScope: Send {
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		None
 	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

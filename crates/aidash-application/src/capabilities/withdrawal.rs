@@ -1,46 +1,32 @@
 //! Keep cancellation possible after credential or source authority is revoked.
 use crate::{Result, ports::capabilities::withdrawal::OperationWithdrawalRepository};
-use aidash_domain::capabilities::operations::withdrawal::WriterStop;
+use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot, WriterStop};
+use serde_json::Value;
 use uuid::Uuid;
-/// End an operation whose authority is gone. A dispatched operation is marked
-/// withdrawn, as `cancelling`, in a commit of its own before the Runner is asked
-/// to stop it: Egress refuses a stream from that row, so a Runner that cannot be
-/// reached leaves nothing running on the revoked authority. The marker releases
-/// the locks, so the stop's outcome is applied under fresh ones to whatever the
-/// row is by then.
-pub async fn withdraw(
-	repository: &dyn OperationWithdrawalRepository,
-	area: Uuid,
-	operation: Uuid,
-) -> Result<()> {
-	let scope = repository.lock(area, operation).await?;
-	let snapshot = scope.snapshot();
+
+pub enum WithdrawalPlan {
+	Skip,
+	Commit(Change),
+	Cancel(Snapshot),
+}
+
+pub fn plan_withdrawal(snapshot: &Snapshot) -> WithdrawalPlan {
 	if !snapshot.active() {
-		return Ok(());
+		return WithdrawalPlan::Skip;
 	}
 	if snapshot.never_dispatched() {
-		return scope.commit(snapshot.change(WriterStop::Confirmed)).await;
+		return WithdrawalPlan::Commit(snapshot.change(WriterStop::Confirmed));
 	}
 	if snapshot.marked_withdrawn() {
-		drop(scope);
+		WithdrawalPlan::Cancel(snapshot.clone())
 	} else {
-		scope
-			.commit(snapshot.change(WriterStop::Unconfirmed))
-			.await?;
+		WithdrawalPlan::Commit(snapshot.change(WriterStop::Unconfirmed))
 	}
-	let reply = repository
-		.cancel(snapshot.operation_id, snapshot.undelivered_refusal())
-		.await?;
-	let stop = WriterStop::from_reply(&reply);
-	if stop == WriterStop::Unconfirmed {
-		// The marker already says so, and the sweep goes on asking the Runner.
-		return Ok(());
-	}
-	let scope = repository.lock(area, operation).await?;
-	let settled = scope.snapshot();
+}
+
+pub fn withdrawal_outcome(settled: &Snapshot, reply: &Value, stop: WriterStop) -> Option<Change> {
 	if !settled.active() {
-		// A pass of the sweep ended it while the Runner was being asked.
-		return Ok(());
+		return None;
 	}
 	let mut change = settled.change(stop);
 	if settled.kind == aidash_domain::external_agent::TOOL {
@@ -54,43 +40,126 @@ pub async fn withdraw(
 			}
 		}
 	}
-	scope.commit(change).await
+	Some(change)
 }
-/// A durable Node deletion owns this exact operation. Unlike authority withdrawal,
-/// it must also stop terminal/uncertain writers without rewriting their outcome.
-pub async fn stop_captured_writer(
-	repository: &dyn OperationWithdrawalRepository,
-	area: Uuid,
-	operation: Uuid,
-) -> Result<()> {
-	let scope = repository.lock(area, operation).await?;
-	let snapshot = scope.snapshot();
+
+pub enum CapturedStopPlan {
+	Skip,
+	Commit(Change),
+	Cancel(Snapshot),
+}
+
+pub fn plan_captured_stop(snapshot: &Snapshot) -> Result<CapturedStopPlan> {
 	if aidash_domain::capabilities::operations::withdrawal::safe_to_erase(
 		&snapshot.state,
 		&snapshot.result,
 		snapshot.runner_instance.as_deref(),
 	) {
-		return Ok(());
+		return Ok(CapturedStopPlan::Skip);
 	}
 	if snapshot.never_dispatched() && snapshot.runner_instance.is_some() && !snapshot.pod {
 		return Err(crate::Error::Conflict(
 			"prepared writer has an unexpected runner instance".into(),
 		));
 	}
-	let stop = if (!snapshot.active() && snapshot.result["termination_confirmed"] == true)
+	if (!snapshot.active() && snapshot.result["termination_confirmed"] == true)
 		|| (snapshot.never_dispatched() && snapshot.runner_instance.is_none())
 	{
-		WriterStop::Confirmed
-	} else if snapshot.pod {
+		let mut change = if snapshot.active() {
+			snapshot.change(WriterStop::Confirmed)
+		} else {
+			snapshot.confirm_terminal_stop(true)
+		};
+		if snapshot.pod {
+			change.result["runner_acknowledged"] = serde_json::json!(true);
+		}
+		Ok(CapturedStopPlan::Commit(change))
+	} else {
+		Ok(CapturedStopPlan::Cancel(snapshot.clone()))
+	}
+}
+
+pub fn captured_stop_outcome(
+	expected: &Snapshot,
+	current: &Snapshot,
+	stop: WriterStop,
+) -> Option<Change> {
+	if current != expected {
+		return None;
+	}
+	let mut change = if expected.active() {
+		expected.change(stop)
+	} else {
+		expected.confirm_terminal_stop(stop != WriterStop::Unconfirmed)
+	};
+	if expected.pod && stop != WriterStop::Unconfirmed {
+		change.result["runner_acknowledged"] = serde_json::json!(true);
+	}
+	Some(change)
+}
+
+/// End an operation whose authority is gone. A dispatched operation is marked
+/// withdrawn, as `cancelling`, in a commit of its own before the Runner is asked
+/// to stop it: Egress refuses a stream from that row, so a Runner that cannot be
+/// reached leaves nothing running on the revoked authority. The marker releases
+/// the locks, so the stop's outcome is applied under fresh ones to whatever the
+/// row is by then.
+pub async fn withdraw(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn OperationWithdrawalRepository,
+	area: Uuid,
+	operation: Uuid,
+) -> Result<()> {
+	let Some(snapshot) = repository
+		.prepare_withdrawal(outside, area, operation)
+		.await?
+	else {
+		return Ok(());
+	};
+	let reply = repository
+		.cancel(
+			outside,
+			snapshot.operation_id,
+			snapshot.undelivered_refusal(),
+		)
+		.await?;
+	if WriterStop::from_reply(&reply) == WriterStop::Unconfirmed {
+		// The marker already says so, and the sweep goes on asking the Runner.
+		return Ok(());
+	}
+	repository
+		.finish_withdrawal(outside, area, operation, &reply)
+		.await
+}
+/// A durable Node deletion owns this exact operation. Unlike authority withdrawal,
+/// it must also stop terminal/uncertain writers without rewriting their outcome.
+pub async fn stop_captured_writer(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn OperationWithdrawalRepository,
+	area: Uuid,
+	operation: Uuid,
+) -> Result<()> {
+	let Some(snapshot) = repository
+		.prepare_captured_stop(outside, area, operation)
+		.await?
+	else {
+		return Ok(());
+	};
+	let stop = if snapshot.pod {
 		// A Pod operation is stopped through the Pod runtime, which confirms the
 		// stop only from the Runner's own answer for it (#745).
-		WriterStop::from_reply(&repository.cancel(snapshot.operation_id, None).await?)
+		WriterStop::from_reply(
+			&repository
+				.cancel(outside, snapshot.operation_id, None)
+				.await?,
+		)
 	} else {
 		let instance = snapshot.runner_instance.as_deref().ok_or_else(|| {
 			crate::Error::Conflict("captured writer has no original runner instance".into())
 		})?;
 		repository
 			.cancel_bound(
+				outside,
 				snapshot.operation_id,
 				&snapshot.digest,
 				instance,
@@ -98,17 +167,9 @@ pub async fn stop_captured_writer(
 			)
 			.await?
 	};
-	let mut change = if snapshot.active() {
-		snapshot.change(stop)
-	} else {
-		snapshot.confirm_terminal_stop(stop != WriterStop::Unconfirmed)
-	};
-	// A Pod operation has no `/v1` receipt to acknowledge: the Pod runtime's
-	// confirmed stop is the whole proof, so the row becomes erasable (#745).
-	if snapshot.pod && stop != WriterStop::Unconfirmed {
-		change.result["runner_acknowledged"] = serde_json::json!(true);
-	}
-	scope.commit(change).await
+	repository
+		.finish_captured_stop(outside, area, operation, &snapshot, stop)
+		.await
 }
 #[cfg(test)]
 mod tests;

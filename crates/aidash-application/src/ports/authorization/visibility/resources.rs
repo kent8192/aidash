@@ -10,9 +10,6 @@ pub trait ResourceVisibilityScope: Send + super::RowOutcome {
 	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool>;
 
-	async fn message_delivery_visible(&mut self, _message: &Message) -> Result<bool> {
-		Ok(true)
-	}
 	async fn output_visible(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<bool>;
 	fn cached_human(&self, id: Uuid) -> Option<bool>;
 	fn remember_human(&mut self, id: Uuid, allowed: bool);
@@ -20,6 +17,8 @@ pub trait ResourceVisibilityScope: Send + super::RowOutcome {
 }
 #[async_trait]
 pub trait ResourceAccessScope: ResourceVisibilityScope {
+	/// Named Tasks have no enclosing snapshot to establish delivery.
+	async fn direct_task_output_visible(&mut self, task: &Task) -> Result<bool>;
 	async fn task_any(&mut self, id: Uuid) -> Result<Option<Task>>;
 }
 #[async_trait]
