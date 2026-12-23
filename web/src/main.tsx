@@ -1695,7 +1695,13 @@ function Dashboard({
                       }}
                       onOpenTarget={(message) => {
                         const target = new URL(
-                          buildOpenTargetRoute(message, targetApp.node),
+                          buildOpenTargetRoute(
+                            message,
+                            targetApp.node,
+                            data.access.kind === "subject"
+                              ? data.access.tenant
+                              : "",
+                          ),
                           window.location.origin,
                         );
                         const section =
@@ -1712,6 +1718,11 @@ function Dashboard({
                             focus:
                               target.searchParams.get("focus") ?? undefined,
                             view: target.searchParams.get("view") ?? undefined,
+                            tenant:
+                              target.searchParams.get("tenant") ?? undefined,
+                            request:
+                              target.searchParams.get("request") ?? undefined,
+                            duty: target.searchParams.get("duty") ?? undefined,
                           },
                         });
                       }}

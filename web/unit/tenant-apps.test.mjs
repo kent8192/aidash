@@ -259,6 +259,8 @@ test("validateBridgeMessage checks all allowed aidash:open targets and rejects u
     "run",
     "drive_version",
     "duty_template",
+    "duty",
+    "catalog_request",
   ]);
 
   for (const target of BRIDGE_OPEN_TARGETS) {
@@ -580,6 +582,37 @@ test("buildOpenTargetRoute returns same-origin relative routes for every target"
     ),
     "/settings?node=main&view=schedules&focus=tpl-2",
   );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "duty", id: "duty-5" },
+      "main",
+      "acme",
+    ),
+    "/settings?node=main&view=schedules&duty=duty-5",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "catalog_request", id: "req-7" },
+      "main",
+      "acme",
+    ),
+    "/settings?node=main&view=registry&tenant=acme&request=req-7",
+  );
+});
+
+test("an opened item keeps its own Node when the app names it", () => {
+  for (const target of BRIDGE_OPEN_TARGETS) {
+    const route = buildOpenTargetRoute(
+      { type: "aidash:open", target, id: "x-1", params: { node: "eng" } },
+      "main",
+      "acme",
+    );
+    assert.equal(
+      new URL(route, "https://dashboard.example").searchParams.get("node"),
+      "eng",
+      target,
+    );
+  }
 });
 
 test("groupDeclaredEffects, allUnifiedEffects, and hasWriteEffect handle unified effects and bundled tools", () => {

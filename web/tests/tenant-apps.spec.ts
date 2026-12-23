@@ -431,6 +431,43 @@ test("iframe aidash:cookie-dropped message surfaces fallback and re-issues ticke
   }
 });
 
+test("an app opens a Duty and a Catalog Approval Request in the dashboard", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  for (const { target, id, search } of [
+    {
+      target: "duty",
+      id: "duty-5",
+      search: { view: "schedules", duty: "duty-5" },
+    },
+    {
+      target: "catalog_request",
+      id: "req-7",
+      search: { view: "registry", request: "req-7", tenant: "acme" },
+    },
+  ]) {
+    await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+    const app = page.frameLocator('iframe[title="Invoices Queue"]');
+    await expect(app.locator("#app")).toBeVisible();
+    await app
+      .locator("#app")
+      .evaluate(
+        (_element, message) => window.parent.postMessage(message, "*"),
+        { type: "aidash:open", target, id, params: { node: defaultNode.name } },
+      );
+    await expect
+      .poll(() => {
+        const url = new URL(page.url());
+        return {
+          path: url.pathname,
+          ...Object.fromEntries(url.searchParams),
+        };
+      })
+      .toEqual({ path: "/settings", node: defaultNode.name, ...search });
+  }
+});
+
 test("Settings Apps switches Serving Version, toggles always_on, and warns on withdraw", async ({
   page,
 }) => {

@@ -7,6 +7,8 @@
     "run",
     "drive_version",
     "duty_template",
+    "duty",
+    "catalog_request",
   ]);
   const FORBIDDEN_PARAM_KEYS = new Set([
     "__proto__",
