@@ -322,12 +322,13 @@ Explicit erasure takes precedence over active work and retention. The server fir
 commits the Erased state as a read fence, for the Run and for every Run that read
 it or received a range of its journal. It then stops the ones that still work,
 removes their context, cached closing requests, model progress, tool inputs and
-results, External Agent reports, goal verdicts, the texts of their waits, ends and
-Interventions, and queue evidence, and withdraws the
+results, External Agent reports, goal verdicts, the texts in their causes, recovery
+state and Interventions, and queue evidence, and withdraws the
 memory that was learned from them, with its versions. In the Subnode Journal it also
 removes what the texts of other work quote from the erased queue item, except where
 that text is also the name of an item. Messages and
-Files that a Run published belong to their Thread and stay. A tool operation can
+Files that a Run published belong to their Thread and stay. Task settlements, Run
+events and human requests still keep some text of the Run (#2251). A tool operation can
 outlast its Run while its Runner stops it. Its input and result go when it ends, and
 the rest does not wait for that. The events and the archive go last.
 Interrupted cleanup resumes from the durable fence, and no late writer can put the

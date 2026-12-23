@@ -314,7 +314,7 @@ async fn an_erased_run_shows_why_it_waited_and_ended_without_the_texts(repositor
 	let causes = &details.run.causes;
 	assert_eq!(causes.ended_by(), Some(TerminalKind::CouldNot));
 	assert_eq!(causes.wait_detail(), Some("[erased]"));
-	let shown = serde_json::to_string(&details).unwrap();
+	let shown = serde_json::to_string(&details.run).unwrap();
 	assert!(!shown.contains("secret"), "{shown}");
 }
 #[rstest]

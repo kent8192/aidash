@@ -15,7 +15,7 @@ use crate::{
 		execution::{
 			capabilities::models::CoreOperations,
 			models::subnode_journal::{JournalItem, Stream},
-			repositories::external_agent_history,
+			repositories::{external_agent_history, interventions},
 		},
 		knowledge::repositories::{closing_prefixes, memory_documents::phase2, purge},
 	},
@@ -443,20 +443,7 @@ async fn redact(tx: &mut Transaction, run: Uuid) -> Result<()> {
 	for item in &items {
 		redact_item(tx, item).await?;
 	}
-	lock_order::execute_update_for_mode(
-		&mut **tx,
-		LockResource::RunInterventions,
-		vec![LockKey::Uuid(run)],
-		LockMode::NoKeyUpdate,
-		true,
-		|update| {
-			update
-				.value("detail", "[erased]")
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("detail").ne("[erased]"));
-		},
-	)
-	.await?;
+	interventions::erase_details(&mut **tx, run).await?;
 	remove(tx, LockResource::RunTaskSnapshots, run).await?;
 	redact_operations(tx, run).await?;
 	remove(tx, LockResource::MemoryJournalProofs, run).await?;
