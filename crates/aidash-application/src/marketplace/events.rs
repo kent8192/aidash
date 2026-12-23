@@ -1,6 +1,7 @@
 //! Reauthorize polling, retained state and each bounded recipient frame.
 use super::{distribution, installations};
 use crate::{Error, Result, ports::marketplace::EventScope};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Event,
 	marketplace::definitions::reference,
@@ -15,14 +16,14 @@ pub async fn visible(scope: &mut dyn EventScope, event: &Event, node: &str) -> R
 	let result = async {
 		if let Some(id) = event.data["installation"].as_str() {
 			if event.data["tenant"].as_str() != Some(scope.tenant()) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 			}
 			installations::view(scope, id, event.data["revision"].as_i64(), node).await?;
 		} else if let Some(key) = event.data["key"].as_str() {
 			let version = distribution::load(scope, key, "marketplace.read").await?;
 			distribution::readable(scope, &version, node).await?;
 		} else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 		}
 		Ok(())
 	}
@@ -94,7 +95,7 @@ async fn entries(
 			let entry = scope.catalog(&reference(&entry), "registry.read").await?;
 			installations::check_pinned(scope, &entry).await?;
 			if !single && !installations::active(scope, &entry).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 			}
 			Ok(entry)
 		}
@@ -134,7 +135,7 @@ pub async fn frame(
 	}
 	let payload = recipient_event(event.clone()).cloud_event(node).to_string();
 	if payload.len() > 65_536 {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	Ok(Some(payload))
 }

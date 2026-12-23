@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::marketplace::{Installation, Revision};
 use aidash_domain::registry::Projection;
 use async_trait::async_trait;
@@ -34,7 +35,7 @@ impl Fixture {
 	fn record(&mut self, name: String) -> Result<()> {
 		self.calls.push(name.clone());
 		if self.denied.as_ref() == Some(&name) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -50,7 +51,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>> {
 		self.record(format!("installation:{id}"))?;
@@ -65,7 +66,9 @@ impl DefinitionScope for Fixture {
 	}
 	async fn revision(&mut self, id: &str, _: i64) -> Result<Revision> {
 		self.record(format!("revision:{id}"))?;
-		self.revision.clone().ok_or(Error::Forbidden)
+		self.revision
+			.clone()
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn require_installation_read(
 		&mut self,
@@ -79,7 +82,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))
 	}
 	async fn require_export(&mut self, entry: &Entry) -> Result<()> {
 		self.record(format!("registry.export:{}", entry.id))
@@ -168,7 +171,7 @@ async fn hidden_transitive_dependency_prevents_a_partial_graph() {
 			"aidash://local"
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -213,7 +216,7 @@ async fn publication_checks_export_before_disclosing_dependency_content() {
 	let root = entry("root", "model", json!({}));
 	assert!(matches!(
 		publication_graph(&mut scope, &root, &[r("agent")], "aidash://local").await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -239,7 +242,7 @@ async fn foreign_tenant_projection_is_denied_before_installation_lookup() {
 	});
 	assert!(matches!(
 		local(&mut scope, &r("agent")).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(scope.calls, vec!["raw:agent"]);
 }
@@ -250,7 +253,10 @@ fn remote_agent_tool_is_not_resolved_from_same_named_local_content() {
 		"tool",
 		json!({"registry_deployment":"aidash://remote","provider":"integration.agent@1","operation":"invoke","default_alias":"delegate","tier":"integration","transport":{"transport":"agent","node_id":"remote","agent":r("agent")}}),
 	);
-	assert!(matches!(refs(&tool, "local"), Err(Error::Forbidden)));
+	assert!(matches!(
+		refs(&tool, "local"),
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
+	));
 }
 
 #[tokio::test]
@@ -351,7 +357,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	scope.denied = None;
 	let mut changed = source.clone();
@@ -367,7 +373,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let mut undeclared = source;
 	undeclared.dependencies.clear();
@@ -382,7 +388,7 @@ async fn cross_node_bundle_installation_uses_verified_receiving_node_dependencie
 			receiving
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 
@@ -543,7 +549,7 @@ async fn installing_a_source_needs_the_right_to_read_every_file_it_binds() {
 	scope.denied = Some(format!("reference.read:{file}"));
 	assert!(matches!(
 		install(&mut scope, &source, json!({})).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 }
 

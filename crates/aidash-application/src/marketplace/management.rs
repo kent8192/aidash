@@ -1,6 +1,7 @@
 //! Bounded discovery and disclosure under current distribution and catalog authority.
 use super::{definitions, distribution, installations};
 use crate::{Error, Result, ports::marketplace::MarketplaceRead};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	marketplace::definitions::key,
 	marketplace::{Audience, Installation, InstallationRevision, Summary},
@@ -108,7 +109,7 @@ pub async fn sources(
 			let readable = async {
 				let entry = scope.catalog(&reference, "registry.read").await?;
 				if !installations::active(scope, &entry).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 				}
 				installations::check_pinned(scope, &entry).await?;
 				scope.require_export(&entry).await?;
@@ -150,9 +151,12 @@ pub async fn read_consent(
 		json!({"key":package,"redistributor":tenant}),
 		None,
 	);
-	let version = scope.version(package).await?.ok_or(Error::Forbidden)?;
+	let version = scope
+		.version(package)
+		.await?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	if version.owner_tenant != scope.tenant() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	scope
 		.require(
