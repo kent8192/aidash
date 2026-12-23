@@ -98,6 +98,8 @@ pub struct Cluster {
 	task_pods: Arc<AtomicUsize>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
+	/// Hold the next read of the result of this command.
+	pub hold_result_of: Arc<Mutex<Option<(String, Arc<Hold>)>>>,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
 	/// An ensure that checks the image of its running Pod.
@@ -136,6 +138,12 @@ impl Cluster {
 	pub fn arm(gate: &Gate) -> Arc<Hold> {
 		let hold = Arc::new(Hold::default());
 		*gate.lock().unwrap() = Some(hold.clone());
+		hold
+	}
+	/// Hold the next read of the result of `operation`.
+	pub fn hold_result(&self, operation: &str) -> Arc<Hold> {
+		let hold = Arc::new(Hold::default());
+		*self.hold_result_of.lock().unwrap() = Some((operation.to_owned(), hold.clone()));
 		hold
 	}
 	pub fn claim_names(&self) -> Vec<String> {
@@ -692,7 +700,7 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","supervise"]})
+			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","stop-command","supervise"]})
 		} else if cmd.contains("prune-layer") {
 			json!(true)
 		} else if cmd.contains("usage-layer") {
@@ -737,6 +745,14 @@ impl KubeTransport for Cluster {
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
+			let held = self
+				.hold_result_of
+				.lock()
+				.unwrap()
+				.take_if(|(held, _)| held == id);
+			if let Some((_, hold)) = held {
+				hold.pass().await;
+			}
 			if self.fail_result_for.lock().unwrap().as_ref() == Some(id) {
 				return failed();
 			}

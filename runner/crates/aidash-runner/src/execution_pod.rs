@@ -32,7 +32,7 @@ const HELPER: &str = "/.aidash-helpers/aidash-pod-helper";
 const BASE: &str = "/opt/aidash/aidash-pod-helper";
 /// What a helper must offer before its Pod runs work, one name for each family
 /// of operations the Runner calls.
-const HELPER_OPERATIONS: [&str; 10] = [
+const HELPER_OPERATIONS: [&str; 11] = [
 	"bootstrap",
 	"checkpoint",
 	"files",
@@ -42,10 +42,14 @@ const HELPER_OPERATIONS: [&str; 10] = [
 	"prepare",
 	"probe",
 	"stop",
+	"stop-command",
 	"supervise",
 ];
 /// How long a session's interpreter may take to end before its Pod is stopped.
 const INTERPRETER_STOP: Duration = Duration::from_secs(15);
+/// Seconds after which the Runner backs up the time limit of a Background process
+/// (ADR 0148).
+const BACKGROUND_GRACE: u64 = 60;
 /// How long an interpreter that does not end keeps its Pod while another cell
 /// there has no saved result.
 const CELL_RESULT_GRACE: f64 = 60.;
@@ -206,6 +210,18 @@ impl<'a> Stop<'a> {
 		if self.left {
 			r["stop_left"] = json!(true);
 		}
+	}
+}
+/// Bring the stop of the journal's `current` record into the `ended` one, which
+/// may be older: a stop can arrive while the Pod answers.
+fn keep_stop(current: &Value, ended: &mut Value) {
+	for key in ["requested_stop_reason", "stop_left"] {
+		if let Some(value) = current.get(key) {
+			ended[key] = value.clone()
+		}
+	}
+	if ended["status"] == "stopped" {
+		ended["stop_reason"] = ended["requested_stop_reason"].clone()
 	}
 }
 /// What one look at the Pod says about an operation.
@@ -441,14 +457,24 @@ impl Controller {
 	/// Bring an operation to its end once its Pod proves one, and first ask its
 	/// process to end when there is a `stop`. Returns its record.
 	///
+	/// The stop is recorded before anything is waited for. Whoever settles the
+	/// operation then carries it out, also after the Runner restarts.
+	///
 	/// A lock of its own lets one caller at a time settle an operation, because
 	/// its Pod can take seconds to answer. `execution_lock` is held only to
 	/// write the journal, or to stop the Pod. The locks are taken in this
 	/// order: a cell, its session, `execution_lock`.
 	pub(crate) async fn settle(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Value> {
+		if let Some(stop) = stop {
+			self.amend(id, |r| {
+				stop.record(r);
+				self.persist(r)
+			})
+			.await?;
+		}
 		let lock = self.settling(id)?;
 		let _settling = lock.lock().await;
-		let (mut ended, receipt) = match self.look(id, stop).await? {
+		let (mut ended, receipt) = match self.look(id, stop.is_some()).await? {
 			Look::Recorded(record) => return Ok(record),
 			Look::Unconfirmed(record) if stop.is_none() => return Ok(record),
 			Look::Unconfirmed(_) => return Err(fail("stop_failed")),
@@ -473,6 +499,7 @@ impl Controller {
 		if !active(&current) {
 			return Ok(current);
 		}
+		keep_stop(&current, &mut ended);
 		if !interpreter_ended {
 			// An interpreter that did not end stops with its Pod. The end of the Pod
 			// closes every operation there, so what is proven goes to disk first.
@@ -517,8 +544,9 @@ impl Controller {
 	fn settling(&self, id: &str) -> Reply<std::sync::Arc<tokio::sync::Mutex<()>>> {
 		self.session_lock(format!("settle:{id}"))
 	}
-	/// Ask the Pod about an active operation. The caller holds its `settling` lock.
-	async fn look(&self, id: &str, stop: Option<Stop<'_>>) -> Reply<Look> {
+	/// Ask the Pod about an active operation, and first carry out its recorded stop
+	/// when `stop` is set. The caller holds its `settling` lock.
+	async fn look(&self, id: &str, stop: bool) -> Reply<Look> {
 		let mut record = self.record(id)?;
 		if !active(&record) {
 			return Ok(Look::Recorded(record));
@@ -531,13 +559,9 @@ impl Controller {
 			return Ok(Look::Recorded(lost));
 		}
 		let mut asked = true;
-		if let Some(stop) = stop {
-			record = self
-				.amend(id, |r| {
-					stop.record(r);
-					self.persist(r)
-				})
-				.await?;
+		if stop {
+			// It may reach more by now, or the operation ended with its Pod.
+			record = self.record(id)?;
 			if !active(&record) {
 				return Ok(Look::Recorded(record));
 			}
@@ -577,13 +601,14 @@ impl Controller {
 		self.amend(session, |r| {
 			// No new cell may use it from here on.
 			r["interpreter_stopping"] = json!(true);
+			Stop::operation("python_cell_aborted").record(r);
 			self.persist(r)
 		})
 		.await?;
 		let deadline = tokio::time::Instant::now() + INTERPRETER_STOP;
-		let mut stop = Some(Stop::operation("python_cell_aborted"));
+		let mut stop = true;
 		loop {
-			match self.look(session, stop.take()).await? {
+			match self.look(session, std::mem::take(&mut stop)).await? {
 				Look::Recorded(record) if !active(&record) => return Ok(()),
 				Look::Recorded(_) => {}
 				Look::Ended {
@@ -592,6 +617,7 @@ impl Controller {
 				} => {
 					self.collect(&mut record, &receipt).await?;
 					self.amend(session, |r| {
+						keep_stop(r, &mut record);
 						*r = record;
 						self.finish(r)
 					})
@@ -630,9 +656,6 @@ impl Controller {
 			if let Some(v) = receipt.get(k) {
 				r[k] = v.clone()
 			}
-		}
-		if r["status"] == "stopped" {
-			r["stop_reason"] = r["requested_stop_reason"].clone()
 		}
 		let mut remaining = self.config["output_bytes"].as_u64().unwrap_or(8388608) as usize;
 		let mut truncated = receipt["output_truncated"] == true
@@ -940,7 +963,15 @@ impl Controller {
 			command,
 			input: input.into_bytes(),
 			cap: 65536,
-			deadline: Duration::from_secs(u64::from(timeout) + 180),
+			// The Runner backs up the time limit only once this call is over.
+			deadline: Duration::from_secs(
+				u64::from(timeout)
+					+ if role == "background" {
+						BACKGROUND_GRACE
+					} else {
+						180
+					},
+			),
 		};
 		let controller = self.clone();
 		let id = id.to_owned();
@@ -964,7 +995,11 @@ impl Controller {
 			let timeout = r["timeout_seconds"].as_f64().unwrap_or(600.);
 			let background = r["background"] == true;
 			// The supervisor enforces the limit. This only backs it up (ADR 0148).
-			let grace = if background { 60. } else { 15. };
+			let grace = if background {
+				BACKGROUND_GRACE as f64
+			} else {
+				15.
+			};
 			let expired = (!background || r["time_limited"] == true)
 				&& now() > r["accepted_at"].as_f64().unwrap_or(0.) + timeout + grace;
 			let stop = Stop::recorded(&r).or_else(|| expired.then(|| Stop::operation("timed_out")));

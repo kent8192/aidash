@@ -91,16 +91,15 @@ impl ExecutionPodControl for Controller {
 	) -> Reply<CommandResult> {
 		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
 		let operation = &request.operation_id;
-		let record = at.scope.record(operation)?;
-		if record["background"] == true {
+		if at.scope.record(operation)?["background"] == true {
 			return Err(bad());
 		}
 		let stop = Stop::with_left("stopped");
 		let ended = at.scope.settle(operation, Some(stop)).await?;
-		// The command may end by itself before its stop arrives. The stop is then
-		// for what it left running. Its follower repeats that after a failure, and
-		// so does a repeated request.
-		if (active(&record) || record["stop_left"] == true)
+		// A command that was active when its stop was recorded may still end by
+		// itself. The stop is then for what it left running. Its follower repeats
+		// that after a failure, and so does a repeated request.
+		if ended["stop_left"] == true
 			&& let Some(left) = ended["left_running"].as_str()
 			&& active(&at.scope.settle(left, Some(stop)).await?)
 		{
