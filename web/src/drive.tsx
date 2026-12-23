@@ -1,5 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import type { RequestDriveMutation } from "./generated/models/requestDriveMutation";
+import type { RequestDriveUploadSpec } from "./generated/models/requestDriveUploadSpec";
+import { EmbeddingRetryNotice } from "./embedding-retry";
+import { driveAnswer, type EmbeddingRetry } from "./embedding-retry-model";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Alert, Hint, Loading, RowList } from "./components/patterns";
@@ -10,7 +14,12 @@ import {
   type FilePreviewVersion,
 } from "./file-preview";
 import { resolveRelativeFilePath } from "./file-preview/relative-path";
-import { ApiError, apiFetch, authenticatedFetch } from "./transport";
+import {
+  ApiError,
+  apiFetch,
+  authenticatedFetch,
+  transportGeneration,
+} from "./transport";
 import { desktopAvailable } from "./desktop";
 import { Field, Modal, Panel, useI18n } from "./ui";
 
@@ -32,6 +41,17 @@ type DriveView = {
   can_write: boolean;
   can_administer: boolean;
   next_after: string | null;
+  index_progress?: {
+    version: number;
+    prepared: number;
+    total: number;
+  }[];
+  index_retries?: {
+    id: string;
+    version: number;
+    path: string | null;
+    retry: EmbeddingRetry;
+  }[];
   index_confirmations: {
     id: string;
     version: number;
@@ -48,6 +68,44 @@ type DriveView = {
 type Publication =
   | { status: "published" }
   | { status: "conflict"; paths: string[] };
+
+type FilePublication =
+  | Extract<RequestDriveMutation, { action: "restore" }>
+  | RequestDriveUploadSpec;
+
+function readPublication(reply: unknown): Publication {
+  if (reply && typeof reply === "object" && "status" in reply) {
+    if (
+      reply.status === "published" &&
+      "version" in reply &&
+      reply.version &&
+      typeof reply.version === "object" &&
+      "version" in reply.version &&
+      Number.isSafeInteger(reply.version.version)
+    )
+      return { status: "published" };
+    if (
+      reply.status === "conflict" &&
+      "paths" in reply &&
+      Array.isArray(reply.paths) &&
+      reply.paths.every((path) => typeof path === "string")
+    )
+      return { status: "conflict", paths: reply.paths };
+  }
+  throw new Error("Incomplete Drive publication response");
+}
+
+function refusedPublication(reason: unknown) {
+  if (!(reason instanceof ApiError)) return false;
+  // Locally rejected requests include a connection or authority change.
+  // Never use a new identity to check a write under the old one.
+  if (!reason.responseReceived) return true;
+  if (reason.message === "DRIVE_PUBLICATION_UNCONFIRMED") return false;
+  return (
+    (reason.status >= 400 && reason.status < 500 && reason.status !== 408) ||
+    (reason.status === 503 && reason.retryAfter !== undefined)
+  );
+}
 
 function driveUrl(node: string): string {
   return `/api/nodes/${encodeURIComponent(node)}/drive`;
@@ -82,6 +140,7 @@ export function NodeDrive({ node }: { node: string }) {
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<FilePreviewVersion>();
   const url = driveUrl(node);
+  const client = useQueryClient();
   const drive = useQuery({
     queryKey: ["node-drive", node, folder, version, after],
     queryFn: () => {
@@ -92,8 +151,9 @@ export function NodeDrive({ node }: { node: string }) {
       return apiFetch<DriveView>(`${url}?${query}`);
     },
     retry: false,
+    refetchInterval: version === undefined ? 15000 : false,
   });
-  const data = drive.data;
+  const data = drive.isError ? undefined : drive.data;
   const actualVersion = version ?? data?.drive.head;
   const number = new Intl.NumberFormat(locale);
   const record = (value: Publication | { updated: boolean }) => {
@@ -120,6 +180,42 @@ export function NodeDrive({ node }: { node: string }) {
       ),
     );
   }
+  // A lost commit reply does not tell us whether the file changed. Discard
+  // the old listing, including any pinned version or cursor. Only a fresh
+  // authorized read of the current folder can show what is there now.
+  async function publishFile(path: string, body: FilePublication) {
+    const generation = transportGeneration();
+    const restoring = "action" in body;
+    const endpoint = restoring ? url : `${url}/uploads`;
+    let result: Publication;
+    try {
+      result = readPublication(
+        await apiFetch<unknown>(endpoint, json("POST", body)),
+      );
+    } catch (reason) {
+      if (generation !== transportGeneration() || refusedPublication(reason))
+        throw reason;
+      const message = t(
+        restoring ? "driveRestoreUnconfirmed" : "driveUploadUnconfirmed",
+      );
+      setUploading(false);
+      setPreview(undefined);
+      const parent = path.split("/").slice(0, -1).join("/");
+      client.removeQueries({
+        queryKey: ["node-drive", node],
+        predicate: ({ queryKey: [, , prefix, revision, cursor] }) =>
+          prefix !== parent || revision !== undefined || cursor !== undefined,
+      });
+      void client.resetQueries({
+        queryKey: ["node-drive", node, parent, undefined, undefined],
+        exact: true,
+      });
+      setVersion(undefined);
+      openFolder(parent);
+      throw new Error(message);
+    }
+    record(result);
+  }
   /** The base a write to `path` names: the head version when the path holds
    * a file at head, "new" when the server confirms it does not. The listing
    * shows one page of one folder, so it cannot tell. */
@@ -141,7 +237,7 @@ export function NodeDrive({ node }: { node: string }) {
     if (!data) return;
     const base = await baseFor(path, data.drive.head);
     if (base !== "new" && !window.confirm(t("driveRestoreReplace"))) return;
-    await mutate({ action: "restore", id, base_version: base });
+    await publishFile(path, { action: "restore", id, base_version: base });
   }
   async function upload(file: File, destination: string, index: boolean) {
     if (!data) return;
@@ -152,11 +248,12 @@ export function NodeDrive({ node }: { node: string }) {
     const upload_id = await uploadFile(file, (sent, total) =>
       setPending(`${number.format(sent)} / ${number.format(total)} B`),
     );
-    const result = await apiFetch<Publication>(
-      `${url}/uploads`,
-      json("POST", { upload_id, path, base_version, index }),
-    );
-    record(result);
+    await publishFile(path, {
+      upload_id,
+      path,
+      base_version,
+      index,
+    });
     setUploading(false);
   }
   async function download(file: DriveFile) {
@@ -215,7 +312,18 @@ export function NodeDrive({ node }: { node: string }) {
   return (
     <Panel title={t("driveTitle")}>
       {drive.isPending && <Loading />}
-      {drive.isError && <Alert>{drive.error.message}</Alert>}
+      {drive.isError && (
+        <>
+          <Alert>{drive.error.message}</Alert>
+          <Button
+            variant="outline"
+            disabled={drive.isFetching || !!pending}
+            onClick={() => void drive.refetch()}
+          >
+            {t("refresh")}
+          </Button>
+        </>
+      )}
       {error && <Alert>{error}</Alert>}
       {data && (
         <div className="grid gap-4">
@@ -391,6 +499,32 @@ export function NodeDrive({ node }: { node: string }) {
               </RowList>
             </details>
           )}
+          {data.index_progress?.map((progress) => (
+            <div key={progress.version} role="status">
+              {t("driveIndexPreparing")} {progress.version} ·{" "}
+              {number.format(progress.prepared)} /{" "}
+              {number.format(progress.total)} {t("driveIndexPrepared")}
+            </div>
+          ))}
+          {data.index_retries?.map((request) => (
+            <EmbeddingRetryNotice
+              key={request.retry.attempt}
+              retry={request.retry}
+              scope={{ version: request.version, path: request.path }}
+              busy={!!pending}
+              decide={(choice) =>
+                void act(async () => {
+                  try {
+                    const answer = driveAnswer(request, choice);
+                    if (answer) await mutate(answer);
+                  } catch (reason) {
+                    await drive.refetch();
+                    throw reason;
+                  }
+                })
+              }
+            />
+          ))}
           {data.index_confirmations.map((request) => (
             <div key={request.id} className="flex items-center gap-2">
               <span>

@@ -83,8 +83,15 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 			)
 			.await
 			.unwrap();
-		let result = tools["workspace_observe"]
-			.invoke(&ctx, json!({}), &key)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools["workspace_observe"]
+						.invoke(outside, &ctx, json!({}), &key)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		f.store
@@ -125,12 +132,20 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 	let mut recovered = String::new();
 	let mut offset = 0;
 	loop {
-		let result = tools["workspace_read"]
-			.invoke(
-				&ctx,
-				json!({"kind":"event","id":event.id,"offset":offset,"max_chars":97}),
-				"read",
-			)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools["workspace_read"]
+						.invoke(
+							outside,
+							&ctx,
+							json!({"kind":"event","id":event.id,"offset":offset,"max_chars":97}),
+							"read",
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		let content = result["content"].as_str().unwrap();
@@ -149,8 +164,15 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 	let mut ids = Vec::new();
 	let mut offset = 0;
 	loop {
-		let page = tools["workspace_observe"]
-			.invoke(&ctx, json!({"offset":offset,"limit":3}), "page")
+		let page =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools["workspace_observe"]
+						.invoke(outside, &ctx, json!({"offset":offset,"limit":3}), "page")
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		ids.extend(
@@ -301,12 +323,20 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		("event", old_event.id, "beyond the recent event snapshot"),
 		("message", old_message, "old message"),
 	] {
-		let result = tools["workspace_read"]
-			.invoke(
-				&ctx,
-				json!({"kind":kind,"id":id,"max_chars":2000}),
-				"old-record",
-			)
+		let result =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tools["workspace_read"]
+						.invoke(
+							outside,
+							&ctx,
+							json!({"kind":kind,"id":id,"max_chars":2000}),
+							"old-record",
+						)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		let record: serde_json::Value =
@@ -344,30 +374,49 @@ async fn observations_do_not_recursively_embed_the_invocation_journal(
 		.await
 		.unwrap();
 	assert!(
-		tools["workspace_read"]
-			.invoke(&ctx, json!({"kind":"thread","id":other.id}), "other")
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"thread","id":other.id}),
+					"other"
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(
-		tools["workspace_read"]
-			.invoke(
-				&ctx,
-				json!({"kind":"event","id":event.id,"offset":u64::MAX}),
-				"range"
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"event","id":event.id,"offset":u64::MAX}),
+					"range"
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(
-		tools["workspace_read"]
-			.invoke(
-				&ctx,
-				json!({"kind":"event","id":event.id,"max_chars":16001}),
-				"limit"
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tools["workspace_read"]
+				.invoke(
+					outside,
+					&ctx,
+					json!({"kind":"event","id":event.id,"max_chars":16001}),
+					"limit"
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 }
 

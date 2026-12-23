@@ -4,55 +4,14 @@
 //! selects complete Run/attempt inventories after whoever runs the Deployment
 //! executes these parameterless queries inside the authorized Tenant's read-only RLS scope.
 //! Cache identities are digests; prompts, salts, leases and raw context are excluded.
+use crate::apps::execution::repositories::cache_report::evaluation_usage;
 use reinhardt::query::{
 	Alias, Expr, IntoIden, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SelectStatement, SimpleExpr, TableRef,
 };
 
-/// Every prompt-free Usage Record column, excluding leases. Estimation error is
-/// `estimated_tokens - output_reservation - input_tokens`.
-const USAGE_COLUMNS: &[&str] = &[
-	"attempt_id",
-	"run_id",
-	"response_epoch",
-	"model_id",
-	"model_version",
-	"projection_version",
-	"harness_contract",
-	"purpose",
-	"requested_route",
-	"provider_identity",
-	"shadow_estimates",
-	"cache_identity",
-	"input_tokens",
-	"output_tokens",
-	"cache_read_tokens",
-	"cache_write_tokens",
-	"reasoning_tokens",
-	"cost_nanocredits",
-	"upstream_cost_nanocredits",
-	"estimated_tokens",
-	"estimator",
-	"estimator_version",
-	"estimate_confidence",
-	"upstream_model",
-	"byte_basis",
-	"output_reservation",
-	"estimate_ratio_ppm",
-	"calibration_sample",
-	"outcome",
-	"rejection_class",
-	"created_at",
-	"completed_at",
-];
-
 pub(super) fn inference_usage() -> String {
-	let mut row = Query::select();
-	row.columns(USAGE_COLUMNS.iter().map(|name| Alias::new(*name)))
-		.from(Alias::new("inference_usage"))
-		.order_by(Alias::new("created_at"), Order::Asc)
-		.order_by(Alias::new("attempt_id"), Order::Asc);
-	json_rows(row.to_owned())
+	json_rows(evaluation_usage(false))
 }
 
 fn json_rows(row: SelectStatement) -> String {
@@ -180,20 +139,8 @@ fn run_recovery() -> String {
 			"compactions",
 		),
 		(
-			"COALESCE((context->'recovery'->>'overflow_attempts')::integer, 0)",
+			"COALESCE(jsonb_array_length(context->'recovery'->'rejected'), 0)",
 			"overflow_attempts",
-		),
-		(
-			"(context->'recovery'->>'overflow_request_tokens')::bigint",
-			"overflow_request_tokens",
-		),
-		(
-			"COALESCE((context->'recovery'->>'window_permille')::integer, 1000)",
-			"window_permille",
-		),
-		(
-			"COALESCE((context->'estimate'->>'demoted')::boolean, false)",
-			"estimator_demoted",
 		),
 		("pending->'recovery'->>'context_reason'", "context_reason"),
 	] {
@@ -207,6 +154,7 @@ fn run_recovery() -> String {
 pub(super) fn document() -> serde_json::Value {
 	serde_json::json!({
 		"inference_usage": inference_usage(),
+		"inference_usage_for_run": json_rows(evaluation_usage(true)),
 		"decision_attempts": decision_attempts(),
 		"memory_model_attempts": memory_model_attempts(),
 		"generation_embedding_usage": generation_embedding_usage(),

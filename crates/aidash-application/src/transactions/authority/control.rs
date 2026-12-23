@@ -4,7 +4,7 @@ use crate::{
 	Error, Result,
 	ports::transactions::{
 		TransactionAuthorityScope,
-		authority::{AuthorityRepository, ControlScope, SourcePurpose, SubmissionScope},
+		authority::{AuthorityRepository, SourcePurpose},
 	},
 };
 use aidash_domain::{
@@ -17,33 +17,8 @@ use aidash_domain::{
 };
 use futures_util::{TryStreamExt, stream};
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
-
-async fn finish<T>(scope: Box<dyn ControlScope>, result: Result<T>) -> Result<T> {
-	match result {
-		Ok(value) => {
-			scope.finish(Ok(())).await?;
-			Ok(value)
-		}
-		Err(error) => {
-			scope.finish(Err(error)).await?;
-			Err(Error::Internal("authority scope lost its failure".into()))
-		}
-	}
-}
-
-async fn finish_submission<T>(scope: Box<dyn SubmissionScope>, result: Result<T>) -> Result<T> {
-	match result {
-		Ok(value) => {
-			scope.finish(Ok(())).await?;
-			Ok(value)
-		}
-		Err(error) => {
-			scope.finish(Err(error)).await?;
-			Err(Error::Internal("authority scope lost its failure".into()))
-		}
-	}
-}
 
 /// Whether `node` needs the remote preflight: every Node but the
 /// coordinator's own and those of the submitting Tenant. `Manifest::validate`
@@ -62,32 +37,43 @@ async fn remote_node(
 }
 
 pub async fn preflight(
-	repository: &dyn AuthorityRepository,
+	repository: Arc<dyn AuthorityRepository>,
 	caller: &str,
 	input: &Preflight,
 ) -> Result<()> {
-	let receiver = repository.receiver().ok_or(Error::Forbidden)?;
-	if !input.permits(caller, receiver) {
+	let receiver = repository.receiver().ok_or(Error::Forbidden)?.to_owned();
+	if !input.permits(caller, &receiver) {
 		return Err(Error::Forbidden);
 	}
-	let mut scope = repository.mapped(input).await?;
-	scope.gate().await?;
-	let result = async {
-		checks(scope.authority(), input, receiver, "transaction.submit").await?;
-		let authority = scope.authority();
-		let binding = Binding {
-			request: input.clone(),
-			local: Origin::from(&authority.identity()),
-			subjects: authority.subjects().to_vec(),
-		};
-		scope.bind(input.id, &binding).await
-	}
-	.await;
-	finish(scope, result).await
+	let input_owned = input.clone();
+	repository
+		.with_mapped(
+			input,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					scope.gate().await?;
+					checks(
+						scope.authority(),
+						&input_owned,
+						&receiver,
+						"transaction.submit",
+					)
+					.await?;
+					let authority = scope.authority();
+					let binding = Binding {
+						request: input_owned.clone(),
+						local: Origin::from(&authority.identity()),
+						subjects: authority.subjects().to_vec(),
+					};
+					scope.bind(input_owned.id, &binding).await
+				})
+			}),
+		)
+		.await
 }
 
 pub async fn submit(
-	repository: &dyn AuthorityRepository,
+	repository: Arc<dyn AuthorityRepository>,
 	identity: &ExecutionPrincipal,
 	manifest: &Manifest,
 ) -> Result<Status> {
@@ -109,80 +95,113 @@ pub async fn submit(
 	// The same manifest always gets the same seed, so a resubmission after a
 	// crash seals it as the preflights already sent did.
 	let seed = repository.seed(manifest)?;
-	let mut scope = repository
-		.source(&origin, SourcePurpose::Submission)
+	enum Submitted {
+		/// An earlier submission stored it: nothing new to run.
+		Replayed(Status),
+		Stored(Status),
+	}
+	let slot = Arc::new(Mutex::new(None::<Submitted>));
+	let slot_for_work = Arc::clone(&slot);
+	let repo_for_work = Arc::clone(&repository);
+	let manifest_for_work = manifest.clone();
+	let origin_for_work = origin.clone();
+	repository
+		.with_source(
+			&origin,
+			SourcePurpose::Submission,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					source_checks(
+						scope.authority(),
+						&manifest_for_work,
+						&seed,
+						&origin_for_work,
+						"transaction.submit",
+					)
+					.await?;
+					match scope.status(manifest_for_work.id).await {
+						Ok(existing) => {
+							scope
+								.match_origin(manifest_for_work.id, &origin_for_work)
+								.await?;
+							if existing.manifest != json!(&manifest_for_work) {
+								return Err(Error::Conflict(
+									"transaction manifest is immutable".into(),
+								));
+							}
+							*slot_for_work.lock().expect("submission status slot") =
+								Some(Submitted::Replayed(existing));
+							return Ok(());
+						}
+						Err(Error::NotFound(_)) => {}
+						Err(error) => return Err(error),
+					}
+					scope.gate().await?;
+					let subjects = scope.authority().subjects().to_vec();
+					let sub = scope.submission()?;
+					// Admission remains uncommitted under the original authority locks until
+					// every remote preflight succeeds, including its current policy decision.
+					let stored = sub
+						.submit(&manifest_for_work, &seed, &origin_for_work)
+						.await?;
+					// A concurrent submission of the same manifest may have sealed it first.
+					let seed = stored.seed.clone();
+					let binding = Binding {
+						request: sealed_request(
+							&manifest_for_work,
+							&seed,
+							&origin_for_work,
+							&manifest_for_work.coordinator,
+						)?,
+						local: origin_for_work.clone(),
+						subjects,
+					};
+					sub.bind(manifest_for_work.id, &binding).await?;
+					let mut remote = vec![];
+					for node in &manifest_for_work.participants {
+						if remote_node(
+							repo_for_work.as_ref(),
+							&origin_for_work.tenant,
+							&manifest_for_work.coordinator,
+							&node.node_id,
+						)
+						.await?
+						{
+							remote.push(node);
+						}
+					}
+					stream::iter(remote.into_iter().map(Ok::<_, Error>))
+						// allow-same-task-mux: remote-Deployment HTTP preflight fan-out under SubmissionScope; each route lookup runs its DB tx on its own task, and abort must synchronously drop SubmissionScope
+						.try_for_each_concurrent(8, |node| {
+							let origin = &origin_for_work;
+							let seed = &seed;
+							let manifest = &manifest_for_work;
+							let repo = repo_for_work.as_ref();
+							async move {
+								let input = sealed_request(manifest, seed, origin, &node.node_id)?;
+								repo.remote_preflight(&node.node_id, &input).await
+							}
+						})
+						.await?;
+					repo_for_work
+						.fault(manifest_for_work.id, "coordinator.submit.before")
+						.await?;
+					*slot_for_work.lock().expect("submission status slot") =
+						Some(Submitted::Stored(stored));
+					Ok(())
+				})
+			}),
+		)
 		.await?;
-	if let Err(error) = source_checks(
-		scope.authority(),
-		manifest,
-		&seed,
-		&origin,
-		"transaction.submit",
-	)
-	.await
-	{
-		return finish(scope, Err(error)).await;
-	}
-	match scope.status(manifest.id).await {
-		Ok(existing) => {
-			let result = async {
-				scope.match_origin(manifest.id, &origin).await?;
-				if existing.manifest != json!(manifest) {
-					return Err(Error::Conflict("transaction manifest is immutable".into()));
-				}
-				Ok(existing)
-			}
-			.await;
-			return finish(scope, result).await;
-		}
-		Err(Error::NotFound(_)) => {}
-		Err(error) => return finish(scope, Err(error)).await,
-	}
-	scope.gate().await?;
-	let subjects = scope.authority().subjects().to_vec();
-	let mut scope = scope.into_submission()?;
-	let result = async {
-		// Admission remains uncommitted under the original authority locks until
-		// every remote preflight succeeds, including its current policy decision.
-		let stored = scope.submit(manifest, &seed, &origin).await?;
-		// A concurrent submission of the same manifest may have sealed it first.
-		let seed = stored.seed.clone();
-		let binding = Binding {
-			request: sealed_request(manifest, &seed, &origin, &manifest.coordinator)?,
-			local: origin.clone(),
-			subjects,
-		};
-		scope.bind(manifest.id, &binding).await?;
-		let mut remote = vec![];
-		for node in &manifest.participants {
-			if remote_node(
-				repository,
-				&origin.tenant,
-				&manifest.coordinator,
-				&node.node_id,
-			)
-			.await?
-			{
-				remote.push(node);
-			}
-		}
-		stream::iter(remote.into_iter().map(Ok::<_, Error>))
-			.try_for_each_concurrent(8, |node| {
-				let origin = &origin;
-				let seed = &seed;
-				async move {
-					let input = sealed_request(manifest, seed, origin, &node.node_id)?;
-					repository.remote_preflight(&node.node_id, &input).await
-				}
-			})
-			.await?;
-		repository
-			.fault(manifest.id, "coordinator.submit.before")
-			.await?;
-		Ok(stored)
-	}
-	.await;
-	let stored = finish_submission(scope, result).await?;
+	let submitted = slot
+		.lock()
+		.expect("submission status slot")
+		.take()
+		.ok_or_else(|| Error::Internal("authority scope lost its submission".into()))?;
+	let stored = match submitted {
+		Submitted::Replayed(existing) => return Ok(existing),
+		Submitted::Stored(stored) => stored,
+	};
 	repository
 		.fault(manifest.id, "coordinator.submit.after")
 		.await?;
@@ -191,58 +210,91 @@ pub async fn submit(
 }
 
 /// A source attempt survives process loss; only a durable outcome clears it.
-pub async fn issue(repository: &dyn AuthorityRepository, state: &Status, node: &str) -> Result<()> {
+pub async fn issue(
+	repository: Arc<dyn AuthorityRepository>,
+	state: &Status,
+	node: &str,
+) -> Result<()> {
 	let Some(origin) = repository.origin(state.id).await? else {
 		return Ok(());
 	};
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
-	let mut scope = repository.source(&origin, SourcePurpose::Protocol).await?;
-	let result = async {
-		source_checks(
-			scope.authority(),
-			&manifest,
-			&state.seed,
+	let state_id = state.id;
+	let state_seed = state.seed.clone();
+	let node_owned = node.to_owned();
+	let origin_for_work = origin.clone();
+	let repo_for_work = Arc::clone(&repository);
+	repository
+		.with_source(
 			&origin,
-			"transaction.submit",
+			SourcePurpose::Protocol,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					source_checks(
+						scope.authority(),
+						&manifest,
+						&state_seed,
+						&origin_for_work,
+						"transaction.submit",
+					)
+					.await?;
+					if node_owned != manifest.coordinator {
+						scope.trusted(&node_owned).await?;
+					}
+					scope.insert_attempt(state_id, &node_owned).await?;
+					repo_for_work
+						.fault(state_id, "authority.issue.before")
+						.await
+				})
+			}),
 		)
 		.await?;
-		if node != manifest.coordinator {
-			scope.trusted(node).await?;
-		}
-		scope.insert_attempt(state.id, node).await
-	}
-	.await;
-	repository.fault(state.id, "authority.issue.before").await?;
-	finish(scope, result).await?;
 	repository.fault(state.id, "authority.issue.after").await
 }
 
 pub async fn ticket(
-	repository: &dyn AuthorityRepository,
+	repository: Arc<dyn AuthorityRepository>,
 	id: Uuid,
 	node: &str,
 ) -> Result<Preflight> {
 	let origin = repository.origin(id).await?.ok_or(Error::Forbidden)?;
-	let mut scope = repository.source(&origin, SourcePurpose::Protocol).await?;
-	let result = async {
-		scope.trusted(node).await?;
-		let state = scope.status(id).await?;
-		if state.decision.is_some() || !scope.pending_attempt(id, node).await? {
-			return Err(Error::Forbidden);
-		}
-		let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
-		source_checks(
-			scope.authority(),
-			&manifest,
-			&state.seed,
+	let slot = Arc::new(Mutex::new(None::<Preflight>));
+	let slot_for_work = Arc::clone(&slot);
+	let node_owned = node.to_owned();
+	let origin_for_work = origin.clone();
+	repository
+		.with_source(
 			&origin,
-			"transaction.submit",
+			SourcePurpose::Protocol,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					scope.trusted(&node_owned).await?;
+					let state = scope.status(id).await?;
+					if state.decision.is_some() || !scope.pending_attempt(id, &node_owned).await? {
+						return Err(Error::Forbidden);
+					}
+					let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
+					source_checks(
+						scope.authority(),
+						&manifest,
+						&state.seed,
+						&origin_for_work,
+						"transaction.submit",
+					)
+					.await?;
+					let proof =
+						sealed_request(&manifest, &state.seed, &origin_for_work, &node_owned)?;
+					*slot_for_work.lock().expect("ticket proof slot") = Some(proof);
+					Ok(())
+				})
+			}),
 		)
 		.await?;
-		sealed_request(&manifest, &state.seed, &origin, node)
-	}
-	.await;
-	let proof = finish(scope, result).await?;
+	let proof = slot
+		.lock()
+		.expect("ticket proof slot")
+		.take()
+		.ok_or_else(|| Error::Internal("authority scope lost its proof".into()))?;
 	repository.fault(id, "authority.checked.after").await?;
 	Ok(proof)
 }
@@ -309,79 +361,80 @@ pub async fn require_owner(
 }
 
 pub async fn manage(
-	repository: &dyn AuthorityRepository,
+	repository: Arc<dyn AuthorityRepository>,
 	identity: &ExecutionPrincipal,
 	state: &Status,
 	action: &str,
 ) -> Result<()> {
-	let origin = require_owner(repository, identity, state.id).await?;
+	let origin = require_owner(repository.as_ref(), identity, state.id).await?;
 	let manifest: Manifest = serde_json::from_value(state.manifest.clone())?;
-	let mut scope = repository
-		.source(&Origin::from(identity), SourcePurpose::Protocol)
-		.await?;
-	scope.audit(action != "transaction.read");
-	let result = async {
-		source_checks(
-			scope.authority(),
-			&manifest,
-			&state.seed,
-			&origin,
-			"transaction.read",
+	let source_origin = Origin::from(identity);
+	let state_id = state.id;
+	let state_seed = state.seed.clone();
+	let action_owned = action.to_owned();
+	let repo_for_work = Arc::clone(&repository);
+	repository
+		.with_source(
+			&source_origin,
+			SourcePurpose::Protocol,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					scope.audit(action_owned != "transaction.read");
+					source_checks(
+						scope.authority(),
+						&manifest,
+						&state_seed,
+						&origin,
+						"transaction.read",
+					)
+					.await?;
+					if action_owned != "transaction.read" {
+						let authority = scope.authority();
+						let resource = authority.resource(
+							"transaction",
+							state_id,
+							json!({
+								"coordinator":manifest.coordinator,
+								"participants":manifest.participants.iter().map(|p| &p.node_id).collect::<Vec<_>>()
+							}),
+						);
+						authority.require(&resource, &action_owned).await?;
+					}
+					for node in &manifest.participants {
+						if remote_node(
+							repo_for_work.as_ref(),
+							&origin.tenant,
+							&manifest.coordinator,
+							&node.node_id,
+						)
+						.await?
+						{
+							let input =
+								sealed_request(&manifest, &state_seed, &origin, &node.node_id)?;
+							repo_for_work.remote_access(&node.node_id, &input).await?;
+						}
+					}
+					let sub = scope.submission()?;
+					if action_owned == "transaction.abort" {
+						sub.transition(
+							state_id,
+							CoordinatorTransition::Decide(CoordinatorDecision::Abort),
+							"subject requested abort",
+						)
+						.await?;
+						// The status is read in the same transaction after decision arbitration.
+						if sub.status(state_id).await?.decision.as_deref() == Some("COMMIT") {
+							return Err(Error::Conflict("commit is irrevocable".into()));
+						}
+						repo_for_work
+							.fault(state_id, "coordinator.abort.before")
+							.await?;
+					}
+					Ok(())
+				})
+			}),
 		)
 		.await?;
-		if action != "transaction.read" {
-			let authority = scope.authority();
-			let resource = authority.resource(
-				"transaction",
-				state.id,
-				json!({
-					"coordinator":manifest.coordinator,
-					"participants":manifest.participants.iter().map(|p| &p.node_id).collect::<Vec<_>>()
-				}),
-			);
-			authority.require(&resource, action).await?;
-		}
-		for node in &manifest.participants {
-			if remote_node(
-				repository,
-				&origin.tenant,
-				&manifest.coordinator,
-				&node.node_id,
-			)
-			.await?
-			{
-				let input = sealed_request(&manifest, &state.seed, &origin, &node.node_id)?;
-				repository.remote_access(&node.node_id, &input).await?;
-			}
-		}
-		Ok(())
-	}
-	.await;
-	if let Err(error) = result {
-		return finish(scope, Err(error)).await;
-	}
-	let mut scope = scope.into_submission()?;
-	let result = async {
-		if action == "transaction.abort" {
-			scope
-				.transition(
-					state.id,
-					CoordinatorTransition::Decide(CoordinatorDecision::Abort),
-					"subject requested abort",
-				)
-				.await?;
-			// The status is read in the same transaction after decision arbitration.
-			if scope.status(state.id).await?.decision.as_deref() == Some("COMMIT") {
-				return Err(Error::Conflict("commit is irrevocable".into()));
-			}
-			repository
-				.fault(state.id, "coordinator.abort.before")
-				.await?;
-		}
-		Ok(())
-	}
-	.await;
-	finish_submission(scope, result).await?;
 	if action == "transaction.abort" {
 		repository
 			.fault(state.id, "coordinator.abort.after")
@@ -391,7 +444,7 @@ pub async fn manage(
 }
 
 pub async fn read_access(
-	repository: &dyn AuthorityRepository,
+	repository: Arc<dyn AuthorityRepository>,
 	caller: &str,
 	input: &Preflight,
 ) -> Result<()> {
@@ -405,19 +458,28 @@ pub async fn read_access(
 	if bound.request != *input {
 		return Err(Error::Forbidden);
 	}
-	let mut scope = repository.mapped(input).await?;
-	scope.audit(false);
-	if Origin::from(&scope.authority().identity()) != bound.local {
-		return Err(Error::Forbidden);
-	}
-	let result = checks(
-		scope.authority(),
-		input,
-		repository.receiver().ok_or(Error::Forbidden)?,
-		"transaction.read",
-	)
-	.await;
-	finish(scope, result).await
+	let receiver = repository.receiver().ok_or(Error::Forbidden)?.to_owned();
+	let input_owned = input.clone();
+	repository
+		.with_mapped(
+			input,
+			Box::new(move |scope| {
+				Box::pin(async move {
+					scope.audit(false);
+					if Origin::from(&scope.authority().identity()) != bound.local {
+						return Err(Error::Forbidden);
+					}
+					checks(
+						scope.authority(),
+						&input_owned,
+						&receiver,
+						"transaction.read",
+					)
+					.await
+				})
+			}),
+		)
+		.await
 }
 
 #[cfg(test)]

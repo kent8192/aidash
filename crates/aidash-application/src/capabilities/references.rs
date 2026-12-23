@@ -2,7 +2,10 @@
 use crate::{
 	Error, Result,
 	capabilities::extraction,
-	ports::capabilities::references::{ReferenceRepository, ReferenceScope},
+	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode,
+		references::{ReferenceRepository, ReferenceScope, StagedText},
+	},
 };
 use aidash_domain::{
 	capabilities::{
@@ -18,7 +21,6 @@ use aidash_domain::{
 	},
 	registry::AgentConfig,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -296,60 +298,152 @@ pub async fn bound_files(
 	}
 	Ok(files)
 }
-/// A Reference file's extraction target: Runner requests with the uploader's
-/// authority, and the stored object its text is written to in parts.
-struct ExtractionTarget<'a> {
-	scope: &'a mut dyn ReferenceScope,
-	original: &'a FileEntry,
+/// Read and publish only while the same extraction is still authorized.
+/// The Runner sees the committed operation identity and no open scope.
+struct Extraction<'a> {
+	repository: &'a dyn ReferenceRepository,
+	expected: Record,
+	output: Option<Box<dyn StagedText>>,
 	size: u64,
-	stored: Option<(Uuid, String)>,
+	digest: Option<String>,
+}
+
+pub async fn check_current(scope: &mut dyn ReferenceScope, expected: &Record) -> Result<()> {
+	let current = get(scope, expected.id, "reference.upload").await?;
+	if current.revision != expected.revision
+		|| current.state != "extracting"
+		|| current.data != expected.data
+		|| current.owner != expected.owner
+	{
+		return Err(Error::Conflict("REFERENCE_CHANGED".into()));
+	}
+	Ok(())
+}
+
+pub async fn write_extraction(
+	scope: &mut dyn ReferenceScope,
+	record: &mut Record,
+	output: Option<(Box<dyn StagedText>, u64, String)>,
+) -> Result<()> {
+	if let Some((mut text, size, digest)) = output {
+		scope.begin_object("reference_extraction", size).await?;
+		let mut offset = 0;
+		while offset < size {
+			let part = text.read_part(offset).await?;
+			if part.is_empty() {
+				return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));
+			}
+			scope.write_original(&part).await?;
+			offset += part.len() as u64;
+		}
+		let (file_id, stored) = scope.finish_original(&digest).await?;
+		record.data["extraction"] = json!(FileEntry {
+			file_id,
+			path: "extracted.txt".into(),
+			size,
+			digest: stored,
+			media_type: "text/plain; charset=utf-8".into(),
+			scope: FileScope::References,
+			provenance: json!({"kind":"reference","id":record.id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
+		});
+	}
+	scope.update(record).await
+}
+
+impl Extraction<'_> {
+	async fn read_chunk(
+		&self,
+		outside: &mut crate::OutsideTx,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		self.repository
+			.read_checked_chunk(outside, &self.expected, file, offset)
+			.await
+	}
+
+	async fn request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		mut body: Option<Value>,
+	) -> Result<Value> {
+		if method == "POST"
+			&& path == extraction::JOBS
+			&& let Some(input) = &mut body
+		{
+			input["usage_tenant"] = json!(self.expected.tenant);
+		}
+		self.repository.request(outside, method, path, body).await
+	}
+
+	async fn update(&mut self, outside: &mut crate::OutsideTx, record: &mut Record) -> Result<()> {
+		let output = match self.output.take() {
+			Some(text) => {
+				let digest = self.digest.take().ok_or(Error::Forbidden)?;
+				Some((text, self.size, digest))
+			}
+			None => None,
+		};
+		self.repository
+			.update_checked(outside, &self.expected, record, output)
+			.await
+	}
+}
+
+struct ExtractionTarget<'a, 'o, 'r> {
+	outside: &'o mut crate::OutsideTx,
+	scope: &'a mut Extraction<'r>,
+	original: &'a FileEntry,
 }
 
 #[async_trait::async_trait]
-impl extraction::OriginalSource for ExtractionTarget<'_> {
+impl extraction::OriginalSource for ExtractionTarget<'_, '_, '_> {
 	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
 		if offset >= self.original.size {
 			return Ok(Vec::new());
 		}
-		self.scope.read_chunk(self.original, offset).await
+		self.scope
+			.read_chunk(self.outside, self.original, offset)
+			.await
 	}
 }
 
 /// Whether a Runner refusal says its state volume has no room for the
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
-	match error {
-		error
-			if error
-				.flattened_text()
-				.is_some_and(|text| text.contains("runner_disk_full")) =>
-		{
-			error.flattened_text()
-		}
-		Error::Runner(refusal)
-			if refusal.code
-				== crate::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
-		{
-			Some(refusal.to_string())
-		}
-		_ => None,
-	}
+	(error.runner_code() == Some(&ExecutionPodErrorCode::RunnerDiskFull)).then(|| error.to_string())
 }
 
 #[async_trait::async_trait]
-impl extraction::OutputTransfer for ExtractionTarget<'_> {
+impl extraction::OutputTransfer for ExtractionTarget<'_, '_, '_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		self.scope.request(method, path, body).await
+		self.scope.request(self.outside, method, path, body).await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
-		self.size = size;
-		self.scope.begin_object("reference_extraction", size).await
+		let mut output = self.scope.repository.stage_text()?;
+		output.begin(size).await?;
+		self.scope.output = Some(output);
+		self.scope.size = size;
+		Ok(())
 	}
 	async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-		self.scope.write_original(bytes).await
+		self.scope
+			.output
+			.as_mut()
+			.ok_or(Error::Forbidden)?
+			.write(bytes)
+			.await
 	}
 	async fn finish(&mut self, digest: &str) -> Result<()> {
-		self.stored = Some(self.scope.finish_original(digest).await?);
+		self.scope
+			.output
+			.as_mut()
+			.ok_or(Error::Forbidden)?
+			.finish(digest)
+			.await?;
+		self.scope.digest = Some(digest.to_owned());
 		Ok(())
 	}
 }
@@ -358,247 +452,266 @@ impl extraction::OutputTransfer for ExtractionTarget<'_> {
 /// committed before the Runner is asked, so a lost reply only observes or
 /// resumes the same parser. The extractor writes its text to a file that is
 /// fetched in parts (#1168 decision 6); nothing here holds the whole text.
-pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()> {
+pub async fn drive(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	id: Uuid,
+) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
-	let mut scope = repository.begin(&snapshot).await?;
-	let limits = scope.limits()?;
-	let result = Box::pin(async {
-		let mut record = get(&mut *scope, id, "reference.upload").await?;
-		if record.state != "extracting" {
-			return Ok(());
-		}
-		let original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
-		let operation: Uuid = serde_json::from_value(record.data["operation_id"].clone())?;
-		let path = format!("/v1/operations/{operation}");
-		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
-		if !limits.admission && record.data["instance"].is_null() {
-			// No dispatch intent was committed, so rollback can stop this
-			// upload without contacting or starting an execution environment.
-			record.state = "ready".into();
-			record.expires_at = None;
-			record.data["extraction_state"] = json!("admission_disabled");
-			return scope.update(&mut record).await;
-		}
-		let health = if limits.admission {
-			match scope.verified_health().await {
-				Ok(health) => health,
-				Err(_) => {
-					// Keep the original and retry after whoever runs the Deployment repairs the
-					// deployment; never start a parser under different limits.
-					record.data["extraction_state"] = json!("runtime_unavailable");
-					return scope.update(&mut record).await;
-				}
+	let (limits, mut record) = repository.read_for_drive(outside, &snapshot, id).await?;
+	let mut scope = Extraction {
+		repository,
+		expected: record.clone(),
+		output: None,
+		size: 0,
+		digest: None,
+	};
+	if record.state != "extracting" {
+		return Ok(());
+	}
+	let original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
+	let operation: Uuid = serde_json::from_value(record.data["operation_id"].clone())?;
+	let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
+	if !limits.admission && record.data["instance"].is_null() {
+		// No dispatch intent was committed, so rollback can stop this
+		// upload without contacting or starting an execution environment.
+		record.state = "ready".into();
+		record.expires_at = None;
+		record.data["extraction_state"] = json!("admission_disabled");
+		return scope.update(outside, &mut record).await;
+	}
+	let health = if limits.admission {
+		match repository.verified_health(outside).await {
+			Ok(health) => health,
+			Err(_) => {
+				// Keep the original and retry after whoever runs the Deployment repairs the
+				// deployment; never start a parser under different limits.
+				record.data["extraction_state"] = json!("runtime_unavailable");
+				return scope.update(outside, &mut record).await;
 			}
-		} else {
-			scope.request("GET", "/v1/health", None).await?
+		}
+	} else {
+		scope.request(outside, "GET", "/v1/health", None).await?
+	};
+	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
+	if health["verified"] != true || health["image"] != image {
+		return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
+	}
+	if record.data["instance"].is_null() {
+		// Count the pages first: the extraction gets 30 s for each
+		// (#1168 decision 6). A document the count cannot open settles now.
+		let counted = {
+			let mut target = ExtractionTarget {
+				outside,
+				scope: &mut scope,
+				original: &original,
+			};
+			extraction::count(
+				&mut target,
+				&extraction::Original {
+					size: original.size,
+					digest: original.digest.clone(),
+				},
+			)
+			.await
 		};
-		let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
-		if health["verified"] != true || health["image"] != image {
-			return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
-		}
-		if record.data["instance"].is_null() {
-			// Count the pages first: the extraction gets 30 s for each
-			// (#1168 decision 6). A document the count cannot open settles now.
-			let counted = {
-				let mut target = ExtractionTarget {
-					scope: &mut *scope,
-					original: &original,
-					size: 0,
-					stored: None,
+		let units = match counted {
+			Ok(extraction::Counted::Units(units)) => units,
+			Ok(extraction::Counted::Settled(state)) => {
+				finish_extraction(&mut record, &state, &digest);
+				record.data["receipt_pending"] = json!(false);
+				return scope.update(outside, &mut record).await;
+			}
+			Err(error) => {
+				let Some(reason) = disk_full(&error) else {
+					return Err(error);
 				};
-				extraction::count(
-					&mut target,
-					&extraction::Original {
-						size: original.size,
-						digest: original.digest.clone(),
-					},
-				)
-				.await
-			};
-			let units = match counted {
-				Ok(extraction::Counted::Units(units)) => units,
-				Ok(extraction::Counted::Settled(state)) => {
-					finish_extraction(&mut record, &state, &digest);
-					record.data["receipt_pending"] = json!(false);
-					return scope.update(&mut record).await;
-				}
-				Err(error) => {
-					let Some(reason) = disk_full(&error) else {
-						return Err(error);
-					};
-					record.data["extraction_state"] = json!("runner_disk_full");
-					record.data["extraction_reason"] = json!(reason);
-					return scope.update(&mut record).await;
-				}
-			};
-			// The admission intent survives a lost HTTP reply. Retrying this
-			// immutable operation identity only observes or resumes that parser.
-			// The command and its time, from the counted pages, are pinned with it.
-			let (code, seconds) = extraction::rules::extraction_command(units);
-			record.data["instance"] = health["instance"].clone();
-			record.data["dispatch_pending"] = json!(true);
-			record.data["command"] = json!({"code":code,"seconds":seconds,"units":units});
-			record.data["extraction_reason"] = Value::Null;
-			return scope.update(&mut record).await;
-		}
-		if record.data["instance"] != health["instance"] {
-			record.state = "failed".into();
-			record.data["extraction_state"] = json!("runtime_lost");
-			return scope.update(&mut record).await;
-		}
-		let observed = if !limits.admission {
-			// An intent may have reached the runner before a lost reply.
-			// Cancel by its immutable identity; never submit or stage anew.
-			scope
-				.request("POST", &format!("{path}/cancel"), None)
-				.await?
-		} else if record.data["dispatch_pending"] == true {
-			let code = record.data["command"]["code"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let seconds = record.data["command"]["seconds"]
-				.as_u64()
-				.ok_or(Error::Forbidden)?;
-			let units = record.data["command"]["units"]
-				.as_u64()
-				.ok_or(Error::Forbidden)?;
-			let outputs = [
-				extraction::rules::EXTRACTION_OUTPUT,
-				extraction::rules::OUTLINE_OUTPUT,
-			];
-			let request = extraction::rules::OperationRequest {
-				operation,
-				area: id,
-				digest: &digest,
-				code,
-				seconds,
-				file: original.file_id,
+				record.data["extraction_state"] = json!("runner_disk_full");
+				record.data["extraction_reason"] = json!(reason);
+				return scope.update(outside, &mut record).await;
+			}
+		};
+		// The admission intent survives a lost HTTP reply. Retrying this
+		// immutable operation identity only observes or resumes that parser.
+		// The command and its time, from the counted pages, are pinned with it.
+		let seconds = extraction::rules::document_seconds(units);
+		let mut target = ExtractionTarget {
+			outside,
+			scope: &mut scope,
+			original: &original,
+		};
+		let job = extraction::manifest(
+			&mut target,
+			&extraction::Original {
 				size: original.size,
-				file_digest: &original.digest,
-				outputs: &outputs,
-				work_units: units,
-				// The receipt sweep acknowledges it; revocation may still ask.
-				release_on_ack: false,
-			};
-			match scope
-				.request("POST", "/v1/operations", Some(request.body()))
-				.await
-			{
-				Ok(observed) => observed,
-				Err(error) => {
-					// No room on the Runner's state volume: keep the intent and
-					// retry, showing the person which volume is full.
-					let Some(reason) = disk_full(&error) else {
-						return Err(error);
-					};
-					record.data["extraction_state"] = json!("runner_disk_full");
-					record.data["extraction_reason"] = json!(reason);
-					return scope.update(&mut record).await;
-				}
-			}
-		} else {
-			scope.request("GET", &path, None).await?
+				digest: original.digest.clone(),
+			},
+			operation,
+			extraction::extract(seconds)?,
+			seconds,
+		)
+		.await?;
+		record.data["instance"] = health["instance"].clone();
+		record.data["dispatch_pending"] = json!(true);
+		record.data["document_job"] = json!(job);
+		record.data["extraction_reason"] = Value::Null;
+		return scope.update(outside, &mut record).await;
+	}
+	let path = extraction::path(operation);
+	if record.data["instance"] != health["instance"] {
+		// Only an extraction that was sent can be lost. This Runner may also be
+		// the one that accepted it, when the reply did not arrive.
+		let unsent =
+			record.data["dispatch_pending"] == true && record.data["extraction_sent"] != true;
+		let kept = unsent
+			|| record.data["document_job"].is_object()
+				&& scope.request(outside, "GET", &path, None).await?["status"] != "absent";
+		if !kept {
+			lifecycle::lose_extraction(&mut record, limits.admission);
+			return scope.update(outside, &mut record).await;
+		}
+		record.data["instance"] = health["instance"].clone();
+	}
+	if !record.data["document_job"].is_object() {
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). An absence the Runner verifies means the extraction is lost and
+		// starts anew as an isolated job; any other answer keeps the row.
+		if scope.request(outside, "GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("Missing document job identity".into()));
+		}
+		lifecycle::lose_extraction(&mut record, limits.admission);
+		return scope.update(outside, &mut record).await;
+	}
+	let observed = if !limits.admission {
+		scope
+			.request(
+				outside,
+				"POST",
+				&format!("{path}/cancel"),
+				Some(extraction::cancel_body(&record.data)?),
+			)
+			.await?
+	} else if record.data["dispatch_pending"] == true {
+		if record.data["extraction_sent"] != true {
+			// Saved first, so that a lost reply still counts as a request.
+			record.data["extraction_sent"] = json!(true);
+			scope.update(outside, &mut record).await?;
+			scope.expected = record.clone();
+		}
+		let mut target = ExtractionTarget {
+			outside,
+			scope: &mut scope,
+			original: &original,
 		};
-		match observed["status"].as_str() {
-			Some("awaiting_files") => {
-				let mut offset = 0;
-				while offset < original.size {
-					let bytes = scope.read_chunk(&original, offset).await?;
-					scope
-						.request(
-							"POST",
-							&format!("{path}/inputs/{}?offset={offset}", original.file_id),
-							Some(json!({"data":STANDARD.encode(&bytes)})),
-						)
-						.await?;
-					offset += bytes.len() as u64;
+		match extraction::upload(
+			&mut target,
+			serde_json::from_value(record.data["document_job"].clone())?,
+		)
+		.await
+		{
+			Ok(observed) => {
+				// There is room again, so an earlier wait no longer applies.
+				if record.data["extraction_state"] == "runner_disk_full" {
+					record.data["extraction_state"] = Value::Null;
+					record.data["extraction_reason"] = Value::Null;
 				}
-				scope
-					.request("POST", &format!("{path}/start"), None)
-					.await?;
-				record.data["dispatch_pending"] = json!(false);
+				observed
 			}
-			Some("completed") if observed["termination_confirmed"] == true => {
-				if !limits.admission {
-					finish_extraction(&mut record, "admission_disabled", &digest);
-					return scope.update(&mut record).await;
-				}
-				let mut target = ExtractionTarget {
-					scope: &mut *scope,
-					original: &original,
-					size: 0,
-					stored: None,
+			Err(error) => {
+				// No room on the Runner's state volume: keep the intent and
+				// retry, showing the person which volume is full.
+				let Some(reason) = disk_full(&error) else {
+					return Err(error);
 				};
-				let Some(extracted) =
-					extraction::settle_extraction(&mut target, operation, &observed).await?
-				else {
-					finish_extraction(&mut record, "extraction_failed", &digest);
-					return scope.update(&mut record).await;
-				};
-				let size = target.size;
-				if let Some((file_id, stored)) = target.stored.take() {
-					record.data["extraction"] = json!(FileEntry {
-						file_id,
-						path: "extracted.txt".into(),
-						size,
-						digest: stored,
-						media_type: "text/plain; charset=utf-8".into(),
-						scope: FileScope::References,
-						provenance: json!({"kind":"reference","id":id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
-					});
-				}
-				record.data["pages_without_text"] = json!(extracted.summary.pages_without_text);
-				record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
-				// Top-level PDF bookmarks, for a Reference Document's table of contents.
-				record.data["bookmarks"] = json!(extracted.bookmarks);
-				record.data["bookmarks_omitted"] = json!(extracted.bookmarks_omitted);
-				record.data["page_count"] = json!(extracted.summary.page_count);
-				finish_extraction(&mut record, &extracted.summary.state, &digest);
+				record.data["extraction_state"] = json!("runner_disk_full");
+				record.data["extraction_reason"] = json!(reason);
+				return scope.update(outside, &mut record).await;
 			}
-			Some("failed" | "cancelled") if observed["termination_confirmed"] == true => {
-				finish_extraction(
-					&mut record,
-					if limits.admission {
-						"extraction_failed"
-					} else {
-						"admission_disabled"
-					},
-					&digest,
-				);
+		}
+	} else {
+		scope.request(outside, "GET", &path, None).await?
+	};
+	let observed = if observed["status"] != "absent" {
+		extraction::verify(operation, observed)?
+	} else {
+		observed
+	};
+	if observed["termination_confirmed"] == true {
+		record.data["result_digest"] = observed["result_digest"].clone();
+	}
+	match observed["status"].as_str() {
+		Some("completed") if observed["termination_confirmed"] == true => {
+			if !limits.admission {
+				finish_extraction(&mut record, "admission_disabled", &digest);
+				return scope.update(outside, &mut record).await;
 			}
-			Some("uncertain" | "absent") => {
-				record.state = "ready".into();
-				record.expires_at = None;
-				record.data["extraction_state"] = json!(if limits.admission {
+			let mut target = ExtractionTarget {
+				outside,
+				scope: &mut scope,
+				original: &original,
+			};
+			let Some(extracted) =
+				extraction::settle_extraction(&mut target, operation, &observed).await?
+			else {
+				finish_extraction(&mut record, "extraction_failed", &digest);
+				return scope.update(outside, &mut record).await;
+			};
+			record.data["pages_without_text"] = json!(extracted.summary.pages_without_text);
+			record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
+			// Top-level PDF bookmarks, for a Reference Document's table of contents.
+			record.data["bookmarks"] = json!(extracted.bookmarks);
+			record.data["bookmarks_omitted"] = json!(extracted.bookmarks_omitted);
+			record.data["page_count"] = json!(extracted.summary.page_count);
+			finish_extraction(&mut record, &extracted.summary.state, &digest);
+		}
+		Some("failed" | "cancelled") if observed["termination_confirmed"] == true => {
+			finish_extraction(
+				&mut record,
+				if limits.admission {
 					"extraction_failed"
 				} else {
 					"admission_disabled"
-				});
-			}
-			Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
-				record.data["dispatch_pending"] = json!(false);
-			}
-			_ => return Err(Error::Conflict("EXTRACTION_STATE_UNAVAILABLE".into())),
+				},
+				&digest,
+			);
 		}
-		scope.update(&mut record).await
-	})
-	.await;
-	scope.finish(result).await
+		Some("uncertain") if observed["termination_confirmed"] != true => {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		// The Runner lost its record. That says nothing about the document.
+		Some("absent") if limits.admission => lifecycle::lose_extraction(&mut record, true),
+		Some("absent") => {
+			record.state = "ready".into();
+			record.expires_at = None;
+			record.data["extraction_state"] = json!("admission_disabled");
+		}
+		Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
+			record.data["dispatch_pending"] = json!(false);
+		}
+		_ => return Err(Error::Conflict("EXTRACTION_STATE_UNAVAILABLE".into())),
+	}
+	scope.update(outside, &mut record).await
 }
 #[derive(Default)]
 pub struct Cursor {
 	active: Uuid,
 	receipt: Uuid,
 }
-pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) -> Result<()> {
+pub async fn sweep(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	cursor: &mut Cursor,
+) -> Result<()> {
 	let ids = repository.active(cursor.active).await?;
 	if ids.is_empty() {
 		cursor.active = Uuid::nil();
 	}
 	for id in ids {
 		cursor.active = id;
-		if let Err(error) = Box::pin(drive(repository, id)).await {
+		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id,%error,"reference extraction pending");
+			outside.continue_after(error)?;
 		}
 	}
 	let receipts = repository.receipts(cursor.receipt).await?;
@@ -617,19 +730,78 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 				continue;
 			}
 		};
-		if repository
+		let path = extraction::path(operation);
+		let Some(digest) = data["result_digest"].as_str() else {
+			continue;
+		};
+		let answer = repository
 			.request(
+				outside,
 				"POST",
-				&format!("/v1/operations/{operation}/ack"),
-				Some(json!({"digest":data["runner_digest"]})),
+				&format!("{path}/ack"),
+				Some(extraction::proof(digest)),
 			)
-			.await
-			.is_ok()
-		{
+			.await;
+		let acknowledged = match answer {
+			Ok(reply) if reply["acknowledged"] == true => true,
+			// The result is saved here, and the Runner keeps nothing to release.
+			Err(error)
+				if error.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound) =>
+			{
+				true
+			}
+			_ => reacknowledge(outside, repository, operation, &path, Some(digest)).await,
+		};
+		if acknowledged {
 			repository.acknowledge(id).await?;
 		}
 	}
 	Ok(())
+}
+
+/// Recovers a Document receipt whose persisted proof the Runner refused.
+///
+/// Acknowledging a stopped job may harvest output it had not yet collected,
+/// which changes its result digest. The settled Reference keeps no output from
+/// an uncertain job, so the refreshed receipt is acknowledged as it stands. A
+/// receipt of this same operation that is already acknowledged, with its stop
+/// confirmed, means an earlier pass acknowledged the refreshed receipt and
+/// lost the reply, so it is done.
+async fn reacknowledge(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	operation: Uuid,
+	path: &str,
+	persisted: Option<&str>,
+) -> bool {
+	use aidash_runner_protocol::isolated::{IsolatedProfile, IsolatedReceipt};
+	let Ok(observed) = repository.request(outside, "GET", path, None).await else {
+		return false;
+	};
+	let Ok(receipt) = serde_json::from_value::<IsolatedReceipt>(observed) else {
+		return false;
+	};
+	if receipt.operation_id != operation
+		|| receipt.profile != IsolatedProfile::Document
+		|| !receipt.termination_confirmed
+	{
+		return false;
+	}
+	if receipt.acknowledged {
+		return true;
+	}
+	let Some(digest) = receipt
+		.result_digest
+		.filter(|digest| Some(digest.as_str()) != persisted)
+	else {
+		return false;
+	};
+	matches!(
+		repository
+			.request(outside, "POST", &format!("{path}/ack"), Some(extraction::proof(&digest)))
+			.await,
+		Ok(reply) if reply["acknowledged"] == true
+	)
 }
 
 #[cfg(test)]

@@ -71,7 +71,12 @@ struct EndpointIssuer {
 }
 #[async_trait]
 impl TokenIssuer for EndpointIssuer {
-	async fn mint(&self, context: &Context, row: &ProviderCredential) -> Result<Access> {
+	async fn mint(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		row: &ProviderCredential,
+	) -> Result<Access> {
 		row.require_active()?;
 		self.mints.lock().unwrap().push((context.clone(), row.id));
 		Ok(Access {
