@@ -1,6 +1,6 @@
 # Park Runs on environment failures
 
-Amended by ADR 0255 (2026-12-22, #2199): Runner answers have explicit wait classes, and only no answer or a condition that ends by itself is waited out, for up to 24 hours. A patch with no receipt is applied again with the same claim when the Scratch Space volume is unchanged, although Aidash has not established that the first request never started. An unknown outcome is checked against Aidash's records, then by the Agent, then by a person.
+Amended by ADR 0258 (2026-12-22, #2199): Runner answers have explicit wait classes, and only no answer or a condition that ends by itself is waited out, for up to 24 hours. A patch with no receipt is applied again with the same claim when the Scratch Space volume is unchanged, although Aidash has not established that the first request never started. An unknown outcome is checked against Aidash's records, then by the Agent, then by a person.
 
 Decided on 2026-11-30 for #1184 and related issues.
 

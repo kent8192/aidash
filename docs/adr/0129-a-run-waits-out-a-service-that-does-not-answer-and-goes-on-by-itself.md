@@ -1,6 +1,6 @@
 # A Run waits out a service that does not answer and goes on by itself
 
-Amended by ADR 0255 (2026-12-22, #2199): for the Runner's answers, the 24-hour wait is only for no answer or a condition that ends by itself. A condition a person must fix, or a code Aidash does not know, is retried after 2, 4, 8, 16 and 32 seconds, and then a person is told that an operator is needed.
+Amended by ADR 0258 (2026-12-22, #2199): for the Runner's answers, the 24-hour wait is only for no answer or a condition that ends by itself. A condition a person must fix, or a code Aidash does not know, is retried after 2, 4, 8, 16 and 32 seconds, and then a person is told that an operator is needed.
 
 Decided on 2026-11-11 in #875 (theme C of #872), with bug #906. Amends ADR 0007, 0013, 0020, 0059, 0066 and 0117, and corrects ADR 0070 and ADR 0116. Amended by ADR 0184: each dependency has one Outage with a representative retry, while Budget and Sleep stays per Run.
 

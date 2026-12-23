@@ -1,6 +1,6 @@
 # Tool calls are Failed or Uncertain, and an idempotent declaration makes a call replay-safe
 
-Amended by ADR 0255 (2026-12-22, #2199): an Uncertain Call of a tool that is not replay-safe no longer always waits for a person. Aidash consults its own records, then the Agent if the tool names the Agent as its checker and the Run has the reading tool, then a person. The model reads Failed and Uncertain Calls as typed results.
+Amended by ADR 0258 (2026-12-22, #2199): an Uncertain Call of a tool that is not replay-safe no longer always waits for a person. Aidash consults its own records, then the Agent if the tool names the Agent as its checker and the Run has the reading tool, then a person. The model reads Failed and Uncertain Calls as typed results.
 
 Decided on 2026-10-30 for #594. A Tenant HTTP tool that answered 422, or whose service refused the connection, left its invocation unfinished. The worker retried the step, found the unfinished invocation and asked a person to reconcile an effect that never happened, telling them the worker had stopped. The model never saw the failure.
 

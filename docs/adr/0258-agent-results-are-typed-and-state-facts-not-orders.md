@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-# 0255. Agent results are typed, state facts and leave the next action to the Agent
+# 0258. Agent results are typed, state facts and leave the next action to the Agent
 
 Decided on 2026-12-22 in the [#2199](https://github.com/kent8192/aidash/issues/2199) grilling; the shape of the result was fixed on 2026-12-23. It covers [#2188](https://github.com/kent8192/aidash/issues/2188), [#2189](https://github.com/kent8192/aidash/issues/2189) and [#2190](https://github.com/kent8192/aidash/issues/2190). It amends [ADR 0120](0120-a-refusal-after-the-gate-pauses-only-when-a-person-on-the-runs-node-can-lift-it.md), [ADR 0129](0129-a-run-waits-out-a-service-that-does-not-answer-and-goes-on-by-itself.md), [ADR 0183](0183-park-environment-failures.md), [ADR 0106](0106-tool-calls-are-failed-or-uncertain-and-an-idempotent-declaration-makes-a-call-replay-safe.md), [ADR 0186](0186-correct-harmless-tool-input.md) and [ADR 0253](0253-task-settlement-typed-failures-and-deliverable-lineage.md).
 
