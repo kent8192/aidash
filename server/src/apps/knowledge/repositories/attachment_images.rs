@@ -97,7 +97,9 @@ async fn row(
 		attachment_id,
 	} = source
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Internal(
+			"attachment image lookup was given another source".into(),
+		));
 	};
 	Ok(rows(lease, thread, &[*attachment_id])
 		.await?
@@ -221,9 +223,15 @@ pub(crate) async fn query(
 		attachment_id: input.attachment_id,
 	};
 	if !visible(lease, thread, &source).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
-	let row = row(lease, thread, &source).await?.ok_or(Error::Forbidden)?;
+	let row = row(lease, thread, &source)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if row.sha256 != input.expected_digest {
 		return Err(Error::Conflict("ATTACHMENT_CHANGED".into()));
 	}

@@ -107,7 +107,9 @@ pub(crate) async fn current_vectors(
 		return Ok(BTreeMap::new());
 	};
 	if units.iter().any(|unit| unit.bank != first.bank) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let index = index(lease, &first.bank, embedding).await?;
 	let mut vectors = BTreeMap::new();
@@ -130,7 +132,9 @@ pub(crate) async fn current(
 	}
 	let bank = &units[0].bank;
 	if units.iter().any(|unit| &unit.bank != bank) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let index = index(lease, bank, embedding).await?;
 	aidash_domain::memory::graph::validate_capacity(&policy.bounds, embedding.dimensions)?;

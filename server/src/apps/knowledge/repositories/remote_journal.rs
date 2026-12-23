@@ -227,7 +227,9 @@ impl JournalRepository for Repository<'_> {
 				.bind(id)
 				.fetch_optional(store.pool.in_scope(&self.scope))
 				.await?
-				.ok_or(NativeError::Forbidden)?;
+				.ok_or(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				Ok(record)
 			},
 		)
@@ -714,7 +716,10 @@ impl JournalScope for Scope<'_> {
 		let Some(context) = &receipt.memory else {
 			return Ok(());
 		};
-		let binding = receipt.binding.native().ok_or(Error::Forbidden)?;
+		let binding = receipt
+			.binding
+			.native()
+			.ok_or_else(|| Error::Internal("memory receipt has no native binding".into()))?;
 		let deadline = self.deadline;
 		let tx = self.connection();
 		let capacity = super::remote_memory_reads::capacity(

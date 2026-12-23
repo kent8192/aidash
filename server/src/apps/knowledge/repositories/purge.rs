@@ -136,17 +136,17 @@ pub(crate) async fn sweep(
 				)
 				.scalar_optional(&mut **lease.tx())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				repository::lock_thread(lease, thread, true).await?;
 				// The bank settings (2650) and the bank (2660), then every Unit and
 				// gate this purge writes (2800 to 2865), then its job (2980).
 				repository::claim_bank_by_id(lease, bank).await?;
-				let settings = super::bank_settings::get_by_id(lease, bank)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let unit = units::load(lease, id, true)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let settings = super::bank_settings::get_by_id(lease, bank).await?.ok_or(
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible),
+				)?;
+				let unit = units::require(lease, id, true).await?;
 				// A person's deletion copied the quote into marks and notices.
 				let copies = super::deletion_marks::hold_copies(lease, id).await?;
 				let mut job_query = Query::select();

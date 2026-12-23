@@ -794,7 +794,11 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 				},
 			)
 			.await;
-			assert!(matches!(outcome, Err(Error::Forbidden)), "{}", subject);
+			assert!(
+				outcome.as_ref().is_err_and(Error::is_forbidden),
+				"{}",
+				subject
+			);
 		}
 		if subject == "reader" {
 			for action in [
@@ -808,7 +812,7 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 					},
 				},
 			] {
-				assert!(matches!(
+				assert!(
 					memory::operate(
 						&store,
 						&actor,
@@ -819,9 +823,9 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 							action
 						}
 					)
-					.await,
-					Err(Error::Forbidden)
-				));
+					.await
+					.is_err_and(|error| error.is_forbidden())
+				);
 			}
 		}
 	}

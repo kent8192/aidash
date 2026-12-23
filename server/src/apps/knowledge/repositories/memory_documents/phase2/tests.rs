@@ -88,7 +88,9 @@ async fn active(tx: &mut Tx, job: &Job) -> Result<Document> {
 	documents(tx, TENANT, ids)
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 fn job(scope: MemoryScope, path: &str) -> Job {
 	Job {
@@ -238,7 +240,9 @@ async fn independent_grants_secondary_learning_and_exact_entry_reads(
 	for doc in [old, secondary, topic] {
 		assert!(matches!(
 			read_revision(&mut tx, TENANT, "bob", doc.id, doc.revision, None).await,
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible
+			))
 		));
 	}
 	assert!(active(&mut tx, &a).await.is_err());
@@ -430,7 +434,9 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 			None
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible
+		))
 	));
 }
 

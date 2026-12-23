@@ -149,19 +149,27 @@ async fn require_connection(
 		GatewayLock::OauthConnection(id).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let owner: String = row.try_get("subject")?;
 	let access_until: Option<DateTime<Utc>> = row.try_get("access_expires_at")?;
 	let refresh_until: Option<DateTime<Utc>> = row.try_get("refresh_expires_at")?;
 	let granted_scopes: Vec<String> = row.try_get("scopes")?;
 	let now = Utc::now();
-	if owner != access.identity.subject
-		|| (access_until.is_some_and(|until| until <= now)
-			&& refresh_until.is_some_and(|until| until <= now))
+	if owner != access.identity.subject {
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
+	}
+	if (access_until.is_some_and(|until| until <= now)
+		&& refresh_until.is_some_and(|until| until <= now))
 		|| declared_scopes
 			.is_some_and(|scopes| granted_scopes.iter().any(|scope| !scopes.contains(scope)))
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		));
 	}
 	let resource: String = row.try_get("resource")?;
 	aidash_domain::oauth_connections::validate_destination(&resource, endpoint)?;
@@ -198,7 +206,9 @@ pub(super) async fn source(
 	let alias: String = discovered.try_get("tool")?;
 	let result: Value = discovered.try_get("result")?;
 	if !citable_tool_result(&result) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let run: Run = crate::database::query_as(
 		&Query::select()
@@ -221,10 +231,14 @@ pub(super) async fn source(
 					&& binding.alias.as_deref() == Some(alias.as_str())
 			})
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let access = lease.require_access()?;
 	if binding.identity.registry_deployment != access.node_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	visibility.require(Some(access), run.metadata()).await?;
 	let (endpoint, scopes) = read_only_mcp(&binding.definition)?;

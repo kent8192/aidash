@@ -274,7 +274,9 @@ impl<'a> Reader<'a> {
 		// Only a shared bank of another Thread can hold a fact without a
 		// source Thread; `permits` admits nothing else from it.
 		if !thread_read && (local || bank.participant.is_some()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		let (scope, revision) = if local {
 			(SharingScope::default(), 0)
@@ -513,7 +515,9 @@ pub(crate) async fn require_unit_in_with_scopes(
 		reader = reader.with_published_node(lease, &unit.bank, run).await?;
 	}
 	if !reader.permits(lease, unit, bound).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
 }
@@ -1069,7 +1073,7 @@ mod tests {
 					)
 					.await;
 					assert!(
-						matches!(&result, Err(Error::Forbidden)),
+						result.as_ref().is_err_and(Error::is_forbidden),
 						"an initial built-in bank must still require the requester read: {result:?}"
 					);
 					Ok(())

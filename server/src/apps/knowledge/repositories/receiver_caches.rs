@@ -137,17 +137,17 @@ pub(crate) async fn record(
 		.iter()
 		.map(|bank| bank.cache_max_age_seconds)
 		.min()
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("receiver cache binding declares no bank".into()))?;
 	let attempts = binding
 		.banks
 		.iter()
 		.map(|bank| bank.cache_max_attempts)
 		.min()
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("receiver cache binding declares no bank".into()))?;
 	let expires = receipt
 		.retrieved_at
 		.checked_add_signed(Duration::seconds(age as i64))
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Invalid("memory receipt expiry is out of range".into()))?;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_receiver_caches"))
@@ -191,7 +191,7 @@ pub(crate) async fn record(
 	.await?;
 	let gate = lock_with_deadline(tx, run, None, "receiver_cache_record")
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("receiver cache gate was not recorded".into()))?;
 	if gate.invalidated || gate.state != "pending" || gate.expires_at <= Utc::now() {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Invalidated,

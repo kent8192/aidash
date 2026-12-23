@@ -23,7 +23,9 @@ pub(crate) async fn retained_source(lease: &mut Lease<'_>, id: Uuid) -> Result<(
 		GatewayLock::Publication(id).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	Ok((row.try_get("source_id")?, row.try_get("source_revision")?))
 }
 
@@ -39,7 +41,9 @@ pub(crate) async fn source(lease: &mut Lease<'_>, id: Uuid, revision: i64) -> Re
 		GatewayLock::Publication(id).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if row.try_get::<i64>("revision")? != revision || row.try_get::<bool>("deleted")? {
 		return Err(Error::Conflict("memory disclosure grant changed".into()));
 	}
@@ -65,7 +69,9 @@ pub(crate) async fn check(
 		GatewayLock::Publication(id).late(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	if row.try_get::<i64>("revision")? != revision || row.try_get::<bool>("deleted")? {
 		return Err(Error::Conflict("memory disclosure grant changed".into()));
 	}
@@ -86,7 +92,9 @@ pub(crate) async fn check(
 		participant: bank.try_get("participant_id")?,
 	};
 	if destination.thread != thread || destination.participant.is_some() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	units::authorize(lease, &destination, "memory.read").await?;
 	let source_id: Uuid = row.try_get("source_id")?;
@@ -101,7 +109,9 @@ pub(crate) async fn check(
 			subject: saved.subject,
 		};
 		if identity.tenant != destination.tenant || !saved.subjects.contains(&identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		if let Some(access) = lease.access() {
 			let mut publisher = access.publisher_view(identity, saved.subjects).await?;
@@ -131,7 +141,9 @@ pub(crate) async fn check(
 			.iter()
 			.any(|s| !crate::authorization::identity::enabled(&snapshot, s))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AccountSuspended,
+			));
 		}
 		let proof = lease.proof();
 		let mut access = crate::authorization::access::Access::borrow(
@@ -161,7 +173,9 @@ pub(crate) async fn check(
 			|| !saved.tenant.is_empty()
 			|| !saved.subjects.is_empty()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut source = if lease.proof() {
 			Lease::BorrowedProofWithoutSubject(lease.tx())
@@ -189,9 +203,7 @@ async fn check_source(
 	visits: &mut usize,
 	reader: Option<Uuid>,
 ) -> Result<()> {
-	let source = units::load(lease, id, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let source = units::require(lease, id, false).await?;
 	if source.bank.thread != destination.thread
 		|| source.bank.home != destination.home
 		|| source.bank.tenant != destination.tenant
@@ -246,12 +258,10 @@ pub(crate) async fn publish(
 		bounds.max_graph_visits,
 	)
 	.await?;
-	let original = units::load(lease, *id, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let original = units::require(lease, *id, false).await?;
 	let destination = repository::bank_id(lease, &mutation.bank, true)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or_else(|| Error::Internal("memory bank was not created".into()))?;
 	let grant = mutation.operation_id;
 	if let Some(existing) = native::query(
 		&Query::select()

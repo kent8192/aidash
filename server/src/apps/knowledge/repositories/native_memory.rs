@@ -53,9 +53,20 @@ pub(crate) async fn lock_thread(
 	)
 	.await?;
 	if found.is_none() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	Ok(())
+}
+
+/// [`bank_id`] for a bank the caller names: an absent one reads like a hidden one.
+pub(crate) async fn require_bank_id(lease: &mut Lease<'_>, bank: &Bank) -> Result<Uuid> {
+	bank_id(lease, bank, false)
+		.await?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))
 }
 
 pub(crate) async fn bank_id(
@@ -489,7 +500,9 @@ async fn mutate_from(
 						id,
 					)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				let receipt = match checked_receipt {
 					Some(receipt) => receipt,
 					None => lock_receipt(lease, mutation.operation_id).await?,
@@ -514,7 +527,9 @@ async fn mutate_from(
 						id,
 					)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				if mutation.bank.participant.is_none() {
 					use aidash_domain::registry::bindings::memory_defaults;
 					if mutation.provider.id == memory_defaults::MEMORY_ID
@@ -537,15 +552,15 @@ async fn mutate_from(
 				));
 			}
 			super::bank_settings::ensure(lease, &mutation.bank, &mutation.provider).await?;
-			let id = bank_id(lease, &mutation.bank, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let id = require_bank_id(lease, &mutation.bank).await?;
 			let proof = lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
 				lease.tx(),
 				id,
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 			let receipt = match checked_receipt {
 				Some(receipt) => receipt,
 				None => lock_receipt(lease, mutation.operation_id).await?,
@@ -575,9 +590,7 @@ async fn mutate_from(
 		}
 		let mut loaded = BTreeMap::new();
 		for unit_id in load_ids {
-			let unit = units::load(lease, unit_id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let unit = units::require(lease, unit_id, false).await?;
 			loaded.insert(unit_id, unit);
 		}
 		let mut result = Vec::new();
@@ -585,7 +598,9 @@ async fn mutate_from(
 			let Evidence::Unit { bank, id, revision } = evidence else {
 				return Err(Error::Invalid("corrupt memory receipt".into()));
 			};
-			let unit = loaded.remove(&id).ok_or(Error::Forbidden)?;
+			let unit = loaded
+				.remove(&id)
+				.ok_or_else(|| Error::Internal("memory receipt names a unit twice".into()))?;
 			// A receipt proves the operation; it cannot authorize delivery of an obsolete body.
 			if unit.bank != bank || unit.revision != revision || unit.stale {
 				return Err(Error::Conflict(
@@ -661,10 +676,7 @@ async fn mutate_from(
 			"memory mutation record capacity reached".into(),
 		));
 	}
-	let actor = lease.saved()?["subject"]
-		.as_str()
-		.ok_or(Error::Forbidden)?
-		.to_owned();
+	let actor = lease.principal();
 	let count: i64 = native::query_scalar(
 		&Query::select()
 			.expr(Func::count(Expr::col(ColumnRef::Asterisk).into()))
@@ -884,7 +896,9 @@ async fn mutate_from(
 				if let Evidence::Unit { bank: source, .. } = evidence
 					&& source != &unit.bank
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 			}
 		}
@@ -993,9 +1007,7 @@ async fn mutate_from(
 		for row in rows {
 			let id: Uuid = row.try_get("id")?;
 			if !protected.contains(&id) {
-				let unit = units::load(lease, id, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let unit = units::require(lease, id, false).await?;
 				match units::current_for_run(
 					lease,
 					mutation.bank.thread,
@@ -1085,9 +1097,7 @@ async fn mutate_from(
 	// returned body is no longer current, so the batch fails as a changed
 	// write citing the old revision would.
 	for id in &unchanged {
-		let now = units::load(lease, *id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let now = units::require(lease, *id, false).await?;
 		let returned = result.iter().find(|unit| unit.id == *id);
 		if returned.is_none_or(|unit| unit.revision != now.revision) || now.stale {
 			return Err(Error::Conflict(
@@ -1122,9 +1132,7 @@ async fn mutate_from(
 	}
 	if !person_deletions.is_empty() {
 		for unit in result.iter_mut().filter(|unit| !unit.deleted) {
-			*unit = units::load(lease, unit.id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			*unit = units::require(lease, unit.id, false).await?;
 		}
 	}
 	let outcome: Vec<_> = result.iter().map(Unit::evidence).collect();
@@ -1351,7 +1359,9 @@ async fn save_origin(
 			crate::semantic::native_memory::policy(
 				lease,
 				&unit.bank.tenant,
-				provider.ok_or(Error::Forbidden)?,
+				provider.ok_or_else(|| {
+					Error::Internal("memory unit projection has no provider".into())
+				})?,
 			)
 			.await?
 			.bounds
@@ -1612,11 +1622,16 @@ async fn project_with_preloaded(
 		"PENDING"
 	};
 	let now = Utc::now();
-	let origin = super::unit_origins::load(lease, unit.id)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let origin =
+		super::unit_origins::load(lease, unit.id)
+			.await?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 	if origin.revision != unit.revision {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let saved = serde_json::to_value(origin.authority)?;
 	let provider = provider
@@ -1709,10 +1724,7 @@ async fn project_with_preloaded(
 /// Units the index cannot take stay keyword-only, as in [`project`].
 pub(crate) async fn backfill_builtin(lease: &mut Lease<'_>, thread: Uuid) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
-	let actor = lease.saved()?["subject"]
-		.as_str()
-		.ok_or(Error::Forbidden)?
-		.to_owned();
+	let actor = lease.principal();
 	let ids: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(("u", "id"))
@@ -1984,9 +1996,7 @@ async fn fence_dependents(
 		let mut seen = BTreeSet::from([root.id]);
 		while let Some(id) = pending.pop_front() {
 			let rows = dependencies::dependents(lease, id, bounds.max_graph_visits).await?;
-			let source = units::load(lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let source = units::require(lease, id, false).await?;
 			for row in rows {
 				if row.try_get::<i64>("source_revision")? == source.revision && source.visible() {
 					continue;
@@ -2003,27 +2013,33 @@ async fn fence_dependents(
 				if !fenced.insert(dependent) {
 					continue;
 				}
-				let bank = unit_bank(lease, dependent).await?.ok_or(Error::Forbidden)?;
-				claim_banks(lease, BTreeSet::from([bank])).await?;
-				let mut unit = units::load(lease, dependent, true)
+				let bank = unit_bank(lease, dependent)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
+				claim_banks(lease, BTreeSet::from([bank])).await?;
+				let mut unit = units::require(lease, dependent, true).await?;
 				if unit.bank.thread != thread {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				unit.stale = true;
 				unit.revision = unit
 					.revision
 					.checked_add(1)
 					.filter(|revision| *revision < i64::MAX)
-					.ok_or(Error::Forbidden)?;
+					.ok_or_else(|| Error::Conflict("memory unit revision exhausted".into()))?;
 				unit.updated_at = Utc::now();
 				let dep_proof = lock_order::lock_one_held::<
 					lock_order::MemoryBanks,
 					lock_order::Update,
 				>(lease.tx(), bank)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				save(lease, bank, &unit, operation, actor, None).await?;
 				bump_bank_locked(lease, &dep_proof).await?;
 				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;
@@ -2081,7 +2097,9 @@ pub(crate) async fn claim_bank_by_id(lease: &mut Lease<'_>, id: Uuid) -> Result<
 	let _ = super::bank_settings::get_by_id(lease, id).await?;
 	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	Ok(())
 }
 
@@ -2232,9 +2250,7 @@ pub(crate) async fn list_mode(
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(limit as u64 + 1);
 	if !matches!(mode, ListMode::All) {
-		let settings = super::bank_settings::get(lease, bank)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let settings = super::bank_settings::require(lease, bank).await?;
 		let policy =
 			crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 		if policy.decay.as_ref().is_some_and(|d| d.dormancy.is_some()) {
@@ -2269,9 +2285,7 @@ async fn load_snapshot(
 	let mut result = Vec::new();
 	for &id in ids {
 		lease.begin_row();
-		let unit = units::load(lease, id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let unit = units::require(lease, id, false).await?;
 		let current = async {
 			units::unexpired(lease, &unit).await?;
 			super::deletion_marks::require_read(lease, &unit).await?;
@@ -2323,9 +2337,7 @@ pub(crate) async fn recall_including_dormant(
 	let Some(bank_id) = bank_id(lease, bank, false).await? else {
 		return Ok((Vec::new(), Vec::new()));
 	};
-	let settings = super::bank_settings::get(lease, bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let settings = super::bank_settings::require(lease, bank).await?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let dormant = if policy
@@ -2392,7 +2404,7 @@ pub(crate) async fn keyword(
 	if allowed.is_empty() {
 		return Ok(Vec::new());
 	}
-	let bank_id = bank_id(lease, bank, false).await?.ok_or(Error::Forbidden)?;
+	let bank_id = require_bank_id(lease, bank).await?;
 	let (expression, matched_terms, score) = match query {
 		KeywordQuery::Text(text) => (
 			SimpleExpr::CustomWithExpr(

@@ -24,9 +24,7 @@ pub(super) async fn repairs(
 	if !policy.maintain_observations || affected.is_empty() {
 		return Ok(());
 	}
-	let bank_id = repository::bank_id(lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let bank_id = repository::require_bank_id(lease, bank).await?;
 	let rows: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -47,9 +45,7 @@ pub(super) async fn repairs(
 	}
 	let mut sources = BTreeSet::new();
 	for id in rows {
-		let observation = units::load(lease, id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let observation = units::require(lease, id, false).await?;
 		let evidence: Vec<Uuid> = observation
 			.content
 			.evidence
