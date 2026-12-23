@@ -64,6 +64,19 @@ impl PatchClaims for Claims {
 	}
 }
 
+/// Runs a deferred call with no transaction held, as the server does.
+async fn run_outside(
+	call: Box<DeferredPodFile>,
+	run: &RunMetadata,
+	rows: &RequestRow,
+) -> Result<CompletedPodFile> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, run, &Claims(rows.clone())).await,
+	))
+	.await
+}
+
 struct Scope {
 	bytes: Vec<u8>,
 	/// What a file holds when it is not the default `bytes`, by path.
@@ -1775,9 +1788,7 @@ async fn a_retried_patch_applies_again_under_the_same_claim() {
 			panic!("expected Pod file operation");
 		};
 		// Neither call is settled, so the claim stays pending.
-		call.execute(&run, &Claims(scope.cache_entry.clone()))
-			.await
-			.unwrap();
+		run_outside(call, &run, &scope.cache_entry).await.unwrap();
 	}
 	let requests = runtime.patches.lock().unwrap();
 	assert_eq!(requests[1].claim_id, requests[0].claim_id);
@@ -1816,7 +1827,7 @@ async fn a_retried_patch_names_the_volume_it_was_sent_to() {
 	.unwrap() else {
 		panic!("expected Pod file operation");
 	};
-	let Err(refused) = call.execute(&run, &Claims(scope.cache_entry.clone())).await else {
+	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
 		panic!("the volume changed");
 	};
 	assert!(
@@ -1856,7 +1867,7 @@ async fn an_unanswerable_patch_is_returned_to_the_agent(
 	.unwrap() else {
 		panic!("expected Pod file operation");
 	};
-	let Err(refused) = call.execute(&run, &Claims(scope.cache_entry.clone())).await else {
+	let Err(refused) = run_outside(call, &run, &scope.cache_entry).await else {
 		panic!("the patch has no answer");
 	};
 	assert!(
@@ -2028,10 +2039,7 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	.unwrap() else {
 		panic!("expected receipt recovery from the Runner");
 	};
-	let Err(waiting) = unapplied
-		.execute(&run, &Claims(scope.cache_entry.clone()))
-		.await
-	else {
+	let Err(waiting) = run_outside(unapplied, &run, &scope.cache_entry).await else {
 		panic!("an unapplied patch waits for the storage hold");
 	};
 	assert!(matches!(waiting, Error::TaskPodCapacityPending(_)));
