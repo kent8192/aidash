@@ -800,7 +800,7 @@ impl ReadOnlyTx {
 		Ok(TransactionExecutor::fetch_all(self.executor.as_mut(), sql, params).await?)
 	}
 
-	pub(crate) async fn rollback(self) -> Result<()> {
+	pub async fn rollback(self) -> Result<()> {
 		Ok(self.executor.rollback().await?)
 	}
 }

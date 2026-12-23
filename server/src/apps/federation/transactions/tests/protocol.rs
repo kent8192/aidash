@@ -72,6 +72,7 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 			"input_tokens":0,"output_tokens":0},"cursor":0
 	}))
 	.into();
+	let phase = json!(run.phase);
 	node.database
 		.fixture(async |tx| {
 			aidash_server::database::lock_order::execute_update_for_mode(
@@ -82,8 +83,8 @@ async fn pending_run(node: &Node, id: Uuid, tool_calls: Value) {
 				true,
 				|update| {
 					update
-						.value("phase", run.phase.as_str())
-						.value("pending", serde_json::Value::from(run.pending.clone()))
+						.value("phase", phase.as_str().unwrap())
+						.value("pending", run.pending.0.clone())
 						.and_where(Expr::col("id").eq(Expr::value(run.id)));
 				},
 			)

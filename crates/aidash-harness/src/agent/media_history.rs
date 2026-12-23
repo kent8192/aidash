@@ -349,6 +349,15 @@ pub(super) async fn replay(
 			}
 		};
 		let cost = media::cost(&parts);
+		// The route limit comes first: an item over both limits is evicted by the
+		// rule that covers more.
+		if (cost.images > 0 || cost.bytes > 0) && !limits.admit(cost) {
+			replay.omit_through(
+				residents[eviction_start(residents.len(), index)].0.key,
+				pending,
+			);
+			break;
+		}
 		if cost.images > 0
 			&& image_history
 				.as_mut()
@@ -368,13 +377,6 @@ pub(super) async fn replay(
 				anchor.key
 			};
 			replay.omit_through(through, pending);
-			break;
-		}
-		if (cost.images > 0 || cost.bytes > 0) && !limits.admit(cost) {
-			replay.omit_through(
-				residents[eviction_start(residents.len(), index)].0.key,
-				pending,
-			);
 			break;
 		}
 		if parts.iter().all(|part| part.route_format().is_none()) {
