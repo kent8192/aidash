@@ -563,6 +563,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		.fetch_one(pool)
 		.await
 		.unwrap();
+	// Start the command deadline after the participant receives its Layer.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	loop {
 		let current = p.f.store.run(&TEST_FIXTURE, old_run).await.unwrap();
 		if current.recovery.team_wait {
@@ -579,6 +581,61 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	}
+	// Only the participant has a Layer. Its nested Thread has no number.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let number: i64 = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_number"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(root)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"worker report".to_vec());
+	let url = format!("/api/executions/{old_run}/files/search");
+	let (status, result) = p
+		.post(
+			&url,
+			json!({"scope":"scratch","mode":"path","query":"","task":format!("#{number}")}),
+		)
+		.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["read"]["source"], "own_task_layer", "{result}");
+	assert_eq!(result["matches"][0]["path"], "report.txt", "{result}");
+	// The Conductor has no Layer of its own: the number names the worker's.
+	let conductor: Uuid = sqlx::query_scalar(
+		&Query::select()
+			.column(("task_executions", "id"))
+			.from("task_executions")
+			.join(
+				reinhardt::query::JoinType::InnerJoin,
+				"tasks",
+				Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
+			)
+			.and_where(Expr::col(("tasks", "thread_id")).eq(Expr::value(root)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	let url = format!("/api/executions/{conductor}/files/search");
+	let search = |task: String| json!({"scope":"scratch","mode":"path","query":"","task":task});
+	let (status, result) = p.post(&url, search(format!("#{number}"))).await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["read"]["source"], "task_layer", "{result}");
+	assert_eq!(result["read"]["task"], json!(old_task), "{result}");
+	assert_eq!(result["read"]["live"], true, "{result}");
+	assert_eq!(result["matches"][0]["path"], "report.txt", "{result}");
+	// Another number is no Card of this tree.
+	let (status, result) = p.post(&url, search(format!("#{}", number + 1000))).await;
+	assert_eq!(status, 404, "{result}");
 	// Exercise hand-over before a checkpoint pass can release the ended volume.
 	capabilities.stop().await;
 	let (status, stopped) = p
