@@ -9,6 +9,7 @@ use crate::{
 use aidash_application::ports::research::PageProvider;
 use aidash_domain::tool::{
 	ToolContract,
+	outside::OutsideRefusal,
 	providers::{ToolDescriptor, research_contract, research_operation},
 };
 use aidash_integrations::research::page::PageReader;
@@ -51,10 +52,15 @@ impl Providers {
 				.pages
 				.clone()
 				.map(|pages| pages as Arc<dyn PageProvider>)
-				.ok_or_else(|| unavailable(provider)),
-			_ => Err(unavailable(provider)),
+				.ok_or_else(uncomposed),
+			_ => Err(uncomposed()),
 		}
 	}
+}
+
+/// A call that reached a Node without the provider it names; nothing was sent.
+fn uncomposed() -> Error {
+	OutsideRefusal::NativeProviderUnavailable.error().into()
 }
 
 fn unavailable(provider: &str) -> Error {
@@ -113,9 +119,9 @@ impl Tool for ResearchTool {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		aidash_domain::research::result(receipt)
 	}
 	fn specification(&self) -> ToolSpec {
 		aidash_application::research::specification()

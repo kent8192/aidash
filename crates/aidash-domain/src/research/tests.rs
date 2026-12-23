@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_result::AgentStatus;
 use rstest::rstest;
 
 #[rstest]
@@ -52,4 +53,49 @@ fn parts_are_sized_by_their_encoded_length(#[case] text: String) {
 		assert_eq!(escaped_len(part), encoded);
 		assert!(encoded <= max, "{encoded} > {max}");
 	}
+}
+
+/// Every failure has a row: a code the reader cannot read back would fall to another failure
+/// without a sound.
+#[rstest]
+#[case(Failure::InvalidInput, AgentStatus::Rejected)]
+#[case(Failure::NoSuchPart, AgentStatus::Failed)]
+#[case(Failure::NonPublicDestination, AgentStatus::Rejected)]
+#[case(Failure::ProviderAuth, AgentStatus::Failed)]
+#[case(Failure::RateLimited, AgentStatus::Failed)]
+#[case(Failure::ProviderUnavailable, AgentStatus::Failed)]
+#[case(Failure::ProviderRequestRejected, AgentStatus::Failed)]
+#[case(Failure::ProviderResponseInvalid, AgentStatus::Failed)]
+#[case(Failure::ResponseTooLarge, AgentStatus::Failed)]
+#[case(Failure::UnsupportedMedia, AgentStatus::Failed)]
+#[case(Failure::ExtractionFailed, AgentStatus::Failed)]
+#[case(Failure::EncryptedDocument, AgentStatus::Failed)]
+#[case(Failure::ExtractionNotPermitted, AgentStatus::Failed)]
+#[case(Failure::CrossHostRedirect, AgentStatus::Failed)]
+#[case(Failure::InsecureRedirect, AgentStatus::Failed)]
+#[case(Failure::Timeout, AgentStatus::Failed)]
+#[case(Failure::TransportError, AgentStatus::Failed)]
+#[case(Failure::ResponseStreamError, AgentStatus::Failed)]
+#[case(Failure::Refused, AgentStatus::Rejected)]
+fn an_unread_page_is_named_by_its_failure(#[case] failure: Failure, #[case] status: AgentStatus) {
+	// Act
+	let read = super::result(super::failure(Operation::Fetch, failure));
+
+	// Assert
+	assert_eq!(read.status(), status);
+	let explanation = read.explanation().unwrap();
+	assert_eq!(
+		explanation.code().as_str(),
+		format!("page_{}", failure.code())
+	);
+	assert_eq!(explanation.message().as_str(), failure.explanation());
+}
+
+#[test]
+fn a_page_that_was_read_is_done() {
+	let receipt = envelope(Operation::Fetch, "ok", json!({"content":"text"}), false);
+	assert_eq!(
+		super::result(receipt.clone()),
+		AgentResult::Done { data: receipt }
+	);
 }
