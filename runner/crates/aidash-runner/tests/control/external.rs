@@ -1,4 +1,4 @@
-use super::{Cluster, Server, assert_clean, request, requests};
+use super::{Cluster, Server, assert_clean, refusal, request};
 use aidash_runner::kube_transport::KubeTransport;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -10,7 +10,7 @@ async fn authenticated_staging_replays_and_retirement() {
 	let root = tempfile::tempdir().unwrap();
 	let cluster = Cluster::default();
 	let server = Server::start(&cluster, root.path()).await;
-	let mut req = request(JOBS)["body"].clone();
+	let mut req = request("external_agent_job")["body"].clone();
 	let id = req["operation_id"].as_str().unwrap().to_owned();
 	let file = Uuid::new_v4();
 	let path = format!("{JOBS}/{id}");
@@ -37,12 +37,10 @@ async fn authenticated_staging_replays_and_retirement() {
 			3
 		);
 	}
+	// The server ends the job on this code and message.
 	assert_eq!(
-		server
-			.exchange(&input, Some(&json!({"data":"YWJk"})))
-			.await
-			.0,
-		409
+		server.exchange(&input, Some(&json!({"data":"YWJk"}))).await,
+		(409, refusal("external_agent_input_changed"))
 	);
 	assert_eq!(
 		server
@@ -88,17 +86,112 @@ async fn authenticated_staging_replays_and_retirement() {
 	assert!(!format!("{commands:?}").contains("private-test-token"));
 }
 
+/// A chunk goes on where the staged bytes end, also after a write broke off.
+#[tokio::test]
+async fn staged_chunks_leave_no_gap() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	let mut req = request("external_agent_job")["body"].clone();
+	let (file, other) = (Uuid::new_v4(), Uuid::new_v4());
+	req["files"] = json!([{"id":file,"size":6,"path":"sample","digest":"a".repeat(64)}]);
+	server.call(JOBS, Some(&req)).await;
+	let path = format!("{JOBS}/{}/inputs", req["operation_id"].as_str().unwrap());
+	let stage = async |file: &Uuid, offset: u64, data: &str| {
+		let path = format!("{path}/{file}?offset={offset}");
+		server.exchange(&path, Some(&json!({"data":data}))).await
+	};
+	assert_eq!(
+		stage(&file, 3, "ZGVm").await,
+		(409, refusal("external_agent_input_gap"))
+	);
+	for (offset, data) in [(0, "YQ=="), (0, "YWJj"), (3, "ZGVm"), (0, "YWJj")] {
+		assert_eq!(stage(&file, offset, data).await.0, 200, "{offset} {data}");
+	}
+	let job = req["operation_id"].as_str().unwrap();
+	let staged = root
+		.path()
+		.join(format!("external-agent-jobs/{job}.inputs/{file}"));
+	assert_eq!(std::fs::read(staged).unwrap(), b"abcdef");
+	assert_eq!(stage(&file, 6, "eA==").await.0, 400);
+	assert_eq!(stage(&file, 7, "").await.0, 400);
+	assert_eq!(stage(&other, 0, "YQ==").await.0, 409);
+}
+
+/// The journal compares a job by its digest, so a part the Runner cannot read
+/// is refused and not dropped.
+#[tokio::test]
+async fn a_job_outside_the_contract_is_refused() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	let job = request("external_agent_job")["body"].clone();
+	let file = json!([{"id":Uuid::new_v4(),"size":1,"path":"a","digest":"a".repeat(64)}]);
+	let gateway = json!({"base_url":"https://gateway.example.test/api","headers":{"a":"b"}});
+	for (path, field, value) in [
+		("", "profile_id", json!("A".repeat(64))),
+		("/job", "harness", json!("other")),
+		("/job", "timeout_seconds", json!(0)),
+		("/job", "timeout_seconds", json!(3601)),
+		("/job", "permission_wait_seconds", json!(0)),
+		("/job", "gateway", gateway),
+		("/job", "future", json!(true)),
+	] {
+		let mut wrong = job.clone();
+		wrong.pointer_mut(path).unwrap()[field] = value;
+		let (status, refusal) = server.exchange(JOBS, Some(&wrong)).await;
+		assert_eq!(status, 400, "{path}/{field}: {refusal}");
+	}
+	let mut silent = job.clone();
+	silent["job"]["request"] = json!({"operation":"authenticate"});
+	for (field, value) in [("files", file), ("permission_wait_seconds", json!(5))] {
+		let mut wrong = silent.clone();
+		let part = if field == "files" { "" } else { "/job" };
+		wrong.pointer_mut(part).unwrap()[field] = value;
+		assert_eq!(server.exchange(JOBS, Some(&wrong)).await.0, 400, "{field}");
+	}
+	let mut large = job.clone();
+	large["job"]["request"]["text"] = json!("x".repeat(1 << 20));
+	assert_eq!(
+		server.exchange(JOBS, Some(&large)).await,
+		(413, refusal("external_agent_job_too_large"))
+	);
+
+	// The server names no model with a null.
+	let mut unnamed = job;
+	unnamed["job"]["request"]["model"] = json!(null);
+	assert_eq!(
+		server.call(JOBS, Some(&unnamed)).await["status"],
+		"accepted"
+	);
+}
+
 #[tokio::test]
 async fn cancellation_fences_delayed_jobs() {
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
-	let req = request(JOBS)["body"].clone();
+	let req = request("external_agent_job")["body"].clone();
 	let path = format!("{JOBS}/{}/cancel", req["operation_id"].as_str().unwrap());
-	assert_eq!(
-		server.call(&path, Some(&json!({}))).await["status"],
-		"cancelled"
-	);
+	// The answer says that no record was found: the caller may know that the
+	// Runner had one, and then the job's end is unproven (#2197).
+	let answer = server.call(&path, Some(&json!({}))).await;
+	assert_eq!(answer["status"], "cancelled");
+	assert_eq!(answer["unknown"], true);
 	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_job_sent_to_another_runner_instance_is_refused() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let mut job = request("external_agent_job")["body"].clone();
+	job["instance"] = json!(Uuid::from_u128(77));
+	let (status, refused) = server.exchange(JOBS, Some(&job)).await;
+	assert_eq!(
+		(status, &refused["code"]),
+		(409, &json!("operation_conflict"))
+	);
+	job["instance"] = server.call("/v1/health", None).await["instance"].clone();
+	assert_eq!(server.call(JOBS, Some(&job)).await["status"], "accepted");
 }
 
 #[tokio::test]
@@ -109,7 +202,7 @@ async fn interactive_acp_permission_relay_delivers_answer_and_settles_completed(
 		.interactive_permission
 		.store(true, std::sync::atomic::Ordering::SeqCst);
 	let server = Server::start(&cluster, root.path()).await;
-	let mut req = request(JOBS)["body"].clone();
+	let mut req = request("external_agent_job")["body"].clone();
 	req["operation_id"] = json!(Uuid::new_v4());
 	req["job"]["permission_wait_seconds"] = json!(30);
 	let id = req["operation_id"].as_str().unwrap().to_owned();
@@ -186,7 +279,7 @@ async fn profile_modes_are_validated_and_reported() {
 		})
 	);
 
-	let valid = request(JOBS)["body"].clone();
+	let valid = request("external_agent_job")["body"].clone();
 	for (key, value) in [
 		("profile_mode", json!(null)),
 		("profile_mode", json!("shared")),
@@ -228,17 +321,17 @@ async fn copying(cluster: &Cluster, root: &std::path::Path, settings: Value) -> 
 /// The Runner settings of `Server::start`, plus profile snapshots.
 fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
 	json!({"external_agent_jobs": {
-		"image": requests()[0]["body"]["image"], "storage_class": "csi",
+		"image": request("pod_ensure")["body"]["image"], "storage_class": "csi",
 		"proxy_ip": "192.0.2.20", "proxy_port": 3128,
 		"snapshot_strategy": strategy, "snapshot_harnesses": harnesses, "snapshot_wait_seconds": 5,
 	}})
 }
 /// A new job on the same profile and harness. Returns its body and ID.
-fn job(request: Value, mode: &str) -> (Value, String) {
+fn job(call: Value, mode: &str) -> (Value, String) {
 	let id = Uuid::new_v4().to_string();
-	let mut body = super::request(JOBS)["body"].clone();
+	let mut body = request("external_agent_job")["body"].clone();
 	body["operation_id"] = json!(id);
-	body["job"]["request"] = request;
+	body["job"]["request"] = call;
 	body["profile_mode"] = json!(mode);
 	(body, id)
 }
@@ -269,6 +362,9 @@ async fn until(condition: impl Fn() -> bool) {
 	})
 	.await
 	.unwrap();
+}
+fn holds(cluster: &Cluster, pod: &str) -> bool {
+	cluster.pod(pod).is_some()
 }
 fn named<'a>(created: &'a [Value], name: &str) -> &'a Value {
 	created
@@ -329,7 +425,7 @@ async fn a_snapshotter_copies_the_profile_and_the_copy_ends_with_the_job() {
 	);
 	// The master profile stays. The copied credentials do not.
 	assert!(!cluster.claim_names().contains(&claim));
-	assert!(!cluster.has_pod(&format!("acp-snap-{id}")));
+	assert!(!holds(&cluster, &format!("acp-snap-{id}")));
 	assert!(
 		cluster
 			.claim_names()
@@ -354,11 +450,11 @@ async fn a_clone_binds_after_its_pod_exists_and_then_frees_the_master_profile() 
 	let accepted = server.call(JOBS, Some(&clone)).await;
 	assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
 	// `WaitForFirstConsumer` never binds a claim that no Pod uses.
-	until(|| cluster.has_pod(&format!("acp-job-{clone_id}"))).await;
+	until(|| holds(&cluster, &format!("acp-job-{clone_id}"))).await;
 	server.call(JOBS, Some(&master)).await;
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	assert!(
-		!cluster.has_pod(&format!("acp-job-{master_id}")),
+		!holds(&cluster, &format!("acp-job-{master_id}")),
 		"the master profile is still being cloned"
 	);
 	cluster.hold_clones.store(false, Ordering::SeqCst);

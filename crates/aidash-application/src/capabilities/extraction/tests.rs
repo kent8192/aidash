@@ -14,6 +14,8 @@ struct Runner {
 	status: &'static str,
 	/// Whether the staging of the original is refused.
 	refuse_inputs: bool,
+	/// Whether the Runner has no record of any operation.
+	absent: bool,
 	calls: Mutex<Vec<String>>,
 	staged: Mutex<Vec<u8>>,
 	commands: Mutex<BTreeMap<String, Value>>,
@@ -28,6 +30,7 @@ impl Runner {
 			part: 3,
 			status: "completed",
 			refuse_inputs: false,
+			absent: false,
 			calls: Mutex::default(),
 			staged: Mutex::default(),
 			commands: Mutex::default(),
@@ -65,11 +68,14 @@ impl RunnerTransport for Runner {
 				.unwrap()
 				.insert(body["operation_id"].as_str().unwrap().into(), body.clone());
 			if self.refuse_inputs {
-				return Err(Error::upstream(
-					crate::upstream::Service::Runner,
-					"call Runner",
-					"staging refused",
-				));
+				return Err(Error::Runner(Box::new(
+					crate::ports::capabilities::execution_pod::RunnerRefusal {
+						code: aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull,
+						message: "the Runner state volume /state would be 91.00% used (limit 90%)"
+							.into(),
+						call: None,
+					},
+				)));
 			}
 			let data = STANDARD
 				.decode(body["chunk"]["data"].as_str().unwrap())
@@ -79,6 +85,13 @@ impl RunnerTransport for Runner {
 			return Ok(
 				json!({"profile":"document","operation_id":body["operation_id"],"status":if end==body["input"]["size"].as_u64().unwrap(){"running"}else{"awaiting_files"},"writer_frozen":false,"acknowledged":false,"termination_confirmed":false}),
 			);
+		}
+		if self.absent {
+			assert!(
+				method == "GET" || path.ends_with("/cancel"),
+				"{method} {path}"
+			);
+			return Ok(json!({"status":"absent"}));
 		}
 		if path.ends_with("/ack") {
 			assert_eq!(body.unwrap()["result_digest"], "proof");
@@ -345,11 +358,69 @@ async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
 	.unwrap_err();
 
 	// Assert
-	assert!(matches!(&error, Error::Upstream(_)), "{error:?}");
+	assert_eq!(
+		error.runner_code(),
+		Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+	);
 	let calls = runner.calls();
 	let tail = &calls[calls.len() - 2..];
 	assert!(tail[0].ends_with("/cancel"), "{calls:?}");
 	assert!(tail[1].ends_with("/ack"), "{calls:?}");
+}
+
+#[rstest::rstest]
+#[case::refused_before_it_was_created(true)]
+#[case::lost_after_it_started(false)]
+#[tokio::test(start_paused = true)]
+async fn a_cancel_of_an_operation_the_runner_does_not_know_is_the_last_call(#[case] refused: bool) {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = refused;
+	runner.absent = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
+
+	// Assert: a lost operation is retried, not settled as an unreadable document.
+	if refused {
+		assert_eq!(
+			error.runner_code(),
+			Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+		);
+	} else {
+		assert!(
+			matches!(&error, Error::Conflict(message) if message.starts_with("RUNTIME_UNAVAILABLE")),
+			"{error:?}"
+		);
+	}
+	let calls = runner.calls();
+	let commands = runner.commands.lock().unwrap();
+	let sent = commands.keys().next().unwrap();
+	assert_eq!(calls.last().unwrap(), &format!("POST {JOBS}/{sent}/cancel"));
+	let cancels = calls.iter().filter(|call| call.ends_with("/cancel"));
+	assert_eq!(cancels.count(), 1, "{calls:?}");
+	assert!(
+		!calls.iter().any(|call| call.ends_with("/ack")),
+		"{calls:?}"
+	);
 }
 
 #[tokio::test(start_paused = true)]

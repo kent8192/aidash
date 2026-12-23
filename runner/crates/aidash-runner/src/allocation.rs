@@ -1,15 +1,15 @@
 //! Persistent allocation identity, receipt delivery, and constant-cost activity reads.
 use crate::{
-	Controller, Failure, Reply, bad,
+	Controller, Failure, Reply, bad, conflict,
 	journal::{mkdir, read, save},
+	refusal::unwritten,
+	task_pods::Placed,
 	unavailable,
 };
 use aidash_runner_proof::allocation_digest;
-use aidash_runner_protocol::control::*;
-use axum::{
-	Json,
-	http::StatusCode,
-	response::{IntoResponse, Response},
+use aidash_runner_protocol::{
+	control::*,
+	task::{AllocationHealth, CapacityMetrics},
 };
 use serde_json::{Value, json};
 use std::{
@@ -64,27 +64,6 @@ fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 		.collect::<io::Result<Vec<_>>>()?;
 	entries.sort();
 	Ok(entries)
-}
-
-fn tasks(root: &Path) -> io::Result<Vec<(PathBuf, Value)>> {
-	let mut result = Vec::new();
-	for dir in files(&root.join("task-pods"))? {
-		let marker = dir.join("placement.json");
-		if !dir.is_dir() || !marker.try_exists()? {
-			continue;
-		}
-		let binding = read(&marker)?;
-		let pod = binding["pod_id"].as_str().ok_or_else(invalid)?;
-		if dir.file_name().and_then(|s| s.to_str()) != Some(pod) {
-			return Err(invalid());
-		}
-		let generation = binding["pod_generation"].as_u64().ok_or_else(invalid)?;
-		result.push((
-			dir.join(format!("task-{pod}-{generation}")),
-			binding["scratch_space_id"].clone(),
-		));
-	}
-	Ok(result)
 }
 
 fn legacy(path: &Path) -> bool {
@@ -250,10 +229,7 @@ fn initialize(root: &Path) -> io::Result<Index> {
 }
 
 fn mismatch() -> Failure {
-	let mut failure = bad();
-	failure.0 = StatusCode::CONFLICT;
-	failure.1.message = "allocation receipt identity mismatch".into();
-	failure
+	conflict("allocation receipt identity mismatch")
 }
 
 fn receipt(record: &Value, id: Uuid, instance: Uuid) -> Reply<Option<AllocationReceipt>> {
@@ -376,7 +352,7 @@ impl Controller {
 			return Err(mismatch());
 		}
 		record["acknowledged"] = json!(true);
-		save(&path, &record).map_err(|_| unavailable())?;
+		save(&path, &record).map_err(unwritten)?;
 		Ok(AllocationAcknowledgement {
 			instance,
 			allocation_id: id,
@@ -385,57 +361,117 @@ impl Controller {
 		})
 	}
 
-	pub(crate) async fn allocations(&self) -> Reply<Response> {
+	/// The Task Pods in Kubernetes whose start this Runner proved or saw fail.
+	pub(crate) async fn allocation_health(&self) -> Reply<Vec<AllocationHealth>> {
 		let mut rows = Vec::new();
 		let now = chrono::Utc::now().timestamp();
-		for (dir, space) in tasks(&self.root).map_err(|_| unavailable())? {
-			let mut records = files(&dir.join("execution-v2-spaces")).map_err(|_| unavailable())?;
-			if records.is_empty() {
-				let key = dir
-					.file_name()
-					.and_then(|s| s.to_str())
-					.ok_or_else(unavailable)?;
-				let pod = crate::execution_pod::pod_name(&json!({"scratch_space_id":key}))?;
-				let current = self
-					.root
-					.join("execution-v2-spaces")
-					.join(format!("{pod}.json"));
-				if current.try_exists().map_err(|_| unavailable())? {
-					records.push(current);
-				}
-			}
-			for file in records {
-				if file.extension().is_none_or(|x| x != "json") {
-					continue;
-				}
-				let v = read(&file).map_err(|_| unavailable())?;
-				let problem = ["startup_problem", "image_fallback", "crash_action"]
-					.into_iter()
-					.filter(|k| {
-						*k != "crash_action"
-							|| v[*k]["cause"] == "broken_system"
-							|| v[*k]["at"].as_f64().unwrap_or_default() > (now - 3600) as f64
-					})
-					.map(|k| &v[k])
-					.find(|x| x.is_object())
-					.unwrap_or(&Value::Null);
-				let stopped = v["admitted"] == false
-					&& v["unconfirmed_stop"] == false
-					&& v["stopped_at"].is_number();
-				let uid = [
-					&v["admitted_pod_uid"],
-					if stopped { &Value::Null } else { &v["pod_uid"] },
-					&problem["uid"],
-					&problem["failed_uid"],
-				]
+		let text = |v: &Value| v.as_str().map(str::to_owned);
+		for Placed { placement, .. } in self.placed_pods().await? {
+			let v = self.space_record(&placement)?;
+			let problem = ["startup_problem", "image_fallback", "crash_action"]
 				.into_iter()
-				.find(|x| x.is_string());
-				if uid.is_some() || !problem["cause"].is_null() {
-					rows.push(json!({"scratch_space_id":space,"pod_uid":uid,"cause":problem["cause"],"asked":problem["asked"],"detail":problem["detail"]}));
-				}
+				.filter(|k| {
+					*k != "crash_action"
+						|| v[*k]["cause"] == "broken_system"
+						|| v[*k]["at"].as_f64().unwrap_or_default() > (now - 3600) as f64
+				})
+				.map(|k| &v[k])
+				.find(|x| x.is_object())
+				.unwrap_or(&Value::Null);
+			let stopped = v["admitted"] == false
+				&& v["unconfirmed_stop"] == false
+				&& v["stopped_at"].is_number();
+			let pod_uid = [
+				&v["admitted_pod_uid"],
+				if stopped { &Value::Null } else { &v["pod_uid"] },
+				&problem["uid"],
+				&problem["failed_uid"],
+			]
+			.into_iter()
+			.find_map(text);
+			let cause = text(&problem["cause"]);
+			if pod_uid.is_none() && cause.is_none() {
+				continue;
+			}
+			rows.push(AllocationHealth {
+				scratch_space_id: identity(&placement["scratch_space_id"])
+					.map_err(|_| unavailable())?,
+				pod_uid,
+				cause,
+				asked: text(&problem["asked"]),
+				detail: text(&problem["detail"]),
+				memory_bytes: None,
+				memory_limit: None,
+				threads: None,
+				process_limit: None,
+				commands: None,
+			});
+		}
+		Ok(rows)
+	}
+
+	pub(crate) async fn capacity(&self) -> Reply<CapacityMetrics> {
+		let mut m = CapacityMetrics {
+			unavailable: Default::default(),
+			oldest_seconds: Default::default(),
+			crashes_last_hour: Default::default(),
+			max_crashes_last_hour: 0,
+			sampled: 0,
+			over_memory: 0,
+			// This Runner deletes none (ADR 0217).
+			orphans_deleted: 0,
+		};
+		let t = chrono::Utc::now().timestamp_micros() as f64 / 1e6;
+		let mut records = Vec::new();
+		for file in files(&self.root.join("execution-v2-spaces")).map_err(|_| unavailable())? {
+			if file.extension().is_some_and(|x| x == "json") {
+				records.push(read(&file).map_err(|_| unavailable())?);
 			}
 		}
-		Ok(Json(rows).into_response())
+		for Placed { uid, placement } in self.placed_pods().await? {
+			records.push(self.space_record(&placement)?);
+			let samples = self.task_journal(&placement)?.join("samples.json");
+			let sample = match read(&samples) {
+				Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+				sample => sample.map_err(|_| unavailable())?,
+			};
+			let Some(row) = sample["rows"]
+				.as_array()
+				.and_then(|rows| rows.last())
+				.filter(|_| sample["pod_uid"] == uid)
+			else {
+				continue;
+			};
+			if let (Some(at), Some(memory)) = (row[0].as_f64(), row[1].as_u64())
+				&& (0.0..=15.0).contains(&(t - at))
+			{
+				m.sampled += 1;
+				m.over_memory += u64::from(
+					placement["capacity"]["memory_bytes"]
+						.as_u64()
+						.is_some_and(|limit| u128::from(memory) * 5 >= u128::from(limit) * 4),
+				);
+			}
+		}
+		for record in records {
+			let problem = &record["startup_problem"];
+			if let Some(cause) = problem["cause"].as_str() {
+				*m.unavailable.entry(cause.into()).or_default() += 1;
+				let oldest = m.oldest_seconds.entry(cause.into()).or_default();
+				*oldest = oldest.max(t - problem["since"].as_f64().unwrap_or(t));
+			}
+			let mut recent = 0;
+			for crash in record["pod_crashes"].as_array().into_iter().flatten() {
+				if let Some(cause) = crash["cause"].as_str()
+					&& crash["at"].as_f64().is_some_and(|at| at >= t - 3600.)
+				{
+					recent += 1;
+					*m.crashes_last_hour.entry(cause.into()).or_default() += 1;
+				}
+			}
+			m.max_crashes_last_hour = m.max_crashes_last_hour.max(recent);
+		}
+		Ok(m)
 	}
 }
 
@@ -675,7 +711,7 @@ mod tests {
 	}
 
 	#[test]
-	fn provider_evidence_matches_python_and_rejects_restarts() {
+	fn provider_evidence_matches_the_fixed_vector_and_rejects_restarts() {
 		let fixture: Value =
 			serde_json::from_str(include_str!("../../../fixtures/wire-parity-golden.json"))
 				.unwrap();

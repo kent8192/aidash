@@ -143,123 +143,37 @@ impl Samples {
 }
 impl Controller {
 	pub(crate) async fn monitor_tasks(&self) {
-		let Ok(placements) = self.placements() else {
-			tracing::error!("Task placement inventory unavailable");
-			return;
-		};
 		if base_transfer::expire(&self.root).is_err() {
 			tracing::warn!("Base staging cleanup failed")
 		}
-		if self.sweep_layer_readers().await.is_err() {
+		if self.sweep_readers().await.is_err() {
 			tracing::warn!("Task Layer reader inventory unavailable")
 		}
-		if self.sweep_orphans().await.is_err() {
-			tracing::warn!("Task orphan inventory unavailable")
-		}
-		for (dir, p) in placements {
-			if self.monitor_one(&dir, &p).await.is_err() {
-				tracing::warn!(pod_id=?p["pod_id"],"Task Pod observation unavailable")
+		let Ok(pods) = self.placed_pods().await else {
+			tracing::error!("Task Pod inventory unavailable");
+			return;
+		};
+		for live::Placed { uid, placement } in pods {
+			if self.monitor_one(&uid, &placement).await.is_err() {
+				tracing::warn!(pod_id=?placement["pod_id"],"Task Pod observation unavailable")
 			}
 		}
 	}
-	async fn sweep_orphans(&self) -> Reply<()> {
-		let pods = self
-			.kube
-			.list("aidash.run/task-layer")
-			.await
-			.map_err(|_| unavailable())?;
-		let root = self.root.join("task-pods");
-		let seen_path = root.join("orphan-observations.json");
-		let mut prior = load(&seen_path)?;
-		let mut next = json!({});
-		let count_path = root.join("orphans-deleted.json");
-		for pod in pods {
-			if pod.metadata.deletion_timestamp.is_some() {
-				continue;
-			}
-			let Some(placement) = pod
-				.metadata
-				.annotations
-				.as_ref()
-				.and_then(|a| a.get("aidash.run/task-placement"))
-				.and_then(|raw| serde_json::from_str::<V>(raw).ok())
-			else {
-				continue;
-			};
-			let Some(uid) = pod.metadata.uid else {
-				continue;
-			};
-			let n = name(&placement);
-			if pod.metadata.name.as_deref() != Some(&n)
-				|| id(&placement["layer_id"]).is_err()
-				|| id(&placement["scratch_space_id"]).is_err()
-			{
-				continue;
-			}
-			let dir = self.task_folder(&placement)?;
-			let g = positive(&placement["pod_generation"])?;
-			let _lock = self.task_lock.lock().await;
-			let current = load(&dir.join("placement.json"))?;
-			let lease = load(&dir.join(format!("lease-{g}.json")))?;
-			if (!current.is_null() && name(&current) == n)
-				|| lease.as_u64().is_some_and(|end| end > now())
-			{
-				continue;
-			}
-			if prior[&n]["uid"] != uid {
-				prior[&n] = json!({"uid":uid,"since":now()})
-			}
-			if now().saturating_sub(positive(&prior[&n]["since"])?) < 120 {
-				next[&n] = prior[&n].clone();
-				continue;
-			}
-			self.kube
-				.delete(&n, &uid, Duration::from_secs(30))
-				.await
-				.map_err(|_| unavailable())?;
-			let count = load(&count_path)?.as_u64().unwrap_or(0);
-			store(&count_path, &count.saturating_add(1).into())?;
-		}
-		if next != prior || seen_path.exists() {
-			store(&seen_path, &next)?
-		}
-		Ok(())
-	}
-	async fn monitor_one(&self, dir: &Path, p: &V) -> Reply<()> {
+	async fn monitor_one(&self, uid: &str, p: &V) -> Reply<()> {
 		let n = name(p);
 		let Some(live) = self.kube.get(&n).await.map_err(|_| unavailable())? else {
 			return Ok(());
 		};
-		let uid = live.metadata.uid.as_deref().ok_or_else(unavailable)?;
-		let journal = dir.join(allocation(p));
-		let state_path = journal
-			.join("execution-v2-spaces")
-			.join(format!("{n}.json"));
-		let prior = load(&state_path)?;
-		if prior["pod_uid"] != uid {
+		let prior = self.space_record(p)?;
+		if live.metadata.uid.as_deref() != Some(uid) || prior["pod_uid"] != uid {
 			return Err(stale());
 		}
+		let journal = self.task_journal(p)?;
 		let pod = json!(live);
 		if pod["metadata"]["labels"]["aidash.run/task-layer"] != p["layer_id"]
 			|| pod["metadata"]["labels"]["aidash.run/scratch-space"] != p["scratch_space_id"]
 		{
 			return Err(stale());
-		}
-		let ready = pod["status"]["conditions"].as_array().is_some_and(|a| {
-			a.iter()
-				.any(|c| c["type"] == "Ready" && c["status"] == "True")
-		});
-		let unready = journal.join("unready.json");
-		let mut startup_timeout = false;
-		if !ready && pod["status"]["phase"] == "Running" && !p["task_id"].is_null() {
-			let seen = load(&unready)?;
-			if seen["uid"] != uid {
-				store(&unready, &json!({"uid":uid,"at":now()}))?
-			} else {
-				startup_timeout = now().saturating_sub(positive(&seen["at"])?) >= 300
-			}
-		} else if unready.exists() {
-			fs::remove_file(unready).map_err(|_| unavailable())?
 		}
 		let retirement = journal.join("retire.json");
 		let evicted = pod["status"]["phase"] == "Failed" && pod["status"]["reason"] == "Evicted";
@@ -276,38 +190,20 @@ impl Controller {
 			)?
 		}
 		let terminal = load(&retirement)?;
-		let idle = |state: &V| {
-			!p["task_id"].is_null()
-				&& state["admitted"] == true
-				&& state["last_command_at"]
-					.as_f64()
-					.is_some_and(|t| now() as f64 - t >= 300.)
-		};
-		if terminal["uid"] == uid
-			|| startup_timeout
-			|| idle(&prior)
-			|| prior["unconfirmed_stop"] == true
-		{
+		// Finish a stop that began. Every other one is the server's decision,
+		// also for an idle or unready Pod or one without a journal (ADR 0217).
+		if terminal["uid"] == uid || prior["unconfirmed_stop"] == true {
 			let _execution = self.execution_lock.lock().await;
-			let current = load(&state_path)?;
-			if load(&dir.join("placement.json"))? != *p || current["pod_uid"] != uid {
-				return Err(stale());
-			}
-			let request =
-				json!({"placement":p,"scratch_space_id":p["scratch_space_id"],"pod_uid":uid});
-			if !startup_timeout
-				&& terminal["uid"] != uid
-				&& current["unconfirmed_stop"] != true
-				&& (!idle(&current) || self.execution_scope(&request)?.has_activity(&request)?)
-			{
+			let current = self.space_record(p)?;
+			if terminal["uid"] != uid && current["unconfirmed_stop"] != true {
 				return Ok(());
 			}
+			let reason = terminal["reason"]
+				.as_str()
+				.or(current["stop_reason"].as_str())
+				.unwrap_or("stopped");
+			let request = json!({"placement":p,"pod_uid":uid,"reason":reason});
 			self.execution_scope(&request)?.stop_pod(&request).await?;
-			let reason = if startup_timeout {
-				"startup_failed"
-			} else {
-				terminal["reason"].as_str().unwrap_or("idle")
-			};
 			return store(
 				&journal.join("stopped.json"),
 				&json!({"reason":reason,"uid":uid}),

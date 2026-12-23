@@ -233,12 +233,15 @@ jobs:
           done
           python3 scripts/check-control-image.py \
             "amd64=$RUNNER_TEMP/control-amd64" "arm64=$RUNNER_TEMP/control-arm64"
-      - name: Start the control modules inside the image
+      - name: Start the Runner and node guard inside the image
         run: |
           docker buildx build --platform linux/amd64 --target control -f runner/control.Dockerfile \
             --load -t aidash-control:ci .
-          docker run --rm --entrypoint python3 aidash-control:ci -I -c \
-            "import sys; sys.path.insert(0, '/opt/aidash'); import control, task_pods, task_pod_watch"
+          for name in aidash-runner aidash-node-guard; do
+            docker run --rm --entrypoint "/opt/aidash/$name" aidash-control:ci --version
+            docker run --rm --entrypoint "/opt/aidash/$name" aidash-control:ci --capabilities \
+              | jq -e '.protocol_version and (.capabilities | length > 0)'
+          done
   isolated-runner:
     name: Isolated Runner integration tests
     needs: scope

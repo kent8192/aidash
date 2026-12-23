@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes] [--root DIR]
 """
 
 import argparse
@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from http import HTTPStatus
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -443,7 +444,48 @@ def check_runner_codes(root):
     return errors
 
 
+# `Failure` turns a status and a code into a reply. The Space Base transfer speaks
+# tus 1.0, which defines its own statuses and whose client reads no body.
+RUNNER_REFUSAL_MODULE = "refusal.rs"
+RUNNER_TUS_TRANSFER = ("base_transfer.rs", re.compile(r"\bfn\s+transfer\b[^{]*"))
+RUNNER_REFUSAL_STATUS = re.compile(r"(?:(\w+)\(\s*)?(?<!\w)StatusCode::([A-Z_]+|from_u16|try_from)\b")
+RUNNER_REFUSAL_BUILDERS = {"refusal", "new", "access_refused"}
+# Python and `http` name some 4xx differently, so whatever is not one of these is an error.
+SUCCESS_STATUSES = {status.name for status in HTTPStatus if status < 400}
+
+
+def check_runner_refusals(root):
+    """A Runner 4xx or 5xx is a refusal with a code; the server reads nothing else (#2197)."""
+    def tus(name, code):
+        """The span of the tus transfer in this file, which may answer a bare status."""
+        found = RUNNER_TUS_TRANSFER[1].search(code) if name == f"{RUNNER_SOURCES}/{RUNNER_TUS_TRANSFER[0]}" else None
+        return range(found.start(), _bracketed(code, found.end())[0]) if found else range(0)
+
+    return [
+        f"{name}:{code.count(chr(10), 0, match.start()) + 1}: "
+        f"answer {match[2]} through refusal(status, code, message), so that the server can read why"
+        for name, _, code in _runner_production_sources(root) if name != f"{RUNNER_SOURCES}/{RUNNER_REFUSAL_MODULE}"
+        for allowed in [tus(name, code)]
+        for match in RUNNER_REFUSAL_STATUS.finditer(code)
+        if match.start() not in allowed and match[2] not in SUCCESS_STATUSES and match[1] not in RUNNER_REFUSAL_BUILDERS
+    ]
+
+
 OBSERVATIONS = "crates/aidash-domain/src/scratch/lifecycle/observation.rs"
+
+
+RUNNER_SOURCES = "runner/crates/aidash-runner/src"
+OBSERVATION_EVENT = re.compile(r"(?<!->)(?<!->\s)(?<!for\s)(?<!impl\s)(?<!struct\s)\bObservationEvent\s*\{")
+OBSERVATION_EVENT_KIND = re.compile(r'\bkind\s*:\s*(?:String::from\(\s*)?"([^"]*)"')
+# The alternative consumes a quote in a character literal, so it opens no string.
+RUST_STRING = re.compile(r"""'"'|"((?:[^"\\]|\\.)*)\"""", re.S)
+
+
+def _runner_production_sources(root):
+    """(path, source, source without strings) of the Runner, without comments and test items."""
+    for name, path in rust_files_under(root, RUNNER_SOURCES):
+        if not is_test_rs(name):
+            yield (name, *_strip_test_items(*_scan_rust_lex(path.read_text())))
 
 
 def check_observation_kinds(root):
@@ -451,43 +493,170 @@ def check_observation_kinds(root):
     source = (root / OBSERVATIONS).read_text()
     listed = re.search(r"OBSERVATION_KINDS: &\[&str\] = &\[(.*?)\];", source, re.S)
     known = set(re.findall(r'"([a-z_]+)"', listed.group(1))) if listed else set()
-    errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id == "_observation" and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
+    errors, events = [], 0
+    for name, text, code in _runner_production_sources(root):
+        for match in OBSERVATION_EVENT.finditer(code):
+            events += 1
+            depth, end = 1, match.end()
+            while end < len(code) and depth:
+                depth += {"{": 1, "}": -1}.get(code[end], 0)
+                end += 1
+            where = f"{name}:{code.count(chr(10), 0, match.start()) + 1}"
+            kind = OBSERVATION_EVENT_KIND.search(text, match.end(), end)
+            if kind is None:
+                errors.append(f"{where}: write the observation kind as a string literal, so this check can read it")
+            elif kind[1] not in known:
                 errors.append(
-                    f"{path.relative_to(root)}:{node.lineno}: add the observation kind "
-                    f"{node.args[0].value!r} to OBSERVATION_KINDS and the transition table in {OBSERVATIONS}"
+                    f"{where}: add the observation kind {kind[1]!r} to OBSERVATION_KINDS "
+                    f"and the transition table in {OBSERVATIONS}"
                 )
+    if not events:
+        errors.append(f"{RUNNER_SOURCES}: no ObservationEvent found; update this check to where the Runner emits them")
     return errors
 
 
-# The Runner is stateless for Task Pods and Task Layers (ADR 0217): these files
-# keep no placement, incarnation, claim, storage binding, purge record or
-# waiting-release archive of their own. Kubernetes labels and the server do.
-TASK_POD_FILES = ("runner/task_pods.py", "runner/task_layer.py", "runner/layer_checkpoint.py")
-TASK_POD_STATE_FILES = {
-    "placement.json", "incarnation", "claim.json", "storage.json", "execution-v2-spaces", "waiting-release",
+# The Runner is stateless for Task Pods and Task Layers (ADR 0217): its journal
+# keeps no placement, claim, incarnation, storage binding, purge record or base
+# update deadline. The server sends the placement; Kubernetes holds the rest.
+TASK_POD_STATE = {
+    "placement.json", "storage.json", "claim.json", "retired.json", "incarnation",
+    "waiting-release", "base_deadline", "base_update_uid", "base_update_since",
 }
+# The execution controller keeps the stop proof of a sandbox here. The Task Pod
+# modules must not read it as the state of a Task Pod or a Task Layer.
+EXECUTION_STATE = "execution-v2-spaces"
+TASK_POD_MODULES = re.compile(rf"{RUNNER_SOURCES}/task_pods(?:\.rs|/.*)")
 
 
 def check_runner_task_pod_state(root):
     """The Runner journal holds operations only; no Task Pod or Task Layer state (ADR 0217)."""
     errors = []
-    for name in TASK_POD_FILES:
-        path = root / name
-        if not path.is_file():
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Constant) and node.value in TASK_POD_STATE_FILES:
+    for name, text, _ in _runner_production_sources(root):
+        forbidden = TASK_POD_STATE | ({EXECUTION_STATE} if TASK_POD_MODULES.fullmatch(name) else set())
+        for match in RUST_STRING.finditer(text):
+            for found in sorted(forbidden.intersection((match[1] or "").split("/"))):
                 errors.append(
-                    f"{name}:{node.lineno}: do not keep {node.value!r} in the Runner journal; report a Runner "
-                    "observation or read the server's values and the Kubernetes labels (ADR 0217)"
+                    f"{name}:{text.count(chr(10), 0, match.start()) + 1}: do not keep {found!r} in the Runner journal; "
+                    "report a Runner observation or read the server's values and the Kubernetes labels (ADR 0217)"
                 )
+    return errors
+
+
+RUNNER_ROUTER = f"{RUNNER_SOURCES}/lib.rs"
+AXUM_ROUTE = re.compile(r"\.\s*(route|nest|nest_service|route_service)\s*\(")
+AXUM_METHOD = re.compile(r"\b(any|get|post|put|patch|delete|head|options|trace|connect)\s*\(")
+METHOD_FILTER = re.compile(r"\bMethodFilter::(\w+)")
+AXUM_FALLBACK = re.compile(r"\.\s*(fallback\w*|method_not_allowed_fallback)\s*\((?!\s*dispatch\b)\s*(\|\|)?")
+CHAINED_CALL = re.compile(r"\s*\.\s*(\w+)\s*\(")
+
+
+def _bracketed(code, start):
+    """The end of the bracket that opens at `start`, and the offsets of its top-level commas."""
+    depth, commas = 0, []
+    for at in range(start, len(code)):
+        if code[at] in "([{":
+            depth += 1
+        elif code[at] in ")]}":
+            depth -= 1
+            if not depth:
+                return at, commas
+        elif code[at] == "," and depth == 1:
+            commas.append(at)
+    return len(code), commas
+
+
+def _definition(code, name):
+    """The `let`, `fn` or macro called `name`, or an empty string."""
+    found = re.search(rf"\blet\s+{name}\s*=[^;]*|\b(?:fn\s+|macro_rules!\s*){name}\b[^{{]*", code)
+    if not found:
+        return ""
+    if found[0].startswith("let"):
+        return found[0]
+    return code[found.start():_bracketed(code, found.end())[0]]
+
+
+def _route_paths(text, code, start, end):
+    """The paths of a route: a literal, or the literals the enclosing loop runs over."""
+    literal = RUST_STRING.fullmatch(text[start:end].strip())
+    if literal:
+        return [literal[1]]
+    name = re.escape(code[start:end].strip())
+    loops = list(re.finditer(rf"\bfor\s+{name}\s+in\s+\[", code[:start])) if name else []
+    if not loops:
+        return []
+    first = loops[-1].end() - 1
+    return [found[1] for found in RUST_STRING.finditer(text[first:_bracketed(code, first)[0]])]
+
+
+def _chained_methods(code, start):
+    """The methods chained to the call whose bracket opens at `start`, with repetitions."""
+    methods, at = [], _bracketed(code, start)[0] + 1
+    while call := CHAINED_CALL.match(code, at):
+        if AXUM_METHOD.match(code, call.start(1)):
+            methods.append(call[1])
+        at = _bracketed(code, call.end() - 1)[0] + 1
+    return methods
+
+
+def _route_methods(code, handler):
+    """The methods a method router serves, with repetitions: axum merges them without a word."""
+    call = re.match(r"(\w+)\s*!?\s*\(", handler)
+    if not call:
+        return []
+    chained = _chained_methods(handler, call.end() - 1)
+    if AXUM_METHOD.match(handler):
+        return [call[1], *chained]
+    if call[1] == "on":
+        end = _bracketed(handler, call.end() - 1)[0]
+        filters = METHOD_FILTER.findall(handler[:end])
+        if not filters:
+            argument = re.match(r"on\s*\(\s*(\w+)", handler)
+            filters = METHOD_FILTER.findall(_definition(code, argument[1])) if argument else []
+        return [*(name.lower() for name in filters), *chained]
+    # A helper such as `task_call!(stop)` names its methods in its definition.
+    definition = _definition(code, call[1])
+    found = AXUM_METHOD.search(definition)
+    return [found[1], *_chained_methods(definition, found.end() - 1), *chained] if found else []
+
+
+def check_runner_routes(root):
+    """Every Runner route is typed and names its path, and each method and path is registered once (#2119).
+
+    A catch-all route answers for a path that no handler knows, and an untyped
+    `dispatch` behind it reads the request by hand. Neither may come back.
+    axum merges `any` with a specific method on one path without a word, so a
+    second registration replaced the 6 MiB body limit of /v2/document-jobs."""
+    errors, served = [], {}
+    for name, text, code in _runner_production_sources(root):
+        # Other modules may name a function of their own `dispatch`.
+        if name == RUNNER_ROUTER or AXUM_ROUTE.search(code):
+            for match in re.finditer(r"\bdispatch\b", code):
+                errors.append(f"{name}:{code.count(chr(10), 0, match.start()) + 1}: "
+                              "give the route a typed handler instead of an untyped dispatch (#2119)")
+        for match in AXUM_FALLBACK.finditer(code):
+            if match[1] != "fallback" or not match[2]:
+                errors.append(f"{name}:{code.count(chr(10), 0, match.start()) + 1}: "
+                              "a fallback reads no request: give the path a route with a typed handler (#2119)")
+        for match in AXUM_ROUTE.finditer(code):
+            where = f"{name}:{code.count(chr(10), 0, match.start()) + 1}"
+            end, commas = _bracketed(code, match.end() - 1)
+            paths = _route_paths(text, code, match.end(), commas[0]) if commas else []
+            methods = _route_methods(code, code[commas[0] + 1:end].strip()) if commas else []
+            if match[1] != "route" or not paths or not methods:
+                errors.append(f"{where}: register with .route(\"/path\", method(handler)), so this check can read it")
+                continue
+            for path in paths:
+                shape = re.sub(r"\{\w+\}", "{}", path)
+                if "{*" in path:
+                    errors.append(f"{where}: name each path instead of the catch-all {path} (#2119)")
+                known = served.setdefault(shape, {})
+                for method in sorted(methods):
+                    first = known.get(method) or known.get("any") or (method == "any" and next(iter(known.values()), None))
+                    if first:
+                        errors.append(f"{where}: {method} {path} is already registered at {first}")
+                    known.setdefault(method, where)
+    if not served:
+        errors.append(f"{RUNNER_SOURCES}: no route found; update this check to where the Runner registers them")
     return errors
 
 
@@ -598,9 +767,9 @@ def check_runner_identity(root):
             errors.append(f"{proof}: compute {function} over {called} (#1822, #2117)")
     runner, helper = "runner/crates/aidash-runner/src", "runner/crates/aidash-pod-helper/src"
     for name, function, shared, call in (
-        (f"{runner}/execution_pod.rs", "submit_internal", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
-        (f"{runner}/execution_pod.rs", "authentic", "verify_receipt", r"\bverify_receipt\("),
-        (f"{runner}/guest.rs", "python", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "accept_command", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
+        (f"{runner}/execution_pod.rs", "proof", "verify_receipt", r"\bverify_receipt\("),
+        (f"{runner}/guest.rs", "python_cell", "request_identity", r"let\s+\w+\s*=\s*request_identity\("),
         (f"{helper}/supervise.rs", "sign", "sign_receipt", r"\bsign_receipt\("),
     ):
         text = (root / name).read_text()
@@ -667,7 +836,8 @@ def _docker_stages(text):
 
 def _context_sources(arguments):
     """The build-context paths a COPY or ADD names, or none when it copies from another stage."""
-    words = re.sub(r'[\[\]",]', " ", arguments).split()
+    # Brackets are the JSON form only around quoted paths; elsewhere they are a glob.
+    words = (re.sub(r'[\[\]",]', " ", arguments) if '["' in arguments else arguments).split()
     if any(word.startswith("--from=") for word in words):
         return []
     return [pathlib.PurePosixPath(word.lstrip("/")).as_posix() for word in words if not word.startswith("--")][:-1]
@@ -695,6 +865,139 @@ def check_runner_docker_manifests(root):
                 for crate in (RUNNER_PROTOCOL, RUNNER_PROOF):
                     if crate not in sources:
                         errors.append(f"{name}: stage {number} builds runner/Cargo.toml and must copy {crate}/")
+    return errors
+
+
+# The admission probe has one of two names, by the age of the selected sandbox source.
+PROBE_SOURCE = "runner/[ap]*robe.py"
+PROBE_NAMES = {"probe.py", "admission_probe.py"}
+CONTROL_SOURCES = {"runner/gvisor.json", "runner/workload_enrol.py"}
+CONTROL_LINES = (
+    ("COPY", "--from=control-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard"),
+    ("COPY", "--from=control-build /build/runner/target/release/aidash-runner /opt/aidash/aidash-runner"),
+    ("RUN", '/opt/aidash/aidash-node-guard gvisor-installer bundle "${TARGETARCH}"'),
+    ("ENTRYPOINT", '["/opt/aidash/aidash-runner"]'),
+)
+POD_BASE_LINES = [
+    ("COPY", "--from=helper-builder /aidash-pod-helper /opt/aidash/aidash-pod-helper"),
+    ("ENTRYPOINT", '["/opt/aidash/aidash-pod-helper"]'),
+]
+
+
+def check_runner_image_sources(root):
+    """Images take existing files of the Runner and its shared crates; trusted images take no more (#2119)."""
+    errors = []
+    for name in ("runner/Dockerfile", "runner/control.Dockerfile"):
+        for stage in _docker_stages((root / name).read_text()):
+            for instruction, arguments in stage:
+                if instruction not in ("COPY", "ADD"):
+                    continue
+                for source in _context_sources(arguments):
+                    if source not in (RUNNER_PROTOCOL, RUNNER_PROOF) and source.split("/")[0] != "runner":
+                        errors.append(f"{name}: do not copy {source}; use runner/ or a shared Runner crate")
+                    found = {path.name for path in root.glob(source)}
+                    if not found:
+                        errors.append(f"{name}: {source} does not exist")
+                    if source == PROBE_SOURCE and not found <= PROBE_NAMES:
+                        errors.append(f"{name}: {source} also matches {sorted(found - PROBE_NAMES)}")
+    name = "runner/control.Dockerfile"
+    stages = {}
+    for stage in _docker_stages((root / name).read_text()):
+        base, _, alias = stage[0][1].partition(" AS ")
+        stages[alias] = stage[1:]
+        if base != "scratch" and not re.search(r"@sha256:[0-9a-f]{64}$", base):
+            errors.append(f"{name}: pin the base image {base} by digest")
+        if alias == "pod-base" and base != "scratch":
+            errors.append(f"{name}: build pod-base from scratch")
+    if stages.get("pod-base") != POD_BASE_LINES:
+        errors.append(f"{name}: pod-base must hold only the static aidash-pod-helper (ADR 0235)")
+    control = stages.get("control", [])
+    sources = {source for instruction, arguments in control if instruction in ("COPY", "ADD")
+               for source in _context_sources(arguments)}
+    if sources != CONTROL_SOURCES:
+        errors.append(f"{name}: control must copy exactly {sorted(CONTROL_SOURCES)} from the context, "
+                      f"found {sorted(sources)} (ADR 0236)")
+    for line in CONTROL_LINES:
+        if line not in control:
+            errors.append(f"{name}: control needs `{' '.join(line)}`")
+    return errors
+
+
+# The Rust Runner, Pod helper and sandbox tools replaced these Python modules.
+REMOVED_RUNNER_MODULES = {
+    "control", "ctl", "helper_launcher", "helper_protocol", "helper_transport", "layer_checkpoint", "mcp_bridge",
+    "mcp_session", "network_canary", "network_probe", "pod_base", "prepare_helpers", "session", "system_changes",
+    "task_layer", "task_pod_watch", "task_pods", "user_probe",
+}
+WORKFLOW_IMPORT = re.compile(r"\bfrom[ \t]+(\w+)[\w.]*[ \t]+import\b|(?<![\w.])import[ \t]+(\w[\w., \t]*)")
+
+
+def check_runner_python_imports(root):
+    """No Python under runner/ and no workflow step imports a module the Rust Runner replaced (#2119)."""
+    found = []
+    for name in tracked(root, "runner/*.py"):
+        path = root / name
+        if not path.is_file():
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                found += [(name, node.lineno, alias.name) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                found.append((name, node.lineno, node.module))
+    for name in tracked(root, ".github/workflows/*.yml"):
+        for number, line in enumerate((root / name).read_text().splitlines(), 1):
+            for match in WORKFLOW_IMPORT.finditer(line):
+                modules = [match[1]] if match[1] else [part.split()[0] for part in match[2].split(",") if part.strip()]
+                found += [(name, number, module) for module in modules]
+    return [
+        f"{name}:{line}: {module} was removed with the Python Runner; test the Rust binary instead (#2119)"
+        for name, line, module in found if module.split(".")[0] in REMOVED_RUNNER_MODULES
+    ]
+
+
+RUNNER_FIXTURES = tuple(
+    f"runner/fixtures/{name}.json" for name in ("server-requests", "runner-responses", "runner-refusals")
+)
+RUNNER_TESTS = "runner/crates/aidash-runner/tests"
+FIXTURE_LIST = r"\b(?:requests|responses)\(\)"
+# Anything but a string key, or a method that takes a position.
+POSITION = r'\s*(?:\[\s*(?!")|\.\s*(?:get|get_mut|nth|remove|swap_remove)\(\s*\d)'
+# Several entries share a path, so a match on it still depends on their order.
+FIXTURE_BY_PATH = re.compile(r'\.\s*(?:find|filter|position)\(\s*\|[^|]*\|\s*\w+\["path"\]\s*==')
+FIXTURE_BINDING = re.compile(rf"\blet\s+(?:mut\s+)?(\w+)(?:\s*:[^=;]+)?\s*=\s*&?(?:\w+::)*{FIXTURE_LIST}\s*;")
+
+
+def check_runner_fixtures(root):
+    """Contract fixtures are addressed by scenario ID, because a position moves when one is added (#2119)."""
+    errors = []
+    for name in RUNNER_FIXTURES:
+        seen = set()
+        for number, case in enumerate(json.loads((root / name).read_text())):
+            scenario = case.get("scenario")
+            if not isinstance(scenario, str) or not scenario.strip():
+                errors.append(f"{name}: entry {number} ({case.get('path')}) needs a scenario ID")
+            elif scenario in seen:
+                errors.append(f"{name}: scenario {scenario} is not unique")
+            seen.add(scenario)
+    for path in sorted((root / RUNNER_TESTS).rglob("*.rs")):
+        text = path.read_text()
+        found = [match.start() for match in re.finditer(FIXTURE_LIST + POSITION, text)]
+        for binding in FIXTURE_BINDING.finditer(text):
+            # rustfmt closes the enclosing function with a brace in the first column.
+            end = text.find("\n}", binding.end())
+            scope = re.compile(rf"\b{binding[1]}\b{POSITION}")
+            found += [match.start() for match in scope.finditer(text, binding.end(), len(text) if end < 0 else end)]
+        for start in sorted(set(found)):
+            line = text.count("\n", 0, start) + 1
+            errors.append(f"{path.relative_to(root)}:{line}: look the fixture up by scenario ID, not by position (#2119)")
+    for name in tracked(root, "*.rs"):
+        text = (root / name).read_text()
+        if any(fixture in text for fixture in RUNNER_FIXTURES):
+            errors += [
+                f"{name}:{text.count(chr(10), 0, match.start()) + 1}: "
+                "look the fixture up by scenario ID, not by path (#2119)"
+                for match in FIXTURE_BY_PATH.finditer(text)
+            ]
     return errors
 
 
@@ -5729,8 +6032,10 @@ CHECKS = {
     "work-queue-audiences": check_work_queue_audiences,
     "external-agent-tokens": check_external_agent_tokens,
     "runner-codes": check_runner_codes,
+    "runner-refusals": check_runner_refusals,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
+    "runner-routes": check_runner_routes,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "task-isolation": check_task_isolation,
@@ -5739,6 +6044,9 @@ CHECKS = {
     "runner-proof-boundary": check_runner_proof_boundary,
     "shared-manifests": check_shared_manifests,
     "runner-docker-manifests": check_runner_docker_manifests,
+    "runner-image-sources": check_runner_image_sources,
+    "runner-python-imports": check_runner_python_imports,
+    "runner-fixtures": check_runner_fixtures,
     "flattened-errors": check_flattened_errors,
     "forbidden-reasons": check_forbidden_reasons,
     "terminal-writes": check_terminal_writes,
