@@ -2141,6 +2141,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -2996,6 +2998,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -3886,6 +3890,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -4703,6 +4709,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -5601,6 +5609,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -6995,6 +7005,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -13585,6 +13597,12 @@
                   }
                 ]
               },
+              "extraction_attempt": {
+                "description": "Which of three attempts this is, once the Runner lost an earlier one.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "extraction_reason": {
                 "description": "Why the extraction waits or failed, such as which Runner volume is full.",
                 "type": ["string", "null"]
@@ -13667,6 +13685,7 @@
               "extraction",
               "extraction_state",
               "extraction_reason",
+              "extraction_attempt",
               "pages_without_text",
               "skipped_pages",
               "page_count"
@@ -13953,6 +13972,12 @@
                   }
                 ]
               },
+              "extraction_attempt": {
+                "description": "Which of three attempts this is, once the Runner lost an earlier one.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "extraction_reason": {
                 "description": "Why the extraction waits or failed, such as which Runner volume is full.",
                 "type": ["string", "null"]
@@ -14035,6 +14060,7 @@
               "extraction",
               "extraction_state",
               "extraction_reason",
+              "extraction_attempt",
               "pages_without_text",
               "skipped_pages",
               "page_count"
@@ -33621,6 +33647,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -38372,6 +38400,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -56259,6 +56289,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -61038,6 +61070,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -61973,6 +62007,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -63287,6 +63323,8 @@
             "enum": [
               "recipient_input_limit",
               "context_unreducible",
+              "retry_exhausted",
+              "window_exhausted",
               "transcript_unavailable"
             ],
             "type": "string"
@@ -77959,6 +77997,12 @@
                   }
                 ]
               },
+              "extraction_attempt": {
+                "description": "Which of three attempts this is, once the Runner lost an earlier one.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "extraction_reason": {
                 "description": "Why the extraction waits or failed, such as which Runner volume is full.",
                 "type": ["string", "null"]
@@ -78041,6 +78085,7 @@
               "extraction",
               "extraction_state",
               "extraction_reason",
+              "extraction_attempt",
               "pages_without_text",
               "skipped_pages",
               "page_count"

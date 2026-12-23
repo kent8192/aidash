@@ -485,15 +485,15 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 			updated_at: now,
 			revision: 1,
 		};
-		let mut owned = repository
-			.begin(&Owner {
-				tenant: "acme".into(),
-				subject: subject.into(),
-			})
+		let owner = Owner {
+			tenant: "acme".into(),
+			subject: subject.into(),
+		};
+		let (_, inserted) = repository
+			.find_or_insert_pending(&owner, &row.resource, &row)
 			.await
 			.unwrap();
-		owned.save(&row).await.unwrap();
-		owned.commit().await.unwrap();
+		assert!(inserted);
 	}
 	let ceilings = aidash_application::oauth_clients::Service {
 		repository: Arc::new(

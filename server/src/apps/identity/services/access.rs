@@ -1391,10 +1391,6 @@ impl Access {
 		.await
 	}
 
-	pub async fn begin_exclusive(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
-		Self::begin_with_lock(store, identity, true).await
-	}
-
 	/// The authority of an Authority Change that needs one of `actions`. A
 	/// subject no policy could allow any of them takes the ordinary lock: its
 	/// check then refuses it, and the Tenant's work never waits for it (ADR 0121).

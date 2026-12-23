@@ -98,11 +98,14 @@ fn state(id: &str, stop: bool) -> Result<Value> {
 	}
 	Ok(json!({"running":true,"supervisor":marker}))
 }
-fn result(id: &str) -> Result<Value> {
+/// The saved result, or null when there is none. A result that cannot be read
+/// is an error, so a caller never takes it for a missing one.
+fn result(path: &Path) -> Result<Value> {
+	if !path.try_exists()? {
+		return Ok(Value::Null);
+	}
 	let mut b = vec![];
-	regular(&path(id, "json"))?
-		.take(65537)
-		.read_to_end(&mut b)?;
+	regular(path)?.take(65537).read_to_end(&mut b)?;
 	ensure!(b.len() <= 65536, "command result exceeds the limit");
 	Ok(serde_json::from_slice(&b)?)
 }
@@ -131,11 +134,7 @@ fn batch(uid: &str, mut remaining: u64) -> Result<Value> {
 			if q["claim"] == true && claim(id, Some(uid))? {
 				return Ok(json!({"claimed":true}));
 			}
-			let receipt = if path(id, "json").try_exists()? {
-				result(id)?
-			} else {
-				Value::Null
-			};
+			let receipt = result(&path(id, "json"))?;
 			let mut row = state(id, false)?;
 			row["result"] = receipt;
 			row["output"] = json!({});
@@ -228,7 +227,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 		[op, id, rest @ ..] => {
 			validate(id)?;
 			match (*op, rest) {
-				("result" | "command-result", []) => result(id)?,
+				("result" | "command-result", []) => result(&path(id, "json"))?,
 				("running", []) => state(id, false)?,
 				("output" | "log", [stream, offset, n]) => chunk(
 					id,
@@ -282,4 +281,33 @@ pub fn run(args: &[&str]) -> Result<()> {
 	};
 	println!("{v}");
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_runner_proof::{sign_receipt, verify_receipt};
+
+	#[test]
+	fn only_an_absent_result_reads_as_null() {
+		let dir = tempfile::tempdir().unwrap();
+		let saved = dir.path().join("saved.json");
+		assert_eq!(result(&saved).unwrap(), Value::Null);
+		std::fs::write(&saved, "{").unwrap();
+		assert!(result(&saved).is_err());
+		assert!(result(dir.path()).is_err());
+		std::fs::write(&saved, r#"{"status":"completed"}"#).unwrap();
+		assert_eq!(result(&saved).unwrap(), json!({"status":"completed"}));
+	}
+
+	/// `running` parses the signed marker and prints it again. The parser's default
+	/// float mode moved the last digit of this timestamp, which broke the proof.
+	#[test]
+	fn a_signed_timestamp_survives_reading_it_back() {
+		let mut marker = json!({"running_at":1797929580.3049757_f64});
+		marker["auth"] = json!(sign_receipt(&marker, b"key"));
+		let read: Value = serde_json::from_str(&marker.to_string()).unwrap();
+		assert_eq!(read, marker);
+		assert!(verify_receipt(&read, b"key"));
+	}
 }

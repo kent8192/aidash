@@ -1484,10 +1484,15 @@ fn apply_hand_back_settle(mut slot: RunSlot, request_id: Uuid) -> Result<RunTran
 	slot.state = resume.into_state();
 	slot.causes.current_wait = None;
 	// The cause belonged to the completion this hand-back dropped. A Run that
-	// was cancelled meanwhile still ends for the cause it has.
-	if slot.control != RunControl::Cancelled {
-		slot.causes.terminal_cause = None;
-	}
+	// was cancelled meanwhile still ends for a cause of its own, but never for
+	// the dropped completion, whose message nobody published.
+	let cancelled = slot.control == RunControl::Cancelled;
+	slot.causes.terminal_cause = slot
+		.causes
+		.terminal_cause
+		.take()
+		.filter(|cause| cancelled && cause.message.is_none())
+		.or_else(|| cancelled.then(|| TerminalCause::new(TerminalKind::Cancelled)));
 	let mut effects = RunEffects::base(RunEventKind::Resumed);
 	apply_clearing_and_effects(&mut slot, &mut effects);
 	Ok(RunTransition { slot, effects })

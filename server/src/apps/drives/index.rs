@@ -1130,7 +1130,7 @@ struct AdmittedSend {
 impl EmbeddingDispatch for AdmittedSend {
 	async fn begin(
 		&self,
-		mut outside: Option<&mut aidash_application::OutsideTx>,
+		outside: Option<&mut aidash_application::OutsideTx>,
 	) -> aidash_application::Result<()> {
 		self.dispatch.begin(outside).await?;
 		let earlier = self.admitted.swap(true, Ordering::AcqRel);
@@ -1441,9 +1441,7 @@ async fn prepare_all(
 /// A refusal that clears up on its own, such as a full Runner volume; the file
 /// shows it and the batch retries.
 fn waiting(error: &Error) -> Option<String> {
-	let clears_up = |reason: &str| {
-		reason.contains("runner_disk_full") || reason.starts_with("RUNTIME_UNAVAILABLE")
-	};
+	let clears_up = |reason: &str| reason.starts_with("RUNTIME_UNAVAILABLE");
 	match error {
 		Error::Conflict(reason) | Error::Internal(reason) | Error::Unavailable(reason)
 			if clears_up(reason) =>

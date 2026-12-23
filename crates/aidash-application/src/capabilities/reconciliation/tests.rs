@@ -759,6 +759,76 @@ async fn external_agent_dispatch_is_committed_once_and_finishes_with_run_history
 }
 
 #[rstest]
+#[case::observed(RunControl::Active, "GET", "", json!({"status":"absent"}))]
+// The Runner answers with the record that keeps a delayed request from starting.
+#[case::cancelled(RunControl::Cancelled, "POST", "/cancel",
+	json!({"operation_id":Uuid::from_u128(1),"status":"cancelled","unknown":true}))]
+#[tokio::test]
+async fn an_external_agent_job_the_runner_does_not_know_stays_uncertain(
+	repository: Repository,
+	#[case] control: RunControl,
+	#[case] method: &str,
+	#[case] action: &str,
+	#[case] observed: Value,
+) {
+	use aidash_domain::external_agent::{JOBS_PATH, TOOL};
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.run.control = control;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = observed;
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let settled = trace.saved.last().unwrap();
+	assert_eq!(settled.state, "uncertain");
+	assert_eq!(settled.result["effects_may_have_occurred"], true);
+	assert_eq!(settled.result["termination_confirmed"], false);
+	let id = Uuid::from_u128(1);
+	assert!(
+		trace
+			.calls
+			.contains(&format!("request:{method}:{JOBS_PATH}/{id}{action}"))
+	);
+	assert!(!trace.calls.contains(&format!("request:POST:{JOBS_PATH}")));
+}
+
+/// A withdrawal cancels a job outside the reconciliation. An accepted job whose
+/// record the Runner lost may have written files, and may still do so.
+#[rstest]
+#[case::accepted(true, "uncertain", false)]
+#[case::never_accepted(false, "cancelled", true)]
+#[tokio::test]
+async fn a_withdrawal_proves_no_stop_from_a_lost_record(
+	repository: Repository,
+	#[case] accepted: bool,
+	#[case] status: &str,
+	#[case] confirmed: bool,
+) {
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.health = json!({"instance":"runner"});
+		trace.observed = json!({"operation_id":id,"status":"cancelled","unknown":true});
+	}
+	let (reply, _) = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			crate::external_agent::cancel(outside, &repository, id, "digest", "runner", accepted)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(reply["status"], status);
+	assert_eq!(reply["termination_confirmed"], confirmed);
+	assert_eq!(reply["executed"], accepted);
+}
+
+#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]

@@ -97,7 +97,8 @@ pub fn map_runner_error_code(code: &ExecutionPodErrorCode) -> BoundaryFailure {
 			BoundaryFailure::Runner(RunnerFailureCode::SandboxUnavailable)
 		}
 		ExecutionPodErrorCode::FileProtocolMismatch
-		| ExecutionPodErrorCode::RunnerProtocolMismatch => {
+		| ExecutionPodErrorCode::RunnerProtocolMismatch
+		| ExecutionPodErrorCode::RouteNotFound => {
 			BoundaryFailure::Runner(RunnerFailureCode::TransportError)
 		}
 		ExecutionPodErrorCode::PreviewStartFailed
@@ -114,6 +115,10 @@ pub fn map_runner_error_code(code: &ExecutionPodErrorCode) -> BoundaryFailure {
 			BoundaryFailure::Runner(RunnerFailureCode::RenderFailed)
 		}
 		ExecutionPodErrorCode::CommandConflict
+		| ExecutionPodErrorCode::OperationNotFound
+		| ExecutionPodErrorCode::OperationConflict
+		| ExecutionPodErrorCode::InputChanged
+		| ExecutionPodErrorCode::RequestTooLarge
 		| ExecutionPodErrorCode::InvalidRequest
 		| ExecutionPodErrorCode::CommandNotFound
 		| ExecutionPodErrorCode::NotBackground
@@ -200,11 +205,15 @@ pub fn map_context_failure(failure: ContextRecoveryFailure) -> BoundaryFailure {
 		| ContextRecoveryFailure::SummaryAllowanceExhausted => {
 			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 		}
-		ContextRecoveryFailure::ContextUnreducible
-		| ContextRecoveryFailure::OverflowRetriesExhausted
-		| ContextRecoveryFailure::ContextRetryExhausted
-		| ContextRecoveryFailure::ModelContextWindowExceeded => {
+		ContextRecoveryFailure::ContextUnreducible => {
 			BoundaryFailure::Context(ContextFailureCode::ContextUnreducible)
+		}
+		ContextRecoveryFailure::OverflowRetriesExhausted
+		| ContextRecoveryFailure::ContextRetryExhausted => {
+			BoundaryFailure::Context(ContextFailureCode::RetryExhausted)
+		}
+		ContextRecoveryFailure::ModelContextWindowExceeded => {
+			BoundaryFailure::Context(ContextFailureCode::WindowExhausted)
 		}
 		ContextRecoveryFailure::SourceTooLarge => {
 			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)

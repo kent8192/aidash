@@ -55,6 +55,9 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let stuck = stop_unconfirmed.clone();
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
+	// The one session the Runner has no record of any more.
+	let lost_session = Arc::new(Mutex::new(None::<String>));
+	let lost = lost_session.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
 	let pool = c.f.store.pool.clone();
 	let run_id = run.id;
@@ -65,9 +68,18 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		let body = request.json::<Value>().unwrap_or(Value::Null);
 		let mut calls = records.lock().unwrap();
 		calls.push(json!({"path":path,"body":body}));
-		let response = if path == "/v1/health" { health.clone() }
-		else if path == "/v2/journal-eval/sessions" { json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]}) }
-		else if path.ends_with("/query") {
+		let unknown = lost
+			.lock()
+			.unwrap()
+			.as_ref()
+			.is_some_and(|session| path.contains(session.as_str()));
+		let response = if unknown {
+			json!({"code":"operation_not_found","message":"unknown Journal session"})
+		} else if path == "/v1/health" {
+			health.clone()
+		} else if path == "/v2/journal-eval/sessions" {
+			json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]})
+		} else if path.ends_with("/query") {
 			let mut reply = json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"writer_frozen":false});
 			if uncertain.load(Ordering::SeqCst) {
 				reply["status"] =
@@ -167,7 +179,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 					.await
 					.unwrap();
 			}
-			reinhardt::Response::ok().with_json(&response).unwrap()
+			let reply = if unknown {
+				reinhardt::Response::not_found()
+			} else {
+				reinhardt::Response::ok()
+			};
+			reply.with_json(&response).unwrap()
 		}
 	}));
 	let runner = upstream_fixtures::upstream(Arc::new(router)).await;
@@ -689,12 +706,39 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	);
 	let reset =
 		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
-			tool.invoke(outside, &context, input, "journal-after-uncertain")
+			tool.invoke(outside, &context, input.clone(), "journal-after-uncertain")
 				.await
 		}))
 		.await
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+
+	// A Runner that lost the session runs nothing for it: the call answers with
+	// a new session, and the next cell runs there.
+	let gone = reset["session_id"].as_str().unwrap().to_owned();
+	*lost_session.lock().unwrap() = Some(gone.clone());
+	let reset =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input.clone(), "journal-lost")
+				.await
+		}))
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], gone);
+	let resumed =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			tool.invoke(outside, &context, input, "journal-lost").await
+		}))
+		.await
+		.unwrap();
+	assert!(
+		resumed["stdout"]
+			.as_str()
+			.unwrap()
+			.contains("call-withdrawn"),
+		"{resumed}"
+	);
 
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
