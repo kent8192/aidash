@@ -37,7 +37,9 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 			version,
 		} => {
 			if list {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			let entry = &snapshot
 				.bindings
@@ -49,16 +51,22 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 						&& b.identity.version == *version
 						&& b.excluded_reason.is_none()
 				})
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?
 				.definition;
 			let config = match aidash_domain::tool::legacy_config(&entry.config)? {
 				Some(config) => config,
 				None => serde_json::from_value::<ToolDescriptor>(entry.config.clone())?
 					.transport
-					.ok_or(Error::Forbidden)?,
+					.ok_or_else(|| {
+						Error::Internal("an admitted tool entry declares no transport".into())
+					})?,
 			};
 			jsonschema::validator_for(&entry.schema)
-				.map_err(|_| Error::Forbidden)?
+				.map_err(|_| {
+					Error::Internal("the stored schema of an admitted tool does not compile".into())
+				})?
 				.validate(&call.arguments)
 				.map_err(|_| Error::Invalid("invalid tool arguments".into()))?;
 			match &config {
@@ -103,7 +111,11 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& *secret == call.secret_name
 					&& secret.is_some()
 					&& call.kind == Kind::PersonalSecret => {}
-				_ => return Err(Error::Forbidden),
+				_ => {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotGranted,
+					));
+				}
 			}
 			Target::Registry {
 				config,
@@ -120,19 +132,27 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 				|| call.secret_name.is_some()
 				|| (!list && schema_digest.is_none())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			let agent = aidash_application::plugin_tools::agent_bindings(snapshot)?;
 			let reference = agent
 				.agent_plugins
 				.iter()
 				.find(|p| p.name == *plugin && p.digest == *digest)
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let Some(McpServer::Remote(config)) = reference.servers.get(server) else {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			};
 			if canonical_resource(config.url.as_str())? != call.resource {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				));
 			}
 			Target::Plugin {
 				server: PluginServer {
@@ -180,7 +200,12 @@ pub(super) fn authorization<'a>(
 			"agent.execute",
 		),
 	};
-	Ok((definition.ok_or(Error::Forbidden)?, action))
+	Ok((
+		definition.ok_or_else(|| {
+			Error::Internal("the admitted definition of this connection call is missing".into())
+		})?,
+		action,
+	))
 }
 
 fn endpoint(target: &Target) -> &str {

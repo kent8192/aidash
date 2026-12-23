@@ -147,7 +147,9 @@ impl ThreadRecordScope for Reads<'_> {
 	}
 	async fn missing_record(&mut self, kind: &str, id: Uuid) -> Result<aidash_application::Error> {
 		let Some(member_thread) = self.tool_thread else {
-			return Ok(aidash_application::Error::Forbidden);
+			return Ok(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		};
 		let error = if in_creator_thread(self.access, member_thread, kind, id).await? {
 			creator_thread_boundary()

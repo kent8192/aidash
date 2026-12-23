@@ -50,7 +50,9 @@ pub(crate) struct Scope<'a> {
 }
 impl Scope<'_> {
 	fn access(&mut self) -> crate::Result<&mut Access> {
-		self.lease.access().ok_or(NativeError::Forbidden)
+		self.lease.access().ok_or_else(|| {
+			NativeError::Internal("the search scope's authority was already released".into())
+		})
 	}
 }
 #[async_trait]

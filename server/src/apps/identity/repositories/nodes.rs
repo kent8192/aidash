@@ -331,7 +331,9 @@ pub(crate) async fn require_live_locked(
 		None,
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	))?;
 	Ok(())
 }
 
@@ -536,7 +538,9 @@ pub(crate) async fn require_live(
 	name: &str,
 ) -> Result<()> {
 	if !is_live(tx, tenant, name).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
