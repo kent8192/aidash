@@ -765,7 +765,7 @@ The inputs that determine one Run's semantic retrieval: query inputs, the Run-fi
 _Avoid_: cache key, retrieval cache key, boundary
 
 **Query Policy**:
-The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text (`accepted-inputs-first@1` is the sole active policy; `task-inputs@1` is retired, ADR 0249).
+The versioned rule that orders authorized accepted inputs and the Task seed into bounded semantic retrieval query text. A Context Source declaration that names none means `task-inputs@1`, the Task first; `accepted-inputs-first@1` is opt-in. ADR 0249 makes `accepted-inputs-first@1` the only policy once #2135 lands.
 _Avoid_: retrieval order, search prompt
 
 **Outage**:
@@ -803,7 +803,7 @@ The span of one semantic operation between authorized manual retries of its Run.
 _Avoid_: resume count, retry round, cycle (unqualified)
 
 **Cache Mode**:
-A model definition's declared prompt-caching behavior: none, automatic or explicit. Aidash sends cache breakpoints whenever the Run's effective model declares an explicit route, unless the Agent definition explicitly turns them off.
+A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints. Once #2133 lands, a Run sends them whenever its effective model declares explicit, unless the Agent definition turns them off (ADR 0115).
 _Avoid_: cache profile, caching support
 
 **Usage Record**:
@@ -835,7 +835,7 @@ _Avoid_: stream status, delta state
 ### Capability exposure
 
 **Exposure policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. `deferred@1` is the sole active policy; new Agent definitions pin it explicitly, and the legacy immediate-exposure policy is retired (ADR 0250).
+The versioned rule, fixed with a Run's Binding snapshot, that decides which bound capabilities and Skill bodies a model request carries. An Agent definition that names none uses the legacy policy, which exposes every bound capability. ADR 0250 makes `deferred@1` the only policy after its prerequisites hold and #2136 and #2137 land.
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
