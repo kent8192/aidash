@@ -1,7 +1,10 @@
 use super::*;
 use aidash_domain::{
 	RunControl, RunPhase,
-	capabilities::operations::{AdmissionLimits, AreaSnapshot, MountedFile},
+	capabilities::{
+		faults::PodFault,
+		operations::{AdmissionLimits, AreaSnapshot, MountedFile},
+	},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -488,7 +491,7 @@ async fn pod_python_admission_preserves_the_expected_session_in_idempotency(
 	.unwrap();
 	assert!(matches!(
 		super::pod::accept(&mut scope, &run, input, Some(Uuid::from_u128(12)), super::pod::PYTHON, "space", "threads/test").await,
-		Err(Error::Conflict(code)) if code == "IDEMPOTENCY_CONFLICT"
+		Err(error) if error.pod_fault() == Some(&PodFault::IdempotencyConflict)
 	));
 	assert_eq!(scope.accepted.len(), 1);
 }
@@ -515,10 +518,10 @@ async fn background_admission_uses_a_separate_ceiling(
 	)
 	.await
 	.unwrap_err();
-	let typed =
-		aidash_domain::capabilities::errors::CapabilityError::message(400, &error.to_string());
-	assert_eq!(typed.code, "BACKGROUND_TIME_LIMIT_EXCEEDED");
-	assert_eq!(typed.details, Some(json!({"maximum_seconds": 14_400})));
+	assert_eq!(
+		error.pod_fault(),
+		Some(&PodFault::BackgroundTimeLimitExceeded { maximum: 14_400 })
+	);
 	assert!(scope.accepted.is_empty());
 
 	input.timeout_seconds = Some(9_000);
