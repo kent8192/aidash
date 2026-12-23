@@ -242,7 +242,7 @@ async fn a_match_before_an_overlong_line_needs_the_whole_file_to_be_text(
 }
 
 /// How long the slow store takes for each 64 KiB.
-const READ: std::time::Duration = std::time::Duration::from_millis(100);
+const READ: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct Slow(Arc<MemoryBlobStore>, std::time::Duration);
 
@@ -424,6 +424,6 @@ async fn a_slow_stored_stream_is_searched_page_by_page_within_the_time() {
 #[tokio::test(start_paused = true)]
 async fn a_page_that_read_nothing_is_an_error() {
 	let (blobs, stored) = store(&[("a.txt", b"target")]).await;
-	let tree = StoredTree::new(Arc::new(Slow(blobs, READ * 100)), "tenant", stored);
+	let tree = StoredTree::new(Arc::new(Slow(blobs, READ * 200)), "tenant", stored);
 	assert!(tree.file_search(&lines("target", 1)).await.is_err());
 }

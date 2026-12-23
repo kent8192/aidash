@@ -27,7 +27,8 @@ use tokio::{
 	time::{Instant, timeout_at},
 };
 
-/// A longer line is skipped and the page marked truncated.
+/// A longer line is skipped and the page marked truncated. A page must be able
+/// to read one such piece: a store too slow for that is reported unavailable.
 const MAX_LINE: u64 = (1 << 20) + 1;
 const SNIPPET_CHARS: usize = 2000;
 /// A file up to this size is read whole, in one request.
@@ -321,7 +322,7 @@ impl StoredTree {
 			let Some(reader) = page.within(self.open(file, at.offset)).await? else {
 				return Ok(Scanned::Until(skip));
 			};
-			Box::new(BufReader::new(reader))
+			Box::new(BufReader::with_capacity(CHUNK, reader))
 		} else {
 			let Some(bytes) = page.within(self.bytes(file, 0, file.size)).await? else {
 				return Ok(Scanned::Until(skip));
