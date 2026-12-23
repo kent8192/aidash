@@ -60,7 +60,7 @@ fn policy(store: &Store) -> NativeResult<ScratchOperatorPolicy> {
 		.get()
 		.map(|bound| bound.config.scratch_policy.clone())
 		.ok_or_else(|| {
-			NativePodFault::RuntimeUnavailable {
+			PodFault::RuntimeUnavailable {
 				gap: RuntimeGap::NoPodPolicy,
 			}
 			.into()
@@ -436,7 +436,7 @@ pub(in crate::apps::execution::repositories) async fn place(
 				.await?;
 			let current = authority.hold(&mut placement_tx).await?;
 			if current.id != space.id || current.wipe_generation != space.wipe_generation {
-				return Err(NativePodFault::SpaceChangedBeforePlacement.into());
+				return Err(PodFault::SpaceChangedBeforePlacement.into());
 			}
 			*settings = pod_settings(&current, tenant, policy, image)?;
 			// The Runner sizes the Pod's requests from this; an existing Pod gets
@@ -532,7 +532,7 @@ async fn context(
 		.runner
 		.as_ref()
 		.ok_or_else(|| {
-			NativeNativeError::from(PodFault::RuntimeUnavailable {
+			NativeError::from(PodFault::RuntimeUnavailable {
 				gap: RuntimeGap::NoRunnerImage,
 			})
 		})?

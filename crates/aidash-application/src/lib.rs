@@ -75,8 +75,6 @@ impl PlacementContention {
 	}
 }
 
-/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
-/// [`Error::Domain`].
 /// Nothing ran, so the harness answers the call as `rejected`.
 impl From<aidash_domain::capabilities::faults::PodFault> for Error {
 	fn from(fault: aidash_domain::capabilities::faults::PodFault) -> Self {
@@ -84,6 +82,8 @@ impl From<aidash_domain::capabilities::faults::PodFault> for Error {
 	}
 }
 
+/// A domain refusal becomes this layer's own, so a branch on a refusal need not look inside
+/// [`Error::Domain`].
 impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
