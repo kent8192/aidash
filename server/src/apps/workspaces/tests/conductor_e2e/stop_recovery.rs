@@ -455,7 +455,7 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 			.unwrap();
 	assert!(!members.is_empty(), "the Task's team has a member Thread");
 	// A planned worker has an intermediate Card without its own Conductor.
-	// Its booking must address the root Run, even if the worker ends first.
+	// Its booking must address the root Run, not the worker that books it.
 	let (status,duty)=common::post(&scenario.app,&scenario.token,&format!("/api/threads/{}/duties",scenario.thread),
         json!({"title":"Plan updates","mission":"Check the report.","procedure":"Read the report.","goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}})).await;
 	assert_eq!(status, 200, "{duty}");
@@ -478,13 +478,9 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 		.into_iter()
 		.find(|r| members.contains(&r.thread_id))
 		.unwrap();
-	aidash_server::apps::workspaces::services::duty_events::book(
-		&scenario.runtime.store,
-		&worker,
-		trigger,
-	)
-	.await
-	.unwrap();
+	common::duty_tools::book(&scenario.runtime.store, &worker, trigger)
+		.await
+		.unwrap();
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
