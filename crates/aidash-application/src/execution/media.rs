@@ -663,6 +663,7 @@ pub async fn selected(
 		Vec::new()
 	};
 	let mut parts = Vec::with_capacity(selections.len() * 2);
+	let mut raw_bytes: usize = 0;
 	for selection in selections {
 		match scope.resolve_handle(outside, selection, &files).await? {
 			crate::ports::execution::media::HandleResolution::Handle(label, handle) => {
@@ -700,8 +701,9 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
+				let remaining = RAW_MEDIA_MEMORY_BYTES.saturating_sub(raw_bytes) as u64;
 				let (digest, bytes) = scope
-					.scratch_snapshot(outside, &selection.scratch_path, u64::MAX)
+					.scratch_snapshot(outside, &selection.scratch_path, remaining)
 					.await?;
 				// A complete new version is distinct from a change during the read.
 				if digest != selection.expected_digest {
@@ -722,6 +724,12 @@ pub async fn selected(
 			}
 			ModelMedia::DriveFile(selection) => {
 				let (path, part) = scope.drive_file(selection).await?;
+				raw_bytes = raw_bytes.saturating_add(part.memory_bytes());
+				if raw_bytes > RAW_MEDIA_MEMORY_BYTES {
+					return Err(Error::Invalid(
+						"selected raw-byte media exceeds the worker fallback memory limit".into(),
+					));
+				}
 				parts.push(ContentPart::Text(format!("Selected Drive file: {path}")));
 				parts.push(part);
 				continue;
@@ -781,20 +789,32 @@ pub async fn selected(
 				)
 			}
 		};
+		raw_bytes = raw_bytes.saturating_add(bytes.len());
+		if raw_bytes > RAW_MEDIA_MEMORY_BYTES {
+			return Err(Error::Invalid(
+				"selected raw-byte media exceeds the worker fallback memory limit".into(),
+			));
+		}
 		parts.push(ContentPart::Text(label));
 		parts.push(ContentPart::from_media(&media_type, bytes)?);
 	}
 	Ok(parts)
 }
 
+/// Fallback per-step RAM cap for media paths that still materialize raw bytes
+/// instead of streaming [`aidash_domain::media::MediaHandle`]s (e.g. remote
+/// Thread Attachment WAV conversion). Streaming handles report 0 `memory_bytes`
+/// and remain bounded process-wide by `WorkingMemoryBudget` (ADR 0246).
+pub const RAW_MEDIA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn limits(model: &ModelConfig) -> MediaLimits {
 	MediaLimits {
 		images: model
 			.max_images_per_request
 			.map_or(usize::MAX, |cap| cap as usize),
-		// Per-step MEDIA_MEMORY_BYTES (256 MiB) is retired by ADR 0246;
-		// streaming memory is bounded process-wide by WorkingMemoryBudget.
-		bytes: usize::MAX,
+		// Streaming handles report 0 `memory_bytes`; this cap only bounds
+		// raw-byte fallback paths until all paths stream from spool/handles.
+		bytes: RAW_MEDIA_MEMORY_BYTES,
 	}
 }
 
@@ -809,10 +829,16 @@ pub fn cost(parts: &[ContentPart]) -> MediaLimits {
 }
 
 pub fn check_limits(model: &ModelConfig, parts: &[ContentPart]) -> Result<()> {
-	let mut limits = limits(model);
-	if !limits.admit(cost(parts)) {
+	let limits = limits(model);
+	let batch = cost(parts);
+	if batch.images > limits.images {
 		return Err(Error::Invalid(
 			"run media batch exceeds the model's image count limit".into(),
+		));
+	}
+	if batch.bytes > limits.bytes {
+		return Err(Error::Invalid(
+			"run media batch exceeds the worker raw-byte fallback memory limit".into(),
 		));
 	}
 	Ok(())

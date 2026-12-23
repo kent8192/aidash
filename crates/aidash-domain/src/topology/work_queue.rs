@@ -1279,7 +1279,7 @@ impl WorkQueueState {
 		breaker.trips = breaker.trips.saturating_add(1);
 		breaker.hold = Some(BreakerHold {
 			reason: format!(
-				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
+				"Circuit breaker tripped after {} consecutive initial failures.",
 				breaker.consecutive_logical_failures
 			),
 			failed_items: std::mem::take(&mut breaker.unsettled),
@@ -1407,7 +1407,12 @@ impl WorkQueueState {
 			.as_ref()
 			.filter(|_| !self.stopped)?;
 		Some(BreakerHoldView {
-			reason: hold.reason.clone(),
+			// Project from structured count rather than legacy persisted prose
+			// so older records never leak restricted failure details.
+			reason: format!(
+				"Circuit breaker tripped after {} consecutive initial failures.",
+				hold.failed_items.len()
+			),
 			failed_items: hold.failed_items.iter().cloned().collect(),
 			conductor_resumes_left: self.circuit_breaker.conductor_resumes_left(),
 			person_required: self.circuit_breaker.person_required(),
@@ -1842,11 +1847,12 @@ impl WorkQueueState {
 			fold_conflicts,
 			cancelled,
 			circuit_broken: self.circuit_breaker.hold.is_some(),
-			circuit_breaker_reason: self
-				.circuit_breaker
-				.hold
-				.as_ref()
-				.map(|hold| hold.reason.clone()),
+			circuit_breaker_reason: self.circuit_breaker.hold.as_ref().map(|hold| {
+				format!(
+					"Circuit breaker tripped after {} consecutive initial failures.",
+					hold.failed_items.len()
+				)
+			}),
 			items: entries,
 		}
 	}

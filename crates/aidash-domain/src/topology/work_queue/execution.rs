@@ -535,6 +535,14 @@ impl ItemExecution {
 		self.source_link = previous.source_link;
 		self.history = previous.history;
 		self.next_seq = previous.next_seq;
+		// Retain input attachment exchanges across breaker retries, re-queueing
+		// previously delivered exchanges ahead of any still-undelivered ones.
+		self.files = previous.files;
+		for (name, mut replay) in previous.delivered_files {
+			let pending = self.files.entry(name).or_default();
+			replay.append(pending);
+			*pending = replay;
+		}
 		self.outcome_warnings = previous.outcome_warnings;
 		self.push_event("retry", None, None, None, None, None, None);
 	}

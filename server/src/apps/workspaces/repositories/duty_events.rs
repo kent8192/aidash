@@ -103,6 +103,28 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 	Ok(serde_json::to_vec(payload)?.len() as i64)
 }
 
+/// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
+/// when a `retained_bytes` ceiling is configured, ensuring collection writes
+/// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
+pub(crate) async fn lock_retained_quota_if_capped(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
+	)
+	.await?;
+	if limits.retained_bytes.is_some() {
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 /// Enforces the Tenant's `retained_bytes` storage ceiling using
 /// `core_quotas.used_bytes + reserved_bytes + SUM(payload_bytes)` across
 /// `duty_events` and `duty_delayed_events` (#1656 Section F). Runs no extra
@@ -601,6 +623,7 @@ pub(crate) async fn enqueue_data_changes(
 	if subscribers.is_empty() {
 		return Ok(Vec::new());
 	}
+	lock_retained_quota_if_capped(tx, tenant).await?;
 	let chain_depth = cause.map_or(0, |c| c.chain_depth);
 	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let cause_task_id = cause.and_then(|c| c.cause_task_id);

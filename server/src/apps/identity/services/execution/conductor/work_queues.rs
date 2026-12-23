@@ -4460,16 +4460,52 @@ async fn participate_in_item_inner(
 			.and_then(|q| q.executions.get(&item_id))
 			.ok_or(Error::Forbidden)?
 			.clone();
-		let receipt = state
+		let current = readings::is_current(access, run, input).await?;
+		let readings::Submitted { receipt, outdated } = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
 			.and_then(|q| {
 				q.update_progress(&item_id, |prog| {
-					readings::submit(&exec_ro, prog, run, who, op, input)
+					readings::submit(&exec_ro, prog, run, who, op, input, current)
 				})
 			})
 			.ok_or(Error::Forbidden)??;
+		if !outdated.is_empty() {
+			let subnode = lock_for_queue(
+				&mut **access.tx,
+				&access.identity.tenant,
+				(state.subnode)
+					.ok_or_else(|| Error::Internal("the queue has no Subnode".into()))?,
+			)
+			.await?;
+			for (reader, reader_run) in outdated {
+				deliver_item_notice_in(
+					&f.store,
+					access.tx.native_mut(),
+					subnode.thread_id,
+					reader_run,
+					"system",
+					readings::READ_AGAIN,
+					&seat_input_key(&queue_name, &item_id, &reader, None),
+					None,
+					state.cause(),
+				)
+				.await?;
+				journal_item_participant_updated(
+					&f.store,
+					&mut **access.tx,
+					state,
+					&queue_name,
+					&item_id,
+					&reader,
+					ItemParticipantStatus::Working,
+					None,
+					"reading_withdrawn",
+				)
+				.await?;
+			}
+		}
 		if receipt != aidash_domain::media::IndependentReadingReceipt::MorePages {
 			journal_item_participant_updated(
 				&f.store,
@@ -9724,6 +9760,11 @@ pub(crate) async fn close_queue(
 		.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
 	if queue_rt.state.stopped {
 		return Ok(queue_rt.summary());
+	}
+	if queue_rt.state.circuit_breaker.hold.is_none() {
+		return Err(Error::Conflict(
+			"Work Queue is no longer in a Breaker Hold".into(),
+		));
 	}
 	let mut ended = queue_rt.state.held_items();
 	ended.extend(

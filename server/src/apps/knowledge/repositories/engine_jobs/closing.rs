@@ -362,7 +362,10 @@ pub(super) async fn learn(
 		revision,
 	};
 	let mut merged = Episode::default();
-	let mut published = BTreeSet::new();
+	let mut published: BTreeMap<
+		(String, String, Option<String>),
+		(Uuid, i64, aidash_domain::memory::Content),
+	> = BTreeMap::new();
 	let mut mutations = Vec::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
 	let batches = parts.len().div_ceil(PARALLELISM);
@@ -471,18 +474,65 @@ pub(super) async fn learn(
 						&format!("closing:{index}"),
 					)?;
 					let mut changes = Vec::new();
-					for content in &episode.facts[before..] {
-						if !published.insert(content.text.clone()) {
-							continue;
+					for content in &episode.facts {
+						let key = (
+							content.text.clone(),
+							serde_json::to_string(&content.learning)?,
+							content
+								.occurred
+								.as_ref()
+								.map(serde_json::to_string)
+								.transpose()?,
+						);
+						if let Some((unit_id, revision, prev)) = published.get_mut(&key) {
+							// A repeated fact keeps the evidence of every slice,
+							// up to what one unit may hold.
+							let mut combined = prev.clone();
+							if combined.mental_model.is_none() {
+								combined.mental_model = content.mental_model.clone();
+							}
+							for entity in &content.entities {
+								if combined.entities.len() < bounds.max_entities
+									&& !combined.entities.contains(entity)
+								{
+									combined.entities.push(entity.clone());
+								}
+							}
+							for evidence in &content.evidence {
+								if combined.evidence.len() < bounds.max_evidence
+									&& !combined.evidence.contains(evidence)
+								{
+									combined.evidence.push(evidence.clone());
+								}
+							}
+							for link in &content.links {
+								if combined.links.len() < bounds.max_links
+									&& !combined.links.contains(link)
+								{
+									combined.links.push(link.clone());
+								}
+							}
+							if *prev == combined {
+								continue;
+							}
+							changes.push(Change::Correct {
+								id: *unit_id,
+								expected_revision: *revision,
+								content: combined.clone(),
+							});
+							*revision += 1;
+							*prev = combined;
+						} else {
+							let id = crate::semantic::native_memory::request_id(
+								operation,
+								&format!("fact:{}", changes.len()),
+							)?;
+							changes.push(Change::Add {
+								id,
+								content: content.clone(),
+							});
+							published.insert(key, (id, 1, content.clone()));
 						}
-						let id = crate::semantic::native_memory::request_id(
-							operation,
-							&format!("fact:{}", changes.len()),
-						)?;
-						changes.push(Change::Add {
-							id,
-							content: content.clone(),
-						});
 					}
 					if !changes.is_empty() {
 						mutations.push(Mutation {
