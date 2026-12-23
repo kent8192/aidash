@@ -37,6 +37,13 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
+	/// The helper refuses to stop this command, which keeps running.
+	pub refuse_stop_of: Arc<Mutex<Option<String>>>,
+	/// This command completed and left a process running. The Runner learns it
+	/// only after its stop was refused.
+	pub leaves_running: Arc<Mutex<Option<String>>>,
+	/// The helper gives no answer about the result of this command.
+	pub lose_result_of: Arc<Mutex<Option<String>>>,
 	/// The helper cannot read the result of this command.
 	pub fail_result_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
@@ -114,6 +121,14 @@ impl Cluster {
 					.unwrap()
 					.values()
 					.any(|p| mounts(p).contains(&name)))
+	}
+	/// Complete a command that leaves a process running.
+	pub fn leave_process(&self, id: &str) {
+		*self.leaves_running.lock().unwrap() = Some(id.to_owned());
+		let mut proofs = self.proofs.lock().unwrap();
+		let (run, key, _) = proofs[id].clone();
+		proofs.insert(format!("{id}.left"), (run.clone(), key.clone(), false));
+		proofs.insert(id.to_owned(), (run, key, true));
 	}
 	/// End a command as its supervisor does: the result is saved, and nothing is
 	/// left to stop.
@@ -583,6 +598,13 @@ impl KubeTransport for Cluster {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
 			let id = &r.command[2];
+			if self.refuse_stop_of.lock().unwrap().as_deref() == Some(id.as_str()) {
+				return failed();
+			}
+			if self.leaves_running.lock().unwrap().as_deref() == Some(id.as_str()) {
+				self.leave_process(id);
+				return failed();
+			}
 			// A command that cannot be stopped keeps its supervisor.
 			let stuck = self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str());
 			if let Some(proof) = self.proofs.lock().unwrap().get_mut(id)
@@ -594,6 +616,12 @@ impl KubeTransport for Cluster {
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
+			if self.lose_result_of.lock().unwrap().as_deref() == Some(id.as_str()) {
+				return Execution {
+					outcome: Outcome::Unknown("exec deadline elapsed".into()),
+					..failed()
+				};
+			}
 			if self.fail_result_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 				return failed();
 			}
@@ -606,6 +634,11 @@ impl KubeTransport for Cluster {
 					result
 				} else {
 					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false});
+					if self.leaves_running.lock().unwrap().as_deref() == Some(id.as_str()) {
+						result["status"] = json!("completed");
+						result["exit_code"] = json!(0);
+						result["left_running"] = json!(format!("{id}.left"));
+					}
 					result["auth"] =
 						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
 					result
@@ -700,6 +733,7 @@ fn failed() -> Execution {
 		stderr: Output::default(),
 		outcome: Outcome::Remote(Box::new(Status {
 			status: Some("Failure".into()),
+			reason: Some("NonZeroExitCode".into()),
 			..Default::default()
 		})),
 	}
