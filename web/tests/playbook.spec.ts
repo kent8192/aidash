@@ -834,8 +834,7 @@ test("a person resumes or closes a Breaker Hold beside the queue limit", async (
     current_concurrency: 0,
     circuit_broken: true,
     breaker_hold: {
-      reason:
-        "Circuit breaker tripped after 2 consecutive initial failures (last: Missing output).",
+      reason: "Circuit breaker tripped after 2 consecutive initial failures.",
       failed_items: ["p-01", "p-02"],
       conductor_resumes_left: 0,
       person_required: true,

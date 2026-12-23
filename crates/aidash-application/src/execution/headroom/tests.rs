@@ -75,14 +75,20 @@ fn run() -> RunMetadata {
 }
 #[async_trait]
 impl Definitions for Scope {
+	fn node(&self) -> &str {
+		"local"
+	}
+	async fn definition(&self, _: &RunMetadata, _: &str, _: &str) -> Result<Entry> {
+		panic!("headroom reads only the admitted closure")
+	}
+}
+#[async_trait]
+impl PromptSources for Scope {
 	async fn standing_instructions(
 		&self,
 		_run: &RunMetadata,
 	) -> Result<aidash_domain::standing_instructions::StandingInstructions> {
 		Ok(self.standing.clone())
-	}
-	fn node(&self) -> &str {
-		"local"
 	}
 
 	async fn snapshot(
@@ -118,9 +124,6 @@ impl Definitions for Scope {
 			));
 		}
 		Ok(crate::test_support::resolve(node, &root, false, extras))
-	}
-	async fn definition(&self, _: &RunMetadata, _: &str, _: &str) -> Result<Entry> {
-		panic!("headroom reads only the admitted closure")
 	}
 	async fn documents(
 		&self,

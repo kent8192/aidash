@@ -606,6 +606,9 @@ is durable. Deletion uses API-side UID and observed resource-version preconditio
 a replaced or changed Pod stays untouched until fresh evidence permits retry. The
 Runner then removes only its own finalizer with a UID precondition. Its sandbox
 Role therefore also needs `patch` on Pods.
+Isolated operation Pods (document and query jobs) carry the finalizer and their
+Tenant from their creation, so a Runner that restarts at any point still records
+one receipt for each. A Pod whose containers never started leaves no receipt.
 Execution stop alone never permits cleanup: the output owner first fsyncs saved
 files and their directory, saves the terminal operation, and persists the allocation
 cleanup handoff. Python reuse revokes the previous handoff before dispatch; idle

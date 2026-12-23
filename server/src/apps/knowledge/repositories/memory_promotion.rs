@@ -424,8 +424,9 @@ async fn check_provenance_source(
 		lock_order::LockResource::MemorySources,
 		vec![lock_order::LockKey::Uuid(prov.source_id)],
 		lock_order::LockMode::Share,
+		// orm-query-exception: `lock_order` adds the row lock to this query
 		Query::select()
-			.columns(["do_not_relearn", "status", "metadata"])
+			.columns(["do_not_relearn", "status", "scope_kind", "metadata"])
 			.from("memory_sources")
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(prov.source_id)))
@@ -438,6 +439,7 @@ async fn check_provenance_source(
 	};
 	let do_not_relearn: bool = row.try_get("do_not_relearn")?;
 	let status: String = row.try_get("status")?;
+	let scope_kind: String = row.try_get("scope_kind")?;
 	let meta: Value = row.try_get("metadata")?;
 	let restricted =
 		meta["third_party_restricted"] == true || meta["origin"]["third_party_restricted"] == true;
@@ -477,6 +479,26 @@ async fn check_provenance_source(
 					_ => {}
 				}
 			}
+		}
+	} else {
+		// Ungranted inherited sources must stay within their own origin scope
+		// ceiling: e.g. Personal or Node-A memory cannot be promoted into a
+		// broader Tenant or different Node-B scope without an explicit grant.
+		let origin_node = meta["origin"]["scope"]["node"]
+			.as_str()
+			.or_else(|| meta["node"].as_str());
+		match target_scope {
+			MemoryScope::Tenant => {
+				if scope_kind != "tenant" {
+					exceeds = true;
+				}
+			}
+			MemoryScope::Node(target_node) => match scope_kind.as_str() {
+				"tenant" => {}
+				"node" if origin_node == Some(target_node.as_str()) => {}
+				_ => exceeds = true,
+			},
+			MemoryScope::Personal(_) => {}
 		}
 	}
 	let fences = MemoryRevocationFence::objects()
@@ -1000,11 +1022,12 @@ pub(crate) async fn write_promotion(
 		});
 		meta["topic"] = json!(phase2::topic(&meta));
 		personal_doc.metadata = meta.into();
-		let personal_refs = Sources::from([ProvenanceRef {
+		let mut personal_refs = input.inherited_provenance.clone();
+		personal_refs.insert(ProvenanceRef {
 			source_id,
 			source_revision,
 			grant_id: None,
-		}]);
+		});
 		if !phase2::admit(
 			tx,
 			input.tenant,
