@@ -8,13 +8,16 @@ use aidash_application::{
 use std::time::Duration;
 use tokio::sync::watch;
 pub async fn run(
+	outside: &mut aidash_application::OutsideTx,
 	repository: &dyn ReferenceRepository,
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
 	let mut cursor = Cursor::default();
 	let mut passes = Passes::new("capabilities.references", Duration::from_millis(500));
 	while !*stopping.borrow() {
-		passes.run(references::sweep(repository, &mut cursor)).await;
+		passes
+			.run(references::sweep(outside, repository, &mut cursor))
+			.await;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())

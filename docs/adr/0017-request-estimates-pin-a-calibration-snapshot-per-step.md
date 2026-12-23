@@ -1,4 +1,10 @@
+---
+status: superseded by ADR-0227
+---
+
 # Request Estimates use exact tokenizers or calibration snapshots pinned per step, bounded by the byte estimate
+
+> Superseded on 2026-12-19 by [ADR 0245](0245-provider-responses-are-the-only-context-and-output-limits.md) (#1933): inference request estimation, calibration snapshots and embedded Token Encodings are retired; provider responses are the only model token limits, and proactive compaction anchors on provider-reported input tokens. Read compatibility for historical Run snapshots and Usage Records is preserved during migration.
 
 Decided on 2026-10-09 (#116, #179). The Request Estimate covers every rendered message, the tool schemas, the media allowances, the framing and the output reservation. It comes from one of three estimators:
 

@@ -30,59 +30,61 @@ pub async fn import(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&runtime.store, &identity).await?;
-	let result = async {
-		require_agent_create(&mut access).await?;
-		require_library(runtime, &mut access, &request.url).await
-	}
-	.await;
-	access.finish(result).await?;
-	match source.import(request).await? {
-		PluginImport::Choose(roots) => Ok(AgentPluginImportResult {
-			plugins: roots,
-			selected: None,
-		}),
-		PluginImport::Loaded {
-			entitlement_expires_at,
-			source,
-			root,
-			denied,
-			plugin,
-			files,
-		} => {
-			let mut access = Access::begin(&runtime.store, &identity).await?;
-			let result = async {
-				require_library(runtime, &mut access, &source).await?;
-				let selected = store(
-					&mut access,
-					&runtime.registry.validation(),
-					&source,
-					&plugin,
-					&files,
-					denied,
-				)
-				.await?;
-				if let Some(marketplace) =
-					aidash_domain::agent_plugin::MarketplaceSource::parse(&source)
-				{
-					crate::apps::registry::repositories::marketplace_recalls::receipt(
-						&mut **access.tx,
-						&marketplace,
-						&plugin.digest,
-						entitlement_expires_at,
-					)
-					.await?;
-				}
-				Ok(selected)
-			}
-			.await;
-			let selected = access.finish(result).await?;
-			Ok(AgentPluginImportResult {
-				plugins: vec![root],
-				selected: Some(selected),
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			Access::scoped(outside, &runtime.store, &identity, async |access| {
+				require_agent_create(access).await?;
+				require_library(runtime, access, &request.url).await
 			})
-		}
-	}
+			.await?;
+			match source.import(request).await? {
+				PluginImport::Choose(roots) => Ok(AgentPluginImportResult {
+					plugins: roots,
+					selected: None,
+				}),
+				PluginImport::Loaded {
+					entitlement_expires_at,
+					source,
+					root,
+					denied,
+					plugin,
+					files,
+				} => {
+					let selected =
+						Access::scoped(outside, &runtime.store, &identity, async |access| {
+							require_library(runtime, access, &source).await?;
+							let selected = store(
+								access,
+								&runtime.registry.validation(),
+								&source,
+								&plugin,
+								&files,
+								denied,
+							)
+							.await?;
+							if let Some(marketplace) =
+								aidash_domain::agent_plugin::MarketplaceSource::parse(&source)
+							{
+								crate::apps::registry::repositories::marketplace_recalls::receipt(
+									&mut **access.tx,
+									&marketplace,
+									&plugin.digest,
+									entitlement_expires_at,
+								)
+								.await?;
+							}
+							Ok(selected)
+						})
+						.await?;
+					Ok(AgentPluginImportResult {
+						plugins: vec![root],
+						selected: Some(selected),
+					})
+				}
+			}
+		},
+	))
+	.await
 }
 
 async fn require_agent_create(access: &mut Access) -> Result<()> {
@@ -215,106 +217,106 @@ pub async fn list_tools(
 	if let Some(secret) = &request.secret {
 		secret.validate()?;
 	}
-	let mut access = Access::begin(&runtime.store, &identity).await?;
-	let result = async {
-		require_agent_create(&mut access).await?;
-		agent_plugins::get(&mut **access.tx, &request.digest).await
-	}
-	.await;
-	let stored = access
-		.finish(result)
-		.await?
-		.ok_or_else(|| Error::NotFound("Agent Plugin copy".into()))?;
-	let reference = AgentPluginRef::of(&stored.plugin, &stored.source);
-	let Some(aidash_domain::agent_plugin::McpServer::Remote(config)) =
-		reference.servers.get(&request.server)
-	else {
-		return Err(Error::Invalid(
-			"the Agent Plugin has no remote server of that name".into(),
-		));
-	};
-	let server = PluginServer {
-		plugin: reference.name.clone(),
-		digest: reference.digest.clone(),
-		server: request.server.clone(),
-	};
-	let store = &runtime.store;
-	let call = |attach| -> aidash_application::Result<SecretCall> {
-		Ok(SecretCall {
-			destination: aidash_application::tenant_secrets::endpoint_destination(
-				config.url.as_str(),
-			)?,
-			methods: vec!["POST".into(), "GET".into(), "DELETE".into()],
-			attach,
-			// A listing is no Run: like a Workbench test call it names the Tenant and one call.
-			subject: SecretSubject::Workbench {
-				tenant: identity.tenant.clone(),
-				call: uuid::Uuid::new_v4(),
-			},
-			max_response_bytes: None,
-		})
-	};
-	let owner = aidash_application::oauth_connections::Owner {
-		tenant: identity.tenant.clone(),
-		subject: identity.subject.clone(),
-	};
-	let mut connected = None;
-	if let Ok(resource) = aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
-	{
-		match crate::apps::execution::repositories::mcp_connections::for_owner(
-			store,
-			&owner,
-			&resource,
-			call(Attach::Bearer)?,
-		)
-		.await
-		{
-			Ok(auth) => connected = Some(auth),
-			Err(aidash_application::Error::Invalid(code))
-				if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED => {}
-			Err(error) => return Ok(AttachListing::unavailable(&error)),
-		}
-	}
-	let mut config = config.clone();
-	let auth = match (connected, &request.secret) {
-		(Some(auth), _) => Some(auth),
-		(None, Some(secret)) => {
-			let Some(service) = &store.tenant_secrets else {
-				return Ok(AttachListing::unavailable(
-					&aidash_application::Error::Invalid(
-						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
-					),
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let stored = Access::scoped(outside, &runtime.store, &identity, async |access| {
+				require_agent_create(access).await?;
+				agent_plugins::get(&mut **access.tx, &request.digest).await
+			})
+			.await?
+			.ok_or_else(|| Error::NotFound("Agent Plugin copy".into()))?;
+			let reference = AgentPluginRef::of(&stored.plugin, &stored.source);
+			let Some(aidash_domain::agent_plugin::McpServer::Remote(config)) =
+				reference.servers.get(&request.server)
+			else {
+				return Err(Error::Invalid(
+					"the Agent Plugin has no remote server of that name".into(),
 				));
 			};
-			let attach = crate::apps::execution::repositories::mcp_connections::attach(secret);
-			match service
-				.call_secret_for(
-					&identity.tenant,
-					Some(identity.subject.as_str()),
-					&secret.name,
-					// Only the person's own secret, never the shared one.
-					aidash_domain::tool::SecretOwner::Personal,
-					config.url.as_str(),
-					call(attach)?,
+			let server = PluginServer {
+				plugin: reference.name.clone(),
+				digest: reference.digest.clone(),
+				server: request.server.clone(),
+			};
+			let store = &runtime.store;
+			let call = |attach| -> aidash_application::Result<SecretCall> {
+				Ok(SecretCall {
+					destination: aidash_application::tenant_secrets::endpoint_destination(
+						config.url.as_str(),
+					)?,
+					methods: vec!["POST".into(), "GET".into(), "DELETE".into()],
+					attach,
+					// A listing is no Run: like a Workbench test call it names the Tenant and one call.
+					subject: SecretSubject::Workbench {
+						tenant: identity.tenant.clone(),
+						call: uuid::Uuid::new_v4(),
+					},
+					max_response_bytes: None,
+				})
+			};
+			let owner = aidash_application::oauth_connections::Owner {
+				tenant: identity.tenant.clone(),
+				subject: identity.subject.clone(),
+			};
+			let mut connected = None;
+			if let Ok(resource) =
+				aidash_domain::oauth_connections::canonical_resource(config.url.as_str())
+			{
+				match crate::apps::execution::repositories::mcp_connections::for_owner(
+					store,
+					&owner,
+					&resource,
+					call(Attach::Bearer)?,
 				)
 				.await
-			{
-				Ok(auth) => {
-					config.headers = secret.replace_in(&config.headers);
-					Some(auth)
+				{
+					Ok(auth) => connected = Some(auth),
+					Err(aidash_application::Error::Invalid(code))
+						if code == aidash_domain::oauth_connections::CONNECTION_REQUIRED => {}
+					Err(error) => return Ok(AttachListing::unavailable(&error)),
 				}
-				Err(error) => return Ok(AttachListing::unavailable(&error)),
 			}
-		}
-		(None, None) => None,
-	};
-	list_for_attach(
-		&crate::apps::execution::repositories::mcp_connections::session_manager(store)
-			.scoped(&identity.tenant),
-		&server,
-		&config,
-		auth.as_ref(),
-	)
+			let mut config = config.clone();
+			let auth = match (connected, &request.secret) {
+				(Some(auth), _) => Some(auth),
+				(None, Some(secret)) => {
+					let Some(service) = &store.tenant_secrets else {
+						return Ok(AttachListing::unavailable(
+							&aidash_application::Error::Invalid(
+								aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+							),
+						));
+					};
+					let attach =
+						crate::apps::execution::repositories::mcp_connections::attach(secret);
+					match service
+						.call_secret_for(
+							&identity.tenant,
+							Some(identity.subject.as_str()),
+							&secret.name,
+							// Only the person's own secret, never the shared one.
+							aidash_domain::tool::SecretOwner::Personal,
+							config.url.as_str(),
+							call(attach)?,
+						)
+						.await
+					{
+						Ok(auth) => {
+							config.headers = secret.replace_in(&config.headers);
+							Some(auth)
+						}
+						Err(error) => return Ok(AttachListing::unavailable(&error)),
+					}
+				}
+				(None, None) => None,
+			};
+			let sessions =
+				crate::apps::execution::repositories::mcp_connections::session_manager(store)
+					.scoped(&identity.tenant);
+			list_for_attach(outside, &sessions, &server, &config, auth.as_ref())
+				.await
+				.map_err(Into::into)
+		},
+	))
 	.await
-	.map_err(Into::into)
 }

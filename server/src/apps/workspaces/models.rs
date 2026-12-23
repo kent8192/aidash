@@ -12,8 +12,11 @@ mod conversations;
 pub use conversations::Conversation;
 mod messages;
 pub use messages::Message;
+pub(crate) use messages::{NewMessage, Publisher};
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
+mod lineage;
+pub use lineage::DeliverableLineageEvent;
 mod task_dependencies;
 mod task_plan_revisions;
 pub use task_dependencies::TaskDependency;
@@ -24,6 +27,8 @@ pub use threads::Thread;
 
 pub mod states;
 
+mod scratch_space_heartbeats;
+pub use scratch_space_heartbeats::ScratchSpaceHeartbeat;
 mod scratch_spaces;
 pub use scratch_spaces::{ScratchSpace, ScratchSpaceMember, ScratchSpaceSettings};
 
