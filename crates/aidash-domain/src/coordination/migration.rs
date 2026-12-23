@@ -89,12 +89,14 @@ impl Explain for MigrationRefusal {
 			),
 			Self::SelectHolderUnresolved => plain(
 				agent_code!("migration_select_holder_unresolved"),
-				statement!("The plan names select_holder. topology_check resolves it to work IDs."),
+				statement!("The plan names select_holder where a migration takes work IDs."),
 				FailsAgain,
 			),
 			Self::SelectHolderUnresolvedInPlan => plain(
 				agent_code!("plan_migration_select_holder_unresolved"),
-				statement!("The plan names select_holder. task_plan_read resolves it to work IDs."),
+				statement!(
+					"The plan names select_holder where a Task Plan migration takes work IDs."
+				),
 				FailsAgain,
 			),
 			Self::EvidenceReused => plain(
@@ -269,12 +271,12 @@ mod tests {
 	#[case::select_holder_unresolved(
 		MigrationRefusal::SelectHolderUnresolved,
 		"migration_select_holder_unresolved",
-		"The plan names select_holder. topology_check resolves it to work IDs."
+		"The plan names select_holder where a migration takes work IDs."
 	)]
 	#[case::select_holder_unresolved_in_plan(
 		MigrationRefusal::SelectHolderUnresolvedInPlan,
 		"plan_migration_select_holder_unresolved",
-		"The plan names select_holder. task_plan_read resolves it to work IDs."
+		"The plan names select_holder where a Task Plan migration takes work IDs."
 	)]
 	#[case::evidence_reused(
 		MigrationRefusal::EvidenceReused,

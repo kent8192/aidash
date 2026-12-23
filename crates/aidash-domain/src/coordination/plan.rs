@@ -138,16 +138,14 @@ impl Explain for PlanRefusal {
 			Self::StoredChangeDiffers { proposal } => plain(
 				agent_code!("plan_change_differs_from_proposal"),
 				statement!(
-					"Proposal {proposal} is applied as it was written, and this change differs from it. task_plan_reject rejects it.",
+					"Proposal {proposal} is applied as it was written, and this change differs from it.",
 					proposal = *proposal
 				),
 				FailsAgain,
 			),
 			Self::OwnTeamRunning => plain(
 				agent_code!("plan_own_team_running"),
-				statement!(
-					"This Thread's own team is still running, so no Task starts. team_stop stops it; its work can also be added to the Task Plan."
-				),
+				statement!("This Thread's own team is still running, so no Task starts."),
 				MaySucceed,
 			),
 			Self::NotEligibleForMigration { words } => quoting(
@@ -292,12 +290,12 @@ mod tests {
 	#[case::stored_change_differs(
 		PlanRefusal::StoredChangeDiffers { proposal: Uuid::nil() },
 		"plan_change_differs_from_proposal",
-		"Proposal 00000000-0000-0000-0000-000000000000 is applied as it was written, and this change differs from it. task_plan_reject rejects it."
+		"Proposal 00000000-0000-0000-0000-000000000000 is applied as it was written, and this change differs from it."
 	)]
 	#[case::own_team_running(
 		PlanRefusal::OwnTeamRunning,
 		"plan_own_team_running",
-		"This Thread's own team is still running, so no Task starts. team_stop stops it; its work can also be added to the Task Plan."
+		"This Thread's own team is still running, so no Task starts."
 	)]
 	#[case::not_eligible_for_migration(
 		PlanRefusal::NotEligibleForMigration { words: "w".into() },

@@ -23,12 +23,16 @@ pub enum CallRefusal {
 		words: String,
 	},
 	TaskIdInvalid,
+	SearchNeedsOneQuery,
+	SearchImageNotAttachment,
+	NodeIdMissing,
+	TargetNodeDenied,
+	GenerationPolicyMissing,
 	GoalNotText,
 	GoalMissing,
 	DescriptionForUnlistedFile {
 		words: String,
 	},
-	ConnectionRequestWithoutPerson,
 	BrowserHandedByHandover,
 	ParticipantOrUncertainCall,
 	UnknownTool,
@@ -188,6 +192,33 @@ impl Explain for CallRefusal {
 				FailsAgain,
 			)
 			.quoting(Quote::new(QuoteAuthor::InputDecoder, words)),
+			Self::SearchNeedsOneQuery => plain(
+				agent_code!("search_needs_one_query"),
+				statement!(
+					"The call gives either both or neither of a text query and an image query."
+				),
+				FailsAgain,
+			),
+			Self::SearchImageNotAttachment => plain(
+				agent_code!("search_image_not_attachment"),
+				statement!("The image does not name a selected Thread Attachment."),
+				FailsAgain,
+			),
+			Self::NodeIdMissing => plain(
+				agent_code!("node_id_missing"),
+				statement!("The call names no target Node."),
+				FailsAgain,
+			),
+			Self::TargetNodeDenied => plain(
+				agent_code!("target_node_denied"),
+				statement!("Policy denies federation.execute on the target Node."),
+				FailsAgain,
+			),
+			Self::GenerationPolicyMissing => plain(
+				agent_code!("generation_policy_missing"),
+				statement!("The call names no generation policy."),
+				FailsAgain,
+			),
 			Self::TaskIdInvalid => plain(
 				agent_code!("task_id_invalid"),
 				statement!("The Task id is not valid."),
@@ -210,11 +241,6 @@ impl Explain for CallRefusal {
 				statement!("image_descriptions names a path, quoted here, which is not in files."),
 				FailsAgain,
 				words,
-			),
-			Self::ConnectionRequestWithoutPerson => plain(
-				agent_code!("connection_request_without_person"),
-				statement!("connection_request needs a person at the root of the Run chain."),
-				FailsAgain,
 			),
 			Self::BrowserHandedByHandover => plain(
 				agent_code!("browser_handed_by_handover"),
@@ -316,9 +342,7 @@ impl Explain for CallRefusal {
 			),
 			Self::NoTopologyToAskFrom => plain(
 				agent_code!("no_topology_to_ask_from"),
-				statement!(
-					"No Topology is applied. A human_request without participant asks the requester directly."
-				),
+				statement!("No Topology is applied, so there is no participant to ask."),
 				FailsAgain,
 			),
 			Self::RejectionUnexplained => plain(
@@ -340,9 +364,7 @@ impl Explain for CallRefusal {
 			),
 			Self::ResolvesWithoutChange => plain(
 				agent_code!("resolves_without_change"),
-				statement!(
-					"resolves names what a change settles, and this call changes nothing. request_reply answers a request."
-				),
+				statement!("resolves names what a change settles, and this call changes nothing."),
 				FailsAgain,
 			),
 			Self::WaitConditionMissing => plain(
@@ -446,9 +468,7 @@ impl Explain for CallRefusal {
 			),
 			Self::NoRecordedInput => plain(
 				agent_code!("no_recorded_input"),
-				statement!(
-					"No recorded input was handed to this Task. topology_request reaches the Conductor."
-				),
+				statement!("No recorded input was handed to this Task."),
 				FailsAgain,
 			),
 			Self::InputNotExactlyOne { words } => quoting(
@@ -689,6 +709,31 @@ mod tests {
 		"arguments_not_decoded",
 		"The arguments of the call could not be read; the reason is quoted here."
 	)]
+	#[case::search_needs_one_query(
+		CallRefusal::SearchNeedsOneQuery,
+		"search_needs_one_query",
+		"The call gives either both or neither of a text query and an image query."
+	)]
+	#[case::search_image_not_attachment(
+		CallRefusal::SearchImageNotAttachment,
+		"search_image_not_attachment",
+		"The image does not name a selected Thread Attachment."
+	)]
+	#[case::node_id_missing(
+		CallRefusal::NodeIdMissing,
+		"node_id_missing",
+		"The call names no target Node."
+	)]
+	#[case::target_node_denied(
+		CallRefusal::TargetNodeDenied,
+		"target_node_denied",
+		"Policy denies federation.execute on the target Node."
+	)]
+	#[case::generation_policy_missing(
+		CallRefusal::GenerationPolicyMissing,
+		"generation_policy_missing",
+		"The call names no generation policy."
+	)]
 	#[case::task_id_invalid(
 		CallRefusal::TaskIdInvalid,
 		"task_id_invalid",
@@ -704,11 +749,6 @@ mod tests {
 		CallRefusal::DescriptionForUnlistedFile { words: "w".into() },
 		"description_for_unlisted_file",
 		"image_descriptions names a path, quoted here, which is not in files."
-	)]
-	#[case::connection_request_without_person(
-		CallRefusal::ConnectionRequestWithoutPerson,
-		"connection_request_without_person",
-		"connection_request needs a person at the root of the Run chain."
 	)]
 	#[case::browser_handed_by_handover(
 		CallRefusal::BrowserHandedByHandover,
@@ -799,7 +839,7 @@ mod tests {
 	#[case::no_topology_to_ask_from(
 		CallRefusal::NoTopologyToAskFrom,
 		"no_topology_to_ask_from",
-		"No Topology is applied. A human_request without participant asks the requester directly."
+		"No Topology is applied, so there is no participant to ask."
 	)]
 	#[case::rejection_unexplained(
 		CallRefusal::RejectionUnexplained,
@@ -819,7 +859,7 @@ mod tests {
 	#[case::resolves_without_change(
 		CallRefusal::ResolvesWithoutChange,
 		"resolves_without_change",
-		"resolves names what a change settles, and this call changes nothing. request_reply answers a request."
+		"resolves names what a change settles, and this call changes nothing."
 	)]
 	#[case::wait_condition_missing(
 		CallRefusal::WaitConditionMissing,
@@ -899,7 +939,7 @@ mod tests {
 	#[case::no_recorded_input(
 		CallRefusal::NoRecordedInput,
 		"no_recorded_input",
-		"No recorded input was handed to this Task. topology_request reaches the Conductor."
+		"No recorded input was handed to this Task."
 	)]
 	#[case::input_not_exactly_one(
 		CallRefusal::InputNotExactlyOne { words: "w".into() },

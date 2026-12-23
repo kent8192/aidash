@@ -142,9 +142,7 @@ impl Explain for TeamToolRefusal {
 			),
 			Self::TeamStoppedUsePlan => plain(
 				agent_code!("team_stopped"),
-				statement!(
-					"This Thread's team was stopped. Further work is planned with task_plan_apply."
-				),
+				statement!("This Thread's team was stopped."),
 				FailsAgain,
 			),
 			Self::MigrationWithoutTopology => plain(
@@ -201,7 +199,7 @@ impl Explain for TeamToolRefusal {
 			} => quoting(
 				agent_code!("team_has_ended_member"),
 				statement!(
-					"The team placed directly on Thread {thread} has an ended member, quoted here. Its current document is revision {revision}; applying it again lets work be handed over. Task Plan entries are separate and start with task_plan_apply.",
+					"The team placed directly on Thread {thread} has an ended member, quoted here. Its current document is revision {revision}; applying it again lets work be handed over.",
 					thread = *thread,
 					revision = *revision
 				),
@@ -283,9 +281,7 @@ impl Explain for TeamToolRefusal {
 			),
 			Self::AskIntoQueue => plain(
 				agent_code!("ask_into_work_queue"),
-				statement!(
-					"An ask does not cross into a Work Queue from outside; pass and queue_enqueue do."
-				),
+				statement!("An ask does not cross into a Work Queue from outside."),
 				FailsAgain,
 			),
 			Self::OutputOutsideItem => plain(
@@ -364,7 +360,7 @@ mod tests {
 	#[case::team_stopped_use_plan(
 		TeamToolRefusal::TeamStoppedUsePlan,
 		"team_stopped",
-		"This Thread's team was stopped. Further work is planned with task_plan_apply."
+		"This Thread's team was stopped."
 	)]
 	#[case::migration_without_topology(
 		TeamToolRefusal::MigrationWithoutTopology,
@@ -409,7 +405,7 @@ mod tests {
 	#[case::team_has_ended_member(
 		TeamToolRefusal::TeamHasEndedMember { thread: Uuid::nil(), revision: 1, words: "w".into() },
 		"team_has_ended_member",
-		"The team placed directly on Thread 00000000-0000-0000-0000-000000000000 has an ended member, quoted here. Its current document is revision 1; applying it again lets work be handed over. Task Plan entries are separate and start with task_plan_apply."
+		"The team placed directly on Thread 00000000-0000-0000-0000-000000000000 has an ended member, quoted here. Its current document is revision 1; applying it again lets work be handed over."
 	)]
 	#[case::simultaneous_questions(
 		TeamToolRefusal::SimultaneousQuestions,
@@ -469,7 +465,7 @@ mod tests {
 	#[case::ask_into_queue(
 		TeamToolRefusal::AskIntoQueue,
 		"ask_into_work_queue",
-		"An ask does not cross into a Work Queue from outside; pass and queue_enqueue do."
+		"An ask does not cross into a Work Queue from outside."
 	)]
 	#[case::output_outside_item(
 		TeamToolRefusal::OutputOutsideItem,

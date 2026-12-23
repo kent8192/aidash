@@ -134,7 +134,7 @@ impl Explain for QueueRefusal {
 			Self::UncertainCalls { words } => quoting(
 				agent_code!("item_has_uncertain_calls"),
 				statement!(
-					"The item does not move: only a person can say what became of calls whose answers were lost, quoted here. A human_request that names a call asks about it; continue_item keeps the item on its revision."
+					"The item does not move: only a person can say what became of calls whose answers were lost, quoted here."
 				),
 				MaySucceed,
 				words,
@@ -249,7 +249,7 @@ mod tests {
 	#[case::uncertain_calls(
 		QueueRefusal::UncertainCalls { words: "w".into() },
 		"item_has_uncertain_calls",
-		"The item does not move: only a person can say what became of calls whose answers were lost, quoted here. A human_request that names a call asks about it; continue_item keeps the item on its revision."
+		"The item does not move: only a person can say what became of calls whose answers were lost, quoted here."
 	)]
 	#[case::seat_not_in_queue(
 		QueueRefusal::SeatNotInQueue { words: "w".into() },

@@ -865,15 +865,8 @@ impl Builtin {
 				Ok(json!({"subnode_id":subnode.id.0,"thread_id":subnode.thread_id}))
 			}
 			"skill_read" => {
-				let reference: EntityRef =
-					serde_json::from_value(input["skill"].clone()).map_err(|error| {
-						Error::ToolRefused(
-							CallRefusal::ArgumentsNotDecoded {
-								words: error.to_string(),
-							}
-							.refused(),
-						)
-					})?;
+				let reference: EntityRef = serde_json::from_value(input["skill"].clone())
+					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let path = required(&input, "path")?;
 				if !ctx
 					.operations
@@ -1190,8 +1183,8 @@ impl Builtin {
 				let has_text = input.get("query").and_then(Value::as_str).is_some();
 				let has_image = input.get("image").is_some_and(|value| !value.is_null());
 				if has_text == has_image {
-					return Err(Error::Invalid(
-						"provide exactly one text or image query".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::SearchNeedsOneQuery.refused(),
 					));
 				}
 				if has_image
@@ -1200,8 +1193,8 @@ impl Builtin {
 					)
 					.is_err()
 				{
-					return Err(Error::Invalid(
-						"image must name a selected Thread Attachment".into(),
+					return Err(Error::ToolRefused(
+						CallRefusal::SearchImageNotAttachment.refused(),
 					));
 				}
 				ctx.operations.thread_search(outside, input).await
@@ -1215,8 +1208,15 @@ impl Builtin {
 			}
 			"task_wait" => {
 				if let Some(trigger) = input.get("on_trigger") {
-					let trigger: uuid::Uuid = serde_json::from_value(trigger.clone())
-						.map_err(|error| Error::Invalid(error.to_string()))?;
+					let trigger: uuid::Uuid =
+						serde_json::from_value(trigger.clone()).map_err(|error| {
+							Error::ToolRefused(
+								CallRefusal::ArgumentsNotDecoded {
+									words: error.to_string(),
+								}
+								.refused(),
+							)
+						})?;
 					ctx.operations.book_trigger(outside, trigger).await?;
 				}
 				// The model's wish is clamped into a valid wait; no wait is zero.
@@ -1308,8 +1308,8 @@ impl Builtin {
 			}
 			"connection_request" => {
 				if !ctx.operations.connection_person().await? {
-					return Err(Error::ToolRefused(
-						CallRefusal::ConnectionRequestWithoutPerson.refused(),
+					return Err(Error::Invalid(
+						"connection_request requires a person at the Run's chain root".into(),
 					));
 				}
 				let resource = aidash_domain::oauth_connections::canonical_resource(required(

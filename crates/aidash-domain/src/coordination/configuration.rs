@@ -60,11 +60,12 @@ impl Explain for ConfiguratorRefusal {
 				agent_code!("response_too_large"),
 				statement!("The API response exceeds 8 MiB."),
 			),
-			Self::ApiRefused { words } => quoting(
+			Self::ApiRefused { words } => Explanation::new(
 				agent_code!("api_refused"),
-				statement!("The API did not accept the change; its answer is quoted here."),
-				words,
-			),
+				statement!("The API did not accept the request; its answer is quoted here."),
+				SameCall::Unknown,
+			)
+			.quoting(Quote::new(QuoteAuthor::Node, words)),
 			Self::DraftOrApprovalMissing => plain(
 				agent_code!("draft_or_approval_missing"),
 				statement!("The call has no agent draft or no Catalog Approval for it."),
@@ -182,7 +183,7 @@ mod tests {
 		"response_too_large",
 		"The API response exceeds 8 MiB."
 	)]
-	#[case::api_refused(ConfiguratorRefusal::ApiRefused { words: "w".into() }, "api_refused", "The API did not accept the change; its answer is quoted here.")]
+	#[case::api_refused(ConfiguratorRefusal::ApiRefused { words: "w".into() }, "api_refused", "The API did not accept the request; its answer is quoted here.")]
 	#[case::draft_or_approval_missing(
 		ConfiguratorRefusal::DraftOrApprovalMissing,
 		"draft_or_approval_missing",

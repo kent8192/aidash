@@ -370,7 +370,7 @@ async fn a_task_plan_waits_for_the_roots_own_team_to_stop(
 		.await
 		.unwrap_err();
 	assert!(
-		format!("{refused:?}").contains("own team is still running"),
+		refused.to_string().contains("own team is still running"),
 		"{refused:?}"
 	);
 	let stopped = authority
@@ -491,7 +491,7 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 			.await
 			.unwrap_err();
 		assert!(
-			format!("{refused:?}").contains("Task Plan has active Tasks"),
+			refused.to_string().contains("Task Plan has active Tasks"),
 			"{operation}: {refused:?}"
 		);
 	}

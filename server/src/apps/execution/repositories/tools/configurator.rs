@@ -9,7 +9,7 @@ use aidash_domain::{
 	Run,
 	agent_result::Explain,
 	coordination::{Refusal, configuration::ConfiguratorRefusal},
-	tool::configurator::permits,
+	tool::{ReceiptRefusal, configurator::permits},
 };
 use futures_util::StreamExt;
 use reinhardt::{InjectionContext, Request, http::Handler};
@@ -154,7 +154,12 @@ impl Api<'_> {
 				};
 				if !status.is_success() {
 					// Keep the complete error envelope in the tool failure, including code and details.
-					return Err(Error::Invalid(format!("{status} {path}: {value}")));
+					return Err(Error::ToolRefused(
+						ConfiguratorRefusal::ApiRefused {
+							words: format!("{status} {path}: {value}"),
+						}
+						.refused(),
+					));
 				}
 				Ok(value)
 			})
@@ -328,22 +333,22 @@ impl Api<'_> {
 				json!({"expected_revision":saved["revision"]}),
 			)
 			.await
-			.map_err(|error| match error {
-				Error::Invalid(reason) => Error::Invalid(format!(
+			.map_err(|error| match api_answer(error) {
+				Ok(reason) => Error::Invalid(format!(
 					"Draft {id} at revision {} was saved. Registration was refused: {reason}",
 					saved["revision"]
 				)),
-				other => other,
+				Err(other) => other,
 			})?;
 		let approved = self
 			.approve(&registered["entry"], input["approval"].clone())
 			.await
-			.map_err(|error| match error {
-				Error::Invalid(reason) => Error::Invalid(format!(
+			.map_err(|error| match api_answer(error) {
+				Ok(reason) => Error::Invalid(format!(
 					"Draft {id} was registered as {}@{}. Approval of the registered version was refused: {reason}",
 					registered["entry"]["id"], registered["entry"]["version"]
 				)),
-				other => other,
+				Err(other) => other,
 			})?;
 		Ok(json!({"draft":id,"registered":registered,"approval":approved}))
 	}
@@ -567,6 +572,20 @@ impl Api<'_> {
 	}
 }
 
+/// The words of an API answer that a later step reports with what was kept.
+fn api_answer(error: Error) -> std::result::Result<String, Error> {
+	match error {
+		Error::Invalid(reason) => Ok(reason),
+		Error::ToolRefused(refusal) => match *refusal {
+			ReceiptRefusal::Coordination(Refusal::Configurator(
+				ConfiguratorRefusal::ApiRefused { words },
+			)) => Ok(words),
+			other => Err(Error::ToolRefused(Box::new(other))),
+		},
+		other => Err(other),
+	}
+}
+
 fn append(config: &mut Value, field: &str, value: Value) -> Result<()> {
 	let items = config
 		.as_object_mut()
@@ -653,13 +672,7 @@ fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Valu
 			} else if applied {
 				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
 			} else {
-				// What the API itself answered, kept as a quote.
-				Err(match error {
-					Error::Invalid(words) => {
-						Error::ToolRefused(ConfiguratorRefusal::ApiRefused { words }.refused())
-					}
-					other => other,
-				})
+				Err(error)
 			}
 		}
 		result => result,
@@ -774,10 +787,10 @@ mod settle_tests {
 	}
 
 	#[rstest]
-	fn a_failure_before_any_change_is_the_typed_refusal_of_the_api() {
+	fn a_failure_before_any_change_stays_the_calls_error() {
 		assert!(matches!(
 			settle(failure(), false, false),
-			Err(Error::ToolRefused(_))
+			Err(Error::Invalid(_))
 		));
 	}
 }

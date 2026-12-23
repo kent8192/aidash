@@ -546,9 +546,16 @@ pub async fn authorize(
 				}
 				let node = call.arguments["node_id"]
 					.as_str()
-					.ok_or_else(|| Error::Invalid("missing node_id".into()))?;
+					.ok_or_else(|| Error::ToolRefused(CallRefusal::NodeIdMissing.refused()))?;
 				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())
-					.map_err(|e| Error::Invalid(format!("invalid arguments: /agent: {e}")))?;
+					.map_err(|e| {
+						Error::ToolRefused(
+							CallRefusal::ArgumentsNotDecoded {
+								words: e.to_string(),
+							}
+							.refused(),
+						)
+					})?;
 				if repository.is_remote() {
 					// A Run started by a Remote Grant hands work on through its Home, which
 					// owns the Task and prepares the next grant itself (#654, ADR 0109): the
@@ -576,9 +583,7 @@ pub async fn authorize(
 					if denied
 						&& matches!(decision, Err(Error::Forbidden | Error::ForbiddenBecause(_)))
 					{
-						return Err(Error::Invalid(
-							"policy denies federation.execute on the target Node".into(),
-						));
+						return Err(Error::ToolRefused(CallRefusal::TargetNodeDenied.refused()));
 					}
 					named(
 						decision,
@@ -611,7 +616,9 @@ pub async fn authorize(
 					}
 					ResourceTarget::Argument(field) => call.arguments[field]
 						.as_str()
-						.ok_or_else(|| Error::Invalid("missing generation policy".into()))?
+						.ok_or_else(|| {
+							Error::ToolRefused(CallRefusal::GenerationPolicyMissing.refused())
+						})?
 						.to_owned(),
 				};
 				let resource = protected_resource(

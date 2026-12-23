@@ -6583,7 +6583,7 @@ mod blocked_tests {
 
 	#[rstest]
 	#[case::replay_safe("file_read", "failed")]
-	#[case::unsafe_tool("shell", "uncertain")]
+	#[case::unsafe_tool("live_preview_start", "uncertain")]
 	fn an_error_after_work_does_not_claim_that_nothing_ran(
 		#[case] tool: &str,
 		#[case] status: &str,

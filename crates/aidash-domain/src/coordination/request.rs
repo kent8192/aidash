@@ -78,9 +78,7 @@ impl Explain for RequestRefusal {
 			),
 			Self::ItemParticipantCannotPropose => plain(
 				agent_code!("work_queue_item_cannot_propose"),
-				statement!(
-					"A Work Queue item Participant cannot propose a Task Plan. A topology_request with the reason reaches the Conductor."
-				),
+				statement!("A Work Queue item Participant cannot propose a Task Plan."),
 				FailsAgain,
 			),
 			Self::ContradictoryDispositions { words } => quoting(
@@ -93,9 +91,7 @@ impl Explain for RequestRefusal {
 			),
 			Self::NotAnApproval { words } => quoting(
 				agent_code!("question_is_not_approval"),
-				statement!(
-					"The Conductor Question quoted here is not approval for a change. request_reply answers it; resolves lists it."
-				),
+				statement!("The Conductor Question quoted here is not approval for a change."),
 				FailsAgain,
 				words,
 			),
@@ -193,7 +189,7 @@ mod tests {
 	#[case::item_participant_cannot_propose(
 		RequestRefusal::ItemParticipantCannotPropose,
 		"work_queue_item_cannot_propose",
-		"A Work Queue item Participant cannot propose a Task Plan. A topology_request with the reason reaches the Conductor."
+		"A Work Queue item Participant cannot propose a Task Plan."
 	)]
 	#[case::contradictory_dispositions(
 		RequestRefusal::ContradictoryDispositions { words: "w".into() },
@@ -203,7 +199,7 @@ mod tests {
 	#[case::not_an_approval(
 		RequestRefusal::NotAnApproval { words: "w".into() },
 		"question_is_not_approval",
-		"The Conductor Question quoted here is not approval for a change. request_reply answers it; resolves lists it."
+		"The Conductor Question quoted here is not approval for a change."
 	)]
 	#[case::request_not_listed(
 		RequestRefusal::RequestNotListed { words: "w".into() },

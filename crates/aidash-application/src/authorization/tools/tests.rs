@@ -1189,7 +1189,7 @@ async fn a_task_id_that_is_no_uuid_is_a_typed_refusal(
 	);
 }
 #[rstest]
-#[case::missing_policy("task_assign",json!({}),"missing generation policy")]
+#[case::missing_policy("task_assign",json!({}),CallRefusal::GenerationPolicyMissing)]
 #[tokio::test]
 async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
 	repository: Repository,
@@ -1197,10 +1197,10 @@ async fn invalid_builtin_arguments_keep_the_existing_error_after_invoke(
 	agent: AgentConfig,
 	#[case] name: &str,
 	#[case] arguments: Value,
-	#[case] message: &str,
+	#[case] expected: CallRefusal,
 ) {
 	assert!(
-		matches!(authorize(&repository,&run,&agent,&call(name,arguments)).await,Err(Error::Invalid(ref actual)) if actual==message)
+		matches!(authorize(&repository,&run,&agent,&call(name,arguments)).await,Err(Error::ToolRefused(ref actual)) if *actual==expected.refused())
 	);
 	assert_eq!(repository.decisions().len(), 1);
 }
@@ -1325,7 +1325,7 @@ async fn malformed_delegate_agent_is_a_rejected_call(
 			)
 		)
 		.await,
-		Err(Error::Invalid(message)) if message.starts_with("invalid arguments: /agent: ")
+		Err(Error::ToolRefused(_))
 	));
 	assert_eq!(repository.decisions().len(), 1);
 }

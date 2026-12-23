@@ -1252,7 +1252,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 	assert!(
 		scenario.requests.lock().unwrap()[2]["messages"]
 			.to_string()
-			.contains("A human_request without participant asks the requester directly.")
+			.contains("there is no participant to ask")
 	);
 }
 
@@ -5508,7 +5508,7 @@ async fn work_handoff_with_a_nil_question_id_is_refused_but_ordinary_handoff_sti
 	// The model saw each refusal in the request that followed it.
 	{
 		let requests = scenario.requests.lock().unwrap();
-		for (index, field) in [(3, "task"), (4, "grant"), (5, "request")] {
+		for index in [3, 4, 5] {
 			assert!(
 				requests[index]["messages"]
 					.to_string()
