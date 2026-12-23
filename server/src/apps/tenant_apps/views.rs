@@ -154,9 +154,8 @@ pub async fn list_tenant_apps(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::list_tenant_apps(outside, &runtime, &identity, &loaded, query.node.as_deref())
-			.await
+		let loaded = builtins::shipped()?;
+		service::list_tenant_apps(outside, &runtime, &identity, loaded, query.node.as_deref()).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -201,10 +200,10 @@ pub async fn install_marketplace(
 					format!("expected JSON Marketplace package bundle: {err}"),
 				)
 			})?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		let allowlist = builtins::default_cdn_allowlist();
 		service::install_marketplace_package(
-			outside, &runtime, &identity, &loaded, &allowlist, bundle,
+			outside, &runtime, &identity, loaded, &allowlist, bundle,
 		)
 		.await
 	})
@@ -224,8 +223,8 @@ pub async fn get_tenant_app(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::get_tenant_app(outside, &runtime, &identity, &loaded, &app_id).await
+		let loaded = builtins::shipped()?;
+		service::get_tenant_app(outside, &runtime, &identity, loaded, &app_id).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -244,7 +243,7 @@ pub async fn select_serving_version(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
 		let hook = runtime_adapter
 			.as_deref()
@@ -253,7 +252,7 @@ pub async fn select_serving_version(
 			outside,
 			&runtime,
 			&identity,
-			&loaded,
+			loaded,
 			hook,
 			&app_id,
 			&input.version,
@@ -277,7 +276,7 @@ pub async fn withdraw_version(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
 		let hook = runtime_adapter
 			.as_deref()
@@ -286,7 +285,7 @@ pub async fn withdraw_version(
 			outside,
 			&runtime,
 			&identity,
-			&loaded,
+			loaded,
 			hook,
 			&app_id,
 			&version,
@@ -311,12 +310,12 @@ pub async fn set_always_on(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		service::set_app_always_on(
 			outside,
 			&runtime,
 			&identity,
-			&loaded,
+			loaded,
 			&app_id,
 			input.always_on,
 		)
@@ -334,8 +333,8 @@ pub async fn list_placements(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::list_placements(outside, &runtime, &identity, &loaded, query.node.as_deref()).await
+		let loaded = builtins::shipped()?;
+		service::list_placements(outside, &runtime, &identity, loaded, query.node.as_deref()).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -353,8 +352,8 @@ pub async fn create_placement(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::create_placement(outside, &runtime, &identity, &loaded, input).await
+		let loaded = builtins::shipped()?;
+		service::create_placement(outside, &runtime, &identity, loaded, input).await
 	})
 	.await;
 	respond(StatusCode::CREATED, result)
@@ -372,7 +371,7 @@ pub async fn warm_placements(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		let runtime_adapter = super::pod_runtime::default_runtime();
 		let hook = runtime_adapter
 			.as_deref()
@@ -381,7 +380,7 @@ pub async fn warm_placements(
 			outside,
 			&runtime,
 			&identity,
-			&loaded,
+			loaded,
 			hook,
 			query.node.as_deref(),
 		)
@@ -404,8 +403,8 @@ pub async fn get_placement(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::get_placement(outside, &runtime, &identity, &loaded, id).await
+		let loaded = builtins::shipped()?;
+		service::get_placement(outside, &runtime, &identity, loaded, id).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -424,8 +423,8 @@ pub async fn update_placement(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::update_placement(outside, &runtime, &identity, &loaded, id, input).await
+		let loaded = builtins::shipped()?;
+		service::update_placement(outside, &runtime, &identity, loaded, id, input).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -487,12 +486,12 @@ pub async fn issue_ticket(
 		.unwrap_or_else(|| runtime.config.dashboard_origin.clone());
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
+		let loaded = builtins::shipped()?;
 		service::issue_placement_ticket(
 			outside,
 			&runtime,
 			&identity,
-			&loaded,
+			loaded,
 			id,
 			&input.path,
 			&origin,
@@ -515,8 +514,8 @@ pub async fn pin_placement(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::set_placement_pin(outside, &runtime, &identity, &loaded, id, true).await
+		let loaded = builtins::shipped()?;
+		service::set_placement_pin(outside, &runtime, &identity, loaded, id, true).await
 	})
 	.await;
 	respond(StatusCode::OK, result)
@@ -534,8 +533,8 @@ pub async fn unpin_placement(
 ) -> ViewResult<Response> {
 	let result = rooted(async |outside| {
 		let identity = require_subject(actor)?;
-		let loaded = builtins::load_default_builtins()?;
-		service::set_placement_pin(outside, &runtime, &identity, &loaded, id, false).await
+		let loaded = builtins::shipped()?;
+		service::set_placement_pin(outside, &runtime, &identity, loaded, id, false).await
 	})
 	.await;
 	respond(StatusCode::OK, result)

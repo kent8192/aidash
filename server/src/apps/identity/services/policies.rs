@@ -2067,6 +2067,7 @@ impl PolicyAdministration {
 					crate::apps::tenant_apps::repository::mark_app_version_approved(
 						&mut **access.tx,
 						&tenant,
+						f.config.deployment.as_str(),
 						&approval.entry.id,
 						&approval.entry.version,
 						true,

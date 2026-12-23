@@ -1745,6 +1745,12 @@ pub(crate) fn system_declaration(
 		.next())
 }
 
+/// The bundled Script tools of the built-in apps in this release (#1657 d30).
+pub(crate) fn builtin_app_tools(node: &str) -> Result<Vec<aidash_domain::registry::Entry>> {
+	use crate::apps::tenant_apps::builtins;
+	builtins::bundled_tool_entries(builtins::shipped()?, node)
+}
+
 pub(crate) fn pinned_system_declarations(
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
@@ -1774,6 +1780,7 @@ pub(crate) fn pinned_system_catalog(node: &str) -> Result<Arc<[aidash_domain::re
 
 	let validation = registry_validation();
 	let entries = aidash_application::registry::system::pinned_declarations(&validation, node)?
+		.chain(builtin_app_tools(node)?)
 		.collect::<Arc<[_]>>();
 	if cache.len() == MAX_DEPLOYMENTS {
 		cache.pop_front();

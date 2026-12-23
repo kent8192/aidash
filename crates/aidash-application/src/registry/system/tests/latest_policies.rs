@@ -184,7 +184,7 @@ async fn registered() -> [(&'static str, Entry); 4] {
 async fn current_system_definitions() -> BTreeMap<String, Entry> {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
 	let mut seeded = Writer::default();
-	seed(&mut seeded, &validation, NODE).await.unwrap();
+	seed(&mut seeded, &validation, NODE, &[]).await.unwrap();
 	let version = |entry: &Entry| semver::Version::parse(&entry.version).unwrap();
 	let mut current: BTreeMap<String, Entry> = BTreeMap::new();
 	for entry in declarations(&validation, NODE)

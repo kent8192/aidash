@@ -7,12 +7,15 @@ use super::{
 };
 use crate::{
 	Error, Result,
+	apps::registry::services::management::{record_script_version, test_script_version},
 	authorization::{access::Access, identity::SubjectIdentity},
 	federation::Federation,
 };
 use aidash_application::{
 	OutsideTx,
-	apps::{PlacementAuditAction, format_settings_errors, validate_package_bundle},
+	apps::{
+		PlacementAuditAction, bundled_tool_entries, format_settings_errors, validate_package_bundle,
+	},
 	preview::ticket_url,
 };
 use aidash_domain::{
@@ -32,6 +35,8 @@ use aidash_domain::{
 		PreviewLabel, PreviewSecret, TICKET_SECONDS, landing_path_is_safe,
 		origin as canonical_origin,
 	},
+	registry::EntityRef,
+	tool::script::ScriptToolConfig,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
@@ -1153,6 +1158,30 @@ pub async fn set_app_always_on(
 	.await
 }
 
+/// Whether the person may import `manifest`, and its version is not here yet.
+async fn require_new_version(access: &mut Access, manifest: &AppManifest) -> TenantAppsResult<()> {
+	require_marketplace_install(access).await?;
+	let tenant = access.identity.tenant.clone();
+	if repository::get_app_version(
+		access.tx.native_mut(),
+		&tenant,
+		&manifest.id,
+		&manifest.version,
+	)
+	.await?
+	.is_some()
+	{
+		return Err(TenantAppsError::conflict(
+			"VERSION_EXISTS",
+			format!(
+				"app version '{}@{}' is already installed",
+				manifest.id, manifest.version
+			),
+		));
+	}
+	Ok(())
+}
+
 pub async fn install_marketplace_package(
 	outside: &mut OutsideTx,
 	f: &Federation,
@@ -1221,24 +1250,34 @@ pub async fn install_marketplace_package(
 
 	let app_id = validated.manifest.id.clone();
 	let now = Utc::now();
+	let tools = bundled_tool_entries(&validated.manifest, f.config.deployment.as_str(), |path| {
+		tool_sources.get(path).cloned()
+	})
+	.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
+	scoped(outside, f, identity, async |access| {
+		require_new_version(access, &validated.manifest).await
+	})
+	.await?;
+	// A bundled tool is an ordinary Script tool, so importing the app runs its
+	// example tests (#1657 d30). Nothing is stored unless every one passes.
+	let mut tested = Vec::with_capacity(tools.len());
+	for tool in &tools {
+		let version = EntityRef::from(tool);
+		let config = ScriptToolConfig::from_tool(&tool.config)
+			.map_err(Error::from)?
+			.ok_or_else(|| Error::Internal("a bundled tool is not a Script tool".into()))?;
+		let gate =
+			test_script_version(outside, &f.store, &identity.tenant, &version, &config).await?;
+		tested.push((version, gate));
+	}
+	// The uploads keep the packages from collection until the version commits.
+	let mut uploads = Vec::new();
 	scoped(outside, f, identity, async |access| {
 		let tenant = access.identity.tenant.clone();
-		require_marketplace_install(access).await?;
-		let existing = repository::get_app_version(
-			access.tx.native_mut(),
-			&tenant,
-			&validated.manifest.id,
-			&validated.manifest.version,
-		)
-		.await?;
-		if existing.is_some() {
-			return Err(TenantAppsError::conflict(
-				"VERSION_EXISTS",
-				format!(
-					"app version '{}@{}' is already installed",
-					validated.manifest.id, validated.manifest.version
-				),
-			));
+		require_new_version(access, &validated.manifest).await?;
+		for (version, (bundles, report)) in tested {
+			uploads
+				.extend(record_script_version(&f.store, access, &version, &bundles, report).await?);
 		}
 		let stored = StoredAppVersion {
 			version_id: Uuid::now_v7(),
@@ -1271,6 +1310,7 @@ pub async fn install_marketplace_package(
 		Ok(())
 	})
 	.await?;
+	drop(uploads);
 	get_tenant_app(outside, f, identity, builtins, &app_id).await
 }
 

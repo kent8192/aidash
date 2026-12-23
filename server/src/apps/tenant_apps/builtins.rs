@@ -6,21 +6,20 @@
 use crate::{Error, Result};
 use aidash_application::apps::{ValidatedPackage, validate_package_bundle};
 use aidash_domain::apps::{AppManifest, AppSource, DEFAULT_CDN_ALLOWLIST, is_safe_relative_path};
+use aidash_domain::registry::Entry;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
-/// Default relative directory holding built-in Tenant App packages.
+/// Directory holding built-in Tenant App packages, from the repository root.
 pub const DEFAULT_BUILTIN_APPS_DIR: &str = "apps/builtin";
 
 /// Default relative directory holding the modular Tenant App starter template.
 pub const DEFAULT_APP_TEMPLATE_DIR: &str = "apps/template";
-
-/// Known first-wave built-in app directory names.
-pub const BUILTIN_APP_DIRS: &[&str] = &["collection-view"];
 
 /// Loaded and validated built-in app package, including its `static/` assets.
 #[derive(Debug, Clone)]
@@ -331,12 +330,50 @@ pub fn load_builtins(base_dir: &Path, cdn_allowlist: &[String]) -> Result<Vec<Bu
 	Ok(packages)
 }
 
-/// Loads built-in apps from [`DEFAULT_BUILTIN_APPS_DIR`] with the default CDN allowlist.
-pub fn load_default_builtins() -> Result<Vec<BuiltinAppPackage>> {
-	load_builtins(
-		Path::new(DEFAULT_BUILTIN_APPS_DIR),
-		&default_cdn_allowlist(),
-	)
+/// The built-in apps of this release, read once. `AIDASH_BUILTIN_APPS_DIR` names
+/// another directory. A release without them is broken, so their absence is an error.
+pub fn shipped() -> Result<&'static [BuiltinAppPackage]> {
+	static SHIPPED: OnceLock<Vec<BuiltinAppPackage>> = OnceLock::new();
+	if let Some(packages) = SHIPPED.get() {
+		return Ok(packages);
+	}
+	let directory = std::env::var("AIDASH_BUILTIN_APPS_DIR")
+		.ok()
+		.filter(|value| !value.trim().is_empty())
+		.map(PathBuf::from)
+		.into_iter()
+		.chain([
+			PathBuf::from(DEFAULT_BUILTIN_APPS_DIR),
+			PathBuf::from("..").join(DEFAULT_BUILTIN_APPS_DIR),
+		])
+		.find(|directory| directory.is_dir())
+		.ok_or_else(|| {
+			Error::Internal(format!(
+				"the built-in apps directory '{DEFAULT_BUILTIN_APPS_DIR}' was not found"
+			))
+		})?;
+	let packages = load_builtins(&directory, &default_cdn_allowlist())?;
+	Ok(SHIPPED.get_or_init(|| packages))
+}
+
+/// The Registry definitions of every bundled Script tool of `packages` (#1657 d30).
+pub fn bundled_tool_entries(
+	packages: &[BuiltinAppPackage],
+	deployment: &str,
+) -> Result<Vec<Entry>> {
+	let mut entries = Vec::new();
+	for package in packages {
+		let mut sources = BTreeMap::new();
+		for tool in &package.manifest.bundled_tools {
+			sources.insert(tool.entry.as_str(), package.read_tool_source(&tool.entry)?);
+		}
+		entries.extend(aidash_application::apps::bundled_tool_entries(
+			&package.manifest,
+			deployment,
+			|path| sources.get(path).cloned(),
+		)?);
+	}
+	Ok(entries)
 }
 
 /// Finds a built-in package by `app_id`.

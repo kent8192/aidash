@@ -516,11 +516,7 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		"catalog_review_approve" => api.review_approve(serde_json::from_value(input)?).await,
 		"app_find" | "app_request" | "app_place" | "app_scaffold" | "app_validate"
 		| "app_register" => {
-			static BUILTINS: OnceLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
-				OnceLock::new();
-			let builtins = BUILTINS.get_or_init(|| {
-				crate::apps::tenant_apps::builtins::load_default_builtins().unwrap_or_default()
-			});
+			let builtins = crate::apps::tenant_apps::builtins::shipped()?;
 			crate::apps::tenant_apps::tools::execute(f, run, builtins, name, input)
 				.await
 				.map_err(Into::into)

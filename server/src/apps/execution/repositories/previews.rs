@@ -1252,17 +1252,7 @@ impl application::Authority for Gateway {
 		method: &str,
 		path: &str,
 	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
-		use std::sync::LazyLock;
-		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
-			LazyLock::new(
-				|| match crate::apps::tenant_apps::builtins::load_default_builtins() {
-					Ok(apps) => apps,
-					Err(error) => {
-						tracing::warn!(%error, "failed to load built-in Tenant Apps");
-						Vec::new()
-					}
-				},
-			);
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
 		let signing_key = self.runtime.as_ref().and_then(|f| {
 			crate::apps::collections::scope_token::signing_key_from_seed(
 				&f.config.transaction_seed_key,
@@ -1281,7 +1271,7 @@ impl application::Authority for Gateway {
 					&self.store,
 					&self.domain,
 					signing_key.as_ref(),
-					&BUILTINS,
+					builtins,
 					pod_resolver,
 					&cdn_allowlist,
 					host,
@@ -1299,17 +1289,7 @@ impl application::Authority for Gateway {
 		host: &str,
 		cookie: &str,
 	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
-		use std::sync::LazyLock;
-		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
-			LazyLock::new(
-				|| match crate::apps::tenant_apps::builtins::load_default_builtins() {
-					Ok(apps) => apps,
-					Err(error) => {
-						tracing::warn!(%error, "failed to load built-in Tenant Apps");
-						Vec::new()
-					}
-				},
-			);
+		let builtins = crate::apps::tenant_apps::builtins::shipped()?;
 		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
@@ -1317,7 +1297,7 @@ impl application::Authority for Gateway {
 					outside,
 					&self.store,
 					&self.domain,
-					&BUILTINS,
+					builtins,
 					&cdn_allowlist,
 					host,
 					cookie,

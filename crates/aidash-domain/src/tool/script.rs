@@ -112,7 +112,7 @@ impl ScriptDependency {
 }
 
 /// One deterministic example test verified before a Script tool version registers (#1657 d1, d24).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptExampleTest {
 	pub name: String,
@@ -214,6 +214,15 @@ impl ScriptToolConfig {
 			bundled_app,
 			image,
 		}))
+	}
+
+	/// Whether a built-in app bundles it. Only a release registers one: the
+	/// Registry refuses `bundled_app` from an owner, and a Marketplace app
+	/// cannot carry the reserved prefix.
+	pub fn of_builtin_app(&self) -> bool {
+		self.bundled_app
+			.as_ref()
+			.is_some_and(|app| app.id.starts_with(crate::apps::BUILTIN_APP_PREFIX))
 	}
 
 	pub fn effects(&self) -> Result<DeclaredEffects> {

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "id": "aidash.template",
+  "id": "example.template",
   "version": "0.1.0",
   "name": "App Template",
   "description": "Starter template for Aidash Tenant Apps with HTMX, URLPattern routing, auto-escaping HTML templates, and modular folder structure.",

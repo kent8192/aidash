@@ -11,6 +11,12 @@ fn default_allowlist() -> Vec<String> {
 		.collect()
 }
 
+/// A registered Script tool version needs an example test.
+fn example() -> crate::tool::script::ScriptExampleTest {
+	serde_json::from_value(json!({"name": "refuses", "input": {}, "expected_error": "refused"}))
+		.unwrap()
+}
+
 fn valid_manifest() -> AppManifest {
 	AppManifest {
 		schema_version: MANIFEST_SCHEMA_VERSION,
@@ -54,6 +60,10 @@ fn valid_manifest_passes_and_computes_effective_effects() {
 		entry: "tools/summarize.py".into(),
 		declared_effects: vec!["aidash:tasks".into()],
 		input_schema: json!({ "type": "object" }),
+		output_schema: json!({ "type": "object" }),
+		replay: None,
+		dependencies: Vec::new(),
+		examples: vec![example()],
 	});
 	let files = vec![
 		"app.json".into(),
@@ -91,6 +101,10 @@ fn manifest_rejects_shell_and_forbidden_bundled_tool_effects() {
 			entry: "tools/shell.py".into(),
 			declared_effects: Vec::new(),
 			input_schema: json!({ "type": "object" }),
+			output_schema: json!({ "type": "object" }),
+			replay: None,
+			dependencies: Vec::new(),
+			examples: vec![example()],
 		},
 		BundledToolManifest {
 			name: "exporter".into(),
@@ -99,6 +113,10 @@ fn manifest_rejects_shell_and_forbidden_bundled_tool_effects() {
 			entry: "tools/exporter.ts".into(),
 			declared_effects: vec!["external:stripe".into(), "agent:triage".into()],
 			input_schema: json!({ "type": "object" }),
+			output_schema: json!({ "type": "object" }),
+			replay: None,
+			dependencies: Vec::new(),
+			examples: vec![example()],
 		},
 	];
 	let files = vec![
@@ -112,6 +130,53 @@ fn manifest_rejects_shell_and_forbidden_bundled_tool_effects() {
 	assert!(error.contains("shell"), "{error}");
 	assert!(error.contains("external:stripe"), "{error}");
 	assert!(error.contains("agent:triage"), "{error}");
+}
+
+#[test]
+fn bundled_tool_becomes_a_script_tool_of_its_app_version() {
+	let tool: BundledToolManifest = serde_json::from_value(json!({
+		"name": "summarize", "runtime": "python", "entry": "tools/summarize.py",
+		"declared_effects": ["records:read"], "examples": [example()],
+	}))
+	.unwrap();
+	let app = valid_manifest().reference();
+	let config = tool.script_config(&app, "print('{}')".into()).unwrap();
+	assert!(config.replay.is_read_only());
+	assert_eq!(config.bundled_app, Some(app.clone()));
+
+	let writing = BundledToolManifest {
+		declared_effects: vec!["records:write".into()],
+		..tool.clone()
+	};
+	let config = writing.script_config(&app, "print('{}')".into()).unwrap();
+	assert_eq!(config.replay, crate::tool::script::ScriptReplay::Unsafe);
+
+	let untested = BundledToolManifest {
+		examples: Vec::new(),
+		..tool
+	};
+	let mut manifest = valid_manifest();
+	manifest.bundled_tools = vec![untested];
+	let files = vec!["server.ts".into(), "tools/summarize.py".into()];
+	let error = validate_app_manifest(&manifest, &files, &default_allowlist())
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("at least one example test"), "{error}");
+}
+
+#[test]
+fn only_built_in_apps_use_the_reserved_identifier_prefix() {
+	let files = vec!["server.ts".into()];
+	let mut impostor = valid_manifest();
+	impostor.source = AppSource::Marketplace;
+	let mut unmarked = valid_manifest();
+	unmarked.id = "collection-view".into();
+	for manifest in [impostor, unmarked] {
+		let error = validate_app_manifest(&manifest, &files, &default_allowlist())
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("built-in apps only"), "{error}");
+	}
 }
 
 #[test]

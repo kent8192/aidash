@@ -22,7 +22,62 @@ fn agent_tail_matches(tail: &str, reference: &EntityRef) -> bool {
 	tail == format!("{}@{}", reference.id, reference.version)
 }
 
+/// A tool that an app version bundles, whoever published the app.
+async fn bundled_tool(
+	access: &mut Access,
+	reference: &EntityRef,
+) -> Result<Option<(aidash_domain::registry::Entry, EntityRef)>> {
+	// `<app>.<tool>`: an identifier without a dot names no bundled tool.
+	if !reference.id.contains('.') {
+		return Ok(None);
+	}
+	let stored = match access.state_definition(reference) {
+		Some(stored) => stored,
+		None => {
+			crate::apps::registry::models::Definition::read_in(
+				&mut **access.tx,
+				&reference.id,
+				&reference.version,
+			)
+			.await
+		}
+	};
+	let entry = match stored {
+		Ok(entry) => entry,
+		Err(crate::Error::NotFound(_)) => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	if entry.kind != "tool" {
+		return Ok(None);
+	}
+	Ok(
+		aidash_domain::tool::script::ScriptToolConfig::from_tool(&entry.config)
+			.ok()
+			.flatten()
+			.and_then(|config| config.bundled_app)
+			.map(|app| (entry, app)),
+	)
+}
+
+/// The definition of `reference` where the Node may use it. An app version and
+/// its bundled tools are approved in one step (#1657 d30), so a tool follows its
+/// app; a built-in app's tool needs no approval, whichever release stored it.
 async fn document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
+	if let Some(document) = own_document(access, reference).await? {
+		return Ok(Some(document));
+	}
+	let Some((entry, app)) = bundled_tool(access, reference).await? else {
+		return Ok(None);
+	};
+	if aidash_application::registry::system::is_builtin_app_tool(&entry)
+		|| own_document(access, &app).await?.is_some()
+	{
+		return Ok(Some(serde_json::to_value(entry)?));
+	}
+	Ok(None)
+}
+
+async fn own_document(access: &mut Access, reference: &EntityRef) -> Result<Option<Value>> {
 	use aidash_application::registry::system::{
 		builtin_reference, can_admit_without_catalog_approval,
 	};
@@ -262,6 +317,7 @@ async fn documents(access: &mut Access) -> Result<Vec<Value>> {
 			.into_iter()
 			.filter(aidash_application::registry::system::can_admit_without_catalog_approval),
 	);
+	declared.extend(crate::bootstrap::builtin_app_tools(&access.node_id)?);
 	declared.sort_by(|left, right| {
 		format!("{}@{}", left.id, left.version).cmp(&format!("{}@{}", right.id, right.version))
 	});

@@ -8,9 +8,7 @@ use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
-	apps::{
-		AppManifest, AppSource, BundledToolRuntime, PlacementScopeKind, PlacementSpec, ViewerAccess,
-	},
+	apps::{AppManifest, AppSource, PlacementScopeKind, PlacementSpec, ViewerAccess},
 	nodes::NodeName,
 	preview::{APP_KIND, PreviewLabel},
 };
@@ -1116,6 +1114,7 @@ pub async fn get_app_version_by_id(
 pub async fn mark_app_version_approved(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
+	deployment: &str,
 	app_id: &str,
 	version: &str,
 	approved: bool,
@@ -1147,6 +1146,7 @@ pub async fn mark_app_version_approved(
 			&mut *tx,
 			tenant,
 			&stored.manifest,
+			deployment,
 			&stored.bundled_tool_sources,
 		)
 		.await?;
@@ -1184,104 +1184,42 @@ pub async fn upsert_app_version(
 	Ok(())
 }
 
-fn tool_replay_for_effects(effects: &[String]) -> &'static str {
-	let mut read_only = true;
-	for effect in effects {
-		if effect == "records:write"
-			|| effect == "notify"
-			|| effect.starts_with("model:")
-			|| effect.starts_with("agent:")
-			|| effect.starts_with("external:")
-		{
-			read_only = false;
-			break;
-		}
-	}
-	if read_only { "read_only" } else { "unsafe" }
-}
-
-/// Registers every bundled Script tool declared by `manifest` under
-/// `<app_id>.<tool_name>@<app_version>` in `registry`, matching the
-/// `integration.script@1` descriptor validator (`registry/0131`).
+/// Registers every bundled Script tool of an app version whose approval the
+/// caller commits. Their example tests passed when the version was imported.
 pub async fn register_bundled_script_tools(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	manifest: &AppManifest,
+	deployment: &str,
 	sources: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
-	let mut registered = Vec::with_capacity(manifest.bundled_tools.len());
-	for tool in &manifest.bundled_tools {
-		let qualified_id = tool.qualified_name(&manifest.id);
-		let source = sources
-			.get(&tool.entry)
-			.or_else(|| sources.get(&tool.name))
-			.filter(|s| !s.trim().is_empty())
-			.ok_or_else(|| {
-				Error::Invalid(format!(
-					"bundled tool '{}' is missing non-empty source for '{}'",
-					tool.name, tool.entry
-				))
-			})?;
-		let language = match tool.runtime {
-			BundledToolRuntime::Python => "python",
-			BundledToolRuntime::Deno => "typescript",
-		};
-		let replay = tool_replay_for_effects(&tool.declared_effects);
-		let description = if tool.description.trim().is_empty() {
-			format!("Bundled Script tool {} from {}", tool.name, manifest.id)
-		} else {
-			tool.description.clone()
-		};
-		let metadata = json!({
-			"id": qualified_id,
-			"version": manifest.version,
-			"kind": "tool",
-			"description": { "en": description },
-			"config": {
-				"provider": "integration.script@1",
-				"tier": "integration",
-				"operation": "invoke",
-				"default_alias": tool.name,
-				"transport": {
-					"transport": "script",
-					"language": language,
-					"source": source,
-					"declared_effects": tool.declared_effects,
-					"replay": replay,
-					"input_schema": tool.input_schema,
-					"output_schema": { "type": "object" },
-					"examples": [{ "name": "default", "input": {} }],
-					"bundled_app": {
-						"id": manifest.id,
-						"version": manifest.version,
-					}
-				}
-			}
-		});
+) -> Result<()> {
+	let entries = aidash_application::apps::bundled_tool_entries(manifest, deployment, |path| {
+		sources.get(path).cloned()
+	})?;
+	for entry in entries {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("registry"))
 			.columns(["tenant", "id", "version", "kind", "metadata"].map(Alias::new))
 			.from_subquery(
 				Query::select()
 					.expr(Expr::value(tenant.to_owned()))
-					.expr(Expr::value(qualified_id.clone()))
-					.expr(Expr::value(manifest.version.clone()))
-					.expr(Expr::value("tool"))
-					.expr(Expr::value(metadata))
+					.expr(Expr::value(entry.id.clone()))
+					.expr(Expr::value(entry.version.clone()))
+					.expr(Expr::value(entry.kind.clone()))
+					.expr(Expr::value(serde_json::to_value(&entry)?))
 					.to_owned(),
 			)
 			.on_conflict(
 				OnConflict::columns(["tenant", "id", "version"].map(Alias::new))
-					.update_columns([Alias::new("metadata")])
+					.do_nothing()
 					.to_owned(),
 			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values))
 			.await
 			.map_err(framework)?;
-		registered.push(qualified_id);
 	}
-	Ok(registered)
+	Ok(())
 }
 
 /// Removes all bundled Script tools registered for `(app_id, app_version)`

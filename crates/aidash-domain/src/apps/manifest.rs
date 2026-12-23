@@ -3,6 +3,10 @@ use super::cdn::CdnDependency;
 use crate::{
 	Result,
 	app_api::{DeclaredEffect, DeclaredEffects},
+	registry::EntityRef,
+	tool::script::{
+		ScriptDependency, ScriptExampleTest, ScriptLanguage, ScriptReplay, ScriptToolConfig,
+	},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -48,9 +52,56 @@ pub struct BundledToolManifest {
 	pub declared_effects: Vec<String>,
 	#[serde(default = "default_object_schema")]
 	pub input_schema: Value,
+	#[serde(default = "default_object_schema")]
+	pub output_schema: Value,
+	/// Omitted, a tool that declares no write is `read_only` and any other `unsafe`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub replay: Option<ScriptReplay>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub dependencies: Vec<ScriptDependency>,
+	/// Example tests, run when the version is imported into a Tenant and, for a
+	/// built-in app, when the release is built (#1657 d30, d31).
+	#[serde(default)]
+	pub examples: Vec<ScriptExampleTest>,
 }
 
 impl BundledToolManifest {
+	/// The Script tool this declaration describes, with its entry file's text.
+	pub fn script_config(&self, app: &EntityRef, source: String) -> Result<ScriptToolConfig> {
+		let effects = self.parse_declared_effects()?;
+		let writes = effects.iter().any(|effect| {
+			matches!(
+				effect,
+				DeclaredEffect::RecordsWrite
+					| DeclaredEffect::Notify
+					| DeclaredEffect::Model(_)
+					| DeclaredEffect::Agent(_)
+					| DeclaredEffect::ExternalService(_)
+			)
+		});
+		let config = ScriptToolConfig {
+			language: match self.runtime {
+				BundledToolRuntime::Python => ScriptLanguage::Python,
+				BundledToolRuntime::Deno => ScriptLanguage::TypeScript,
+			},
+			source,
+			dependencies: self.dependencies.clone(),
+			declared_effects: self.declared_effects.clone(),
+			replay: self.replay.unwrap_or(if writes {
+				ScriptReplay::Unsafe
+			} else {
+				ScriptReplay::ReadOnly
+			}),
+			input_schema: self.input_schema.clone(),
+			output_schema: self.output_schema.clone(),
+			examples: self.examples.clone(),
+			bundled_app: Some(app.clone()),
+			image: None,
+		};
+		config.validate()?;
+		Ok(config)
+	}
+
 	/// Parse all declared effect entries using the unified App API vocabulary.
 	pub fn parse_declared_effects(&self) -> Result<DeclaredEffects> {
 		let mut parsed = Vec::with_capacity(self.declared_effects.len());
@@ -103,6 +154,14 @@ pub struct AppManifest {
 }
 
 impl AppManifest {
+	/// This version as a Registry reference.
+	pub fn reference(&self) -> EntityRef {
+		EntityRef {
+			id: self.id.clone(),
+			version: self.version.clone(),
+		}
+	}
+
 	/// Parse `self.declared_effects` via [`DeclaredEffect::parse`].
 	pub fn parse_declared_effects(&self) -> Result<DeclaredEffects> {
 		let mut parsed = Vec::with_capacity(self.declared_effects.len());
