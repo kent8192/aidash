@@ -14,6 +14,7 @@ use crate::apps::{
 	execution::models::subnodes::SubnodeOperationReceipt,
 	workspaces::repositories::topology_requests,
 };
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{ItemScope, ProposalTransition, Reply},
 	topology::migration::Mode,
@@ -110,16 +111,21 @@ fn group(
 		{
 			Some((_, _, chosen, ids)) if *chosen == disposition => ids.push(*id),
 			Some((_, _, chosen, ids)) => {
-				return Err(Error::Refused(format!(
-					"Work Queue item {}/{} (attempt {}) has contradictory dispositions: {} is {} but {} is {}. One item attempt continues or migrates as a whole.",
-					scope.queue,
-					scope.item,
-					scope.attempt,
-					ids[0],
-					chosen.name(),
-					id,
-					disposition.name()
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::ContradictoryDispositions {
+						words: format!(
+							"Work Queue item {}/{} (attempt {}): {} is {} but {} is {}",
+							scope.queue,
+							scope.item,
+							scope.attempt,
+							ids[0],
+							chosen.name(),
+							id,
+							disposition.name()
+						),
+					}
+					.refused(),
+				));
 			}
 			None => items.push((*subnode, scope, disposition, vec![*id])),
 		}
@@ -149,7 +155,12 @@ pub(crate) async fn request_reply(
 	key: &str,
 ) -> Result<Value> {
 	if !binds_requests(run) {
-		return Err(Error::Refused(UNSUPPORTED.into()));
+		return Err(Error::ToolRefused(
+			RequestRefusal::NotSupported {
+				words: UNSUPPORTED.into(),
+			}
+			.refused(),
+		));
 	}
 	let signature = crate::registry::digest(&json!([run.id, "request_reply", input]));
 	let tenant = access.identity.tenant.clone();
@@ -281,14 +292,20 @@ impl Resolution {
 					Error::NotFound(format!("Conductor Request {id} on this Card"))
 				})?;
 				if found.kind() != ConductorRequestKind::TopologyRequest {
-					return Err(Error::Refused(format!(
-						"Conductor Question {id} is not approval for a change: answer it with request_reply, or list it in resolves."
-					)));
+					return Err(Error::ToolRefused(
+						RequestRefusal::NotAnApproval {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				if resolves_given && !resolves.contains(&id) {
-					return Err(Error::Refused(format!(
-						"request names {id}; list it in resolves as well."
-					)));
+					return Err(Error::ToolRefused(
+						RequestRefusal::RequestNotListed {
+							words: id.to_string(),
+						}
+						.refused(),
+					));
 				}
 				if !found.is_open() {
 					return Err(refusal(LedgerRefusal::AlreadyResolved(id)));
@@ -301,10 +318,12 @@ impl Resolution {
 					|open| matches!(open.origin(), RequestOrigin::Person { message: m } if *m == message),
 				) && !resolves.contains(&person.id())
 			{
-				return Err(Error::Refused(format!(
-					"Topology Request message {message} opened {}; list it in resolves as well.",
-					person.id()
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::OpenedRequestNotListed {
+						words: format!("message {message} opened {}", person.id()),
+					}
+					.refused(),
+				));
 			}
 		}
 		let mut dispositions = BTreeMap::new();
@@ -342,8 +361,8 @@ impl Resolution {
 			// The requester approves an exact plan in Graph View, and that plan
 			// cannot name in-flight items yet, so no approval covers this move
 			// (ADR 0213). It holds for an unchanged document too.
-			return Err(Error::Refused(
-				"The requester decides migrations on this Card, and no approval covers moving an in-flight Work Queue item. Use continue_item.".into(),
+			return Err(Error::ToolRefused(
+				RequestRefusal::ItemMoveNotApproved.refused(),
 			));
 		}
 		Ok(Some(resolution))
@@ -393,13 +412,18 @@ impl Resolution {
 				.map(|request| request.id().to_string())
 				.collect();
 			if !unnamed.is_empty() {
-				return Err(Error::Refused(format!(
-					"Migrating Work Queue item {}/{} (attempt {}) also settles {}; list each in resolves with migrate_item, or answer it first.",
-					scope.queue,
-					scope.item,
-					scope.attempt,
-					unnamed.join(", ")
-				)));
+				return Err(Error::ToolRefused(
+					RequestRefusal::SettlesOtherRequests {
+						words: format!(
+							"Work Queue item {}/{} (attempt {}): {}",
+							scope.queue,
+							scope.item,
+							scope.attempt,
+							unnamed.join(", ")
+						),
+					}
+					.refused(),
+				));
 			}
 			next = next
 				.decide(LedgerCommand::MigrateItem {

@@ -40,6 +40,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::{
 	Run, TaskModel,
 	external_agent::{ExternalAgentAuthMode, Harness, SeatSpec},
@@ -395,10 +396,12 @@ async fn check_handoff_visibility(
 	if let Some(link) = link {
 		let thread = view.thread(link).await?;
 		if !view.decide(&thread, "thread.read").await? {
-			return Err(Error::Refused(format!(
-				"Cannot hand work to {}@{}: the recipient cannot read the exchange Thread.",
-				receiver.id, receiver.version
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::ExchangeThreadUnreadable {
+					words: format!("{}@{}", receiver.id, receiver.version),
+				}
+				.refused(),
+			));
 		}
 	}
 	let sender_thread_visible = view.decide(&source_thread, "thread.read").await?;
@@ -435,18 +438,28 @@ async fn check_handoff_visibility(
 		Some(ReadBlock::Memory { run, cause }) => {
 			let source = memory_source(access, *cause).await?;
 			// The recalled fact is part of the member Run's record, so no later call changes it.
-			return Err(Error::Refused(format!(
-				"Cannot hand work to {}@{}: the recipient cannot read a Built-in Memory fact that member Run `{run}` recalled ({source}). This recipient can never be handed work in this Run: choose a recipient that does not refuse, or finish and report.",
-				receiver.id, receiver.version
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::RecipientMemoryUnreadable {
+					words: format!(
+						"recipient {}@{}; member Run {run} recalled ({source})",
+						receiver.id, receiver.version
+					),
+				}
+				.refused(),
+			));
 		}
 		None if !sender_thread_visible => "the sender's Thread".into(),
 		None => "a recorded read of the sender's Run".into(),
 	};
-	Err(Error::Refused(format!(
-		"Cannot hand work to {}@{}: the recipient cannot read {dependency}.",
-		receiver.id, receiver.version
-	)))
+	Err(Error::ToolRefused(
+		TeamToolRefusal::RecipientDependencyUnreadable {
+			words: format!(
+				"recipient {}@{}; {dependency}",
+				receiver.id, receiver.version
+			),
+		}
+		.refused(),
+	))
 }
 
 /// Where a refused Built-in Memory fact came from, as far as the Conductor may see (ADR 0189):
@@ -793,7 +806,12 @@ pub(crate) async fn install_configurator(
 	)
 	.await?;
 	if applied.get("revision").is_none() {
-		return Err(Error::Refused(applied.to_string()));
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::TopologyNotApplied {
+				words: applied.to_string(),
+			}
+			.refused(),
+		));
 	}
 	set_participant_mode(
 		access,
@@ -1529,8 +1547,8 @@ pub(super) async fn invoke(
 	let picked = choice(access, run.thread_id).await?;
 	let mut selected = picked.as_written().cloned();
 	if matches!(picked, PlaybookChoice::Configurator) && op == "topology_apply" {
-		return Err(Error::Refused(
-			"The Tenant Configurator has a fixed Topology.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::ConfiguratorFixed.refused(),
 		));
 	}
 	if op == "goal_propose" {
@@ -1555,14 +1573,14 @@ pub(super) async fn invoke(
 					pinned.clone()
 				} else {
 					if !matches!(picked, PlaybookChoice::None) {
-						return Err(Error::Refused(
-							"The requester already chose this Thread's Playbooks.".into(),
+						return Err(Error::ToolRefused(
+							TeamToolRefusal::PlaybooksChosen.refused(),
 						));
 					}
 					let (reference, book) = checked_playbook(access, &f.store, &requested).await?;
 					if book.single_topology().is_none() {
-						return Err(Error::Refused(
-							"A saved team must describe a single Topology.".into(),
+						return Err(Error::ToolRefused(
+							TeamToolRefusal::SavedTeamNotSingle.refused(),
 						));
 					}
 					selected = Some(reference.clone());
@@ -1604,8 +1622,8 @@ pub(super) async fn invoke(
 					}) => {}
 				// A choice the requester made at start cannot be replaced.
 				PlaybookChoice::Chosen(_) | PlaybookChoice::Configurator => {
-					return Err(Error::Refused(
-						"The requester already chose this Thread's Playbooks.".into(),
+					return Err(Error::ToolRefused(
+						TeamToolRefusal::PlaybooksChosen.refused(),
 					));
 				}
 			}
@@ -1664,9 +1682,7 @@ pub(super) async fn invoke(
 		return Ok(json!({"goal":detail.goal}));
 	}
 	if op != "topology_check" && task.goal.is_none() {
-		return Err(Error::Refused(
-			"Agree the Goal with the requester first.".into(),
-		));
+		return Err(Error::ToolRefused(TeamToolRefusal::GoalNotAgreed.refused()));
 	}
 
 	match op {
@@ -1713,16 +1729,16 @@ pub(super) async fn invoke(
 		// Work runs either in the Task Plan or in this Thread's own team, never
 		// in both (#1408).
 		if Box::pin(plan::has_active_entries(&mut **access.tx, run.thread_id)).await? {
-			return Err(Error::Refused(
-				"The Task Plan has active Tasks. Add this work to the Task Plan instead.".into(),
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TaskPlanActive.refused(),
 			));
 		}
 		if saved(access, run.thread_id)
 			.await?
 			.is_some_and(|team| team.runtime.stopped.is_some())
 		{
-			return Err(Error::Refused(
-				"This Thread's team was stopped. Plan further work with task_plan_apply.".into(),
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TeamStoppedUsePlan.refused(),
 			));
 		}
 	}
@@ -1958,7 +1974,12 @@ pub(crate) async fn handoff_document(
 		)
 		.await?;
 		if applied.get("revision").is_none() {
-			return Err(Error::Refused(applied.to_string()));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TopologyNotApplied {
+					words: applied.to_string(),
+				}
+				.refused(),
+			));
 		}
 	}
 	let goal = match handoff {
@@ -2072,7 +2093,7 @@ async fn team_operation(
 	let mut saved = saved(access, run.thread_id).await?;
 	if op == "topology_apply" && !input["migration"].is_null() {
 		let current = saved.as_ref().ok_or_else(|| {
-			Error::Refused("Apply an initial Topology before a migration.".into())
+			Error::ToolRefused(TeamToolRefusal::MigrationWithoutTopology.refused())
 		})?;
 		if let Some(result) = migration::replay(current, &input)? {
 			return Ok(result);
@@ -2081,7 +2102,7 @@ async fn team_operation(
 	let mut doc = if op == "work_handoff" {
 		let state = saved
 			.as_ref()
-			.ok_or_else(|| Error::Refused("Create the team before handing work over.".into()))?;
+			.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::HandoffWithoutTeam.refused()))?;
 		state.document.clone()
 	} else {
 		match topology::decode(input["document"].as_str().unwrap_or("")) {
@@ -2128,14 +2149,21 @@ async fn team_operation(
 				return Ok(json!({"violations":[violation]}));
 			}
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
-				return Err(Error::Refused(format!("Write a new why for {path}.")));
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::WhyNotRewritten {
+						words: path.to_string(),
+					}
+					.refused(),
+				));
 			}
 			let resolved_request = resolution
 				.as_ref()
 				.is_some_and(requests::resolution::Resolution::justifies);
 			if input["request"].is_null() {
 				if input["migration"].is_null() && !resolved_request {
-					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
+					return Err(Error::ToolRefused(
+						TeamToolRefusal::RequestOrEvidenceMissing.refused(),
+					));
 				}
 			} else if !resolution
 				.as_ref()
@@ -2144,17 +2172,13 @@ async fn team_operation(
 				let request = input["request"]
 					.as_str()
 					.and_then(|v| v.parse::<Uuid>().ok())
-					.ok_or_else(|| {
-						Error::Refused(
-							"Name the Topology Request message behind this change.".into(),
-						)
-					})?;
+					.ok_or_else(|| Error::ToolRefused(TeamToolRefusal::RequestMissing.refused()))?;
 				if teams::request_message(access, run.thread_id, request)
 					.await?
 					.is_none()
 				{
-					return Err(Error::Refused(
-						"The Topology Request is unavailable in this Card.".into(),
+					return Err(Error::ToolRefused(
+						TeamToolRefusal::RequestUnavailable.refused(),
 					));
 				}
 			}
@@ -2172,7 +2196,9 @@ async fn team_operation(
 				topology::team::changed_whys(previous, &doc)
 					.into_values()
 					.next()
-					.ok_or_else(|| Error::Refused("Write a new why for the team change.".into()))?
+					.ok_or_else(|| {
+						Error::ToolRefused(TeamToolRefusal::TeamWhyNotRewritten.refused())
+					})?
 			} else {
 				takeover_reason(&input)?.to_owned()
 			};

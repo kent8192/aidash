@@ -7,6 +7,7 @@
 //! Conductor. Nothing notifies the Conductor around these two writers.
 use super::*;
 use crate::apps::workspaces::models::{Message, NewMessage, Publisher};
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{ItemScope, JournalLink, OpenRequest},
 	topology::{journal::Route, work_queue::execution::ItemSource},
@@ -108,8 +109,8 @@ pub(crate) async fn participant_request(
 		.flatten();
 	if change.is_some() && item.is_some() {
 		// Only a holder of Task Plan proposal authority proposes (ADR 0240 §1).
-		return Err(Error::Refused(
-			"A Work Queue item Participant cannot propose a Task Plan. Send a topology_request with the reason instead.".into(),
+		return Err(Error::ToolRefused(
+			RequestRefusal::ItemParticipantCannotPropose.refused(),
 		));
 	}
 	let text = text(
@@ -135,7 +136,12 @@ pub(crate) async fn participant_request(
 		// Before activation only the plain Topology Request exists: an
 		// item's was relayed above, a member's never reaches this intake
 		// (ADR 0240 §8).
-		return Err(Error::Refused(INACTIVE.into()));
+		return Err(Error::ToolRefused(
+			RequestRefusal::CardInactive {
+				words: INACTIVE.into(),
+			}
+			.refused(),
+		));
 	};
 	refuse_if_ending(&mut **access.tx, &conductor).await?;
 	let id = ConductorRequestId::mint(card, key);

@@ -6,6 +6,7 @@ use crate::{
 	authorization::{access::Access, identity::Actor},
 	federation::Federation,
 };
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	policy::SubjectKind,
 	topology::migration::{Mode, Plan},
@@ -621,19 +622,13 @@ pub(crate) async fn require_proposed_mappings(
 		return Ok(());
 	}
 	if !from_is_previous(input) {
-		return Err(Error::Refused(
-			"Preserve the person's explicit migration mappings instead of resetting from fresh."
-				.into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::FreshWithMappings.refused(),
 		));
 	}
 	let actual = parse_plan_value(input.get("migration"))
-		.map_err(|()| Error::Refused("Invalid migration plan.".into()))?
-		.ok_or_else(|| {
-			Error::Refused(
-				"Preserve the person's explicit migration mappings from the Topology Request."
-					.into(),
-			)
-		})?;
+		.map_err(|()| Error::ToolRefused(MigrationRefusal::PlanInvalid.refused()))?
+		.ok_or_else(|| Error::ToolRefused(MigrationRefusal::MappingsNotPreserved.refused()))?;
 	if proposed
 		.mappings
 		.iter()
@@ -641,15 +636,13 @@ pub(crate) async fn require_proposed_mappings(
 	{
 		let saved = crate::authorization::execution::conductor::saved(access, run.thread_id)
 			.await?
-			.ok_or_else(|| {
-				Error::Refused("Apply an initial Topology before a migration.".into())
-			})?;
+			.ok_or_else(|| Error::ToolRefused(MigrationRefusal::WithoutTopology.refused()))?;
 		let pieces = saved.runtime.work.pieces();
 		for mapping in &mut proposed.mappings {
 			if let Some(holder) = mapping.select_holder.take() {
 				if !mapping.sources.is_empty() {
-					return Err(Error::Refused(
-						"Specify either sources or select_holder.".into(),
+					return Err(Error::ToolRefused(
+						MigrationRefusal::SourcesOrHolder.refused(),
 					));
 				}
 				mapping.sources = pieces
@@ -665,8 +658,8 @@ pub(crate) async fn require_proposed_mappings(
 		.iter()
 		.any(|mapping| !actual.mappings.contains(mapping))
 	{
-		return Err(Error::Refused(
-			"Preserve the person's explicit migration mappings from the Topology Request.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::MappingsNotPreserved.refused(),
 		));
 	}
 	Ok(())

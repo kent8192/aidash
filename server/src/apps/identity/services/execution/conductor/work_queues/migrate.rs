@@ -10,6 +10,7 @@
 use super::*;
 use crate::apps::execution::models::{HumanRequest, Invocation, LostCall, LostOutcome};
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
+use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
@@ -95,10 +96,13 @@ pub(crate) async fn migrate_item(
 		)));
 	}
 	if exec.revision == state.revision {
-		return Err(Error::Refused(format!(
-			"Item {item_id} already runs on Topology revision {}; use continue_item.",
-			state.revision
-		)));
+		return Err(Error::ToolRefused(
+			QueueRefusal::ItemAlreadyOnRevision {
+				revision: state.revision,
+				words: item_id.to_string(),
+			}
+			.refused(),
+		));
 	}
 	let pinned_doc = {
 		let mut doc = state.document.clone();
@@ -114,10 +118,13 @@ pub(crate) async fn migrate_item(
 		.find(|lb| lb.queue == queue_name)
 		.cloned()
 		.ok_or_else(|| {
-			Error::Refused(format!(
-				"Work Queue {queue_name} is not in revision {}; use continue_item.",
-				state.revision
-			))
+			Error::ToolRefused(
+				QueueRefusal::QueueNotInRevision {
+					revision: state.revision,
+					words: queue_name.to_string(),
+				}
+				.refused(),
+			)
 		})?;
 	let seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
@@ -210,9 +217,14 @@ pub(crate) async fn migrate_item(
 	// 2. Pin the new revision and queue the successor seats' notices. What the
 	// item produced, its open Asks and its deliveries stay as they are.
 	let revision = state.revision;
-	let evidence = balancing
-		.effective_evidence(&row.spec)
-		.map_err(Error::Refused)?;
+	let evidence = balancing.effective_evidence(&row.spec).map_err(|words| {
+		Error::ToolRefused(
+			QueueRefusal::NotAccepted {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	let members = queue_members_in_doc(&pinned_doc, queue_name).unwrap_or_default();
 	let instructions: BTreeMap<String, String> = state
 		.state
@@ -329,9 +341,12 @@ async fn hold_old_seats(
 		let run = RunInput::locked_run(&mut *tx, record.run).await?;
 		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
 			let seat = seat_of(attempt, record.task).unwrap_or("the item");
-			return Err(Error::Refused(format!(
-				"Wait for {seat}'s active operation, question or stop to settle before migrating the item, or use continue_item."
-			)));
+			return Err(Error::ToolRefused(
+				QueueRefusal::SeatNotSettled {
+					words: seat.to_string(),
+				}
+				.refused(),
+			));
 		}
 	}
 	Ok(())
@@ -410,12 +425,12 @@ fn outcome_warnings(
 	if unsettled.is_empty() {
 		return Ok(warnings);
 	}
-	Err(Error::Refused(format!(
-		"Item {item} cannot move yet: only a person can say what became of a call whose answer was \
-		 lost. Ask about each call with a human_request of its own that names it, and migrate the \
-		 item once a person confirmed every outcome, or use continue_item. {}",
-		unsettled.join(", ")
-	)))
+	Err(Error::ToolRefused(
+		QueueRefusal::UncertainCalls {
+			words: format!("item {item}: {}", unsettled.join(", ")),
+		}
+		.refused(),
+	))
 }
 
 fn seat_of(attempt: &AttemptRecord, task: Uuid) -> Option<&str> {
@@ -494,10 +509,12 @@ fn check_seats(
 		.chain(exec.open_requests.iter().map(|ask| &ask.asker));
 	for seat in holders {
 		if !members.contains(seat) {
-			return Err(Error::Refused(format!(
-				"Seat {seat} of item {} is not in Work Queue {queue} of the new revision; use continue_item.",
-				exec.item_id
-			)));
+			return Err(Error::ToolRefused(
+				QueueRefusal::SeatNotInQueue {
+					words: format!("seat {seat}, item {}, Work Queue {queue}", exec.item_id),
+				}
+				.refused(),
+			));
 		}
 		let previous = exec
 			.document
@@ -508,10 +525,12 @@ fn check_seats(
 			.zip(next)
 			.is_some_and(|(prior, next)| prior.same_identity(next))
 		{
-			return Err(Error::Refused(format!(
-				"Seat {seat} of item {} names a different Agent in the new revision; use continue_item.",
-				exec.item_id
-			)));
+			return Err(Error::ToolRefused(
+				QueueRefusal::SeatAgentChanged {
+					words: format!("seat {seat}, item {}", exec.item_id),
+				}
+				.refused(),
+			));
 		}
 	}
 	Ok(())

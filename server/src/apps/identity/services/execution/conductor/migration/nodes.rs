@@ -19,6 +19,7 @@ use aidash_application::federation::inbound::{Acting, Admitted};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::Run;
 use aidash_domain::budgets::Gate;
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::federation::{execution::node_handoff::NodeHandoff, route::Sender};
 use aidash_domain::nodes::{DeploymentId, NodeAddress, NodeName};
 use aidash_domain::topology::{
@@ -461,7 +462,14 @@ pub(crate) async fn start_coordination_in(
 		&start.migration_id,
 	)
 	.await?;
-	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(Error::Refused)?;
+	let record = domain::CoordinatorRecord::new(start, Utc::now()).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	let key = format!("{COORD_KEY_PREFIX}{}", record.migration_id);
 	let state = append_event(
 		tx,
@@ -1037,9 +1045,22 @@ async fn resolve_affected_node_targets(
 	let pieces = state.work.pieces();
 	let mut affected = BTreeSet::new();
 	if !input["migration"].is_null() {
-		let plan: Plan = serde_json::from_value(input["migration"].clone())
-			.map_err(|err| Error::Refused(format!("Invalid migration: {err}")))?;
-		let resolved = plan.resolve(&pieces).map_err(Error::Refused)?;
+		let plan: Plan = serde_json::from_value(input["migration"].clone()).map_err(|err| {
+			Error::ToolRefused(
+				MigrationRefusal::Unreadable {
+					words: err.to_string(),
+				}
+				.refused(),
+			)
+		})?;
+		let resolved = plan.resolve(&pieces).map_err(|words| {
+			Error::ToolRefused(
+				MigrationRefusal::PlanRejected {
+					words: words.into(),
+				}
+				.refused(),
+			)
+		})?;
 		for src in resolved.selected(&pieces) {
 			affected.insert(src.holder);
 		}
@@ -1086,9 +1107,9 @@ async fn resolve_affected_node_targets(
 			continue;
 		}
 		if agent.is_some() {
-			return Err(Error::Refused(format!(
-				"Participant {id} pins an explicit agent instead of a Conductor Sub-Card Node."
-			)));
+			return Err(Error::ToolRefused(
+				MigrationRefusal::PinnedAgent { words: id.clone() }.refused(),
+			));
 		}
 		// Node seats bind delegated Tasks through NodeBound. They do
 		// not own an Agent member Run in the coordinator's journal.
@@ -1111,15 +1132,15 @@ async fn resolve_affected_node_targets(
 			.fetch_optional(&mut *tx)
 			.await?;
 			let Some((grant_id, revoked)) = grant else {
-				return Err(Error::Refused(format!(
-					"Wait for the delegated grant for {id}."
-				)));
+				return Err(Error::ToolRefused(
+					MigrationRefusal::GrantPending { words: id.clone() }.refused(),
+				));
 			};
 
 			if state.has_unconfirmed_node_stop(task) {
-				return Err(Error::Refused(format!(
-					"Wait for delegated Node stop on {id} to settle before multi-Node migration."
-				)));
+				return Err(Error::ToolRefused(
+					MigrationRefusal::NodeStopPending { words: id.clone() }.refused(),
+				));
 			}
 			let task_status: Option<String> = native::query_scalar(
 				&Query::select()
@@ -1262,16 +1283,26 @@ async fn coordinate_for_topology_inner(
 		}
 		let plan = super::parse(input)?.ok_or(Error::Forbidden)?;
 		if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
-			return Err(Error::Refused(
-				"Submit explicit work IDs before coordinating a migration.".into(),
+			return Err(Error::ToolRefused(
+				MigrationRefusal::NoExplicitWork.refused(),
 			));
 		}
-		let plan = plan.resolve(&state.work.pieces()).map_err(Error::Refused)?;
-		state
-			.work
-			.clone()
-			.migrate(&doc, &plan)
-			.map_err(Error::Refused)?;
+		let plan = plan.resolve(&state.work.pieces()).map_err(|words| {
+			Error::ToolRefused(
+				MigrationRefusal::PlanRejected {
+					words: words.into(),
+				}
+				.refused(),
+			)
+		})?;
+		state.work.clone().migrate(&doc, &plan).map_err(|words| {
+			Error::ToolRefused(
+				MigrationRefusal::PlanRejected {
+					words: words.into(),
+				}
+				.refused(),
+			)
+		})?;
 		let (targets, stop_tasks) = resolve_affected_node_targets(
 			&mut **access.tx,
 			Some(&f.config.deployment),
@@ -1287,8 +1318,8 @@ async fn coordinate_for_topology_inner(
 		}
 		// Enqueued stops roll back too if any check below fails.
 		if !super::topology_requests::confirmed(&mut access, &run.metadata(), input).await? {
-			return Err(Error::Refused(
-				"Confirm this exact migration before stopping delegated work.".into(),
+			return Err(Error::ToolRefused(
+				MigrationRefusal::StopNotConfirmed.refused(),
 			));
 		}
 		super::topology_requests::require_proposed_mappings(&mut access, &run.metadata(), input)
@@ -1297,8 +1328,8 @@ async fn coordinate_for_topology_inner(
 		let (plan_digest, migration_id, duplicate) =
 			coordination_metadata(run.thread_id, state.revision, &doc, input, &targets);
 		if duplicate {
-			return Err(Error::Refused(
-				"One migration can affect only one delegation per remote Node.".into(),
+			return Err(Error::ToolRefused(
+				MigrationRefusal::TwoDelegationsOneNode.refused(),
 			));
 		}
 		let mut start = domain::CoordinationStart {
@@ -1363,8 +1394,8 @@ async fn coordinate_for_topology_inner(
 		return Ok(pending.then_some(coordination));
 	};
 	if pending {
-		return Err(Error::Refused(
-			"Wait for delegated Node stops to settle before migration.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::NodeStopsUnsettled.refused(),
 		));
 	}
 	let record = coordinate_migration(
@@ -1380,7 +1411,12 @@ async fn coordinate_for_topology_inner(
 	.await?;
 	if let domain::CoordinatorDecision::Aborted { reason, .. } = &record.decision {
 		deliver_outcome(f, &coordination.tenant, &run.node, &record).await?;
-		return Err(Error::Refused(reason.clone()));
+		return Err(Error::ToolRefused(
+			MigrationRefusal::CoordinationAborted {
+				words: reason.clone(),
+			}
+			.refused(),
+		));
 	}
 	Ok(Some(coordination))
 }
@@ -1622,7 +1658,7 @@ pub(super) async fn ensure_coordinated_in(
 		.coordinator
 		.get(&id)
 		.cloned()
-		.ok_or_else(|| Error::Refused("Submit an explicit migration for delegated work.".into()))?;
+		.ok_or_else(|| Error::ToolRefused(MigrationRefusal::ExplicitMigrationRequired.refused()))?;
 	if duplicate
 		|| record.plan_digest != digest
 		|| record.from_revision != state.revision
@@ -1643,11 +1679,18 @@ pub(super) async fn ensure_coordinated_in(
 			.iter()
 			.any(|t| state.has_unconfirmed_node_stop(t.task_id))
 	{
-		return Err(Error::Refused(
-			"A local stop or budget prevents coordination.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::LocalStopOrBudget.refused(),
 		));
 	}
-	record.commit(true, Utc::now()).map_err(Error::Refused)?;
+	record.commit(true, Utc::now()).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	saved
 		.change(
 			tx,

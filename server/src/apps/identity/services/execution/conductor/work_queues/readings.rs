@@ -1,5 +1,6 @@
 //! First readings are committed privately before normal Work, files and tools are delivered.
 use super::*;
+use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::topology::{EvidenceRequirement, work_queue::execution::FirstReading};
 use aidash_domain::{
 	media::{IndependentReadingReceipt, MediaSourceRef},
@@ -114,13 +115,13 @@ pub(super) fn submit(
 		|| !input["request_id"].is_null()
 		|| !input["question"].is_null()
 	{
-		return Err(Error::Refused(
-			"Submit the private first reading before routing work.".into(),
+		return Err(Error::ToolRefused(
+			QueueRefusal::ReadingBeforeRouting.refused(),
 		));
 	}
 	let selector = &input["independent_reading"];
 	let target: MediaSourceRef = serde_json::from_value(selector["source"].clone())
-		.map_err(|_| Error::Refused("Use the structured source assigned to this page.".into()))?;
+		.map_err(|_| Error::ToolRefused(QueueRefusal::ReadingSourceUnstructured.refused()))?;
 	let source = EvidenceSource::Bound(target.clone());
 	let page = selector["page"]
 		.as_u64()
@@ -135,8 +136,8 @@ pub(super) fn submit(
 		|| !run.context.independent_pages.contains(&(target, page))
 		|| committed(exec, &exec.readings, who, &source, page)
 	{
-		return Err(Error::Refused(
-			"A first reading must be assigned and submitted exactly once.".into(),
+		return Err(Error::ToolRefused(
+			QueueRefusal::ReadingNotAssigned.refused(),
 		));
 	}
 	let image = run
@@ -145,11 +146,7 @@ pub(super) fn submit(
 		.iter()
 		.rev()
 		.find(|image| source.bound() == Some(&image.origin.source_ref()) && image.page == page)
-		.ok_or_else(|| {
-			Error::Refused(
-				"View the assigned page image before submitting its transcription.".into(),
-			)
-		})?;
+		.ok_or_else(|| Error::ToolRefused(QueueRefusal::PageImageNotViewed.refused()))?;
 	prog.readings.push(FirstReading {
 		origin,
 		participant: who.into(),

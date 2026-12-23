@@ -5,6 +5,7 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+use aidash_domain::coordination::queue::QueueRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
@@ -1377,7 +1378,9 @@ pub(super) async fn enqueue_pass_notices(
 					.runtime
 					.work
 					.bind_queue_entries(&entries, &item_id)
-					.map_err(|e| Error::Refused(e.into()))?;
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?;
 			}
 			let rounds = state.runtime.work.bound_rounds(&item_id);
 			state.runtime.work.drop_bound_item(&item_id);
@@ -1404,7 +1407,9 @@ pub(super) async fn enqueue_pass_notices(
 					&spec.instruction,
 					rounds,
 				)
-				.map_err(|e| Error::Refused(e.into()))?;
+				.map_err(|e| {
+					Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+				})?;
 			q.update_progress(&original_id, |prog| {
 				prog.work = corrected;
 				// The item runs again from its entries. Its new output replaces the
@@ -1570,9 +1575,7 @@ pub(crate) async fn enqueue(
 	key: &str,
 ) -> Result<Value> {
 	if participant_for_task(&state.runtime, run.task_id).is_some() {
-		return Err(Error::Refused(
-			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
 	}
 	let queue_name = input["queue"]
 		.as_str()
@@ -1588,9 +1591,7 @@ pub(crate) async fn enqueue(
 		return Err(Error::Forbidden);
 	}
 	if is_final && !state.runtime.work.held_by(caller) {
-		return Err(Error::Refused(
-			"Cannot relinquish work with final: true when caller holds no delivered work.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::FinalWithoutWork.refused()));
 	}
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
 	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
@@ -1618,13 +1619,11 @@ pub(crate) async fn enqueue(
 			.iter()
 			.any(|piece| piece.asker.is_some())
 		{
-			return Err(Error::Refused(
-				"Reply to the outstanding Ask before submitting a final wave.".into(),
-			));
+			return Err(Error::ToolRefused(QueueRefusal::FinalWithOpenAsk.refused()));
 		}
-		preview
-			.release(&state.document, caller)
-			.map_err(|e| Error::Refused(e.into()))?
+		preview.release(&state.document, caller).map_err(|e| {
+			Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+		})?
 	} else {
 		Vec::new()
 	};
@@ -2084,8 +2083,14 @@ async fn dispatch_queue_batch_at(
 		if !was_recovery && needs_runtime_init {
 			let revision = state.revision;
 			let playbook_instructions = &state.state.playbook_instructions;
-			let evidence_requirements =
-				balancing.effective_evidence(spec).map_err(Error::Refused)?;
+			let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
+				Error::ToolRefused(
+					QueueRefusal::NotAccepted {
+						words: words.into(),
+					}
+					.refused(),
+				)
+			})?;
 			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 				let members = queue_rt.slot.members.clone();
 				queue_rt.ensure_execution_with_progress(
@@ -2173,7 +2178,14 @@ async fn dispatch_queue_batch_at(
 		let revision = state.revision;
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
 		let playbook_instructions = &state.state.playbook_instructions;
-		let evidence_requirements = balancing.effective_evidence(spec).map_err(Error::Refused)?;
+		let evidence_requirements = balancing.effective_evidence(spec).map_err(|words| {
+			Error::ToolRefused(
+				QueueRefusal::NotAccepted {
+					words: words.into(),
+				}
+				.refused(),
+			)
+		})?;
 
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let members = queue_rt.slot.members.clone();
@@ -2198,7 +2210,11 @@ async fn dispatch_queue_batch_at(
 				let mut woke = work.absorb(&pinned_doc, carried);
 				if woke.is_empty() && !work.held_by(&primary_entry) {
 					work.start_item(&pinned_doc, &entries, &item_instruction)
-						.map_err(|e| Error::Refused(e.into()))?
+						.map_err(|e| {
+							Error::ToolRefused(
+								QueueRefusal::NotAccepted { words: e.into() }.refused(),
+							)
+						})?
 				} else {
 					for notice in &mut woke {
 						notice.messages.insert(
@@ -2212,7 +2228,9 @@ async fn dispatch_queue_batch_at(
 				}
 			} else {
 				work.start_item_with_rounds(&pinned_doc, &entries, &item_instruction, bound_rounds)
-					.map_err(|e| Error::Refused(e.into()))?
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?
 			};
 			queue_rt.ensure_execution_with_progress(
 				&item_id,
@@ -3517,7 +3535,7 @@ async fn settle_ended_bound_item_in_tx(
 	let mut settled = state.runtime.work.clone();
 	let pass = settled
 		.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
-		.map_err(|e| Error::Refused(e.into()))?;
+		.map_err(|e| Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused()))?;
 	// The Journal refuses delivery into a stopped queue or to a stopped
 	// Participant, and a notice needs a live seat. A stop must still
 	// succeed, so drop the work as before in those cases.
@@ -4423,9 +4441,7 @@ async fn participate_in_item_inner(
 	file_exchange: Option<Uuid>,
 ) -> Result<Value> {
 	if op == "queue_enqueue" {
-		return Err(Error::Refused(
-			"Participants inside a Work Queue Item cannot call queue_enqueue.".into(),
-		));
+		return Err(Error::ToolRefused(QueueRefusal::EnqueueFromItem.refused()));
 	}
 	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
 		return Err(Error::Forbidden);
@@ -4438,7 +4454,7 @@ async fn participate_in_item_inner(
 			.and_then(|q| q.executions.get(&item_id))
 			.ok_or(Error::Forbidden)?;
 		if exec.phase.is_terminal() {
-			return Err(Error::Refused("The Work Queue item has ended.".into()));
+			return Err(Error::ToolRefused(QueueRefusal::ItemEnded.refused()));
 		}
 		if exec
 			.participants
@@ -4671,9 +4687,7 @@ async fn participate_in_item_inner(
 				.ok_or_else(|| Error::Invalid("A target recipient is required.".into()))?;
 			let target_in_same_item = item_members.contains(to);
 			if !target_in_same_item && all_queue_members.contains(to) {
-				return Err(Error::Refused(
-					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
-				));
+				return Err(Error::ToolRefused(QueueRefusal::AskAcrossQueues.refused()));
 			}
 			let req_id = aidash_domain::topology::team::ask_request_id(run.id, &key);
 			if let Err(cycle) = deadlock::check_proposed_ask(
@@ -4727,7 +4741,11 @@ async fn participate_in_item_inner(
 						let notices = prog
 							.work
 							.ask_request(&pinned_doc, who, written, to, text, &req_id)
-							.map_err(|e| Error::Refused(e.into()))?;
+							.map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?;
 						prog.work.record_author(1, run.id);
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4889,7 +4907,7 @@ async fn participate_in_item_inner(
 						.get(to)
 						.or_else(|| state.runtime.draining_members.get(to));
 					let receiver = member.and_then(|m| m.run).ok_or_else(|| {
-						Error::Refused("Files require a local Agent recipient.".into())
+						Error::ToolRefused(QueueRefusal::FileRecipientNotLocal.refused())
 					})?;
 					files::deliver(
 						&f.store,
@@ -4974,7 +4992,14 @@ async fn participate_in_item_inner(
 							req_id,
 							prog.work.ready_origins(who, None),
 						)
-						.map_err(|e| Error::Refused(e.message().into()))?;
+						.map_err(|e| {
+							Error::ToolRefused(
+								QueueRefusal::NotAccepted {
+									words: e.message().into(),
+								}
+								.refused(),
+							)
+						})?;
 						let held = prog.work.held_requests(who);
 						let reply_to = held
 							.iter()
@@ -4984,11 +5009,16 @@ async fn participate_in_item_inner(
 							Some(id) => prog
 								.work
 								.answer_request(&pinned_doc, who, id, text)
-								.map_err(|e| Error::Refused(e.into()))?,
-							None => prog
-								.work
-								.answer(&pinned_doc, who, text)
-								.map_err(|e| Error::Refused(e.into()))?,
+								.map_err(|e| {
+									Error::ToolRefused(
+										QueueRefusal::NotAccepted { words: e.into() }.refused(),
+									)
+								})?,
+							None => prog.work.answer(&pinned_doc, who, text).map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?,
 						};
 						let resolved_req = req_id
 							.map(str::to_owned)
@@ -5142,11 +5172,16 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
-						let before = prog.work.clone();pass_body=before.render_pass(who,text);
+						let before = prog.work.clone();
+						pass_body = before.render_pass(who, text);
 						let pass_res = prog
 							.work
 							.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
-							.map_err(|e| Error::Refused(e.into()))?;
+							.map_err(|e| {
+								Error::ToolRefused(
+									QueueRefusal::NotAccepted { words: e.into() }.refused(),
+								)
+							})?;
 						// stage_exit keeps an open Ask in the item, so its outside
 						// holder would never be told. Refuse before consuming the work.
 						if let Some(holder) =
@@ -5154,9 +5189,14 @@ async fn participate_in_item_inner(
 								.forwarded_ask_outside(&before, &item_members, &pass_res)
 						{
 							prog.work = before;
-							return Err(Error::Refused(format!(
-								"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
-							)));
+							return Err(Error::ToolRefused(
+								QueueRefusal::PassCarriesAskOut {
+									words: format!(
+										"holder {holder:?}, Work Queue {queue_name:?} item {item_id:?}"
+									),
+								}
+								.refused(),
+							));
 						}
 						prog.work.record_author(pass_res.added, run.id);
 						let outside = prog.work.stage_exit(&item_members, &pass_res, text);
@@ -5165,7 +5205,8 @@ async fn participate_in_item_inner(
 						let mut back_routes: Vec<(String, BTreeSet<String>)> = Vec::new();
 						let mut target_queues: Vec<(String, BTreeSet<String>)> = Vec::new();
 						for (thread_id, chosen) in &pass_res.destinations {
-							if let Some(thread) = pinned_doc.threads.iter().find(|t| &t.id == thread_id)
+							if let Some(thread) =
+								pinned_doc.threads.iter().find(|t| &t.id == thread_id)
 							{
 								for [from, to] in &thread.pass {
 									if from != who || !chosen.contains(to) {
@@ -5178,7 +5219,8 @@ async fn participate_in_item_inner(
 											.find(|lb| lb.members.contains(to))
 											.map(|lb| (lb.queue.clone(), to))
 									{
-										let is_back = thread.back.iter().any(|b| b.pair == [who, to]);
+										let is_back =
+											thread.back.iter().any(|b| b.pair == [who, to]);
 										if is_back {
 											if let Some(entry) =
 												back_routes.iter_mut().find(|(q, _)| q == &dst_q)
@@ -5195,10 +5237,8 @@ async fn participate_in_item_inner(
 										{
 											entry.1.insert(to.clone());
 										} else {
-											target_queues.push((
-												dst_q,
-												[to.clone()].into_iter().collect(),
-											));
+											target_queues
+												.push((dst_q, [to.clone()].into_iter().collect()));
 										}
 									}
 								}
@@ -5206,9 +5246,7 @@ async fn participate_in_item_inner(
 						}
 
 						record_progress_output(prog, origin, who, text.to_owned());
-						record_pass_routes(
-							prog, &pinned_doc,who, &
-							pass_res.destinations)?;
+						record_pass_routes(prog, &pinned_doc, who, &pass_res.destinations)?;
 						if let Some((back_q, back_entries)) = back_routes.first() {
 							// Only corrective pieces leave now. Forward pieces of the
 							// same Pass wait for the Goal judgment and Fold.
@@ -5411,8 +5449,9 @@ async fn participate_in_item_inner(
 				.ok_or(Error::Forbidden)?;
 			let named: Vec<String> =
 				serde_json::from_value(input.get("named").cloned().unwrap_or_else(|| json!([])))?;
-			let recipients =
-				note_recipients(thread, who, &named).map_err(|e| Error::Refused(e.into()))?;
+			let recipients = note_recipients(thread, who, &named).map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 			if let Some(&link_thread) = item_links.get(written) {
 				let audience = state
 					.runtime
@@ -5507,10 +5546,9 @@ pub(super) async fn answer_external_item_request(
 		.and_then(ItemParticipant::source);
 	queue_rt
 		.update_progress(&target.item, |prog| -> Result<()> {
-			let notices = prog
-				.work
-				.answer_request(&doc, who, id, text)
-				.map_err(|e| Error::Refused(e.into()))?;
+			let notices = prog.work.answer_request(&doc, who, id, text).map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 			record_progress_reply(prog, recipient, id, who, run.task_id, Some(run.id), text);
 			prog.open_requests.retain(|r| &r.request_id != id);
 			push_progress_event(
@@ -5600,7 +5638,9 @@ pub(crate) async fn answer_external_node_ask_in_item(
 		let notices = prog
 			.work
 			.answer_request(&doc, seat, &req_id, text)
-			.map_err(|e| Error::Refused(e.into()))?;
+			.map_err(|e| {
+				Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+			})?;
 		record_progress_reply(prog, recipient, &req_id, seat, node_task_id, None, text);
 		prog.open_requests.retain(|r| r.request_id != req_id);
 		push_progress_event(
@@ -7561,7 +7601,9 @@ async fn settle_in_tx_inner(
 					.runtime
 					.work
 					.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
-					.map_err(|e| Error::Refused(e.into()))?;
+					.map_err(|e| {
+						Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+					})?;
 				state.runtime.work.drop_bound_item(w_item_id);
 				if state.stream.is_some()
 					&& state.state.work.holds_item(&item.entry, w_item_id)
@@ -8126,7 +8168,9 @@ async fn settle_in_tx_inner(
 				.runtime
 				.work
 				.settle_queue(&pinned_doc, &item, &content, u64::from(max_rounds))
-				.map_err(|e| Error::Refused(e.into()))?;
+				.map_err(|e| {
+					Error::ToolRefused(QueueRefusal::NotAccepted { words: e.into() }.refused())
+				})?;
 			state.runtime.work.drop_bound_item(&item_id);
 			if state.stream.is_some()
 				&& state.state.work.holds_item(&item.entry, &item_id)

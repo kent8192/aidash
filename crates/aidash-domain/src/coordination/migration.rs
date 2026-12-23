@@ -4,7 +4,6 @@ use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// `words` are kept as a quote of the Node's own code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,8 +31,8 @@ pub enum MigrationRefusal {
 	CoordinationAborted { words: String },
 	ExplicitMigrationRequired,
 	LocalStopOrBudget,
-	NoRunningTeam { task: Uuid },
-	TaskStopping { task: Uuid },
+	NoRunningTeam { words: String },
+	TaskStopping { words: String },
 	MappingsNotPreserved,
 	FreshWithMappings,
 	PlanInvalid,
@@ -187,18 +186,17 @@ impl Explain for MigrationRefusal {
 				statement!("A local stop or budget prevents coordination."),
 				MaySucceed,
 			),
-			Self::NoRunningTeam { task } => plain(
+			Self::NoRunningTeam { words } => quoting(
 				agent_code!("migration_task_has_no_team"),
-				statement!("Task {task} has no running team to migrate.", task = *task),
+				statement!("The Task quoted here has no running team to migrate."),
 				FailsAgain,
+				words,
 			),
-			Self::TaskStopping { task } => plain(
+			Self::TaskStopping { words } => quoting(
 				agent_code!("migration_task_stopping"),
-				statement!(
-					"Task {task} is stopping or stopped and cannot migrate work.",
-					task = *task
-				),
+				statement!("The Task quoted here is stopping or stopped and cannot migrate work."),
 				FailsAgain,
+				words,
 			),
 			Self::MappingsNotPreserved => plain(
 				agent_code!("migration_mappings_not_preserved"),
@@ -349,14 +347,14 @@ mod tests {
 		"A local stop or budget prevents coordination."
 	)]
 	#[case::no_running_team(
-		MigrationRefusal::NoRunningTeam { task: Uuid::nil() },
+		MigrationRefusal::NoRunningTeam { words: "w".into() },
 		"migration_task_has_no_team",
-		"Task 00000000-0000-0000-0000-000000000000 has no running team to migrate."
+		"The Task quoted here has no running team to migrate."
 	)]
 	#[case::task_stopping(
-		MigrationRefusal::TaskStopping { task: Uuid::nil() },
+		MigrationRefusal::TaskStopping { words: "w".into() },
 		"migration_task_stopping",
-		"Task 00000000-0000-0000-0000-000000000000 is stopping or stopped and cannot migrate work."
+		"The Task quoted here is stopping or stopped and cannot migrate work."
 	)]
 	#[case::mappings_not_preserved(
 		MigrationRefusal::MappingsNotPreserved,

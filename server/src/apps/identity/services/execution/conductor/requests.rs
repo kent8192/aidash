@@ -21,6 +21,7 @@ use crate::{
 	database::lock_order::LockMode,
 	store::Store,
 };
+use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{
 		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestKind,
@@ -195,7 +196,12 @@ pub(crate) async fn refuse_if_ending(
 	use aidash_domain::run_state::InputRefusal;
 	match admission(tx, conductor).await? {
 		InputAdmission::Refuse(InputRefusal::SettleWait | InputRefusal::TaskTerminal) => {
-			Err(Error::Refused(CARD_ENDING.into()))
+			Err(Error::ToolRefused(
+				RequestRefusal::CardEnding {
+					words: CARD_ENDING.into(),
+				}
+				.refused(),
+			))
 		}
 		_ => Ok(()),
 	}
@@ -352,7 +358,12 @@ fn refusal(reason: LedgerRefusal) -> Error {
 		LedgerRefusal::Invalid(_)
 		| LedgerRefusal::EmptyAdmissionKey
 		| LedgerRefusal::EmptyResolves => Error::Invalid(reason.to_string()),
-		_ => Error::Refused(reason.to_string()),
+		_ => Error::ToolRefused(
+			RequestRefusal::Ledger {
+				words: reason.to_string(),
+			}
+			.refused(),
+		),
 	}
 }
 

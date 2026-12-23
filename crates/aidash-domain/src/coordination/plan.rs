@@ -10,25 +10,25 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanRefusal {
-	TaskStillActive { task: Uuid },
-	ObservationOwed { task: Uuid },
+	TaskStillActive { words: String },
+	ObservationOwed { words: String },
 	UnresolvedTaint { count: usize },
 	ProposalNotUnderReview,
 	ProposalNotOpen,
 	ResultOfUnstartedTask,
 	ResultNotPublishedByProducer,
 	ProducerStopping,
-	ApprovalRequired { task: Uuid, words: String },
-	ResultRequired { task: Uuid, words: String },
+	ApprovalRequired { words: String },
+	ResultRequired { words: String },
 	NoPlaybooks,
 	OmissionNotPending,
-	EndedWithoutObservation { task: Uuid },
+	EndedWithoutObservation { words: String },
 	NothingToWaitOn,
 	OpenConductorRequests { words: String },
 	StoredChangeDiffers { proposal: Uuid },
 	OwnTeamRunning,
-	NotEligibleForMigration { task: Uuid },
-	NotStarted { task: Uuid },
+	NotEligibleForMigration { words: String },
+	NotStarted { words: String },
 	DocumentInvalid { words: String },
 	NoPlaybookTaskCanStart,
 	NotApplied { words: String },
@@ -45,21 +45,17 @@ impl Explain for PlanRefusal {
 		};
 		use SameCall::{FailsAgain, MaySucceed, Unknown};
 		match self {
-			Self::TaskStillActive { task } => plain(
+			Self::TaskStillActive { words } => quoting(
 				agent_code!("plan_task_still_active"),
-				statement!(
-					"Task {task} is still active in the committed plan.",
-					task = *task
-				),
+				statement!("The Task quoted here is still active in the committed plan."),
 				MaySucceed,
+				words,
 			),
-			Self::ObservationOwed { task } => plain(
+			Self::ObservationOwed { words } => quoting(
 				agent_code!("plan_task_owes_observation"),
-				statement!(
-					"Task {task} still needs its declared Duty observation.",
-					task = *task
-				),
+				statement!("The Task quoted here still needs its declared Duty observation."),
 				MaySucceed,
+				words,
 			),
 			Self::UnresolvedTaint { count } => plain(
 				agent_code!("plan_unresolved_taint"),
@@ -94,20 +90,18 @@ impl Explain for PlanRefusal {
 				statement!("The producing Task is stopping or retired."),
 				FailsAgain,
 			),
-			Self::ApprovalRequired { task, words } => quoting(
+			Self::ApprovalRequired { words } => quoting(
 				agent_code!("plan_approval_required"),
 				statement!(
-					"Task {task} requires a current approval on this Card, quoted here.",
-					task = *task
+					"A Task requires a current approval on this Card; both are quoted here."
 				),
 				MaySucceed,
 				words,
 			),
-			Self::ResultRequired { task, words } => quoting(
+			Self::ResultRequired { words } => quoting(
 				agent_code!("plan_result_required"),
 				statement!(
-					"Task {task} requires a confirmed result that it does not have; the result and its producer are quoted here.",
-					task = *task
+					"A Task requires a confirmed result that it does not have; the Task, the result and its producer are quoted here."
 				),
 				MaySucceed,
 				words,
@@ -122,13 +116,13 @@ impl Explain for PlanRefusal {
 				statement!("Only pending Playbook Tasks may be omitted."),
 				FailsAgain,
 			),
-			Self::EndedWithoutObservation { task } => plain(
+			Self::EndedWithoutObservation { words } => quoting(
 				agent_code!("plan_task_ended_without_observation"),
 				statement!(
-					"Task {task} ended without starting its declared Duty observation.",
-					task = *task
+					"The Task quoted here ended without starting its declared Duty observation."
 				),
 				FailsAgain,
+				words,
 			),
 			Self::NothingToWaitOn => plain(
 				agent_code!("plan_nothing_to_wait_on"),
@@ -156,18 +150,17 @@ impl Explain for PlanRefusal {
 				),
 				MaySucceed,
 			),
-			Self::NotEligibleForMigration { task } => plain(
+			Self::NotEligibleForMigration { words } => quoting(
 				agent_code!("plan_task_not_eligible_for_migration"),
-				statement!("Task {task} is not eligible for migration.", task = *task),
+				statement!("The Task quoted here is not eligible for migration."),
 				FailsAgain,
+				words,
 			),
-			Self::NotStarted { task } => plain(
+			Self::NotStarted { words } => quoting(
 				agent_code!("plan_task_not_started"),
-				statement!(
-					"Task {task} has not started, so it has no work to migrate.",
-					task = *task
-				),
+				statement!("The Task quoted here has not started, so it has no work to migrate."),
 				MaySucceed,
+				words,
 			),
 			Self::DocumentInvalid { words } => quoting(
 				agent_code!("task_plan_invalid"),
@@ -222,14 +215,14 @@ mod tests {
 
 	#[rstest]
 	#[case::task_still_active(
-		PlanRefusal::TaskStillActive { task: Uuid::nil() },
+		PlanRefusal::TaskStillActive { words: "w".into() },
 		"plan_task_still_active",
-		"Task 00000000-0000-0000-0000-000000000000 is still active in the committed plan."
+		"The Task quoted here is still active in the committed plan."
 	)]
 	#[case::observation_owed(
-		PlanRefusal::ObservationOwed { task: Uuid::nil() },
+		PlanRefusal::ObservationOwed { words: "w".into() },
 		"plan_task_owes_observation",
-		"Task 00000000-0000-0000-0000-000000000000 still needs its declared Duty observation."
+		"The Task quoted here still needs its declared Duty observation."
 	)]
 	#[case::unresolved_taint(
 		PlanRefusal::UnresolvedTaint { count: 1 },
@@ -262,14 +255,14 @@ mod tests {
 		"The producing Task is stopping or retired."
 	)]
 	#[case::approval_required(
-		PlanRefusal::ApprovalRequired { task: Uuid::nil(), words: "w".into() },
+		PlanRefusal::ApprovalRequired { words: "w".into() },
 		"plan_approval_required",
-		"Task 00000000-0000-0000-0000-000000000000 requires a current approval on this Card, quoted here."
+		"A Task requires a current approval on this Card; both are quoted here."
 	)]
 	#[case::result_required(
-		PlanRefusal::ResultRequired { task: Uuid::nil(), words: "w".into() },
+		PlanRefusal::ResultRequired { words: "w".into() },
 		"plan_result_required",
-		"Task 00000000-0000-0000-0000-000000000000 requires a confirmed result that it does not have; the result and its producer are quoted here."
+		"A Task requires a confirmed result that it does not have; the Task, the result and its producer are quoted here."
 	)]
 	#[case::no_playbooks(
 		PlanRefusal::NoPlaybooks,
@@ -282,9 +275,9 @@ mod tests {
 		"Only pending Playbook Tasks may be omitted."
 	)]
 	#[case::ended_without_observation(
-		PlanRefusal::EndedWithoutObservation { task: Uuid::nil() },
+		PlanRefusal::EndedWithoutObservation { words: "w".into() },
 		"plan_task_ended_without_observation",
-		"Task 00000000-0000-0000-0000-000000000000 ended without starting its declared Duty observation."
+		"The Task quoted here ended without starting its declared Duty observation."
 	)]
 	#[case::nothing_to_wait_on(
 		PlanRefusal::NothingToWaitOn,
@@ -307,14 +300,14 @@ mod tests {
 		"This Thread's own team is still running, so no Task starts. team_stop stops it; its work can also be added to the Task Plan."
 	)]
 	#[case::not_eligible_for_migration(
-		PlanRefusal::NotEligibleForMigration { task: Uuid::nil() },
+		PlanRefusal::NotEligibleForMigration { words: "w".into() },
 		"plan_task_not_eligible_for_migration",
-		"Task 00000000-0000-0000-0000-000000000000 is not eligible for migration."
+		"The Task quoted here is not eligible for migration."
 	)]
 	#[case::not_started(
-		PlanRefusal::NotStarted { task: Uuid::nil() },
+		PlanRefusal::NotStarted { words: "w".into() },
 		"plan_task_not_started",
-		"Task 00000000-0000-0000-0000-000000000000 has not started, so it has no work to migrate."
+		"The Task quoted here has not started, so it has no work to migrate."
 	)]
 	#[case::document_invalid(
 		PlanRefusal::DocumentInvalid { words: "w".into() },

@@ -22,6 +22,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
+use aidash_domain::coordination::request::RequestRefusal;
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -842,15 +843,20 @@ async fn refuse_legacy_conductor_handover(
 	if open.is_empty() {
 		return Ok(());
 	}
-	Err(Error::Refused(format!(
-		"This Card has open Conductor Requests ({}); Conductor {} cannot answer them. Resolve them first, or hand the Card to Conductor {}.",
-		open.iter()
-			.map(ToString::to_string)
-			.collect::<Vec<_>>()
-			.join(", "),
-		agent.version,
-		aidash_domain::tool::conductor::VERSION
-	)))
+	Err(Error::ToolRefused(
+		RequestRefusal::CardHasOpenRequests {
+			words: format!(
+				"open requests {}; this Conductor version {}, the other {}",
+				open.iter()
+					.map(ToString::to_string)
+					.collect::<Vec<_>>()
+					.join(", "),
+				agent.version,
+				aidash_domain::tool::conductor::VERSION
+			),
+		}
+		.refused(),
+	))
 }
 
 pub(crate) async fn delegate_external_in(

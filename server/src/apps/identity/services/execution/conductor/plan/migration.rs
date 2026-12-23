@@ -2,6 +2,7 @@
 use super::super::Saved;
 use super::{State, Teams};
 use crate::{Error, Result};
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::topology::{
 	self, Topology,
 	migration::{PieceRef, Plan},
@@ -40,15 +41,16 @@ pub(super) fn check_task(
 	destination: &Topology,
 	plan: &Plan,
 ) -> Result<()> {
-	let saved = previous
-		.ok_or_else(|| Error::Refused(format!("Task {id} has no running team to migrate.")))?;
+	let saved = previous.ok_or_else(|| {
+		Error::ToolRefused(MigrationRefusal::NoRunningTeam { words: id.into() }.refused())
+	})?;
 	if saved.state.stopped.is_some() {
-		return Err(Error::Refused(format!(
-			"Task {id} is stopping or stopped and cannot migrate work."
-		)));
+		return Err(Error::ToolRefused(
+			MigrationRefusal::TaskStopping { words: id.into() }.refused(),
+		));
 	}
 	if serde_json::to_vec(plan)?.len() > topology::MAX_DOCUMENT_BYTES {
-		return Err(Error::Refused("The migration exceeds 256 KiB.".into()));
+		return Err(Error::ToolRefused(MigrationRefusal::TooLarge.refused()));
 	}
 	if saved.state.migrations.contains_key(&plan.id) {
 		return Err(Error::Conflict(format!(
@@ -61,12 +63,19 @@ pub(super) fn check_task(
 		.iter()
 		.any(|mapping| mapping.select_holder.is_some())
 	{
-		return Err(Error::Refused(
-			"Resolve select_holder with task_plan_read and submit the returned work IDs.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::SelectHolderUnresolvedInPlan.refused(),
 		));
 	}
 	let pieces = saved.runtime.work.pieces();
-	let resolved = plan.clone().resolve(&pieces).map_err(Error::Refused)?;
+	let resolved = plan.clone().resolve(&pieces).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	let reorganization =
 		crate::registry::digest(&json!([destination, resolved.mappings, resolved.evidence]));
 	if saved
@@ -75,13 +84,19 @@ pub(super) fn check_task(
 		.values()
 		.any(|record| record.reorganization == reorganization)
 	{
-		return Err(Error::Refused(
-			"The same reorganization used the same evidence. Report what changed.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::EvidenceReused.refused(),
 		));
 	}
 	let mut work = saved.runtime.work.clone();
-	work.migrate(destination, &resolved)
-		.map_err(Error::Refused)?;
+	work.migrate(destination, &resolved).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	Ok(())
 }
 

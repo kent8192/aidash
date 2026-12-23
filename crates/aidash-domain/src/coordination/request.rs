@@ -4,7 +4,6 @@ use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
 use crate::tool::ReceiptRefusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// `words` are kept as a quote of the Node's own code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,11 +17,12 @@ pub enum RequestRefusal {
 	NotSupported { words: String },
 	ItemParticipantCannotPropose,
 	ContradictoryDispositions { words: String },
-	NotAnApproval { question: Uuid },
-	RequestNotListed { request: Uuid },
+	NotAnApproval { words: String },
+	RequestNotListed { words: String },
 	OpenedRequestNotListed { words: String },
 	ItemMoveNotApproved,
 	SettlesOtherRequests { words: String },
+	Ledger { words: String },
 	CardHasOpenRequests { words: String },
 }
 
@@ -91,21 +91,19 @@ impl Explain for RequestRefusal {
 				FailsAgain,
 				words,
 			),
-			Self::NotAnApproval { question } => plain(
+			Self::NotAnApproval { words } => quoting(
 				agent_code!("question_is_not_approval"),
 				statement!(
-					"Conductor Question {question} is not approval for a change. request_reply answers it; resolves lists it.",
-					question = *question
+					"The Conductor Question quoted here is not approval for a change. request_reply answers it; resolves lists it."
 				),
 				FailsAgain,
+				words,
 			),
-			Self::RequestNotListed { request } => plain(
+			Self::RequestNotListed { words } => quoting(
 				agent_code!("request_not_listed"),
-				statement!(
-					"The request names {request}, which resolves does not list.",
-					request = *request
-				),
+				statement!("The request names one that resolves does not list; it is quoted here."),
 				FailsAgain,
+				words,
 			),
 			Self::OpenedRequestNotListed { words } => quoting(
 				agent_code!("opened_request_not_listed"),
@@ -126,6 +124,14 @@ impl Explain for RequestRefusal {
 				agent_code!("migration_settles_unlisted_requests"),
 				statement!(
 					"Migrating the Work Queue item also settles requests that resolves does not list; they are quoted here."
+				),
+				FailsAgain,
+				words,
+			),
+			Self::Ledger { words } => quoting(
+				agent_code!("conductor_request_ledger_refused"),
+				statement!(
+					"The Conductor Request ledger did not accept the change; the reason is quoted here."
 				),
 				FailsAgain,
 				words,
@@ -195,14 +201,14 @@ mod tests {
 		"One Work Queue item attempt continues or migrates as a whole, and the requests quoted here decide it both ways."
 	)]
 	#[case::not_an_approval(
-		RequestRefusal::NotAnApproval { question: Uuid::nil() },
+		RequestRefusal::NotAnApproval { words: "w".into() },
 		"question_is_not_approval",
-		"Conductor Question 00000000-0000-0000-0000-000000000000 is not approval for a change. request_reply answers it; resolves lists it."
+		"The Conductor Question quoted here is not approval for a change. request_reply answers it; resolves lists it."
 	)]
 	#[case::request_not_listed(
-		RequestRefusal::RequestNotListed { request: Uuid::nil() },
+		RequestRefusal::RequestNotListed { words: "w".into() },
 		"request_not_listed",
-		"The request names 00000000-0000-0000-0000-000000000000, which resolves does not list."
+		"The request names one that resolves does not list; it is quoted here."
 	)]
 	#[case::opened_request_not_listed(
 		RequestRefusal::OpenedRequestNotListed { words: "w".into() },
@@ -218,6 +224,11 @@ mod tests {
 		RequestRefusal::SettlesOtherRequests { words: "w".into() },
 		"migration_settles_unlisted_requests",
 		"Migrating the Work Queue item also settles requests that resolves does not list; they are quoted here."
+	)]
+	#[case::ledger(
+		RequestRefusal::Ledger { words: "w".into() },
+		"conductor_request_ledger_refused",
+		"The Conductor Request ledger did not accept the change; the reason is quoted here."
 	)]
 	#[case::card_has_open_requests(
 		RequestRefusal::CardHasOpenRequests { words: "w".into() },

@@ -4,6 +4,7 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
+use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::topology::journal::{
 	AppliedTopology, Change as JournalChange, ParticipantBinding, Route,
 };
@@ -598,19 +599,26 @@ async fn conduct_inner(
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
 		if state.runtime.conductor != Some(run.id) {
-			return Err(Error::Refused(format!(
-				"The team on Thread {} belongs to another Conductor Run. Reapply its current document (revision {}) before handing work over.",
-				task.thread_id, state.revision
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TeamOfOtherConductor {
+					thread: task.thread_id,
+					revision: state.revision,
+				}
+				.refused(),
+			));
 		}
 		if let Some(member) = ended_member(access, &state.runtime).await? {
 			// Name the team: a Conductor that also runs Task Plan entries
 			// otherwise reads this as a refusal for the entry it just applied
 			// and rebuilds its plan (#1409).
-			return Err(Error::Refused(format!(
-				"The team placed directly on Thread {} has an ended member, `{member}`. Reapply that Thread's current document (revision {}) before handing work over to it. Task Plan entries are separate: their members and Work Queue items start with task_plan_apply and need no work_handoff.",
-				task.thread_id, state.revision
-			)));
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::TeamHasEndedMember {
+					thread: task.thread_id,
+					revision: state.revision,
+					words: member.to_string(),
+				}
+				.refused(),
+			));
 		}
 		let text = content(input, "instruction")?;
 		let received = if run.is_local(f.config.deployment.as_str()) {
@@ -1401,7 +1409,12 @@ async fn conduct_inner(
 }
 
 fn refusal(reason: &str) -> Error {
-	Error::Refused(reason.into())
+	Error::ToolRefused(
+		TeamToolRefusal::Rejected {
+			words: reason.into(),
+		}
+		.refused(),
+	)
 }
 
 fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
@@ -1552,10 +1565,13 @@ pub(super) async fn require_entry_inputs(
 			if !reader.decide(&source, "thread.read").await?
 				|| !reader.message_visible(message).await?
 			{
-				return Err(Error::Refused(format!(
-					"Entry Point {id} cannot read confirmed result {}.",
-					message.id
-				)));
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::ResultUnreadable {
+						message: message.id,
+						words: id.to_string(),
+					}
+					.refused(),
+				));
 			}
 			admit_notice(
 				&mut reader,
@@ -2610,7 +2626,14 @@ fn find_external_item_request(
 				request_id: Some(&r.request_id),
 			})),
 	)
-	.map_err(|e| Error::Refused(e.message().into()))?;
+	.map_err(|e| {
+		Error::ToolRefused(
+			TeamToolRefusal::ExternalItemUnanswerable {
+				words: e.message().into(),
+			}
+			.refused(),
+		)
+	})?;
 	let link_thread = exec
 		.links
 		.get(&req.thread)
@@ -2796,8 +2819,8 @@ async fn participate_external_item_reply(
 	let named_result = parse_named_result(input)?;
 	let exit_return = state.document.exit_points.contains(&who.to_owned());
 	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
-		return Err(Error::Refused(
-			"Only a planned Task's Exit Point can confirm a result.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::ResultNotFromExitPoint.refused(),
 		));
 	}
 	let board_readers: Vec<String> = {
@@ -2841,16 +2864,15 @@ async fn participate_external_item_reply(
 	if file_exchange.is_some() || named_result.is_some() {
 		if file_exchange.is_some() {
 			let link_thread = target.link_thread.ok_or_else(|| {
-				Error::Refused(
-					"The file exchange requires a local recipient on a declared relationship."
-						.into(),
-				)
+				Error::ToolRefused(TeamToolRefusal::FileRecipientNotRelated.refused())
 			})?;
 			let receiver_run = target.asker_run.ok_or_else(|| {
-				Error::Refused(format!(
-					"The file recipient {} has no local Run.",
-					target.asker
-				))
+				Error::ToolRefused(
+					TeamToolRefusal::FileRecipientWithoutRun {
+						words: target.asker.to_string(),
+					}
+					.refused(),
+				)
 			})?;
 			let receiver_agent = target.asker_agent.as_ref().ok_or(Error::Forbidden)?;
 			check_file_exchange_recipient(
@@ -2870,7 +2892,12 @@ async fn participate_external_item_reply(
 					.or_else(|| state.runtime.draining_members.get(reader))
 					.filter(|member| member.run.is_some())
 					.ok_or_else(|| {
-						Error::Refused(format!("The file recipient {reader} has no local Run."))
+						Error::ToolRefused(
+							TeamToolRefusal::FileRecipientWithoutRun {
+								words: reader.to_string(),
+							}
+							.refused(),
+						)
 					})?;
 				let member_run = member.run.ok_or(Error::Forbidden)?;
 				check_file_exchange_recipient(
@@ -3341,7 +3368,7 @@ async fn participate_inner(
 	}
 	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
 	if state.runtime.stopped.is_some() {
-		return Err(Error::Refused("This team has stopped.".into()));
+		return Err(Error::ToolRefused(TeamToolRefusal::TeamStopped.refused()));
 	}
 	// Only a member of the Topology's live Subnode, in its Thread, may act.
 	native::query(
@@ -3739,10 +3766,7 @@ async fn participate_inner(
 		"ask" => {
 			let to = content(&input, "to")?;
 			if work_queues::queued_member_ids(&state.runtime).contains(to) {
-				return Err(Error::Refused(
-					"Cannot ask into a Work Queue from outside; use pass or queue_enqueue instead."
-						.into(),
-				));
+				return Err(Error::ToolRefused(TeamToolRefusal::AskIntoQueue.refused()));
 			}
 			if !state.state.send_holds.contains_key(&who)
 				&& let Err(cycle) = work_queues::check_outside_ask(&state, &who, to)
@@ -3818,8 +3842,8 @@ async fn participate_inner(
 					.map(|item| (name.clone(), item.item_id.clone()))
 			}) {
 				if file_exchange.is_some() {
-					return Err(Error::Refused(
-						"Write Work Queue outputs in the item's assigned directory.".into(),
+					return Err(Error::ToolRefused(
+						TeamToolRefusal::OutputOutsideItem.refused(),
 					));
 				}
 				// Record the intent now. Only settlement of this item's Goal can
@@ -3978,7 +4002,14 @@ async fn participate_inner(
 		post_body = prior.render_pass(&who, text);
 		let pass = prior
 			.pass(&state.document, &who, text, choice, max_rounds)
-			.map_err(|reason| Error::Refused(reason.into()))?;
+			.map_err(|reason| {
+				Error::ToolRefused(
+					TeamToolRefusal::Rejected {
+						words: reason.into(),
+					}
+					.refused(),
+				)
+			})?;
 		for (thread, recipients) in pass.destinations {
 			let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
 			posts.insert(id, recipients.into_iter().collect());
@@ -4099,8 +4130,8 @@ async fn participate_inner(
 	let named_result = parse_named_result(&input)?;
 	let exit_return = op == "work_return" && state.document.exit_points.contains(&who);
 	if named_result.is_some() && (!exit_return || plan_root.is_none()) {
-		return Err(Error::Refused(
-			"Only a planned Task's Exit Point can confirm a result.".into(),
+		return Err(Error::ToolRefused(
+			TeamToolRefusal::ResultNotFromExitPoint.refused(),
 		));
 	}
 	if file_exchange.is_some() || named_result.is_some() {
@@ -4115,16 +4146,16 @@ async fn participate_inner(
 			&& !to_conductor
 			&& named_result.is_none()
 		{
-			return Err(Error::Refused(
-				"The file exchange requires a local recipient on a declared relationship.".into(),
+			return Err(Error::ToolRefused(
+				TeamToolRefusal::FileRecipientNotRelated.refused(),
 			));
 		}
 		for (recipient, thread) in &recipients {
 			// An exchange publishes attachments under the sending Run.
 			if file_exchange.is_some() && relay_threads.contains(thread) {
-				return Err(Error::Refused(
-                    "Only a Thread writer can attach files to this reply. Return the answer without files.".into(),
-                ));
+				return Err(Error::ToolRefused(
+					TeamToolRefusal::ReplyCannotAttach.refused(),
+				));
 			}
 			let member = state
 				.runtime
@@ -4133,7 +4164,12 @@ async fn participate_inner(
 				.or_else(|| state.runtime.draining_members.get(recipient))
 				.filter(|member| member.run.is_some())
 				.ok_or_else(|| {
-					Error::Refused(format!("The file recipient {recipient} has no local Run."))
+					Error::ToolRefused(
+						TeamToolRefusal::FileRecipientWithoutRun {
+							words: recipient.to_string(),
+						}
+						.refused(),
+					)
 				})?;
 			let member_run = member.run.ok_or(Error::Forbidden)?;
 			check_file_exchange_recipient(

@@ -7,6 +7,7 @@ use crate::apps::{
 	execution::models::{HumanRequest, RunInput},
 	workspaces::repositories::topology_requests,
 };
+use aidash_domain::coordination::migration::MigrationRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
 	topology::migration::{Mode, Plan, Record},
@@ -19,11 +20,18 @@ fn parse(input: &Value) -> Result<Option<Plan>> {
 		return Ok(None);
 	}
 	if serde_json::to_vec(value)?.len() > topology::MAX_DOCUMENT_BYTES {
-		return Err(Error::Refused("The migration exceeds 256 KiB.".into()));
+		return Err(Error::ToolRefused(MigrationRefusal::TooLarge.refused()));
 	}
 	serde_json::from_value(value.clone())
 		.map(Some)
-		.map_err(|e| Error::Refused(format!("Invalid migration: {e}")))
+		.map_err(|e| {
+			Error::ToolRefused(
+				MigrationRefusal::Unreadable {
+					words: e.to_string(),
+				}
+				.refused(),
+			)
+		})
 }
 
 fn signature(input: &Value) -> String {
@@ -79,15 +87,28 @@ pub(super) fn preview(
 	}
 	if !input["migration"].is_null() && violations.is_empty() {
 		let check = (|| -> Result<()> {
-			let current = saved.ok_or_else(|| {
-				Error::Refused("Apply an initial Topology before a migration.".into())
-			})?;
+			let current = saved
+				.ok_or_else(|| Error::ToolRefused(MigrationRefusal::WithoutTopology.refused()))?;
 			let mut work = current.runtime.work.clone();
 			let plan = parse(input)?
 				.ok_or(Error::Forbidden)?
 				.resolve(&pieces)
-				.map_err(Error::Refused)?;
-			work.migrate(doc, &plan).map_err(Error::Refused)?;
+				.map_err(|words| {
+					Error::ToolRefused(
+						MigrationRefusal::PlanRejected {
+							words: words.into(),
+						}
+						.refused(),
+					)
+				})?;
+			work.migrate(doc, &plan).map_err(|words| {
+				Error::ToolRefused(
+					MigrationRefusal::PlanRejected {
+						words: words.into(),
+					}
+					.refused(),
+				)
+			})?;
 			resolved = Some(plan);
 			Ok(())
 		})();
@@ -233,9 +254,12 @@ impl Handoff {
 				if targets.len() > 1
 					&& matches!(&old.state, RunState::Waiting(w) if matches!(**w, WaitingState::Human{..}))
 				{
-					return Err(Error::Refused(format!(
-						"Name a single successor for {holder}'s pending human question."
-					)));
+					return Err(Error::ToolRefused(
+						MigrationRefusal::NoSingleSuccessor {
+							words: holder.clone(),
+						}
+						.refused(),
+					));
 				}
 				HumanRequest::transfer_questions(&mut **access.tx, old.id, to).await?;
 			}
@@ -278,17 +302,27 @@ pub(super) async fn prepare(
 		} else {
 			"This change requires approval."
 		};
-		return Err(Error::Refused(format!(
-			"{reason} Obtain confirmation of the exact plan in Graph View."
-		)));
+		return Err(Error::ToolRefused(
+			MigrationRefusal::NeedsConfirmation {
+				words: reason.into(),
+			}
+			.refused(),
+		));
 	}
 	if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
-		return Err(Error::Refused(
-			"Resolve select_holder with topology_check and submit the returned work IDs.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::SelectHolderUnresolved.refused(),
 		));
 	}
 	let pieces = saved.runtime.work.pieces();
-	let plan = plan.resolve(&pieces).map_err(Error::Refused)?;
+	let plan = plan.resolve(&pieces).map_err(|words| {
+		Error::ToolRefused(
+			MigrationRefusal::PlanRejected {
+				words: words.into(),
+			}
+			.refused(),
+		)
+	})?;
 	let reorganization = crate::registry::digest(&json!([doc, plan.mappings, plan.evidence]));
 	if saved
 		.state
@@ -296,22 +330,30 @@ pub(super) async fn prepare(
 		.values()
 		.any(|r| r.reorganization == reorganization)
 	{
-		return Err(Error::Refused(
-			"The same reorganization used the same evidence. Report what changed.".into(),
+		return Err(Error::ToolRefused(
+			MigrationRefusal::EvidenceReused.refused(),
 		));
 	}
 	let sources = plan.selected(&pieces);
 	let mut runs = BTreeMap::new();
 	let holders: BTreeSet<String> = sources.iter().map(|p| p.holder.clone()).collect();
 	for holder in holders {
-		let member = saved
-			.runtime
-			.members
-			.get(&holder)
-			.ok_or_else(|| Error::Refused(format!("No local holder for {holder}.")))?;
-		let id = member
-			.run
-			.ok_or_else(|| Error::Refused(format!("Wait for {holder} to start.")))?;
+		let member = saved.runtime.members.get(&holder).ok_or_else(|| {
+			Error::ToolRefused(
+				MigrationRefusal::NoLocalHolder {
+					words: holder.clone(),
+				}
+				.refused(),
+			)
+		})?;
+		let id = member.run.ok_or_else(|| {
+			Error::ToolRefused(
+				MigrationRefusal::HolderNotStarted {
+					words: holder.clone(),
+				}
+				.refused(),
+			)
+		})?;
 		let source = RunInput::locked_run(&mut **access.tx, id).await?;
 		// The row lock keeps a new worker from claiming the source before
 		// either the decision commits or rollback releases the preparation.
@@ -320,9 +362,12 @@ pub(super) async fn prepare(
 			|| !matches!(&source.state,RunState::Waiting(w) if matches!(**w,WaitingState::TaskWait{..}|WaitingState::Human{..}|WaitingState::Timer{..}))
 				&& !matches!(source.state, RunState::Completed(_) | RunState::Failed(_))
 		{
-			return Err(Error::Refused(format!(
-				"Wait for {holder}'s active operation or stop to settle before migration."
-			)));
+			return Err(Error::ToolRefused(
+				MigrationRefusal::HolderBusy {
+					words: holder.clone(),
+				}
+				.refused(),
+			));
 		}
 		runs.insert(holder, source);
 	}
