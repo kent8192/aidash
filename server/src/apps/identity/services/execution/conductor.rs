@@ -1098,6 +1098,7 @@ impl WorkerAuthority {
 			Err(
 				error @ (Error::Invalid(_)
 				| Error::Refused(_)
+				| Error::ToolRefused(_)
 				| Error::NotFound(_)
 				| Error::Json(_)),
 			) if committed => Ok(aidash_domain::coordination::Refusal::FollowUpRefused {

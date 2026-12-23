@@ -546,7 +546,8 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 			| Error::Json(_)
 			| Error::NotFound(_)
 			| Error::Conflict(_)
-			| Error::Internal(_)),
+			| Error::Internal(_)
+			| Error::ToolRefused(_)),
 		) => {
 			let words = error.to_string();
 			if api.unanswered.load(Ordering::SeqCst) {

@@ -77,6 +77,17 @@ impl OutsideRounds {
 /// For a check made before the tool's own work; see [`blocked_in_work`] for the rest.
 fn blocked(key: &str, error: Error) -> Result<Value> {
 	use aidash_domain::coordination::{BlockedCause, Refusal};
+	use aidash_domain::tool::ReceiptRefusal;
+	// A refusal that already names its case keeps it.
+	if let Error::ToolRefused(refusal) = error {
+		let message = refusal.message();
+		return Ok(json!({
+			"status": "blocked",
+			"refusal": *refusal,
+			"operation_id": key,
+			"error": crate::capabilities::errors::CapabilityError::message(400, &message),
+		}));
+	}
 	let (status, cause) = match &error {
 		Error::Invalid(_) => (400, BlockedCause::Invalid),
 		Error::Conflict(_) => (409, BlockedCause::Conflict),
@@ -104,11 +115,18 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 	Ok(receipt)
 }
 
-/// [`blocked`] for an error that may follow part of the tool's work, so that the Agent is not
-/// told that nothing ran.
-fn blocked_in_work(key: &str, error: Error) -> Result<Value> {
+/// [`blocked`] for an error that may follow part of the work of `tool`, so that the Agent is not
+/// told that nothing ran. A replay-safe tool failed; for any other, whether it took effect is not
+/// known.
+fn blocked_in_work(tool: &str, key: &str, error: Error) -> Result<Value> {
+	// A `ToolRefused` ran nothing, wherever it was raised.
+	if matches!(error, Error::ToolRefused(_)) {
+		return blocked(key, error);
+	}
 	let mut receipt = blocked(key, error)?;
-	receipt[aidash_domain::coordination::MAY_HAVE_RUN] = json!(true);
+	let replay_safe =
+		aidash_domain::tool::builtin_contract(tool).is_some_and(|contract| contract.replay_safe());
+	receipt["status"] = json!(if replay_safe { "failed" } else { "uncertain" });
 	Ok(receipt)
 }
 
@@ -1920,11 +1938,12 @@ impl WorkerAuthority {
 			{
 				Ok(result) => Ok(result),
 				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked_in_work(
+					name,
 					key,
 					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
 						.into(),
 				),
-				Err(error) => blocked_in_work(key, error),
+				Err(error) => blocked_in_work(name, key, error),
 			};
 		}
 		let outer = self.access.read().await;
@@ -1990,7 +2009,7 @@ impl WorkerAuthority {
 					Err(Error::Conflict("FILE_CHANGED".into()))
 				}
 				.await;
-				result.or_else(|error| blocked_in_work(key, error))
+				result.or_else(|error| blocked_in_work(name, key, error))
 			}
 			Ok(Invocation::Complete(result)) => Ok(json!(result)),
 			Ok(Invocation::Pod(_)) => Err(Error::Conflict(
@@ -3272,7 +3291,7 @@ impl WorkerAuthority {
 				Error::Forbidden | Error::ForbiddenBecause(_) => {
 					Ok(crate::apps::drives::tools::refused(key, name))
 				}
-				error => blocked_in_work(key, error),
+				error => blocked_in_work(name, key, error),
 			})
 		})
 	}

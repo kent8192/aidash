@@ -105,11 +105,11 @@ fn each_case_has_its_code_and_text(
 }
 
 #[rstest]
-fn a_hidden_resource_reads_as_absent_and_is_not_quoted() {
+#[case::hidden(BlockedCause::Forbidden { reason: Some(ForbiddenReason::NotVisible) })]
+#[case::absent(BlockedCause::NotFound)]
+fn a_hidden_resource_reads_as_absent_and_is_not_quoted(#[case] cause: BlockedCause) {
 	let refusal = Refusal::Blocked {
-		cause: BlockedCause::Forbidden {
-			reason: Some(ForbiddenReason::NotVisible),
-		},
+		cause,
 		words: words(),
 	};
 
@@ -122,36 +122,18 @@ fn a_hidden_resource_reads_as_absent_and_is_not_quoted() {
 #[rstest]
 #[case::refused(Refusal::ProposalUnderReview { proposal: ID }.receipt("refused"), "rejected")]
 #[case::kept(Refusal::FollowUpRefused { words: words() }.after_kept_part(), "failed")]
-fn a_refused_receipt_reads_by_what_was_kept(#[case] receipt: Value, #[case] status: &str) {
+#[case::failed_in_work(
+	Refusal::Blocked { cause: BlockedCause::Conflict, words: words() }.receipt("failed"),
+	"failed"
+)]
+#[case::unknown(
+	Refusal::ConfigurationOutcomeUnknown { words: words() }.receipt("uncertain"),
+	"uncertain"
+)]
+fn a_receipt_reads_by_its_status_and_what_was_kept(#[case] receipt: Value, #[case] status: &str) {
 	let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
 
 	assert_eq!(result["status"], status, "{result}");
-	assert!(interrupted(&receipt, false).is_none());
-}
-
-#[rstest]
-#[case::replay_safe(true, "failed")]
-#[case::replay_unsafe(false, "uncertain")]
-fn a_call_stopped_during_its_work_is_not_rejected(#[case] replay_safe: bool, #[case] status: &str) {
-	let mut receipt = Refusal::Blocked {
-		cause: BlockedCause::Conflict,
-		words: words(),
-	}
-	.receipt("blocked");
-	receipt[MAY_HAVE_RUN] = Value::Bool(true);
-
-	let result = serde_json::to_value(interrupted(&receipt, replay_safe).unwrap()).unwrap();
-
-	assert_eq!(result["status"], status, "{result}");
-}
-
-#[rstest]
-fn an_unknown_outcome_stays_uncertain() {
-	let receipt = Refusal::ConfigurationOutcomeUnknown { words: words() }.receipt("uncertain");
-
-	let result = serde_json::to_value(interrupted(&receipt, true).unwrap()).unwrap();
-
-	assert_eq!(result["status"], "uncertain", "{result}");
 }
 
 #[rstest]

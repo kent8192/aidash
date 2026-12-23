@@ -202,9 +202,15 @@ pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	panic!("tool result not recorded: {:?}", p.run().await);
 }
 
-/// `result` is what the stored `not_found` error quotes.
-fn assert_unavailable(result: &Value, message: &str) {
-	assert_eq!(result, &json!({"error": message}), "{result}");
+/// `result` is the stored error of a resource that does not exist, which quotes nothing.
+fn assert_unavailable(result: &Value) {
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert!(
+		result["error"]["quotes"]
+			.as_array()
+			.is_none_or(Vec::is_empty),
+		"{result}"
+	);
 }
 
 #[rstest::rstest]
@@ -306,7 +312,7 @@ async fn remote_librarian_reads_only_its_pinned_references_and_stops_on_withdraw
 	let read = read_result(&p, 2).await;
 	assert_eq!(read["content"], "receiver-only index");
 	for round in [3, 4] {
-		assert_unavailable(&read_result(&p, round).await, "file unavailable");
+		assert_unavailable(&read_result(&p, round).await);
 	}
 
 	let inferences = p.requests.lock().await.len();
@@ -383,7 +389,7 @@ async fn a_remote_legacy_run_lists_and_loads_only_its_bound_skill(
 	assert_eq!(sourced[0]["skill_id"], json!(skill.skill_id));
 	let loaded = read_result(&p, 2).await;
 	assert_eq!(loaded["content"], skill.instructions);
-	assert_unavailable(&read_result(&p, 3).await, "skill unavailable");
+	assert_unavailable(&read_result(&p, 3).await);
 	p.close().await;
 }
 

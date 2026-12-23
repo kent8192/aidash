@@ -98,25 +98,23 @@ impl Tool for Builtin {
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
 		use aidash_domain::coordination;
-		coordination::interrupted(&receipt, replay_safe)
-			.or_else(|| aidash_domain::tool::ReceiptRefusal::result(&receipt))
-			.unwrap_or_else(|| {
-				if !coordination::owns(self.0.name) {
-					return aidash_domain::agent_result::AgentResult::from_untyped(
-						receipt,
-						replay_safe,
-					);
-				}
-				let result = coordination::unnamed(self.0.name, receipt, replay_safe);
-				debug_assert!(
-					result
-						.explanation()
-						.is_none_or(|error| error.code() != coordination::UNNAMED),
-					"{} reports an error that names no case",
-					self.0.name
+		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| {
+			if !coordination::owns(self.0.name) {
+				return aidash_domain::agent_result::AgentResult::from_untyped(
+					receipt,
+					replay_safe,
 				);
+			}
+			let result = coordination::unnamed(self.0.name, receipt, replay_safe);
+			debug_assert!(
 				result
-			})
+					.explanation()
+					.is_none_or(|error| error.code() != coordination::UNNAMED),
+				"{} reports an error that names no case",
+				self.0.name
+			);
+			result
+		})
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.0.contract()

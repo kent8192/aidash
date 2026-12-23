@@ -13,9 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// Set on a receipt whose call was stopped where part of its work may already have happened.
-pub const MAY_HAVE_RUN: &str = "may_have_run";
-
 /// The code of a receipt of one of these tools that reports an error and names no case.
 pub const UNNAMED: AgentCode = agent_code!("unnamed_refusal");
 
@@ -109,9 +106,8 @@ impl Explain for Refusal {
 					node,
 					words,
 				),
-				BlockedCause::NotFound => {
-					crate::forbidden::not_found().quoting(Quote::new(node, words.clone()))
-				}
+				// No quote: absent and hidden read the same.
+				BlockedCause::NotFound => crate::forbidden::not_found(),
 				// No quote: the words of an authority check can tell what is hidden.
 				BlockedCause::Forbidden {
 					reason: Some(reason),
@@ -243,7 +239,7 @@ impl Explain for Refusal {
 }
 
 impl Refusal {
-	/// A receipt under `status` (`refused`, `blocked` or `uncertain`) that names this case.
+	/// A receipt under `status`, which [`ReceiptRefusal::result`] reads, that names this case.
 	pub fn receipt(self, status: &'static str) -> Value {
 		json!({"status": status, "refusal": ReceiptRefusal::Coordination(self)})
 	}
@@ -254,22 +250,6 @@ impl Refusal {
 		receipt[PART_COMMITTED] = Value::Bool(true);
 		receipt
 	}
-}
-
-/// The result of a receipt whose call may have run: a `uncertain` one, or one marked
-/// [`MAY_HAVE_RUN`]. `None` for every other receipt, which [`ReceiptRefusal::result`] reads.
-pub fn interrupted(receipt: &Value, replay_safe: bool) -> Option<AgentResult> {
-	let refusal = ReceiptRefusal::deserialize(receipt.get("refusal")?).ok()?;
-	if receipt.get("status").and_then(Value::as_str) == Some("uncertain") {
-		return Some(AgentResult::uncertain(&refusal));
-	}
-	(receipt.get(MAY_HAVE_RUN) == Some(&Value::Bool(true))).then(|| {
-		if replay_safe {
-			AgentResult::failed(&refusal, true)
-		} else {
-			AgentResult::uncertain(&refusal)
-		}
-	})
 }
 
 /// Whether `tool` is one of these tools, whose receipts name their refusals.
