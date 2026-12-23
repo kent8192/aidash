@@ -41,7 +41,9 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 		match self {
 			InvalidPath => WaitClass::Agent(RunnerAnswer::InvalidPath),
 			FileNotFound => WaitClass::Agent(RunnerAnswer::FileNotFound),
-			InvalidRequest | RequestRejected | InvalidFileRequest => {
+			// The Runner refused a request over its size limit before anything
+			// ran, and the same request never fits.
+			InvalidRequest | RequestRejected | InvalidFileRequest | RequestTooLarge => {
 				WaitClass::Agent(RunnerAnswer::InvalidRequest)
 			}
 			ScratchDiskFull => WaitClass::Agent(RunnerAnswer::ScratchDiskFull),
@@ -65,7 +67,15 @@ impl ExecutionPodErrorRecovery for ExecutionPodErrorCode {
 			| SettingsMismatch
 			| CapacityMismatch
 			| VolumeUnprovisionable
-			| PurgeUnsupported => WaitClass::NeedsPerson,
+			| PurgeUnsupported
+			// Another version serves this route, or the Runner's record of the
+			// work is missing or differs from what the server sends. Callers
+			// that can settle such work do so from the code first; what the
+			// short retries leave does not change by waiting (#2197).
+			| RouteNotFound
+			| OperationNotFound
+			| OperationConflict
+			| InputChanged => WaitClass::NeedsPerson,
 
 			StaleGeneration
 			| NodeCacheFull
@@ -570,6 +580,22 @@ mod tests {
 		}
 	}
 	#[test]
+	fn a_coded_refusal_waits_only_as_long_as_its_cause_can_end() {
+		use ExecutionPodErrorCode as Code;
+		assert_eq!(
+			Code::RequestTooLarge.wait_class(),
+			WaitClass::Agent(RunnerAnswer::InvalidRequest)
+		);
+		for code in [
+			Code::RouteNotFound,
+			Code::OperationNotFound,
+			Code::OperationConflict,
+			Code::InputChanged,
+		] {
+			assert_eq!(code.wait_class(), WaitClass::NeedsPerson, "{code}");
+		}
+	}
+	#[test]
 	fn remote_error_codes_preserve_known_and_future_values() {
 		assert_eq!(
 			ExecutionPodErrorCode::from("termination_unconfirmed"),
@@ -593,6 +619,17 @@ mod tests {
 				ExecutionPodErrorCode::WatcherStartFailed,
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
+			(
+				"operation_not_found",
+				ExecutionPodErrorCode::OperationNotFound,
+			),
+			(
+				"operation_conflict",
+				ExecutionPodErrorCode::OperationConflict,
+			),
+			("input_changed", ExecutionPodErrorCode::InputChanged),
+			("request_too_large", ExecutionPodErrorCode::RequestTooLarge),
+			("route_not_found", ExecutionPodErrorCode::RouteNotFound),
 			("layer_gone", ExecutionPodErrorCode::LayerGone),
 			("layer_present", ExecutionPodErrorCode::LayerPresent),
 			(

@@ -11,7 +11,10 @@ use opentelemetry_sdk::{
 	Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider,
 	propagation::TraceContextPropagator, trace::SdkTracerProvider,
 };
-use std::{sync::OnceLock, time::Duration};
+use std::{
+	sync::{Mutex, OnceLock, PoisonError},
+	time::Duration,
+};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{EnvFilter, Layer, prelude::*};
 
@@ -22,9 +25,11 @@ struct Providers {
 	duration: opentelemetry::metrics::Histogram<f64>,
 }
 static PROVIDERS: OnceLock<Providers> = OnceLock::new();
+static INITIALIZING: Mutex<()> = Mutex::new(());
 
 pub fn initialize() -> anyhow::Result<()> {
 	let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+	let _one = INITIALIZING.lock().unwrap_or_else(PoisonError::into_inner);
 	if PROVIDERS.get().is_some() {
 		return Ok(());
 	}
@@ -147,7 +152,7 @@ pub(crate) fn record(method: &Method, path: &str, elapsed: Duration, r: &Respons
 	let status = r.status().as_u16();
 	let code = r
 		.extensions()
-		.get::<super::Code>()
+		.get::<super::refusal::Coded>()
 		.map(|c| c.0.as_str())
 		.unwrap_or_else(|| {
 			if status >= 400 {
@@ -197,4 +202,27 @@ pub(crate) fn record(method: &Method, path: &str, elapsed: Duration, r: &Respons
 		request_id,
 		"runner_request"
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	/// A listener whose initialization fails closes, and resets the
+	/// connections already waiting on it.
+	#[test]
+	fn listeners_that_start_together_all_initialize() {
+		let together = std::sync::Barrier::new(8);
+		std::thread::scope(|scope| {
+			let calls: Vec<_> = (0..8)
+				.map(|_| {
+					scope.spawn(|| {
+						together.wait();
+						super::initialize()
+					})
+				})
+				.collect();
+			for call in calls {
+				call.join().unwrap().unwrap();
+			}
+		});
+	}
 }

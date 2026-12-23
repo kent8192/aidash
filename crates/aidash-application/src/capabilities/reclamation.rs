@@ -52,18 +52,13 @@ pub async fn finish_reference_release_in(
 	scope: &mut dyn ReclamationScope,
 	id: Uuid,
 	pending: &PendingReferenceRelease,
-	undispatched_absent: bool,
 ) -> Result<bool> {
 	let mut loaded = scope.load(id).await?;
 	let expired = loaded.expires_at.is_some_and(|at| at <= Utc::now());
 	if pending_reference_release(&loaded, expired)?.as_ref() != Some(pending) {
 		return Ok(false);
 	}
-	if undispatched_absent {
-		// This committed intent was never submitted to the runner, so a
-		// verified absence is terminal and needs no acknowledgement.
-		loaded.data["dispatch_pending"] = json!(false);
-	}
+	loaded.data["dispatch_pending"] = json!(false);
 	loaded.data["runner_released"] = json!(true);
 	reclaim_loaded(scope, loaded).await
 }
@@ -85,12 +80,10 @@ pub async fn reclaim(
 	};
 
 	let path = super::extraction::path(pending.operation);
-	let mut undispatched_absent = false;
 	if !pending.document_job.is_object() {
-		// A row from before the isolated-profile cutover (ADR 0237). No Runner
-		// route can start it any more, so an absence this Runner verifies
-		// settles it; work the Runner still holds, or a Runner refusing until
-		// its drain, keeps the row and its bytes.
+		// This row names no Document job, so no Runner route can start it (ADR
+		// 0237). Only an absence the Runner verifies settles it; any other
+		// answer keeps the row and its bytes.
 		if runner.request(outside, "GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
@@ -102,11 +95,13 @@ pub async fn reclaim(
 		let observed = runner
 			.request(outside, "POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
-		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-		if observed["termination_confirmed"] != true && !undispatched_absent {
+		// A Runner without a record of the job holds nothing of it. A Pod left
+		// behind by an earlier Runner reads only its own copy (ADR 0237).
+		let absent = observed["status"] == "absent";
+		if observed["termination_confirmed"] != true && !absent {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
-		if !undispatched_absent && observed["acknowledged"] != true {
+		if !absent && observed["acknowledged"] != true {
 			let receipt = super::extraction::verify(pending.operation, observed)?;
 			let proof =
 				super::extraction::proof(receipt["result_digest"].as_str().ok_or_else(|| {
@@ -123,7 +118,7 @@ pub async fn reclaim(
 	}
 
 	repository
-		.finish_reference_release(outside, id, &pending, undispatched_absent)
+		.finish_reference_release(outside, id, &pending)
 		.await
 }
 

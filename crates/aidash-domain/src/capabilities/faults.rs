@@ -125,7 +125,9 @@ impl RunnerAnswer {
 	/// The answer a stored operation error names, such as `PYTHON_UNAVAILABLE`.
 	fn of_code(code: &str) -> Option<Self> {
 		match code {
-			"REQUEST_REJECTED" | "INVALID_FILE_REQUEST" => Some(Self::InvalidRequest),
+			"REQUEST_REJECTED" | "INVALID_FILE_REQUEST" | "REQUEST_TOO_LARGE" => {
+				Some(Self::InvalidRequest)
+			}
 			code => Self::ALL
 				.into_iter()
 				.find(|answer| answer.code().as_str().eq_ignore_ascii_case(code)),

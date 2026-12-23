@@ -88,6 +88,17 @@ pub enum ExecutionPodErrorCode {
 	PythonResultInvalid,
 	/// A file helper hit an unexpected error that is not the caller's to fix.
 	RunnerInternalError,
+	/// The Runner has no record of this operation or session. The caller settles
+	/// the work it lost, so this must never stand for a missing route (#2197).
+	OperationNotFound,
+	/// The same ID exists with other content or in another state.
+	OperationConflict,
+	/// Bytes sent again differ from the ones already stored.
+	InputChanged,
+	RequestTooLarge,
+	/// The Runner does not serve this route, as when its version differs from
+	/// the server's. It says nothing about any operation.
+	RouteNotFound,
 	Unknown(String),
 }
 impl From<&str> for ExecutionPodErrorCode {
@@ -170,6 +181,11 @@ impl From<&str> for ExecutionPodErrorCode {
 			"session_interrupted" => Self::SessionInterrupted,
 			"python_result_invalid" => Self::PythonResultInvalid,
 			"runner_internal_error" => Self::RunnerInternalError,
+			"operation_not_found" => Self::OperationNotFound,
+			"operation_conflict" => Self::OperationConflict,
+			"input_changed" => Self::InputChanged,
+			"request_too_large" => Self::RequestTooLarge,
+			"route_not_found" => Self::RouteNotFound,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -253,6 +269,11 @@ impl ExecutionPodErrorCode {
 			Self::SessionInterrupted => "session_interrupted",
 			Self::PythonResultInvalid => "python_result_invalid",
 			Self::RunnerInternalError => "runner_internal_error",
+			Self::OperationNotFound => "operation_not_found",
+			Self::OperationConflict => "operation_conflict",
+			Self::InputChanged => "input_changed",
+			Self::RequestTooLarge => "request_too_large",
+			Self::RouteNotFound => "route_not_found",
 			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		}

@@ -1,12 +1,13 @@
 use aidash_runner::kube_transport::*;
 use anyhow::Result;
+use axum::body::Bytes;
 use k8s_openapi::{
 	DeepMerge,
 	api::{
 		core::v1::{PersistentVolume, PersistentVolumeClaim, Pod},
 		networking::v1::NetworkPolicy,
 	},
-	apimachinery::pkg::apis::meta::v1::Status,
+	apimachinery::pkg::apis::meta::v1::{ObjectMeta, Status},
 };
 use kube::ResourceExt;
 use serde_json::{Value, json};
@@ -14,20 +15,44 @@ use std::{
 	collections::{HashMap, HashSet},
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
+use tokio::sync::{Notify, mpsc};
 
-/// The first signal reports that a call arrived; the second lets it continue.
-pub type Barrier = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
-async fn hold(barrier: &Barrier) {
-	let gate = barrier.lock().unwrap().take();
-	if let Some((arrived, release)) = gate {
-		arrived.notify_one();
-		release.notified().await;
+/// Holds one exec until the test releases it.
+#[derive(Default)]
+pub struct Hold {
+	entered: Notify,
+	released: Notify,
+}
+impl Hold {
+	async fn pass(&self) {
+		self.entered.notify_one();
+		self.released.notified().await;
+	}
+	/// Wait until the exec is held. Kubernetes lists its Pod before that.
+	pub async fn entered(&self) {
+		tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+			.await
+			.expect("the exec never started");
+	}
+	/// Release the exec, also one that is not held yet.
+	pub fn release(&self) {
+		self.released.notify_one();
 	}
 }
+
+/// Holds the next call that passes here, and no later one.
+pub type Gate = Arc<Mutex<Option<Arc<Hold>>>>;
+async fn pass(gate: &Gate) {
+	let hold = gate.lock().unwrap().take();
+	if let Some(hold) = hold {
+		hold.pass().await;
+	}
+}
+
 type Proofs = Arc<Mutex<HashMap<String, (String, String, bool)>>>;
 #[derive(Clone, Default)]
 pub struct Cluster {
@@ -37,13 +62,26 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
-	/// The helper cannot read the result of this command.
-	pub fail_result_for: Arc<Mutex<Option<String>>>,
+	/// The command that ends by itself, leaving processes, just before its stop.
+	pub leaves_processes: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
-	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-	pub image_status_barrier: Barrier,
-	pub delayed_claim_deletes: Arc<Mutex<HashMap<String, usize>>>,
+	/// The node guard is not listed and does not answer.
+	pub lose_guard: Arc<AtomicBool>,
+	/// The Kubernetes read that fails: `pods`, `claims`, `nodes`, `capacities` or `class`.
+	pub fail_read: Arc<Mutex<Option<&'static str>>>,
+	/// The API status a claim patch answers instead of applying it.
+	pub refuse_claim_patch: Arc<Mutex<Option<u16>>>,
+	/// Deleted claims stay, as they do while a volume is still unmounted.
+	pub keep_deleted_claims: Arc<AtomicBool>,
+	pub retain_volumes: Arc<AtomicBool>,
+	/// What the helper reads from a Task Layer. A default is one empty file.
+	pub layer: Arc<Mutex<Option<Vec<u8>>>>,
+	/// The copy stops after its first chunk until this is notified.
+	pub hold_copy: Arc<Mutex<Option<Arc<Notify>>>>,
+	/// The connection to the helper breaks after this many bytes.
+	pub break_copy: Arc<Mutex<Option<usize>>>,
+	pub hold_document: Arc<Mutex<Option<Arc<Hold>>>>,
+	pub hold_journal: Arc<Mutex<Option<Arc<Hold>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -51,8 +89,17 @@ pub struct Cluster {
 	/// How long each command run by `exec` may take, in the order they ran.
 	pub deadlines: Arc<Mutex<Vec<Duration>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
+	port_busy: Arc<AtomicBool>,
+	task_pods: Arc<AtomicUsize>,
+	/// The helper cannot read the result of this command.
+	pub fail_result_for: Arc<Mutex<Option<String>>>,
 	/// The helper answers `ready` with a failure.
 	pub not_ready: Arc<AtomicBool>,
+	/// An ensure that checks the image of its running Pod.
+	pub image_status: Gate,
+	pub pod_deletion: Gate,
+	pub pod_creation: Gate,
+	pub claim_deletion: Gate,
 	/// The next Pod patch returns a Pod whose deletion has started.
 	pub delete_on_patch: Arc<AtomicBool>,
 	/// The next Pod deletion leaves a Pod of the same name with this UID.
@@ -60,27 +107,12 @@ pub struct Cluster {
 	/// Claim reads never answer once a claim deletion was accepted.
 	pub hang_after_claim_delete: Arc<AtomicBool>,
 	claim_reads_hang: Arc<AtomicBool>,
-	/// Hold the next claim deletion.
-	pub claim_delete_barrier: Barrier,
-	/// Hold a claim read once `claim_reads_before_barrier` more were answered.
-	pub claim_read_barrier: Barrier,
-	pub claim_reads_before_barrier: Arc<Mutex<usize>>,
-	pub fail_reader_delete: Arc<AtomicBool>,
-	pub retain_volumes: Arc<AtomicBool>,
-	/// Hold the next archive stream open: the first signal reports its start.
-	pub stream_barrier: Barrier,
-	/// The next archive stream is larger than any socket buffer and ends with
-	/// its deadline when the client does not read it.
-	pub endless_stream: Arc<AtomicBool>,
-	/// Hold the creation of the next Layer reader Pod.
-	pub reader_barrier: Barrier,
-	/// Hold the next Pod deletion.
-	pub pod_delete_barrier: Barrier,
 	/// The next Pod creation finds this volume replaced by another one.
 	pub replace_claim_on_create: Arc<Mutex<Option<String>>>,
+	/// This unbound claim gets its volume while the Runner lists Pods.
+	pub bind_on_list: Arc<Mutex<Option<String>>>,
 	/// New Pods wait in their `helpers` init container until the guard lets them go.
 	pub init_phase: Arc<AtomicBool>,
-	port_busy: Arc<AtomicBool>,
 	/// Keep cloned claims unbound even after a Pod uses them.
 	pub hold_clones: Arc<AtomicBool>,
 	/// Claims some Pod mounted, now or before.
@@ -95,8 +127,11 @@ pub struct Cluster {
 	pub created: Arc<Mutex<Vec<Value>>>,
 }
 impl Cluster {
-	pub fn has_pod(&self, name: &str) -> bool {
-		self.pods.lock().unwrap().contains_key(name)
+	/// Hold the next call at `gate`.
+	pub fn arm(gate: &Gate) -> Arc<Hold> {
+		let hold = Arc::new(Hold::default());
+		*gate.lock().unwrap() = Some(hold.clone());
+		hold
 	}
 	pub fn claim_names(&self) -> Vec<String> {
 		self.claims.lock().unwrap().keys().cloned().collect()
@@ -117,37 +152,6 @@ impl Cluster {
 					.values()
 					.any(|p| mounts(p).contains(&name)))
 	}
-	/// End a command as its supervisor does: the result is saved, and nothing is
-	/// left to stop.
-	pub fn end_command(&self, id: &str) {
-		self.proofs.lock().unwrap().get_mut(id).unwrap().2 = true;
-	}
-	pub fn pending(&self, name: &str) {
-		let mut claims = self.claims.lock().unwrap();
-		let claim = claims.get_mut(name).unwrap();
-		claim.status.get_or_insert_default().phase = Some("Pending".into());
-		claim.spec.get_or_insert_default().volume_name = None;
-	}
-	pub fn bind_claims(&self) {
-		for claim in self.claims.lock().unwrap().values_mut() {
-			claim.status.get_or_insert_default().phase = Some("Bound".into());
-			claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
-		}
-	}
-	pub fn evict(&self, name: &str) {
-		self.bind_claims();
-		self.pods.lock().unwrap().remove(name).unwrap();
-	}
-	pub fn claim_uid(&self, name: &str) -> String {
-		self.claims.lock().unwrap()[name]
-			.metadata
-			.uid
-			.clone()
-			.unwrap()
-	}
-	pub fn has_claim(&self, name: &str) -> bool {
-		self.claims.lock().unwrap().contains_key(name)
-	}
 	/// Replace a volume by an empty one with the same name and labels.
 	pub fn recreate_claim(&self, name: &str) -> String {
 		let uid = uuid::Uuid::new_v4().to_string();
@@ -157,23 +161,64 @@ impl Cluster {
 		claim.spec.get_or_insert_default().volume_name = Some(uid.clone());
 		uid
 	}
-	pub fn label_claim(&self, name: &str, key: &str, value: &str) {
-		self.claims
-			.lock()
-			.unwrap()
-			.get_mut(name)
-			.unwrap()
-			.metadata
-			.labels
-			.get_or_insert_default()
-			.insert(key.into(), value.into());
-	}
 	pub fn mark_deleting(&self, name: &str) {
 		let mut pods = self.pods.lock().unwrap();
-		let pod = pods.get_mut(name).unwrap();
-		pod.metadata.deletion_timestamp =
-			Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+		pods.get_mut(name).unwrap().metadata.deletion_timestamp = deleting();
 	}
+	pub fn put_claim(&self, claim: PersistentVolumeClaim) {
+		self.claims.lock().unwrap().insert(claim.name_any(), claim);
+	}
+	pub fn lose_claim(&self, name: &str) {
+		self.claims.lock().unwrap().remove(name).unwrap();
+	}
+	/// A Pod mounted the claim, so it has a volume now.
+	pub fn bind(&self, name: &str) {
+		let mut claims = self.claims.lock().unwrap();
+		let claim = claims.get_mut(name).unwrap();
+		claim.status.get_or_insert_default().phase = Some("Bound".into());
+		claim.spec.get_or_insert_default().volume_name = claim.metadata.uid.clone();
+	}
+	/// No Pod has mounted the claim yet.
+	pub fn unbind(&self, name: &str) {
+		let mut claims = self.claims.lock().unwrap();
+		let claim = claims.get_mut(name).unwrap();
+		claim.status.get_or_insert_default().phase = Some("Pending".into());
+		claim.spec.get_or_insert_default().volume_name = None;
+	}
+	pub fn evict(&self, name: &str) {
+		self.pods.lock().unwrap().remove(name).unwrap();
+	}
+	/// The process of an operation ended, and nobody has asked for it yet.
+	pub fn finish(&self, operation: &str) {
+		self.proofs.lock().unwrap().get_mut(operation).unwrap().2 = true;
+	}
+	/// The Pod's sandbox ended and Kubernetes still lists it.
+	pub fn crash(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		pods.get_mut(name).unwrap().status.as_mut().unwrap().phase = Some("Failed".into());
+	}
+	/// The Pod's sandbox runs, but its helper has not answered yet.
+	pub fn starting(&self, name: &str) {
+		let mut pods = self.pods.lock().unwrap();
+		let status = pods.get_mut(name).unwrap().status.as_mut().unwrap();
+		status.conditions.as_mut().unwrap()[0].status = "False".into();
+	}
+	pub fn pod(&self, name: &str) -> Option<Pod> {
+		self.pods.lock().unwrap().get(name).cloned()
+	}
+	pub fn claim(&self, name: &str) -> Option<PersistentVolumeClaim> {
+		self.claims.lock().unwrap().get(name).cloned()
+	}
+	fn readable(&self, kind: &str) -> Result<()> {
+		anyhow::ensure!(
+			*self.fail_read.lock().unwrap() != Some(kind),
+			"simulated {kind} API failure"
+		);
+		Ok(())
+	}
+}
+fn deleting() -> Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time> {
+	Some(serde_json::from_value(json!("2026-12-22T00:00:00Z")).unwrap())
 }
 fn mounts(pod: &Pod) -> Vec<String> {
 	pod.spec
@@ -181,6 +226,57 @@ fn mounts(pod: &Pod) -> Vec<String> {
 		.flat_map(|s| s.volumes.iter().flatten())
 		.filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.clone()))
 		.collect()
+}
+/// Whether labels satisfy every term: `key` asks for the label, `key=value`
+/// for its value. An empty selector takes every object.
+fn selected(meta: &ObjectMeta, selector: &str) -> bool {
+	let label = |key: &str| meta.labels.as_ref().and_then(|labels| labels.get(key));
+	selector.is_empty()
+		|| selector.split(',').all(|term| match term.split_once('=') {
+			Some((key, value)) => label(key).is_some_and(|held| held == value),
+			None => label(term).is_some(),
+		})
+}
+/// Check the fence of a command as the guest does, and take it off.
+fn unfence(command: &mut Vec<String>) -> bool {
+	if command.get(1).is_none_or(|s| s != "fenced-exec") {
+		return false;
+	}
+	let binding: Value = serde_json::from_str(&command[2]).unwrap();
+	assert!(binding["pod_generation"].as_u64().unwrap() > 0);
+	assert!(
+		command[3].parse::<u64>().unwrap()
+			> std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_secs()
+	);
+	command.drain(..4);
+	true
+}
+/// A patch that names an object version applies to that version only.
+fn precondition(meta: &ObjectMeta, patch: &Value) -> Result<()> {
+	let named = &patch["metadata"];
+	for (key, held) in [
+		("uid", &meta.uid),
+		("resourceVersion", &meta.resource_version),
+	] {
+		if !named[key].is_null() && json!(held) != named[key] {
+			return Err(api_error(409));
+		}
+	}
+	Ok(())
+}
+fn revise(meta: &mut ObjectMeta) {
+	let version = meta.resource_version.as_deref().unwrap_or("0");
+	meta.resource_version = Some((version.parse::<u64>().unwrap() + 1).to_string());
+}
+fn api_error(code: u16) -> anyhow::Error {
+	kube::Error::Api(Box::new(kube::core::Status {
+		code,
+		..Default::default()
+	}))
+	.into()
 }
 fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
@@ -204,13 +300,25 @@ impl KubeTransport for Cluster {
 		Some(Arc::new(self.clone()))
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
-		let mut p = ready(pod.clone());
-		if p.name_any().starts_with("layer-read-") {
-			hold(&self.reader_barrier).await;
-		}
+		pass(&self.pod_creation).await;
 		let replaced = self.replace_claim_on_create.lock().unwrap().take();
 		if let Some(claim) = replaced {
 			self.recreate_claim(&claim);
+		}
+		self.created.lock().unwrap().push(json!(pod));
+		self.mounted.lock().unwrap().extend(mounts(pod));
+		// The storage class waits for the first Pod before it binds a claim.
+		for name in mounts(pod) {
+			let waiting = self.claim(&name).is_some_and(|claim| {
+				claim.status.and_then(|s| s.phase).as_deref() == Some("Pending")
+			});
+			if waiting {
+				self.bind(&name);
+			}
+		}
+		let mut p = ready(pod.clone());
+		if p.name_any().starts_with("acp-snap-") {
+			p.status.as_mut().unwrap().phase = Some("Succeeded".into());
 		}
 		if p.name_any().starts_with("aidash-image-probe-") {
 			let phase = if self.fail_image_probe.load(Ordering::SeqCst) {
@@ -222,35 +330,28 @@ impl KubeTransport for Cluster {
 				st.phase = Some(phase.into());
 			}
 		}
-		if p.name_any().starts_with("acp-snap-")
-			&& let Some(st) = p.status.as_mut()
+		let mut pods = self.pods.lock().unwrap();
+		anyhow::ensure!(!pods.contains_key(&p.name_any()));
+		// Kubernetes never gives a second Task Pod the UID of the first.
+		if p.labels().contains_key("aidash.run/checkpoint")
+			|| p.labels().contains_key("aidash.run/task-layer")
+				&& self.task_pods.fetch_add(1, Ordering::SeqCst) > 0
 		{
-			st.phase = Some("Succeeded".into());
+			p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
 		}
-		self.created
-			.lock()
-			.unwrap()
-			.push(serde_json::to_value(pod)?);
-		self.mounted.lock().unwrap().extend(mounts(pod));
 		if self.init_phase.load(Ordering::SeqCst)
 			&& p.spec.as_ref().is_some_and(|s| s.init_containers.is_some())
 		{
 			p = initializing(p);
 		}
-		let mut pods = self.pods.lock().unwrap();
-		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		pods.insert(p.name_any(), p.clone());
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
-		let mut pod = self.pods.lock().unwrap().get(name).cloned();
+		let mut pod = self.pod(name);
 		if let Some(p) = pod.as_mut() {
-			let used = mounts(p);
-			let claims: Vec<_> = {
-				let claims = self.claims.lock().unwrap();
-				used.iter().filter_map(|c| claims.get(c)).cloned().collect()
-			};
-			if claims.iter().any(|c| self.unbound(c)) {
+			let used: Vec<_> = mounts(p).iter().filter_map(|c| self.claim(c)).collect();
+			if used.iter().any(|c| self.unbound(c)) {
 				p.status = Some(Default::default());
 			}
 		}
@@ -258,21 +359,23 @@ impl KubeTransport for Cluster {
 	}
 	async fn list(&self, labels: &str) -> Result<Vec<Pod>> {
 		if labels.contains("guard") {
+			if self.lose_guard.load(Ordering::SeqCst) {
+				return Ok(vec![]);
+			}
 			return Ok(vec![ready(serde_json::from_value(
 				json!({"metadata":{"name":"guard"}}),
 			)?)]);
+		}
+		self.readable("pods")?;
+		if let Some(claim) = self.bind_on_list.lock().unwrap().take() {
+			self.bind(&claim);
 		}
 		Ok(self
 			.pods
 			.lock()
 			.unwrap()
 			.values()
-			.filter(|p| {
-				labels.split(',').all(|term| match term.split_once('=') {
-					Some((k, v)) => p.labels().get(k).is_some_and(|val| val == v),
-					None => term.is_empty() || p.labels().contains_key(term),
-				})
-			})
+			.filter(|p| selected(&p.metadata, labels))
 			.cloned()
 			.collect())
 	}
@@ -280,10 +383,7 @@ impl KubeTransport for Cluster {
 		if name.starts_with("operation-") && self.fail_isolated_retire.load(Ordering::SeqCst) {
 			anyhow::bail!("simulated retirement failure");
 		}
-		if name.starts_with("layer-read-") && self.fail_reader_delete.load(Ordering::SeqCst) {
-			anyhow::bail!("simulated reader deletion failure");
-		}
-		hold(&self.pod_delete_barrier).await;
+		pass(&self.pod_deletion).await;
 		let mut pods = self.pods.lock().unwrap();
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
@@ -299,10 +399,11 @@ impl KubeTransport for Cluster {
 	async fn patch(&self, name: &str, patch: Value) -> Result<Pod> {
 		let mut pods = self.pods.lock().unwrap();
 		let pod = pods.get_mut(name).unwrap();
+		precondition(&pod.metadata, &patch)?;
 		pod.merge_from(serde_json::from_value(patch)?);
+		revise(&mut pod.metadata);
 		if self.delete_on_patch.swap(false, Ordering::SeqCst) {
-			pod.metadata.deletion_timestamp =
-				Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+			pod.metadata.deletion_timestamp = deleting();
 		}
 		Ok(pod.clone())
 	}
@@ -325,34 +426,18 @@ impl KubeTransport for Cluster {
 		} else {
 			"Delete"
 		};
-		Ok(Some(serde_json::from_value(
-			json!({"metadata":{"name":name},"spec":{"persistentVolumeReclaimPolicy":policy,"storageClassName":"csi","csi":{"driver":"pd.csi.storage.gke.io","volumeHandle":name},"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
-		)?))
+		let mut pv = json!({"metadata":{"name":name},"spec":{"persistentVolumeReclaimPolicy":policy,"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}});
+		if let Some(class) = storage_class(pvc) {
+			pv["spec"]["storageClassName"] = json!(class);
+			pv["spec"]["csi"] = json!({"driver":"pd.csi.storage.gke.io","volumeHandle":name});
+		}
+		Ok(Some(serde_json::from_value(pv)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
 		if self.claim_reads_hang.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
 		}
-		let early = {
-			let mut left = self.claim_reads_before_barrier.lock().unwrap();
-			let early = *left > 0;
-			*left = left.saturating_sub(1);
-			early
-		};
-		if !early {
-			hold(&self.claim_read_barrier).await;
-		}
-		let mut delayed = self.delayed_claim_deletes.lock().unwrap();
-		if let Some(remaining) = delayed.get_mut(name) {
-			if *remaining == 0 {
-				delayed.remove(name);
-				self.claims.lock().unwrap().remove(name);
-			} else if *remaining < usize::MAX {
-				*remaining -= 1;
-			}
-		}
-		drop(delayed);
-		let mut claim = self.claims.lock().unwrap().get(name).cloned();
+		let mut claim = self.claim(name);
 		if let Some(c) = claim.as_mut()
 			&& self.unbound(c)
 		{
@@ -360,11 +445,19 @@ impl KubeTransport for Cluster {
 		}
 		Ok(claim)
 	}
-	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
-		Ok(self.claims.lock().unwrap().values().cloned().collect())
+	async fn list_claims(&self, labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
+		self.readable("claims")?;
+		Ok(self
+			.claims
+			.lock()
+			.unwrap()
+			.values()
+			.filter(|p| selected(&p.metadata, labels))
+			.cloned()
+			.collect())
 	}
 	async fn create_claim(&self, p: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
-		self.created.lock().unwrap().push(serde_json::to_value(p)?);
+		self.created.lock().unwrap().push(json!(p));
 		let mut p = p.clone();
 		p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
 		p.metadata.resource_version = Some("1".into());
@@ -386,6 +479,21 @@ impl KubeTransport for Cluster {
 		let claim = claims
 			.get_mut(name)
 			.ok_or_else(|| anyhow::anyhow!("missing claim"))?;
+		if let Some(code) = *self.refuse_claim_patch.lock().unwrap() {
+			return Err(api_error(code));
+		}
+		precondition(&claim.metadata, &patch)?;
+		let meta = &mut claim.metadata;
+		for (named, held) in [
+			("labels", &mut meta.labels),
+			("annotations", &mut meta.annotations),
+		] {
+			for (key, value) in patch["metadata"][named].as_object().into_iter().flatten() {
+				let value = value.as_str().unwrap().to_owned();
+				held.get_or_insert_default().insert(key.clone(), value);
+			}
+		}
+		revise(&mut claim.metadata);
 		if let Some(storage) = patch["spec"]["resources"]["requests"]["storage"].as_str() {
 			let qty = k8s_openapi::apimachinery::pkg::api::resource::Quantity(storage.into());
 			claim
@@ -396,16 +504,20 @@ impl KubeTransport for Cluster {
 				.requests
 				.get_or_insert_default()
 				.insert("storage".into(), qty.clone());
-			claim
-				.status
-				.get_or_insert_default()
-				.capacity
-				.get_or_insert_default()
-				.insert("storage".into(), qty);
+			// Only the driver of a storage class grows the volume itself.
+			if storage_class(claim).is_some() {
+				claim
+					.status
+					.get_or_insert_default()
+					.capacity
+					.get_or_insert_default()
+					.insert("storage".into(), qty);
+			}
 		}
 		Ok(claim.clone())
 	}
 	async fn get_storage_class(&self, name: &str) -> Result<Option<Value>> {
+		self.readable("class")?;
 		if name == "csi" {
 			return Ok(Some(json!({
 				"metadata": {"name": "csi"},
@@ -417,18 +529,20 @@ impl KubeTransport for Cluster {
 		Ok(None)
 	}
 	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
+		self.readable("capacities")?;
 		Ok(vec![json!({
 			"storageClassName": "csi",
 			"capacity": "10Gi",
 		})])
 	}
 	async fn list_nodes(&self) -> Result<Vec<Value>> {
+		self.readable("nodes")?;
 		Ok(vec![
 			json!({"metadata": {"name": "test", "labels": {"kubernetes.io/hostname": "test"}}}),
 		])
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
-		hold(&self.claim_delete_barrier).await;
+		pass(&self.claim_deletion).await;
 		if self.hang_after_claim_delete.load(Ordering::SeqCst) {
 			self.claim_reads_hang.store(true, Ordering::SeqCst);
 			return Ok(());
@@ -436,14 +550,8 @@ impl KubeTransport for Cluster {
 		let mut claims = self.claims.lock().unwrap();
 		if let Some(p) = claims.get_mut(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
-			if self
-				.delayed_claim_deletes
-				.lock()
-				.unwrap()
-				.contains_key(name)
-			{
-				p.metadata.deletion_timestamp =
-					Some(serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap());
+			if self.keep_deleted_claims.load(Ordering::SeqCst) {
+				p.metadata.deletion_timestamp = deleting();
 				return Ok(());
 			}
 		}
@@ -456,24 +564,13 @@ impl KubeTransport for Cluster {
 	async fn exec(&self, mut r: Exec) -> Execution {
 		self.commands.lock().unwrap().push(r.command.clone());
 		self.deadlines.lock().unwrap().push(r.deadline);
-		if r.command.get(1).is_some_and(|s| s == "fenced-exec") {
-			let binding: Value = serde_json::from_str(&r.command[2]).unwrap();
-			assert!(binding["pod_generation"].as_u64().unwrap() > 0);
-			assert!(
-				r.command[3].parse::<u64>().unwrap()
-					> std::time::SystemTime::now()
-						.duration_since(std::time::UNIX_EPOCH)
-						.unwrap()
-						.as_secs()
-			);
-			r.command.drain(..4);
-		}
+		unfence(&mut r.command);
 		let cmd = r.command.join(" ");
 		let mut payload = serde_json::from_slice::<Value>(&r.input).unwrap_or(Value::Null);
-		let result = if self
-			.incompatible_peer
-			.is_some_and(|peer| cmd.ends_with("--capabilities") && cmd.contains(peer))
-		{
+		let result = if self.incompatible_peer.is_some_and(|peer| {
+			cmd.contains(peer)
+				&& (cmd.ends_with("--capabilities") || cmd.ends_with("-helper manifest"))
+		}) {
 			json!({"protocol_version":"99.0.0","capabilities":[]})
 		} else if cmd == "/usr/local/bin/aidash-acp --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","job_files","acp_process"]})
@@ -486,13 +583,18 @@ impl KubeTransport for Cluster {
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["browser","render","overlay"]})
 		} else if cmd.contains("node-guard") {
+			if self.lose_guard.load(Ordering::SeqCst) {
+				let mut lost = output(vec![]);
+				lost.outcome = Outcome::Unknown("node guard lost".into());
+				return lost;
+			}
 			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
 				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
 				Some("v2_ready") => {
 					let mut pods = self.pods.lock().unwrap();
 					if let Some(pod) = pods.get_mut(payload["pod_name"].as_str().unwrap()) {
-						*pod = ready(pod.clone());
+						pod.status = ready(pod.clone()).status;
 					}
 					json!({"ready":true})
 				}
@@ -539,13 +641,13 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {
 			json!({"state":"unsupported"})
 		} else if cmd.contains("extract.py") {
-			let gate = self.block_doc_exec.lock().unwrap().clone();
-			if let Some(notify) = gate {
-				notify.notified().await;
+			let hold = self.hold_document.lock().unwrap().clone();
+			if let Some(hold) = hold {
+				hold.pass().await;
 			}
 			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
-			hold(&self.image_status_barrier).await;
+			pass(&self.image_status).await;
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
 			let op = cmd
@@ -559,13 +661,14 @@ impl KubeTransport for Cluster {
 				"write" => json!({"size":2}),
 				"read" => json!({"data":"AP8=","size":2,"next_offset":2,"eof":true}),
 				"patch" => json!({"changed":["a"]}),
-				"clear_thread" => json!({"cleared":true}),
 				"manifest" => {
 					json!({"files":[{"path":"a","size":7,"sha256":"d29210777777dac0b3d12f6a656a073c9ba717cf6932dbc01b0cc6dc1e7779b8"},{"path":"bin","size":2,"sha256":"06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8"}],"skipped_symlinks":[],"truncated":false})
 				}
 				"search" => {
 					json!({"matches":[{"path":"a","line":1,"text":"needle"}],"truncated":false})
 				}
+				"usage" => json!({"bytes":2048}),
+				"clear_thread" => json!({"cleared":true}),
 				_ => panic!("unexpected file operation {op}"),
 			};
 			json!({"result":result})
@@ -576,51 +679,53 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
 		} else if r.command.get(1).is_some_and(|v| v == "manifest") {
-			json!({"protocol_version":"1.0.0","capabilities":["supervise","result","stop"]})
+			json!({"protocol_version":"2.1.0","capabilities":["bootstrap","checkpoint","files","guest-exec","mcp_session","network-canary","prepare","probe","stop","supervise"]})
 		} else if cmd.contains("prune-layer") {
 			json!(true)
+		} else if cmd.contains("usage-layer") {
+			json!({"bytes":4096})
 		} else if cmd.contains("foldscope") {
 			json!({"threads":[],"duties":[],"root":[]})
-		} else if cmd.contains(" checkpoint") {
-			return output(archive());
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
 		} else if r.command.get(1).is_some_and(|s| s == "stop") {
 			let id = &r.command[2];
 			// A command that cannot be stopped keeps its supervisor.
-			let stuck = self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str());
-			if let Some(proof) = self.proofs.lock().unwrap().get_mut(id)
+			let stuck = self.fail_stop_for.lock().unwrap().as_ref() == Some(id);
+			let mut proofs = self.proofs.lock().unwrap();
+			if let Some(proof) = proofs.get_mut(id)
 				&& std::mem::replace(&mut proof.2, true)
 				&& !stuck
 			{
 				return failed();
 			}
+			if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+				let (run, key, _) = proofs[id].clone();
+				proofs.insert(format!("{id}.left"), (run, key, false));
+			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
-			if self.fail_result_for.lock().unwrap().as_deref() == Some(id.as_str()) {
+			if self.fail_result_for.lock().unwrap().as_ref() == Some(id) {
 				return failed();
 			}
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
-				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
-					let mut result =
-						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
-					result["auth"] =
-						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
-					result
+				let mut result = if self.fail_stop_for.lock().unwrap().as_ref() == Some(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
+				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"completed","stdout":"","stderr":"","exit_code":0,"truncated":false,"left_running":format!("{id}.left")})
 				} else {
-					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false});
-					result["auth"] =
-						json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
-					result
-				}
+					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"stopped","stdout":"c2F2ZWQ=","stderr":"","exit_code":143,"truncated":false})
+				};
+				result["auth"] = json!(aidash_runner_proof::sign_receipt(&result, key.as_bytes()));
+				result
 			} else {
 				json!({"status":"running"})
 			}
 		} else if cmd.contains("lines=[json.loads") {
-			let gate = self.block_journal_exec.lock().unwrap().clone();
-			if let Some(notify) = gate {
-				notify.notified().await;
+			let hold = self.hold_journal.lock().unwrap().clone();
+			if let Some(hold) = hold {
+				hold.pass().await;
 			}
 			return output(b"1\n".to_vec());
 		} else {
@@ -628,26 +733,35 @@ impl KubeTransport for Cluster {
 		};
 		output(serde_json::to_vec(&result).unwrap())
 	}
-	async fn exec_stdout_stream(
-		&self,
-		r: Exec,
-		tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
-	) -> Outcome {
-		if self.endless_stream.swap(false, Ordering::SeqCst) {
-			self.commands.lock().unwrap().push(r.command);
-			for _ in 0..64 {
-				let chunk = axum::body::Bytes::from(vec![0u8; 1 << 20]);
-				match tokio::time::timeout(Duration::from_millis(500), tx.send(Ok(chunk))).await {
-					Ok(Ok(())) => {}
-					_ => return Outcome::Unknown("archive stream deadline".into()),
-				}
-			}
-			panic!("the client read an archive that this test leaves unread");
+	async fn exec_output(&self, mut r: Exec, stdout: mpsc::Sender<Bytes>) -> Execution {
+		self.commands.lock().unwrap().push(r.command.clone());
+		// Only a reader Pod checks its own binding.
+		assert!(unfence(&mut r.command) || r.container == "reader");
+		let pod = self.pod(&r.pod).expect("exec in a Pod that is not there");
+		let containers = pod.spec.unwrap().containers;
+		assert!(containers.iter().any(|c| c.name == r.container));
+		assert_eq!(r.command[1], "checkpoint");
+		let mut layer = self.layer.lock().unwrap().clone().unwrap_or_else(archive);
+		let broken = *self.break_copy.lock().unwrap();
+		if let Some(at) = broken {
+			layer.truncate(at);
 		}
-		hold(&self.stream_barrier).await;
-		let result = self.exec(r).await;
-		let _ = tx.send(Ok(result.stdout.data.into())).await;
-		result.outcome
+		let hold = self.hold_copy.lock().unwrap().clone();
+		for (at, chunk) in layer.chunks(64 << 10).enumerate() {
+			if at == 1
+				&& let Some(gate) = &hold
+			{
+				gate.notified().await;
+			}
+			if stdout.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+				break;
+			}
+		}
+		let mut done = output(vec![]);
+		if broken.is_some() || stdout.is_closed() {
+			done.outcome = Outcome::Unknown("connection lost".into());
+		}
+		done
 	}
 	async fn exec_interactive(
 		&self,
@@ -698,6 +812,9 @@ impl KubeTransport for Cluster {
 		output(stdout)
 	}
 }
+fn storage_class(claim: &PersistentVolumeClaim) -> Option<&str> {
+	claim.spec.as_ref()?.storage_class_name.as_deref()
+}
 fn failed() -> Execution {
 	Execution {
 		stdout: Output::default(),
@@ -721,17 +838,18 @@ fn output(data: Vec<u8>) -> Execution {
 		})),
 	}
 }
-// Same single empty regular file as test_contract_fixtures.py.
-pub fn archive() -> Vec<u8> {
+fn archive() -> Vec<u8> {
+	archive_of(&[])
+}
+/// A tar archive of one regular file.
+pub fn archive_of(content: &[u8]) -> Vec<u8> {
 	let mut archive = tar::Builder::new(Vec::new());
 	let mut header = tar::Header::new_ustar();
-	header.set_size(0);
+	header.set_size(content.len() as u64);
 	header.set_mode(0o644);
 	header.set_uid(0);
 	header.set_gid(0);
 	header.set_mtime(0);
-	archive
-		.append_data(&mut header, "a", std::io::empty())
-		.unwrap();
+	archive.append_data(&mut header, "a", content).unwrap();
 	archive.into_inner().unwrap()
 }

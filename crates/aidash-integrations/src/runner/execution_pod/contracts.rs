@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, extract::OriginalUri, routing::post};
 use std::num::NonZeroU64;
 use std::{
+	collections::VecDeque,
 	path::PathBuf,
 	sync::{Arc, Mutex},
 };
@@ -32,12 +33,17 @@ async fn server_requests() {
 	let captured = Arc::new(Mutex::new(Vec::new()));
 	let sink = captured.clone();
 	let responses = Arc::new(load("runner-responses.json"));
+	// Scenario IDs of the requests the next client calls send, in order.
+	let expected = Arc::new(Mutex::new(VecDeque::new()));
+	let expect = |scenarios: &[&'static str]| expected.lock().unwrap().extend(scenarios);
+	let scenarios = expected.clone();
 	let app = Router::new().route(
 		"/{*path}",
 		post(
 			move |OriginalUri(uri): OriginalUri, Json(mut body): Json<Value>| {
 				let sink = sink.clone();
 				let responses = responses.clone();
+				let scenarios = scenarios.clone();
 				async move {
 					let path = uri.path();
 					if path.starts_with("/v3/tasks/") {
@@ -45,15 +51,16 @@ async fn server_requests() {
 						assert!((0..=31).contains(&(deadline - chrono::Utc::now().timestamp())));
 						body["lease_expires_at"] = json!(1800000030);
 					}
-					let mut request = json!({"path":path,"body":body});
+					let scenario: &str = scenarios
+						.lock()
+						.unwrap()
+						.pop_front()
+						.unwrap_or_else(|| panic!("no scenario names the request to {path}"));
+					let mut request = json!({"scenario":scenario,"path":path,"body":body});
 					request.sort_all_objects();
 					sink.lock().unwrap().push(request);
-					let reply = responses
-						.as_array()
-						.unwrap()
-						.iter()
-						.find(|r| r["path"] == path)
-						.unwrap_or_else(|| panic!("no Runner response fixture for {path}"));
+					let reply = case(&responses, scenario);
+					assert_eq!(reply["path"], path, "{scenario}");
 					reply_with(reply)
 				}
 			},
@@ -92,18 +99,22 @@ async fn server_requests() {
 	.unwrap();
 	settings.use_task_placement(&binding);
 	// The empty Space Base exercises real staging without uploading blobs.
+	expect(&["pod_ensure"]);
 	client.ensure(outside, &settings).await.unwrap();
 	let mut cmd: CommandRequest = serde_json::from_value(
 		json!({"scratch_space_id":s,"run_id":r,"operation_id":op,"code":"echo ok","timeout_seconds":5}),
 	)
 	.unwrap();
+	expect(&["command_submit", "command_result"]);
 	client.execute(outside, &cmd).await.unwrap();
 	client.result(outside, &op).await.unwrap();
 	cmd.proxy_credential = Some(EgressCredential("fixture".into()));
+	expect(&["command_submit_rotated_credential"]);
 	client.execute(outside, &cmd).await.unwrap();
 	macro_rules! send {
 		($method:ident, $body:expr) => {{
 			let request = serde_json::from_value($body).unwrap();
+			expect(&[stringify!($method)]);
 			client.$method(outside, &request).await.unwrap()
 		}};
 	}
@@ -134,7 +145,7 @@ async fn server_requests() {
 			"run_id":r,
 			"claim_id":id(7),
 			"apply":true,
-			"claim_uid":"volume-1",
+			"claim_uid":id(21),
 			"patch":"*** Begin Patch\n*** Add File: a\n+needle\n*** End Patch"
 		})
 	);
@@ -170,6 +181,7 @@ async fn server_requests() {
 			"proxy_credential":"fixture"
 		})
 	);
+	expect(&["preview_stop"]);
 	client.preview_stop(outside, &id(8).to_string()).await.unwrap();
 	send!(
 		python_start,
@@ -181,7 +193,9 @@ async fn server_requests() {
 	);
 	cmd.operation_id = id(9).to_string();
 	cmd.code = "print(1)".into();
+	expect(&["python_cell"]);
 	client.python_cell(outside, &cmd).await.unwrap();
+	expect(&["python_stop"]);
 	client.python_stop(outside, &s, &r).await.unwrap();
 	send!(
 		mcp_start,
@@ -204,6 +218,7 @@ async fn server_requests() {
 			"timeout_seconds":3
 		})
 	);
+	expect(&["mcp_stop"]);
 	client.mcp_stop(outside, &id(10).to_string()).await.unwrap();
 	send!(
 		browser_start,
@@ -222,13 +237,17 @@ async fn server_requests() {
 			"arguments":{}
 		})
 	);
+	expect(&["browser_state"]);
 	client.browser_state(outside, &r).await.unwrap();
+	expect(&["browser_stop"]);
 	client.browser_stop(outside, &r).await.unwrap();
 	// The server outbox's Task Layer lifecycle commands (#1731).
 	let one = NonZeroU64::MIN;
 	let claim = id(21).to_string();
+	expect(&["layer_quiesce"]);
 	assert!(client.quiesce_layer(outside, &binding).await.unwrap());
 	let mut archive = Vec::new();
+	expect(&["layer_checkpoint_final", "layer_checkpoint_stint"]);
 	for body in [
 		layer_snapshot(
 			&CheckpointKey::Final(one),
@@ -244,7 +263,13 @@ async fn server_requests() {
 		tokio::io::copy(&mut reader, &mut archive).await.unwrap();
 		assert_eq!(archive.len(), 10240, "an empty tar archive");
 	}
+	expect(&[
+		"layer_prune_chunk",
+		"layer_prune_chunk_complete",
+		"layer_prune",
+	]);
 	client.prune_layer(outside, &binding, &json!({})).await.unwrap();
+	expect(&["pod_stop", "pod_delete"]);
 	for path in ["/v2/pods/stop", "/v2/pods/delete"] {
 		let reply = client
 			.lifecycle_call(outside, path, &pod_lifecycle(id(1), one), &binding)
@@ -252,6 +277,7 @@ async fn server_requests() {
 			.unwrap();
 		assert_eq!(reply["gone"], true);
 	}
+	expect(&["layer_release"]);
 	client
 		.lifecycle_call(outside,
 			"/v2/layer/release",
@@ -275,6 +301,7 @@ async fn server_requests() {
 		endpoint: secure.endpoint.clone(),
 		tls: secure.tls(),
 	};
+	expect(&["pod_ensure_next_generation"]);
 	restarted
 		.ensure_at_placement(outside,
 			&ensure_pod(
@@ -291,6 +318,7 @@ async fn server_requests() {
 		.unwrap();
 	// The pool the Runner derives from the fixture's bound volume.
 	let pool = "::cluster:8cd4c2cb6c6237fb";
+	expect(&["volume_expand"]);
 	client
 		.request(outside,
 			"POST",
@@ -299,6 +327,7 @@ async fn server_requests() {
 		)
 		.await
 		.unwrap();
+	expect(&["warm_pod_ensure", "warm_pod_retire"]);
 	for body in [
 		warm_pod(id(22), 1, id(1), &settings),
 		retire_warm_pod(id(22), 1, id(1)),
@@ -312,16 +341,16 @@ async fn server_requests() {
 	let listed = load("runner-responses.json");
 	let receipt: aidash_application::ports::capabilities::pod_usage::AllocationReceipt =
 		serde_json::from_value(
-			listed
-				.as_array()
-				.unwrap()
-				.iter()
-				.find(|r| r["path"] == "/v1/allocations/receipts")
-				.map(|r| serde_json::from_str::<Value>(r["wire"].as_str().unwrap()).unwrap())
-				.unwrap()["receipts"][0]
+			serde_json::from_str::<Value>(
+				case(&listed, "allocation_receipts")["wire"]
+					.as_str()
+					.unwrap(),
+			)
+			.unwrap()["receipts"][0]
 				.clone(),
 		)
 		.unwrap();
+	expect(&["allocation_ack"]);
 	let ack = client
 		.request(outside,
 			"POST",
@@ -331,6 +360,7 @@ async fn server_requests() {
 		.await
 		.unwrap();
 	assert!(allocation_acknowledged(&receipt, &ack));
+	expect(&["legacy_space_purge"]);
 	client
 		.request(outside,
 			"POST",
@@ -347,6 +377,7 @@ async fn server_requests() {
 			"request": {"operation": "prompt", "text": "Read README"}
 		}
 	});
+	expect(&["external_agent_job"]);
 	client
 		.request(outside,
 			"POST",
@@ -357,8 +388,10 @@ async fn server_requests() {
 		.unwrap();
 	use aidash_application::capabilities::journal_query::runner::{Cell, create, submit};
 	let instance = id(16).to_string();
+	expect(&["journal_session"]);
 	let session = create(outside, &client, id(2), &instance).await.unwrap();
 	assert_eq!(session, id(31));
+	expect(&["journal_query"]);
 	submit(
 		outside,
 		&client,
@@ -399,6 +432,7 @@ async fn server_requests() {
 		disk_bytes: 4096.try_into().unwrap(),
 		release_on_ack: false,
 	};
+	expect(&["document_job"]);
 	let reply = client
 		.request(outside, "POST", "/v2/document-jobs", Some(&json!(job)))
 		.await
@@ -410,6 +444,10 @@ async fn server_requests() {
 		id(33)
 	);
 	server.abort();
+	assert!(
+		expected.lock().unwrap().is_empty(),
+		"a scenario sent no request"
+	);
 	let path = fixtures().join("server-requests.json");
 	let bytes = serde_json::to_string_pretty(&*captured.lock().unwrap()).unwrap() + "\n";
 	if std::env::var("UPDATE_RUNNER_FIXTURES").as_deref() == Ok("1") {
@@ -421,6 +459,20 @@ async fn server_requests() {
 		"regenerate with UPDATE_RUNNER_FIXTURES=1 cargo test -p aidash-integrations --lib runner::execution_pod::contracts::server_requests"
 	);
 	})).await;
+}
+
+/// The one fixture case a scenario ID names.
+fn case<'a>(cases: &'a Value, scenario: &str) -> &'a Value {
+	let mut found = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|case| case["scenario"] == scenario);
+	let case = found
+		.next()
+		.unwrap_or_else(|| panic!("no fixture for {scenario}"));
+	assert!(found.next().is_none(), "{scenario} is not unique");
+	case
 }
 
 /// A JSON body, or the bytes of a streamed Task Layer archive.
@@ -547,7 +599,7 @@ fn runner_responses() {
 				}
 				.matches(&value, true)
 			),
-			"/v2/health" | "/v3/health" => {
+			"/v3/health" => {
 				assert_eq!(value["protocol"], "aidash-runner/3");
 				assert_eq!(value["verified"], true);
 			}

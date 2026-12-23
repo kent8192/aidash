@@ -1,22 +1,21 @@
 //! Durable private ACP jobs. A dispatching record is never dispatched twice.
 use crate::{
-	Controller, Reply, bad, journal,
+	Controller, ExternalAgentControl, Reply, absent, bad, changed, conflict, journal,
 	kube_transport::{Exec, KubeTransport, Outcome},
+	refusal,
+	refusal::unwritten,
 	unavailable,
 };
 use aidash_runner_protocol::{
+	ExecutionPodErrorCode as Code,
 	canonical::canonical_json,
 	job::{
-		CHUNK_BYTES, File as Material, JobCapabilities, JobRequest, Manifest, ProfileMode,
-		SnapshotStrategy,
+		Acknowledged, AuthCallback, AuthChallenge, CHUNK_BYTES, Call, Chunk, Delivered,
+		File as Material, Gateway, InputData, JobCapabilities, JobHealth, JobRequest, JobResponse,
+		Manifest, PermissionAnswer, ProfileMode, Received, SnapshotStrategy,
 	},
 };
-use axum::{
-	Json,
-	body::Bytes,
-	http::{StatusCode, request::Parts},
-	response::{IntoResponse, Response},
-};
+use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
@@ -41,7 +40,7 @@ type ProfileQueue = tokio::sync::mpsc::UnboundedSender<(String, bool)>;
 #[derive(Default)]
 pub(crate) struct State {
 	profiles: Mutex<HashMap<String, ProfileQueue>>,
-	gateways: Mutex<HashMap<String, Value>>,
+	gateways: Mutex<HashMap<String, Gateway>>,
 	permission_senders: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
 }
 #[derive(Clone)]
@@ -54,24 +53,25 @@ struct Jobs {
 	disposable_profiles: bool,
 }
 const ACP: &str = "/usr/local/bin/aidash-acp";
-const SIGN_IN: &str = "/opt/aidash/account_sign_in.py";
-const FILES: &str = "/opt/aidash/external_agent_files.py";
 fn now() -> f64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default()
 		.as_secs_f64()
 }
-fn status(code: StatusCode) -> crate::Failure {
-	let mut e = bad();
-	e.0 = code;
-	e
-}
 fn missing() -> crate::Failure {
-	status(StatusCode::NOT_FOUND)
+	absent("unknown External Agent job")
 }
-fn conflict() -> crate::Failure {
-	status(StatusCode::CONFLICT)
+fn mismatch() -> crate::Failure {
+	conflict("The External Agent job does not match this request")
+}
+/// The job is not waiting for a sign-in, or its challenge is not written yet.
+fn no_challenge() -> crate::Failure {
+	refusal(
+		StatusCode::SERVICE_UNAVAILABLE,
+		Code::PodUnavailable,
+		"The External Agent sign-in is not ready",
+	)
 }
 fn io<T>(_: T) -> crate::Failure {
 	unavailable()
@@ -158,7 +158,8 @@ fn parse_final_reply(stdout: &[u8]) -> Option<Value> {
 	}
 	receipt
 }
-fn public(r: &Value) -> Response {
+/// What the server may know about a job.
+fn public(r: &Value) -> Reply<JobResponse> {
 	let mut v = json!({});
 	for k in [
 		"operation_id",
@@ -171,6 +172,7 @@ fn public(r: &Value) -> Response {
 		"exit_code",
 		"effective_profile_mode",
 		"credential_generation",
+		"unknown",
 	] {
 		if let Some(x) = r.get(k) {
 			v[k] = x.clone();
@@ -188,7 +190,7 @@ fn public(r: &Value) -> Response {
 			v["permissions"] = Value::Array(pending);
 		}
 	}
-	Json(v).into_response()
+	serde_json::from_value(v).map_err(io)
 }
 fn digest(v: &Value) -> String {
 	hex::encode(Sha256::digest(canonical_json(v, true)))
@@ -206,13 +208,13 @@ fn manifest(r: &Value, k: &str) -> Reply<Vec<Material>> {
 	}
 }
 fn verified(path: &Path, m: &Material) -> Reply<File> {
-	let mut f = File::open(path).map_err(|_| conflict())?;
+	let mut f = File::open(path).map_err(|_| mismatch())?;
 	let mut hash = Sha256::new();
 	if f.metadata().map_err(io)?.len() != m.size
 		|| std::io::copy(&mut f, &mut hash).map_err(io)? != m.size
 		|| hex::encode(hash.finalize()) != m.digest
 	{
-		return Err(conflict());
+		return Err(mismatch());
 	}
 	f.rewind().map_err(io)?;
 	Ok(f)
@@ -229,106 +231,69 @@ fn capabilities(snapshot_strategy: SnapshotStrategy) -> JobCapabilities {
 		gateway_ephemeral_profile: false,
 	}
 }
-fn check_keys(v: &Value, keys: &[&str]) -> Reply<()> {
-	if v.as_object()
-		.is_none_or(|o| o.keys().any(|k| !keys.contains(&k.as_str())))
+/// Check what the types of a job request leave open.
+fn validate(request: &JobRequest, config: &Value) -> Reply<()> {
+	let job = &request.job;
+	let prompt = matches!(job.request, Call::Prompt { .. });
+	let staged = request
+		.files
+		.as_ref()
+		.is_some_and(|files| !files.files().is_empty());
+	if !valid_digest(&request.profile_id)
+		|| !matches!(
+			job.harness.as_str(),
+			"claude_code" | "codex" | "antigravity"
+		) || !(1..=3600).contains(&job.timeout_seconds)
+		|| job
+			.permission_wait_seconds
+			.is_some_and(|wait| !prompt || !(1..=3600).contains(&wait))
+		|| (staged && !prompt)
+		// Signing in changes the master credentials.
+		|| (matches!(job.request, Call::Authenticate { .. })
+			&& request.profile_mode == Some(ProfileMode::EphemeralSnapshot))
 	{
+		return Err(bad());
+	}
+	if serde_json::to_vec(job).map_err(|_| bad())?.len() > 1 << 20 {
+		return Err(refusal(
+			StatusCode::PAYLOAD_TOO_LARGE,
+			Code::RequestTooLarge,
+			"The External Agent job exceeds 1 MiB",
+		));
+	}
+	let Some(gateway) = &job.gateway else {
+		return Ok(());
+	};
+	let url = gateway.base_url.as_str();
+	let uri = url.parse::<axum::http::Uri>().map_err(|_| bad())?;
+	let extra = config["extra_gateways"].as_array().into_iter().flatten();
+	let origins = config["gateway_origin"]
+		.as_str()
+		.into_iter()
+		.chain(extra.filter_map(|entry| entry["origin"].as_str()))
+		.collect::<Vec<_>>();
+	let known = |origin: &&str| url.starts_with(&format!("{}/", origin.trim_end_matches('/')));
+	if job.harness != "claude_code"
+		|| !matches!(
+			job.request,
+			Call::Prompt { .. } | Call::RecoverHistory { .. }
+		) || !matches!(uri.scheme_str(), Some("https" | "http"))
+		|| uri.host().is_none()
+		|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
+		|| uri.port_u16() == Some(0)
+		|| url.len() > 2048
+		|| url.contains('#')
+		|| (!origins.is_empty() && !origins.iter().any(known))
+		|| !(1..=8).contains(&gateway.headers.len())
+		|| gateway.headers.iter().any(|(name, value)| {
+			name.len() > 128
+				|| axum::http::HeaderName::from_bytes(name.as_bytes()).is_err()
+				|| value.len() > 4096
+				|| value.chars().any(char::is_control)
+		}) {
 		return Err(bad());
 	}
 	Ok(())
-}
-fn validate(v: &Value, c: &Value) -> Reply<JobRequest> {
-	let req: JobRequest = serde_json::from_value(v.clone()).map_err(|_| bad())?;
-	let j = &v["job"];
-	let call = &j["request"];
-	let op = call["operation"].as_str().ok_or_else(bad)?;
-	check_keys(
-		v,
-		&[
-			"operation_id",
-			"job",
-			"profile_id",
-			"files",
-			"profile_mode",
-			"credential_generation",
-		],
-	)?;
-	check_keys(
-		j,
-		&[
-			"request",
-			"harness",
-			"timeout_seconds",
-			"gateway",
-			"permission_wait_seconds",
-		],
-	)?;
-	check_keys(
-		call,
-		match op {
-			"prompt" => &["operation", "text", "session", "model"],
-			"recover_history" => &["operation", "session"],
-			_ => &["operation"],
-		},
-	)?;
-	if req.operation_id.to_string() != v["operation_id"]
-		|| !valid_digest(&req.profile_id)
-		|| !matches!(
-			req.job.harness.as_str(),
-			"claude_code" | "codex" | "antigravity"
-		) || !(1..=3600).contains(&req.job.timeout_seconds)
-		|| (j.get("permission_wait_seconds").is_some()
-			&& (op != "prompt" || !matches!(req.job.permission_wait_seconds, Some(1..=3600))))
-		|| (op != "prompt" && !manifest(v, "files")?.is_empty())
-		|| ["files", "profile_mode", "credential_generation"]
-			.iter()
-			.any(|k| v.get(k) == Some(&Value::Null))
-		// Signing in changes the master credentials.
-		|| (op == "authenticate" && req.profile_mode == Some(ProfileMode::EphemeralSnapshot))
-	{
-		return Err(bad());
-	}
-	if j.to_string().len() > 1 << 20 {
-		return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
-	}
-	if j.get("gateway").is_some() {
-		check_keys(&j["gateway"], &["base_url", "headers"])?;
-		let gw = req.job.gateway.as_ref().ok_or_else(bad)?;
-		let uri = gw.base_url.parse::<axum::http::Uri>().map_err(|_| bad())?;
-		let origins = c["gateway_origin"]
-			.as_str()
-			.into_iter()
-			.chain(
-				c["extra_gateways"]
-					.as_array()
-					.into_iter()
-					.flatten()
-					.filter_map(|v| v["origin"].as_str()),
-			)
-			.collect::<Vec<_>>();
-		if req.job.harness != "claude_code"
-			|| !matches!(op, "prompt" | "recover_history")
-			|| !matches!(uri.scheme_str(), Some("https" | "http"))
-			|| uri.host().is_none()
-			|| uri.authority().is_none_or(|a| a.as_str().contains('@'))
-			|| uri.port_u16() == Some(0)
-			|| gw.base_url.len() > 2048
-			|| gw.base_url.contains('#')
-			|| (!origins.is_empty()
-				&& !origins.iter().any(|o| {
-					gw.base_url
-						.starts_with(&format!("{}/", o.trim_end_matches('/')))
-				})) || !(1..=8).contains(&gw.headers.len())
-			|| gw.headers.iter().any(|(n, v)| {
-				n.len() > 128
-					|| axum::http::HeaderName::from_bytes(n.as_bytes()).is_err()
-					|| v.len() > 4096
-					|| v.chars().any(char::is_control)
-			}) {
-			return Err(bad());
-		}
-	}
-	Ok(req)
 }
 impl Controller {
 	fn jobs(&self) -> Jobs {
@@ -382,156 +347,98 @@ impl Controller {
 		}
 		Ok(())
 	}
-	pub(crate) async fn external(&self, p: &Parts, body: Bytes) -> Reply<Response> {
-		let jobs = self.jobs();
-		if !jobs.config["external_agent_jobs"].is_object() {
-			return Err(missing());
+	/// The jobs of a Runner that serves External Agents.
+	fn served_jobs(&self) -> Reply<Jobs> {
+		if !self.config["external_agent_jobs"].is_object() {
+			return Err(crate::missing_route());
 		}
-		let path = p.uri.path().split('/').skip(3).collect::<Vec<_>>();
-		let method = p.method.as_str();
-		if path.is_empty() {
-			if method == "GET" {
-				let settings = Settings::parse(&jobs.config["external_agent_jobs"])?;
-				return Ok(Json(json!({
-					"protocol": "aidash-external-agent-jobs/1",
-					"verified": self.admitted(),
-					"sign_in": true,
-					"capabilities": capabilities(settings.strategy()),
-				}))
-				.into_response());
-			}
-			if method != "POST" {
-				return Err(missing());
-			}
-			if body.is_empty() || body.len() > (2 << 20) + 1024 {
-				return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
-			}
-			return jobs
-				.accept(
-					serde_json::from_slice(&body).map_err(|_| bad())?,
-					self.admitted(),
-				)
-				.await;
+		Ok(self.jobs())
+	}
+}
+#[async_trait::async_trait]
+impl ExternalAgentControl for Controller {
+	async fn job_health(&self) -> Reply<JobHealth> {
+		let jobs = self.served_jobs()?;
+		let settings = Settings::parse(&jobs.config["external_agent_jobs"])?;
+		Ok(JobHealth {
+			protocol: "aidash-external-agent-jobs/1".into(),
+			verified: self.admitted(),
+			sign_in: true,
+			capabilities: Some(capabilities(settings.strategy())),
+		})
+	}
+	async fn submit_job(&self, request: JobRequest) -> Reply<JobResponse> {
+		// Another instance may already have run this job, and only its journal knows.
+		if let Some(expected) = request.instance
+			&& expected != self.index()?.instance
+		{
+			return Err(conflict(
+				"the External Agent job was sent to another Runner instance",
+			));
 		}
-		let id = uuid(path[0])?;
-		let guard = jobs.lock.lock().await;
-		let mut r = match jobs.read(id) {
-			Err(e)
-				if e.0 == StatusCode::NOT_FOUND && method == "POST" && path[1..] == ["cancel"] =>
-			{
-				let r = json!({"operation_id":id,"digest":null,"status":"cancelled","cancel":true,"finished_at":now()});
-				jobs.write(&r)?;
-				return Ok(public(&r));
-			}
-			other => other?,
-		};
-		match (method, &path[1..]) {
-			("GET", []) => {}
-			("POST", ["cancel"]) if !terminal(&r) => {
-				r["cancel"] = json!(true);
-				if matches!(r["status"].as_str(), Some("awaiting_files" | "accepted")) {
-					r["status"] = json!("cancelled");
-					r["finished_at"] = json!(now());
-					r.as_object_mut().unwrap().remove("job");
-					jobs.state.gateways.lock().await.remove(id);
-				}
-				jobs.write(&r)?;
-				if r["status"] == "dispatching" {
-					let copy = r.clone();
-					drop(guard);
-					tokio::spawn(async move {
-						let _ = jobs.retire(&copy).await;
-					});
-				}
-			}
-			("POST", ["cancel"]) => {}
-			("POST", ["ack"]) => {
-				if !terminal(&r) {
-					return Err(conflict());
-				}
-				for k in ["reply", "files", "artifacts"] {
-					r.as_object_mut().unwrap().remove(k);
-				}
-				jobs.write(&r)?;
-				for dir in ["inputs", "artifacts"] {
-					let path = jobs.root.join(format!("{id}.{dir}"));
-					if path.try_exists().map_err(io)? {
-						fs::remove_dir_all(path).map_err(io)?
-					}
-				}
-				jobs.remove_history(id)?;
-				return Ok(Json(json!({"acknowledged":true})).into_response());
-			}
-			("POST", ["start"]) => {
-				if r["status"] == "awaiting_files" {
-					if !self.admitted() {
-						return Err(unavailable());
-					}
-					for m in manifest(&r, "files")? {
-						verified(&jobs.root.join(format!("{id}.inputs/{}", m.id)), &m)?;
-					}
-					r["status"] = json!("accepted");
-					jobs.write(&r)?;
-					jobs.launch(&r, true).await?;
-				}
-			}
-			("GET", ["auth"]) | ("POST", ["auth", "callback"]) => {
-				drop(guard);
-				return jobs.auth(&r, method, &body).await;
-			}
-			("POST", ["permissions", request_id]) if valid_permission_id(request_id) => {
-				if body.is_empty() || body.len() > 4096 {
-					return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
-				}
-				let payload: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
-				let answer = payload["answer"]
-					.as_str()
-					.filter(|s| matches!(*s, "allow_once" | "reject_once"))
-					.ok_or_else(bad)?;
-				let entries = r
-					.get_mut("permissions")
-					.and_then(Value::as_array_mut)
-					.ok_or_else(conflict)?;
-				let entry = entries
-					.iter_mut()
-					.find(|e| e["id"] == *request_id && e["state"] == "pending")
-					.ok_or_else(conflict)?;
-				let sender = jobs.state.permission_senders.lock().await.get(id).cloned();
-				let Some(tx) = sender else {
-					entry["state"] = json!("closed");
-					jobs.write(&r)?;
-					return Err(conflict());
-				};
-				let mut line = canonical_json(
-					&json!({"permission_answer": {"id": request_id, "answer": answer}}),
-					false,
-				)
-				.into_bytes();
-				line.push(b'\n');
-				if tx.send(line).is_err() {
-					entry["state"] = json!("closed");
-					jobs.write(&r)?;
-					return Err(conflict());
-				}
-				entry["state"] = json!("answered");
-				entry["answer"] = json!(answer);
-				jobs.write(&r)?;
-			}
-			("POST", ["inputs", file]) | ("GET", ["artifacts", file]) => {
-				let offset = p
-					.uri
-					.query()
-					.unwrap_or("")
-					.split('&')
-					.find_map(|s| s.strip_prefix("offset="))
-					.unwrap_or("0")
-					.parse::<u64>()
-					.map_err(|_| bad())?;
-				return jobs.transfer(&r, method, uuid(file)?, offset, &body);
-			}
-			_ => return Err(missing()),
+		self.served_jobs()?.accept(request, self.admitted()).await
+	}
+	async fn job(&self, job: Uuid) -> Reply<JobResponse> {
+		let jobs = self.served_jobs()?;
+		let _guard = jobs.lock.lock().await;
+		public(&jobs.read(&job.to_string())?)
+	}
+	async fn cancel_job(&self, job: Uuid) -> Reply<JobResponse> {
+		self.served_jobs()?.cancel(&job.to_string()).await
+	}
+	async fn acknowledge_job(&self, job: Uuid) -> Reply<Acknowledged> {
+		self.served_jobs()?.acknowledge(&job.to_string()).await?;
+		Ok(Acknowledged { acknowledged: true })
+	}
+	async fn start_job(&self, job: Uuid) -> Reply<JobResponse> {
+		let jobs = self.served_jobs()?;
+		jobs.start(&job.to_string(), self.admitted()).await
+	}
+	async fn auth_challenge(&self, job: Uuid) -> Reply<AuthChallenge> {
+		self.served_jobs()?.challenge(&job.to_string()).await
+	}
+	async fn deliver_callback(&self, job: Uuid, callback: AuthCallback) -> Reply<Delivered> {
+		if !(1..=8192).contains(&callback.callback_url.len()) {
+			return Err(bad());
 		}
-		Ok(public(&r))
+		let jobs = self.served_jobs()?;
+		let r = jobs.signing_in(&job.to_string()).await?;
+		let input = serde_json::to_vec(&callback).map_err(io)?;
+		jobs.sign_in(&r, "--deliver-callback", input).await?;
+		Ok(Delivered { delivered: true })
+	}
+	async fn answer_permission(
+		&self,
+		job: Uuid,
+		permission: &str,
+		answer: PermissionAnswer,
+	) -> Reply<JobResponse> {
+		if !valid_permission_id(permission) {
+			return Err(bad());
+		}
+		if !matches!(answer.answer.as_str(), "allow_once" | "reject_once") {
+			return Err(bad());
+		}
+		let jobs = self.served_jobs()?;
+		jobs.answer(&job.to_string(), permission, &answer.answer)
+			.await
+	}
+	async fn stage_input(
+		&self,
+		job: Uuid,
+		file: Uuid,
+		offset: u64,
+		input: InputData,
+	) -> Reply<Received> {
+		let jobs = self.served_jobs()?;
+		let data = STANDARD.decode(input.data).map_err(|_| bad())?;
+		let _guard = jobs.lock.lock().await;
+		jobs.stage(&jobs.read(&job.to_string())?, file, offset, &data)
+	}
+	async fn artifact(&self, job: Uuid, file: Uuid, offset: u64) -> Reply<Chunk> {
+		let jobs = self.served_jobs()?;
+		let _guard = jobs.lock.lock().await;
+		jobs.artifact(&jobs.read(&job.to_string())?, file, offset)
 	}
 }
 impl Jobs {
@@ -576,45 +483,56 @@ impl Jobs {
 			)),
 			r,
 		)
-		.map_err(io)
+		.map_err(unwritten)
 	}
-	async fn accept(&self, mut v: Value, admitted: bool) -> Reply<Response> {
+	async fn accept(&self, mut request: JobRequest, admitted: bool) -> Reply<JobResponse> {
 		let config = &self.config["external_agent_jobs"];
-		let req = validate(&v, config)?;
-		let id = req.operation_id.to_string();
-		let gateway = v["job"].as_object_mut().unwrap().remove("gateway");
-		v["requires_gateway"] = json!(gateway.is_some());
-		let identity = digest(&v);
-		let mount = self.choose_mount(&req).await?;
+		validate(&request, config)?;
+		let id = request.operation_id.to_string();
+		// The headers are a credential, so they never reach the journal.
+		let gateway = request.job.gateway.take();
+		let mut identity = json!(request);
+		identity["requires_gateway"] = json!(gateway.is_some());
+		let identity = digest(&identity);
+		let mount = self.choose_mount(&request).await?;
 		let _guard = self.lock.lock().await;
 		match self.read(&id) {
 			Ok(r) => {
 				if !r["digest"].is_null() && r["digest"] != identity {
-					return Err(conflict());
+					return Err(mismatch());
 				}
 				if let Some(g) = gateway
 					&& matches!(r["status"].as_str(), Some("accepted" | "awaiting_files"))
 				{
 					self.state.gateways.lock().await.entry(id).or_insert(g);
 				}
-				return Ok(public(&r));
+				return public(&r);
 			}
-			Err(e) if e.0 == StatusCode::NOT_FOUND => {}
+			Err(e) if *e.code() == Code::OperationNotFound => {}
 			Err(e) => return Err(e),
 		}
 		if !admitted {
 			return Err(unavailable());
 		}
-		let staged = !manifest(&v, "files")?.is_empty();
-		let profile = profile_of(&req);
-		let mut r = json!({"operation_id":id,"profile":profile,"digest":identity,"job":v["job"],"image":config["image"],"cancel":false,"accepted_at":now(),"status":if staged{"awaiting_files"}else{"accepted"}});
-		if staged {
-			r["files"] = v["files"].take()
+		let profile = profile_of(&request);
+		let files = request.files.filter(|files| !files.files().is_empty());
+		let mut r = json!({
+			"operation_id": id,
+			"profile": profile,
+			"digest": identity,
+			"job": request.job,
+			"image": config["image"],
+			"cancel": false,
+			"accepted_at": now(),
+			"status": if files.is_some() { "awaiting_files" } else { "accepted" },
+		});
+		if let Some(files) = &files {
+			r["files"] = json!(files);
 		}
 		if gateway.is_some() {
-			r["requires_gateway"] = json!(true)
+			r["requires_gateway"] = json!(true);
 		}
-		if let Some(generation) = req.credential_generation {
+		if let Some(generation) = request.credential_generation {
 			r["credential_generation"] = json!(generation)
 		}
 		r["profile_mount"] = json!(mount);
@@ -623,82 +541,196 @@ impl Jobs {
 		if let Some(g) = gateway {
 			self.state.gateways.lock().await.insert(id, g);
 		}
-		if !staged {
-			self.launch(&r, true).await?
+		if files.is_none() {
+			self.launch(&r, true).await?;
 		}
-		Ok(public(&r))
+		public(&r)
 	}
-	fn transfer(
+	/// A cancel can overtake its job, so it also settles one never seen. `unknown`
+	/// says so: only the server knows whether an earlier record was lost.
+	async fn cancel(&self, id: &str) -> Reply<JobResponse> {
+		let _guard = self.lock.lock().await;
+		let mut r = match self.read(id) {
+			Err(e) if *e.code() == Code::OperationNotFound => {
+				let r = json!({"operation_id":id,"digest":null,"status":"cancelled","cancel":true,"unknown":true,"finished_at":now()});
+				self.write(&r)?;
+				return public(&r);
+			}
+			other => other?,
+		};
+		if terminal(&r) {
+			return public(&r);
+		}
+		r["cancel"] = json!(true);
+		if matches!(r["status"].as_str(), Some("awaiting_files" | "accepted")) {
+			r["status"] = json!("cancelled");
+			r["finished_at"] = json!(now());
+			r.as_object_mut().ok_or_else(unavailable)?.remove("job");
+			self.state.gateways.lock().await.remove(id);
+		}
+		self.write(&r)?;
+		if r["status"] == "dispatching" {
+			let (jobs, r) = (self.clone(), r.clone());
+			tokio::spawn(async move {
+				let _ = jobs.retire(&r).await;
+			});
+		}
+		public(&r)
+	}
+	async fn acknowledge(&self, id: &str) -> Reply<()> {
+		let _guard = self.lock.lock().await;
+		let mut r = self.read(id)?;
+		if !terminal(&r) {
+			return Err(mismatch());
+		}
+		let record = r.as_object_mut().ok_or_else(unavailable)?;
+		for k in ["reply", "files", "artifacts"] {
+			record.remove(k);
+		}
+		self.write(&r)?;
+		for dir in ["inputs", "artifacts"] {
+			let path = self.root.join(format!("{id}.{dir}"));
+			if path.try_exists().map_err(io)? {
+				fs::remove_dir_all(path).map_err(io)?
+			}
+		}
+		self.remove_history(id)
+	}
+	/// Run a job once all its input files are staged.
+	async fn start(&self, id: &str, admitted: bool) -> Reply<JobResponse> {
+		let _guard = self.lock.lock().await;
+		let mut r = self.read(id)?;
+		if r["status"] == "awaiting_files" {
+			if !admitted {
+				return Err(unavailable());
+			}
+			for m in manifest(&r, "files")? {
+				verified(&self.root.join(format!("{id}.inputs/{}", m.id)), &m)?;
+			}
+			r["status"] = json!("accepted");
+			self.write(&r)?;
+			self.launch(&r, true).await?;
+		}
+		public(&r)
+	}
+	async fn answer(&self, id: &str, permission: &str, answer: &str) -> Reply<JobResponse> {
+		let _guard = self.lock.lock().await;
+		let mut r = self.read(id)?;
+		let entry = r
+			.get_mut("permissions")
+			.and_then(Value::as_array_mut)
+			.and_then(|entries| {
+				entries
+					.iter_mut()
+					.find(|e| e["id"] == permission && e["state"] == "pending")
+			})
+			.ok_or_else(mismatch)?;
+		let sender = self.state.permission_senders.lock().await.get(id).cloned();
+		let mut line = canonical_json(
+			&json!({"permission_answer": {"id": permission, "answer": answer}}),
+			false,
+		)
+		.into_bytes();
+		line.push(b'\n');
+		if sender.is_none_or(|tx| tx.send(line).is_err()) {
+			entry["state"] = json!("closed");
+			self.write(&r)?;
+			return Err(mismatch());
+		}
+		entry["state"] = json!("answered");
+		entry["answer"] = json!(answer);
+		self.write(&r)?;
+		public(&r)
+	}
+	/// The manifest entry of a transfer, and where the job keeps its bytes.
+	fn material(
 		&self,
 		r: &Value,
-		method: &str,
-		file: &str,
+		kind: &str,
+		file: Uuid,
 		offset: u64,
-		body: &[u8],
-	) -> Reply<Response> {
-		let input = method == "POST";
-		if input && r["status"] != "awaiting_files" {
-			return Err(conflict());
-		}
-		if !input && r["status"] != "completed" {
-			return Err(missing());
-		}
-		let m = manifest(r, if input { "files" } else { "artifacts" })?
+	) -> Reply<(Material, PathBuf)> {
+		let list = if kind == "inputs" { "files" } else { kind };
+		let entry = manifest(r, list)?
 			.into_iter()
-			.find(|f| f.id.to_string() == file)
-			.ok_or_else(missing)?;
-		if offset > m.size {
+			.find(|entry| entry.id == file)
+			.ok_or_else(|| conflict("the External Agent job has no such file"))?;
+		if offset > entry.size {
 			return Err(bad());
 		}
-		let id = r["operation_id"].as_str().ok_or_else(bad)?;
-		let dir = self.root.join(format!(
-			"{id}.{}",
-			if input { "inputs" } else { "artifacts" }
-		));
-		let path = dir.join(file);
-		if input {
-			if body.len() > 6 << 20 {
-				return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
-			}
-			let v: Value = serde_json::from_slice(body).map_err(|_| bad())?;
-			let data = STANDARD
-				.decode(v["data"].as_str().ok_or_else(bad)?)
-				.map_err(|_| bad())?;
-			let n = data.len() as u64;
-			if n > CHUNK_BYTES || n > m.size - offset {
-				return Err(bad());
-			}
-			journal::mkdir(&dir).map_err(io)?;
-			let mut f = File::options()
-				.mode(0o600)
-				.read(true)
-				.write(true)
-				.create(true)
-				.truncate(false)
-				.open(path)
-				.map_err(io)?;
-			let len = f.metadata().map_err(io)?.len();
-			f.seek(SeekFrom::Start(offset)).map_err(io)?;
-			if offset == len {
-				f.write_all(&data).and_then(|_| f.sync_all()).map_err(io)?;
-				File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-			} else {
-				let mut prior = vec![0; data.len()];
-				if offset > len || f.read_exact(&mut prior).is_err() || prior != data {
-					return Err(conflict());
-				}
-			}
-			Ok(Json(json!({"received":offset+n})).into_response())
-		} else {
-			let mut f = File::open(path).map_err(io)?;
-			f.seek(SeekFrom::Start(offset)).map_err(io)?;
-			let mut data = vec![0; (m.size - offset).min(CHUNK_BYTES) as usize];
-			f.read_exact(&mut data).map_err(io)?;
-			Ok(Json(
-				json!({"data":STANDARD.encode(data),"offset":offset,"size":m.size,"digest":m.digest}),
-			)
-			.into_response())
+		let id = r["operation_id"].as_str().ok_or_else(unavailable)?;
+		Ok((entry, self.root.join(format!("{id}.{kind}"))))
+	}
+	/// Keep one chunk of an input file. A repeated chunk must hold the bytes
+	/// already staged there.
+	fn stage(&self, r: &Value, file: Uuid, offset: u64, data: &[u8]) -> Reply<Received> {
+		if r["status"] != "awaiting_files" {
+			return Err(mismatch());
 		}
+		let (entry, dir) = self.material(r, "inputs", file, offset)?;
+		let size = data.len() as u64;
+		if size > CHUNK_BYTES {
+			return Err(crate::too_large(&format!(
+				"an External Agent chunk exceeds {CHUNK_BYTES} bytes"
+			)));
+		}
+		if size > entry.size - offset {
+			return Err(bad());
+		}
+		journal::mkdir(&dir).map_err(unwritten)?;
+		let mut f = File::options()
+			.mode(0o600)
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(dir.join(file.to_string()))
+			.map_err(unwritten)?;
+		let staged = f.metadata().map_err(io)?.len();
+		if offset > staged {
+			return Err(refusal(
+				StatusCode::CONFLICT,
+				Code::OperationConflict,
+				"missing preceding External Agent chunk",
+			));
+		}
+		// A write that broke off leaves the head of its chunk.
+		let (head, rest) = data.split_at((staged - offset).min(size) as usize);
+		let mut held = vec![0; head.len()];
+		f.seek(SeekFrom::Start(offset))
+			.and_then(|_| f.read_exact(&mut held))
+			.map_err(io)?;
+		if held != head {
+			return Err(changed());
+		}
+		f.write_all(rest)
+			.and_then(|_| f.sync_all())
+			.map_err(unwritten)?;
+		File::open(dir)
+			.and_then(|d| d.sync_all())
+			.map_err(unwritten)?;
+		Ok(Received {
+			received: offset + size,
+		})
+	}
+	fn artifact(&self, r: &Value, file: Uuid, offset: u64) -> Reply<Chunk> {
+		if r["status"] != "completed" {
+			return Err(mismatch());
+		}
+		let (entry, dir) = self.material(r, "artifacts", file, offset)?;
+		let mut data = vec![0; (entry.size - offset).min(CHUNK_BYTES) as usize];
+		File::open(dir.join(file.to_string()))
+			.and_then(|mut f| {
+				f.seek(SeekFrom::Start(offset))?;
+				f.read_exact(&mut data)
+			})
+			.map_err(io)?;
+		Ok(Chunk {
+			data: STANDARD.encode(data),
+			offset,
+			size: entry.size,
+			digest: entry.digest,
+		})
 	}
 	async fn launch(&self, r: &Value, allowed: bool) -> Reply<()> {
 		let key = r["profile"]
@@ -777,8 +809,7 @@ impl Jobs {
 					drop(guard);
 					let mut outcome = self.uncertain(id, "ACP job interrupted before settlement");
 					if r["job"]["request"]["operation"] == "prompt" {
-						outcome["artifacts_state"] =
-							json!(self.artifacts_state(&r, r["rust_helpers"] == true).await);
+						outcome["artifacts_state"] = json!(self.artifacts_state(&r).await);
 					}
 					guard = self.lock.lock().await;
 					r = self.read(id)?;
@@ -839,48 +870,43 @@ impl Jobs {
 		}
 		Ok(())
 	}
-	async fn auth(&self, r: &Value, method: &str, body: &[u8]) -> Reply<Response> {
+	/// The record of a job that waits for its account sign-in.
+	async fn signing_in(&self, id: &str) -> Reply<Value> {
+		let r = {
+			let _guard = self.lock.lock().await;
+			self.read(id)?
+		};
 		if r["status"] != "dispatching"
 			|| r["cancel"] != false
 			|| r["job"]["request"]["operation"] != "authenticate"
-			|| self.owned(r, &name(r)?).await?.is_none()
+			|| self.owned(&r, &name(&r)?).await?.is_none()
 		{
-			return Err(missing());
+			return Err(no_challenge());
 		}
-		let mut args = sign_in(r["rust_helpers"] == true);
-		let input = if method == "POST" {
-			if body.len() > 16384 {
-				return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
-			}
-			let data: Value = serde_json::from_slice(body).map_err(|_| bad())?;
-			let url = data["callback_url"]
-				.as_str()
-				.filter(|s| (1..=8192).contains(&s.len()))
-				.ok_or_else(bad)?;
-			args.push("--deliver-callback".into());
-			json!({"callback_url":url}).to_string().into_bytes()
-		} else {
-			args.push("--read-challenge".into());
-			vec![]
-		};
+		Ok(r)
+	}
+	async fn sign_in(&self, r: &Value, action: &str, input: Vec<u8>) -> Reply<Vec<u8>> {
+		let mut args = sign_in();
+		args.push(action.into());
 		let result = self.kube.exec(exec(r, args, input, 16384, 15)?).await;
 		if matches!(&result.outcome, Outcome::Remote(s) if s.status.as_deref() != Some("Success")) {
 			return Err(match exit_code(&result) {
-				Some(2) => conflict(),
+				Some(2) => mismatch(),
 				Some(3) => bad(),
-				_ => missing(),
+				_ => no_challenge(),
 			});
 		}
-		let bytes = success(result)?;
-		if method == "POST" {
-			return Ok(Json(json!({"delivered":true})).into_response());
-		}
+		success(result)
+	}
+	async fn challenge(&self, id: &str) -> Reply<AuthChallenge> {
+		let r = self.signing_in(id).await?;
+		let challenge = self.sign_in(&r, "--read-challenge", vec![]).await?;
 		let _guard = self.lock.lock().await;
-		let current = self.read(r["operation_id"].as_str().ok_or_else(bad)?)?;
+		let current = self.read(id)?;
 		if current["status"] != "dispatching" || current["cancel"] != false {
-			return Err(missing());
+			return Err(no_challenge());
 		}
-		Ok(Json(serde_json::from_slice::<Value>(&bytes).map_err(|_| missing())?).into_response())
+		serde_json::from_slice(&challenge).map_err(|_| no_challenge())
 	}
 	async fn prepare(&self, r: &Value, barrier: &mut Barrier) -> Reply<()> {
 		let c = &self.config["external_agent_jobs"];
@@ -1025,10 +1051,11 @@ impl Jobs {
 				.lock()
 				.await
 				.remove(id)
+				.map(|gateway| json!(gateway))
 				.ok_or_else(unavailable)?
 		}
 		self.prepare(r, barrier).await?;
-		// Queued jobs retain their original image across upgrades and rollbacks.
+		// A queued job keeps the image it was accepted with, so check that image.
 		let probe = self
 			.kube
 			.exec(exec(
@@ -1039,14 +1066,14 @@ impl Jobs {
 				5,
 			)?)
 			.await;
-		let rust = rust_helpers(probe)?;
+		compatible_peer(probe)?;
 		for m in manifest(r, "files")? {
 			let path = self.root.join(format!("{id}.inputs/{}", m.id));
 			let file = tokio::fs::File::from_std(verified(&path, &m)?);
 			success(
 				self.kube
 					.exec_stream(
-						exec(r, file_command(rust, "stage", Some(&m)), vec![], 4096, 90)?,
+						exec(r, file_command("stage", Some(&m)), vec![], 4096, 90)?,
 						Box::new(file),
 					)
 					.await,
@@ -1056,7 +1083,7 @@ impl Jobs {
 		let is_prompt = job["request"]["operation"] == "prompt";
 		let streams = is_prompt || job["request"]["operation"] == "recover_history";
 		let (command, payload) = if job["request"]["operation"] == "authenticate" {
-			(sign_in(rust), json!({"job":job}))
+			(sign_in(), json!({"job":job}))
 		} else {
 			(
 				vec![
@@ -1080,7 +1107,6 @@ impl Jobs {
 			if current["cancel"] == true {
 				return Ok(json!({"status":"cancelled"}));
 			}
-			current["rust_helpers"] = json!(rust);
 			current["status"] = json!("dispatching");
 			self.write(&current)?;
 		}
@@ -1173,7 +1199,7 @@ impl Jobs {
 			outcome["exit_code"] = json!(exit);
 		}
 		if answered {
-			outcome["artifacts_state"] = match self.collect(r, id, rust).await {
+			outcome["artifacts_state"] = match self.collect(r, id).await {
 				Ok(v) if !v.is_empty() => {
 					outcome["artifacts"] = json!(v);
 					json!("collected")
@@ -1185,25 +1211,25 @@ impl Jobs {
 				}
 			};
 		} else if is_prompt {
-			outcome["artifacts_state"] = json!(self.artifacts_state(r, rust).await);
+			outcome["artifacts_state"] = json!(self.artifacts_state(r).await);
 		}
 		Ok(outcome)
 	}
 	/// What a turn that did not end normally left in `/work`. Its files are not
 	/// taken, but a person who settles the turn learns whether there were any.
-	async fn artifacts_state(&self, r: &Value, rust: bool) -> &'static str {
-		match self.changed_files(r, rust).await {
+	async fn artifacts_state(&self, r: &Value) -> &'static str {
+		match self.changed_files(r).await {
 			Ok(files) if files.is_empty() => "absent",
 			_ => "not_collected",
 		}
 	}
 	/// The files the job made or changed.
-	async fn changed_files(&self, r: &Value, rust: bool) -> Reply<Vec<Material>> {
+	async fn changed_files(&self, r: &Value) -> Reply<Vec<Material>> {
 		let bytes = success(
 			self.kube
 				.exec(exec(
 					r,
-					file_command(rust, "manifest", None),
+					file_command("manifest", None),
 					vec![],
 					2 << 20,
 					90,
@@ -1223,16 +1249,16 @@ impl Jobs {
 			.cloned()
 			.collect())
 	}
-	async fn collect(&self, r: &Value, id: &str, rust: bool) -> Reply<Vec<Material>> {
+	async fn collect(&self, r: &Value, id: &str) -> Reply<Vec<Material>> {
 		let dir = self.root.join(format!("{id}.artifacts"));
 		let mut artifacts = vec![];
-		for m in self.changed_files(r, rust).await? {
-			journal::mkdir(&dir).map_err(io)?;
+		for m in self.changed_files(r).await? {
+			journal::mkdir(&dir).map_err(unwritten)?;
 			let bytes = success(
 				self.kube
 					.exec(exec(
 						r,
-						file_command(rust, "fetch", Some(&m)),
+						file_command("fetch", Some(&m)),
 						vec![],
 						m.size as usize,
 						90,
@@ -1247,29 +1273,19 @@ impl Jobs {
 				.create_new(true)
 				.write(true)
 				.open(dir.join(m.id.to_string()))
-				.map_err(io)?;
-			f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(io)?;
-			File::open(&dir).and_then(|d| d.sync_all()).map_err(io)?;
+				.map_err(unwritten)?;
+			f.write_all(&bytes)
+				.and_then(|_| f.sync_all())
+				.map_err(unwritten)?;
+			File::open(&dir)
+				.and_then(|d| d.sync_all())
+				.map_err(unwritten)?;
 			artifacts.push(m);
 		}
 		Ok(artifacts)
 	}
 }
-fn rust_helpers(result: crate::kube_transport::Execution) -> Reply<bool> {
-	if let Outcome::Remote(s) = &result.outcome
-		&& s.status.as_deref() == Some("Failure")
-		&& !result.stdout.truncated
-		&& result.stdout.data.iter().all(u8::is_ascii_whitespace)
-		&& s.details
-			.as_ref()
-			.and_then(|d| d.causes.as_ref())
-			.is_some_and(|l| {
-				l.iter().any(|c| {
-					c.reason.as_deref() == Some("ExitCode") && c.message.as_deref() == Some("1")
-				})
-			}) {
-		return Ok(false);
-	}
+fn compatible_peer(result: crate::kube_transport::Execution) -> Reply<()> {
 	let peer: aidash_runner_protocol::version::AcpManifest =
 		serde_json::from_slice(&success(result)?).map_err(io)?;
 	if peer.protocol_version.0.major != 1
@@ -1279,21 +1295,13 @@ fn rust_helpers(result: crate::kube_transport::Execution) -> Reply<bool> {
 	{
 		return Err(unavailable());
 	}
-	Ok(true)
+	Ok(())
 }
-fn sign_in(rust: bool) -> Vec<String> {
-	if rust {
-		vec![ACP.into(), "account-sign-in".into()]
-	} else {
-		vec!["/usr/bin/python3".into(), SIGN_IN.into()]
-	}
+fn sign_in() -> Vec<String> {
+	vec![ACP.into(), "account-sign-in".into()]
 }
-fn file_command(rust: bool, action: &str, m: Option<&Material>) -> Vec<String> {
-	let mut args = if rust {
-		vec![ACP.into(), "files".into(), action.into()]
-	} else {
-		vec!["/usr/bin/python3".into(), FILES.into(), action.into()]
-	};
+fn file_command(action: &str, m: Option<&Material>) -> Vec<String> {
+	let mut args = vec![ACP.into(), "files".into(), action.into()];
 	if let Some(m) = m {
 		args.extend([m.path.clone(), m.size.to_string(), m.digest.clone()])
 	}

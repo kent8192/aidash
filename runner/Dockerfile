@@ -73,7 +73,6 @@ RUN set -eux; \
     mkdir 6e83444ffacecd38b93d1be8381967de84a427f6; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
-COPY runner/mcp_session.py /opt/aidash/
 COPY runner/browser/state.mjs /opt/aidash/browser/
 COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools
 # Accept probe.py or admission_probe.py from the selected sandbox source.

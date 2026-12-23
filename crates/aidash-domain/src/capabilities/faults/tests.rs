@@ -978,7 +978,11 @@ fn every_runner_answer_is_found_by_its_own_code() {
 			"{answer:?}"
 		);
 	}
-	for alias in ["REQUEST_REJECTED", "INVALID_FILE_REQUEST"] {
+	for alias in [
+		"REQUEST_REJECTED",
+		"INVALID_FILE_REQUEST",
+		"REQUEST_TOO_LARGE",
+	] {
 		assert_eq!(
 			RunnerAnswer::of_code(alias),
 			Some(RunnerAnswer::InvalidRequest)

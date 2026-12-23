@@ -6,6 +6,7 @@ use super::{
 use crate::{
 	Error, Result,
 	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode as Code,
 		reconciliation::{
 			OperationReconciliationRepository, OperationReconciliationScope, SignInEnd, SignInWait,
 			in_scope,
@@ -181,7 +182,8 @@ impl Login {
 				.await
 			{
 				Ok(value) => Some(value),
-				Err(Error::NotFound(_)) => None,
+				// The harness has not written its challenge yet.
+				Err(error) if error.runner_code() == Some(&Code::PodUnavailable) => None,
 				Err(error) => return Err(error),
 			};
 			if let Some(value) = challenge {

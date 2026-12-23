@@ -244,10 +244,6 @@ execution:
     enabled: false
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
-    # Set to "rust" alongside a Rust pod-base digest. Leaving this empty preserves
-    # unchanged A1 Python image pins on upgrade until an atomic image+ABI cutover.
-    helperBaseAbi: ""
-    helperManifest: {}
     baseApplyImmediately: false
     storageProfile: auto
     imageSource: auto
