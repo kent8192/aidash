@@ -117,6 +117,11 @@ pub trait Scope: Send {
 	async fn remove_ceiling(&mut self, resource: &str) -> Result<()>;
 	async fn answer_setting(&mut self, request: Uuid, client: Uuid, subject: &str) -> Result<()>;
 }
+/// Work that borrows one [`Scope`] and leaves the transaction with its scope.
+pub type ScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
+
 pub trait Repository: Send + Sync {
 	/// Every scope decides anew whether the caller may do this work, when the
 	/// repository was given an authority to check.
@@ -124,11 +129,7 @@ pub trait Repository: Send + Sync {
 		&'o self,
 		outside: &'o mut OutsideTx,
 		tenant: &'o str,
-		work: Box<
-			dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: ScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 }
 /// What a new secret version changes on the client once the Store holds it.

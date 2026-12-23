@@ -9,6 +9,16 @@ use uuid::Uuid;
 /// Keeps a Visibility Epoch active until dropped.
 pub trait ForeignGenerationVisibility: Send {}
 
+/// Work that borrows one [`GenerationTerminalScope`] and leaves the transaction with its scope.
+pub type GenerationTerminalScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(
+			&'s mut dyn GenerationTerminalScope,
+			crate::outside_tx::Within<'s, 'o>,
+		) -> futures_util::future::BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait ForeignGenerationMaintenance: Send + Sync {
 	fn now(&self) -> DateTime<Utc>;
@@ -26,14 +36,7 @@ pub trait ForeignGenerationMaintenance: Send + Sync {
 		&'o self,
 		outside: &'o mut crate::OutsideTx,
 		job: &'o Request,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn GenerationTerminalScope,
-					crate::outside_tx::Within<'s, 'o>,
-				) -> futures_util::future::BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: GenerationTerminalScopeWork<'o>,
 	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	fn warn_cancel(&self, id: Uuid, error: &Error, retry: bool);
 	fn notify(&self);

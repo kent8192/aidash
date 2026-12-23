@@ -47,18 +47,18 @@ pub trait RunControlScope: Send {
 		rest_of_run: bool,
 	) -> Result<RunInspection>;
 }
+/// Work that borrows one [`RunControlScope`] and leaves the transaction with its scope.
+pub type RunControlScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn RunControlScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunControlRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn RunControlScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: RunControlScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	fn committed(&self, _run: &RunInspection) {}
 	fn notify(&self);

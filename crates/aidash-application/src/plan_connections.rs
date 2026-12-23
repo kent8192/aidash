@@ -325,6 +325,7 @@ pub trait Repository: Send + Sync {
 	/// Refused with [`being_disconnected`] while an ending holds the claim, or
 	/// when one began after the caller read `expected_generation`: it may have
 	/// deleted the version `value` pins.
+	#[allow(clippy::too_many_arguments)]
 	async fn save_reconnected(
 		&self,
 		owner: &Owner,
@@ -429,6 +430,7 @@ pub trait Repository: Send + Sync {
 		event: &'static str,
 		actor: &str,
 	) -> Result<CommitRefreshOutcome>;
+	#[allow(clippy::too_many_arguments)]
 	async fn commit_refreshed_with(
 		&self,
 		outside: &mut OutsideTx,
@@ -460,6 +462,7 @@ pub trait Repository: Send + Sync {
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool>;
+	#[allow(clippy::too_many_arguments)]
 	async fn commit_recovered_with(
 		&self,
 		outside: &mut OutsideTx,
@@ -589,6 +592,7 @@ pub trait Repository: Send + Sync {
 		event: &'static str,
 		actor: &str,
 	) -> Result<bool>;
+	#[allow(clippy::too_many_arguments)]
 	async fn finish_discard_with(
 		&self,
 		outside: &mut OutsideTx,
@@ -897,14 +901,14 @@ enum TxBoundary<'a> {
 impl TxBoundary<'_> {
 	async fn read_snapshot(&mut self, repo: &dyn Repository, owner: &Owner) -> Result<Snapshot> {
 		match self {
-			Self::Token(outside) => repo.read_snapshot_with(*outside, owner).await,
+			Self::Token(outside) => repo.read_snapshot_with(outside, owner).await,
 			Self::ShortTx => repo.read_snapshot(owner).await,
 		}
 	}
 
 	async fn owner_of(&mut self, repo: &dyn Repository, id: Uuid) -> Result<Option<Owner>> {
 		match self {
-			Self::Token(outside) => repo.owner_of_with(*outside, id).await,
+			Self::Token(outside) => repo.owner_of_with(outside, id).await,
 			Self::ShortTx => repo.owner_of(id).await,
 		}
 	}
@@ -920,7 +924,7 @@ impl TxBoundary<'_> {
 	) -> Result<bool> {
 		match self {
 			Self::Token(outside) => {
-				repo.save_state_with(*outside, owner, expected_revision, value, event, actor)
+				repo.save_state_with(outside, owner, expected_revision, value, event, actor)
 					.await
 			}
 			Self::ShortTx => {
@@ -940,7 +944,7 @@ impl TxBoundary<'_> {
 	) -> Result<ClaimOutcome> {
 		match self {
 			Self::Token(outside) => {
-				repo.acquire_refresh_claim_with(*outside, owner, pin, expected_revision, lease)
+				repo.acquire_refresh_claim_with(outside, owner, pin, expected_revision, lease)
 					.await
 			}
 			Self::ShortTx => {
@@ -960,7 +964,7 @@ impl TxBoundary<'_> {
 	) -> Result<bool> {
 		match self {
 			Self::Token(outside) => {
-				repo.mark_refresh_dispatched_with(*outside, owner, claim, intent_version, lease)
+				repo.mark_refresh_dispatched_with(outside, owner, claim, intent_version, lease)
 					.await
 			}
 			Self::ShortTx => {
@@ -970,6 +974,7 @@ impl TxBoundary<'_> {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn commit_refreshed(
 		&mut self,
 		repo: &dyn Repository,
@@ -983,7 +988,7 @@ impl TxBoundary<'_> {
 		match self {
 			Self::Token(outside) => {
 				repo.commit_refreshed_with(
-					*outside,
+					outside,
 					owner,
 					claim,
 					intent_version,
@@ -1000,6 +1005,7 @@ impl TxBoundary<'_> {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn commit_recovered(
 		&mut self,
 		repo: &dyn Repository,
@@ -1013,7 +1019,7 @@ impl TxBoundary<'_> {
 		match self {
 			Self::Token(outside) => {
 				repo.commit_recovered_with(
-					*outside,
+					outside,
 					owner,
 					expected_revision,
 					expected_generation,
@@ -1051,7 +1057,7 @@ impl TxBoundary<'_> {
 		match self {
 			Self::Token(outside) => {
 				repo.mark_refresh_uncertain_with(
-					*outside,
+					outside,
 					owner,
 					claim,
 					expected_revision,
@@ -1084,7 +1090,7 @@ impl TxBoundary<'_> {
 	) -> Result<bool> {
 		match self {
 			Self::Token(outside) => {
-				repo.release_refresh_claim_with(*outside, owner, claim, intent_version)
+				repo.release_refresh_claim_with(outside, owner, claim, intent_version)
 					.await
 			}
 			Self::ShortTx => {
@@ -1104,7 +1110,7 @@ impl TxBoundary<'_> {
 		match self {
 			Self::Token(outside) => {
 				repo.release_undispatched_expired_claim_with(
-					*outside,
+					outside,
 					owner,
 					expected_generation,
 					expected_revision,
@@ -1122,6 +1128,7 @@ impl TxBoundary<'_> {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn finish_discard(
 		&mut self,
 		repo: &dyn Repository,
@@ -1135,7 +1142,7 @@ impl TxBoundary<'_> {
 		match self {
 			Self::Token(outside) => {
 				repo.finish_discard_with(
-					*outside,
+					outside,
 					owner,
 					claim,
 					expected_revision,
@@ -1160,7 +1167,7 @@ impl TxBoundary<'_> {
 		version: &str,
 	) -> Result<SecretString> {
 		match self {
-			Self::Token(outside) => reader.read_with(*outside, tenant, resource, version).await,
+			Self::Token(outside) => reader.read_with(outside, tenant, resource, version).await,
 			Self::ShortTx => reader.read(tenant, resource, version).await,
 		}
 	}
@@ -1173,11 +1180,7 @@ impl TxBoundary<'_> {
 		key: &SecretString,
 	) -> Result<String> {
 		match self {
-			Self::Token(outside) => {
-				store
-					.add_version_with(*outside, tenant, resource, key)
-					.await
-			}
+			Self::Token(outside) => store.add_version_with(outside, tenant, resource, key).await,
 			Self::ShortTx => store.add_version(tenant, resource, key).await,
 		}
 	}
@@ -1189,14 +1192,14 @@ impl TxBoundary<'_> {
 		resource: &str,
 	) -> Result<Vec<String>> {
 		match self {
-			Self::Token(outside) => store.versions_with(*outside, tenant, resource).await,
+			Self::Token(outside) => store.versions_with(outside, tenant, resource).await,
 			Self::ShortTx => store.versions(tenant, resource).await,
 		}
 	}
 
 	async fn destroy(&mut self, store: &dyn Store, tenant: &str, version: &str) -> Result<()> {
 		match self {
-			Self::Token(outside) => store.destroy_with(*outside, tenant, version).await,
+			Self::Token(outside) => store.destroy_with(outside, tenant, version).await,
 			Self::ShortTx => store.destroy(tenant, version).await,
 		}
 	}

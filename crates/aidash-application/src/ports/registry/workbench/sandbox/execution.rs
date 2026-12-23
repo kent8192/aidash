@@ -32,19 +32,19 @@ pub trait ExecutionScope: RealDispatchScope {
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot>;
 	async fn validate_content(&mut self, draft: &Draft) -> Result<Entry>;
 }
+/// Work that borrows one [`ExecutionScope`] and leaves the transaction with its scope.
+pub type ExecutionScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn ExecutionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait ExecutionRepository: RealDispatchRepository {
 	fn with_execution<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn ExecutionScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: ExecutionScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	/// Read and commit one observation before inference or outcome classification.
 	async fn read_session(&self, id: Uuid) -> Result<TestSession>;

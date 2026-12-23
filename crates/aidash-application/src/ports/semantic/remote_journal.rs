@@ -58,19 +58,19 @@ pub trait JournalScope: Send {
 	async fn resume_record(&mut self, record: &Record) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
 }
+/// Work that borrows one [`JournalScope`] and leaves the transaction with its scope.
+pub type JournalScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn JournalScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 #[async_trait]
 pub trait JournalRepository: Send + Sync {
 	fn with_scope<'o>(
 		&'o self,
 		outside: &'o mut OutsideTx,
-		work: Box<
-			dyn for<'s> FnOnce(
-					&'s mut dyn JournalScope,
-					Within<'s, 'o>,
-				) -> BoxFuture<'s, Result<()>>
-				+ Send
-				+ 'o,
-		>,
+		work: JournalScopeWork<'o>,
 	) -> BoxFuture<'o, Result<()>>;
 	async fn bound(&self, id: Uuid) -> Result<Record>;
 	/// Forget the READY receipt stored under `fence`. A receipt that a newer
