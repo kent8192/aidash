@@ -364,6 +364,15 @@ fn reviewed_wait_paths_increase_strictly() {
 			CardJudgeRequests,
 		],
 		&[Threads, AuthorizationThreads, Duties],
+		// A Deployment Administrator's policy write, by host token or session.
+		&[
+			AdvisoryAuthorityChange,
+			AuthorizationBundles,
+			DashboardIdentities,
+			DashboardDeploymentAdministratorGrants,
+			DeploymentAdministratorTokens,
+		],
+		&[DashboardDeploymentAdministratorGrants, DashboardSessions],
 		&[TaskExecutions, CoreOperations, AdvisoryPlacementAdmission],
 		&[
 			Threads,
