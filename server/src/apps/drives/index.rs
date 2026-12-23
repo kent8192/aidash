@@ -1130,7 +1130,7 @@ struct AdmittedSend {
 impl EmbeddingDispatch for AdmittedSend {
 	async fn begin(
 		&self,
-		mut outside: Option<&mut aidash_application::OutsideTx>,
+		outside: Option<&mut aidash_application::OutsideTx>,
 	) -> aidash_application::Result<()> {
 		self.dispatch.begin(outside).await?;
 		let earlier = self.admitted.swap(true, Ordering::AcqRel);
