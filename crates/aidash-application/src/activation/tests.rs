@@ -1989,10 +1989,7 @@ impl DiscoveryScope for PagedDiscovery {
 		self.calls += 1;
 		Ok(page)
 	}
-	async fn earliest_future_wake(
-		&mut self,
-		_: DateTime<Utc>,
-	) -> Result<Option<DateTime<Utc>>> {
+	async fn earliest_future_wake(&mut self, _: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
 		Ok(self.earliest)
 	}
 	async fn placement_eligible(&mut self, _: Uuid, _: Uuid, _: DateTime<Utc>) -> Result<bool> {
@@ -2044,7 +2041,6 @@ async fn discover_reports_earliest_future_wake_and_bounds_lookahead(
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
-
 	let future_run = |id: u128, mins: i64| {
 		let mut r = raw(now);
 		r.metadata.id = Uuid::from_u128(id);
@@ -2450,7 +2446,11 @@ async fn a_resumed_scan_passes_over_runs_that_changed_in_its_round(repository: R
 	let (older, waiting, busy, busy_too) = (run(4, -3), run(7, -1), run(5, 1), run(6, 2));
 	let position = Some((round - chrono::Duration::minutes(2), Uuid::from_u128(5)));
 	let ids = |batch: &DiscoveryBatch| -> Vec<Uuid> {
-		batch.candidates.iter().map(|candidate| candidate.id).collect()
+		batch
+			.candidates
+			.iter()
+			.map(|candidate| candidate.id)
+			.collect()
 	};
 
 	// While older Runs follow the cursor, the round goes on with those alone.
