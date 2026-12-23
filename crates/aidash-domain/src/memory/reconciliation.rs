@@ -1181,7 +1181,7 @@ mod tests {
 		let out = validate_batch(
 			&scope,
 			&[old.clone(), new.clone()],
-			&[amendment.clone()],
+			std::slice::from_ref(&amendment),
 			&BTreeSet::from([old.fact_id]),
 			1,
 			DEFAULT_CONFIDENCE_THRESHOLD_MILLIONTHS,

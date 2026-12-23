@@ -10,9 +10,12 @@ use super::{
 };
 use crate::{
 	Error, Result,
-	apps::knowledge::models::memory_documents::{
-		MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
-		MemorySource,
+	apps::{
+		identity::models::{AuthorizationExecution, AuthorizationRunOutput},
+		knowledge::models::memory_documents::{
+			MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
+			MemorySource,
+		},
 	},
 	database::{
 		lock_order,
@@ -612,11 +615,28 @@ pub(crate) async fn inspect_run_dependencies(
 			if read_thread != source_thread_id {
 				blocked.insert(PromotionBlockReason::CrossThreadRead);
 			}
-			if resource_kind == "run" && visited.insert(resource_id) {
-				if visited.len() > MAX_RUN_WALK {
-					blocked.insert(PromotionBlockReason::TransitiveRunDependency);
-				} else {
-					queue.push_back(resource_id);
+			// A message or a task carries what the Runs that wrote it had read.
+			let mut producers = AuthorizationRunOutput::producers(
+				&mut **tx,
+				read_thread,
+				&resource_kind,
+				resource_id,
+			)
+			.await?;
+			match resource_kind.as_str() {
+				"run" => producers.push(resource_id),
+				"task" => producers.extend(
+					AuthorizationExecution::source_run_for_task(&mut **tx, resource_id).await?,
+				),
+				_ => {}
+			}
+			for producer in producers {
+				if visited.insert(producer) {
+					if visited.len() > MAX_RUN_WALK {
+						blocked.insert(PromotionBlockReason::TransitiveRunDependency);
+					} else {
+						queue.push_back(producer);
+					}
 				}
 			}
 		}

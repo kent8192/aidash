@@ -1,6 +1,6 @@
 //! Run-shape-aware L0 `INDEX.md` injection and live hydration
 //! with per-delivered-entry Read Recheck dependencies (ADR 0241 and ADR 0242).
-use super::{Reader, db, document_lookup_disabled, node_allowed, scope_allowed};
+use super::{Reader, db, document_lookup_disabled, node_allowed, reads_shared, scope_allowed};
 use crate::apps::identity::{models::AuthorizationThread, services::execution};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::ports::execution::StartMemory;
@@ -135,11 +135,7 @@ pub(crate) async fn remote_start_l0(
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
 	}
 	// The grant's private partition is only read on request (ADR 0241).
-	if !binding
-		.read_banks()
-		.iter()
-		.any(|source| source.bank.participant.is_none())
-	{
+	if !reads_shared(&binding) {
 		return Ok(None);
 	}
 	start_grant(access, grant, bank).await.map(Some)
@@ -199,10 +195,7 @@ pub(crate) async fn remote_hydrate_l0(
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, &bank, action).await?;
 	}
-	let shared_authorized = binding
-		.read_banks()
-		.iter()
-		.any(|source| source.bank.participant.is_none());
+	let shared_authorized = reads_shared(&binding);
 	hydrate_documents(
 		access,
 		Reader::Grant(grant),
