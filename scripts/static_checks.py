@@ -5948,7 +5948,6 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
-    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
     (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,

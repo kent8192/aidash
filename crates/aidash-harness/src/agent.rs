@@ -20,7 +20,7 @@ use aidash_domain::{
 	exposure,
 	media::ModelMedia,
 	model::ModelConfig,
-	projection::PromptCache,
+	provider::cache::{CacheDecision, CacheResolution},
 	provider::progress::{InferenceAttemptId, InterruptionReason, ProgressOutcome},
 	provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose},
 	registry::bindings::{AgentBindings, BindingSnapshot},
@@ -1332,7 +1332,7 @@ impl<'a> Executor<'a> {
 		mut plan: aidash_application::context::SummaryPlan,
 		tools: &Tools,
 		retry_key: Option<&str>,
-		cache_breakpoints: bool,
+		prompt_cache: CacheResolution,
 	) -> Result<()> {
 		use aidash_application::context::{
 			record_stage, record_tokens, summary_candidate, summary_continuation, summary_request,
@@ -1407,7 +1407,7 @@ impl<'a> Executor<'a> {
 		let request = if let Some((mut request, rendered)) = continuation {
 			rendered_dependencies = Some(rendered);
 			request.routing_run = Some(run.id);
-			request.cache_breakpoints = cache_breakpoints;
+			request.cache_breakpoints = prompt_cache == CacheResolution::Markers;
 
 			request
 		} else {
@@ -1663,6 +1663,10 @@ impl<'a> Executor<'a> {
 				request.cache_scope.clone().or(summary_cache_scope),
 				UsagePurpose::Summary,
 				Some(aidash_domain::model_call::Purpose::CompactionSummary),
+				CacheDecision {
+					resolution: prompt_cache,
+					breakpoints: request.cache_breakpoints,
+				},
 			)
 			.await;
 			if let Some(probe) = &mut probe {
@@ -1873,7 +1877,7 @@ impl<'a> Executor<'a> {
 							plan,
 							tools,
 							Some(&retry_key),
-							cache_breakpoints,
+							prompt_cache,
 						))
 						.await;
 					}
@@ -2299,10 +2303,9 @@ impl<'a> Executor<'a> {
 					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
 					.await?;
 				let model_cfg = run_model_config(run,model_entry.config)?;
-				// Registration enforces the same pairing; never drop an opt-in
-				// silently or send breakpoints to another route (ADR 0019).
-				model_cfg.require_prompt_cache(agent.prompt_cache)?;
-				let explicit_cache = agent.prompt_cache == PromptCache::Explicit;
+				// The person may have chosen the model, so caching is decided here
+				// and each attempt's Cache Diagnostic records it (ADR 0115).
+				let prompt_cache = model_cfg.resolve_prompt_cache(agent.prompt_cache);
 				let input_format = aidash_domain::provider::InputFormat::for_model(&model_cfg);
 				let window =model_cfg.context_window;
 				let mut policy = context::policy::Effective::of(agent.context_policy.as_ref());
@@ -3352,7 +3355,7 @@ impl<'a> Executor<'a> {
 								})
                                 .ok_or_else(|| { Error::Conflict("human Journal event is missing".into())
 								})?;
-						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache,)).await {
+						} match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, prompt_cache,)).await {
                             Err(Error::Context(context::recovery::Failure::SummaryInvalid))
 								if rejected.is_some()
 									&& planning.shape.media.is_empty()
@@ -3409,7 +3412,7 @@ impl<'a> Executor<'a> {
 				// Catch-up and media-deferral steps narrow or clear the tools,
 				// which precede the cached prefix, so a cache write there would
 				// never be read; they carry no breakpoints (ADR 0019).
-				request.cache_breakpoints = explicit_cache
+				request.cache_breakpoints = prompt_cache == CacheResolution::Markers
 					&& (fixed_tools
 						|| !run_message_catchup && !media.defer_human && !media.defer_selected);
 				request.routing_run = Some(run.id);
@@ -3517,7 +3520,8 @@ impl<'a> Executor<'a> {
 						.unwrap_or_default();
 					let mut progress = progress::ProgressBuffer::withholding_text(started, false)
 						.with_spool_capture(capture, self.environment.worker_spool(), capture_tenant);
-					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
+					let decision = CacheDecision { resolution: prompt_cache, breakpoints: request.cache_breakpoints };
+					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None, decision).await;
 					if let Some(probe) = &mut progress.cache {
 						probe.fixed_instruction_bytes = floor;
 						probe.index = index.clone();

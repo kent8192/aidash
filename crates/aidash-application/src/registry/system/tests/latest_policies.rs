@@ -25,8 +25,6 @@ const UNDECLARED_SOURCE: &str = "registered source without a declaration";
 /// `(subject, policy, Issues)`. An entry that no longer lags fails the test, so
 /// the change that resolves the Issue deletes its entries.
 const PHASED: &[(&str, &str, &[u32])] = &[
-	// Registration writes a cache choice that the Harness should make.
-	(AGENT, "prompt_cache", &[2133]),
 	(AGENT, "exposure", &[2136, 2137]),
 	(configurator::ID, "exposure", &[2136, 2137]),
 ];

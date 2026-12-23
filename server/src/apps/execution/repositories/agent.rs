@@ -2063,7 +2063,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				config.harness_contract,
 			)
 			.map_err(aidash_application::Error::ProjectionRetired)?,
-			prompt_cache: config.prompt_cache.unwrap_or_default(),
+			prompt_cache: config.prompt_cache,
 		})
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {
