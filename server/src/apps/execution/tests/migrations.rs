@@ -381,6 +381,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0332_card_judge_requests"),
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
+	("execution", "0335_journal_maintenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -681,6 +682,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0332_card_judge_requests"),
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
+	("execution", "0335_journal_maintenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -776,6 +778,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0197_tenant_secret_claims_state"),
 	("identity", "0198_provider_credential_claims"),
 	("identity", "0199_provider_credential_claims_state"),
+	("identity", "0201_journal_retention"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1024,6 +1027,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0332_card_judge_requests"),
 	("execution", "0333_drive_job_staging"),
 	("execution", "0334_drive_job_staging_state"),
+	("execution", "0335_journal_maintenance"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1140,6 +1144,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0083_memory_verification"),
 	("knowledge", "0084_memory_start_deliveries"),
 	("knowledge", "0085_memory_hint_sources"),
+	("knowledge", "0086_memory_reconciliation"),
+	("knowledge", "0087_memory_reconciliation_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1233,9 +1239,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0135_extraction_claims"]);
-	assert_eq!(head("identity"), ["0199_provider_credential_claims_state"]);
-	assert_eq!(head("execution"), ["0334_drive_job_staging_state"]);
-	assert_eq!(head("knowledge"), ["0085_memory_hint_sources"]);
+	assert_eq!(head("identity"), ["0201_journal_retention"]);
+	assert_eq!(head("execution"), ["0335_journal_maintenance"]);
+	assert_eq!(head("knowledge"), ["0087_memory_reconciliation_state"]);
 	assert_eq!(head("workspaces"), ["0156_queue_limit_tombstones"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1252,7 +1258,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		199
+		200
 	);
 	let tables = migrations
 		.iter()
@@ -2700,14 +2706,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0335_policy_probe")
+		.get_migration("execution", "0336_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0334_drive_job_staging_state".to_owned()
+			"0335_journal_maintenance".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2987,6 +2993,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3598,7 +3605,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		199
+		200
 	);
 }
 
@@ -3977,6 +3984,11 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 			"memory_sharing_grants",
 			"memory_document_sources",
 			"memory_revocation_fences",
+			"memory_fact_supersessions",
+			"memory_fact_supersession_sources",
+			"memory_fact_undo_pins",
+			"memory_reconciliation_states",
+			"memory_verified_counter_evidence",
 		],
 	)
 	.await;
@@ -5859,6 +5871,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9723,6 +9736,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10022,6 +10036,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -10329,6 +10344,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -11125,6 +11141,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -11329,6 +11346,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -11565,6 +11583,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -11746,6 +11765,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -12051,6 +12071,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 
@@ -12259,6 +12280,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -13005,6 +13027,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0332_card_judge_requests"),
 			("execution", "0333_drive_job_staging"),
 			("execution", "0334_drive_job_staging_state"),
+			("execution", "0335_journal_maintenance"),
 		])
 		.await;
 	let tenant = "call-owner";

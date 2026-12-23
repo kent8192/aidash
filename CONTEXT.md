@@ -955,6 +955,18 @@ _Avoid_: observation, mental model, derived fact
 A structured summary of one Run or source revision produced during Dreaming's extraction pass, serving as the compact input for synthesis and regeneration even after a Context Journal expires or is archived.
 _Avoid_: rollout summary, raw memory
 
+**Episode Fact**:
+An individual source-backed statement with a host-assigned identity and canonical source timestamp inside a Memory Episode, immutable once recorded and evaluated individually during Memory Reconciliation.
+_Avoid_: claim (collides with transaction Claim), memory unit
+
+**Memory Reconciliation**:
+The independent asynchronous Dreaming pass that resolves contradictions and duplicates across eligible Episode Facts (and attaches counter-evidence to Verified amendments) using Stage 1 text comparison and Stage 2 canonical source freshness, without blocking deterministic topic rebuilds or unshare paths.
+_Avoid_: memory consolidation, claim reconciliation, dreaming judge
+
+**Fact Supersession**:
+An independent, role-tagged provenance record from Memory Reconciliation stating that one Episode Fact completely replaces or duplicates another, excluding the superseded Episode Fact from Memory Topic synthesis without mutating its Memory Episode and reverting dynamically if the winning provenance is revoked or a person pins the superseded fact via Undo.
+_Avoid_: claim supersession, unit overwrite, retraction
+
 **Memory Lookup**:
 The Internal Preinstalled read-only progressive navigation tools (`memory_list`, bounded POSIX Extended Regular Expression subset `memory_grep` with cursor pagination, and line-range `memory_read`) an Agent uses in parallel `Tool Batch` calls to inspect authorized Memory Documents.
 _Avoid_: Recall (collides with Marketplace Recall), Memory REPL, Journal Query

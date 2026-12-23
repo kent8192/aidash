@@ -72,6 +72,8 @@ pub(crate) enum Purpose {
 	DriveJob,
 	/// The bytes of one `core_objects` row, which take over from the reservation.
 	Object,
+	/// The compressed events of a closed Context Journal (ADR 0243).
+	JournalArchive,
 }
 
 impl Purpose {
@@ -84,6 +86,7 @@ impl Purpose {
 			Self::SpaceBase => "space_base",
 			Self::DriveJob => "drive_job",
 			Self::Object => "object",
+			Self::JournalArchive => "journal_archive",
 		}
 	}
 

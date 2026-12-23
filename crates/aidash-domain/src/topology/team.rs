@@ -36,6 +36,19 @@ fn is_zero(value: &u64) -> bool {
 	*value == 0
 }
 
+impl Work {
+	/// Every text that this work carries. An empty one says that the holder has
+	/// already received it, so a caller must not fill it.
+	pub(crate) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		self.pieces
+			.iter_mut()
+			.flat_map(|piece| [Some(&mut piece.message), piece.given.as_mut()])
+			.flatten()
+			.chain(self.answers.values_mut().flatten())
+			.filter(|text| !text.is_empty())
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Piece {
 	#[serde(default, skip_serializing_if = "Option::is_none")]

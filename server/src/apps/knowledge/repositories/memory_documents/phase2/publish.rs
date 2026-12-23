@@ -221,13 +221,25 @@ pub(super) async fn commit(
 		if live.len() != current.len() || current.values().any(|d| !live.contains(&d.id)) {
 			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 		}
+		// An Undo or a new verdict during the synthesis makes this output stale.
+		let verdicts = reconciliation_store::load_active(
+			tx,
+			&job.tenant,
+			&job.scope,
+			&input.facts,
+			&input.confirmed,
+		)
+		.await?;
+		if verdicts.undecided || verdicts.generation() != input.reconciliation {
+			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
+		}
 		let mut pages = pages;
 		let paths = synthesis::attach_part_links(&job.path, &mut pages)?;
 		let split = pages.len() > 1;
 		struct QualifyingPage {
 			doc: Document,
 			sources: Sources,
-			evidence: usize,
+			exact_evidence: usize,
 			nodes: BTreeSet<String>,
 			procedure_like: bool,
 			multi_task_like: bool,
@@ -235,26 +247,12 @@ pub(super) async fn commit(
 		let mut qualifying_pages: Vec<QualifyingPage> = Vec::new();
 		for (i, mut page) in pages.into_iter().enumerate() {
 			let path = &paths[i];
-			// What this part itself rests on, before it takes the sources of the
-			// title and the summary.
-			let mut page_nodes: BTreeSet<String> = page
-				.sources
-				.iter()
-				.filter_map(|r| input.source_nodes.get(&r.source_id))
-				.flatten()
-				.cloned()
-				.collect();
-			if !split && page_nodes.is_empty() {
-				page_nodes = input.contributing_nodes.clone();
-			}
-			let page_procedure_like = aidash_domain::memory::tacit::is_procedure_text(&page.body)
-				|| page
-					.sources
-					.iter()
-					.any(|r| input.source_procedure.contains(&r.source_id))
-				|| (!split && input.procedure_like);
-			let page_multi_task_like = aidash_domain::memory::tacit::is_multi_task_text(&page.body)
-				|| (!split && input.multi_task_like);
+			// Only the facts on this part count, not what a verdict retired.
+			let page_nodes = std::mem::take(&mut page.contributing_nodes);
+			let page_procedure_like =
+				page.procedure_like || aidash_domain::memory::tacit::is_procedure_text(&page.body);
+			let page_multi_task_like = page.multi_task_like
+				|| aidash_domain::memory::tacit::is_multi_task_text(&page.body);
 			// This part repeats the topic's title and summary, so it also
 			// inherits their sources. Withdrawing one of them must reach it.
 			page.sources.extend(&input.title_sources);
@@ -292,13 +290,24 @@ pub(super) async fn commit(
 			let tenant_assessment = if input.tenant_dreaming_active {
 				let nodes_vec: Vec<String> = page_nodes.iter().cloned().collect();
 				doc.metadata.0["contributing_nodes"] = json!(nodes_vec);
-				let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
-					page.evidence,
-					&page_nodes,
-					page.contradiction,
-					page_procedure_like,
-					page_multi_task_like,
-				);
+				let assess = |evidence| {
+					aidash_domain::memory::tacit::evaluate_tenant_maturity(
+						evidence,
+						&page_nodes,
+						page.contradiction,
+						page_procedure_like,
+						page_multi_task_like,
+					)
+				};
+				let mut assessment = assess(page.evidence);
+				// Duplicates that a model joined mature a topic, but do not draft a
+				// Skill or Playbook (ADR 0262).
+				if assessment.maturity == KnowledgeMaturity::Candidate
+					&& assess(page.exact_evidence).maturity != KnowledgeMaturity::Candidate
+				{
+					assessment.maturity = KnowledgeMaturity::Convention;
+					assessment.candidate_kind = None;
+				}
 				let initial_maturity = if assessment.maturity
 					== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
 				{
@@ -332,7 +341,7 @@ pub(super) async fn commit(
 				qualifying_pages.push(QualifyingPage {
 					doc,
 					sources: page.sources,
-					evidence: page.evidence,
+					exact_evidence: page.exact_evidence,
 					nodes: page_nodes,
 					procedure_like: page_procedure_like,
 					multi_task_like: page_multi_task_like,
@@ -353,7 +362,7 @@ pub(super) async fn commit(
 				// The links between the parts mean nothing in one body.
 				agg_bodies
 					.extend((qp.doc.body.lines()).filter(|line| !line.starts_with("[Next part](")));
-				agg_evidence = agg_evidence.max(qp.evidence);
+				agg_evidence = agg_evidence.max(qp.exact_evidence);
 				agg_procedure |= qp.procedure_like;
 				agg_multi_task |= qp.multi_task_like;
 			}

@@ -1252,7 +1252,7 @@ PROTOCOLS = {
         "record_sources": {"commit_read_membership"},
         "record_registry_reads": {"commit_read_membership"},
     },
-    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
+    "execution/repositories/context_journal.rs": {"read_journal": {"commit_read_membership"}},
     "identity/services/peer/reads.rs": {"track_discovery": {"commit_read_membership"}},
     "identity/models/tenant_administration.rs": {"record_denial": {"begin_audit"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
@@ -2653,6 +2653,11 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/memory.rs", "mutate"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_acknowledge"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_list"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_pin_clear"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersession_undo"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersessions_list"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "units"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
@@ -5577,7 +5582,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2895
+FORBIDDEN_BASELINE = 2893
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")

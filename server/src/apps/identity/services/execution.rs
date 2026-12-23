@@ -6334,6 +6334,7 @@ pub async fn details_page(
 		intervention: details.intervention,
 		intervention_detail: details.intervention_detail,
 		memory_notice_received: details.memory_notice_received.then_some(true),
+		journal_state: details.journal_state,
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,
 		egress_waits: details.egress_waits,
