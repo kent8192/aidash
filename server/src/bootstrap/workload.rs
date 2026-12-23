@@ -176,7 +176,9 @@ impl Issuer {
 		};
 		if binding != &request.identity {
 			tracing::warn!(bound = %binding.dns_name(), requested = %request.identity.dns_name(), "refused Workload enrolment");
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let ca = self.current_authority().await?;
 		let now = Utc::now();

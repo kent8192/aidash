@@ -83,7 +83,10 @@ async fn a_refusal_is_recorded_when_its_rollback_cannot_be_confirmed(
 		},
 	))
 	.await;
-	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	assert!(
+		matches!(&refused, Err(error) if error.is_forbidden()),
+		"{refused:?}"
+	);
 
 	let audits = Query::select()
 		.column("data")

@@ -583,7 +583,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	assert!(f.records("embedding_attempts").await.is_empty());
 
 	// Drop the sender just beyond the durable dispatch boundary, without
@@ -791,7 +791,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(&refused, Err(error) if error.is_forbidden()));
 	let after = f.records("embedding_attempts").await;
 	assert_eq!(after.len(), before.len());
 	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");

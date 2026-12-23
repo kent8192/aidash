@@ -1178,7 +1178,9 @@ impl From<Error> for aidash_application::Error {
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
-			Error::CredentialForbidden(_) => Self::Forbidden,
+			Error::CredentialForbidden(_) => {
+				Self::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			}
 			Error::CredentialUnauthorized(_) => Self::Unauthorized,
 			// Work stopped by a Tenant Deletion pauses like any refused authority. The note
 			// names the check where it reaches the application, so every source of the error
@@ -1190,7 +1192,7 @@ impl From<Error> for aidash_application::Error {
 						None,
 					),
 				);
-				Self::Forbidden
+				Self::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
 			}
 			Error::AuthorityRefused(refusal) => Self::AuthorityRefused(refusal),
 			Error::ResumeBlocked(block) => Self::ResumeBlocked(block),
@@ -1278,6 +1280,6 @@ impl From<aidash_domain::semantic::remote::ContractError> for Error {
 
 impl From<aidash_domain::transactions::MissingParticipant> for Error {
 	fn from(_: aidash_domain::transactions::MissingParticipant) -> Self {
-		Self::Forbidden
+		Self::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
 	}
 }

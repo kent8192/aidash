@@ -1223,11 +1223,15 @@ async fn an_obtained_result_is_saved_through_contention_and_a_lost_commit_reply(
 	let refusals = AtomicU32::new(0);
 	let refused = persist_result("result_probe", policy, Duration::from_secs(5), |_| {
 		refusals.fetch_add(1, Ordering::Relaxed);
-		async { Err::<(), _>(Error::Forbidden) }
+		async {
+			Err::<(), _>(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
+		}
 	})
 	.await
 	.unwrap_err();
-	assert!(matches!(refused, Error::Forbidden));
+	assert!(refused.is_forbidden());
 	assert_eq!(refusals.load(Ordering::Relaxed), 1);
 
 	// Lasting contention ends with the window and reports its own cause.

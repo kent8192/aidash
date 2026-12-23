@@ -1017,10 +1017,9 @@ mod tests {
 
 		// Non-owner bob is forbidden.
 		let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Child Run credential (parent_id IS NOT NULL) is forbidden even for alice.
@@ -1050,10 +1049,9 @@ mod tests {
 			subject: "alice".into(),
 		};
 		let mut child_access = Access::begin(&env.store, &child_alice).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut child_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut child_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.

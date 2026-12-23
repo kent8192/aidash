@@ -258,7 +258,10 @@ async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: Database
 	.unwrap()
 	.unwrap();
 	let result = paused.resume().await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(&result, Err(error) if error.is_forbidden()),
+		"{result:?}"
+	);
 	upload.assert_unpublished(&db).await;
 	let decisions = upload
 		.authorization
@@ -703,7 +706,7 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 		},
 	))
 	.await;
-	assert!(matches!(aborted, Err(Error::Forbidden)));
+	assert!(matches!(&aborted, Err(error) if error.is_forbidden()));
 	upload.assert_unpublished(&db).await;
 	let fresh = upload.attach().await.unwrap();
 	upload.assert_published(&db, fresh.id).await;
