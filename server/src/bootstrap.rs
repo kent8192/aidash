@@ -2412,11 +2412,13 @@ pub(crate) fn worker_task_scope<'a>(
 pub(crate) fn scoped_media<'a>(
 	access: &'a mut crate::authorization::access::Access,
 	store: &'a Store,
+	render: &'a mut Option<crate::apps::workspaces::repositories::media::stored::Render>,
 ) -> crate::apps::workspaces::repositories::media::ScopedMedia<'a> {
 	crate::apps::workspaces::repositories::media::ScopedMedia {
 		access,
 		store,
 		pending: None,
+		render,
 	}
 }
 

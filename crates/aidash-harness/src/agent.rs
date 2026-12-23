@@ -6506,7 +6506,7 @@ async fn resolve_model_input_media(
 	} else {
 		guard
 			.ok_or(Error::Forbidden)?
-			.human_message_media(messages, model)
+			.human_message_media(outside, messages, model)
 			.await?
 	};
 	let selected_part_count = selected_parts.len();

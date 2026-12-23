@@ -956,6 +956,7 @@ mod tests {
 		}
 		async fn human_message_media(
 			&self,
+			_: &mut aidash_application::OutsideTx,
 			_: &[(i64, Uuid)],
 			_: &ModelConfig,
 		) -> Result<HumanMediaBatch> {

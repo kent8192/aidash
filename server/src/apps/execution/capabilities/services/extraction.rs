@@ -572,28 +572,6 @@ pub(crate) async fn render_page(
 	))
 }
 
-/// The PNG of a page a `file_read` drew, checked against its digest.
-pub(crate) async fn page_image(store: &Store, tenant: &str, digest: &str) -> Result<Vec<u8>> {
-	let blobs = store.capabilities.blob_store().await?;
-	let mut reader = blobs
-		.get(
-			tenant,
-			digest
-				.parse()
-				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
-			None,
-		)
-		.await?
-		.ok_or_else(|| Error::NotFound("page image unavailable; draw the page again".into()))?;
-	let mut bytes = Vec::new();
-	reader.read_to_end(&mut bytes).await?;
-	use sha2::Digest as _;
-	if format!("{:x}", sha2::Sha256::digest(&bytes)) != digest {
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;

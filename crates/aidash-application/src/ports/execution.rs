@@ -1093,6 +1093,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
+		outside: &mut crate::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;

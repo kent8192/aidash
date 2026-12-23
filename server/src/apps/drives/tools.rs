@@ -14,7 +14,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ops::Range;
-use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 mod search;
@@ -557,11 +556,6 @@ fn rendered_drive_page_binds_only_the_requested_node_and_version() {
 	result["selection"] = json!({});
 	assert!(behavior.model_media_selection(&call, &result).is_err());
 }
-/// A selected Drive image for the next inference, read in parts straight
-/// into its base64 request part so only that copy is held, never the bytes
-/// beside it (#1168). The request body still carries the whole image: no size
-/// of Aidash's own bounds it, and a provider that refuses it says so as
-/// `provider_input_too_large` (#1168 decision 12, ADR 0146).
 /// Metadata-only lookup for a selected Drive image (no full bytes loaded, ADR 0246).
 pub(crate) async fn model_file_metadata(
 	access: &mut Access,
@@ -584,62 +578,3 @@ pub(crate) async fn model_file_metadata(
 	}
 	Ok(file)
 }
-
-pub(crate) async fn model_file(
-	store: &Store,
-	access: &mut Access,
-	selection: &aidash_domain::media::DriveFileSelection,
-) -> Result<(String, aidash_domain::provider::ContentPart)> {
-	if !db::source_visible(access, selection.drive_entry).await? {
-		return Err(Error::Forbidden);
-	}
-	let tenant = access.identity.tenant.clone();
-	let query = db::select("drive_entries", &tenant)
-		.and_where(db::col("id").eq(Expr::value(selection.drive_entry)))
-		.to_owned();
-	let file = db::rows::<db::Entry>(access.tx.as_mut(), &query)
-		.await?
-		.pop()
-		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?
-		.file;
-	if file.digest != selection.expected_digest || !file.media_type.starts_with("image/") {
-		return Err(Error::Conflict("Drive model image changed".into()));
-	}
-	let digest = file
-		.digest
-		.parse()
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let blobs = store.capabilities.blob_store().await?;
-	let reader = blobs
-		.get(&tenant, digest, None)
-		.await?
-		.ok_or_else(|| Error::NotFound("Drive file bytes not found".into()))?;
-	let part = encode_image(&file.media_type, reader).await?;
-	// The bytes read must be the file the selection named.
-	if !matches!(&part, aidash_domain::provider::ContentPart::EncodedImage { sha256, .. } if *sha256 == file.digest)
-	{
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok((file.path, part))
-}
-
-/// Encode an image as it is read, a part at a time.
-pub(super) async fn encode_image(
-	media_type: &str,
-	mut reader: impl tokio::io::AsyncRead + Unpin,
-) -> Result<aidash_domain::provider::ContentPart> {
-	let mut builder = aidash_domain::provider::EncodedImageBuilder::new(media_type)?;
-	// A multiple of 3 keeps every part but the last on whole base64 groups.
-	let mut buffer = vec![0_u8; 3 * 21_846];
-	loop {
-		let read = reader.read(&mut buffer).await?;
-		if read == 0 {
-			break;
-		}
-		builder.push(&buffer[..read])?;
-	}
-	builder.finish().map_err(Into::into)
-}
-
-#[cfg(test)]
-mod tests;

@@ -13,6 +13,7 @@ use crate::apps::execution::repositories::{
 	capability_objects::NewObject, operations::pods::OutsideDone,
 };
 use crate::apps::identity::repositories::execution::Grant;
+use crate::apps::workspaces::repositories::media::stored::CheckedMedia;
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::RunDetails,
@@ -3397,6 +3398,36 @@ impl WorkerAuthority {
 		}
 	}
 
+	/// Render the WAV of an attachment with the lease released and keep it
+	/// under the refreshed one.
+	pub(crate) async fn render_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		outer: &mut AuthoritySlot,
+		store: &Store,
+		run: &Run,
+		render: crate::apps::workspaces::repositories::media::stored::Render,
+	) -> Result<()> {
+		let tenant = outer.active_ref()?.identity.tenant.clone();
+		let (rendered, _visibility) = self
+			.without_pod_file_authority(
+				outer,
+				store,
+				run,
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				async {
+					render
+						.run(store, outside, &tenant)
+						.await
+						.map_err(Into::into)
+				},
+			)
+			.await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
+		let published = rendered.publish(&mut access).await;
+		access.finish(published).await
+	}
+
 	/// Run work a forked authority handed back (ADR 0255 §4) with this Run's
 	/// lease released, as a Pod file call runs the Runner: the lease is then
 	/// refreshed, must keep its identity and policy revision, and remembers
@@ -5906,37 +5937,97 @@ impl Guard {
 		store: &Store,
 		request: aidash_application::ports::execution::MediaRequest<'_>,
 	) -> Result<Vec<crate::provider::ContentPart>> {
-		aidash_application::execution::media::selected(
-			outside,
-			&mut crate::bootstrap::selected_media(
-				store,
-				&self.run,
-				self.authority(),
-				self.remote
-					.as_ref()
-					.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
-			),
-			request,
-		)
-		.await
-		.map_err(Into::into)
+		use aidash_application::ports::execution::MediaRequest;
+		let mut checked = CheckedMedia::default();
+		loop {
+			let parts = aidash_application::execution::media::selected(
+				outside,
+				&mut crate::bootstrap::selected_media(
+					store,
+					&self.run,
+					self.authority(),
+					self.remote
+						.as_ref()
+						.map(|f| crate::federation::Home::new(f.clone(), self.run.clone())),
+				),
+				request,
+			)
+			.await?;
+			// Only a new selection has its first bytes checked: a replayed one
+			// names the same digest (ADR 0246).
+			let unchecked = match request {
+				MediaRequest::Selected(_) => checked.unchecked(&parts),
+				MediaRequest::Replay(_) => Vec::new(),
+			};
+			if unchecked.is_empty() {
+				return Ok(parts);
+			}
+			self.check_media(outside, store, &mut checked, unchecked)
+				.await?;
+		}
 	}
 
 	pub async fn human_message_media(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		messages: &[(i64, Uuid)],
 		model: &crate::registry::ModelConfig,
 	) -> Result<HumanMediaBatch> {
+		let mut checked = CheckedMedia::default();
+		loop {
+			let mut slot = self.access.write().await;
+			let mut render = None;
+			let batch = aidash_application::execution::media::authorized(
+				&mut crate::bootstrap::scoped_media(slot.active_mut()?, store, &mut render),
+				self.run.thread_id,
+				messages,
+				model,
+			)
+			.await;
+			if let Some(render) = render {
+				self.authority()
+					.render_media(outside, &mut slot, store, &self.run, render)
+					.await?;
+				continue;
+			}
+			drop(slot);
+			let batch = batch?;
+			let unchecked = checked.unchecked(&batch.parts);
+			if unchecked.is_empty() {
+				return Ok(batch);
+			}
+			self.check_media(outside, store, &mut checked, unchecked)
+				.await?;
+		}
+	}
+
+	/// Check the first bytes of stored media with the lease released. The
+	/// caller then resolves them again under the refreshed lease.
+	async fn check_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		checked: &mut CheckedMedia,
+		handles: Vec<aidash_domain::media::MediaHandle>,
+	) -> Result<()> {
 		let mut slot = self.access.write().await;
-		aidash_application::execution::media::authorized(
-			&mut crate::bootstrap::scoped_media(slot.active_mut()?, store),
-			self.run.thread_id,
-			messages,
-			model,
-		)
-		.await
-		.map_err(Into::into)
+		let tenant = slot.active_ref()?.identity.tenant.clone();
+		self.authority()
+			.without_pod_file_authority(
+				&mut slot,
+				store,
+				&self.run,
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				async {
+					checked
+						.check(store, outside, &tenant, handles)
+						.await
+						.map_err(Into::into)
+				},
+			)
+			.await
+			.map(|_| ())
 	}
 
 	async fn authorize_inference_with(&self, access: &mut Access) -> Result<()> {

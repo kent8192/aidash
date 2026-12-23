@@ -310,7 +310,9 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				}
 				// Validate only the 12-byte magic header signature and metadata
 				// without loading full attachment bytes into worker memory (ADR 0246).
-				aidash_domain::provider::validate_media_header(&meta.media_type, &meta.header)?;
+				if let Some(header) = &meta.header {
+					aidash_domain::provider::validate_media_header(&meta.media_type, header)?;
+				}
 				if !aidash_domain::media::valid_sha256_hex(&meta.sha256) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 				}

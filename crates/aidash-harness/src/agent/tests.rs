@@ -1421,6 +1421,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn human_message_media(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
