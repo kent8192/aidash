@@ -98,7 +98,7 @@ async fn an_approver_tries_an_unapproved_version_until_it_serves(
 	let path = format!("/api/tenant-apps/{APP}/versions/1.0.0/trial");
 	for (input, refused) in [
 		(json!({ "settings": {} }), 400),
-		(json!({ "node": node, "settings": { "board": 1 } }), 422),
+		(json!({ "node": node, "settings": { "board": 1 } }), 400),
 		(json!({ "placement_id": Uuid::now_v7() }), 404),
 	] {
 		let (status, body) = call(&env, &alice, reqwest::Method::POST, &path, input).await;

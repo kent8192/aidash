@@ -329,7 +329,7 @@ async function mockTenantAppsDashboard(
       mutations.push({ method, path, body });
       if (!("collection" in body.settings))
         return route.fulfill({
-          status: 422,
+          status: 400,
           json: {
             code: "INVALID_SETTINGS",
             error: "placement settings failed schema validation",
