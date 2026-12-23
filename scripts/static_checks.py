@@ -6330,7 +6330,7 @@ def _scan_orm_queries(root):
         for query in _orm_queries(code):
             tables, primary = _orm_tables(query, text, code, models)
 
-            def wrong(qualifier, column):
+            def wrong(qualifier, column, tables=tables):
                 """The (table, real column) `column` misnames, if it does."""
                 candidates = [tables[qualifier]] if qualifier in tables else list(tables.values())
                 if qualifier and qualifier not in tables or any(
