@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task,
 	identity::execution::ExecutionPrincipal,
@@ -124,7 +125,7 @@ impl TransactionAuthorityScope for Scope {
 		// The policy denies disclosure, which no check may ask for (#1108).
 		if action == "transaction.disclose" {
 			self.calls.push(action.into());
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		let name = if let Some(node) = resource.attributes["node_id"].as_str() {
 			format!("{action}:{}:{node}", resource.kind)
@@ -304,7 +305,7 @@ async fn a_run_cannot_inherit_authority_for_a_different_task(
 			"transaction.prepare"
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(scope.calls, vec!["transaction.prepare", "run"]);
 }
@@ -327,7 +328,7 @@ async fn home_source_preflight_requires_its_durable_admission(
 	let result = inherit_run(&mut scope, &run, &input).await;
 	assert_eq!(result.is_ok(), permitted);
 	if !permitted {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::ForbiddenBecause(_))));
 		assert_eq!(scope.subjects, vec!["root"]);
 	}
 	assert_eq!(scope.calls, vec!["source_admission"]);
@@ -346,7 +347,7 @@ async fn a_previous_delegation_chain_cannot_be_replaced_by_another_run(
 	let run = scope.run.clone();
 	assert!(matches!(
 		inherit_run(&mut scope, &run, &input).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 }
 #[rstest]
@@ -404,7 +405,7 @@ fn preflight_discloses_only_identifiers_but_digests_the_sealed_manifest(input: P
 	);
 	assert!(matches!(
 		sealed_request(&manifest, SEED, &preflight.origin, "aidash://missing"),
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 }
 

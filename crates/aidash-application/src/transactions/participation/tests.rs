@@ -3,6 +3,7 @@ use crate::ports::transactions::{
 	coordination::{CoordinatorRepository, ParticipantTransport, RecoveryBatch, RecoveryScope},
 	participation::{ParticipantOps, PendingParticipants},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::transactions::{
 	CoordinatorTransition, Isolation, Manifest, Mutation, Participant as Node,
 	authority::{Decision, Status},
@@ -276,7 +277,7 @@ impl ParticipantRepository for Adapter {
 			(state.deny_admission, state.admitted)
 		};
 		if deny {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
 		if !admitted {
 			return Ok(None);
@@ -402,7 +403,7 @@ async fn new_reservation_requires_live_admission_after_rolling_back_its_probe(ma
 			.participant()
 			.reserve(&manifest.coordinator, &share(&manifest))
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 	));
 	assert_eq!(
 		adapter.log(),
@@ -747,7 +748,7 @@ async fn sender_must_be_the_named_coordinator_before_any_persistence(
 			.participant()
 			.reserve("aidash://other/airy-hawk-2lu4as22", &share(&manifest))
 			.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
 }
@@ -800,15 +801,15 @@ async fn a_share_whose_part_is_for_another_node_is_refused(
 	let participant = adapter.participant();
 	assert!(matches!(
 		participant.reserve(&manifest.coordinator, &other).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		participant.prepare(&manifest.coordinator, &other).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert!(matches!(
 		participant.finish(&manifest.coordinator, &other).await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope))
 	));
 	assert_eq!(adapter.log(), Vec::<String>::new());
 }
