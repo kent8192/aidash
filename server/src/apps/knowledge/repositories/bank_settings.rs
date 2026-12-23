@@ -42,6 +42,7 @@ pub struct Settings {
 	pub provider: EntityRef,
 	pub revision: i64,
 }
+
 /// [`get`] for a bank the caller names: one without settings reads like a hidden one.
 pub(crate) async fn require(lease: &mut Lease<'_>, bank: &Bank) -> Result<Settings> {
 	get(lease, bank).await?.ok_or(Error::ForbiddenBecause(
