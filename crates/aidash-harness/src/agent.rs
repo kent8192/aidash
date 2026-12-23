@@ -212,14 +212,6 @@ impl<'a> Executor<'a> {
 				Phase::Dispatch,
 				false,
 			))),
-			Err(Error::NotFound(message)) => {
-				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
-				Ok(Outcome::Refused(boundary::classified(
-					&CallError::NotFound(message),
-					Phase::Dispatch,
-					!tool.replay_safe,
-				)))
-			}
 			Err(Error::ToolNotDelivered {
 				message,
 				retry_after,
@@ -312,7 +304,13 @@ impl<'a> Executor<'a> {
 				return refused(CallError::InputUnreadable(error.to_string()), false);
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+			// An absent row and a hidden one read alike (ADR 0258), so the words of the check
+			// go to the log only.
+			Err(Error::NotFound(message)) => {
+				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
+				return refused(CallError::NotFound, !tool.replay_safe);
+			}
+			Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized)) => {
 				match note {
 					Some(note) => AuthorityRefusal {
 						tool: tool.name.to_owned(),
@@ -322,6 +320,10 @@ impl<'a> Executor<'a> {
 						call: None,
 					},
 					None => {
+						if let Some(reason) = error.forbidden_reason() {
+							tracing::info!(run_id = %run.id, tool = tool.name, key, ?reason, "tool call refused");
+							return refused(CallError::Reasoned(reason), !tool.replay_safe);
+						}
 						tracing::warn!(
 							run_id = %run.id,
 							tool = tool.name,
@@ -590,11 +592,6 @@ impl<'a> Executor<'a> {
 				match Self::tool_step_result(run, &key, tool, Phase::BeforeDispatch, outcome) {
 					Ok(Ok(())) => continue,
 					Ok(Err(refused)) => refused,
-					Err(Error::NotFound(message)) => boundary::classified(
-						&CallError::NotFound(message),
-						Phase::BeforeDispatch,
-						false,
-					),
 					Err(error) => return Err(error),
 				};
 			if !resumed {
@@ -4760,12 +4757,7 @@ impl<'a> Executor<'a> {
 				}
 				// Retrieval must have current authority before any resource is fetched.
 				if let Some(guard) = guard {
-					tool_step!(Phase::BeforeDispatch, call, async {
-						guard.tool(&call, &contract).await.map_err(|error| match error {
-							Error::NotFound(message) => Error::Invalid(message),
-							error => error,
-						})
-					});
+					tool_step!(Phase::BeforeDispatch, call, guard.tool(&call, &contract));
 				}
 				// A person who asked not to be asked is not asked by the model either.
 				if contract.behavior.continuation == Continuation::Human
@@ -6306,7 +6298,9 @@ impl InferenceRecheck {
 
 /// The refusal that ended the race. The watch signals only when it has one.
 fn refused(checked: Result<()>) -> Error {
-	checked.err().unwrap_or(Error::Forbidden)
+	checked.err().unwrap_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::AuthorityChanged,
+	))
 }
 
 enum Inference {
@@ -6498,7 +6492,9 @@ async fn resolve_model_input_media(
 		Vec::new()
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.model_media(outside, MediaRequest::Selected(selections))
 			.await?
 	};
@@ -6515,7 +6511,9 @@ async fn resolve_model_input_media(
 		}
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?
 			.human_message_media(messages, model)
 			.await?
 	};

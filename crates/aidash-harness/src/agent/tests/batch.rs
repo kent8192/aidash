@@ -39,7 +39,7 @@ struct Lab {
 	dropped: AtomicUsize,
 	/// The next N admissions fail as if the worker stopped after batch admission.
 	admit_failures: AtomicUsize,
-	/// The next N admissions return Forbidden, with a note if configured.
+	/// The next N admissions are refused by policy, with a note if configured.
 	admit_refusals: AtomicUsize,
 	admit_policy: AtomicBool,
 	cancel: watch::Sender<bool>,
@@ -230,7 +230,9 @@ impl ExecutionTool for Probe {
 			if self.lab.admit_policy.load(SeqCst) {
 				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("file.read")));
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 		Ok(input)
 	}
@@ -308,6 +310,8 @@ struct Desk {
 	denied: Mutex<BTreeSet<String>>,
 	/// Calls naming a definition the Registry lacks: the gate answers `NotFound` (#813).
 	missing: Mutex<BTreeSet<String>>,
+	/// Calls naming a row the gate hides from the caller.
+	hidden: Mutex<BTreeSet<String>>,
 	/// Calls the gate refuses with an Authority Pause (the Tenant policy denies them).
 	refused: Mutex<BTreeSet<String>>,
 	/// Every call the gate was asked about.
@@ -346,6 +350,9 @@ impl Bench {
 	}
 	fn miss(&self, call: &str) {
 		self.0.missing.lock().unwrap().insert(call.into());
+	}
+	fn hide(&self, call: &str) {
+		self.0.hidden.lock().unwrap().insert(call.into());
 	}
 	/// A person's Run message the Run accepted after its response was stored.
 	fn accept_message(&self, seq: i64, content: &str) {
@@ -510,6 +517,7 @@ fn bench(
 		slots,
 		denied: Mutex::new(BTreeSet::new()),
 		missing: Mutex::new(BTreeSet::new()),
+		hidden: Mutex::new(BTreeSet::new()),
 		refused: Mutex::new(BTreeSet::new()),
 		consulted: Mutex::new(vec![]),
 		inputs: Mutex::new(vec![]),
@@ -1045,6 +1053,11 @@ impl ExecutionAuthority for Bench {
 		}
 		if self.0.missing.lock().unwrap().contains(&call.id) {
 			return Err(Error::NotFound(format!("{} names no definition", call.id)));
+		}
+		if self.0.hidden.lock().unwrap().contains(&call.id) {
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			));
 		}
 		Ok(())
 	}
@@ -2141,13 +2154,13 @@ fn refused_by_policy(action: &str) -> Error {
 		aidash_domain::tool::RefusalCheck::Policy,
 		Some(action),
 	));
-	Error::Forbidden
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied)
 }
 
 #[tokio::test]
 async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
 	// Arrange
-	let lab = Lab::new(|_, _| async { Err(Error::Forbidden) }.boxed());
+	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
 	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -2189,7 +2202,7 @@ async fn not_found_is_a_call_error_even_after_a_swallowed_denial() {
 	let result = &adopted(&run)[0].1;
 	assert_eq!(result["status"], "rejected", "{result}");
 	assert_eq!(result["error"]["code"], "not_found", "{result}");
-	assert_eq!(result["error"]["quotes"][0]["text"], "file unavailable");
+	assert!(!result.to_string().contains("file unavailable"), "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2201,7 +2214,81 @@ async fn not_found_from_an_unsafe_tool_says_it_may_have_partly_happened() {
 	let result = &adopted(&run)[0].1;
 	assert_eq!(result["status"], "uncertain", "{result}");
 	assert_eq!(result["error"]["code"], "not_found", "{result}");
-	assert_eq!(result["error"]["quotes"][0]["text"], "preview unavailable");
+	assert!(
+		!result.to_string().contains("preview unavailable"),
+		"{result}"
+	);
+}
+
+/// What the model reads for a call of `tool` that ends with `error`.
+async fn result_of_a_failed_call(tool: &'static str, error: fn() -> Error) -> Value {
+	let lab = Lab::new(move |_, _| async move { Err(error()) }.boxed());
+	let (bench, mut run) = bench(&lab, &[tool], 1, None);
+	advance(&bench, &mut run).await.unwrap();
+	adopted(&run)[0].1.clone()
+}
+
+#[rstest]
+#[case::replay_safe("file_read")]
+#[case::unsafe_to_replay("unsafe_test")]
+#[tokio::test]
+async fn an_absent_row_and_a_hidden_one_give_the_model_the_same_bytes(#[case] tool: &'static str) {
+	// Arrange and act
+	let absent = result_of_a_failed_call(tool, || Error::NotFound("task 7 not found".into())).await;
+	let hidden = result_of_a_failed_call(tool, || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+	})
+	.await;
+	let elsewhere = result_of_a_failed_call(tool, || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope)
+	})
+	.await;
+	// Assert
+	assert_eq!(absent["error"]["code"], "not_found", "{absent}");
+	assert_eq!(hidden.to_string(), absent.to_string());
+	assert_eq!(elsewhere.to_string(), absent.to_string());
+}
+
+#[rstest]
+#[case::one_call(&["file_read"], None)]
+#[case::batch(&["file_read", "file_read"], Some(ToolSlots::new(2)))]
+#[tokio::test]
+async fn the_gate_refuses_an_absent_and_a_hidden_call_with_the_same_bytes(
+	#[case] tools: &[&'static str],
+	#[case] slots: Option<ToolSlots>,
+) {
+	// Arrange
+	let absent_lab = Lab::echo();
+	let (absent_bench, mut absent_run) = bench(&absent_lab, tools, tools.len(), slots.clone());
+	let hidden_lab = Lab::echo();
+	let (hidden_bench, mut hidden_run) = bench(&hidden_lab, tools, tools.len(), slots);
+	absent_bench.miss(
+		&absent_run.state.tool().unwrap().response.tool_calls[0]
+			.id
+			.clone(),
+	);
+	hidden_bench.hide(
+		&hidden_run.state.tool().unwrap().response.tool_calls[0]
+			.id
+			.clone(),
+	);
+	// Act
+	advance(&absent_bench, &mut absent_run).await.unwrap();
+	advance(&hidden_bench, &mut hidden_run).await.unwrap();
+	// Assert
+	let absent = &adopted(&absent_run)[0].1;
+	assert_eq!(absent["error"]["code"], "not_found", "{absent}");
+	assert_eq!(adopted(&hidden_run)[0].1.to_string(), absent.to_string());
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_reason_and_no_note_tells_the_model_why() {
+	let result = result_of_a_failed_call("file_read", || {
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::LocalRunOnly)
+	})
+	.await;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "local_run_only", "{result}");
 }
 
 /// The fields of every event logged since `capture_logs` first ran. The subscriber is global
@@ -2377,7 +2464,7 @@ async fn a_refused_error_from_a_batched_call_is_a_call_error() {
 
 #[tokio::test]
 async fn batched_calls_do_not_see_each_others_notes() {
-	// Arrange: call 0 leaves a note and ends with NotFound; call 1 ends with a bare Forbidden.
+	// Arrange: call 0 leaves a note and ends with NotFound; call 1 is refused without a note.
 	let lab = Lab::new(|_, call| {
 		async move {
 			if call.path == "p0" {
@@ -2389,7 +2476,9 @@ async fn batched_calls_do_not_see_each_others_notes() {
 				Err(Error::NotFound("gone".into()))
 			} else {
 				tokio::task::yield_now().await;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 		.boxed()
@@ -2402,9 +2491,9 @@ async fn batched_calls_do_not_see_each_others_notes() {
 	);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
-	// Assert: call 1 saw no note, so it is an unclassified Rejected Call, not a pause.
+	// Assert: call 1 saw no note, so it is a Rejected Call with its own reason, not a pause.
 	let results = adopted(&run);
-	assert_eq!(results[1].1["error"]["code"], "refused_internally");
+	assert_eq!(results[1].1["error"]["code"], "policy_denied");
 }
 
 #[tokio::test]
@@ -2419,7 +2508,7 @@ async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
 	);
 	advance(&bench, &mut run).await.unwrap();
 	let results = adopted(&run);
-	assert_eq!(results[0].1["error"]["code"], "refused_internally");
+	assert_eq!(results[0].1["error"]["code"], "policy_denied");
 	assert_eq!(results[1], expected(&[(1, read("p1"))])[0]);
 	assert_eq!(lab.attempts.lock().unwrap().len(), 1);
 }
@@ -2513,7 +2602,9 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 			aidash_domain::tool::RefusalCheck::Catalog,
 			Some("model.infer"),
 		));
-		at_stage("compaction")(Error::Forbidden)
+		at_stage("compaction")(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		))
 	})
 	.await;
 	let Error::AuthorityRefused(refusal) = error else {

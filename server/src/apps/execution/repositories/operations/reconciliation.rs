@@ -486,7 +486,9 @@ impl OperationReconciliationScope for Scope<'_> {
 		.await?
 		.is_some()
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -787,7 +789,9 @@ impl OperationReconciliationScope for Scope<'_> {
 			operation,
 			self.run
 				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden)?
+				.ok_or(aidash_application::Error::Internal(
+					"the Claude gateway has no Run".into(),
+				))?
 				.id,
 			&tenant,
 			&subject,

@@ -51,7 +51,9 @@ pub(crate) fn capture_many<'a>(
 		// Every lease of one Run belongs to the Run's Tenant.
 		let tenancy = authorities
 			.first()
-			.ok_or(crate::Error::Forbidden)?
+			.ok_or(crate::Error::Internal(
+				"an embedding charge has no authority".into(),
+			))?
 			.tenancy()?;
 		for authority in authorities {
 			requests.extend(ancestors(outside, authority, store).await?);

@@ -3,12 +3,12 @@
 //! same envelope. Inside the step the Run's own readers work on the tool's receipt.
 
 use super::*;
-use aidash_domain::TaskModelRefusal;
 use aidash_domain::agent_result::{
 	AgentReply, AgentResult, Explain, Explanation, Means, Quote, QuoteAuthor, Recorded, SameCall,
 	Statement, ToolName, add_notice, restate,
 };
 use aidash_domain::capabilities::faults;
+use aidash_domain::{ForbiddenReason, TaskModelRefusal};
 use aidash_domain::{agent_code, statement};
 use std::time::Duration;
 
@@ -290,7 +290,11 @@ pub(super) enum CallError {
 	RecipientLimit(String),
 	/// The Task Model the call would start could not be used.
 	TaskModel(TaskModelRefusal),
-	NotFound(String),
+	/// The row a check named is absent. It carries no words, so that it reads exactly like a row
+	/// hidden from the caller.
+	NotFound,
+	/// A check refused for this reason, and no Authority Pause claims the refusal.
+	Reasoned(ForbiddenReason),
 	/// A check refused without saying which authority did.
 	InternalCheck,
 }
@@ -482,11 +486,8 @@ impl Explain for CallError {
 				&serde_json::to_value(refusal)
 					.map_or_else(|_| refusal.to_string(), |value| value.to_string()),
 			),
-			Self::NotFound(words) => quoting(
-				aidash_domain::forbidden::not_found(),
-				QuoteAuthor::Untyped,
-				words,
-			),
+			Self::NotFound => aidash_domain::forbidden::not_found(),
+			Self::Reasoned(reason) => reason.explain(),
 			Self::InternalCheck => Explanation::new(
 				agent_code!("refused_internally"),
 				statement!(

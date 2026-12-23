@@ -688,7 +688,9 @@ async fn one(
 /// Runs one person's operation in one transaction.
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		));
 	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -1392,7 +1394,13 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 		let result: Result<()> = async {
 			let tenant: String = row.try_get("tenant")?;
 			let route: NodeHandoff = serde_json::from_value(row.try_get("node_handoff")?)?;
-			let target = route.path.last().ok_or(Error::Forbidden)?.to_string();
+			let target = route
+				.path
+				.last()
+				.ok_or(Error::Internal(
+					"a stored Node handoff route has no target".into(),
+				))?
+				.to_string();
 			let selection: Option<aidash_domain::TaskModel> = row
 				.try_get::<Option<Value>>("task_model")?
 				.map(serde_json::from_value)
@@ -1411,7 +1419,9 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 			}
 			let access = crate::authorization::execution::proof_for_run(&f.store, &run.metadata())
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let identity = access.identity.clone();
 			access.finish(Ok(())).await?;
 			let repository = crate::apps::identity::repositories::home_execution::Repository {
@@ -1668,7 +1678,9 @@ async fn fire(
 					format!("the Requester may no longer {action} in this Thread"),
 					TickStatus::Failed,
 				));
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 		}
 		// Only a refusal stops the Duty; any other error, such as a
@@ -2274,7 +2286,10 @@ mod tests {
 
 	#[rstest]
 	#[case(Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into()), true)]
-	#[case(Error::Forbidden, true)]
+	#[case(
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted),
+		true
+	)]
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::NotFound("agent".into()), true)]
 	#[case(Error::Refused("Subnode has ended".into()), true)]

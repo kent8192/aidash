@@ -20,7 +20,9 @@ async fn approved_service(
 	.await?;
 	match usable_version(tx, &scope.tenant, &scope.node, &pin.id, Some(&pin.version)).await? {
 		Usability::Usable(entry) => Ok(entry),
-		Usability::Refused(_) => Err(Error::Forbidden),
+		Usability::Refused(_) => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		)),
 	}
 }
 
@@ -33,12 +35,17 @@ pub(crate) async fn authorize<'a>(
 	query: Option<&str>,
 	separate_home: impl AsyncFnOnce(&str, &str) -> Result<Option<&'a Store>>,
 ) -> Result<AuthorizedCall> {
-	let (kind, tail) = path.split_once('/').ok_or(Error::Forbidden)?;
-	let (id, tail) = tail.split_once('/').ok_or(Error::Forbidden)?;
-	let id = Uuid::parse_str(id).map_err(|_| Error::Forbidden)?;
+	let (kind, tail) = path.split_once('/').ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
+	let (id, tail) = tail.split_once('/').ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
+	let id = Uuid::parse_str(id)
+		.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 	if kind == "agents" {
 		let target = aidash_integrations::egress::external_agent_target(tail, query)
-			.map_err(|_| Error::Forbidden)?;
+			.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 		let admitted = admit_agent_call(store, id, token, method, separate_home).await?;
 		// A slow home lookup can outlive the Cell's permission to send.
 		external_agent_gateway_active(store, id, &admitted.tenant).await?;
@@ -47,17 +54,25 @@ pub(crate) async fn authorize<'a>(
 			expires_at: admitted.expires_at,
 			destination: admitted.destination,
 			attach: admitted.attach,
-			value: admitted.credential.ok_or(Error::Forbidden)?,
+			value: admitted.credential.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?,
 		});
 	}
 	if kind != "services" {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
-	let (service, path) = tail.split_once('/').ok_or(Error::Forbidden)?;
+	let (service, path) = tail.split_once('/').ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let scope = super::super::scope_egress::ScratchAuthority::new(store.clone(), policy.clone())
 		.authenticate(token)
 		.await?;
-	let run = scope.run_id.ok_or(Error::Forbidden)?;
+	let run = scope.run_id.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let home = separate_home(&scope.id.tenant, &scope.id.node).await?;
 	let tenant = TenancyScope::tenant(&scope.id.tenant)?;
 	let call = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -144,12 +159,16 @@ async fn authorize_in(
 		)
 	})
 	.transpose()?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotVisible,
+	))?;
 	let expires_at = record
 		.attachment_deadline
 		.take()
 		.filter(|deadline| *deadline > Utc::now())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		))?;
 	let digest = format!("{:x}", Sha256::digest(query.unwrap_or_default().as_bytes()));
 	if record.run_id != run
 		|| record.service != service
@@ -160,11 +179,18 @@ async fn authorize_in(
 		|| revoked(tx, &scope_id.tenant, run).await?
 		|| !space_services(tx, scope_id).await?.contains(service)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let pin = EntityRef {
 		id: service.to_owned(),
-		version: record.service_version.clone().ok_or(Error::Forbidden)?,
+		version: record
+			.service_version
+			.clone()
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?,
 	};
 	let entry = approved_service(tx, scope_id, &pin).await?;
 	// A live lease can still predate a withdrawal. A different definition
@@ -172,18 +198,24 @@ async fn authorize_in(
 	if let Some(authority) = home_tx.as_deref_mut()
 		&& approved_service(authority, scope_id, &pin).await? != entry
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	let definition = aidash_domain::egress::definition(&entry)?;
 	check_service_limits(store, &definition)?;
 	if !definition.methods.iter().any(|allowed| allowed == method) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let target = aidash_integrations::egress::service_target(&definition, path, query)
-		.map_err(|_| Error::Forbidden)?;
+		.map_err(|_| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied))?;
 	let destination = store.keyless.destination(&definition.base_url)?;
 	if destination == aidash_domain::keyless::Destination::Forbidden {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
+		));
 	}
 	// The operation and Run grants stay in the Node transaction. Secret
 	// metadata, material and OAuth grants must come from the Tenant's home.
@@ -212,7 +244,9 @@ async fn authorize_in(
 		record.secret_version = secret.map(|s| s.version);
 		value
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let attach = match definition.authentication {
 		aidash_domain::egress::Authentication::Bearer => Attach::Bearer,
 		aidash_domain::egress::Authentication::Header { name } => Attach::Header { name },

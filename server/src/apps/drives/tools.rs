@@ -153,7 +153,11 @@ pub(crate) async fn invoke(
 	key: &str,
 ) -> Result<Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::LocalRunOnly,
+			)))
+			.await;
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
@@ -229,7 +233,11 @@ pub(crate) async fn read(
 		drive = db::by_node(lease.tx.as_mut(), &grant.tenant, &node, true).await?;
 		let path = location.path.trim_matches('/');
 		if !grant.authority().reads(drive.closed, path) {
-			return lease.finish(Err(Error::Forbidden)).await;
+			return lease
+				.finish(Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				)))
+				.await;
 		}
 		let result =
 			super::dependencies::version(&mut lease, run, &drive, &grant, location.version, true)
@@ -297,7 +305,9 @@ pub(crate) async fn read(
 				.binding_snapshot
 				.as_deref()
 				.and_then(|snapshot| snapshot.model())
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 			let target = aidash_domain::capabilities::extraction::PageTarget::new(
 				input.page,
 				input.visual.unwrap_or_default(),
@@ -363,7 +373,9 @@ pub(crate) async fn seat_file(
 	path: &str,
 ) -> Result<(db::Grant, db::Entry)> {
 	if !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::LocalRunOnly,
+		));
 	}
 	let node = store.deployment.parse_tool_node(node)?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
@@ -841,7 +853,9 @@ pub(crate) async fn model_file_metadata(
 	selection: &aidash_domain::media::DriveFileSelection,
 ) -> Result<aidash_domain::drive::File> {
 	if !db::source_visible(access, selection.drive_entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let tenant = access.identity.tenant.clone();
 	let query = db::select("drive_entries", &tenant)
@@ -864,7 +878,9 @@ pub(crate) async fn model_file(
 	selection: &aidash_domain::media::DriveFileSelection,
 ) -> Result<(String, aidash_domain::provider::ContentPart)> {
 	if !db::source_visible(access, selection.drive_entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let tenant = access.identity.tenant.clone();
 	let query = db::select("drive_entries", &tenant)

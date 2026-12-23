@@ -2324,7 +2324,7 @@ fn finish_layout_member(
 ) -> Result<()> {
 	let kind = match member_entry {
 		snapshot::Entry::File { .. } => {
-			let d = file_digest.ok_or(Error::Forbidden)?;
+			let d = file_digest.ok_or(Error::Internal("a folded file has no digest".into()))?;
 			if let Some(expected) = meta.get("digest").and_then(|v| v.as_str()) {
 				let expected: Digest = expected
 					.parse()

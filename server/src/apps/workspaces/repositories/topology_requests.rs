@@ -116,7 +116,7 @@ async fn post_locked(
 	let (run, _) = channels::root_execution(lease, thread)
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Conflict("this Thread has no Conductor Run".into()))?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
 	// An admitted Graph View edit opens a Conductor Request under the
 	// contract (ADR 0240 §1).
@@ -360,7 +360,9 @@ async fn authorize_migration_controls(
 		super::topology::require_hold_person(access).await?;
 		let card = access.thread(thread).await?;
 		if card.attributes["owner"].as_str() != Some(access.identity.subject.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 	}
 	if let Some(plan) = &edit.migration {
@@ -1008,10 +1010,9 @@ mod tests {
 
 		// Non-owner bob is forbidden.
 		let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Child Run credential (parent_id IS NOT NULL) is forbidden even for alice.
@@ -1041,10 +1042,9 @@ mod tests {
 			subject: "alice".into(),
 		};
 		let mut child_access = Access::begin(&env.store, &child_alice).await.unwrap();
-		assert!(matches!(
-			authorize_migration_controls(&mut child_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
-		));
+		assert!(
+			matches!(&authorize_migration_controls(&mut child_access, card_id, &mode_edit).await, Err(error) if error.is_forbidden())
+		);
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.

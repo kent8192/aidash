@@ -145,7 +145,11 @@ async fn require_subnode_writable(
 		let table = match kind {
 			"task" => "tasks",
 			"run" => "task_executions",
-			_ => return Err(aidash_application::Error::Forbidden),
+			_ => {
+				return Err(aidash_application::Error::Internal(
+					"an Atomic Transaction action names an unknown Subnode record kind".into(),
+				));
+			}
 		};
 		let target = Query::select()
 			.column(Alias::new("thread_id"))
@@ -166,7 +170,9 @@ async fn require_subnode_writable(
 	.await?
 	{
 		let row = QueryRow::from_backend_row(row.into_inner());
-		let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
+		let state: String = row.get("state").ok_or(crate::Error::Internal(
+			"a stored record has no state".into(),
+		))?;
 		if state != "active" {
 			return Err(aidash_application::Error::Conflict(
 				"Subnode is dissolved".into(),
@@ -221,7 +227,9 @@ pub(super) async fn require_target_node(
 	);
 	let rows = lock_order::queries::query_all_multi(tx, entries, None, query, None).await?;
 	if rows.is_empty() {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(())
 }

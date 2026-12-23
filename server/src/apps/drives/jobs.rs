@@ -224,7 +224,11 @@ pub(super) async fn publish(
 			},
 		)
 		.await
-		.and_then(|admitted| admitted.ok_or(Error::Forbidden));
+		.and_then(|admitted| {
+			admitted.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))
+		});
 	};
 	let admitted = match admitted {
 		Ok(admitted) => admitted,
@@ -306,7 +310,9 @@ pub(super) async fn publish(
 				if !grant.authority().writes(&path)
 					|| drive::private_owner(&path).is_some() && !private_destination
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
 				}
 				let size = i64::try_from(file.size)
 					.map_err(|_| super::tools::because(DriveReason::FileSizeRange))?;
@@ -405,7 +411,9 @@ pub(super) async fn publish(
 		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let estimated_seconds = match enqueued {
 		Enqueued::Existing(value) => return Ok(value),
 		Enqueued::Created { estimated_seconds } => estimated_seconds,
@@ -456,7 +464,9 @@ async fn inline_result(
 		},
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	if value["status"] == "pending" {
 		value["estimated_seconds"] = json!(estimated_seconds);
 	}
@@ -555,7 +565,9 @@ async fn byproducts_destination(
 			let root =
 				crate::apps::workspaces::repositories::conducted::latest_root(access, thread)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 			return Ok(Some(format!(
 				"private/{requester}/tasks/{}/byproducts",
 				root.id
@@ -632,13 +644,19 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	let creator = db::rows::<Creator>(access.tx.as_mut(), &query)
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	if row.state != "active" || creator.root_subject != access.identity.subject {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let node = NodeAddress::parse(&row.node)?;
 	if node.deployment.as_str() != access.node_id || node.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	Ok(node.node)
 }
@@ -696,7 +714,9 @@ pub(crate) async fn archive_exchange(
 		let path = format!("{destination}/{}/{}", file.id, file.filename);
 		let path = drive::path(&path)?.to_owned();
 		if !grant.authority().writes(&path) {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::DriveAccessDenied,
+			));
 		}
 		changes.push(Change::Put {
 			path,
@@ -889,7 +909,9 @@ async fn publish_exchange(
 ) -> Result<db::Publication> {
 	let job = owner.job;
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	check_run_fence(access.tx.as_mut(), job).await?;
 	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
@@ -1009,11 +1031,15 @@ pub(super) async fn status(access: &mut Access, run: &Run, id: Uuid) -> Result<V
 		.await?
 		.ok_or_else(|| super::tools::raise(DriveRefusal::NotFound))?;
 	if job.task_id != run.task_id || job.author != access.identity.subject {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let (drive, _) = db::drive(access, &NodeName::parse(&job.plan.node)?, false).await?;
 	if drive.id != job.drive_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	status_value(access, &job).await
 }
@@ -1251,7 +1277,9 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 		)
 		.await;
 		if let ControlFlow::Break(admission) = rounds.settle(outside, store, attempt).await {
-			break admission?.ok_or(Error::Forbidden)?;
+			break admission?.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			))?;
 		}
 	};
 	let (staging, context) = match admission {
@@ -1285,7 +1313,9 @@ async fn execute(outside: &mut OutsideTx, store: &Store, owner: &mut Claim<'_>) 
 		async |access| publish_prepared(access, store, &run, owner, &mut prepared).await,
 	)
 	.await?
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))
 }
 
 async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName> {
@@ -1296,7 +1326,9 @@ async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName
 		|| node.as_str() != job.plan.node
 		|| access.identity.subject != job.author
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	if drive.id != job.drive_id
@@ -1324,7 +1356,9 @@ async fn publish_prepared(
 	let job = owner.job;
 	let current_node = publishing_node(access, &run.metadata()).await?;
 	if current_node.as_str() != job.plan.node {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	prepared.recheck_goal(access, run).await?;
 	check_run_fence(access.tx.as_mut(), job).await?;
@@ -1588,7 +1622,7 @@ async fn upload_reserved(
 		}
 		let next = offset
 			.checked_add(bytes.len() as u64)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Internal("the upload offset overflowed".into()))?;
 		if next > file.size {
 			return Err(Error::Conflict("OBJECT_SIZE_CHANGED".into()));
 		}

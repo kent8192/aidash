@@ -294,7 +294,9 @@ impl RunAuthority {
 				.await?;
 		}
 		if access.subjects != self.subjects {
-			return Err(NativeError::Forbidden);
+			return Err(NativeError::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(())
 	}
@@ -373,7 +375,7 @@ pub(crate) async fn open_stint(
 /// The refusal of a Scratch Space for callers that do not say why: only a
 /// file call explains it to the Agent.
 pub(crate) fn space_refused(_: Uuid, _: &'static str) -> Error {
-	Error::Forbidden
+	Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
 }
 
 /// The Scratch Space `run` may work in now, held for use until the transaction
@@ -1012,7 +1014,9 @@ pub(crate) async fn recheck_attachment_space(
 
 	let current = settle_file_context(store, access, run, space_refused)
 		.await?
-		.ok_or(aidash_application::Error::Forbidden)?;
+		.ok_or(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	if pod.scratch_space_id() != current.scratch_space_id() {
 		return Err(aidash_application::Error::Conflict(
 			"Task Scratch Space changed".into(),
@@ -1025,11 +1029,15 @@ pub(crate) async fn recheck_attachment_space(
 	// Another server process, or this one after a long idle, holds a different
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
-	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
+	let token = pod.credential.as_ref().ok_or(Error::ForbiddenBecause(
+		aidash_domain::ForbiddenReason::NotGranted,
+	))?;
 	let owner = egress_credentials::lookup_in(&mut *access.tx, &token.0)
 		.await
 		.map_err(|error| match error {
-			NativeError::Unauthorized => Error::Forbidden,
+			NativeError::Unauthorized => {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			}
 			other => other.into(),
 		})?;
 	if owner.kind != egress_credentials::RUN
@@ -1042,7 +1050,9 @@ pub(crate) async fn recheck_attachment_space(
 		|| pod.settings != current.settings
 		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
 	{
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::AuthorityChanged,
+		));
 	}
 	Ok(())
 }
@@ -1064,7 +1074,9 @@ pub(crate) async fn inspection_context(
 		.await?
 		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
 	if !space.may_use(&starter) || space.node != run.node {
-		return Err(NativeError::Forbidden.into());
+		return Err(
+			NativeError::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible).into(),
+		);
 	}
 	// The lookup must not wait on what this authority holds (ADR 0220, #1847).
 	let (context, _) = crate::database::native::beside(
@@ -1319,14 +1331,18 @@ impl PodOperationRepository for Repository<'_> {
 		let space_id: Uuid = operation.input["scratch_space_id"]
 			.as_str()
 			.and_then(|id| id.parse().ok())
-			.ok_or(NativeError::Forbidden)?;
+			.ok_or(NativeError::Internal(
+				"an operation has no readable Scratch Space id".into(),
+			))?;
 		let scope = TenancyScope::tenant(&operation.tenant)?;
 		let (task, space) = self
 			.store
 			.pool
 			.scoped_with(outside, &scope, async |tx| {
 				if run_revoked(tx, &operation.tenant, operation.run_id).await? {
-					return Err(NativeError::Forbidden);
+					return Err(NativeError::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::AuthorityChanged,
+					));
 				}
 				let task = crate::database::native::query_scalar::<Uuid>(
 					&Query::select()
@@ -1338,7 +1354,9 @@ impl PodOperationRepository for Repository<'_> {
 				)
 				.scalar_optional(&mut **tx)
 				.await?
-				.ok_or(NativeError::Forbidden)?;
+				.ok_or(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 				let space = scratch::hold_for_use(&mut **tx, &operation.tenant, space_id)
 					.await?
 					.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
@@ -1500,7 +1518,9 @@ impl Repository<'_> {
 			if super::remote_tools::withdrawn(check.tx.as_mut(), run.id, &op.kind).await?
 				|| run_revoked(&mut **check.tx, &op.tenant, op.run_id).await?
 			{
-				return Err(NativeError::Forbidden);
+				return Err(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 			let policy = policy(self.store)?;
 			let mut services = scratch::NativeScratchServices { policy: &policy };
@@ -1509,12 +1529,16 @@ impl Repository<'_> {
 				.await?;
 			let current = scratch::hold_for_use(&mut **check.tx, &op.tenant, space)
 				.await?
-				.ok_or(NativeError::Forbidden)?;
+				.ok_or(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))?;
 			if !current.may_use(&starter)
 				|| current.node != run.node
 				|| op.input["scratch_space_id"] != space.to_string()
 			{
-				return Err(NativeError::Forbidden);
+				return Err(NativeError::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			let Some((result, ticket)) = intent else {
 				return Ok(true);

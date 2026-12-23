@@ -417,7 +417,7 @@ impl Store {
 			.await?
 			.tenant_name()
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::Internal("a Run has no Tenant scope".into()))
 	}
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
@@ -1227,7 +1227,12 @@ impl Store {
 		owner: &str,
 		title: &str,
 	) -> Result<Thread> {
-		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
+		let tenant = scope
+			.tenant_name()
+			.ok_or(Error::Internal(
+				"a Thread is created without a Tenant scope".into(),
+			))?
+			.as_str();
 		nonempty(title, "title")?;
 		retry_publication(|| async {
 			let store = self.clone();
@@ -1530,7 +1535,9 @@ impl Store {
 			)?
 			.is_some()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		self.insert_task_in(tx, thread, input, creator, key, duty)
 			.await
@@ -4523,7 +4530,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let read_kind = if kind == "delegated_task" {
 			"task"
@@ -4582,7 +4591,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		Self::insert_output_in_to(tx, member, thread, "message", message, audience).await
 	}
@@ -6322,7 +6333,9 @@ tx.as_mut(),
 		key: &str,
 	) -> Result<()> {
 		if request.run_id != run.id || request.thread_id != run.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let store = self.clone();
 		let scope = scope.clone();
@@ -6378,7 +6391,9 @@ tx.as_mut(),
 			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
 				|| !run.is_local(self.deployment.as_str())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
 		} else {

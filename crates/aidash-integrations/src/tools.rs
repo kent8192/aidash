@@ -131,7 +131,11 @@ impl ToolClients {
 		let client = match tool_destination(origins, endpoint)? {
 			Destination::Permitted => &self.mcp_permitted,
 			Destination::PublicOnly => &self.mcp_public,
-			Destination::Forbidden => return Err(Error::Forbidden),
+			Destination::Forbidden => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
+			}
 		};
 		// A brokered connection or Tenant Secret is routed to the broker, which is Deployment
 		// configuration and may be an in-cluster private address.
@@ -158,7 +162,9 @@ impl ToolClients {
 			Destination::PublicOnly => Ok(&self.public),
 			Destination::Forbidden => {
 				tracing::warn!("tool endpoint refused: its host is a non-public address");
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 	}
@@ -171,7 +177,9 @@ fn tool_destination(origins: &KeylessAccess, endpoint: &str) -> Result<Destinati
 		let url =
 			reqwest::Url::parse(endpoint).map_err(|_| refused(OutsideRefusal::EndpointInvalid))?;
 		if url.scheme() != "https" {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			));
 		}
 	}
 	Ok(destination)
@@ -223,7 +231,9 @@ impl ToolTransport for HttpTools {
 					required(&input, "url")?,
 					allowed_hosts,
 				)?;
-				let host = url.host_str().ok_or(Error::Forbidden)?;
+				let host = url
+					.host_str()
+					.ok_or(Error::Invalid("the tool URL has no host".into()))?;
 				// One deadline bounds resolution and the pinned request together.
 				let deadline = tokio::time::Instant::now() + NATIVE_HTTP_TIMEOUT;
 				let addresses =
@@ -233,7 +243,9 @@ impl ToolTransport for HttpTools {
 					|| addresses.iter().any(|address| {
 						!aidash_domain::capabilities::outbound::public_ip(address.ip())
 					}) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					));
 				}
 				let client = reqwest::Client::builder()
 					.no_proxy()

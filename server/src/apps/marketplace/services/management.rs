@@ -27,7 +27,9 @@ pub async fn provide(#[inject] runtime: Federation) -> MarketplaceManagement {
 fn subject(actor: &Actor) -> Result<&crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		Actor::DeploymentAdministrator => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ActorNotAllowed,
+		)),
 	}
 }
 
@@ -38,7 +40,9 @@ fn approving_subject(
 ) -> Result<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity.clone()),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -49,7 +53,9 @@ async fn require_approval(
 	revision: &aidash_domain::marketplace::Revision,
 ) -> Result<()> {
 	if revision.tenant != access.identity.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let entry = &revision.entry;
 	let resource = access.resource(
@@ -240,7 +246,7 @@ fn bounded_json<T: Serialize>(value: &T) -> Result<Response> {
 		.try_send(Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(
 			Bytes::from(bytes),
 		))
-		.map_err(|_| Error::Forbidden)?;
+		.map_err(|_| Error::Internal("a new response channel refused its body".into()))?;
 	drop(sender);
 	let mut response =
 		Response::ok().with_stream(Box::pin(futures_util::stream::once(async move {

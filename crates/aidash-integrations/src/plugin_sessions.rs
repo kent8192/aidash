@@ -734,7 +734,7 @@ impl From<ListFailure> for Fault {
 }
 
 impl Fault {
-	/// A refused destination is [`Error::Forbidden`]; anything else is the cause code of a
+	/// A refused destination is [`Error::ForbiddenBecause`]; anything else is the cause code of a
 	/// [`ListFailure`].
 	fn for_list(self) -> Error {
 		match self {

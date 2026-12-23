@@ -190,7 +190,9 @@ pub(crate) fn validate(
 	{
 		let resource = aidash_domain::oauth_connections::canonical_resource(endpoint)?;
 		if resource != record.resource {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotGranted,
+			));
 		}
 	}
 	Ok(())
