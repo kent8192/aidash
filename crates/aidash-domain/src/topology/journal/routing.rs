@@ -360,7 +360,7 @@ impl State {
 				Ok(recipients
 					.map(|id| Notice {
 						recipient: Some(id.clone()),
-						messages: vec![NoticeText::Words(text.clone())],
+						messages: vec![NoticeText::agent(text.clone())],
 						pieces: Vec::new(),
 					})
 					.collect())
@@ -378,7 +378,7 @@ impl State {
 						from: from.clone(),
 					}
 					.into(),
-					NoticeText::Words(reason.clone()),
+					NoticeText::agent(reason.clone()),
 				],
 				pieces: Vec::new(),
 			}]),
@@ -397,7 +397,7 @@ impl State {
 						item: item.clone(),
 					}
 					.into(),
-					NoticeText::Words(reason.clone()),
+					NoticeText::agent(reason.clone()),
 				],
 				pieces: Vec::new(),
 			}]),
@@ -419,7 +419,7 @@ impl State {
 							item: item.clone(),
 						}
 						.into(),
-						NoticeText::Words(text.clone()),
+						NoticeText::unrecorded(text.clone()),
 					],
 					pieces: Vec::new(),
 				}])
@@ -575,7 +575,7 @@ impl State {
 					.into_iter()
 					.map(|id| Notice {
 						recipient: Some(id),
-						messages: vec![NoticeText::Words(text.clone())],
+						messages: vec![NoticeText::unrecorded(text.clone())],
 						pieces: Vec::new(),
 					})
 					.collect())

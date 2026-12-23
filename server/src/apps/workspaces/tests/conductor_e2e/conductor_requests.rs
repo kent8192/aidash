@@ -212,7 +212,15 @@ struct Notice {
 /// `text` with JSON string escapes undone, so a note quoted inside a tool
 /// result or a snapshot matches as plain text.
 pub(super) fn unquoted(text: &str) -> String {
-	text.replace("\\n", "\n").replace("\\\"", "\"")
+	// A request body may nest the text in several layers of JSON strings.
+	let mut text = text.to_owned();
+	loop {
+		let next = text.replace("\\n", "\n").replace("\\\"", "\"");
+		if next == text {
+			return text;
+		}
+		text = next;
+	}
 }
 
 /// Every Conductor Request notice in `text`, in the order they arrived.

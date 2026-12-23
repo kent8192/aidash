@@ -4,6 +4,7 @@ use super::machines::{Rig, observed, started as machine_started};
 use super::*;
 use crate::apps::execution::repositories::reclamation;
 use aidash_application::ports::capabilities::reclamation::ReclamationRepository as _;
+use aidash_domain::agent_result::Notify;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, CheckpointState, Command, Outcome as LayerOutcome,
 };
@@ -207,7 +208,9 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 		let notice = inspection::restart_notice(&mut *tx, task)
 			.await
 			.unwrap()
-			.unwrap();
+			.unwrap()
+			.notice()
+			.render();
 		assert!(notice.contains("The Task Layer volume is missing."));
 		assert!(notice.contains("No saved tree is readable."));
 		inspection::purge(&mut tx, rig.space, task, false)
@@ -389,7 +392,9 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 	let notice = inspection::restart_notice(&mut *tx, task)
 		.await
 		.unwrap()
-		.unwrap();
+		.unwrap()
+		.notice()
+		.render();
 	assert!(notice.contains("No saved tree is readable."));
 	assert!(matches!(
 		hand_over(&mut tx, task, successor).await,
@@ -411,7 +416,11 @@ async fn a_layer_that_started_afresh_reports_no_missing_volume(
 	let now = lifecycle::clock(Utc::now());
 	let notice = async || {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let notice = inspection::restart_notice(&mut *tx, task).await.unwrap();
+		let notice = inspection::restart_notice(&mut *tx, task)
+			.await
+			.unwrap()
+			.notice()
+			.render();
 		tx.commit().await.unwrap();
 		notice
 	};

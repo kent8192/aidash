@@ -266,7 +266,7 @@ impl Work {
 					NoticeText::from(TeamNotice::WorkRetired {
 						piece: piece_id.to_string(),
 					}),
-					NoticeText::Words(reason.to_string()),
+					NoticeText::records(reason.to_string()),
 				];
 				retired_askers.insert(piece.asker.clone());
 				match &piece.asker {
@@ -395,7 +395,7 @@ fn format_handoff_message(
 	let words = [dest.instruction.trim(), plan.reason.trim()]
 		.into_iter()
 		.find(|words| !words.is_empty());
-	parts.extend(words.map(|words| NoticeText::Words(words.to_owned())));
+	parts.extend(words.map(|words| NoticeText::unrecorded(words)));
 	parts.extend(prior_messages.iter().cloned());
 	parts
 }

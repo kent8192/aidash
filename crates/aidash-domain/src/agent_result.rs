@@ -22,7 +22,7 @@ pub use notice::{AgentNotice, Notify, named};
 pub use notices::{
 	BreakerResume, CapabilityNotice, ConductorNotice, ConductorReply, ExchangedFile, GoalNotice,
 	HostNotice, NoticeText, PilotCause, PodNotice, QueueNotice, ReconciledCall, ReplyTool,
-	RequestAuthor, RetryBase, SavedTree, TeamNotice, render_texts,
+	RequestAuthor, RetryBase, Said, SavedTree, TeamNotice, Writer, render_texts,
 };
 pub use recorded::{
 	Recorded, add_notice, is_error, payload, payload_mut, replace_content, restate,

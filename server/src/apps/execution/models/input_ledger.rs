@@ -533,7 +533,7 @@ impl RunInput {
 		// other execution results, it uses the normal context assembly limits.
 		let content = render_texts(&[
 			PodNotice::BackgroundExit { operation }.into(),
-			NoticeText::Words(notice.to_string()),
+			NoticeText::records(notice.to_string()),
 		]);
 		Self::admit_with_media(
 			tx,

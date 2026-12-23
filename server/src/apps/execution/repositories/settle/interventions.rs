@@ -202,7 +202,7 @@ pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Res
 		);
 		let content: [NoticeText; 2] = [
 			TeamNotice::InterventionsOpen.into(),
-			NoticeText::Words(serde_json::to_string(&batch)?),
+			NoticeText::records(serde_json::to_string(&batch)?),
 		];
 		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
 			store, &mut *tx, recipient, &content, key, None, None,

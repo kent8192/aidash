@@ -362,7 +362,7 @@ async fn relay_item_request(
 					item: Some(seat.scope.clone()),
 				}
 				.into(),
-				NoticeText::Words(reason.to_owned()),
+				NoticeText::agent(reason.to_owned()),
 			],
 			format!(
 				"{}wq-topo-req:{key}",

@@ -145,7 +145,9 @@ pub(crate) async fn request(
 	}
 	let notice: [NoticeText; 2] = [
 		TeamNotice::PlaybookSaveRequested.into(),
-		NoticeText::Words(json!({"name":name,"goal":task.goal,"structure":structure}).to_string()),
+		NoticeText::records(
+			json!({"name":name,"goal":task.goal,"structure":structure}).to_string(),
+		),
 	];
 	work_queues::deliver_notice_in(
 		&f.store,

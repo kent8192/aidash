@@ -1532,7 +1532,7 @@ pub(super) async fn start_script(
 		.task;
 	let notice = Notice {
 		recipient: Some(entry.clone()),
-		messages: vec![NoticeText::Words(description.to_owned())],
+		messages: vec![NoticeText::agent(description.to_owned())],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
@@ -1623,7 +1623,7 @@ async fn instruct_seat(
 	{
 		notice.messages.extend([
 			TeamNotice::PlaybookInstruction { seat: who.clone() }.into(),
-			NoticeText::Words(instruction.clone()),
+			NoticeText::unrecorded(instruction.clone()),
 		]);
 		state
 			.change(
@@ -3231,11 +3231,11 @@ async fn participate_external_item_reply(
 					recipient: Some(reader),
 					messages: vec![
 						TeamNotice::BoardNote {
-							from: who.clone(),
+							from: who.to_string(),
 							thread: None,
 						}
 						.into(),
-						NoticeText::Words(text.to_owned()),
+						NoticeText::agent(text.to_owned()),
 					],
 					pieces: Vec::new(),
 				},
@@ -3607,7 +3607,7 @@ async fn participate_inner(
 			.append(
 				&mut **access.tx,
 				JournalChange::NodeQuestionAnswered {
-					from: who.clone(),
+					from: who.to_string(),
 					question: target,
 					text: text.into(),
 				},
@@ -3669,7 +3669,7 @@ async fn participate_inner(
 				.append(
 					&mut **access.tx,
 					JournalChange::Routed(Route::PlanProposed {
-						from: who.clone(),
+						from: who.to_string(),
 						proposal,
 						reason: text.into(),
 						request_id: None,
@@ -3808,7 +3808,7 @@ async fn participate_inner(
 					"The ask from {who} to {to} on {written} would deadlock with outstanding work: {cycle}"
 				);
 				let told = TeamNotice::AskDeadlock {
-					from: who.clone(),
+					from: who.to_string(),
 					to: to.to_owned(),
 					thread: written.to_owned(),
 					cycle: Some(cycle.to_string()),
@@ -3851,7 +3851,7 @@ async fn participate_inner(
 			}
 			Route::Asked {
 				request_id: ask_id.clone(),
-				from: who.clone(),
+				from: who.to_string(),
 				thread: written.into(),
 				to: to.into(),
 				text: text.into(),
@@ -3922,14 +3922,14 @@ async fn participate_inner(
 			}
 			pass_work = Some((state.runtime.work.clone(), choice, max_rounds));
 			Route::Passed {
-				from: who.clone(),
+				from: who.to_string(),
 				text: text.into(),
 				choice,
 				max_rounds,
 			}
 		}
 		"work_return" if continue_work => Route::Progress {
-			from: who.clone(),
+			from: who.to_string(),
 			result: content(&input, "result")?.into(),
 			text: text.into(),
 		},
@@ -3956,13 +3956,13 @@ async fn participate_inner(
 			}
 			Route::Answered {
 				request_id: request_id.map(str::to_owned),
-				from: who.clone(),
+				from: who.to_string(),
 				node_task: None,
 				text: text.into(),
 			}
 		}
 		"write_note" => Route::Note {
-			from: who.clone(),
+			from: who.to_string(),
 			thread: written.into(),
 			named: serde_json::from_value(
 				input.get("named").cloned().unwrap_or_else(|| json!([])),
@@ -3970,7 +3970,7 @@ async fn participate_inner(
 			text: text.into(),
 		},
 		"topology_request" => Route::TopologyRequested {
-			from: who.clone(),
+			from: who.to_string(),
 			message: request.ok_or(Error::Forbidden)?,
 			reason: text.into(),
 			request_id: None,
@@ -3996,7 +3996,7 @@ async fn participate_inner(
 				"The ask from {who} to {to} on {written} would deadlock with outstanding work."
 			);
 			let told = TeamNotice::AskDeadlock {
-				from: who.clone(),
+				from: who.to_string(),
 				to: to.to_owned(),
 				thread: written.to_owned(),
 				cycle: None,
@@ -4309,11 +4309,11 @@ async fn participate_inner(
 							recipient: Some(reader),
 							messages: vec![
 								TeamNotice::BoardNote {
-									from: who.clone(),
+									from: who.to_string(),
 									thread: None,
 								}
 								.into(),
-								NoticeText::Words(post_body.clone()),
+								NoticeText::agent(post_body.clone()),
 							],
 							pieces: Vec::new(),
 						});
@@ -4327,11 +4327,11 @@ async fn participate_inner(
 		if relay_threads.contains(&thread) {
 			let answer = render_texts(&[
 				TeamNotice::AnswerRelayed {
-					from: who.clone(),
+					from: who.to_string(),
 					run: run.id,
 				}
 				.into(),
-				NoticeText::Words(text.to_owned()),
+				NoticeText::agent(text.to_owned()),
 			]);
 			Message::publish_message(
 				&mut **access.tx,
@@ -5470,8 +5470,9 @@ mod tests {
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);
 		assert!(content.contains("Aidash notice [thread_attachments]"));
-		assert!(content.contains(&format!("attachment {expected_id}")));
-		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
+		assert!(content.contains(&format!("\"attachment\":\"{expected_id}\"")));
+		assert!(content.contains("\"sha256\":\"deadbeef\""));
+		assert!(content.contains("\"bytes\":256"));
 	}
 
 	#[rstest::rstest]
@@ -5608,7 +5609,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: vec![NoticeText::Words("hi".into())],
+				content: vec![NoticeText::agent("hi".into())],
 			},
 		);
 		assert!(!is_settled(&state));
@@ -5622,7 +5623,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: vec![NoticeText::Words("hi".into())],
+				content: vec![NoticeText::agent("hi".into())],
 			},
 		);
 		assert!(!is_settled(&state));

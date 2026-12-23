@@ -690,7 +690,7 @@ mod tests {
 		assert_eq!(wake_reader[0].recipient.as_deref(), Some("reader"));
 		assert_eq!(
 			wake_reader[0].messages,
-			vec![aidash_domain::agent_result::NoticeText::Words(
+			vec![aidash_domain::agent_result::NoticeText::agent(
 				"Corrected review".into()
 			)]
 		);
@@ -855,7 +855,7 @@ mod tests {
 		assert_eq!(wake_collector[0].recipient.as_deref(), Some("collector"));
 		assert_eq!(
 			wake_collector[0].messages,
-			vec![aidash_domain::agent_result::NoticeText::Words(
+			vec![aidash_domain::agent_result::NoticeText::agent(
 				"New reader".into()
 			)]
 		);

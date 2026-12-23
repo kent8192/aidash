@@ -105,16 +105,23 @@ impl AgentNotice {
 			let _ = write!(text, "\nAvailable tools: {tools}");
 		}
 		for quote in &self.quotes {
-			let _ = write!(text, "\nQuoted from {}:", author(quote.author()));
-			// A carriage return or a Unicode line separator would also start a line.
-			for line in quote.text().split([
-				'\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}',
-			]) {
-				let _ = write!(text, "\n> {line}");
-			}
+			text.push('\n');
+			text.push_str(&quoted(&author(quote.author()), quote.text()));
 		}
 		text
 	}
+}
+
+/// Words under the name of their author, with every line marked.
+pub(super) fn quoted(author: &str, words: &str) -> String {
+	let mut text = format!("Quoted from {author}:");
+	// A carriage return or a Unicode line separator would also start a line.
+	for line in words.split([
+		'\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}',
+	]) {
+		let _ = write!(text, "\n> {line}");
+	}
+	text
 }
 
 fn author(author: &QuoteAuthor) -> String {

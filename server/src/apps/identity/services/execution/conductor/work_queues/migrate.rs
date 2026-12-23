@@ -482,7 +482,10 @@ fn carried_seats(
 					aidash: vec![HostNotice::Queue(QueueNotice::AskedConductor {
 						request: id.to_string(),
 					})],
-					words: request.text().to_string(),
+					words: vec![aidash_domain::agent_result::Said {
+						by: aidash_domain::agent_result::Writer::Agent,
+						text: request.text().to_string(),
+					}],
 				},
 			}
 		} else {
@@ -852,7 +855,7 @@ mod tests {
 		let text = |id: &str| CarriedText {
 			id: id.into(),
 			producer: None,
-			text: NoticeText::Words(id.into()),
+			text: NoticeText::unrecorded(id.into()),
 		};
 		let mut exec = ItemExecution::new("page-1", 2, BTreeSet::from(["reader".to_owned()]));
 		exec.outcome_warnings = vec![text("unrecorded:k1")];

@@ -748,7 +748,7 @@ pub async fn stage_queue_correction(
 							for name in &progress.entries {
 								progress.pending_notices.push(PendingItemNotice {
 									recipient: Some(name.clone()),
-									messages: vec![aidash_domain::agent_result::NoticeText::Words(
+									messages: vec![aidash_domain::agent_result::NoticeText::agent(
 										format!("Correct {item} for {name}"),
 									)],
 									pieces: Vec::new(),
@@ -905,7 +905,7 @@ pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str)
 		&f.store,
 		&mut *tx,
 		run,
-		&[aidash_domain::agent_result::NoticeText::Words(
+		&[aidash_domain::agent_result::NoticeText::agent(
 			content.into(),
 		)],
 		format!("team-notice:test:{key}"),

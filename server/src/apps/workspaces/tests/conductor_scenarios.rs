@@ -2583,16 +2583,18 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 		})
 		.expect("question in the asking Participant's inbox");
 	assert!(question.is_data);
-	let note: Value = serde_json::from_str(&question.content).unwrap();
-	assert_eq!(note["prompt"], "Which currency applies?");
+	let note = conductor_requests::quoted_fields(&question.content, "node_question").unwrap();
+	assert!(question.content.contains("> Which currency applies?"));
 	assert_eq!(note["question"]["task"], json!(child));
-	assert_eq!(
-		note["reply_tool"],
-		if by_member {
-			"work_return"
-		} else {
-			"work_handoff"
-		}
+	let reply_tool = if by_member {
+		"work_return"
+	} else {
+		"work_handoff"
+	};
+	assert!(
+		question
+			.content
+			.contains(&format!("{reply_tool} answers it"))
 	);
 	let reply = if by_member {
 		call(

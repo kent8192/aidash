@@ -104,10 +104,12 @@ pub enum TeamNotice {
 	WorkRetired {
 		piece: String,
 	},
-	/// The reason the Task was stopped follows.
 	TaskOrphaned {
 		task: Uuid,
+		holder: String,
 	},
+	/// Work of an earlier Topology whose text was already delivered.
+	DeliveredEarlier,
 	HostReturned {
 		message: Uuid,
 	},
@@ -334,12 +336,17 @@ impl Notify for TeamNotice {
 				statement!("A Migration retired a piece of work. Its reason follows this notice."),
 				json!({"piece": piece}),
 			),
-			Self::TaskOrphaned { task } => AgentNotice::new(
+			Self::TaskOrphaned { task, holder } => about(
 				agent_code!("task_orphaned"),
 				statement!(
-					"Task {task} was stopped because the Run that handed it over ended. The reason follows this notice.",
+					"Task {task} was stopped because its holder ended while holding work.",
 					task = *task
 				),
+				json!({"holder": holder}),
+			),
+			Self::DeliveredEarlier => AgentNotice::new(
+				agent_code!("delivered_earlier"),
+				statement!("This work was delivered earlier and has no text to repeat."),
 			),
 			// The pinned Conductor guide quotes this sentence and `returned_by`.
 			Self::HostReturned { message } => about(
@@ -368,22 +375,19 @@ impl Notify for TeamNotice {
 				grant,
 				request,
 				reply_tool,
-			} => AgentNotice::new(
+			} => about(
 				agent_code!("node_question"),
 				match reply_tool {
 					ReplyTool::WorkHandoff => statement!(
-						"Another Node asked about Task {task} (grant {grant}, request {request}). work_handoff answers it. The question follows this notice.",
-						task = *task,
-						grant = *grant,
-						request = *request
+						"Another Node asked about Task {task}. work_handoff answers it, taking the question object named here as its question argument. The question follows this notice.",
+						task = *task
 					),
 					ReplyTool::WorkReturn => statement!(
-						"Another Node asked about Task {task} (grant {grant}, request {request}). work_return answers it. The question follows this notice.",
-						task = *task,
-						grant = *grant,
-						request = *request
+						"Another Node asked about Task {task}. work_return answers it, taking the question object named here as its question argument. The question follows this notice.",
+						task = *task
 					),
 				},
+				json!({"question": {"task": task, "grant": grant, "request": request}}),
 			),
 			Self::PlanReplaceTainted { count } => AgentNotice::new(
 				agent_code!("plan_replace_tainted"),

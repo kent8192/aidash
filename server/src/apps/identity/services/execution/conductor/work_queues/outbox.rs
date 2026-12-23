@@ -1746,7 +1746,10 @@ async fn legacy_recovery_body(
 		aidash: vec![HostNotice::Team(TeamNotice::ResultReference {
 			delivery: delivery_id,
 		})],
-		words,
+		words: vec![aidash_domain::agent_result::Said {
+			by: aidash_domain::agent_result::Writer::Agent,
+			text: words,
+		}],
 	}))
 }
 
@@ -2587,7 +2590,10 @@ mod tests {
 			aidash: vec![aidash_domain::agent_result::HostNotice::Team(
 				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
 			)],
-			words: words.into(),
+			words: vec![aidash_domain::agent_result::Said {
+				by: aidash_domain::agent_result::Writer::Agent,
+				text: words.into(),
+			}],
 		}
 	}
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
@@ -2633,7 +2639,7 @@ mod tests {
 		exec.phase = ItemPhase::Completed;
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some(recipient.to_owned()),
-			messages: vec![NoticeText::Words("delivery_ref: test\ndone".into())],
+			messages: vec![NoticeText::agent("delivery_ref: test\ndone".into())],
 			pieces: Vec::new(),
 		});
 		let mut delivery = Delivery::new(recipient.to_owned(), None);
@@ -3753,7 +3759,7 @@ mod tests {
 		// A note to the seat proves nothing either.
 		let note = Notice {
 			recipient: Some("collector".into()),
-			messages: vec![NoticeText::Words("note".into())],
+			messages: vec![NoticeText::agent("note".into())],
 			pieces: Vec::new(),
 		};
 		let key = format!("{TEAM_NOTICE_PREFIX}note:0");
@@ -5180,12 +5186,12 @@ mod tests {
 			vec![
 				Notice {
 					recipient: Some("collector".into()),
-					messages: vec![NoticeText::Words("page one".into())],
+					messages: vec![NoticeText::agent("page one".into())],
 					pieces: Vec::new(),
 				},
 				Notice {
 					recipient: None,
-					messages: vec![NoticeText::Words("wave one".into())],
+					messages: vec![NoticeText::agent("wave one".into())],
 					pieces: Vec::new(),
 				},
 			]
@@ -5820,7 +5826,7 @@ mod tests {
 			exec.deliveries.clear();
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: None,
-				messages: vec![NoticeText::Words("page 1 done".into())],
+				messages: vec![NoticeText::agent("page 1 done".into())],
 				pieces: Vec::new(),
 			});
 		}

@@ -59,7 +59,7 @@ impl Scope<'_> {
 				reply_tool,
 			}
 			.into(),
-			NoticeText::Words(request.prompt.clone()),
+			NoticeText::agent(request.prompt.clone()),
 		]);
 		self.runtime
 			.store

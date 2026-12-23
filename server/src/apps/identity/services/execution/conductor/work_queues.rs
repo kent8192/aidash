@@ -2230,7 +2230,7 @@ async fn dispatch_queue_batch_at(
 									output_folder: output_dir.to_string(),
 								}
 								.into(),
-								NoticeText::Words(format!("Criteria: {criteria}")),
+								NoticeText::unrecorded(criteria.to_string()),
 							],
 						);
 					}
@@ -2452,7 +2452,7 @@ async fn cancel_items_failing_evidence(
 						item: item_id.to_string(),
 					}
 					.into(),
-					NoticeText::Words(error.to_string()),
+					NoticeText::records(error.to_string()),
 				],
 				item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
 				state.cause(),
@@ -2746,7 +2746,7 @@ async fn deliver_pending_item_work_inner(
 					seat: recipient.clone(),
 				}
 				.into(),
-				NoticeText::Words(written.to_string()),
+				NoticeText::unrecorded(written.to_string()),
 			]);
 			request_text.push_str("\n\n");
 			request_text.push_str(&instruction);
@@ -3756,7 +3756,7 @@ fn finalize_items<'a>(
 						pilot: false,
 					}
 					.into(),
-					NoticeText::Words(reason.to_string()),
+					NoticeText::records(reason.to_string()),
 				];
 				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
@@ -3845,7 +3845,7 @@ async fn missing_result(
 			pilot: false,
 		}
 		.into(),
-		NoticeText::Words(reason.to_string()),
+		NoticeText::records(reason.to_string()),
 	];
 	for receiver in recipients {
 		notify_run_caused(
@@ -4145,7 +4145,7 @@ async fn after_item_failed_in_tx(
 				pilot: is_pilot,
 			}
 			.into(),
-			NoticeText::Words(reason.to_string()),
+			NoticeText::records(reason.to_string()),
 		];
 		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
@@ -4162,7 +4162,7 @@ async fn after_item_failed_in_tx(
 				pilot: false,
 			}
 			.into(),
-			NoticeText::Words(reason.to_string()),
+			NoticeText::records(reason.to_string()),
 		];
 		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
@@ -5562,7 +5562,7 @@ async fn participate_in_item_inner(
 											thread: Some(written.to_string()),
 										}
 										.into(),
-										NoticeText::Words(text.to_string()),
+										NoticeText::agent(text.to_string()),
 									],
 									pieces: Vec::new(),
 								});
@@ -6966,7 +6966,7 @@ async fn settle_in_tx_inner(
 												profile: hold.profile.scope_key().to_string(),
 											}
 											.into(),
-											NoticeText::Words(hold.reason.to_string()),
+											NoticeText::records(hold.reason.to_string()),
 										],
 										format!(
 											"{}profile-hold:{}:{}",
@@ -7091,7 +7091,7 @@ async fn settle_in_tx_inner(
 										item: item_id.to_string(),
 									}
 									.into(),
-									NoticeText::Words(reason.to_string()),
+									NoticeText::records(reason.to_string()),
 								],
 								format!(
 									"{}reconcile:{}",
@@ -8114,7 +8114,7 @@ async fn settle_in_tx_inner(
 						item: item_id.to_string(),
 					}
 					.into(),
-					NoticeText::Words(err.to_string()),
+					NoticeText::records(err.to_string()),
 				],
 				format!(
 					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
@@ -8171,7 +8171,7 @@ async fn settle_in_tx_inner(
 			.iter()
 			.map(|entry| Notice {
 				recipient: Some(entry.clone()),
-				messages: vec![NoticeText::Words(cross.summary.clone())],
+				messages: vec![NoticeText::unrecorded(cross.summary.clone())],
 				pieces: Vec::new(),
 			})
 			.collect();
@@ -8393,7 +8393,7 @@ fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
 			wave: manifest.wave.to_string(),
 		}
 		.into(),
-		NoticeText::Words(serde_json::to_string_pretty(manifest)?),
+		NoticeText::records(serde_json::to_string_pretty(manifest)?),
 	])
 }
 
@@ -9702,7 +9702,7 @@ async fn notify_breaker_hold(
 			resume,
 		}
 		.into(),
-		NoticeText::Words(format!("{}\nFailed items:\n{failures}", hold.reason)),
+		NoticeText::records(format!("{}\nFailed items:\n{failures}", hold.reason)),
 	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(
@@ -9925,7 +9925,10 @@ mod tests {
 					aidash: vec![HostNotice::Team(TeamNotice::AskRequest {
 						request_id: "req-1".into(),
 					})],
-					words: "q1".into(),
+					words: vec![aidash_domain::agent_result::Said {
+						by: aidash_domain::agent_result::Writer::Unrecorded,
+						text: "q1".into(),
+					}],
 				}
 				.render(),
 			}]
@@ -9933,7 +9936,12 @@ mod tests {
 		// A replacement Run is asked again although its notice is only the retry text.
 		let retry = "Retry attempt 2".to_owned();
 		assert_eq!(
-			seat_start(&work, "worker", vec![NoticeText::Words(retry.clone())], &[]),
+			seat_start(
+				&work,
+				"worker",
+				vec![NoticeText::records(retry.clone())],
+				&[]
+			),
 			(retry, asks)
 		);
 		// Two Runs that passed the same text on are both named, also without an Ask.
@@ -9953,7 +9961,7 @@ mod tests {
 		let (noted, again) = seat_start(
 			&passed,
 			"worker",
-			vec![NoticeText::Words("same".into())],
+			vec![NoticeText::agent("same".into())],
 			&[],
 		);
 		assert_eq!((noted.as_str(), &again), ("same", &inputs));
@@ -10030,7 +10038,7 @@ mod tests {
 		exec.initial_work = Some(exec.work.clone());
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("reviewer".into()),
-			messages: vec![NoticeText::Words("late".into())],
+			messages: vec![NoticeText::agent("late".into())],
 			pieces: Vec::new(),
 		});
 		exec.participant_outputs
@@ -11622,7 +11630,7 @@ mod tests {
 		let mut exec = ItemExecution::new("p1", 1, entries.clone());
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some("reader".into()),
-			messages: vec![NoticeText::Words("Revise".into())],
+			messages: vec![NoticeText::agent("Revise".into())],
 			pieces: Vec::new(),
 		});
 		cached.executions.insert("p1".into(), exec);

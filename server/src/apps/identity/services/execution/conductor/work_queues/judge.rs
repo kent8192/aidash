@@ -2807,7 +2807,7 @@ async fn reconcile_expired_started_judge(
 					attempt: attempt_id.to_string(),
 				}
 				.into(),
-				NoticeText::Words(reason.to_string()),
+				NoticeText::records(reason.to_string()),
 			],
 			format!("wq-judge-unknown:{item_task_id}:a{attempt}:g{generation}"),
 			state.cause(),
@@ -3494,7 +3494,7 @@ async fn process_cross_queue_handoff(
 		.iter()
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
-			messages: vec![NoticeText::Words(cross.summary.clone())],
+			messages: vec![NoticeText::unrecorded(cross.summary.clone())],
 			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
@@ -5287,7 +5287,7 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 				}),
 			}
 			.into(),
-			NoticeText::Words(format!(
+			NoticeText::records(format!(
 				"Last error: {}",
 				last_error.as_deref().unwrap_or("unknown")
 			)),

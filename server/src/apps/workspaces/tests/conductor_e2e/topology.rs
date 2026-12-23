@@ -3188,7 +3188,7 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	] {
 		assert!(
 			requests.iter().any(|request| {
-				let messages = request["messages"].to_string();
+				let messages = unquoted(&request["messages"].to_string());
 				messages.contains(seat) && messages.contains(text)
 			}),
 			"{seat} did not receive {text}"

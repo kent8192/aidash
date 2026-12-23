@@ -7,7 +7,7 @@ use crate::{
 	apps::execution::{models::RunInput, services::input_ledger::closing},
 	store::Store,
 };
-use aidash_domain::agent_result::{NoticeText, TeamNotice};
+use aidash_domain::agent_result::TeamNotice;
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	Task, TaskStatus,
@@ -360,10 +360,11 @@ pub(crate) async fn ended(
 				store,
 				&mut **tx,
 				conductor,
-				&[
-					TeamNotice::TaskOrphaned { task: task.id }.into(),
-					NoticeText::Words(stop.clone()),
-				],
+				&[TeamNotice::TaskOrphaned {
+					task: task.id,
+					holder: holder.to_string(),
+				}
+				.into()],
 				format!("{TEAM_NOTICE_PREFIX}orphaned:{}", task.id),
 				None,
 				team.cause(),

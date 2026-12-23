@@ -5,7 +5,7 @@ mod migration;
 
 use super::work_queue::{QueueItemRecord, QueueItemStatus};
 use super::{BackPass, LoopControl, Pair, ParticipantKind, Topology, Wake};
-use crate::agent_result::{HostNotice, NoticeText, TeamNotice};
+use crate::agent_result::{HostNotice, NoticeText, Said, TeamNotice, Writer};
 use crate::federation::execution::node_handoff::ConfirmedInput;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -130,20 +130,30 @@ impl Piece {
 		let mut words = Vec::new();
 		for part in std::mem::take(&mut self.message) {
 			match part {
-				NoticeText::Words(text) => words.push(text),
+				NoticeText::Words(said) => words.push(said),
 				NoticeText::Aidash(notice) => aidash.push(*notice),
 				NoticeText::Work {
 					aidash: said,
 					words: text,
 				} => {
 					aidash.extend(said);
-					words.push(text);
+					words.extend(text);
 				}
 			}
 		}
-		let words = words.join("\n\n");
+		// Words that no notice labels are one writer's, or the writer is left unsaid.
 		let text = if aidash.is_empty() {
-			NoticeText::Words(words)
+			let by = words
+				.first()
+				.map(|first| first.by)
+				.filter(|by| words.iter().all(|said| said.by == *by))
+				.unwrap_or(Writer::Unrecorded);
+			let text = words
+				.into_iter()
+				.map(|said| said.text)
+				.collect::<Vec<_>>()
+				.join("\n\n");
+			NoticeText::Words(Said { by, text })
 		} else {
 			NoticeText::Work { aidash, words }
 		};
@@ -779,7 +789,7 @@ impl Work {
 				return true;
 			}
 			let mut output = piece.clone();
-			output.message = vec![NoticeText::Words(text.to_owned())];
+			output.message = vec![NoticeText::agent(text)];
 			staged.pieces.push(output);
 			false
 		});
@@ -922,7 +932,7 @@ impl Work {
 		for mut piece in other.pieces {
 			piece.queue_item = None;
 			if piece.message.is_empty() {
-				piece.message = vec![NoticeText::Words("Delivered.".into())];
+				piece.message = vec![TeamNotice::DeliveredEarlier.into()];
 				piece.posted_by = None;
 			}
 			self.pieces.push(piece);
@@ -971,7 +981,7 @@ impl Work {
 			asker,
 			ask_thread,
 			rounds,
-			message: vec![NoticeText::Words(text.into())],
+			message: vec![NoticeText::unrecorded(text)],
 			given: None,
 			posted_by: None,
 			release: None,
@@ -1117,7 +1127,7 @@ impl Work {
 		self.pass_held(
 			doc,
 			from,
-			&[NoticeText::Words(text.into())],
+			&[NoticeText::agent(text)],
 			choice,
 			max_rounds,
 			None,
@@ -1762,7 +1772,7 @@ impl Work {
 				}
 			}
 		}
-		Ok(self.complete_answers(doc, &[NoticeText::Words(text.into())], addresses))
+		Ok(self.complete_answers(doc, &[NoticeText::agent(text)], addresses))
 	}
 
 	fn complete_answers(
