@@ -1,4 +1,5 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
+use super::KnowledgeRefusal;
 use crate::ForbiddenReason;
 use crate::agent_result::{
 	AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
@@ -141,6 +142,8 @@ pub enum ReceiptRefusal {
 	Team(Refusal),
 	/// A Drive read this Node's authority refused.
 	DriveAccess,
+	/// A memory, journal, Playbook, Skill, capability or `workspace_search` call.
+	Knowledge(KnowledgeRefusal),
 }
 
 impl Explain for ReceiptRefusal {
@@ -148,23 +151,26 @@ impl Explain for ReceiptRefusal {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
 			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Knowledge(refusal) => refusal.explain(),
 		}
 	}
 }
 
 impl ReceiptRefusal {
-	/// The result of a `refused` or `blocked` receipt that names its refusal.
+	/// The result of a `refused`, `blocked`, `failed` or `uncertain` receipt that names its
+	/// refusal.
 	pub fn result(receipt: &Value) -> Option<AgentResult> {
 		let status = receipt.get("status").and_then(Value::as_str);
-		if !matches!(status, Some("refused" | "blocked")) {
+		if !matches!(status, Some("refused" | "blocked" | "failed" | "uncertain")) {
 			return None;
 		}
 		let refusal = Self::deserialize(receipt.get("refusal")?).ok()?;
 		let part_committed = receipt.get(PART_COMMITTED) == Some(&Value::Bool(true));
-		Some(if part_committed {
-			AgentResult::failed(&refusal, true)
-		} else {
-			AgentResult::rejected(&refusal)
+		Some(match status {
+			Some("uncertain") => AgentResult::uncertain(&refusal),
+			Some("failed") => AgentResult::failed(&refusal, true),
+			_ if part_committed => AgentResult::failed(&refusal, true),
+			_ => AgentResult::rejected(&refusal),
 		})
 	}
 }

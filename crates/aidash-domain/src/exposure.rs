@@ -1117,12 +1117,12 @@ pub fn load(
 			.filter(|c| c.kind == capability.kind && is_exposed(c, state))
 			.map(|c| json!({"alias": c.alias, "bytes": c.definition_bytes}))
 			.collect::<Vec<_>>();
-		return Ok(json!({
-			"error": "EXPOSURE_BUDGET_EXCEEDED",
-			"exposed": exposed,
-			"budget": budget,
-			"required": required,
-		}));
+		return Ok(crate::tool::KnowledgeRefusal::CapabilityBudget {
+			required: required as u64,
+			budget: budget as u64,
+			exposed: Value::Array(exposed).to_string(),
+		}
+		.receipt(crate::tool::Settlement::Rejected));
 	}
 	Ok(json!({
 		"status": "loaded",

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub mod concurrency;
 pub mod conductor;
 pub mod configurator;
+pub mod knowledge_refusal;
 pub use concurrency::Concurrency;
 pub mod contract;
 pub use contract::*;
@@ -13,6 +14,7 @@ pub mod provider_tools;
 pub mod providers;
 pub mod refusal;
 pub mod thread_tools;
+pub use knowledge_refusal::{KnowledgeRefusal, Settlement, is_knowledge_tool};
 pub use refusal::{
 	AdmissionPause, AuthorityRefusal, ReceiptRefusal, RefusalCheck, RefusalKind, RefusedCall,
 	RefusedToolCall,

@@ -386,15 +386,22 @@ fn load_rejects_unknown_changed_and_over_budget_capabilities_without_eviction() 
 
 	let second = capability(&catalog, "second");
 	let refused = load(&budget, &catalog, &state, "second", &second.digest, 4).unwrap();
-	assert_eq!(refused["error"], "EXPOSURE_BUDGET_EXCEEDED");
-	assert_eq!(refused["budget"], budget.schema_bytes);
+	assert_eq!(refused["status"], "refused");
 	assert_eq!(
-		refused["required"],
+		refused["refusal"]["knowledge"]["reason"],
+		"capability_budget"
+	);
+	let refusal = &refused["refusal"]["knowledge"];
+	assert_eq!(refusal["budget"], budget.schema_bytes);
+	assert_eq!(
+		refusal["required"],
 		budget.schema_bytes + second.definition_bytes
 	);
 	assert!(refused.get("exposure_update").is_none());
+	let exposed: serde_json::Value =
+		serde_json::from_str(refusal["exposed"].as_str().unwrap()).unwrap();
 	assert!(
-		refused["exposed"]
+		exposed
 			.as_array()
 			.unwrap()
 			.iter()
