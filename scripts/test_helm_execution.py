@@ -760,6 +760,11 @@ class ChartsTest(unittest.TestCase):
         gateway = select(objects, 'Deployment', '-egress')['spec']
         self.assertEqual(gateway['selector']['matchLabels'], service['selector'])
         self.assertEqual(gateway['template']['spec']['containers'][0]['args'], ['aidash', 'egress-gateway'])
+        # It signs App API tokens as the server does, and gets no other key of that Secret.
+        self.assertIn({'name': 'REINHARDT_SECRET_KEY', 'valueFrom': {'secretKeyRef': {
+            'name': self.base['existingSecret'], 'key': 'REINHARDT_SECRET_KEY', 'optional': True}}},
+            gateway['template']['spec']['containers'][0]['env'])
+        self.assertNotIn('envFrom', gateway['template']['spec']['containers'][0])
         resources = gateway['template']['spec']['containers'][0]['resources']
         self.assertEqual((resources['requests']['memory'], resources['limits']['memory']), ('2Gi', '2Gi'))
         hpa = select(objects, 'HorizontalPodAutoscaler', '-egress')['spec']
