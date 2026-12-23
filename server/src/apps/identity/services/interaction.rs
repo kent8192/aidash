@@ -41,7 +41,9 @@ impl Access {
 		let mut check = self.rechecking(id);
 		let run = crate::apps::execution::models::Run::read_in(&mut **check.tx, id, None)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		// A Run this Node executes for another Home has no Thread here: its admission
 		// answers for it (#989).
 		if crate::apps::federation::peer::repositories::admissions::for_run(check.tx.as_mut(), id)
@@ -51,7 +53,9 @@ impl Access {
 			return if check.run_visible(&run).await? {
 				Ok(run)
 			} else {
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				))
 			};
 		}
 		let thread = check.thread(run.thread_id).await?;
@@ -73,7 +77,9 @@ impl Access {
 		.await?
 		.is_some()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(run)
 	}
@@ -128,7 +134,9 @@ impl Access {
 			.await?
 			.is_some()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::AuthorityChanged,
+			));
 		}
 		Ok(run)
 	}
@@ -581,7 +589,9 @@ async fn answer_request(
 	let plan = Access::scoped(outside, &f.store, identity, async |access| {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		// Addressed questions are published on the shared Card by its Conductor or a
 		// linked member. A reply grants no access to the originating member's Run.
 		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {
@@ -590,7 +600,9 @@ async fn answer_request(
 					request.kind.as_str(),
 					"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION" | "APPROVAL_REQUIRED"
 				) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			access
 				.require_thread(request.thread_id, "thread.read")
@@ -599,7 +611,9 @@ async fn answer_request(
 			access.require(&resource, "human.read").await?;
 			access.require(&resource, "human.answer").await?;
 			let AnswerInput::Human(response) = input else {
-				return Err(Error::Forbidden);
+				return Err(Error::Invalid(
+					"this request takes a different kind of answer".into(),
+				));
 			};
 			let (answered, woken) = f
 				.store
@@ -610,7 +624,9 @@ async fn answer_request(
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let resource = access.human_resource(&request).await?;
 		access.require(&resource, "human.read").await?;
@@ -656,21 +672,29 @@ async fn answer_request(
 			if root.is_none_or(|owner| {
 				owner.tenant != identity.tenant || owner.subject != identity.subject
 			}) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			Access::scoped(outside, &f.store, identity, async |access| {
 				let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					))?;
 				if HumanRequestRecord::recipient(access.tx.as_mut(), id)
 					.await?
 					.is_some() || request.kind != aidash_domain::browser::HANDOVER_REQUEST_KIND
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
 				}
 				let current = access.run_for_interaction(request.run_id).await?;
 				if request.thread_id != current.thread_id {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				let resource = access.human_resource(&request).await?;
 				access.require(&resource, "human.read").await?;
@@ -707,7 +731,9 @@ async fn answer_request(
 			let host = reqwest::Url::parse(&provider.token_endpoint)
 				.ok()
 				.and_then(|u| u.host_str().map(str::to_owned))
-				.ok_or(Error::Forbidden)?;
+				.ok_or_else(|| {
+					Error::Internal("the registered token endpoint has no host".into())
+				})?;
 			if hosts.as_slice() != [host] {
 				return Err(Error::Invalid(
 					"The form must show the OAuth Client token endpoint host.".into(),
@@ -848,20 +874,26 @@ async fn secret_setting_request(
 	access.require_user()?;
 	let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 	if HumanRequestRecord::recipient(access.tx.as_mut(), id)
 		.await?
 		.is_some()
 		|| request.kind != aidash_domain::setting_requests::KIND
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		));
 	}
 	let run = access.run_for_interaction(request.run_id).await?;
 	if request.thread_id != run.thread_id
 		|| !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(deployment)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let human = access.human_resource(&request).await?;
 	let secret = access.resource("secret", name, json!({"name":name}));
@@ -890,7 +922,9 @@ async fn answered_setting(
 	Access::scoped(outside, &f.store, identity, async |access| {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::NotVisible,
+			))?;
 		let resource = access.human_resource(&request).await?;
 		access.recheck(&resource, "human.read").await?;
 		Ok(request)
@@ -912,7 +946,9 @@ async fn answer_setting_plan(
 		|| !setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(f.store.deployment.as_str())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		));
 	}
 	let id = request.id;
 	let form: Form = serde_json::from_str(&request.prompt)?;
@@ -993,7 +1029,9 @@ pub async fn abandon(
 			.fetch_optional(&mut **access.tx)
 			.await?
 		}
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotVisible,
+		))?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
 		access.require(&thread, "thread.read").await?;

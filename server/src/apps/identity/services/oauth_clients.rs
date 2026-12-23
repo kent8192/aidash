@@ -62,7 +62,9 @@ impl Repository for AuthorizedRepository {
 	) -> BoxFuture<'o, aidash_application::Result<()>> {
 		Box::pin(async move {
 			if self.identity.tenant != tenant {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::WrongScope,
+				));
 			}
 			Access::scoped_boxed_exclusive(
 				outside,
@@ -140,7 +142,9 @@ impl Management {
 					return Ok(());
 				}
 			}
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			))
 		})
 		.await
 	}
@@ -232,7 +236,7 @@ impl Management {
 		let client_id = Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let resource = access.resource("secret", &stored_issuer, json!({"name":stored_issuer}));
 			if !access.decide(&resource, action).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied));
 			}
 			match (
 				super::configurator::current(identity),
@@ -246,18 +250,18 @@ impl Management {
 						false,
 					)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible))?;
 					if request.run_id != caller.run
 						|| request.thread_id != caller.thread
 						|| request.kind != aidash_domain::setting_requests::KIND
 						|| request.answered_by.as_deref() != Some(identity.subject.as_str())
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::WrongScope));
 					}
 					let form: aidash_domain::setting_requests::Form =
 						serde_json::from_str(&request.prompt)?;
 					if !matches!(form, aidash_domain::setting_requests::Form::Text { .. }) {
-						return Err(Error::Forbidden);
+						return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible));
 					}
 					request
 						.response

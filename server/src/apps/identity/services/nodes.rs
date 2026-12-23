@@ -138,10 +138,16 @@ impl Nodes {
 					})
 					.await?
 			}
-			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
+			}
 			Actor::Subject(identity) => {
 				if identity.tenant != tenant {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::WrongScope,
+					));
 				}
 				crate::authorization::access::Access::scoped(
 					outside,
@@ -316,7 +322,9 @@ impl Nodes {
 			// A Deployment Administrator only bypasses the grace period (ADR
 			// 0083); the rest of the lifecycle is Tenant administration (ADR 0102).
 			Actor::DeploymentAdministrator if !matches!(change, Change::Purge) => {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			Actor::DeploymentAdministrator => {
 				f.store
@@ -337,7 +345,9 @@ impl Nodes {
 			}
 			actor => {
 				if matches!(change, Change::Purge) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				self.administrations()
 					.run(actor, origin, &tenant, async |administrator| {
@@ -623,7 +633,9 @@ async fn agent_caller(f: &Federation, run: &aidash_domain::Run) -> Result<AgentC
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::NotGranted,
+		))?;
 	let owner = crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 		.await?
 		.ok_or_else(|| {
@@ -806,7 +818,9 @@ async fn agent_create(
 			);
 			if !decision.allowed {
 				*denial.lock().expect("denial lock") = Some((evaluation, decision));
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			crate::apps::identity::models::AuthorizationDecision::append(
 				tx,

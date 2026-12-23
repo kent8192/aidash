@@ -160,7 +160,9 @@ impl TenantAdministrations {
 				let snapshot = administrator.lock(tx, false).await?;
 				if !may_manage(tx, &administrator, &snapshot, &definition.scope, None, true).await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					));
 				}
 				let budget =
 					repository::insert(tx, &tenant, &definition, &administrator.identity.subject)
@@ -198,7 +200,9 @@ impl TenantAdministrations {
 				)
 				.await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					));
 				}
 				let budget = repository::update(
 					tx,
@@ -240,7 +244,9 @@ impl TenantAdministrations {
 				)
 				.await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					));
 				}
 				repository::delete(tx, &tenant, id).await
 			})

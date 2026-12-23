@@ -135,7 +135,9 @@ impl Access {
 		use aidash_application::authorization::visibility::provenance::ReadBlock;
 		use aidash_application::ports::authorization::guard::RunRefusal;
 		if !self.denied && !self.unavailable_peers.is_empty() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		let authority = |check: &str| RunRefusal::Authority {
 			check: check.to_owned(),
@@ -172,7 +174,9 @@ impl Access {
 		}
 		let Some(block) = self.read_block.take() else {
 			// The walk refused without saying which read; stay closed.
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		};
 		Ok(Some(read_block_reason(block)))
 	}
@@ -642,7 +646,12 @@ impl Threads {
 				)
 				.await
 				.map_err(Into::<crate::Error>::into);
-				let silent = match (&result, access.named(crate::Error::Forbidden)) {
+				let silent = match (
+					&result,
+					access.named(crate::Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
 					(Ok(false), crate::Error::NodeUnreachable { node, .. }) => Some(node),
 					_ => None,
 				};

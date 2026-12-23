@@ -39,10 +39,14 @@ impl TenantAdministrations {
 		input: super::super::serializers::execution_settings::ConfiguratorThread,
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		if identity.tenant != tenant || origin.and_then(|o| o.mapping_id).is_none() {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		super::interaction::conducted(
 			outside,
@@ -120,11 +124,15 @@ impl TenantAdministrations {
 	) -> Result<Arc<TenantAdministrator>> {
 		aidash_domain::policy::identifier(tenant)?;
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		};
 		let (identity_id, mapping) = super::configurator::mapping(&identity, origin.as_ref())?;
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		// Persist a removed Tenant Binding's disablement before any lease.
 		identity.check_binding(&self.runtime.store.pool).await?;

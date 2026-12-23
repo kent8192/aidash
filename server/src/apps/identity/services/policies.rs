@@ -78,7 +78,9 @@ pub async fn provide(#[inject] runtime: Federation) -> PolicyAdministration {
 fn tenant_subject(actor: Actor, tenant: &str) -> Result<SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::WrongScope,
+		)),
 	}
 }
 
@@ -1454,7 +1456,9 @@ impl PolicyAdministration {
 				.await?
 				.ok_or_else(|| Error::NotFound("catalog approval request".into()))?;
 			if request.requester != identity.subject {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotVisible,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.withdraw(&identity.subject, now)?;
@@ -1504,7 +1508,11 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::NotFound(_)) => return Err(Error::Forbidden),
+				Err(Error::NotFound(_)) => {
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::NotVisible,
+					));
+				}
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1517,7 +1525,9 @@ impl PolicyAdministration {
 				return Err(Error::Conflict("CATALOG_APPROVAL_REQUEST_STALE".into()));
 			}
 			if !current.items.iter().any(ReviewItem::awaits_approver) {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.decline(&identity.subject, &input.reason, now)?;
@@ -1749,7 +1759,9 @@ impl PolicyAdministration {
 		let person = identity
 			.http_session
 			.as_ref()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			))?
 			.identity_id;
 		Access::scoped(outside, &f.store, &identity, async |access| {
 			use crate::apps::identity::models::DashboardIdentity;
@@ -1759,7 +1771,9 @@ impl PolicyAdministration {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				))?;
 			if let Some(change) = change {
 				person.approval_request_mail = change.enabled;
 				use reinhardt::query::{
@@ -2226,11 +2240,15 @@ impl PolicyAdministration {
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.subject != input.subject || identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let mut issuer = routes
 				.issuer(&identity, super::credential_cells::Beside::Nothing)
@@ -2256,7 +2274,9 @@ impl PolicyAdministration {
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				));
 			}
 			let mut issuer = routes
 				.issuer(
@@ -2288,7 +2308,9 @@ impl PolicyAdministration {
 					|| held.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				if !DashboardMapping::objects()
 					.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
@@ -2298,7 +2320,9 @@ impl PolicyAdministration {
 					.map_err(FrameworkError::from)?
 					.is_empty()
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ActorNotAllowed,
+					));
 				}
 				let kind = access
 					.snapshot
@@ -2629,7 +2653,9 @@ impl PolicyAdministration {
 					},
 				)
 				.await?;
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		self.administrations()
 			.run(actor, origin, &tenant, async |administrator| {

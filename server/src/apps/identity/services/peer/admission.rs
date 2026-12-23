@@ -196,7 +196,9 @@ pub(crate) async fn worker_lease(
 		let root =
 			crate::apps::workspaces::repositories::conducted::received_root(&mut access, run.id)
 				.await?
-				.ok_or(crate::Error::Forbidden)?;
+				.ok_or(crate::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::NotGranted,
+				))?;
 		access.context["thread_id"] = serde_json::json!(root.thread_id);
 	}
 	Ok(Some((access, agent)))

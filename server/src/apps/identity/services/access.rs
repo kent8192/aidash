@@ -702,7 +702,9 @@ impl Access {
 			.get(&self.identity.subject)
 			.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ActorNotAllowed,
+			));
 		}
 		Ok(())
 	}
@@ -1069,7 +1071,12 @@ impl Access {
 					}
 				};
 				let outcome = work(&mut access).await;
-				let silent = match (&outcome, access.named(Error::Forbidden)) {
+				let silent = match (
+					&outcome,
+					access.named(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::PolicyDenied,
+					)),
+				) {
 					(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
 					_ => None,
 				};
@@ -1535,7 +1542,9 @@ impl Access {
 		snapshot: PolicySnapshot,
 	) -> Result<BorrowedAccess<'_>> {
 		if identity.tenant != self.identity.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		let mut reader = Self::borrow(
 			self.tx.native_mut(),
@@ -1559,7 +1568,9 @@ impl Access {
 				.iter()
 				.any(|s| !super::identity::enabled(&self.snapshot, s))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::WrongScope,
+			));
 		}
 		for subject in &subjects {
 			for node in super::identity::subject_nodes(&self.snapshot, subject)? {
@@ -1575,7 +1586,9 @@ impl Access {
 				.map_err(|error| match error {
 					// A publisher's suspension is not this Run's: it stays a plain
 					// refusal rather than a pause that waits on another Account.
-					Error::AccountSuspended { .. } => Error::Forbidden,
+					Error::AccountSuspended { .. } => {
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+					}
 					error => error,
 				})?;
 		}
@@ -1941,7 +1954,9 @@ impl Access {
 			.node_resource(&name)
 			.await
 			.map_err(|error| match error {
-				Error::NotFound(_) => Error::Forbidden,
+				Error::NotFound(_) => {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotVisible)
+				}
 				other => other,
 			})?;
 		self.require(
@@ -2077,7 +2092,9 @@ impl Access {
 		{
 			let state: String = row.try_get("state")?;
 			if state != "active" {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::AuthorityChanged,
+				));
 			}
 		}
 		Ok(())
@@ -2424,13 +2441,17 @@ impl Access {
 			Verdict::SubnodeReadOnly => {
 				self.denied = true;
 				self.denial_events += 1;
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ActorNotAllowed,
+				))
 			}
 			Verdict::Denied => {
 				self.denied = true;
 				self.denial_events += 1;
 				self.note_denial(resource, action);
-				Err(Error::Forbidden)
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))
 			}
 		}
 	}
@@ -2439,7 +2460,12 @@ impl Access {
 	/// reached while a Node did not answer is that Node's silence, so it is
 	/// `NodeUnreachable` and not a refusal (#751).
 	pub(crate) async fn finish_deciding(self, result: Result<bool>) -> Result<bool> {
-		let silent = match (&result, self.named(Error::Forbidden)) {
+		let silent = match (
+			&result,
+			self.named(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
+			)),
+		) {
 			(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
 			_ => None,
 		};
@@ -2497,8 +2523,14 @@ impl Access {
 	) -> Error {
 		use aidash_domain::semantic::Failure;
 		match reason {
-			Failure::Authority => self.named_since(mark, Error::Forbidden),
-			Failure::Invalidated => match self.named_since(mark, Error::Forbidden) {
+			Failure::Authority => self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			),
+			Failure::Invalidated => match self.named_since(
+				mark,
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+			) {
 				silent @ Error::NodeUnreachable { .. } => silent,
 				_ => Error::RemoteSemantic(Failure::Invalidated),
 			},
