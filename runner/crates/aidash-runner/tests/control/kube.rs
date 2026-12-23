@@ -64,6 +64,11 @@ pub struct Cluster {
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	/// The command that ends by itself, leaving processes, just before its stop.
 	pub leaves_processes: Arc<Mutex<Option<String>>>,
+	/// No stop of this command reaches its supervisor.
+	pub lose_stop_for: Arc<Mutex<Option<String>>>,
+	/// Pod reads never answer once the result of this command was read.
+	pub hang_after_result_of: Arc<Mutex<Option<String>>>,
+	pub pod_reads_hang: Arc<AtomicBool>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	/// The node guard is not listed and does not answer.
 	pub lose_guard: Arc<AtomicBool>,
@@ -190,7 +195,12 @@ impl Cluster {
 	}
 	/// The process of an operation ended, and nobody has asked for it yet.
 	pub fn finish(&self, operation: &str) {
-		self.proofs.lock().unwrap().get_mut(operation).unwrap().2 = true;
+		let mut proofs = self.proofs.lock().unwrap();
+		proofs.get_mut(operation).unwrap().2 = true;
+		if self.leaves_processes.lock().unwrap().as_deref() == Some(operation) {
+			let (run, key, _) = proofs[operation].clone();
+			proofs.insert(format!("{operation}.left"), (run, key, false));
+		}
 	}
 	/// The Pod's sandbox ended and Kubernetes still lists it.
 	pub fn crash(&self, name: &str) {
@@ -348,6 +358,9 @@ impl KubeTransport for Cluster {
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
+		if self.pod_reads_hang.load(Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
 		let mut pod = self.pod(name);
 		if let Some(p) = pod.as_mut() {
 			let used: Vec<_> = mounts(p).iter().filter_map(|c| self.claim(c)).collect();
@@ -688,20 +701,38 @@ impl KubeTransport for Cluster {
 			json!({"threads":[],"duties":[],"root":[]})
 		} else if cmd.contains("aidash-acp") {
 			json!({"status":"stopped","reason":"cancelled"})
-		} else if r.command.get(1).is_some_and(|s| s == "stop") {
+		} else if r
+			.command
+			.get(1)
+			.is_some_and(|s| s == "stop" || s == "stop-command")
+		{
 			let id = &r.command[2];
+			let left = format!("{id}.left");
 			// A command that cannot be stopped keeps its supervisor.
 			let stuck = self.fail_stop_for.lock().unwrap().as_ref() == Some(id);
+			let lost = self.lose_stop_for.lock().unwrap().as_ref() == Some(id);
+			let leaves = self.leaves_processes.lock().unwrap().as_ref() == Some(id);
 			let mut proofs = self.proofs.lock().unwrap();
-			if let Some(proof) = proofs.get_mut(id)
-				&& std::mem::replace(&mut proof.2, true)
-				&& !stuck
-			{
+			if lost && !leaves {
 				return failed();
 			}
-			if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {
+			let ended = proofs
+				.get_mut(id)
+				.is_some_and(|proof| std::mem::replace(&mut proof.2, true));
+			if leaves && !ended {
 				let (run, key, _) = proofs[id].clone();
-				proofs.insert(format!("{id}.left"), (run, key, false));
+				proofs.insert(left.clone(), (run, key, false));
+			}
+			if lost {
+				return failed();
+			}
+			// Both share one supervisor, which a `stop` ends with all it watches.
+			if r.command[1] == "stop"
+				&& let Some(left) = proofs.get_mut(&left)
+			{
+				left.2 = true;
+			} else if ended && !stuck {
+				return failed();
 			}
 			json!({"status":"stopped"})
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
@@ -710,6 +741,9 @@ impl KubeTransport for Cluster {
 				return failed();
 			}
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
+				if self.hang_after_result_of.lock().unwrap().as_ref() == Some(id) {
+					self.pod_reads_hang.store(true, Ordering::SeqCst);
+				}
 				let mut result = if self.fail_stop_for.lock().unwrap().as_ref() == Some(id) {
 					json!({"protocol_version":"2.1.0","operation_id":id,"run_id":run,"status":"termination_unconfirmed"})
 				} else if self.leaves_processes.lock().unwrap().as_ref() == Some(id) {

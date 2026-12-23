@@ -95,12 +95,14 @@ impl ExecutionPodControl for Controller {
 		if record["background"] == true {
 			return Err(bad());
 		}
-		let ended = at.scope.settle(operation, Some("stopped")).await?;
+		let stop = Stop::with_left("stopped");
+		let ended = at.scope.settle(operation, Some(stop)).await?;
 		// The command may end by itself before its stop arrives. The stop is then
-		// for what it left running, which its follower repeats after a failure.
-		if active(&record)
+		// for what it left running. Its follower repeats that after a failure, and
+		// so does a repeated request.
+		if (active(&record) || record["stop_left"] == true)
 			&& let Some(left) = ended["left_running"].as_str()
-			&& active(&at.scope.settle(left, Some("stopped")).await?)
+			&& active(&at.scope.settle(left, Some(stop)).await?)
 		{
 			return Err(fail("stop_failed"));
 		}
@@ -227,7 +229,11 @@ impl ExecutionPodControl for Controller {
 		let (at, request) = self.bind(task, call, Gate::Supervision).await?;
 		let operation = &request.operation_id;
 		at.background_record(operation)?;
-		at.reply(&at.scope.settle(operation, Some("stopped")).await?)
+		at.reply(
+			&at.scope
+				.settle(operation, Some(Stop::operation("stopped")))
+				.await?,
+		)
 	}
 	async fn background_ended(
 		&self,
