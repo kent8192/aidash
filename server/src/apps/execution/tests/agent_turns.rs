@@ -634,8 +634,8 @@ async fn an_unpublishable_final_answer_is_told_to_the_model_once(
 	if repeated {
 		assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
 		assert!(
-			run.error
-				.as_deref()
+			run.causes
+				.end_detail()
 				.unwrap_or_default()
 				.contains("INVALID_PATH"),
 			"{run:?}"
@@ -719,7 +719,7 @@ async fn an_oversized_provider_rejection_fails_once_without_the_private_body(
 	assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
 	assert_eq!(s.working_calls(), 1, "a 4xx is not retried: {run:?}");
 	assert_eq!(s.judge_calls(), 0);
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.end_detail().unwrap_or_default().to_owned();
 	assert!(error.contains("400"), "{error}");
 	assert!(!error.contains("private-provider-detail"), "{error}");
 	s.cleanup().await;

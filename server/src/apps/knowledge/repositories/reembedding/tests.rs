@@ -84,12 +84,22 @@ impl Fixture {
 		let endpoint = format!("{}/v1", server.url);
 		let (store, _, thread) = setup_endpoint(database, bounds, &endpoint).await;
 		let actor = administrator(&store).await;
-		let original = service::get_index(&store, &actor, thread).await.unwrap();
-		service::put(&store, &actor, thread, document("Annual leave", 0))
-			.await
-			.unwrap();
+		let original = crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::get_index(outside, &store, &actor, thread).await
+		}))
+		.await
+		.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::put(outside, &store, &actor, thread, document("Annual leave", 0)).await
+		}))
+		.await
+		.unwrap();
 		semantic::worker::sweep(&store).await.unwrap();
-		let entries = service::entries(&store, &actor, thread).await.unwrap();
+		let entries = crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::entries(outside, &store, &actor, thread).await
+		}))
+		.await
+		.unwrap();
 		assert_eq!(entries.len(), 1);
 		let source = entries.into_iter().next().unwrap();
 		assert_eq!(source.state, "READY");
@@ -133,16 +143,20 @@ impl Fixture {
 			)
 			.await
 			.unwrap();
-		service::configure(
-			&self.store,
-			&self.actor,
-			thread.id,
-			semantic::ConfigureIndex {
-				expected_revision: 0,
-				acknowledge_memory_embeddings: false,
-				spec: self.original.configuration().unwrap(),
-			},
-		)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&self.store,
+				&self.actor,
+				thread.id,
+				semantic::ConfigureIndex {
+					expected_revision: 0,
+					acknowledge_memory_embeddings: false,
+					spec: self.original.configuration().unwrap(),
+				},
+			)
+			.await
+		}))
 		.await
 		.unwrap()
 	}
@@ -205,10 +219,16 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 ) {
 	let database = database.await;
 	let f = Fixture::new(&database, bounds).await;
-	let (a, b) = tokio::join!(
-		prepare(&f.store, TENANT, f.revision),
-		prepare(&f.store, TENANT, f.revision)
-	);
+	let mut results = crate::database::provider_io::map_isolated_roots([0, 1], 2, |_| {
+		let store = f.store.clone();
+		let revision = f.revision;
+		move |outside| {
+			Box::pin(async move { prepare_with_outside(&store, outside, TENANT, revision).await })
+		}
+	})
+	.await;
+	let b = results.pop().unwrap().unwrap();
+	let a = results.pop().unwrap().unwrap();
 	let old = match (a.unwrap(), b.unwrap()) {
 		(Some(build), None) | (None, Some(build)) => build,
 		_ => panic!("exactly one sweep must own the switch"),
@@ -243,14 +263,18 @@ async fn only_the_current_owner_can_publish_even_after_reclaiming_the_same_revis
 	assert_eq!(settings.revision, f.revision + 1);
 	assert_eq!(settings.active, reference("e"));
 	assert_eq!(settings.pending, None);
-	let live = service::get_index(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let live = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(live.revision, f.original.revision + 1);
 	assert_ne!(live.collection, f.original.collection);
-	let entries = service::entries(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let entries = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(entries[0].index_revision, live.revision);
 	assert_eq!(entries[0].state, "READY");
 	assert_ne!(entries[0].point_id, f.source.point_id);
@@ -298,25 +322,33 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 			.unwrap();
 		}
 		Change::Edit => {
-			let updated = service::put(
-				&f.store,
-				&f.actor,
-				f.thread,
-				document("Parental leave", f.source.revision),
-			)
+			let updated = crate::database::run_owner(crate::database::run_root(async |outside| {
+				service::put(
+					outside,
+					&f.store,
+					&f.actor,
+					f.thread,
+					document("Parental leave", f.source.revision),
+				)
+				.await
+			}))
 			.await
 			.unwrap();
 			assert_eq!(updated.revision, f.source.revision + 1);
 		}
 		Change::Delete => {
-			let deleted = service::change(
-				&f.store,
-				&f.actor,
-				f.thread,
-				f.source.id,
-				f.source.revision,
-				true,
-			)
+			let deleted = crate::database::run_owner(crate::database::run_root(async |outside| {
+				service::change(
+					outside,
+					&f.store,
+					&f.actor,
+					f.thread,
+					f.source.id,
+					f.source.revision,
+					true,
+				)
+				.await
+			}))
 			.await
 			.unwrap();
 			assert!(deleted.deleted);
@@ -407,9 +439,11 @@ async fn activation_uses_the_current_ready_drive_set(
 		f.assert_pending().await;
 	} else {
 		result.unwrap();
-		let index = service::get_index(&f.store, &f.actor, f.thread)
-			.await
-			.unwrap();
+		let index = crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::get_index(outside, &f.store, &f.actor, f.thread).await
+		}))
+		.await
+		.unwrap();
 		assert_eq!(index.revision, f.original.revision + 1);
 	}
 	assert_eq!(f.calls(), 1);
@@ -513,15 +547,19 @@ async fn late_receipt_cannot_activate_a_cancelled_or_repeated_switch(
 	assert_eq!(settings.active, default_embedding());
 	assert_eq!(settings.revision, revision);
 	assert_eq!(settings.pending, Some(reference("e")));
-	let index = service::get_index(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(index.collection, f.original.collection);
 	// Only a fresh owner can adopt that exact private receipt.
 	rebuild(&f.store, TENANT, revision).await.unwrap();
-	let index = service::get_index(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(index.revision, f.original.revision + 1);
 	assert_eq!(f.calls(), 1);
 }
@@ -554,9 +592,11 @@ async fn interrupted_dispatch_stays_held_after_claim_expiry_until_an_explicit_re
 		.await
 		.unwrap();
 	sweep(&f.store).await.unwrap();
-	let index = service::get_index(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let index = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(index.revision, f.original.revision + 1);
 	assert_eq!(f.calls(), 2);
 	assert!(matches!(
@@ -601,7 +641,7 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 			.atomic(&scope, async |tx| current.require(tx, false).await)
 			.await
 			.unwrap();
-		dispatch.unwrap().begin().await?;
+		dispatch.unwrap().begin(None).await?;
 		panic!("a superseded claim was admitted");
 	})
 	.await;
@@ -649,13 +689,14 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	let pending = Query::insert()
 		.into_table(Alias::new("tenant_embedding_settings"))
 		.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
-		.values_panic([
-			Expr::value("other"),
-			Expr::value(serde_json::to_value(default_embedding()).unwrap()),
-			Expr::value(serde_json::to_value(reference("e")).unwrap()),
-			Expr::value(1_i64),
-			Expr::current_timestamp(),
+		.values_expr(vec![
+			Expr::value("other").into(),
+			Expr::value(serde_json::to_value(default_embedding()).unwrap()).into(),
+			Expr::value(serde_json::to_value(reference("e")).unwrap()).into(),
+			Expr::value(1_i64).into(),
+			Expr::current_timestamp().into(),
 		])
+		.expect("one value per settings column")
 		.to_string(PostgresQueryBuilder);
 	native::query(&pending)
 		.execute(f.store.pool.in_scope(&other))
@@ -690,9 +731,11 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	.await
 	.expect("a second ready Tenant must activate before the first reply");
 	result.unwrap();
-	let current = service::get_index(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let current = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(current.revision, f.original.revision + 1);
 	assert_eq!(f.calls(), 1);
 }
@@ -744,12 +787,16 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 			assert_eq!(committed.revision, 1);
 			assert_eq!(committed.active, reference("e"));
 			assert_eq!(committed.pending, None);
-			let updated = service::put(
-				&f.store,
-				&f.actor,
-				f.thread,
-				document("Parental leave", f.source.revision),
-			)
+			let updated = crate::database::run_owner(crate::database::run_root(async |outside| {
+				service::put(
+					outside,
+					&f.store,
+					&f.actor,
+					f.thread,
+					document("Parental leave", f.source.revision),
+				)
+				.await
+			}))
 			.await
 			.unwrap();
 			f.provider.delay.store(false, Ordering::SeqCst);
@@ -761,9 +808,11 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	.expect("the provider must not hold the active index or entry lock");
 	assert!(matches!(result, Err(Error::Conflict(_))));
 	f.assert_pending().await;
-	let entries = service::entries(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let entries = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(entries[0].point_id, updated.point_id);
 	assert_eq!(entries[0].revision, f.source.revision + 1);
 	assert_eq!(entries[0].state, "PENDING");
@@ -773,9 +822,11 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	f.expire().await;
 	rebuild(&f.store, TENANT, f.revision).await.unwrap();
 	assert_eq!(f.calls(), 3, "the edit needs its own replacement receipt");
-	let entries = service::entries(&f.store, &f.actor, f.thread)
-		.await
-		.unwrap();
+	let entries = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(entries[0].index_revision, f.original.revision + 1);
 	assert_eq!(entries[0].revision, updated.revision);
 	assert_eq!(entries[0].state, "READY");
@@ -791,12 +842,16 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 	let database = database.await;
 	let f = Fixture::new(&database, bounds).await;
 	let sibling = f.add_index().await;
-	service::put(
-		&f.store,
-		&f.actor,
-		sibling.thread_id,
-		document("Travel allowance", 0),
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::put(
+			outside,
+			&f.store,
+			&f.actor,
+			sibling.thread_id,
+			document("Travel allowance", 0),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	semantic::worker::sweep(&f.store).await.unwrap();
@@ -810,16 +865,20 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 
 	let mut spec = sibling.configuration().unwrap();
 	spec.max_results += 1;
-	let changed = service::configure(
-		&f.store,
-		&f.actor,
-		sibling.thread_id,
-		semantic::ConfigureIndex {
-			expected_revision: sibling.revision,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
+	let changed = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::configure(
+			outside,
+			&f.store,
+			&f.actor,
+			sibling.thread_id,
+			semantic::ConfigureIndex {
+				expected_revision: sibling.revision,
+				acknowledge_memory_embeddings: false,
+				spec,
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(changed.revision, sibling.revision + 1);
@@ -828,9 +887,11 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 		Err(Error::Conflict(_))
 	));
 	f.assert_pending().await;
-	let current = service::get_index(&f.store, &f.actor, sibling.thread_id)
-		.await
-		.unwrap();
+	let current = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::get_index(outside, &f.store, &f.actor, sibling.thread_id).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(current.collection, changed.collection);
 	assert_eq!(current.revision, changed.revision);
 
@@ -867,4 +928,170 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 		})
 		.await
 		.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use crate::apps::knowledge::repositories::{access::Lease, contention};
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let pending = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::put(
+			outside,
+			&f.store,
+			&f.actor,
+			f.thread,
+			document("Updated leave", 1),
+		)
+		.await
+	}))
+	.await
+	.unwrap();
+	f.provider.delay.store(true, Ordering::SeqCst);
+	let repository = crate::bootstrap::semantic_indexing_repository(&f.store);
+	let vector = crate::bootstrap::semantic_transport(&f.store);
+	let worker = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			aidash_application::semantic::process(outside, &repository, &vector, pending.id).await
+		},
+	));
+	let (gate_pid_tx, gate_pid_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+	let gate_store = f.store.clone();
+	let gate_thread = f.thread;
+	let gate_task = tokio::spawn(async move {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(
+				outside,
+				&gate_store,
+				&TenancyScope::tenant(TENANT).unwrap(),
+				async |gate| {
+					service::index(gate.tx(), gate_thread, true).await.unwrap();
+					let holder = contention::pid(gate).await;
+					gate_pid_tx.send(holder).unwrap();
+					release_rx.await.unwrap();
+					Ok(())
+				},
+			)
+			.await
+			.unwrap();
+		}))
+		.await;
+	});
+	let writer = async {
+		f.provider.accepted.notified().await;
+		// Stop configuration between its Thread lock and active entry locks.
+		let holder = gate_pid_rx.await.unwrap();
+		let mut spec = f.original.configuration().unwrap();
+		spec.auto_context = !spec.auto_context;
+		let configure = crate::database::run_owner(crate::database::run_root(async |outside| {
+			service::configure(
+				outside,
+				&f.store,
+				&f.actor,
+				f.thread,
+				semantic::ConfigureIndex {
+					expected_revision: f.original.revision,
+					acknowledge_memory_embeddings: false,
+					spec,
+				},
+			)
+			.await
+		}));
+		let release = async {
+			let config_pid = contention::waiter(&f.store, holder).await;
+			f.provider.release.notify_one();
+			contention::waiter(&f.store, config_pid).await;
+			release_tx.send(()).unwrap();
+			gate_task.await.unwrap();
+		};
+		let (changed, ()) = tokio::join!(configure, release);
+		assert_eq!(changed.unwrap().revision, f.original.revision + 1);
+	};
+	let (processed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+		tokio::join!(worker, writer)
+	})
+	.await
+	.unwrap();
+	assert!(processed.unwrap());
+	let entries = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &f.store, &f.actor, f.thread).await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(entries[0].state, "PENDING");
+	assert_ne!(entries[0].point_id, pending.point_id);
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("semantic_vectors"))
+		.and_where(Expr::col("id").eq(Expr::value(pending.point_id)))
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		native::query(&sql)
+			.fetch_optional(
+				f.store
+					.pool
+					.in_scope(&TenancyScope::tenant(TENANT).unwrap())
+			)
+			.await
+			.unwrap()
+			.is_none()
+	);
+}
+
+#[rstest]
+#[case::saved(true)]
+#[case::blocked(false)]
+#[tokio::test]
+async fn unsent_switch_preserves_embedding_calls(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[case] saved: bool,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let build = f.stage().await;
+	let point = &build.generations[0].points[0];
+	if !saved {
+		let sql = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value("uncertain"))
+			.value_expr(Alias::new("vector"), Expr::value(Option::<Value>::None))
+			.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+			.to_string(PostgresQueryBuilder);
+		f.update_one(&sql).await;
+	}
+	let replacement = paid::Replacement::claimed(
+		&build.claim,
+		&point.source.entry,
+		&point.source.authority,
+		point.digest.as_ref().unwrap(),
+	);
+	let embedding_calls = AtomicUsize::new(0);
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			paid::run_reserved_index(
+				outside,
+				&f.store,
+				Some(replacement),
+				async |_| {
+					embedding_calls.fetch_add(1, Ordering::SeqCst);
+					Ok(None)
+				},
+				async |_, _, _| panic!("unsent replacement reached provider"),
+			)
+			.await
+		},
+	))
+	.await;
+	if saved {
+		assert_eq!(result.unwrap(), vec![1.0, 0.0, 0.0]);
+	} else {
+		assert!(result.is_err());
+	}
+	assert_eq!(embedding_calls.load(Ordering::SeqCst), 0);
 }

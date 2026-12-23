@@ -1,5 +1,6 @@
-//! Runner/1 transport for a previously admitted Journal cell.
+//! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
+use aidash_runner_protocol::isolated::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -11,64 +12,152 @@ pub struct Cell<'a> {
 	pub area: Uuid,
 	pub session: Uuid,
 	pub runner_instance: &'a str,
-	pub file: Uuid,
 	pub epoch: i64,
-	pub key_digest: &'a str,
 	pub tenant: &'a str,
 	pub code: &'a str,
 	pub seconds: u64,
 	pub export: &'a [u8],
 }
 
-impl Cell<'_> {
-	pub fn request(&self) -> Value {
-		json!({"operation_id":self.operation,"area_id":self.area,"session_id":self.session,"runner_instance":self.runner_instance,
-			"epoch":self.epoch,"digest":self.key_digest,"usage_tenant":self.tenant,
-			"kind":"journal","code":self.code,"seconds":self.seconds,
-			"files":[{"file_id":self.file,"path":"journal.jsonl","scope":"journal",
-			"size":self.export.len(),"digest":format!("{:x}", Sha256::digest(self.export))}]})
+impl<'a> Cell<'a> {
+	/// Digest the export once for one invocation. Every chunk and receipt
+	/// poll of that invocation sends this same manifest; none rereads the
+	/// export.
+	pub fn prepare(&'a self) -> Prepared<'a> {
+		Prepared {
+			cell: self,
+			input: IsolatedInput {
+				path: ExportPath::Journal,
+				size: self.export.len() as u64,
+				digest: format!("{:x}", Sha256::digest(self.export)),
+			},
+		}
 	}
 }
 
-/// Submitting the same persisted cell may be retried after a lost reply.
-pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<Value> {
-	let request = cell.request();
-	let observed = transport
-		.request("POST", "/v1/operations", Some(&request))
-		.await?;
-	if observed["status"] != "awaiting_files" {
-		return Ok(observed);
+/// A [`Cell`] with its immutable input manifest, built by [`Cell::prepare`].
+pub struct Prepared<'a> {
+	cell: &'a Cell<'a>,
+	input: IsolatedInput<ExportPath>,
+}
+
+pub const SESSIONS: &str = "/v2/journal-eval/sessions";
+
+pub async fn create(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	run_id: Uuid,
+	instance: &str,
+) -> Result<Uuid> {
+	let body = json!(CreateJournalSession {
+		profile: JournalProfile::JournalEval,
+		run_id
+	});
+	let session: JournalSession = serde_json::from_value(
+		transport
+			.request(outside, "POST", SESSIONS, Some(&body))
+			.await?,
+	)?;
+	if session.run_id != run_id || session.instance.to_string() != instance {
+		return Err(Error::Forbidden);
 	}
-	let path = format!("/v1/operations/{}", cell.operation);
-	// The Runner expects a file even for an empty export.
-	if cell.export.is_empty() {
-		let body = json!({"data":""});
+	Ok(session.session_id)
+}
+
+pub async fn stop(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	id: Uuid,
+	data: &Value,
+) -> Result<bool> {
+	let body = json!(StopJournalSession {
+		run_id: serde_json::from_value(data["run"].clone())?,
+		instance: serde_json::from_value(data["runner_instance"].clone())?
+	});
+	let reply: JournalStopped = serde_json::from_value(
 		transport
 			.request(
+				outside,
 				"POST",
-				&format!("{path}/inputs/{}?offset=0", cell.file),
+				&format!("{SESSIONS}/{id}/stop"),
 				Some(&body),
 			)
-			.await?;
-	} else {
-		for (index, bytes) in cell.export.chunks(4 * 1024 * 1024).enumerate() {
-			let body = json!({"data":STANDARD.encode(bytes)});
-			transport
-				.request(
-					"POST",
-					&format!(
-						"{path}/inputs/{}?offset={}",
-						cell.file,
-						index * 4 * 1024 * 1024
-					),
-					Some(&body),
-				)
-				.await?;
-		}
+			.await?,
+	)?;
+	Ok(reply.termination_confirmed)
+}
+
+pub async fn query(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	prepared: &Prepared<'_>,
+	chunk: Option<InputChunk>,
+) -> Result<Value> {
+	let cell = prepared.cell;
+	let body = json!(JournalQuery {
+		profile: JournalProfile::JournalEval,
+		run_id: cell.area,
+		instance: cell.runner_instance.parse().map_err(|_| Error::Forbidden)?,
+		operation_id: cell.operation,
+		usage_tenant: cell.tenant.into(),
+		epoch: u32::try_from(cell.epoch)
+			.ok()
+			.and_then(std::num::NonZeroU32::new)
+			.ok_or(Error::Forbidden)?,
+		seconds: u32::try_from(cell.seconds.min(600))
+			.ok()
+			.and_then(std::num::NonZeroU32::new)
+			.ok_or(Error::Forbidden)?,
+		code: cell.code.into(),
+		input: prepared.input.clone(),
+		chunk
+	});
+	let reply = transport
+		.request(
+			outside,
+			"POST",
+			&format!("{SESSIONS}/{}/query", cell.session),
+			Some(&body),
+		)
+		.await?;
+	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
+	if receipt.operation_id != cell.operation
+		|| receipt.profile != IsolatedProfile::JournalEval
+		|| receipt.acknowledged
+		|| (receipt.writer_frozen && receipt.result_digest.is_none())
+	{
+		return Err(Error::Forbidden);
 	}
-	transport
-		.request("POST", &format!("{path}/start"), None)
-		.await
+	Ok(reply)
+}
+
+pub async fn submit(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	prepared: &Prepared<'_>,
+) -> Result<Value> {
+	let cell = prepared.cell;
+	let mut offset = 0;
+	loop {
+		let end = (offset + 4194304).min(cell.export.len());
+		let reply = query(
+			outside,
+			transport,
+			prepared,
+			Some(InputChunk {
+				offset: offset as u64,
+				data: STANDARD.encode(&cell.export[offset..end]),
+			}),
+		)
+		.await?;
+		if reply["status"] != "awaiting_files" {
+			return Ok(reply);
+		}
+		if end == cell.export.len() {
+			return Err(Error::Conflict("JOURNAL_UPLOAD_INCOMPLETE".into()));
+		}
+		offset = end;
+	}
 }
 
 /// Decode only completed, frozen cells, with a strict total output bound.

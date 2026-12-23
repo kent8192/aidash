@@ -21,7 +21,16 @@ pub async fn set_policy(
 	Path((tenant, id)): Path<(String, String)>,
 	Json(input): Json<PolicyUpdate>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.set_policy(actor, (tenant, id), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.set_policy(outside, actor, (tenant, id), input)
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -34,7 +43,12 @@ pub async fn policies(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.policies(actor, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.policies(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -48,7 +62,12 @@ pub async fn assign(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<AssignInput>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.assign(actor, (tenant, id), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.assign(outside, actor, (tenant, id), input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -61,7 +80,12 @@ pub async fn requests(
 	#[inject] actor: Actor,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.requests(actor, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.requests(outside, actor, tenant).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -75,7 +99,12 @@ pub async fn control(
 	Path((tenant, id)): Path<(String, Uuid)>,
 	Json(input): Json<crate::apps::execution::generation::lifecycle::Control>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.control(actor, (tenant, id), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.control(outside, actor, (tenant, id), input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -88,7 +117,12 @@ pub async fn history(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.history(actor, (tenant, id)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.history(outside, actor, (tenant, id)).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -101,7 +135,12 @@ pub async fn usage(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.usage(actor, (tenant, id)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.usage(outside, actor, (tenant, id)).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -114,5 +153,10 @@ pub async fn spec(
 	#[inject] actor: Actor,
 	Path((tenant, id)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.spec(actor, (tenant, id)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.spec(outside, actor, (tenant, id)).await,
+		))
+		.await,
+	)
 }

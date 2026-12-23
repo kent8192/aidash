@@ -8,13 +8,17 @@ use crate::{
 	store::Store,
 };
 use aidash_application::{
-	Result,
-	ports::capabilities::withdrawal::{OperationWithdrawalRepository, OperationWithdrawalScope},
+	OutsideTx, Result,
+	capabilities::withdrawal::{
+		CapturedStopPlan, WithdrawalPlan, captured_stop_outcome, plan_captured_stop,
+		plan_withdrawal, withdrawal_outcome,
+	},
+	ports::capabilities::withdrawal::OperationWithdrawalRepository,
 };
 use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot, WriterStop};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
 use serde_json::Value;
@@ -25,85 +29,229 @@ pub(crate) struct Repository<'a> {
 	/// The Tenant of the operation being withdrawn.
 	pub(crate) scope: aidash_application::tenancy::TenancyScope,
 }
-struct Scope {
-	tx: crate::database::native::Transaction,
-	area: Area,
-	operation: Operation,
+
+fn snapshot_of(area: &Area, operation: &Operation) -> Snapshot {
+	Snapshot {
+		operation_id: operation.id,
+		digest: operation.digest.clone(),
+		runner_instance: operation.runner_instance.clone(),
+		kind: operation.kind.clone(),
+		state: operation.state.clone(),
+		result: operation.result.clone(),
+		epoch: operation.epoch,
+		generation: operation.generation,
+		area_epoch: area.epoch,
+		area_generation: area.generation,
+		area_state: area.state.clone(),
+		pod: aidash_domain::capabilities::operations::runs_in_pod(&operation.input),
+	}
 }
+
+async fn lock_rows(
+	tx: &mut crate::database::native::Transaction,
+	area: Uuid,
+	id: Uuid,
+) -> crate::Result<(Area, Operation)> {
+	crate::transactions::gate::read_in(tx).await?;
+	// Keep the normal area-before-operation lock order and recheck committed
+	// state: a stale worker snapshot cannot declare a dispatched writer safe.
+	let area: Area = sessions::locked_area(
+		&mut **tx,
+		&sessions::select("core_execution_scopes")
+			.and_where(SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
+				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(area).into()]),
+			))
+			.to_owned(),
+		vec![crate::database::lock_order::LockKey::Uuid(area)],
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await?
+	.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))?;
+	let operation: Operation = crate::database::lock_order::queries::query_one_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::CoreOperations,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		sessions::select("core_operations")
+			.and_where(SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
+				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(id).into()]),
+			))
+			.to_owned(),
+	)
+	.await?;
+	Ok((area, operation))
+}
+
+async fn apply_change(
+	tx: &mut crate::database::native::Transaction,
+	operation: &Operation,
+	change: Change,
+) -> crate::Result<()> {
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("core_operations"))
+			.value_expr(
+				Alias::new("state"),
+				SimpleExpr::CustomWithExpr(
+					"(?)".to_owned(),
+					vec![Expr::value(change.state).into()],
+				),
+			)
+			.value_expr(
+				Alias::new("result"),
+				SimpleExpr::CustomWithExpr(
+					"(?)".to_owned(),
+					vec![Expr::value(change.result).into()],
+				),
+			)
+			.and_where(SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
+				SimpleExpr::CustomWithExpr(
+					"(?)".to_owned(),
+					vec![Expr::value(operation.id).into()],
+				),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	if operation.kind != aidash_domain::external_agent::TOOL
+		&& let Some(area_state) = change.area_state
+	{
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("core_execution_scopes"))
+				.value_expr(Alias::new("state"), Expr::val(area_state))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(operation.area_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+	}
+	Ok(())
+}
+
 #[async_trait]
 impl OperationWithdrawalRepository for Repository<'_> {
-	async fn lock(&self, area: Uuid, id: Uuid) -> Result<Box<dyn OperationWithdrawalScope>> {
-		struct Seed {
-			area_id: Uuid,
-			id: Uuid,
-		}
-		let operation = Seed { area_id: area, id };
-		let store = self.store;
-		let mut tx = store.pool.begin(&self.scope).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		// Keep the normal area-before-operation lock order and recheck committed
-		// state: a stale worker snapshot cannot declare a dispatched writer safe.
-		let area: Area = {
-			let query_bind_1 = operation.area_id;
-			sessions::locked_area(
-				&mut *tx,
-				&sessions::select("core_execution_scopes")
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.to_owned(),
-				LockType::Update,
-			)
-			.await?
-			.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))?
-		};
-		let operation: Operation = {
-			let query_bind_1 = operation.id;
-			crate::database::native::query_as(
-				&sessions::select("core_operations")
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut *tx)
-			.await?
-		};
-
-		Ok(Box::new(Scope {
-			tx,
-			area,
-			operation,
-		}))
+	async fn prepare_withdrawal(
+		&self,
+		outside: &mut OutsideTx,
+		area: Uuid,
+		id: Uuid,
+	) -> Result<Option<Snapshot>> {
+		self.store
+			.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				let (area, operation) = lock_rows(tx, area, id).await?;
+				let snapshot = snapshot_of(&area, &operation);
+				match plan_withdrawal(&snapshot) {
+					WithdrawalPlan::Skip => Ok(None),
+					WithdrawalPlan::Commit(change) => {
+						let cancel = !snapshot.never_dispatched();
+						apply_change(tx, &operation, change).await?;
+						Ok(cancel.then_some(snapshot))
+					}
+					WithdrawalPlan::Cancel(snapshot) => Ok(Some(snapshot)),
+				}
+			})
+			.await
+			.map_err(Into::into)
+	}
+	async fn finish_withdrawal(
+		&self,
+		outside: &mut OutsideTx,
+		area: Uuid,
+		id: Uuid,
+		reply: &Value,
+	) -> Result<()> {
+		self.store
+			.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				let (area, operation) = lock_rows(tx, area, id).await?;
+				let settled = snapshot_of(&area, &operation);
+				let stop = WriterStop::from_reply(reply);
+				if let Some(change) = withdrawal_outcome(&settled, reply, stop) {
+					apply_change(tx, &operation, change).await?;
+				}
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
+	}
+	async fn prepare_captured_stop(
+		&self,
+		outside: &mut OutsideTx,
+		area: Uuid,
+		id: Uuid,
+	) -> Result<Option<Snapshot>> {
+		self.store
+			.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				let (area, operation) = lock_rows(tx, area, id).await?;
+				let snapshot = snapshot_of(&area, &operation);
+				match plan_captured_stop(&snapshot).map_err(crate::Error::from)? {
+					CapturedStopPlan::Skip => Ok(None),
+					CapturedStopPlan::Commit(change) => {
+						apply_change(tx, &operation, change).await?;
+						Ok(None)
+					}
+					CapturedStopPlan::Cancel(snapshot) => Ok(Some(snapshot)),
+				}
+			})
+			.await
+			.map_err(Into::into)
+	}
+	async fn finish_captured_stop(
+		&self,
+		outside: &mut OutsideTx,
+		area: Uuid,
+		id: Uuid,
+		expected: &Snapshot,
+		stop: WriterStop,
+	) -> Result<()> {
+		self.store
+			.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				let (area, operation) = lock_rows(tx, area, id).await?;
+				let current = snapshot_of(&area, &operation);
+				if let Some(change) = captured_stop_outcome(expected, &current, stop) {
+					apply_change(tx, &operation, change).await?;
+				}
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
 	}
 	async fn cancel_bound(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: Uuid,
 		digest: &str,
 		instance: &str,
 		refusal: Option<Value>,
 	) -> Result<WriterStop> {
-		let health =
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await?;
+		let health = operations::remote(
+			self.store,
+			outside,
+			reqwest::Method::GET,
+			"/v1/health",
+			None,
+		)
+		.await?;
 		if health["instance"].as_str() != Some(instance) {
 			return Err(aidash_application::Error::Conflict(
 				"captured runner changed".into(),
 			));
 		}
-		let reply = self.cancel(operation, refusal).await?;
-		let health =
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await?;
+		let reply = self.cancel(outside, operation, refusal).await?;
+		let health = operations::remote(
+			self.store,
+			outside,
+			reqwest::Method::GET,
+			"/v1/health",
+			None,
+		)
+		.await?;
 		if reply["operation_id"].as_str() != Some(operation.to_string().as_str())
 			|| reply["digest"].as_str() != Some(digest)
 			|| health["instance"].as_str() != Some(instance)
@@ -114,7 +262,12 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		}
 		Ok(WriterStop::from_reply(&reply))
 	}
-	async fn cancel(&self, operation: Uuid, refusal: Option<Value>) -> Result<Value> {
+	async fn cancel(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: Uuid,
+		_refusal: Option<Value>,
+	) -> Result<Value> {
 		// A Pod operation has no `/v1` record: stop the Run's foreground work in
 		// its Pod, and report a stop only when the Runner shows it ended (#745).
 		let row: Option<Operation> = crate::database::native::query_as(
@@ -136,6 +289,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				if let Some(job) = login_job(&row.result).or(replay) {
 					use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 					let (follow_up, records) = aidash_application::external_agent::cancel(
+						outside,
 						&runner,
 						job,
 						&row.digest,
@@ -149,25 +303,29 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					}
 					if replay == Some(job) {
 						let records = replayed_records(records);
-						let mut tx = self.store.pool.begin(&self.scope).await?;
-						use super::external_agent_history as history;
-						let saved = if records.is_empty() {
-							// The previous attempt may have archived and acknowledged the replay.
-							match history::get(&mut tx, &row.tenant, row.run_id, job).await {
-								Ok(_) => true,
-								Err(crate::Error::NotFound(_)) => false,
-								Err(error) => return Err(error.into()),
-							}
-						} else {
-							history::capture(&mut tx, &row.tenant, row.run_id, job, records)
-								.await?;
-							true
-						};
-						tx.commit().await?;
+						let saved = self
+							.store
+							.pool
+							.scoped_with(outside, &self.scope, async |tx| {
+								use super::external_agent_history as history;
+								if records.is_empty() {
+									// The previous attempt may have archived and acknowledged the replay.
+									match history::get(tx, &row.tenant, row.run_id, job).await {
+										Ok(_) => Ok(true),
+										Err(crate::Error::NotFound(_)) => Ok(false),
+										Err(error) => Err(error),
+									}
+								} else {
+									history::capture(tx, &row.tenant, row.run_id, job, records)
+										.await?;
+									Ok(true)
+								}
+							})
+							.await?;
 						saved_replay = saved.then_some(job);
 					}
 					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
-					if runner.request("POST", &path, None).await?["acknowledged"] != true {
+					if runner.request(outside, "POST", &path, None).await?["acknowledged"] != true {
 						return Err(aidash_application::Error::upstream(
 							aidash_application::upstream::Service::Runner,
 							"acknowledge External Agent follow-up",
@@ -176,6 +334,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					}
 				}
 				let (mut reply, records) = aidash_application::external_agent::cancel(
+					outside,
 					&runner,
 					operation,
 					&row.digest,
@@ -183,16 +342,19 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				)
 				.await?;
 				if !records.is_empty() {
-					let mut tx = self.store.pool.begin(&self.scope).await?;
-					super::external_agent_history::capture(
-						&mut tx,
-						&row.tenant,
-						row.run_id,
-						operation,
-						records,
-					)
-					.await?;
-					tx.commit().await?;
+					self.store
+						.pool
+						.scoped_with(outside, &self.scope, async |tx| {
+							super::external_agent_history::capture(
+								tx,
+								&row.tenant,
+								row.run_id,
+								operation,
+								records,
+							)
+							.await
+						})
+						.await?;
 				}
 				if let Some(job) = saved_replay {
 					reply["recovered_exchange_id"] = serde_json::json!(job);
@@ -200,107 +362,22 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				return Ok(reply);
 			}
 			if aidash_domain::capabilities::operations::runs_in_pod(&row.input) {
-				return pod_cancel(self.store, &row).await;
+				return pod_cancel(self.store, outside, &row).await;
 			}
 		}
-		operations::remote(
-			self.store,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{operation}/cancel"),
-			refusal,
-		)
-		.await
-		.map_err(Into::into)
-	}
-}
-#[async_trait]
-impl OperationWithdrawalScope for Scope {
-	async fn finish_read(self: Box<Self>) -> Result<()> {
-		self.tx.commit().await?;
-		Ok(())
-	}
-	fn snapshot(&self) -> Snapshot {
-		Snapshot {
-			operation_id: self.operation.id,
-			digest: self.operation.digest.clone(),
-			runner_instance: self.operation.runner_instance.clone(),
-			kind: self.operation.kind.clone(),
-			state: self.operation.state.clone(),
-			result: self.operation.result.clone(),
-			epoch: self.operation.epoch,
-			generation: self.operation.generation,
-			area_epoch: self.area.epoch,
-			area_generation: self.area.generation,
-			area_state: self.area.state.clone(),
-			pod: aidash_domain::capabilities::operations::runs_in_pod(&self.operation.input),
-		}
-	}
-	async fn commit(self: Box<Self>, change: Change) -> Result<()> {
-		let Self {
-			mut tx, operation, ..
-		} = *self;
-
-		{
-			let query_bind_1 = operation.id;
-			let query_bind_2 = change.state;
-			let query_bind_3 = change.result;
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("core_operations"))
-					.value_expr(
-						Alias::new("state"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						Alias::new("result"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-		};
-		if operation.kind != aidash_domain::external_agent::TOOL
-			&& let Some(area_state) = change.area_state
-		{
-			{
-				let query_bind_1 = operation.area_id;
-				crate::database::native::query(
-					&Query::update()
-						.table(Alias::new("core_execution_scopes"))
-						.value_expr(Alias::new("state"), Expr::val(area_state))
-						.and_where(
-							Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?
-			};
-		}
-		tx.commit().await?;
-		Ok(())
+		// A retired writer cannot supply a stop proof.
+		Err(aidash_application::Error::Forbidden)
 	}
 }
 
 /// Stop a Pod operation for a withdrawal. The Runner serializes a Run's
 /// foreground commands, so stopping the Run's foreground work stops this one.
 /// Confirmation comes only from the Runner's own answer for this operation.
-async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
+async fn pod_cancel(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	row: &Operation,
+) -> Result<Value> {
 	use aidash_application::{
 		capabilities::pod::tool_error,
 		ports::capabilities::execution_pod::{
@@ -312,11 +389,11 @@ async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
 		.ok_or(crate::Error::Forbidden)?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	runner
-		.cancel_waiting(space, &row.run_id.to_string())
+		.cancel_waiting(outside, space, &row.run_id.to_string())
 		.await
 		.map_err(tool_error)?;
 	let unconfirmed = serde_json::json!({"termination_confirmed": false});
-	match runner.result(&row.id.to_string()).await {
+	match runner.result(outside, &row.id.to_string()).await {
 		Ok(reply) => Ok(match reply.status.as_str() {
 			"completed" | "timed_out" | "stopped" | "cancelled" | "failed" => serde_json::json!({
 				"termination_confirmed": true,
@@ -337,7 +414,7 @@ async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
 			..
 		}) => Ok(
 			match runner
-				.refuse_command(&row.id.to_string(), space, &row.run_id.to_string())
+				.refuse_command(outside, &row.id.to_string(), space, &row.run_id.to_string())
 				.await
 			{
 				Ok(refusal) if refusal.refused => serde_json::json!({

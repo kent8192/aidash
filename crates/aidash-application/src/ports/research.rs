@@ -9,5 +9,9 @@ use url::Url;
 pub trait PageProvider: Send + Sync {
 	/// Literal address checks performed before anything is sent.
 	fn admit(&self, url: &Url) -> std::result::Result<(), Failure>;
-	async fn fetch(&self, url: &Url) -> std::result::Result<ExtractedPage, Failure>;
+	async fn fetch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		url: &Url,
+	) -> std::result::Result<ExtractedPage, Failure>;
 }

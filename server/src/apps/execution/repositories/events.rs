@@ -4,7 +4,7 @@ use crate::{
 	database::visibility::VisibilityEpoch,
 	store::Store,
 };
-use aidash_application::{Result, ports::events::*};
+use aidash_application::{Result, ports::events::*, task_group::ExpectedVisibilityEpoch};
 use aidash_domain::Event;
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -15,6 +15,7 @@ pub(crate) struct Outbox {
 struct Batch {
 	records: Vec<Record>,
 	pool: crate::database::native::Pool,
+	expected_epoch: Option<ExpectedVisibilityEpoch>,
 	_visibility: VisibilityEpoch,
 }
 #[async_trait]
@@ -25,6 +26,7 @@ impl EventOutbox for Outbox {
 		Ok(Box::new(Batch {
 			records,
 			pool: self.store.pool.clone(),
+			expected_epoch: crate::database::visibility::inherited(),
 			_visibility: visibility,
 		}))
 	}
@@ -36,6 +38,9 @@ impl EventOutboxBatch for Batch {
 	}
 	fn events(&self) -> Vec<Event> {
 		self.records.iter().cloned().map(Event::from).collect()
+	}
+	fn expected_epoch(&self) -> Option<ExpectedVisibilityEpoch> {
+		self.expected_epoch
 	}
 	async fn finish(&self, id: Uuid, error: Option<String>) -> Result<bool> {
 		let record = self

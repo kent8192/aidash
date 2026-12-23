@@ -126,7 +126,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.started")
+			.save_run(run, token, aidash_domain::run_state::RunEventKind::Started)
 			.await
 	}
 
@@ -134,6 +134,7 @@ impl Executor<'_> {
 	/// the last one the Task's end.
 	pub(super) async fn duty_script_step(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		home: &dyn ExecutionHome,
@@ -203,20 +204,30 @@ impl Executor<'_> {
 			None if journaled.status == "COMPLETED" => journaled
 				.result
 				.ok_or_else(|| Error::Conflict("completed invocation has no result".into()))?,
-			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
+			None => timings::tool(tool.invoke(outside, run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
-			FrameworkResult::Ordinary
+			ToolContinuation::Continue
 		} else {
-			FrameworkResult::decode(&contract, &output, &call.arguments)?
+			decode_continuation(
+				&contract,
+				&output,
+				&call.arguments,
+				wait_receipt(run, &contract),
+			)?
 		};
 		match framework {
-			FrameworkResult::Operation { id, seconds } => {
-				return self.wait_for_operation(run, token, id, seconds).await;
+			ToolContinuation::AwaitOperation {
+				operation_id,
+				poll_after,
+			} => {
+				return self
+					.wait_for_operation(run, token, operation_id, poll_after)
+					.await;
 			}
 			// An approval raised inside the call waits for its person; the call
 			// then runs again under the approval's own key.
-			FrameworkResult::Approval(approval_id) => {
+			ToolContinuation::AwaitApproval { approval_id } => {
 				let mut resume = run.state.tool()?.clone();
 				resume.approval = Some(approval_id);
 				run.state = RunState::Waiting(Box::new(WaitingState::Approval {
@@ -224,15 +235,23 @@ impl Executor<'_> {
 					resume: Box::new(resume),
 				}));
 				return store
-					.save_run(run, token, "execution.waiting_for_approval")
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::WaitingForApproval,
+					)
 					.await;
 			}
-			FrameworkResult::Human(_) | FrameworkResult::Wait(_) => {
+			ToolContinuation::AwaitHuman { .. }
+			| ToolContinuation::AwaitTaskWait { .. }
+			| ToolContinuation::AwaitSingleHandoff { .. }
+			| ToolContinuation::AwaitTeam(_)
+			| ToolContinuation::AwaitConductorRequest { .. } => {
 				return Err(Error::Invalid(
 					"a Duty script call cannot wait for a person or for Tasks".into(),
 				));
 			}
-			FrameworkResult::Ordinary => {}
+			ToolContinuation::Continue => {}
 		}
 		// Woken at its ceiling while the command still runs: wait again.
 		let header = OperationHeader::deserialize(&output)?;
@@ -240,7 +259,9 @@ impl Executor<'_> {
 			let id = header
 				.id()
 				.ok_or_else(|| Error::Invalid("operation result is missing a valid ID".into()))?;
-			return self.wait_for_operation(run, token, id, 300).await;
+			return self
+				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
+				.await;
 		}
 		let output = if journaled.status == "COMPLETED" {
 			output
@@ -254,24 +275,47 @@ impl Executor<'_> {
 		}
 		if !last {
 			run.state.tool_mut()?.advance(cursor + 1);
-			return store.save_run(run, token, "execution.tool_recorded").await;
+			return store
+				.save_run(
+					run,
+					token,
+					aidash_domain::run_state::RunEventKind::ToolRecorded,
+				)
+				.await;
 		}
 		let text = self
-			.full_output(run, guard, &tools, invocation.language, (header, page))
+			.full_output(
+				outside,
+				run,
+				guard,
+				&tools,
+				invocation.language,
+				(header, page),
+			)
 			.await?;
 		let stdout = scripts::script_output(&text).map_err(Error::Invalid)?;
 		let key = run.completion_key();
 		let mut completion =
 			aidash_domain::deliverable::Completion::new(run.task_id, &key, stdout, None);
 		self.environment
-			.collect_deliverable(run, &mut completion, &[])
+			.collect_deliverable(outside, run, &mut completion, &[])
 			.await?;
 		if let Some(guard) = guard {
 			guard.action("task.complete", "task", run.task_id).await?;
 		}
-		home.complete(&key, &completion, &[]).await?;
+		match home.complete(&key, &completion, &[]).await {
+			// The Card Writer ends this Run; the worker no longer holds it.
+			Err(Error::Settling) => return Ok(()),
+			result => result?,
+		};
 		run.state = RunState::Completed(TerminalState {});
-		store.save_run(run, token, "execution.completed").await
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::Completed,
+			)
+			.await
 	}
 
 	async fn wait_for_operation(
@@ -279,17 +323,21 @@ impl Executor<'_> {
 		run: &mut Run,
 		token: Uuid,
 		operation_id: Uuid,
-		seconds: i64,
+		poll_after: BoundedWaitSeconds,
 	) -> Result<()> {
 		// The operation's end wakes the Run; the wake time is only a ceiling.
 		run.state = RunState::Waiting(Box::new(WaitingState::Operation {
 			operation_id,
-			wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+			wake_at: chrono::Utc::now() + poll_after.duration(),
 			resume: Box::new(run.state.tool()?.clone()),
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.waiting_for_operation")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::WaitingForOperation,
+			)
 			.await
 	}
 
@@ -298,6 +346,7 @@ impl Executor<'_> {
 	/// Runner cut short is refused rather than read as complete.
 	async fn full_output(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		guard: Option<&dyn ExecutionAuthority>,
 		tools: &Tools,
@@ -327,11 +376,11 @@ impl Executor<'_> {
 					if let Some(guard) = guard {
 						guard.tool(&call, &tool.contract()).await?;
 					}
-					timings::tool(tool.invoke(run, arguments, "")).await?
+					timings::tool(tool.invoke(outside, run, arguments, "")).await?
 				}
 				None => {
 					self.environment
-						.poll_operation(run, language.poll_operation(), arguments)
+						.poll_operation(outside, run, language.poll_operation(), arguments)
 						.await?
 				}
 			};

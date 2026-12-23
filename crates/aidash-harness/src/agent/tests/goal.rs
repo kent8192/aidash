@@ -173,7 +173,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		&Default::default(),
 	)
 	.unwrap();
-	request.ensure_fits(64_000).unwrap();
+	assert!(request.projection_bytes() <= 64_000);
 	let ModelContext::Native(cut) = &request.context else {
 		panic!("native judge context")
 	};
@@ -204,7 +204,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 			Some(&cache),
 		)
 		.unwrap();
-		request.ensure_fits(window).unwrap();
 		let ModelContext::Native(cut) = request.context else {
 			panic!("expected Native")
 		};
@@ -256,7 +255,7 @@ fn successful_required_commands_fit_a_small_judge_window() {
 		&evidence,
 	)
 	.unwrap();
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() <= config.context_window);
 	let ModelContext::Native(context) = &request.context else {
 		panic!("native judge context")
 	};
@@ -273,36 +272,41 @@ fn successful_required_commands_fit_a_small_judge_window() {
 }
 
 #[test]
-fn goal_judge_uses_the_remaining_window_when_mandatory_input_needs_reply_room() {
-	let mut config = aidash_domain::model::ModelConfig::from_stored(json!({
-		"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-		"context_window":8192,"provider_max_output_tokens":8192,"modalities":["text"],"cost":{}
+fn goal_judge_dispatches_even_when_mandatory_input_exceeds_the_planning_window() {
+	use aidash_domain::goal::evidence::{CommandResult, Evidence};
+	let config = aidash_domain::model::ModelConfig::from_stored(json!({
+		"provider":"openai_compatible","model_id":"judge","endpoint":"http://fixture.invalid/v1",
+		"context_window":1024,"modalities":["text"],"cost":{}
 	}))
 	.unwrap();
-	let transcript = ModelContext::native_data(&json!({}));
-	let answer = "Report verified.";
-	let evidence = aidash_domain::goal::evidence::Evidence::default();
+	let answer = "Report verified. ".repeat(100);
+	let evidence = Evidence {
+		commands: vec![(
+			"verify".into(),
+			Some(CommandResult::new("verify".into(), Some(0), "checked")),
+		)],
+		..Default::default()
+	};
 	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
+		"Run `verify`",
+		&ModelContext::native_data(&json!({})),
+		&answer,
 		&config,
 		&evidence,
 	)
 	.unwrap();
-	let estimated_input = request.estimated_total_tokens() - request.max_output_tokens as usize;
-	config.context_window = estimated_input + 32;
-	let request = crate::agent::completion::judge_request(
-		"Check report",
-		&transcript,
-		answer,
-		&config,
-		&evidence,
-	)
-	.unwrap();
-	assert!(config.reply_room(config.context_window) > 32);
-	assert_eq!(request.max_output_tokens, 32);
-	request.ensure_fits(config.context_window).unwrap();
+	assert!(request.projection_bytes() > config.context_window);
+	assert!(request.max_output_tokens.is_none());
+	let ModelContext::Native(context) = &request.context else {
+		panic!("native judge context")
+	};
+	let data: Value = serde_json::from_str(&context.volatile).unwrap();
+	assert_eq!(data["goal"], "Run `verify`");
+	assert_eq!(data["transcript"]["answer"], answer);
+	let observed = &data["aidash_captured_shell_results"][0];
+	assert_eq!(observed["command"], "verify");
+	assert_eq!(observed["exit_code"], 0);
+	assert_eq!(observed["output_truncated_for_judge"], true);
 }
 
 #[tokio::test]
@@ -350,6 +354,87 @@ async fn declared_could_not_publishes_failed_completion_without_judging() {
 	assert!(
 		published[0].contains("could not")
 			&& published[0].contains("The requested file is missing.")
+	);
+}
+
+/// An undecided Conductor Request holds a normal completion, never a declared
+/// failure, which ends the request with the Card (ADR 0240 §6).
+#[rstest]
+#[case::could_not(true)]
+#[case::completed(false)]
+#[tokio::test]
+async fn only_a_normal_completion_waits_for_open_conductor_requests(#[case] could_not: bool) {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	*fixture.backend.0.completion_denial.lock().unwrap() = Some(card_denial(
+		1,
+		aidash_domain::conductor_wait::ConductorWaitIntent::Complete,
+	));
+	if could_not {
+		fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+			outcome: TaskOutcome::CouldNot,
+			reason: Some("The requested file is missing.".into()),
+		});
+	}
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	if could_not {
+		assert_eq!(fixture.run.phase(), RunPhase::Failed);
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	} else {
+		assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+		assert_eq!(last_write(&fixture).0, "execution.conductor_wait_refused");
+		assert_eq!(fixture.backend.task_value().status, TaskStatus::Running);
+	}
+}
+
+/// A Conductor Request woke the Conductor while its team or its hand-over is
+/// still out, and the Conductor declared a failure. The failure ends the Card; it
+/// is not turned into one more wait, which the open request would refuse
+/// (ADR 0240 §6).
+#[rstest]
+#[case::team(true)]
+#[case::hand_over(false)]
+#[tokio::test]
+async fn a_declared_failure_ends_a_conductor_that_a_request_woke_from_its_wait(#[case] team: bool) {
+	use aidash_domain::conductor_wait::{AbandoningWait, ConductorWaitIntent};
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	let out = Uuid::new_v4();
+	if team {
+		fixture.run.recovery.team_wait = true;
+		fixture.run.recovery.team_tasks = vec![out];
+	} else {
+		fixture.run.recovery.handoff_task = Some(out);
+	}
+	// Any wait asked for now would be refused, as with an open request.
+	fixture
+		.backend
+		.0
+		.wait_denials
+		.lock()
+		.unwrap()
+		.push_back(card_denial(
+			1,
+			ConductorWaitIntent::Abandon {
+				wait: AbandoningWait::TaskWait,
+				awaits: vec![],
+			},
+		));
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	respond(&mut fixture.run, vec![]);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.task_value().status, TaskStatus::Failed);
+	assert_eq!(
+		fixture.backend.0.wait_denials.lock().unwrap().len(),
+		1,
+		"no wait was asked for"
 	);
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::ports::transactions::{
 	coordination::{CoordinatorRepository, ParticipantTransport, RecoveryBatch, RecoveryScope},
-	participation::PendingParticipants,
+	participation::{ParticipantOps, PendingParticipants},
 };
 use aidash_domain::transactions::{
 	CoordinatorTransition, Isolation, Manifest, Mutation, Participant as Node,
@@ -10,6 +10,7 @@ use aidash_domain::transactions::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::future::BoxFuture;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::sync::Mutex;
@@ -141,7 +142,7 @@ struct Scope {
 	finished: bool,
 }
 #[async_trait]
-impl ParticipantScope for Scope {
+impl ParticipantOps for Scope {
 	async fn now(&mut self) -> Result<DateTime<Utc>> {
 		Ok(self.adapter.0.lock().unwrap().clock)
 	}
@@ -189,6 +190,10 @@ impl ParticipantScope for Scope {
 		self.working.applied += 1;
 		Ok(())
 	}
+}
+
+#[async_trait]
+impl ParticipantScope for Scope {
 	async fn finish(mut self: Box<Self>, result: Result<LocalStatus>) -> Result<LocalStatus> {
 		match result {
 			Ok(row) => {
@@ -256,11 +261,15 @@ impl ParticipantRepository for Adapter {
 		self.event("begin")?;
 		Ok(self.scope(false))
 	}
-	async fn admission(
+	async fn with_admission(
 		&self,
 		_caller: &str,
 		_share: &Share,
-	) -> Result<Option<Box<dyn ParticipantScope>>> {
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn ParticipantOps) -> BoxFuture<'s, Result<LocalStatus>>
+				+ Send,
+		>,
+	) -> Result<Option<LocalStatus>> {
 		self.event("admission")?;
 		let (deny, admitted) = {
 			let state = self.0.lock().unwrap();
@@ -269,7 +278,17 @@ impl ParticipantRepository for Adapter {
 		if deny {
 			return Err(Error::Forbidden);
 		}
-		Ok(admitted.then(|| self.scope(true)))
+		if !admitted {
+			return Ok(None);
+		}
+		let mut scope = Box::new(Scope {
+			adapter: self.clone(),
+			working: self.0.lock().unwrap().persisted.clone(),
+			admitted: true,
+			finished: false,
+		});
+		let result = work(scope.as_mut()).await;
+		scope.finish(result).await.map(Some)
 	}
 	async fn pending(&self) -> Result<Box<dyn PendingParticipants>> {
 		self.event("pending")?;

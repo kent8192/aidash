@@ -1,5 +1,5 @@
 //! Admission ports retain the caller's authority, policy lock and atomic reservation.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	Task,
 	approval_rules::Settings,
@@ -13,7 +13,9 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 pub struct Creation<'a> {
@@ -96,11 +98,49 @@ pub trait GenerationAssignmentScope: GenerationCreationScope {
 	async fn delegate(&mut self, task_id: Uuid, agent: &EntityRef) -> Result<Delegation>;
 }
 #[async_trait]
-pub trait GenerationAssignmentSession: GenerationAssignmentScope {
-	async fn finish(self: Box<Self>, result: Result<Assignment>) -> Result<Assignment>;
-}
-#[async_trait]
 pub trait GenerationAssignments: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn GenerationAssignmentSession>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationAssignmentScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	fn notify(&self);
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn GenerationAssignments,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn GenerationAssignmentScope,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("assignment scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("assignment scope slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
 }

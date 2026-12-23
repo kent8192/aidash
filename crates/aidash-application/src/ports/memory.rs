@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod objects;
@@ -19,6 +20,18 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
+	/// The withdrawals of each of these sources, in their order, from one read of
+	/// the ledger. A source without any has an empty list.
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
+	async fn withdraw(
+		&self,
+		source: Uuid,
+		prior: &[documents::SourceRevocationKind],
+		kind: &documents::SourceRevocationKind,
+	) -> Result<()>;
 	fn epoch(&self) -> Result<Uuid>;
 	/// Every canonical read also checks the independently retained body fence.
 	/// A database rewind or uncertain commit cannot be served with an open epoch.
@@ -140,29 +153,35 @@ pub trait MemoryScope: Send {
 		mutation: &Mutation,
 		bounds: &Bounds,
 	) -> Result<Vec<Unit>>;
-	/// Return IDs within the authorized snapshot, never an unfiltered search result.
-	async fn semantic(
-		&mut self,
-		bank: &Bank,
-		model: &EntityRef,
-		text: &str,
-		allowed: &[Uuid],
-		limit: usize,
-		allowance: Allowance,
-	) -> Result<Produced<Vec<Uuid>>>;
-	/// Search by meaning with the embedding of the bank's Thread semantic
-	/// index. `None` when that Thread has no enabled index. Only Units whose
-	/// current revision is already embedded can match; the rest stay
-	/// reachable by keyword (#1123).
-	async fn thread_semantic(
+	/// Read the current index generation and allowed vector points for a bank
+	/// before leaving the database for the embedding provider call (ADR 0234).
+	async fn prepare_semantic(
 		&mut self,
 		_bank: &Bank,
-		_text: &str,
+		_model: &EntityRef,
 		_allowed: &[Uuid],
-		_limit: usize,
-		_allowance: Allowance,
-	) -> Result<Option<Produced<Vec<Uuid>>>> {
+	) -> Result<PreparedSemantic> {
+		Err(crate::Error::SemanticUnavailable)
+	}
+	/// Read the Thread index's embedding config and allowed vector points
+	/// before leaving the database for the embedding call (#1123, ADR 0234).
+	async fn prepare_thread_semantic(
+		&mut self,
+		_bank: &Bank,
+		_allowed: &[Uuid],
+	) -> Result<Option<PreparedSemantic>> {
 		Ok(None)
+	}
+	/// Re-verify the index generation in a fresh transaction and query vector
+	/// points using an embedding produced outside the database.
+	async fn query_semantic(
+		&mut self,
+		_bank: &Bank,
+		_prepared: &PreparedSemantic,
+		_embedding: &[f32],
+		_limit: usize,
+	) -> Result<Vec<Uuid>> {
+		Err(crate::Error::SemanticUnavailable)
 	}
 	async fn keyword(
 		&mut self,
@@ -207,6 +226,38 @@ pub enum ReflectStep {
 	Answer { reflection: Reflection },
 }
 
+#[derive(Debug, Clone)]
+pub struct PreparedSemantic {
+	pub index_revision: i64,
+	pub points: Vec<Uuid>,
+	pub point_to_unit: std::collections::BTreeMap<Uuid, Uuid>,
+	pub thread_index_embedding: Option<aidash_domain::semantic::EmbeddingConfig>,
+}
+
+/// Runs Memory Read and Write phases in separate short transactions while
+/// keeping provider calls outside both transactions (ADR 0234).
+pub trait MemoryPhases: Send {
+	fn read<T: Send>(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn MemoryScope,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
+		> + Send,
+	) -> impl std::future::Future<Output = Result<T>> + Send;
+
+	fn write<T: Send>(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn MemoryScope,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
+		> + Send,
+	) -> impl std::future::Future<Output = Result<T>> + Send;
+}
+
 /// Entry roles resolve the exact Registry version; AgentModel uses the calling Run's pinned model.
 /// Before external calls, reserve the supplied bounded allowance through the origin budget ledger.
 #[async_trait]
@@ -225,6 +276,7 @@ pub trait MemoryModels: Send + Sync {
 	/// facts or conflicts. Return only supplied exact Unit evidence identities.
 	async fn consolidate(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		mandatory: &[Unit],
 		candidates: &[Unit],
@@ -233,6 +285,7 @@ pub trait MemoryModels: Send + Sync {
 	) -> Result<Produced<Vec<Evidence>>>;
 	async fn extract(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		text: &str,
 		evidence: &[Evidence],
@@ -240,8 +293,26 @@ pub trait MemoryModels: Send + Sync {
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<extraction::Extraction>>;
+	/// Extract facts with bounded existing `(slug, title)` topic hints from the
+	/// target scope's current `INDEX.md` (ADR 0242). Hints are grouping keys only.
+	async fn extract_with_hints(
+		&self,
+		outside: &mut crate::OutsideTx,
+		model: &EntityRef,
+		text: &str,
+		evidence: &[Evidence],
+		mode: extraction::Mode,
+		bounds: &Bounds,
+		hints: &[aidash_domain::memory::dreaming::TopicHint],
+		allowance: Allowance,
+	) -> Result<Produced<extraction::Extraction>> {
+		let _ = hints;
+		self.extract(outside, model, text, evidence, mode, bounds, allowance)
+			.await
+	}
 	async fn derive(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		kind: Kind,
 		mental_model: Option<&MentalModel>,
@@ -251,6 +322,7 @@ pub trait MemoryModels: Send + Sync {
 	) -> Result<Produced<Content>>;
 	async fn rerank(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		query: &str,
 		units: &[Unit],
@@ -258,12 +330,35 @@ pub trait MemoryModels: Send + Sync {
 	) -> Result<Produced<Vec<(Uuid, f64)>>>;
 	async fn reflect(
 		&self,
+		outside: &mut crate::OutsideTx,
 		model: &EntityRef,
 		query: &str,
 		context: &[Unit],
 		bounds: &Bounds,
 		allowance: Allowance,
 	) -> Result<Produced<ReflectStep>>;
+	/// Embed a query using the bank's configured memory embedding role.
+	async fn embed(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_model: &EntityRef,
+		_text: &str,
+		_allowance: Allowance,
+	) -> Result<Produced<Vec<f32>>> {
+		Err(crate::Error::SemanticUnavailable)
+	}
+	/// Embed a query using the bank's Thread index embedding (#1123).
+	async fn embed_thread_index(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_config: &aidash_domain::semantic::EmbeddingConfig,
+		_text: &str,
+		_allowance: Allowance,
+	) -> Result<Produced<Vec<f32>>> {
+		Err(crate::Error::SemanticUnavailable)
+	}
+	/// Remember that the Thread index arm fell back to keyword search.
+	fn record_thread_index_fallback(&self) {}
 	/// Count the entire serialized contribution, including labels, revisions and provenance.
 	async fn tokens(&self, tokenizer: &EntityRef, envelope: &str) -> Result<usize>;
 }

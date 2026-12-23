@@ -57,7 +57,7 @@ pub(crate) async fn start_with_certificates(
             .with_exposed_port(5432.tcp())
             .with_wait_for(WaitFor::message_on_stderr("listening on IPv4 address \"0.0.0.0\", port 5432"))
             .with_entrypoint("/bin/sh")
-            .with_cmd(["-ec", "chown postgres /tmp/ca.pem /tmp/tls.crt /tmp/tls.key /tmp/hba /tmp/ident && chmod 644 /tmp/ca.pem /tmp/tls.crt /tmp/hba /tmp/ident && chmod 600 /tmp/tls.key && exec aidash-postgres-entrypoint postgres -c max_connections=400 -c max_worker_processes=256 -c ssl=on -c ssl_ca_file=/tmp/ca.pem -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c hba_file=/tmp/hba -c ident_file=/tmp/ident"])
+            .with_cmd(["-ec", "chown postgres /tmp/ca.pem /tmp/tls.crt /tmp/tls.key /tmp/hba /tmp/ident && chmod 644 /tmp/ca.pem /tmp/tls.crt /tmp/hba /tmp/ident && chmod 600 /tmp/tls.key && exec aidash-postgres-entrypoint postgres -c max_connections=400 -c max_worker_processes=256 -c ssl=on -c ssl_ca_file=/tmp/ca.pem -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c hba_file=/tmp/hba -c ident_file=/tmp/ident -c log_lock_waits=on -c deadlock_timeout=1s"])
             .with_env_var("POSTGRES_USER", ADMIN).with_env_var("POSTGRES_DB", "aidash")
             .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
             .with_copy_to("/tmp/hba", hba.as_bytes().to_vec()).with_copy_to("/tmp/ident", ident.as_bytes().to_vec())

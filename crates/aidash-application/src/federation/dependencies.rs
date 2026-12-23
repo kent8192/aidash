@@ -68,7 +68,11 @@ pub async fn check_local(scope: &mut dyn DependencyScope, reference: &Reference)
 	};
 	match result {
 		Err(
-			Error::Forbidden | Error::Unauthorized | Error::NotFound(_) | Error::RemoteSemantic(_),
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Unauthorized
+			| Error::NotFound(_)
+			| Error::RemoteSemantic(_),
 		) => Ok(false),
 		other => other,
 	}

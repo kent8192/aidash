@@ -12,6 +12,22 @@ tokio::task_local! {
 	static STEP: Arc<Mutex<Step>>;
 }
 
+#[derive(Clone)]
+pub(crate) struct StepHandle(Option<Arc<Mutex<Step>>>);
+
+impl StepHandle {
+	pub(crate) fn capture() -> Self {
+		Self(STEP.try_with(Arc::clone).ok())
+	}
+
+	pub(crate) async fn scope<T>(&self, work: impl Future<Output = T>) -> T {
+		match &self.0 {
+			Some(step) => STEP.scope(step.clone(), work).await,
+			None => work.await,
+		}
+	}
+}
+
 /// Enter once per lease attempt, including failure handling. Never expose a
 /// lease token in audit history. Dropping this future cannot publish completion.
 pub(crate) async fn audit_worker_step<T>(work: impl Future<Output = Result<T>>) -> Result<T> {

@@ -97,3 +97,31 @@ impl PublishReceipt {
 		})
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn a_failed_job_receipt_is_not_an_immediate_refusal() {
+		let receipt = json!(PublishJobReceipt::Failed {
+			job_id: Uuid::nil(),
+			error: "stale".into(),
+			error_code: "conflict".into(),
+		});
+		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
+		assert!(decoded.immediate_failure().is_none());
+	}
+
+	#[test]
+	fn a_refusal_before_the_job_is_an_immediate_failure() {
+		let receipt = json!({"error": {"code": "conflict", "message": "stale"}});
+		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
+		let failure = decoded.immediate_failure().unwrap();
+		assert_eq!(
+			(failure.code.as_str(), failure.message.as_str()),
+			("conflict", "stale")
+		);
+	}
+}

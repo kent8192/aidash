@@ -30,12 +30,16 @@ pub(crate) fn execution() -> String {
 		.and_where(Expr::col("kind").eq("agent"))
 		.to_string(PostgresQueryBuilder);
 	let context = Query::update()
-		.table(Alias::new("task_executions"))
+		.table(Alias::new(
+			crate::database::lock_order::LockResource::TaskExecutions.name(),
+		))
 		.value_expr(Alias::new("context"), Expr::cust("context - 'completion'"))
 		.and_where(Expr::cust("context ? 'completion'"))
 		.to_string(PostgresQueryBuilder);
 	let summary = Query::update()
-		.table(Alias::new("task_executions"))
+		.table(Alias::new(
+			crate::database::lock_order::LockResource::TaskExecutions.name(),
+		))
 		.value_expr(
 			Alias::new("context"),
 			Expr::cust(

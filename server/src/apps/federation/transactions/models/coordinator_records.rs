@@ -16,7 +16,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
-	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -40,13 +41,20 @@ pub(crate) async fn transition_in(
 	change: CoordinatorTransition,
 	detail: &str,
 ) -> Result<bool> {
-	let mut state = AtomicCoordinator::objects()
-		.filter(AtomicCoordinator::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
+	let mut state =
+		crate::database::lock_order::queries::query_optional_model::<AtomicCoordinator>(
+			tx,
+			crate::database::lock_order::LockResource::AtomicCoordinators,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.expr(Expr::asterisk())
+				.from(Alias::new(AtomicCoordinator::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?
 		.ok_or_else(|| Error::NotFound("tx".into()))?;
 	if !change.apply(&mut state)? {
 		return Ok(false);
@@ -106,13 +114,17 @@ pub(crate) async fn admit_in(
 	manifest: &Manifest,
 	seed: &str,
 ) -> Result<Status> {
-	let (sql, values) = Query::select()
-		.expr(advisory_lock(
-			"pg_advisory_xact_lock",
-			format!("atomic:admit:{}", manifest.id),
-		))
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+	let admit_key = format!("atomic:admit:{}", manifest.id);
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryAtomicAdmit,
+		crate::database::lock_order::LockKey::Uuid(manifest.id),
+		vec![SimpleExpr::FunctionCall(
+			Alias::new("hashtextextended").into_iden(),
+			vec![Expr::value(admit_key).into(), Expr::value(0_i64).into()],
+		)],
+	)
+	.await?;
 	if let Some(existing) = AtomicCoordinator::objects()
 		.filter(AtomicCoordinator::field_id().eq(manifest.id))
 		.limit(1)
@@ -201,14 +213,23 @@ pub(crate) async fn acknowledge(
 	connection
 		.atomic(&TenancyScope::NoTenant, async |tx| {
 			let mut state = locked(tx, id).await?;
-			let mut vote = AtomicVote::objects()
-				.filter(AtomicVote::field_transaction_id().eq(id))
-				.filter(AtomicVote::field_node_id().eq(node.to_owned()))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
+			let mut vote =
+				crate::database::lock_order::queries::query_optional_model::<AtomicVote>(
+					tx,
+					crate::database::lock_order::LockResource::AtomicVotes,
+					vec![crate::database::lock_order::LockKey::Text(format!(
+						"{id}:{node}"
+					))],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.expr(Expr::asterisk())
+						.from(Alias::new(AtomicVote::table_name()))
+						.and_where(Expr::col("transaction_id").eq(Expr::value(id)))
+						.and_where(Expr::col("node_id").eq(Expr::value(node.to_owned())))
+						.to_owned(),
+				)
+				.await?
 				.ok_or_else(|| Error::NotFound("transaction participant".into()))?;
 			vote.phase = phase;
 			// Change only the phase and require exactly the locked participant.
@@ -253,12 +274,11 @@ pub(crate) async fn recovery_candidates<E: OrmExecutor>(
 		.collect())
 }
 
-pub(super) fn advisory_lock(function: &str, key: String) -> SimpleExpr {
-	let key = SimpleExpr::FunctionCall(
+pub(super) fn advisory_hash(key: String) -> SimpleExpr {
+	SimpleExpr::FunctionCall(
 		Alias::new("hashtextextended").into_iden(),
 		vec![Expr::value(key).into(), Expr::value(0_i64).into()],
-	);
-	SimpleExpr::FunctionCall(Alias::new(function).into_iden(), vec![key])
+	)
 }
 
 pub(crate) async fn recovery_lease(db: &Pool, id: Uuid) -> Result<Box<dyn TransactionExecutor>> {
@@ -267,17 +287,13 @@ pub(crate) async fn recovery_lease(db: &Pool, id: Uuid) -> Result<Box<dyn Transa
 		.await?
 		.into_executor()
 		.await?;
-	let (sql, values) = Query::select()
-		.expr_as(
-			advisory_lock("pg_try_advisory_xact_lock", format!("atomic:{id}")),
-			Alias::new("acquired"),
-		)
-		.build(PostgresQueryBuilder);
-	let acquired = tx
-		.fetch_one(&sql, convert_values(values))
-		.await?
-		.get::<bool>("acquired")
-		.map_err(FrameworkError::from)?;
+	let acquired = crate::database::lock_order::try_advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryAtomic,
+		crate::database::lock_order::LockKey::Uuid(id),
+		vec![advisory_hash(format!("atomic:{id}"))],
+	)
+	.await?;
 	if !acquired {
 		tx.rollback().await?;
 		return Err(Error::TransactionPending);
@@ -289,14 +305,20 @@ async fn locked<E: OrmExecutor + TransactionExecutor>(
 	db: &mut E,
 	id: Uuid,
 ) -> Result<AtomicCoordinator> {
-	AtomicCoordinator::objects()
-		.filter(AtomicCoordinator::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(db)
-		.await
-		.map_err(FrameworkError::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("transaction".into()))
+	crate::database::lock_order::queries::query_optional_model::<AtomicCoordinator>(
+		db,
+		crate::database::lock_order::LockResource::AtomicCoordinators,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.expr(Expr::asterisk())
+			.from(Alias::new(AtomicCoordinator::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("transaction".into()))
 }
 
 pub(crate) async fn audit<E: OrmExecutor>(db: &mut E, id: Uuid) -> Result<Vec<TransactionHistory>> {

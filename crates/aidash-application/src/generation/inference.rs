@@ -29,10 +29,14 @@ impl Attribution {
 			attempt,
 		}))
 	}
-	pub async fn settle(self, response: &ModelResponse) -> Result<()> {
+	pub async fn settle(
+		self,
+		outside: &mut crate::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()> {
 		let reported = aidash_domain::generation::inference::complete_reported_usage(response);
 		self.repository
-			.record(&self.requests, self.run, self.attempt, reported)
+			.record(outside, &self.requests, self.run, self.attempt, reported)
 			.await
 	}
 }

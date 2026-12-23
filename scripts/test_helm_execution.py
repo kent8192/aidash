@@ -240,7 +240,6 @@ class ChartsTest(unittest.TestCase):
         # chart pin that differs from runner/gvisor.json can never install.
         values = yaml.safe_load((ROOT / self.aidash / 'values.yaml').read_text())['execution']['gvisor']
         self.assertEqual(values['version'], GVISOR['version'])
-        self.assertEqual(values['sha256'], GVISOR['sha256']['x86_64'])
 
     def test_execution_is_opt_in(self):
         objects = render(self.aidash, self.base)
@@ -442,6 +441,110 @@ class ChartsTest(unittest.TestCase):
             self.assertIn({'name': 'tmp', 'mountPath': '/tmp'}, container['volumeMounts'])
             self.assertIn({'name': 'tmp', 'emptyDir': {'sizeLimit': '64Mi'}}, pod['volumes'])
 
+    def test_archive_spool_volume_and_process_budget_come_from_one_size(self):
+        # A Task Layer checkpoint of 1.81 GB does not fit the 64Mi /tmp (#2101).
+        path = '/var/lib/aidash/archive-spool'
+        for size, budget in ((None, 2 * 1024**3), ('768Mi', 768 * 1024**2), ('3Ti', 3 * 1024**4)):
+            values = {'archiveSpool': {'sizeLimit': size}} if size else {}
+            if size == '3Ti':
+                values['resources'] = {key: {'ephemeral-storage': '4Ti'} for key in ('requests', 'limits')}
+            objects = render(self.aidash, dict(self.base, server=values, worker=values))
+            for role in ('server', 'worker'):
+                with self.subTest(role=role, size=size):
+                    pod = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']
+                    container = pod['containers'][0]
+                    env = {item['name']: item.get('value') for item in container['env']}
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_DIR'], path)
+                    self.assertEqual(env['AIDASH_ARCHIVE_SPOOL_BYTES'], str(budget))
+                    self.assertIn({'name': 'archive-spool', 'mountPath': path}, container['volumeMounts'])
+                    self.assertIn({'name': 'archive-spool', 'emptyDir': {'sizeLimit': size or '2Gi'}}, pod['volumes'])
+                    default = '4Gi' if role == 'server' else '5Gi'
+                    self.assertEqual(container['resources']['limits']['ephemeral-storage'],
+                                     '4Ti' if size == '3Ti' else default)
+        # Beside the 2Gi worker spool and /tmp, 3008Mi leaves nothing of 5Gi for logs.
+        for invalid in ('0Gi', '2G', '1.5Gi', '', None, '3008Mi'):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker={'archiveSpool': {'sizeLimit': invalid}}))
+
+    def test_worker_spool_is_private_disk_with_room_for_tmp_and_logs(self):
+        custom = {
+            'spool': {'path': '/data/inference', 'sizeLimit': '768Mi', 'maxBytes': 700000000},
+            'archiveSpool': {'sizeLimit': '256Mi'},
+            'resources': {'requests': {'ephemeral-storage': '1Gi'}, 'limits': {'ephemeral-storage': '1536Mi'}},
+        }
+        for kind, worker, path, size, budget, request, limit in (
+            ('Deployment', {}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '5Gi', '5Gi'),
+            ('Deployment', {'spool': {'sizeLimit': '768Mi'}}, '/var/lib/aidash/spool',
+             '768Mi', 768 * 1024**2, '5Gi', '5Gi'),
+            ('StatefulSet', custom, '/data/inference', '768Mi', 700000000, '1Gi', '1536Mi'),
+        ):
+            with self.subTest(kind=kind, worker=worker):
+                objects = render(self.aidash, dict(self.base, workloadKind=kind, worker=worker))
+                pod = select(objects, kind, '-aidash-worker')['spec']['template']['spec']
+                container = pod['containers'][0]
+                env = {item['name']: item.get('value') for item in container['env']}
+                self.assertEqual(env['AIDASH_WORKER_SPOOL_DIR'], path)
+                self.assertEqual(env['AIDASH_WORKER_SPOOL_MAX_BYTES'], str(budget))
+                mount = next(m for m in container['volumeMounts'] if m['mountPath'] == path)
+                self.assertFalse(mount.get('readOnly', False))
+                volume = next(v for v in pod['volumes'] if v['name'] == mount['name'])
+                self.assertEqual(volume['emptyDir'], {'sizeLimit': size})
+                resources = container['resources']
+                self.assertEqual(resources['requests']['ephemeral-storage'], request)
+                self.assertEqual(resources['limits']['ephemeral-storage'], limit)
+                self.assertEqual(resources['limits']['memory'], '1Gi')
+                self.assertEqual(env['AIDASH_WORKER_SLOTS'], '64')
+                self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
+
+    def test_server_spools_wav_renditions_on_its_own_disk(self):
+        # Admitting a Run message renders WAV for uncached compressed audio on the
+        # server, so it gets its own private disk spool (ADR 0246).
+        objects = render(self.aidash, self.base)
+        pod = select(objects, 'Deployment', '-aidash-server')['spec']['template']['spec']
+        container = pod['containers'][0]
+        env = {item['name']: item.get('value') for item in container['env']}
+        self.assertEqual(env['AIDASH_WORKER_SPOOL_DIR'], '/var/lib/aidash/spool')
+        self.assertEqual(env['AIDASH_WORKER_SPOOL_MAX_BYTES'], str(1024**3))
+        mount = next(m for m in container['volumeMounts'] if m['mountPath'] == '/var/lib/aidash/spool')
+        volume = next(v for v in pod['volumes'] if v['name'] == mount['name'])
+        self.assertEqual(volume['emptyDir'], {'sizeLimit': '1Gi'})
+        self.assertEqual(container['resources']['requests']['ephemeral-storage'], '4Gi')
+        self.assertEqual(container['resources']['limits']['ephemeral-storage'], '4Gi')
+        disabled = render(self.aidash, dict(self.base, server={'spool': {'enabled': False}}))
+        self.assertFalse(any(name.startswith('AIDASH_WORKER_SPOOL_')
+                             for name in self.container_env(disabled, '-aidash-server')))
+        for server in (
+            {'spool': {'path': '/tmp'}},
+            {'spool': {'sizeLimit': '1984Mi'}},  # 4Gi minus the archive spool and /tmp leaves no room for logs.
+            {'resources': {'limits': {'ephemeral-storage': None}}},
+        ):
+            with self.subTest(server=server), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, server=server))
+
+    def test_disabled_worker_spool_omits_mount_volume_and_environment(self):
+        objects = render(self.aidash, dict(self.base, worker={'spool': {'enabled': False}}))
+        pod = select(objects, 'Deployment', '-aidash-worker')['spec']['template']['spec']
+        self.assertNotIn('worker-spool', [v['name'] for v in pod['volumes']])
+        self.assertNotIn('/var/lib/aidash/spool', [m['mountPath'] for m in pod['containers'][0]['volumeMounts']])
+        self.assertFalse(any(name.startswith('AIDASH_WORKER_SPOOL_') for name in self.container_env(objects, '-aidash-worker')))
+
+    def test_worker_spool_rejects_unsafe_storage(self):
+        for worker in (
+            {'spool': {'medium': 'Memory'}},
+            {'spool': {'path': 'relative'}},
+            {'spool': {'path': '/tmp'}},
+            {'spool': {'path': '/var/lib/aidash/capabilities/objects'}},
+            {'spool': {'sizeLimit': '0Mi'}},
+            {'spool': {'maxBytes': 0}},
+            {'spool': {'sizeLimit': '1Gi', 'maxBytes': 1024**3 + 1}},
+            {'spool': {'sizeLimit': '3008Mi'}},  # 5Gi minus the archive spool and /tmp leaves no room for logs.
+            {'resources': {'requests': {'ephemeral-storage': '0'}}},
+            {'resources': {'requests': {'ephemeral-storage': '6Gi'}}},
+            {'resources': {'limits': {'ephemeral-storage': None}}},
+        ):
+            with self.subTest(worker=worker), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker=worker))
+
     def test_server_worker_google_identities_are_separate(self):
         objects = render(self.aidash, dict(self.base,
             server={'serviceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'server@example'}}},
@@ -588,6 +691,10 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(runner_profile['runner']['uncertain_retention_seconds'], 23)
         runner_container = select(objects, 'Deployment', '-execution-runner')['spec']['template']['spec']['containers'][0]
         self.assertIn('runner', runner_container['command'])
+        self.assertIn('/opt/aidash/workload_enrol.py', runner_container['command'])
+        self.assertEqual(runner_container['command'][-1], '--')
+        self.assertEqual(runner_container['args'], ['/opt/aidash/aidash-runner'])
+        self.assertEqual(runner_profile['runner']['node_guard']['command'], ['/opt/aidash/aidash-node-guard'])
         self.assertIn('/run/aidash/workload', [m['mountPath'] for m in runner_container['volumeMounts']])
         service = select(objects, 'Service', '-execution-runner')
         profiles = []
@@ -747,6 +854,38 @@ class ChartsTest(unittest.TestCase):
         plain_objects = render(self.aidash, dict(self.base, execution=plain), 'app', namespace='tenant-app')
         plain_profile = json.loads(select(plain_objects, 'ConfigMap', '-execution-profile')['data']['profile.json'])
         self.assertNotIn('gateway_ip', plain_profile['runner']['external_agent_jobs'])
+
+    def test_external_agent_snapshots_are_opt_in_and_can_read_their_storage_class(self):
+        acp = {'enabled': True, 'image': 'acp' + DIGEST, 'storageClassName': 'csi-rwop',
+               'proxyIP': '192.0.2.20', 'proxyPort': 3128}
+
+        def objects(settings):
+            execution = {'sandboxImage': 'sandbox' + DIGEST,
+                         'runner': {'enabled': True, 'existingSecret': 'app-runner', 'image': 'control' + DIGEST,
+                                    'externalAgentJobs': settings},
+                         'guard': {'enabled': True, 'image': 'control' + DIGEST}}
+            return render(self.aidash, dict(self.base, execution=execution), 'app', namespace='tenant-app')
+
+        def profile(rendered):
+            return json.loads(select(rendered, 'ConfigMap', '-execution-profile')['data']['profile.json'])
+
+        plain = objects(acp)
+        self.assertNotIn('snapshot_strategy', profile(plain)['runner']['external_agent_jobs'])
+        self.assertFalse([value for value in plain if value['kind'] == 'ClusterRole'
+                          and value['metadata']['name'].endswith('-external-agent-storage')])
+
+        clones = objects({**acp, 'snapshotStrategy': 'csi_clone'})
+        settings = profile(clones)['runner']['external_agent_jobs']
+        self.assertEqual(settings['snapshot_strategy'], 'csi_clone')
+        self.assertEqual(settings['snapshot_harnesses'], [])
+        self.assertEqual(settings['snapshot_wait_seconds'], 120)
+        self.assertEqual(select(clones, 'ClusterRole', '-external-agent-storage')['rules'], [
+            {'apiGroups': ['storage.k8s.io'], 'resources': ['storageclasses'],
+             'resourceNames': ['csi-rwop'], 'verbs': ['get']}])
+        for invalid in ({'snapshotStrategy': 'shared'}, {'snapshotHarnesses': ['gemini']},
+                        {'snapshotWaitSeconds': 0}):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                objects({**acp, **invalid})
 
     def test_egress_refuses_an_unconfigured_address_runner_or_managed_store(self):
         execution = {'sandboxImage': 'sandbox' + DIGEST,
@@ -1023,19 +1162,28 @@ class ChartsTest(unittest.TestCase):
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
         objects = render(self.aidash, dict(self.base, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
+        binary = '/opt/aidash/aidash-node-guard'
+        for role, args in [('-guard', ['watch']), ('-installer', ['gvisor-installer', 'install'])]:
+            container = select(objects, 'DaemonSet', role)['spec']['template']['spec']['containers'][0]
+            self.assertEqual(container['command'], [binary, *args])
+            if role == '-guard':
+                self.assertEqual(container['readinessProbe']['exec']['command'], [binary, 'ready'])
         runtime = select(objects, 'RuntimeClass', '-runsc')
         self.assertEqual(runtime['handler'], 'runsc')
         self.assertEqual(runtime['scheduling']['nodeSelector'], {'aidash.run/gvisor': GVISOR['version']})
         self.assertEqual(select(objects, 'Namespace', '-sandbox')['metadata']['labels']['pod-security.kubernetes.io/enforce'], 'restricted')
         rule = select(objects, 'ClusterRole', '-installer')['rules']
         self.assertEqual(rule, [{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'patch']}])
-        guard_role = select(objects, 'Role', '-guard')['rules']
-        self.assertEqual(guard_role[1], {'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['create']})
+        for suffix in ('-sandbox', '-guard'):
+            rules = select(objects, 'Role', suffix)['rules']
+            self.assertIn({'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['get', 'create']}, rules)
         for role in ('installer', 'guard'):
             pod = select(objects, 'DaemonSet', '-' + role)['spec']['template']['spec']
             self.assertTrue(pod['hostPID'])
             self.assertFalse(pod['hostNetwork'])
             self.assertEqual(pod['containers'][0]['image'], 'trusted-' + role + DIGEST)
+        installer = select(objects, 'DaemonSet', '-installer')['spec']['template']['spec']['containers'][0]
+        self.assertNotIn('AIDASH_GVISOR_SHA', {entry['name'] for entry in installer['env']})
         # The Runner may exec into every Pod of the guard namespace. The privileged
         # installer, which mounts the host root, must live where it has no rights.
         installer_namespace = 'fixture-installer'
@@ -1151,7 +1299,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
-            self.assertIn(path + '/watch.lock', '\n'.join(container['readinessProbe']['exec']['command']))
+            self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])
             states.append(path)
         self.assertEqual(len(set(states)), 2)
         custom = dict(values, execution=dict(execution, paths={'guardState': '/srv/guard'}))
