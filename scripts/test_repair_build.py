@@ -20,7 +20,8 @@ if [ "$1" = metadata ]; then
   exit
 fi
 touch "$CARGO_TARGET_DIR.started"
-sleep 20 &
+${CHILD:-sleep 20} &
+echo $! > "$CARGO_TARGET_DIR.child"
 exit 42
 """)
         self.cargo.chmod(0o700)
@@ -47,3 +48,15 @@ exit 42
                 self.assertIsNone(other.poll())
             finally:
                 other.terminate()
+
+    def test_cleanup_ends_a_child_that_ignores_sigterm(self):
+        child = self.root / "stubborn"
+        child.write_text("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n")
+        child.chmod(0o700)
+        with patch.dict(os.environ, CHILD=str(child)):
+            with self.assertRaisesRegex(RuntimeError, "42.*still has work"):
+                build(self.root, self.root, 1, "fixture")
+        pid = int((self.root / "target.child").read_text())
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                               capture_output=True, text=True).stdout.strip()
+        self.assertIn(state[:1], ("", "Z"))

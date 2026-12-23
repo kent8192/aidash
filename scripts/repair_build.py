@@ -14,12 +14,44 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 
 def check_reserve(journal, reserve):
     free = shutil.disk_usage(journal).free
     if free < reserve:
         raise RuntimeError(f"journal has {free} bytes free, requires {reserve}")
+
+
+def group_has_work(job):
+    """Whether any live process is left in the job's private group."""
+    job.poll()
+    try:
+        os.killpg(job.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers EPERM for a group that holds only zombies.
+        return False
+    return True
+
+
+def end_group(job, seconds=5):
+    """Stop everything this invocation started, including children that ignore SIGTERM."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not group_has_work(job):
+            break
+        try:
+            os.killpg(job.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        deadline = time.monotonic() + seconds
+        while group_has_work(job) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if group_has_work(job):
+        print(f"process group {job.pid} survived SIGKILL", file=sys.stderr, flush=True)
+    else:
+        job.wait()
 
 
 def build(root, journal, reserve, package):
@@ -50,22 +82,12 @@ def build(root, journal, reserve, package):
             except subprocess.TimeoutExpired:
                 check_reserve(journal, reserve)
         check_reserve(journal, reserve)
-        try:
-            os.killpg(job.pid, 0)
-        except ProcessLookupError:
+        if not group_has_work(job):
             return code
         raise RuntimeError(f"Cargo exited with {code} but group {job.pid} still has work")
     except BaseException:
         # Only signal this invocation's private group, never a shared cache daemon.
-        try:
-            os.killpg(job.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            job.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            job.kill()
-            job.wait()
+        end_group(job)
         raise
 
 
