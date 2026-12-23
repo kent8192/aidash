@@ -2193,7 +2193,7 @@ impl WorkerAuthority {
 		let published = async {
 			let current = Self::admit_web_request(store, &mut access, run, input).await?;
 			if current.id != area.id {
-				return Err(OutsideRefusal::WebOutputAreaChanged.error().into());
+				return Err(Error::from(OutsideRefusal::WebOutputAreaChanged.error()));
 			}
 			let mut pending = store
 				.capabilities
@@ -2435,11 +2435,9 @@ impl WorkerAuthority {
 							.as_ref()
 							.is_some_and(|runner| runner.external_agent_jobs)
 						{
-							return Err(OutsideRefusal::ExternalAgent(
-								Admission::RunnerUnavailable,
-							)
-							.error()
-							.into());
+							return Err(Error::from(
+								OutsideRefusal::ExternalAgent(Admission::RunnerUnavailable).error(),
+							));
 						}
 						let mut plans = Vec::new();
 						if let Ok(delegation) = serde_json::from_value::<
@@ -2539,9 +2537,9 @@ impl WorkerAuthority {
 						.as_ref()
 						.is_some_and(|runner| runner.external_agent_jobs)
 					{
-						return Err(OutsideRefusal::ExternalAgent(Admission::RunnerUnavailable)
-							.error()
-							.into());
+						return Err(Error::from(
+							OutsideRefusal::ExternalAgent(Admission::RunnerUnavailable).error(),
+						));
 					}
 					let profile = aidash_domain::registry::rules::digest(&json!([
 						"external-agent-profile",
