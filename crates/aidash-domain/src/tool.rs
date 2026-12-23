@@ -12,6 +12,7 @@ pub mod outside;
 pub mod preinstalled;
 pub mod provider_tools;
 pub mod providers;
+pub mod receipts;
 pub mod refusal;
 pub mod thread_tools;
 pub use refusal::{
