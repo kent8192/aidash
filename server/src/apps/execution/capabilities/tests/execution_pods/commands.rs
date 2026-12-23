@@ -867,7 +867,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 				.iter()
 				.find_map(|entry| match &entry.event {
 					ContextEvent::Tool { call, result, .. } if call.name == name => {
-						Some(result.clone())
+						Some(common::tool_receipt(result))
 					}
 					_ => None,
 				}) {
@@ -1055,7 +1055,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 					.iter()
 					.find_map(|entry| match &entry.event {
 						ContextEvent::Tool { call, result, .. } if call.name == name => {
-							Some(result.clone())
+							Some(common::tool_receipt(result))
 						}
 						_ => None,
 					}) {
@@ -1225,7 +1225,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 					.iter()
 					.find_map(|entry| match &entry.event {
 						ContextEvent::Tool { call, result, .. } if call.name == name => {
-							Some(result.clone())
+							Some(common::tool_receipt(result))
 						}
 						_ => None,
 					}) {

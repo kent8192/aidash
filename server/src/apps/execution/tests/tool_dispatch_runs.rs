@@ -72,7 +72,7 @@ fn tool_results(run: &Value) -> Vec<Value> {
 		.unwrap()
 		.iter()
 		.filter(|entry| entry["event"]["kind"] == "tool")
-		.map(|entry| entry["event"]["result"].clone())
+		.map(|entry| common::tool_receipt(&entry["event"]["result"]))
 		.collect()
 }
 

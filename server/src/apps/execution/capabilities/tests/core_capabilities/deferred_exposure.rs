@@ -391,11 +391,11 @@ pub(super) fn events(context: &Value) -> Vec<(&Value, &Value)> {
 		.map(|event| (&event["call"], &event["result"]))
 		.collect()
 }
-fn results<'a>(context: &'a Value, name: &str) -> Vec<&'a Value> {
+fn results(context: &Value, name: &str) -> Vec<Value> {
 	events(context)
 		.into_iter()
 		.filter(|(call, _)| call["name"] == name)
-		.map(|(_, result)| result)
+		.map(|(_, result)| crate::common::tool_receipt(result))
 		.collect()
 }
 pub(super) fn durable(run: &Run) -> Value {
@@ -600,7 +600,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 			1 => Reply::Call("capability_describe", json!({"alias":"file_search"})),
 			2 => Reply::Call(
 				"capability_load",
-				json!({"alias":"file_search","digest":events[1].1["digest"]}),
+				json!({"alias":"file_search","digest":crate::common::tool_receipt(events[1].1)["digest"]}),
 			),
 			3 => Reply::Call(
 				"file_search",
@@ -631,14 +631,14 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 		.unwrap();
 	assert_eq!(hit["kind"], "tool");
 	assert_eq!(hit["loaded"], false);
-	let described = results(&context, "capability_describe")[0];
+	let described = &results(&context, "capability_describe")[0];
 	assert_eq!(described["digest"], hit["digest"]);
 	assert_eq!(described["detail"]["name"], "file_search");
 	assert!(described["identity"]["registry"].is_object(), "{described}");
-	let loaded = results(&context, "capability_load")[0];
+	let loaded = &results(&context, "capability_load")[0];
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	assert_eq!(loaded["identity"], described["identity"]);
-	let searched = results(&context, "file_search")[0];
+	let searched = &results(&context, "file_search")[0];
 	assert!(
 		searched["error"].is_null() && searched["status"] != "blocked",
 		"{searched}"
@@ -695,17 +695,25 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 	let context = durable(&finished);
 	let outcomes = events(&context)
 		.into_iter()
-		.map(|(call, result)| (call["name"].as_str().unwrap(), result.clone()))
+		.map(|(call, result)| {
+			(
+				call["name"].as_str().unwrap(),
+				crate::common::tool_receipt(result),
+			)
+		})
 		.collect::<Vec<_>>();
 	assert_eq!(outcomes.len(), 6, "{outcomes:?}");
 	let error = |index: usize| outcomes[index].1["error"].as_str().unwrap_or_default();
 	assert_eq!(error(0), "UNKNOWN_CAPABILITY", "{outcomes:?}");
 	assert_eq!(error(1), "UNKNOWN_CAPABILITY", "{outcomes:?}");
 	assert_eq!(
-		error(2),
-		"capability file_read is not loaded; use capability_load"
+		outcomes[2].1["error"]["code"], "capability_not_loaded",
+		"{outcomes:?}"
 	);
-	assert_eq!(error(3), "unavailable tool skill_load");
+	assert_eq!(
+		outcomes[3].1["error"]["message"], "This Run has no tool named skill_load.",
+		"{outcomes:?}"
+	);
 	assert_eq!(error(4), "MANDATORY_EXPOSURE");
 	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
@@ -932,8 +940,8 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 	let zebra_page = events(&context)
 		.into_iter()
 		.find(|(call, _)| call["arguments"]["query"] == "zebra ledger")
-		.unwrap()
-		.1;
+		.map(|(_, result)| crate::common::tool_receipt(result))
+		.unwrap();
 	assert_eq!(zebra_page["results"], json!([]), "{zebra_page}");
 	for body in d.requests() {
 		let text = instructions(&body);
@@ -984,7 +992,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 			),
 			7 => read(
 				&guide[0],
-				json!({"path":"references/long.md","offset":events[6].1["next_offset"]}),
+				json!({"path":"references/long.md","offset":crate::common::tool_receipt(events[6].1)["next_offset"]}),
 			),
 			8 => read(
 				&direct[0],
@@ -1414,7 +1422,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 		assert!(!text.contains(INDEX_HEADER));
 	}
 	let context = durable(&finished);
-	let loaded = results(&context, "skill_load")[0];
+	let loaded = &results(&context, "skill_load")[0];
 	assert!(
 		loaded["content"]
 			.as_str()
@@ -1503,7 +1511,7 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	let context = durable(&finished);
 	let loads = results(&context, "skill_load");
 	assert_eq!(loads.len(), 4, "{context}");
-	let loaded = loads[3];
+	let loaded = &loads[3];
 	assert!(
 		loaded["content"]
 			.as_str()
@@ -2263,7 +2271,7 @@ async fn legacy_skill_read_supports_skill_id_and_digest_for_release_skills(
 	completed(&finished);
 	let context = durable(&finished);
 	for tool in ["skill_list", "skill_load", "skill_read"] {
-		let output = results(&context, tool)[0];
+		let output = &results(&context, tool)[0];
 		assert!(!output.to_string().contains(r#""digest":"#), "{tool}");
 	}
 	let load: SkillLoadOutcome =

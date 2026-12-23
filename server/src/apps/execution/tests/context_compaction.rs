@@ -446,7 +446,9 @@ fn tool_results(run: &Run) -> Vec<(String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } => Some((call.id.clone(), result.clone())),
+			ContextEvent::Tool { call, result, .. } => {
+				Some((call.id.clone(), common::tool_receipt(result)))
+			}
 			_ => None,
 		})
 		.collect()

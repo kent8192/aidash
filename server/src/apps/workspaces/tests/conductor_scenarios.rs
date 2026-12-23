@@ -1,4 +1,5 @@
 //! Real worker, local scripted provider, and authenticated Card APIs.
+use crate::common::tool_receipt as receipt;
 use crate::common::{self, upstream_fixtures};
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{Run, RunPhase, nodes::NodeAddress};
@@ -203,17 +204,6 @@ fn call(name: &str, args: Value) -> Value {
 	json!({"role":"assistant","content":null,"tool_calls":[{
 		"id":Uuid::new_v4().to_string(),"type":"function",
 		"function":{"name":name,"arguments":args.to_string()}}]})
-}
-
-/// The tool's own receipt inside a stored result: the data of a success, or the value an
-/// untyped error quotes. An error Aidash typed itself is returned whole.
-fn receipt(stored: &Value) -> Value {
-	match stored["error"]["quotes"][0]["text"].as_str() {
-		Some(text) if stored["error"]["code"] == "untyped_error" => {
-			serde_json::from_str(text).unwrap_or_else(|_| json!({"error": text}))
-		}
-		_ => aidash_domain::agent_result::payload(stored).clone(),
-	}
 }
 
 fn root_tool_result(run: &Run, name: &str) -> Option<Value> {
