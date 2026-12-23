@@ -729,7 +729,7 @@ async fn enqueue_judge_request_in_tx(
 		("receipt_key", Expr::value(receipt_key)),
 		("receipt_identity", Expr::value(receipt_identity)),
 		("retry_intent", Expr::value(retry_intent_str)),
-		("snapshot_revision", Expr::value(candidate.exec.revision)),
+		("snapshot_revision", Expr::value(candidate.revision())),
 		("snapshot_phase", Expr::value(candidate.exec.phase.as_str())),
 		("judge_round", Expr::value(judge_round)),
 		("goal", Expr::value(candidate.goal.clone())),
@@ -971,6 +971,13 @@ enum Dispatch {
 }
 
 impl JudgeCandidate {
+	/// The Topology revision the judged attempt pinned.
+	fn revision(&self) -> i64 {
+		self.exec
+			.pinned()
+			.map_or(0, |pin| i64::try_from(pin.revision).unwrap_or(i64::MAX))
+	}
+
 	fn attempt_fence(&self) -> AttemptFence {
 		AttemptFence::new(
 			self.tenant.clone(),
@@ -3738,13 +3745,13 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		&& rec.child_task_id == Some(c.item_task_id)
 		&& rec.attempts.max(1) == c.attempt
 		&& rec.output_dir == c.output_dir
-		&& exec.revision == c.exec.revision
+		// One Item Task keeps one pin: its document and evidence cannot differ.
+		&& exec.pinned().map(|pin| pin.item_task_id) == c.exec.pinned().map(|pin| pin.item_task_id)
 		&& exec.phase == c.exec.phase
 		&& exec.judge_until.is_some() == c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
-		&& exec.evidence_requirements == c.exec.evidence_requirements
 		&& exec.participant_outputs == c.exec.participant_outputs
 		&& exec.output_sources == c.exec.output_sources
 		&& exec.participants.len() == c.exec.participants.len()
@@ -4189,7 +4196,7 @@ fn reopen_progress_on_not_yet(
 	if not_yet_attempt >= MAX_JUDGE_NOT_YET {
 		return NotYetOutcome::Exceed;
 	}
-	let doc = prog.document.as_ref().unwrap_or(fallback_doc).clone();
+	let doc = exec_ro.pinned_document().unwrap_or(fallback_doc).clone();
 	let feedback = format!(
 		"Goal check returned not_yet for Work Queue {:?} item {:?}: {}\nPlease resolve and pass or return your final result.",
 		queue_name, item_id, reason
@@ -5425,7 +5432,7 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 #[path = "judge/tests"]
 mod tests {
 	mod judge_recovery;
-	use super::super::{JournalChange, sync_queues};
+	use super::super::{JournalChange, fixtures, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::apps::identity::services::execution::conductor::journal::reconcile::tests::test_federation as judge_test_federation;
@@ -5533,8 +5540,8 @@ mod tests {
 			.members
 			.retain(|m| m != "reviewer");
 
-		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
-		exec.document = Some(pinned_doc);
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
+		fixtures::start(&mut exec, fixtures::pin(&pinned_doc));
 		exec.phase = ItemPhase::ReadyToJudge;
 		exec.last_exit_participant = Some("reviewer".to_owned());
 
@@ -5601,7 +5608,7 @@ mod tests {
 			attempt: 1,
 			judge_round: 0,
 			goal: Some("Verify".into()),
-			exec: ItemExecution::new("page-1", 1, BTreeSet::new()),
+			exec: ItemExecution::new("page-1", BTreeSet::new()),
 			output_dir: String::new(),
 			root: Uuid::new_v4(),
 			creator_run_id: Uuid::new_v4(),
@@ -5906,7 +5913,7 @@ mod tests {
 			("completed", ItemPhase::Completed),
 			("folding", ItemPhase::AwaitingFold),
 		] {
-			let mut exec = ItemExecution::new(id, 1, BTreeSet::from(["reader".to_owned()]));
+			let mut exec = ItemExecution::new(id, BTreeSet::from(["reader".to_owned()]));
 			exec.phase = phase;
 			q.executions.insert(id.into(), exec);
 		}
@@ -6100,7 +6107,7 @@ mod tests {
 			("p_exhausted", ItemPhase::JudgmentHold),
 			("p_due", ItemPhase::ReadyToJudge),
 		] {
-			let mut exec = ItemExecution::new(id, 1, BTreeSet::from(["reader".to_owned()]));
+			let mut exec = ItemExecution::new(id, BTreeSet::from(["reader".to_owned()]));
 			exec.phase = phase;
 			q_rt.executions.insert(id.into(), exec);
 		}
@@ -6168,6 +6175,15 @@ mod tests {
 	}
 
 	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
+		judge_pair_requiring(database, goal, vec![]).await
+	}
+
+	/// `p1` owes `evidence`, which its attempt pins when it is dispatched.
+	async fn judge_pair_requiring(
+		database: &DatabaseFixture,
+		goal: Option<&str>,
+		evidence: Vec<aidash_domain::topology::EvidenceRequirement>,
+	) -> JudgePair {
 		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
@@ -6399,7 +6415,7 @@ mod tests {
 			item_id: id.into(),
 			instruction: format!("Read {id}"),
 			inputs: vec![],
-			evidence_requirements: vec![],
+			evidence_requirements: if id == "p1" { evidence.clone() } else { vec![] },
 			completion_criteria: None,
 		};
 		let now = Utc::now();
@@ -6424,6 +6440,7 @@ mod tests {
 							("reviewer".into(), binding.clone()),
 							("collector".into(), binding),
 						]),
+						confirmed_inputs: Default::default(),
 					},
 				)),
 				"topo-1".into(),

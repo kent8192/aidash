@@ -329,16 +329,6 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		// Legacy queue snapshots are replay-only. Recover an existing
-		// receipt before fencing a stale writer, without appending a refusal.
-		if prior.is_none()
-			&& let journal::Change::ItemsAdvanced(progress) = &command.change
-			&& matches!(&progress.queues, journal::QueueDeltas::Legacy(queues) if !queues.is_empty())
-		{
-			return Err(Error::Conflict(
-				"Legacy queue snapshots are replay-only".into(),
-			));
-		}
 		let (event, notices, effects, after) =
 			match journal::decide_with(&before, command, admission)
 				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?

@@ -275,6 +275,21 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
+	/// Size an input inside the transaction that admits it (ADR 0260). `run`
+	/// is read on `tx`, which is scoped to the Run's Tenant.
+	pub(crate) async fn message_limit_in(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: &Run,
+	) -> Result<usize> {
+		aidash_application::execution::headroom::message_limit(
+			&super::super::repositories::headroom::Borrowed::new(self, run, tx),
+			&run.metadata(),
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_media_input_routes(
 		&self,
 		run: &RunMetadata,

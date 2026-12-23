@@ -116,7 +116,7 @@ fn scoped_graph(state: &Saved, work: &Work, scope: Scope) -> WaitGraph {
 			if exec.phase.is_terminal() {
 				continue;
 			}
-			let doc = exec.document.as_ref().unwrap_or(&state.document);
+			let doc = exec.pinned_document().unwrap_or(&state.document);
 			let mut members = queue_members_in_doc(doc, queue_name)
 				.unwrap_or_else(|| queue_rt.slot.members.clone());
 			members.extend(exec.participants.keys().cloned());
@@ -674,7 +674,7 @@ mod tests {
 			.unwrap();
 		let (task, run) = (Uuid::new_v4(), Uuid::new_v4());
 		let attempt = queue.state.items["p1"].attempts;
-		let mut exec = ItemExecution::new("p1", attempt.into(), BTreeSet::from(["reader".into()]));
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
 		exec.participants.insert(
 			"reader".into(),
 			ItemParticipant {
@@ -815,7 +815,7 @@ mod tests {
 		let mut state = saved();
 		let slot = queued_slots(&state.document).pop().unwrap();
 		let mut queue = WorkQueueRuntime::new("pages", None, slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
 		let run = Uuid::new_v4();
 		exec.participants.insert(
 			"reader".into(),
@@ -896,7 +896,7 @@ mod tests {
 			.unwrap();
 		queue.state.items.get_mut("p1").unwrap().attempts = attempts;
 		let readers = BTreeSet::from(["reader".to_owned()]);
-		let mut exec = ItemExecution::new("p1", 1, readers.clone());
+		let mut exec = ItemExecution::new("p1", readers.clone());
 		// The reader holds the item's work, so its Work names it too.
 		exec.work
 			.start_item(&state.document, &readers, "Read p1")
