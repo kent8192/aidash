@@ -721,6 +721,32 @@ pub async fn patch(
 	}
 }
 
+/// What a chunked write came to.
+#[derive(Debug)]
+pub enum Written {
+	/// The file is whole under its final name, with this size.
+	Whole(u64),
+	/// The Runner stopped after it may have changed something.
+	Unfinished(PodEnd),
+}
+
+/// The Runner answers that leave a write partly done. [`tool_error`] would report
+/// them as errors, which say that nothing ran.
+fn write_end(error: &ExecutionPodError) -> Option<PodEnd> {
+	let ExecutionPodError::Remote { code, message, .. } = error else {
+		return None;
+	};
+	match code {
+		ExecutionPodErrorCode::FileHelperFailed => Some(PodEnd::WriteHelperFailed {
+			words: message.clone(),
+		}),
+		ExecutionPodErrorCode::ScratchDiskFull => Some(PodEnd::WriteDiskFull {
+			words: message.clone(),
+		}),
+		_ => None,
+	}
+}
+
 /// Write bytes to a Scratch Space path in bounded chunks. The file appears
 /// whole, under its final name, only after the last chunk.
 pub async fn write(
@@ -730,7 +756,7 @@ pub async fn write(
 	path: &str,
 	bytes: &[u8],
 	mode: Option<u32>,
-) -> Result<u64> {
+) -> Result<Written> {
 	aidash_domain::registry::rules::validate_path(path)?;
 	let mut offset = 0;
 	loop {
@@ -744,13 +770,29 @@ pub async fn write(
 			final_chunk: end == bytes.len(),
 			mode,
 		};
-		let written = in_pod!(
-			outside,
-			context,
-			context.runtime.file_write(outside, &request)
-		)?;
+		let (answered, otherwise): (_, fn(ExecutionPodError) -> Error) =
+			match context.runtime.file_write(outside, &request).await {
+				// Neither refusal ran anything, so the chunk is sent once more.
+				Err(error) if unavailable(&error) || stale(&error) => {
+					ensure(outside, context).await.map_err(retried_error)?;
+					(
+						context.runtime.file_write(outside, &request).await,
+						retried_error,
+					)
+				}
+				result => (result, tool_error),
+			};
+		let written = match answered {
+			Ok(written) => written,
+			Err(error) => {
+				return match write_end(&error) {
+					Some(end) => Ok(Written::Unfinished(end)),
+					None => Err(otherwise(error)),
+				};
+			}
+		};
 		if end == bytes.len() {
-			return Ok(written.size);
+			return Ok(Written::Whole(written.size));
 		}
 		offset = end;
 	}

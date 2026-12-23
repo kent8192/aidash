@@ -47,7 +47,7 @@ async fn write(
 	path: &str,
 	bytes: &[u8],
 	mode: Option<u32>,
-) -> Result<u64> {
+) -> Result<Written> {
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
 		async |outside| super::write(outside, context, run_id, path, bytes, mode).await,
@@ -440,10 +440,10 @@ async fn a_large_write_arrives_in_bounded_chunks_and_appears_only_at_the_end() {
 	let runtime = Arc::new(Runtime::default());
 	let context = context(runtime.clone());
 	let bytes = vec![7_u8; CHUNK_BYTES + 5];
-	let size = write(&context, "run", "out/data.bin", &bytes, None)
+	let written = write(&context, "run", "out/data.bin", &bytes, None)
 		.await
 		.unwrap();
-	assert_eq!(size, bytes.len() as u64);
+	assert!(matches!(written, Written::Whole(size) if size == bytes.len() as u64));
 	let writes = runtime.writes.lock().unwrap().clone();
 	assert_eq!(writes.len(), 2);
 	assert_eq!((writes[0].offset, writes[0].final_chunk), (0, false));
@@ -464,6 +464,26 @@ async fn an_empty_file_is_written_with_one_final_chunk() {
 	let writes = runtime.writes.lock().unwrap().clone();
 	assert_eq!(writes.len(), 1);
 	assert!(writes[0].final_chunk);
+}
+
+/// A write the Runner stopped midway is not an error, which would say that nothing ran.
+#[rstest::rstest]
+#[case::helper_stopped("file_helper_failed", PodEnd::WriteHelperFailed { words: "words".into() })]
+#[case::disk_full("scratch_disk_full", PodEnd::WriteDiskFull { words: "words".into() })]
+#[tokio::test]
+async fn a_write_the_runner_stopped_midway_is_not_answered_as_nothing_ran(
+	#[case] code: &'static str,
+	#[case] expected: PodEnd,
+) {
+	let runtime = Arc::new(Runtime::default());
+	*runtime.write_refusal.lock().unwrap() = Some(code);
+	let context = context(runtime.clone());
+	let written = write(&context, "run", "out/data.bin", b"data", None).await;
+	assert!(
+		matches!(&written, Ok(Written::Unfinished(end)) if *end == expected),
+		"{written:?}"
+	);
+	assert_eq!(runtime.calls(), ["file_write"]);
 }
 
 /// The first send of a claim on a known volume, with no storage hold.

@@ -1254,6 +1254,15 @@ pub enum PodEnd {
 	PatchDiskFull {
 		words: String,
 	},
+	/// The file helper stopped during a chunked file write. The file takes its name with
+	/// the last chunk only, so whether it did is not known.
+	WriteHelperFailed {
+		words: String,
+	},
+	/// The Scratch Space filled during a chunked file write.
+	WriteDiskFull {
+		words: String,
+	},
 	/// The call ran, and then its result could not be recorded or disclosed.
 	ResultWithheld {
 		words: String,
@@ -1405,6 +1414,24 @@ impl PodEnd {
 				MaySucceed,
 			)
 			.quoting(QuoteAuthor::Service, words),
+			Self::WriteHelperFailed { words } => Row::new(
+				Conflict,
+				format!("FILE_HELPER_FAILED: {words}"),
+				agent_code!("write_helper_failed"),
+				statement!(
+					"The file helper stopped while writing this file. The path may or may not hold the new content."
+				),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
+			Self::WriteDiskFull { words } => Row::new(
+				Invalid,
+				format!("SCRATCH_DISK_FULL: {words}"),
+				agent_code!("scratch_disk_full"),
+				statement!("The Scratch Space is full, so the file write did not finish."),
+				MaySucceed,
+			)
+			.quoting(QuoteAuthor::Service, words),
 			Self::ResultWithheld { words } => Row::new(
 				Conflict,
 				words.clone(),
@@ -1435,7 +1462,8 @@ impl PodEnd {
 			| Self::CommandCancelled
 			| Self::BrowserError { .. }
 			| Self::BrowserReportedError
-			| Self::PatchDiskFull { .. } => EndStatus::Failed,
+			| Self::PatchDiskFull { .. }
+			| Self::WriteDiskFull { .. } => EndStatus::Failed,
 			Self::VolumeChangedAfterPatch
 			| Self::PatchClaimChanged
 			| Self::PatchPartlyApplied
@@ -1444,6 +1472,7 @@ impl PodEnd {
 			| Self::PodInterrupted
 			| Self::AuthorityWithdrawn
 			| Self::PatchHelperFailed { .. }
+			| Self::WriteHelperFailed { .. }
 			| Self::ResultWithheld { .. } => EndStatus::Uncertain,
 		}
 	}

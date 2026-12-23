@@ -1823,8 +1823,20 @@ impl WorkerAuthority {
 						(attachment.media_type, content)
 					}
 				};
-				let size =
-					files::write(outside, &pod, &run.id.to_string(), &path, &content, None).await?;
+				let size = match files::write(
+					outside,
+					&pod,
+					&run.id.to_string(),
+					&path,
+					&content,
+					None,
+				)
+				.await?
+				{
+					files::Written::Whole(size) => size,
+					// Not cached under the key, so a repeat of the call writes again.
+					files::Written::Unfinished(end) => return Ok(end.receipt(&key.to_string())),
+				};
 				let value = json!({
 					"status":"completed", "location":if exchange {"task_layer"} else {"scratch"}, "path":path, "size":size,
 					"digest":record["sha256"], "media_type":media_type,

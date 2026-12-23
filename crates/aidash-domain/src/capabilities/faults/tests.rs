@@ -1028,6 +1028,17 @@ fn every_runner_answer_is_found_by_its_own_code() {
 	"The Scratch Space is full, so the patch did not finish. The files it names may be partly changed."
 )]
 #[case(
+	PodEnd::WriteHelperFailed { words: words() },
+	FaultKind::Conflict, "write_helper_failed", EndStatus::Uncertain, MAY,
+	"FILE_HELPER_FAILED: words",
+	"The file helper stopped while writing this file. The path may or may not hold the new content."
+)]
+#[case(
+	PodEnd::WriteDiskFull { words: words() },
+	FaultKind::Invalid, "scratch_disk_full", EndStatus::Failed, MAY, "SCRATCH_DISK_FULL: words",
+	"The Scratch Space is full, so the file write did not finish."
+)]
+#[case(
 	PodEnd::ResultWithheld { words: words() },
 	FaultKind::Conflict, "result_withheld", EndStatus::Uncertain, UNKNOWN, "words",
 	"The call ran, but its result could not be recorded or shown. The reason is quoted."
