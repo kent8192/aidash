@@ -7827,12 +7827,7 @@ async fn a_task_delegate_of_the_subnodes_task_reaches_the_model_as_not_visible(
 			run.causes
 		);
 	};
-	assert!(
-		delegated["error"]
-			.to_string()
-			.contains("was not found or is not visible to this Run"),
-		"{delegated}"
-	);
+	assert_eq!(delegated["error"]["code"], "not_found", "{delegated}");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -7909,11 +7904,10 @@ async fn task_delegate_explains_a_policy_denial_for_the_runs_own_task(
 		.result_of(creator, call)
 		.await
 		.expect("rejected call result");
+	assert_eq!(result["error"]["code"], "own_task_unreadable", "{result}");
 	assert_eq!(
 		result["error"]["quotes"][0]["text"].as_str(),
-		Some(format!(
-			"task {task} was created by this Run, but the task.read policy refuses task {task}. Retrying will not change this"
-		).as_str()),
+		Some(format!("the task.read policy refuses task {task}").as_str()),
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;
@@ -8251,12 +8245,7 @@ async fn a_cross_node_task_delegate_of_a_task_the_run_cannot_see_reaches_the_mod
 		.result_of(rig.creator_run, call)
 		.await
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("was not found or is not visible to this Run"),
-		"{result}"
-	);
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -8333,10 +8322,8 @@ async fn a_subnode_task_retried_under_a_changed_authority_reaches_the_model_as_a
 		.result_of(rig.creator_run, "subnode-task-again")
 		.await
 		.unwrap_or_else(|| panic!("a Rejected Call records a result; error {:?}", run.causes));
-	assert!(
-		result["error"]
-			.to_string()
-			.contains("already delegated under a different authority"),
+	assert_eq!(
+		result["error"]["code"], "delegated_under_other_authority",
 		"{result}"
 	);
 	cleanup(f, &url, &schema).await;

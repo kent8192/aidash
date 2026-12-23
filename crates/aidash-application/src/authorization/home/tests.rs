@@ -1,5 +1,9 @@
 use super::*;
 use aidash_domain::{
+	coordination::{self, task::TaskRefusal},
+	tool::ReceiptRefusal,
+};
+use aidash_domain::{
 	federation::execution::{
 		Description, Inspection, Prepared, Refusal,
 		admission::{RemoteExecutionControlState, RemoteExecutionPhase},
@@ -15,6 +19,18 @@ use rstest::rstest;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+/// The Task refusal of a call that ran nothing.
+fn refusal(error: &Error) -> &TaskRefusal {
+	let Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	let ReceiptRefusal::Coordination(coordination::Refusal::Task(refusal)) = refusal.as_ref()
+	else {
+		panic!("not a Task refusal: {refusal:?}");
+	};
+	refusal
+}
+
 #[derive(Default)]
 struct State {
 	mark_activated_fails: bool,
@@ -666,8 +682,7 @@ async fn a_refused_activation_after_admission_tells_the_tool_the_delegation_may_
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	// Assert
 	assert!(
-		matches!(&result, Err(Error::Refused(message))
-			if message.contains("may have partly happened") && message.contains("Do not repeat")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { .. })),
 		"{result:?}"
 	);
 	assert!(repository.calls().contains(&"insert_binding".into()));
@@ -701,8 +716,7 @@ async fn a_denial_after_admission_names_the_targets_reason_to_the_tool() {
 	));
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(Error::Refused(message))
-			if message.contains("no Catalog Approval") && message.contains("may have partly happened")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { words, .. } if words.contains("no Catalog Approval"))),
 		"{result:?}"
 	);
 }
@@ -727,7 +741,7 @@ async fn a_denied_description_after_admission_tells_the_tool_the_delegation_may_
 	repository.state.lock().unwrap().description_denied = true;
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	assert!(
-		matches!(&result, Err(Error::Refused(message)) if message.contains("may have partly happened")),
+		matches!(&result, Err(error) if matches!(refusal(error), TaskRefusal::DelegationUnrecorded { .. })),
 		"{result:?}"
 	);
 }
@@ -776,7 +790,7 @@ async fn delegating_a_task_the_caller_cannot_read_says_it_is_not_found_or_not_vi
 	let result = delegate(&repository, task().id, "aidash://receiver", &agent, true).await;
 	// Assert
 	assert!(
-		matches!(&result, Err(Error::Refused(message)) if message.contains("was not found or is not visible")),
+		matches!(&result, Err(error) if *refusal(error) == TaskRefusal::NotVisible),
 		"{result:?}"
 	);
 }

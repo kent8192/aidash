@@ -3,6 +3,8 @@
 // A new case must be given its own text, never fall into another's.
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub mod task;
+
 use crate::ForbiddenReason;
 use crate::agent_result::{
 	AgentCode, AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
@@ -79,6 +81,8 @@ pub enum Refusal {
 	ConfigurationUnread {
 		words: String,
 	},
+	Task(task::TaskRefusal),
+	Subnode(crate::subnodes::Refusal),
 }
 
 impl Explain for Refusal {
@@ -225,6 +229,8 @@ impl Explain for Refusal {
 				QuoteAuthor::Service,
 				words,
 			),
+			Self::Task(refusal) => refusal.explain(),
+			Self::Subnode(refusal) => refusal.explain(),
 			Self::ConfigurationUnread { words } => quoting(
 				agent_code!("configuration_unread"),
 				statement!(
@@ -239,6 +245,11 @@ impl Explain for Refusal {
 }
 
 impl Refusal {
+	/// The refusal of a call that ran nothing, for `Error::ToolRefused`.
+	pub fn refused(self) -> Box<ReceiptRefusal> {
+		Box::new(ReceiptRefusal::Coordination(self))
+	}
+
 	/// A receipt under `status`, which [`ReceiptRefusal::result`] reads, that names this case.
 	pub fn receipt(self, status: &'static str) -> Value {
 		json!({"status": status, "refusal": ReceiptRefusal::Coordination(self)})

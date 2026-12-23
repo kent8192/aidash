@@ -382,9 +382,11 @@ impl Plugin {
 			ToolConfig::Native { operation, .. } if operation == "http_get" => {
 				aidash_domain::agent_result::AgentResult::from_transport(receipt, replay_safe)
 			}
-			ToolConfig::Native { .. } | ToolConfig::Agent { .. } => {
+			ToolConfig::Native { .. } => {
 				aidash_domain::agent_result::AgentResult::Done { data: receipt }
 			}
+			ToolConfig::Agent { .. } => aidash_domain::tool::ReceiptRefusal::result(&receipt)
+				.unwrap_or(aidash_domain::agent_result::AgentResult::Done { data: receipt }),
 		}
 	}
 
@@ -585,9 +587,23 @@ impl Plugin {
 					.create_task(&format!("{key}:task"), &input)
 					.await?;
 				let delegation_key = format!("{key}:delegate");
-				Ok(
-					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
-				)
+				let delegated = ctx
+					.operations
+					.delegate_with_key(
+						&delegation_key,
+						task.id,
+						node_id,
+						agent,
+						input.task_model.as_ref(),
+					)
+					.await
+					.map(|delegation| json!({"task":task,"delegation":delegation}));
+				after_kept_step(after_remote_effect(task.id, delegated), |words| {
+					coordination::Refusal::TaskCreatedNotDelegated {
+						task: task.id,
+						words,
+					}
+				})
 			}
 		}
 	}
@@ -970,8 +986,11 @@ impl Builtin {
 					}
 					.await;
 					return after_kept_step(
-						delegated
-							.map(|delegation| json!({"task":created, "delegation":delegation})),
+						after_remote_effect(
+							created.id,
+							delegated
+								.map(|delegation| json!({"task":created, "delegation":delegation})),
+						),
 						|words| coordination::Refusal::TaskCreatedNotDelegated {
 							task: created.id,
 							words,
@@ -1034,6 +1053,7 @@ impl Builtin {
 					.operations
 					.delegate_with_key(key, id, node, &agent, selection.as_ref())
 					.await;
+				let delegated = after_remote_effect(id, delegated);
 				match goal {
 					Some(_) => after_kept_step(delegated, |words| {
 						coordination::Refusal::GoalSetNotDelegated { task: id, words }
@@ -1360,6 +1380,25 @@ fn after_kept_step(
 			| Error::Domain(aidash_domain::Error::Invalid(_))),
 		) => Ok(refusal(error.to_string()).after_kept_part()),
 		other => other,
+	}
+}
+/// The one refusal raised after an effect: a delegation whose later step failed once the target
+/// Node had acted. Its outcome is unknown, so it becomes a receipt rather than "nothing ran".
+fn after_remote_effect(task: uuid::Uuid, result: Result<Value>) -> Result<Value> {
+	let Err(Error::ToolRefused(refusal)) = result else {
+		return result;
+	};
+	match *refusal {
+		ReceiptRefusal::Coordination(coordination::Refusal::Task(
+			TaskRefusal::DelegationUnrecorded { words, .. },
+		)) => Ok(
+			coordination::Refusal::Task(TaskRefusal::DelegationUnrecorded {
+				task: Some(task),
+				words,
+			})
+			.receipt("uncertain"),
+		),
+		other => Err(Error::ToolRefused(Box::new(other))),
 	}
 }
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {

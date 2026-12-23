@@ -3245,3 +3245,24 @@ fn a_queue_item_the_schema_refuses_names_its_index_and_field() {
 	assert!(error.contains("/items/1"), "{error}");
 	assert!(error.contains("priority"), "{error}");
 }
+
+#[test]
+fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
+	// Arrange
+	let task = uuid::Uuid::from_u128(7);
+	let refused = Error::ToolRefused(
+		aidash_domain::coordination::task::TaskRefusal::DelegationUnrecorded {
+			task: None,
+			words: "not recorded".into(),
+		}
+		.refused(),
+	);
+	// Act
+	let receipt = super::after_remote_effect(task, Err(refused)).unwrap();
+	// Assert
+	assert_eq!(receipt["status"], "uncertain");
+	assert_eq!(
+		receipt["refusal"]["coordination"]["task"]["delegation_unrecorded"]["task"],
+		serde_json::json!(task)
+	);
+}

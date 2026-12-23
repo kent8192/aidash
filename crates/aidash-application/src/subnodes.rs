@@ -23,7 +23,7 @@ pub struct Create {
 }
 
 fn refused(error: subnodes::Refusal) -> Error {
-	Error::Refused(error.to_string())
+	Error::ToolRefused(aidash_domain::coordination::Refusal::Subnode(error).refused())
 }
 
 /// Create under the creator's policy. A receiving Conductor also needs its mapped person's permission.
@@ -141,9 +141,9 @@ pub fn within_federation_lists(
 		// Only a Registry tool, or a descriptor of another provider, has no builtin name.
 		let reach = builtin_reach(key).unwrap_or(ToolReach::ExternalServices);
 		if !matches!(lists.lists().decide(reach, key), ToolVerdict::Usable) {
-			return Err(Error::Refused(format!(
-				"member needs a tool the creating Run may not use under the Federation tool lists: {key}"
-			)));
+			return Err(refused(
+				subnodes::Refusal::MemberToolOutsideFederationLists(key.clone()),
+			));
 		}
 	}
 	Ok(())
@@ -161,7 +161,7 @@ async fn active(
 		.await?
 		.ok_or_else(|| Error::NotFound("Subnode not found".into()))?;
 	if subnode.state != subnodes::State::Active {
-		return Err(Error::Refused("Subnode has ended".into()));
+		return Err(refused(subnodes::Refusal::Ended));
 	}
 	Ok(subnode)
 }

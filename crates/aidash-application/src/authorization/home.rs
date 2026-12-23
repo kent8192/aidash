@@ -3,6 +3,7 @@ use crate::{
 	Error, OutsideTx, Result, TaskGroup,
 	ports::authorization::home::{HomeRepository, HomeScope},
 };
+use aidash_domain::coordination::task::TaskRefusal;
 use aidash_domain::{
 	NewTask, Task, TaskStatus,
 	federation::{
@@ -803,14 +804,19 @@ async fn holder_may_decline<R: HomeRepository>(
 		result => result,
 	}
 }
-/// A check that fails after the target Node has acted. The `task_delegate` tool tells the model
-/// the delegation may have partly happened, where pausing would resume into a second admission;
-/// the management endpoint keeps `Forbidden`.
+/// A check that fails after the target Node has acted. A delegating tool answers it as an unknown
+/// outcome (`tools::after_remote_effect`), where pausing would resume into a second admission; the
+/// management endpoint keeps `Forbidden`. It is the one `ToolRefused` raised after an effect, so
+/// every tool that delegates must pass it through that function.
 fn after_effect(by_tool: bool, what: &str) -> Error {
 	if by_tool {
-		Error::Refused(format!(
-			"{what}, so the delegation may have partly happened. Do not repeat this call; check the task first"
-		))
+		Error::ToolRefused(
+			TaskRefusal::DelegationUnrecorded {
+				task: None,
+				words: what.into(),
+			}
+			.refused(),
+		)
 	} else {
 		Error::Forbidden
 	}
@@ -982,7 +988,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 		// For the model, a missing task and one the Run may not see read the same.
 		let task = scope.task_read(task).await.map_err(|error| match error {
 			Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
-				super::worker_tasks::task_not_visible(task)
+				super::worker_tasks::task_not_visible()
 			}
 			error => error,
 		})?;

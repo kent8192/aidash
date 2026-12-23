@@ -3291,7 +3291,7 @@ impl WorkerAuthority {
 				Error::Forbidden | Error::ForbiddenBecause(_) => {
 					Ok(crate::apps::drives::tools::refused(key, name))
 				}
-				error => blocked_in_work(name, key, error),
+				error => blocked(key, error),
 			})
 		})
 	}

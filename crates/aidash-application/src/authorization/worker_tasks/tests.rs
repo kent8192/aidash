@@ -6,6 +6,10 @@ use aidash_domain::{
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
 	policy::Resource,
 };
+use aidash_domain::{
+	coordination::{self, task::TaskRefusal},
+	tool::ReceiptRefusal,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
@@ -13,6 +17,18 @@ use serde_json::json;
 fn id(value: u128) -> Uuid {
 	Uuid::from_u128(value)
 }
+/// The Task refusal of a call that ran nothing.
+fn refusal(error: &Error) -> &TaskRefusal {
+	let Error::ToolRefused(refusal) = error else {
+		panic!("not a tool refusal: {error:?}");
+	};
+	let ReceiptRefusal::Coordination(coordination::Refusal::Task(refusal)) = refusal.as_ref()
+	else {
+		panic!("not a Task refusal: {refusal:?}");
+	};
+	refusal
+}
+
 #[fixture]
 fn run() -> RunMetadata {
 	RunMetadata {
@@ -384,12 +400,12 @@ async fn worker_effects_cannot_target_tasks_outside_the_source_thread(
 	let denied = if delegation {
 		matches!(
 			delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await,
-			Err(Error::Refused(message)) if message.contains("not found or is not visible")
+			Err(error) if *refusal(&error) == TaskRefusal::NotVisible
 		)
 	} else {
 		matches!(
 			assign(&mut scope, &run, id(4), "policy", "reason", None).await,
-			Err(Error::Refused(message)) if message.contains("not found or is not visible")
+			Err(error) if *refusal(&error) == TaskRefusal::NotVisible
 		)
 	};
 	assert!(denied);
@@ -495,17 +511,11 @@ async fn retries_cannot_rebind_an_existing_child_task_origin(
 		"chain" => scope.origin.authority.subject_chain.push("other".into()),
 		_ => panic!("unknown fence"),
 	};
-	let Error::Refused(message) = create_task(&mut scope, &run, "key", &input())
+	let error = create_task(&mut scope, &run, "key", &input())
 		.await
 		.err()
-		.unwrap()
-	else {
-		panic!("expected origin conflict")
-	};
-	assert_eq!(
-		message,
-		"a task from an earlier attempt of this call has a different origin, so it cannot be reused; calling task_create again creates a new task"
-	);
+		.unwrap();
+	assert_eq!(*refusal(&error), TaskRefusal::OriginDiffers);
 	assert_eq!(scope.calls.last(), Some(&"origin"));
 	assert_eq!(scope.origin_writes, vec![(id(4), id(1))]);
 }
@@ -618,17 +628,11 @@ async fn an_existing_grant_cannot_hide_changed_delegation_authority(
 		grant.credential_id = id(99);
 	}
 	scope.grant = Some(grant);
-	let Error::Refused(message) = delegate(&mut scope, &run, id(4), &run.home_node, &agent())
+	let error = delegate(&mut scope, &run, id(4), &run.home_node, &agent())
 		.await
 		.err()
-		.unwrap()
-	else {
-		panic!("expected authority conflict")
-	};
-	assert_eq!(
-		message,
-		"the task was already delegated under a different authority"
-	);
+		.unwrap();
+	assert_eq!(*refusal(&error), TaskRefusal::DelegatedUnderOtherAuthority);
 	assert_eq!(scope.calls.last(), Some(&"grant"));
 	assert!(!scope.calls.contains(&"delegate"));
 }
@@ -716,7 +720,7 @@ async fn subnode_delegation_stays_within_current_members(mut scope: Scope, run: 
 	scope.subnode_members = Some(vec![caller.clone()]);
 	assert!(matches!(
 		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await,
-		Err(Error::Refused(_))
+		Err(error) if *refusal(&error) == TaskRefusal::DelegationTargetNotMember
 	));
 	assert!(scope.calls.is_empty());
 	scope.subnode_members = Some(vec![caller, agent()]);
@@ -756,21 +760,14 @@ async fn a_refusal_of_the_runs_own_task_names_what_refused(
 ) {
 	scope.source_run = Some(run.id);
 	scope.own_read = Some(Ok(refusal));
-	let Err(Error::Refused(message)) =
-		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await
-	else {
+	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
 		panic!("the Run's own Task must be refused with its reason");
 	};
-	assert!(message.contains("was created by this Run"), "{message}");
-	assert!(message.contains(reason), "{message}");
-	assert!(
-		message.contains("Retrying will not change this"),
-		"{message}"
-	);
-	assert!(
-		!message.contains("not found or is not visible"),
-		"{message}"
-	);
+	let TaskRefusal::OwnTaskUnreadable { task, words } = refusal(&error) else {
+		panic!("{error:?}");
+	};
+	assert_eq!(*task, id(4));
+	assert!(words.contains(reason), "{words}");
 	assert_eq!(scope.calls, vec!["task_thread", "task_read"]);
 }
 /// #1058 decision 7: another Node that did not answer is not a refusal; the
@@ -806,15 +803,10 @@ async fn a_task_of_another_run_keeps_the_single_text(
 ) {
 	scope.source_run = source;
 	scope.denied = Some("task_read");
-	let Err(Error::Refused(message)) =
-		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await
-	else {
+	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
 		panic!("another Run's Task must be refused");
 	};
-	assert_eq!(
-		message,
-		"task 00000000-0000-0000-0000-000000000004 was not found or is not visible to this Run"
-	);
+	assert_eq!(*refusal(&error), TaskRefusal::NotVisible);
 }
 
 /// #1058: a refused read another Run recorded is named by kind only; its id is
@@ -837,16 +829,13 @@ async fn a_refused_read_of_another_run_names_no_id(
 ) {
 	scope.source_run = Some(run.id);
 	scope.own_read = Some(Ok(OwnTaskRefusal::OtherRunRead(Some(block))));
-	let Err(Error::Refused(message)) =
-		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await
-	else {
+	let Err(error) = delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await else {
 		panic!("the Run's own Task must be refused with its reason");
 	};
-	assert!(message.contains(reason), "{message}");
-	assert!(!message.contains(&id(42).to_string()), "{message}");
-	assert!(!message.contains("coordinator"), "{message}");
-	assert!(
-		message.contains("Retrying will not change this"),
-		"{message}"
-	);
+	let TaskRefusal::OwnTaskUnreadable { words, .. } = refusal(&error) else {
+		panic!("{error:?}");
+	};
+	assert!(words.contains(reason), "{words}");
+	assert!(!words.contains(&id(42).to_string()), "{words}");
+	assert!(!words.contains("coordinator"), "{words}");
 }

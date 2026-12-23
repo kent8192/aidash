@@ -166,3 +166,68 @@ fn data_that_looks_like_an_error_stays_done(#[case] tool: &str, #[case] receipt:
 
 	assert_eq!(result["status"], "done", "{result}");
 }
+
+#[rstest]
+#[case::hidden(task::TaskRefusal::NotVisible, "not_found")]
+#[case::own(
+	task::TaskRefusal::OwnTaskUnreadable { task: ID, words: words() },
+	"own_task_unreadable"
+)]
+#[case::origin(task::TaskRefusal::OriginDiffers, "task_origin_differs")]
+#[case::target(
+	task::TaskRefusal::DelegationTargetNotMember,
+	"delegation_target_not_member"
+)]
+#[case::authority(
+	task::TaskRefusal::DelegatedUnderOtherAuthority,
+	"delegated_under_other_authority"
+)]
+#[case::unrecorded(
+	task::TaskRefusal::DelegationUnrecorded { task: Some(ID), words: words() },
+	"delegation_unrecorded"
+)]
+fn a_task_refusal_has_its_own_code(#[case] refusal: task::TaskRefusal, #[case] code: &str) {
+	assert_eq!(Refusal::Task(refusal).explain().code().as_str(), code);
+}
+
+#[rstest]
+fn an_unrecorded_delegation_names_the_task_and_is_uncertain() {
+	let receipt = Refusal::Task(task::TaskRefusal::DelegationUnrecorded {
+		task: Some(ID),
+		words: words(),
+	})
+	.receipt("uncertain");
+
+	let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
+
+	assert_eq!(result["status"], "uncertain", "{result}");
+	assert_eq!(
+		result["error"]["message"],
+		format!(
+			"A step after the target Node acted failed, so Task {ID} may be delegated there; the cause is quoted here."
+		)
+	);
+}
+
+#[rstest]
+#[case::tool(
+	crate::subnodes::Refusal::CreatorTool("shell".into()),
+	"subnode_tool_outside_creator",
+	Some("shell")
+)]
+#[case::leader(
+	crate::subnodes::Refusal::LeaderNotMember,
+	"subnode_leader_not_member",
+	None
+)]
+#[case::ended(crate::subnodes::Refusal::Ended, "subnode_ended", None)]
+fn a_subnode_refusal_quotes_only_the_item(
+	#[case] refusal: crate::subnodes::Refusal,
+	#[case] code: &str,
+	#[case] item: Option<&str>,
+) {
+	let explanation = Refusal::Subnode(refusal).explain();
+
+	assert_eq!(explanation.code().as_str(), code);
+	assert_eq!(explanation.quotes().first().map(|quote| quote.text()), item);
+}
