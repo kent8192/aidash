@@ -904,8 +904,9 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	};
 	assert_eq!(scope.opens, 0);
 	let answer = query.run(&mut scope).await.unwrap();
-	scope.drawn = Some((query.key(), answer));
+	let drawn = Some((query.key(), answer));
 
+	scope.drawn = drawn.clone();
 	let other = super::invoke(&mut scope, &run, "file_read", input(5), "read")
 		.await
 		.unwrap();
@@ -913,6 +914,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 		matches!(other, Invocation::Read(_)),
 		"another range is another query"
 	);
+	scope.drawn = drawn.clone();
 	let Invocation::Complete(result) =
 		super::invoke(&mut scope, &run, "file_read", input(4), "read")
 			.await
@@ -928,6 +930,7 @@ async fn a_stored_read_uses_only_the_answer_to_its_own_query() {
 	changed.digest = "changed".into();
 	scope.area.as_mut().unwrap().manifest = json!([changed]);
 	scope.references = vec![changed];
+	scope.drawn = drawn;
 	let changed = super::invoke(&mut scope, &run, "file_read", input(4), "read")
 		.await
 		.unwrap();
