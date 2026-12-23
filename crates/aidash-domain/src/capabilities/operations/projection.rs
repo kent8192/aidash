@@ -75,3 +75,127 @@ pub struct OperationResult {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub waiting_reason: Option<String>,
 }
+
+/// Shared by operation admission, polling and the scheduler's SQL predicate.
+pub const ACTIVE_OPERATION_STATES: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
+
+/// Common to full projections, external jobs and compact persisted waits.
+/// A blocked call carries an invocation key, not a UUID.
+#[derive(Deserialize, Default)]
+pub struct OperationHeader {
+	pub operation_id: Option<String>,
+	pub status: Option<String>,
+	pub kind: Option<String>,
+}
+
+impl OperationHeader {
+	pub fn active(&self) -> bool {
+		self.status
+			.as_deref()
+			.is_some_and(|status| ACTIVE_OPERATION_STATES.contains(&status))
+	}
+
+	pub fn id(&self) -> Option<Uuid> {
+		self.operation_id.as_deref()?.parse().ok()
+	}
+
+	pub fn settled_shell(&self) -> bool {
+		self.kind.as_deref() == Some("shell")
+			&& matches!(
+				self.status.as_deref(),
+				Some("completed" | "failed" | "cancelled" | "withdrawn" | "uncertain")
+			)
+	}
+}
+
+/// Output pages in older invocation journals omit projection metadata and
+/// may be nested under result. Keep this adapter out of the writer.
+#[derive(Deserialize, Default)]
+pub struct CommandPage {
+	#[serde(default)]
+	pub output: String,
+	pub exit_code: Option<i64>,
+	#[serde(default)]
+	pub truncated: bool,
+	pub next_offset: Option<usize>,
+	pub error: Option<crate::tool::receipts::ReceiptError>,
+}
+
+impl CommandPage {
+	pub fn decode(value: &serde_json::Value) -> serde_json::Result<Self> {
+		#[derive(Deserialize)]
+		struct Envelope {
+			result: Option<CommandPage>,
+			#[serde(flatten)]
+			flat: CommandPage,
+		}
+		if let Ok(result) = OperationResult::deserialize(value) {
+			return Ok(Self {
+				output: result.output,
+				exit_code: result.exit_code,
+				truncated: result.truncated,
+				next_offset: result.next_offset,
+				error: result.error.map(Into::into),
+			});
+		}
+		let Envelope { result, flat } = Envelope::deserialize(value)?;
+		Ok(match result {
+			Some(mut inner) => {
+				inner.error = inner.error.or(flat.error);
+				inner
+			}
+			None => flat,
+		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn persisted_operation_receipts_distinguish_active_terminal_and_unknown_states() {
+		for (status, active, settled) in [
+			("prepared", true, false),
+			("submitted", true, false),
+			("running", true, false),
+			("cancelling", true, false),
+			("completed", false, true),
+			("failed", false, true),
+			("cancelled", false, true),
+			("withdrawn", false, true),
+			("uncertain", false, true),
+			("unknown", false, false),
+		] {
+			let header =
+				OperationHeader::deserialize(&json!({"kind":"shell","status":status})).unwrap();
+			assert_eq!(
+				(header.active(), header.settled_shell()),
+				(active, settled),
+				"{status}"
+			);
+		}
+	}
+
+	#[test]
+	fn legacy_command_errors_keep_inner_precedence_and_outer_fallback() {
+		for (wire, expected) in [
+			(json!({"error":"outer","result":{"error":"inner"}}), "inner"),
+			(
+				json!({"error":{"code":"NO","message":"denied"},"result":{"exit_code":2}}),
+				"NO: denied",
+			),
+			(json!({"error":"flat"}), "flat"),
+		] {
+			assert_eq!(
+				CommandPage::decode(&wire)
+					.unwrap()
+					.error
+					.unwrap()
+					.command_message(),
+				expected
+			);
+		}
+	}
+}
