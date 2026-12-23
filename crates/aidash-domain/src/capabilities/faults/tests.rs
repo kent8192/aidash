@@ -1280,15 +1280,16 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 }
 
 #[rstest]
-#[case(agent_code!("command_not_found"), &["process_list"])]
-#[case(agent_code!("not_background"), &["process_list"])]
-#[case(agent_code!("process_unavailable"), &["process_list"])]
-#[case(agent_code!("command_conflict"), &["shell_poll"])]
-#[case(agent_code!("retired_tool"), &["shell", "apply_patch"])]
-#[case(agent_code!("scratch_disk_full"), &["shell"])]
-#[case(agent_code!("python_unavailable"), &["shell"])]
-#[case(agent_code!("copy_would_disclose"), &["file_read"])]
-#[case(agent_code!("invalid_path"), &[])]
+#[case(RunnerAnswer::CommandNotFound.code(), &["process_list"])]
+#[case(RunnerAnswer::NotBackground.code(), &["process_list"])]
+#[case(PodFault::ProcessUnavailable { id: "p1".into() }.explain().code(), &["process_list"])]
+#[case(RunnerAnswer::CommandConflict.code(), &["shell_poll"])]
+#[case(PodFault::RetiredFileTool { name: words() }.explain().code(), &["shell", "apply_patch"])]
+#[case(RunnerAnswer::ScratchDiskFull.code(), &["shell"])]
+#[case(PodEnd::PatchDiskFull { words: words() }.explain().code(), &["shell"])]
+#[case(RunnerAnswer::PythonUnavailable.code(), &["shell"])]
+#[case(PodFault::CopyWouldDisclose.explain().code(), &["file_read"])]
+#[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
 	assert_eq!(ways(code), operations);
 }

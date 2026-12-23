@@ -4,7 +4,7 @@
 use crate::{Error, Result, tools::required};
 use aidash_domain::{
 	agent_plugin::PluginTools,
-	agent_result::AgentResult,
+	agent_result::{AgentResult, Means},
 	capabilities::faults::PodFault,
 	exposure::{self, Capability, CapabilityIdentity, DeferredBudgets, ExposureState},
 	provider::{ToolCall, ToolSpec},
@@ -138,11 +138,13 @@ impl Deferred {
 		};
 		if !exposed(state)? {
 			let alias = call.name.clone();
-			return Ok(Some(refused(if exposed(&state.effective())? {
-				PodFault::CapabilityLoadedThisResponse { alias }
+			return Ok(Some(if exposed(&state.effective())? {
+				refused(PodFault::CapabilityLoadedThisResponse { alias })
 			} else {
-				PodFault::CapabilityNotLoaded { alias }
-			})));
+				let load = Means::bound("capability_load", &self.specifications);
+				let fault = PodFault::CapabilityNotLoaded { alias };
+				Evaluated::Result(json!(AgentResult::rejected(&fault).offering(load)))
+			}));
 		}
 		let Some(operation) = binding
 			.filter(|binding| binding.definition.kind == "tool")

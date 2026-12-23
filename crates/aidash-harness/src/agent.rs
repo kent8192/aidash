@@ -902,7 +902,7 @@ impl<'a> Executor<'a> {
 					false,
 					std::time::Duration::ZERO,
 					run,
-					&tools,
+					tools,
 				)
 			});
 			let result = match sealed {
@@ -998,7 +998,7 @@ impl<'a> Executor<'a> {
 				false,
 				std::time::Duration::ZERO,
 				run,
-				&tools,
+				tools,
 			)?;
 			let observed = boundary::observe(run, call, &output);
 			observed.note(&mut output);

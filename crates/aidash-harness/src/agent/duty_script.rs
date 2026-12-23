@@ -308,6 +308,8 @@ impl Executor<'_> {
 				contract.replay_safe(),
 				false,
 				std::time::Duration::ZERO,
+				run,
+				&tools,
 			)?;
 			store.invocation_finish(run, token, &key, &envelope).await?;
 		}

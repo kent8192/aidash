@@ -1253,6 +1253,10 @@ async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
 		outcome.tool_calls[0]["result"]["error"]["code"],
 		"capability_not_loaded"
 	);
+	assert_eq!(
+		outcome.tool_calls[0]["result"]["error"]["available"],
+		serde_json::json!(["capability_load"])
+	);
 	assert_eq!(outcome.tool_calls[1]["result"]["status"], "loaded");
 	assert_eq!(
 		outcome.tool_calls[2]["result"]["error"]["code"],

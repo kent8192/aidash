@@ -11306,3 +11306,38 @@ async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fix
 		assert_eq!(change["number"], i + 1);
 	}
 }
+
+#[rstest]
+#[case::bound(true, json!(["process_list"]))]
+#[case::not_bound(false, Value::Null)]
+fn a_result_offers_a_way_forward_only_when_the_run_has_the_tool(
+	fixture: Fixture,
+	#[case] bound: bool,
+	#[case] available: Value,
+) {
+	// Arrange
+	let mut tools: Tools = BTreeMap::new();
+	if bound {
+		tools.insert("process_list".into(), Advertised::builtin("process_list"));
+	}
+	let missing =
+		aidash_domain::capabilities::faults::PodFault::ProcessUnavailable { id: "p1".into() };
+	let outcome =
+		boundary::Outcome::Refused(aidash_domain::agent_result::AgentResult::rejected(&missing));
+	let tool = Advertised::builtin("process_log");
+
+	// Act
+	let envelope = outcome
+		.envelope(
+			tool.as_ref(),
+			true,
+			false,
+			Duration::ZERO,
+			&fixture.run,
+			&tools,
+		)
+		.unwrap();
+
+	// Assert
+	assert_eq!(envelope["error"]["available"], available);
+}
