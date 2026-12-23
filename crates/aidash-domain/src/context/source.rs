@@ -1,8 +1,9 @@
 //! Registry-pinned source policy and bounded data envelopes. None grants authority.
 use crate::{
-	Error, Result,
+	Error, Result, Task,
 	decision::{Mode, SourcePin},
 	registry::{bindings::QualifiedRef, rules::digest},
+	semantic::InputRead,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,19 +41,70 @@ pub enum Volatility {
 	#[default]
 	Step,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum QueryPolicy {
-	#[default]
-	#[serde(rename = "task-inputs@1")]
-	TaskInputsV1,
 	#[serde(rename = "accepted-inputs-first@1")]
 	AcceptedInputsFirstV1,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+impl QueryPolicy {
+	pub const fn latest() -> Self {
+		Self::AcceptedInputsFirstV1
+	}
+}
+
+/// The Query Policy as written in a stored definition. An immutable definition
+/// can still name a retired one; [`SourceDeclaration::validate`] refuses it.
+/// Registration writes the policy a new definition omits, so an omission in a
+/// stored one predates that and still means `task-inputs@1`. It is never read as
+/// a newer policy: [`SourceDeclaration::validate_admitted`] refuses it (ADR 0249).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueryPolicyPin {
+	Active(QueryPolicy),
+	Retired(RetiredQueryPolicy),
+	Omitted,
+}
+impl QueryPolicyPin {
+	const fn from_omitted() -> Self {
+		Self::Omitted
+	}
+	fn is_omitted(&self) -> bool {
+		matches!(self, Self::Omitted)
+	}
+}
+impl From<QueryPolicy> for QueryPolicyPin {
+	fn from(policy: QueryPolicy) -> Self {
+		Self::Active(policy)
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetiredQueryPolicy {
+	/// The Task first, then every accepted input oldest first, so a long Task or
+	/// an old input could cut off the newest correction (ADR 0249).
+	#[serde(rename = "task-inputs@1")]
+	TaskInputsV1,
+}
+impl std::fmt::Display for RetiredQueryPolicy {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::TaskInputsV1 => "task-inputs@1",
+		})
+	}
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RefreshPolicy {
-	#[default]
 	#[serde(rename = "revision-bound@1")]
 	RevisionBoundV1,
+}
+impl RefreshPolicy {
+	/// What a definition that names no Refresh Policy means.
+	pub const fn from_omitted() -> Self {
+		Self::RevisionBoundV1
+	}
+	pub const fn latest() -> Self {
+		Self::RevisionBoundV1
+	}
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -71,9 +123,13 @@ pub struct SourceDeclaration {
 	pub pin: PinPolicy,
 	#[serde(default)]
 	pub volatility: Volatility,
-	#[serde(default)]
-	pub query: QueryPolicy,
-	#[serde(default)]
+	#[serde(
+		default = "QueryPolicyPin::from_omitted",
+		skip_serializing_if = "QueryPolicyPin::is_omitted"
+	)]
+	#[schemars(with = "QueryPolicy")]
+	pub query: QueryPolicyPin,
+	#[serde(default = "RefreshPolicy::from_omitted")]
 	pub refresh: RefreshPolicy,
 	#[serde(default)]
 	pub disclosure: SourceDisclosure,
@@ -82,6 +138,11 @@ pub struct SourceDeclaration {
 }
 impl SourceDeclaration {
 	pub fn validate(&self) -> Result<()> {
+		if let QueryPolicyPin::Retired(policy) = self.query {
+			return Err(Error::Invalid(format!(
+				"Query Policy {policy} has been retired. Use accepted-inputs-first@1."
+			)));
+		}
 		if self.provider.trim().is_empty()
 			|| self.provider.len() > 128
 			|| self.operation.trim().is_empty()
@@ -117,6 +178,17 @@ impl SourceDeclaration {
 			));
 		}
 		Ok(())
+	}
+	/// [`Self::validate`] for a declaration that a Run executes. A submitted
+	/// definition may still omit its Query Policy; a stored one may not.
+	pub fn validate_admitted(&self) -> Result<()> {
+		if self.query.is_omitted() {
+			return Err(Error::Invalid(format!(
+				"This Context Source names no Query Policy, which means {}, now retired. Register a new version to use accepted-inputs-first@1.",
+				RetiredQueryPolicy::TaskInputsV1
+			)));
+		}
+		self.validate()
 	}
 	pub fn references(&self) -> Vec<(QualifiedRef, String)> {
 		let mut refs = self
@@ -282,37 +354,58 @@ pub struct AcceptedQueryInput {
 pub struct QueryMaterial {
 	pub policy: QueryPolicy,
 	pub text: String,
+	/// The bound cut off the end of the text: the Task, then the oldest inputs.
+	pub truncated: bool,
 	pub input_digest: String,
 	pub query_digest: String,
 }
+impl QueryMaterial {
+	/// The query of every semantic read for `task`. A Receiver and its Home each
+	/// call this with the texts they are authorized to read, and the Home refuses
+	/// an operation whose query differs from its own.
+	pub fn for_task(task: &Task, inputs: &[(InputRead, String)], max_bytes: usize) -> Self {
+		let accepted = inputs
+			.iter()
+			.map(|(read, text)| AcceptedQueryInput {
+				sequence: read.sequence,
+				text: text.clone(),
+			})
+			.collect::<Vec<_>>();
+		query_material(
+			&format!("{}\n{}", task.title, task.description),
+			&accepted,
+			max_bytes,
+		)
+	}
+}
 /// Accepted inputs must already be authorized; sequence order is canonical.
+/// The newest input comes first and `seed` last, so the byte bound drops the
+/// seed before a recent correction. Leading whitespace is left out: it would
+/// spend the bound, here or in a smaller index, on a query with no words.
 pub fn query_material(
-	policy: QueryPolicy,
 	seed: &str,
 	inputs: &[AcceptedQueryInput],
 	max_bytes: usize,
 ) -> QueryMaterial {
+	let policy = QueryPolicy::latest();
 	let mut ordered = inputs.to_vec();
 	ordered.sort_by_key(|i| i.sequence);
 	let input_digest = digest(&json!(ordered));
-	let text = match policy {
-		QueryPolicy::TaskInputsV1 => std::iter::once(seed)
-			.chain(ordered.iter().map(|i| i.text.as_str()))
-			.collect::<Vec<_>>()
-			.join("\n"),
-		QueryPolicy::AcceptedInputsFirstV1 => ordered
-			.iter()
-			.rev()
-			.map(|i| i.text.as_str())
-			.chain(std::iter::once(seed))
-			.collect::<Vec<_>>()
-			.join("\n"),
-	};
-	let text = utf8_prefix(&text, max_bytes.min(MAX_SOURCE_BYTES)).to_owned();
+	let full = ordered
+		.iter()
+		.rev()
+		.map(|i| i.text.as_str())
+		.chain(std::iter::once(seed))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let full = full.trim_start();
+	let text = utf8_prefix(full, max_bytes.min(MAX_SOURCE_BYTES)).to_owned();
+	let truncated = text.len() < full.len();
 	let query_digest = digest(&json!({"policy":policy,"text":text,"inputs":input_digest}));
 	QueryMaterial {
 		policy,
 		text,
+		truncated,
 		input_digest,
 		query_digest,
 	}
@@ -345,7 +438,7 @@ impl SourceRequest {
 			|| self.max_bytes == 0
 			|| self.max_bytes > MAX_SOURCE_BYTES
 			|| self.query.text.len() > MAX_SOURCE_BYTES
-			|| self.query.policy != self.declaration.query
+			|| QueryPolicyPin::from(self.query.policy) != self.declaration.query
 			|| self.query.query_digest
 				!= digest(
 					&json!({"policy":self.query.policy,"text":self.query.text,"inputs":self.query.input_digest}),

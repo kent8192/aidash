@@ -28,7 +28,15 @@ impl TenantAdministrations {
 				// The decision uses current authority without changing policy.
 				// The Tenant row serializes it with admission and activation.
 				// An exclusive policy lock would wait for in-flight source reads.
-				administrator.locked_for(tx, TENANT_UPDATE, false).await?;
+				let (_, (evaluation, decision)) = if update.is_some() {
+					administrator
+						.locked_settings(tx, TENANT_UPDATE, false)
+						.await?
+				} else {
+					administrator
+						.locked_authorized(tx, TENANT_UPDATE, false)
+						.await?
+				};
 				let estimate = if let Some(update) = update {
 					let confirmed = update.confirm || update.retry.is_some();
 					let estimate = if let Some(answer) = &update.retry {
@@ -70,6 +78,13 @@ impl TenantAdministrations {
 				} else {
 					None
 				};
+				crate::apps::identity::models::AuthorizationDecision::append(
+					tx,
+					administrator.tenant(),
+					&evaluation,
+					&decision,
+				)
+				.await?;
 				Ok(Response {
 					settings,
 					retry,

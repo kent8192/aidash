@@ -1,7 +1,7 @@
 use super::*;
 use kube_transport::KubeTransport;
 use serde_json::Value;
-use std::{path::PathBuf, sync::OnceLock};
+use std::{collections::HashSet, path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 
 type Lock = Arc<Mutex<()>>;
@@ -15,6 +15,7 @@ pub struct Controller {
 	pub(crate) index: Arc<OnceLock<allocation::Index>>,
 	pub(crate) external_state: Arc<external_agent::State>,
 	pub(crate) external_lock: Lock,
+	pub(crate) disposable_profiles: bool,
 	pub(crate) task_lock: Lock,
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
@@ -22,6 +23,13 @@ pub struct Controller {
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
 	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
+	/// Names of the reader Pods that a request in this process still uses.
+	pub(crate) layer_readers: Arc<std::sync::Mutex<HashSet<String>>>,
+	/// Layer reads in progress. A new owner ends the reads of the old one.
+	pub(crate) layer_reads: task_pods::LayerReads,
+	/// When the Pod fallback of a Python session began to wait for the result of
+	/// a cell, by session.
+	pub(crate) cell_waits: Arc<std::sync::Mutex<HashMap<String, tokio::time::Instant>>>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -44,6 +52,7 @@ impl Controller {
 			index: Default::default(),
 			external_state: Default::default(),
 			external_lock: Default::default(),
+			disposable_profiles: false,
 			task_lock: Default::default(),
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
@@ -51,9 +60,20 @@ impl Controller {
 			resolved_image_source,
 			storage_samples: Default::default(),
 			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
+			layer_readers: Default::default(),
+			layer_reads: Default::default(),
+			cell_waits: Default::default(),
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
+	}
+	/// Let External Agent jobs run on copies of a profile, which lose the sessions
+	/// made on them. Only the tests of the copy mechanism call this: no setting
+	/// reaches it, so a deployment keeps every session (ADR 0252).
+	#[doc(hidden)]
+	pub fn with_disposable_profiles(mut self) -> Self {
+		self.disposable_profiles = true;
+		self
 	}
 	pub(crate) fn image_source(&self) -> Reply<&str> {
 		self.resolved_image_source

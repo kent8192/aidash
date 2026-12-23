@@ -1,7 +1,9 @@
+#![recursion_limit = "256"] // Layout of nested run message finalization futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
@@ -153,15 +155,20 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 	// old-server response by its output key: deploys stop every process and
 	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	Home::new(f.clone(), leased.clone())
-		.response_message(
-			upgraded_worker,
-			f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq,
-			&output_key,
-			"response after observing the correction",
-		)
-		.await
-		.unwrap();
+	let seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), leased.clone())
+			.response_message(
+				outside,
+				upgraded_worker,
+				seq,
+				&output_key,
+				"response after observing the correction",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.renew_lease(&TEST_FIXTURE, run.id, upgraded_worker, 30)
@@ -237,7 +244,7 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			&TEST_FIXTURE,
 			&stale,
 			stale_worker,
-			"execution.message_received",
+			aidash_domain::run_state::RunEventKind::MessageReceived,
 		)
 		.await
 		.unwrap_err();
@@ -541,12 +548,22 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
-	sqlx::query("UPDATE task_executions SET lease_owner = $2 WHERE id = $1")
-		.bind(run.id)
-		.bind(old_worker)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("lease_owner", old_worker).and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	lease_clock(
 		f.store.pool.fixture_driver(),
 		run.id,
@@ -911,7 +928,12 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.expect("the provider request included the reference");
 	let leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -963,7 +985,12 @@ async fn the_commit_fence_persists_the_completion_basis(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
@@ -1167,15 +1194,19 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
-	let answer = aidash_domain::unassigned::answer_with_abandoned("Done.", &abandoning);
 	let key = leased.completion_key();
 	let mut completion =
-		aidash_domain::deliverable::Completion::new(run.task_id, &key, answer, None);
+		aidash_domain::deliverable::Completion::new(run.task_id, &key, "Done.".into(), None);
 	if task_already_failed {
 		let reason = "Report publication failed.";
 		completion.harness_failure = Some(reason.into());
@@ -1282,6 +1313,8 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.snapshot(&TEST_FIXTURE, run.thread_id)
 		.await
 		.unwrap();
+	// The Home names the abandoned child once, after the saved answer.
+	let answer = aidash_domain::unassigned::answer_with_abandoned(&completion.text, &abandoning);
 	assert_eq!(
 		snapshot
 			.messages
@@ -1289,7 +1322,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 			.filter(|message| message.completion.is_some())
 			.collect::<Vec<_>>()
 			.iter()
-			.filter(|artifact| artifact.content == completion.text)
+			.filter(|artifact| artifact.content == answer)
 			.count(),
 		1
 	);
@@ -1333,7 +1366,12 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	let publish_worker = Uuid::new_v4();
@@ -1343,19 +1381,18 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap()
 		.unwrap();
-	Home::new(f.clone(), published.clone())
-		.response_message(
-			publish_worker,
-			0,
-			&format!(
-				"{}:{}:output",
-				run.id,
-				published.state.tool().unwrap().response_epoch
-			),
-			"stale tool output",
-		)
-		.await
-		.unwrap();
+	let output_key = format!(
+		"{}:{}:output",
+		run.id,
+		published.state.tool().unwrap().response_epoch
+	);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), published.clone())
+			.response_message(outside, publish_worker, 0, &output_key, "stale tool output")
+			.await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = common::post(
 		&app,
 		&token,
@@ -1398,15 +1435,20 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.last()
 		.unwrap()
 		.seq;
-	Home::new(f.clone(), corrected.clone())
-		.response_message(
-			corrected_worker,
-			corrected_seq,
-			&format!("{}:{}:output", run.id, corrected_output_epoch),
-			"corrected tool output",
-		)
-		.await
-		.expect("the corrected inference uses a fresh deterministic output key");
+	let corrected_output_key = format!("{}:{}:output", run.id, corrected_output_epoch);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		Home::new(f.clone(), corrected.clone())
+			.response_message(
+				outside,
+				corrected_worker,
+				corrected_seq,
+				&corrected_output_key,
+				"corrected tool output",
+			)
+			.await
+	}))
+	.await
+	.expect("the corrected inference uses a fresh deterministic output key");
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1468,7 +1510,12 @@ async fn rejected_catchup_summary_consumes_one_step(
 		"run_message_summary_limit":8
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1537,7 +1584,12 @@ async fn empty_media_observation_consumes_a_step(
 		"observed_input_seq_before_response":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	assert!(
@@ -1611,7 +1663,12 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 		"cursor":0
 	}))));
 	f.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "model.completed")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
+		)
 		.await
 		.unwrap();
 	f.store
@@ -1692,15 +1749,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(
 		json!({"included_input_seq":previously_observed}),
 	)));
+	let lost_lease_key = format!("{}:lost-lease-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				Uuid::new_v4(),
-				previously_observed,
-				&format!("{}:lost-lease-output", run.id),
-				"output after lease loss",
-			)
-			.await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					Uuid::new_v4(),
+					previously_observed,
+					&lost_lease_key,
+					"output after lease loss",
+				)
+				.await
+		}),)
+		.await,
 		Err(aidash_server::error::Error::Conflict(_))
 	));
 	assert!(matches!(
@@ -1717,15 +1779,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 			.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
+	let stale_output_key = format!("{}:stale-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				worker,
-				previously_observed,
-				&format!("{}:stale-output", run.id),
-				"stale model text",
-			)
-			.await,
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::federation::Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					worker,
+					previously_observed,
+					&stale_output_key,
+					"stale model text",
+				)
+				.await
+		}),)
+		.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
 	let stale_invocation_count: i64 = sqlx::query_scalar(
@@ -1754,15 +1821,20 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 		.last()
 		.unwrap()
 		.seq;
-	aidash_server::federation::Home::new(f.clone(), run.clone())
-		.response_message(
-			worker,
-			included_now,
-			&format!("{}:fresh-output", run.id),
-			"fresh response text",
-		)
-		.await
-		.unwrap();
+	let fresh_output_key = format!("{}:fresh-output", run.id);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::federation::Home::new(f.clone(), run.clone())
+			.response_message(
+				outside,
+				worker,
+				included_now,
+				&fresh_output_key,
+				"fresh response text",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1987,7 +2059,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();
@@ -2015,7 +2087,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();
@@ -2041,7 +2113,7 @@ async fn summarized_inputs_release_inline_budget_while_preserving_unsummarized_a
 			&TEST_FIXTURE,
 			&leased,
 			worker,
-			"execution.message_summarized",
+			aidash_domain::run_state::RunEventKind::MessageSummarized,
 		)
 		.await
 		.unwrap();
@@ -2418,36 +2490,75 @@ async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
 	let pool = f.store.pool.fixture_driver();
-	let mut worker = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(run.id)
-		.execute(&mut *worker)
-		.await
-		.unwrap();
-	let end = "UPDATE tasks SET status = 'FAILED', revision = revision + 1 WHERE id = $1";
+	let mut worker = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *worker,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	// Act: end the Task while the worker holds the Run row.
-	let mut ending = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL lock_timeout = '2s'")
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query("SET LOCAL lock_timeout = '2s'")
 		.execute(&mut *ending)
 		.await
 		.unwrap();
-	let past_worker = sqlx::query(end)
-		.bind(run.task_id)
-		.execute(&mut *ending)
-		.await;
+	let past_worker = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *ending,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			run.task_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "FAILED")
+				.value_expr(
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+		},
+	)
+	.await;
 	ending.rollback().await.unwrap();
 	worker.rollback().await.unwrap();
 	// Act: end it while a sender holds the inbox head.
-	let mut sender = pool.begin().await.unwrap();
-	sqlx::query(
-		"INSERT INTO run_inbox_heads (run_id, tenant) SELECT id, tenant FROM task_executions \
-		 WHERE id = $1 ON CONFLICT (run_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	let mut sender = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let source = Query::select()
+		.columns(["id", "tenant"])
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.to_owned();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *sender,
+		aidash_server::database::lock_order::LockResource::RunInboxHeads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["run_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("run_id")
+						.update_column("tenant")
+						.to_owned(),
+				);
+		},
 	)
-	.bind(run.id)
-	.execute(&mut *sender)
 	.await
 	.unwrap();
-	let mut ending = pool.begin().await.unwrap();
+	let mut ending = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	sqlx::query("SET LOCAL lock_timeout = '200ms'")
 		.execute(&mut *ending)
 		.await

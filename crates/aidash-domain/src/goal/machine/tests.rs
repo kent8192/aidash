@@ -1559,6 +1559,8 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 		model: None,
 		cost_nanocredits: Some(500),
 		judged_at: Utc::now(),
+		input_digest: None,
+		identity: None,
 	};
 	let legacy_progress = JudgingProgress {
 		consecutive_not_yet: 4,

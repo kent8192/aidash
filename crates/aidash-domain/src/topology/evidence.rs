@@ -2,7 +2,9 @@
 
 use super::{
 	LoadBalancing, LoopControl, ParticipantKind, QueueItemSpec, Topology, Violation,
-	document::QueueSource, team, validation::Rule,
+	document::QueueSource,
+	team,
+	validation::{Rule, ValidationMode},
 };
 use crate::{media::MediaSourceRef, registry::rules::validate_path};
 use schemars::JsonSchema;
@@ -226,6 +228,7 @@ pub(super) fn validate_queue_form(
 pub(super) fn check_topology(
 	doc: &Topology,
 	kinds: &BTreeMap<&str, ParticipantKind>,
+	mode: ValidationMode,
 	errors: &mut Vec<Violation>,
 ) {
 	let all_queue_members: BTreeSet<&str> = doc
@@ -235,7 +238,7 @@ pub(super) fn check_topology(
 		.collect();
 	for (i, lb) in doc.load_balancing.iter().enumerate() {
 		let queue_path = format!("/load_balancing/{i}");
-		let ctx = QueueContext::new(doc, lb, kinds, &all_queue_members);
+		let ctx = QueueContext::new(doc, lb, kinds, &all_queue_members, mode);
 		validate_list_structure(
 			&lb.evidence_requirements,
 			&format!("{queue_path}/evidence_requirements"),
@@ -258,11 +261,13 @@ pub(super) fn check_topology(
 }
 
 /// Validate effective evidence requirements for a single item in `lb` against `doc`.
-/// Used by dynamic item admission paths (e.g. `queue_enqueue`).
+/// New items use [`ValidationMode::Admission`]. Items already stored in a queue
+/// use [`ValidationMode::Replay`], so a rule added later cannot reject them.
 pub(super) fn validate_item_evidence(
 	lb: &LoadBalancing,
 	doc: &Topology,
 	spec: &QueueItemSpec,
+	mode: ValidationMode,
 ) -> Result<(), String> {
 	let kinds: BTreeMap<&str, ParticipantKind> = doc
 		.participants
@@ -296,7 +301,7 @@ pub(super) fn validate_item_evidence(
 		.iter()
 		.flat_map(|entry| entry.members.iter().map(String::as_str))
 		.collect();
-	let ctx = QueueContext::new(doc, lb, &kinds, &all_queue_members);
+	let ctx = QueueContext::new(doc, lb, &kinds, &all_queue_members, mode);
 	validate_list_structure(
 		&lb.evidence_requirements,
 		"/evidence_requirements",
@@ -513,8 +518,11 @@ fn check_participant_id(
 struct QueueContext<'a> {
 	doc: &'a Topology,
 	queue: &'a str,
+	mode: ValidationMode,
 	kinds: &'a BTreeMap<&'a str, ParticipantKind>,
 	members: BTreeSet<&'a str>,
+	/// The first route whose items can reach only External Agent seats.
+	external_only_route: Option<String>,
 	all_queue_members: &'a BTreeSet<&'a str>,
 	/// Each entry origin is `(label, guaranteed_reachable_members_via_entry_and_forward_pass)`.
 	origins: Vec<(String, BTreeSet<&'a str>)>,
@@ -528,9 +536,25 @@ impl<'a> QueueContext<'a> {
 		lb: &'a LoadBalancing,
 		kinds: &'a BTreeMap<&'a str, ParticipantKind>,
 		all_queue_members: &'a BTreeSet<&'a str>,
+		mode: ValidationMode,
 	) -> Self {
 		let members: BTreeSet<&str> = lb.members.iter().map(String::as_str).collect();
 		let origins_entries = collect_origins(doc, lb, &members);
+		let external_only = |seats: &BTreeSet<&str>| {
+			!seats.is_empty()
+				&& seats
+					.iter()
+					.all(|m| kinds.get(m) == Some(&ParticipantKind::ExternalAgent))
+		};
+		// Another route's Agent never sees the item, so each route counts alone.
+		let external_only_route = if origins_entries.is_empty() {
+			external_only(&members).then(|| "any route".into())
+		} else {
+			origins_entries
+				.iter()
+				.find(|(_, entries)| external_only(&reachable_pass_or_ask(doc, &members, entries)))
+				.map(|(label, _)| label.clone())
+		};
 		let origins = origins_entries
 			.iter()
 			.map(|(label, entries)| {
@@ -548,8 +572,10 @@ impl<'a> QueueContext<'a> {
 		Self {
 			doc,
 			queue: &lb.queue,
+			mode,
 			kinds,
 			members,
+			external_only_route,
 			all_queue_members,
 			origins,
 			reachable_any,
@@ -699,8 +725,10 @@ fn validate_list_structure(
 			EvidenceRequirement::File {
 				participant: Some(p),
 				..
+			} => {
+				check_member_participant(p, &format!("{base}/participant"), ctx, errors);
 			}
-			| EvidenceRequirement::ReadBack {
+			EvidenceRequirement::ReadBack {
 				participant: Some(p),
 				..
 			}
@@ -710,26 +738,61 @@ fn validate_list_structure(
 			}
 			| EvidenceRequirement::PageImage { participant: p, .. } => {
 				check_member_participant(p, &format!("{base}/participant"), ctx, errors);
+				if ctx.mode == ValidationMode::Admission
+					&& ctx.kinds.get(p.as_str()) == Some(&ParticipantKind::ExternalAgent)
+				{
+					errors.push(Violation::new(
+						Rule::WorkQueues,
+						"external_agent_evidence_incompatible",
+						format!("{base}/participant"),
+						format!(
+							"External Agent {p:?} cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252)."
+						),
+					));
+				}
+			}
+			// The host reads the file back itself when no participant is named.
+			EvidenceRequirement::ReadBack {
+				participant: None, ..
+			} => {}
+			EvidenceRequirement::Command {
+				participant: None, ..
+			} => {
+				if ctx.mode == ValidationMode::Admission
+					&& let Some(route) = &ctx.external_only_route
+				{
+					errors.push(Violation::new(
+						Rule::WorkQueues,
+						"external_agent_evidence_incompatible",
+						&base,
+						format!(
+							"Items that enter Work Queue {:?} by {route} reach only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252).",
+							ctx.queue
+						),
+					));
+				}
 			}
 			EvidenceRequirement::File {
-				participant: None, ..
-			}
-			| EvidenceRequirement::ReadBack {
-				participant: None, ..
-			}
-			| EvidenceRequirement::Command {
 				participant: None, ..
 			} => {}
 			EvidenceRequirement::IndependentReading { participants, .. } => {
 				let mut all_members = true;
 				for (idx, p) in participants.iter().enumerate() {
-					if !check_member_participant(
-						p,
-						&format!("{base}/participants/{idx}"),
-						ctx,
-						errors,
-					) {
+					let p_path = format!("{base}/participants/{idx}");
+					if !check_member_participant(p, &p_path, ctx, errors) {
 						all_members = false;
+					}
+					if ctx.mode == ValidationMode::Admission
+						&& ctx.kinds.get(p.as_str()) == Some(&ParticipantKind::ExternalAgent)
+					{
+						errors.push(Violation::new(
+							Rule::WorkQueues,
+							"external_agent_evidence_incompatible",
+							p_path,
+							format!(
+								"External Agent {p:?} cannot satisfy independent_reading requirements over ACP (ADR 0211, ADR 0252)."
+							),
+						));
 					}
 				}
 				if all_members {
@@ -781,6 +844,21 @@ fn validate_list_structure(
 					} else if !ctx.kinds.contains_key(id.as_str()) {
 						endpoints_ok = false;
 					}
+				}
+				if ctx.mode == ValidationMode::Admission
+					&& matches!(
+						operation,
+						HandoffOperation::Ask | HandoffOperation::BackPass
+					) && ctx.kinds.get(from.as_str()) == Some(&ParticipantKind::ExternalAgent)
+				{
+					errors.push(Violation::new(
+						Rule::WorkQueues,
+						"external_agent_evidence_incompatible",
+						&base,
+						format!(
+							"External Agent {from:?} cannot originate a {operation:?} evidence handoff over ACP (ADR 0252)."
+						),
+					));
 				}
 				if endpoints_ok && !handoff_route_declared(ctx, from, to, operation) {
 					errors.push(Violation::new(

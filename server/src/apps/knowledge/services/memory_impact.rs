@@ -12,17 +12,19 @@ use aidash_domain::memory::impact::{
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
 
-pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<Impact> {
-	let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
-	let result = async {
-		scope(store, &mut lease, &input.bank, "memory.read").await?;
-		bank_provider(&mut lease, &input.bank, &input.provider).await?;
-		let policy = policy(&mut lease, &input.bank.tenant, &input.provider).await?;
-		let builtin = crate::apps::knowledge::repositories::bank_settings::is_builtin(
-			&mut lease,
-			&input.bank,
-		)
-		.await?;
+pub async fn impact(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	input: ImpactQuery,
+) -> Result<Impact> {
+	Lease::scoped(outside, store, actor, input.bank.thread, async |lease| {
+		scope(store, lease, &input.bank, "memory.read").await?;
+		bank_provider(lease, &input.bank, &input.provider).await?;
+		let policy = policy(lease, &input.bank.tenant, &input.provider).await?;
+		let builtin =
+			crate::apps::knowledge::repositories::bank_settings::is_builtin(lease, &input.bank)
+				.await?;
 		input.validate(&policy.bounds)?;
 		let limits = Limits {
 			runs_per_unit: RUNS_PER_UNIT,
@@ -34,7 +36,7 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 		for id in &input.units {
 			// A Unit of another Bank answers exactly like an unknown ID, so the
 			// view cannot probe identities outside the authorized Bank.
-			let Some(unit) = units::load(&mut lease, *id, false)
+			let Some(unit) = units::load(lease, *id, false)
 				.await?
 				.filter(|unit| unit.bank == input.bank)
 			else {
@@ -50,18 +52,18 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 			// Retention and lost support fence a read before the maintenance sweep
 			// marks the Unit stale, exactly as the Run recheck does at its next
 			// boundary.
-			let readable_revision = if unit.visible() && supported(&mut lease, &unit).await? {
+			let readable_revision = if unit.visible() && supported(lease, &unit).await? {
 				Some(unit.revision)
 			} else {
 				None
 			};
 			let (runs, runs_complete) =
-				runs(store, &mut lease, *id, readable_revision, limits, builtin).await?;
+				runs(store, lease, *id, readable_revision, limits, builtin).await?;
 			let (derived, derived_complete) =
-				derived(store, &mut lease, *id, limits.derived_visits).await?;
+				derived(store, lease, *id, limits.derived_visits).await?;
 			complete &= runs_complete && derived_complete;
 			let person_deletion = if !unit.deleted && builtin {
-				match deletion_preview(store, &mut lease, *id, limits.derived_visits).await {
+				match deletion_preview(store, lease, *id, limits.derived_visits).await {
 					Ok(impact) => Some(impact),
 					Err(Error::Conflict(_)) => {
 						complete = false;
@@ -86,9 +88,8 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 			limits,
 			observed_at: chrono::Utc::now(),
 		})
-	}
-	.await;
-	lease.finish(result).await
+	})
+	.await
 }
 
 async fn deletion_preview(
@@ -124,12 +125,12 @@ async fn deletion_preview(
 			};
 			let resource = match access.thread(thread).await {
 				Ok(resource) => resource,
-				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => continue,
 				Err(error) => return Err(error),
 			};
 			match access.require(&resource, "thread.read").await {
 				Ok(()) => runs_to_notify += 1,
-				Err(Error::Forbidden) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -230,7 +231,7 @@ async fn readable(
 ) -> Result<bool> {
 	match scope(store, lease, &unit.bank, "memory.read").await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -260,7 +261,7 @@ async fn supported(lease: &mut Lease<'_>, unit: &aidash_domain::memory::Unit) ->
 	.await
 	{
 		Ok(()) => Ok(true),
-		Err(Error::Conflict(_) | Error::Forbidden) => Ok(false),
+		Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -272,7 +273,7 @@ async fn unexpired(
 ) -> Result<Option<aidash_domain::memory::Policy>> {
 	match units::unexpired(lease, unit).await {
 		Ok(policy) => Ok(Some(policy)),
-		Err(Error::Conflict(_) | Error::Forbidden) => Ok(None),
+		Err(Error::Conflict(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(None),
 		Err(error) => Err(error),
 	}
 }

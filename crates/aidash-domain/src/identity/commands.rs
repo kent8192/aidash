@@ -20,6 +20,7 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "connection_request"
 			| "outbound_request"
 			| "memory_mutate"
+			| "memory_amend"
 			| "goal_verdict"
 	) && data["key"].as_str().is_none()
 	{
@@ -44,11 +45,23 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "connection_request"
 			| "outbound_request"
 			| "memory_mutate"
+			| "memory_amend"
 	);
 	let digest = if operation == "run_message_complete" {
 		registry::rules::digest(
 			&json!({"operation":operation,"run_id":data["run_id"],"settlement_version":data["settlement_version"]}),
 		)
+	} else if operation == "run_message_terminal_transition" && data.get("key").is_some() {
+		// The Task revision and the input fence say what the sender saw when it
+		// sent. They are checked before the first commit and are no part of what
+		// was asked: the sender reads them again when it resends.
+		registry::rules::digest(&json!({
+			"operation": operation,
+			"run_id": data["run_id"],
+			"status": data["status"],
+			"settlement_version": data["settlement_version"],
+			"settlement": data["settlement"],
+		}))
 	} else if operation == "goal_verdict" {
 		registry::rules::digest(&json!({
 		 "operation": operation,
@@ -107,6 +120,7 @@ pub fn builtin(operation: &str) -> Option<&'static str> {
 		"memory_grep" => Some("memory_grep"),
 		"memory_recall" => Some("memory_recall"),
 		"memory_reflect" => Some("memory_reflect"),
+		"memory_amend" => Some("memory_amend"),
 		"memory_mutate" => Some("memory_mutate"),
 		_ => None,
 	}
@@ -136,6 +150,7 @@ pub fn requested(operation: &str) -> bool {
 			| "memory_recall"
 			| "memory_reflect"
 			| "memory_mutate"
+			| "memory_amend"
 	)
 }
 pub fn require_input_key(key: &str, run: Uuid) -> Result<()> {

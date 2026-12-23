@@ -55,6 +55,24 @@ fn breakpoints_never_change_native_projection_bytes(mut native: ModelRequest) {
 	assert_eq!(unmarked, native.input_body().to_string().len());
 }
 
+/// Accounting reserves the marker framing whatever the request asks for, so a
+/// marked OpenRouter Responses request never exceeds its own estimate.
+#[rstest]
+fn responses_projection_covers_a_marked_request(mut native: ModelRequest) {
+	native.input_format = InputFormat::Responses;
+	let unmarked = native.projection_bytes();
+	native.cache_breakpoints = true;
+	assert_eq!(native.projection_bytes(), unmarked);
+	let marked = responses::encoded_openrouter_input_body(&native).unwrap();
+	assert!(responses::has_breakpoints(&marked));
+	assert!(!marked.to_string().contains("cache_control"));
+	assert!(unmarked >= marked.to_string().len());
+	// The plan route shares this accounting and never sends a marker.
+	assert!(!responses::has_breakpoints(
+		&responses::encoded_input_body(&native).unwrap()
+	));
+}
+
 #[rstest]
 fn breakpoints_are_part_of_the_request_identity(mut native: ModelRequest) {
 	let unmarked = native.inference_digest();

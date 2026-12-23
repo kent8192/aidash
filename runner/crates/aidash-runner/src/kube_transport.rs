@@ -113,14 +113,29 @@ pub trait KubeTransport: Send + Sync {
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		_answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let result = self.exec(request).await;
 		for line in result.stdout.data.split_inclusive(|&b| b == b'\n') {
-			on_line(line.to_vec());
+			let _ = on_line(line.to_vec());
 		}
 		result
+	}
+	/// Run an exec streaming stdout chunks without buffering the full output in
+	/// memory (#2173). Returns the remote status once stdout reaches EOF.
+	async fn exec_stdout_stream(
+		&self,
+		request: Exec,
+		tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
+	) -> Outcome {
+		let result = self.exec(request).await;
+		if !result.stdout.data.is_empty() {
+			let _ = tx
+				.send(Ok(axum::body::Bytes::from(result.stdout.data)))
+				.await;
+		}
+		result.outcome
 	}
 }
 
@@ -360,10 +375,67 @@ impl KubeTransport for Pods {
 			outcome,
 		}
 	}
+	async fn exec_stdout_stream(
+		&self,
+		request: Exec,
+		tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
+	) -> Outcome {
+		let params = AttachParams::default()
+			.container(request.container)
+			.stdin(true)
+			.stdout(true)
+			.stderr(true);
+		let mut process = None;
+		let result = timeout(request.deadline, async {
+			let p = process.insert(self.0.exec(&request.pod, request.command, &params).await?);
+			let mut stdin = p.stdin().context("no stdin")?;
+			let mut out = p.stdout().context("no stdout")?;
+			let err = p.stderr().context("no stderr")?;
+			let status = p.take_status().context("no status channel")?;
+			let send = async {
+				if !request.input.is_empty() {
+					let _ = stdin.write_all(&request.input).await;
+				}
+				let _ = stdin.shutdown().await;
+			};
+			let mut stderr = Output::default();
+			let read_out = async {
+				let mut buf = vec![0u8; 64 * 1024];
+				loop {
+					let n = out.read(&mut buf).await?;
+					if n == 0 {
+						break;
+					}
+					if tx
+						.send(Ok(axum::body::Bytes::copy_from_slice(&buf[..n])))
+						.await
+						.is_err()
+					{
+						anyhow::bail!("archive stream consumer dropped");
+					}
+				}
+				Ok::<_, anyhow::Error>(())
+			};
+			let ((), out_res, err_res) =
+				tokio::join!(send, read_out, drain(err, request.cap, &mut stderr));
+			out_res?;
+			err_res?;
+			status.await.context("missing remote status")
+		})
+		.await;
+		if let Some(p) = process {
+			p.abort();
+		}
+		match result {
+			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
+			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
+			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
+		}
+	}
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let params = AttachParams::default()
@@ -400,7 +472,9 @@ impl KubeTransport for Pods {
 					if n == 0 {
 						return Ok::<_, std::io::Error>(());
 					}
-					on_line(line.clone());
+					if !on_line(line.clone()) {
+						continue;
+					}
 					let keep = n.min(request.cap.saturating_sub(stdout.data.len()));
 					stdout.data.extend_from_slice(&line[..keep]);
 					stdout.truncated |= keep < n;

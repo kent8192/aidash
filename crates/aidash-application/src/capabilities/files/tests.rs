@@ -13,11 +13,10 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 			may_have_run: true,
 		}))
 	};
-	assert!(matches!(
-		stale_read(outage(ExecutionPodErrorCode::StaleGeneration)),
-		Error::Conflict(message) if message.contains("STALE_TASK_POD_READ")
-			&& message.contains("published attachment")
-	));
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
 	assert!(matches!(
 		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
 		Error::Port(_)
@@ -219,12 +218,21 @@ impl FileScopePort for Scope {
 		&mut self,
 		_: &RunMetadata,
 		task: Option<&str>,
+		query: &ScratchQuery,
 	) -> Result<ScratchSource> {
 		let Some(target) = task else {
 			return Ok(ScratchSource::Own);
 		};
+		// The Server reads with the Run's transaction released and answers the
+		// repeated call from that; this fake reads at once from its own root.
+		let pod = self.pod.as_ref().unwrap();
+		let value = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| query.run(outside, pod).await,
+		))
+		.await?;
 		Ok(ScratchSource::Elsewhere {
-			context: Box::new(self.pod.clone().unwrap()),
+			value,
 			read: json!({"source":"task_layer","task":target,"live":true}),
 			unfolded: Vec::new(),
 		})
@@ -885,9 +893,25 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 	let input = json!({"path":"report","task":Uuid::new_v4(),"representation":"metadata"});
 	for refusal in [&runtime.stale, &runtime.unavailable] {
 		*refusal.lock().unwrap() = 1;
-		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
+		let result = match super::invoke(&mut scope, &run, "file_read", input.clone(), "read").await
+		{
+			Ok(Invocation::Pod(call)) => crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| call.execute(outside, &run).await.and_then(|done| Ok(done)),
+			))
+			.await
+			.map(|_| ()),
+			Ok(Invocation::Complete(_)) => Ok(()),
+			Ok(Invocation::DrawPage) => panic!("unexpected DrawPage"),
+			Err(error) => Err(error),
+		};
 		assert!(
-			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			matches!(&result, Err(Error::StaleTaskPodRead))
+				&& result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.contains("STALE_TASK_POD_READ"),
 			"{result:?}"
 		);
 	}
@@ -896,42 +920,83 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 
 #[tokio::test]
 async fn message_files_are_bounded_snapshots_of_scratch_paths() {
-	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let (mut scope, _run, file) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
 	runtime.file(&file.path, b"abcdefgh");
 	scope.pod = Some(context(runtime.clone()));
 
-	let files = snapshot_message_files(&mut scope, &run, std::slice::from_ref(&file.path))
-		.await
-		.unwrap();
+	let files = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(
+				outside,
+				scope.pod.clone().unwrap(),
+				std::slice::from_ref(&file.path),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(files.files[0].0.path, file.path);
 	assert_eq!(files.files[0].0.size, 8);
-	assert_eq!(files.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { files.part(outside, 0, 0).await }
+		))
+		.await
+		.unwrap(),
+		b"abcdefgh"
+	);
 	assert_eq!(runtime.calls(), ["file_manifest", "file_read", "file_read"]);
 	assert_eq!(scope.opens, 0);
 
 	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				snapshot_message_files(outside, scope.pod.clone().unwrap(), &["missing.png".into()])
+					.await
+			}
+		))
+		.await,
 		Err(Error::NotFound(_))
 	));
 	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
 	assert_eq!(
-		snapshot_message_files(&mut scope, &run, &vec![file.path; 9])
-			.await
-			.unwrap()
-			.files
-			.len(),
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				snapshot_message_files(outside, scope.pod.clone().unwrap(), &vec![file.path; 9])
+					.await
+			}
+		))
+		.await
+		.unwrap()
+		.files
+		.len(),
 		9
 	);
 	// A large file is named, not read: it is read part by part as it is sent.
 	runtime.file("large.txt", &vec![0; 8 * 1024 * 1024 + 1]);
-	let large = snapshot_message_files(&mut scope, &run, &["large.txt".into()])
-		.await
-		.unwrap();
+	let large = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(outside, scope.pod.clone().unwrap(), &["large.txt".into()]).await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(large.files[0].0.size, 8 * 1024 * 1024 + 1);
 	let mut offset = 0;
 	while offset < large.files[0].0.size {
-		let part = large.part(0, offset).await.unwrap();
+		let part = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| large.part(outside, 0, offset).await,
+		))
+		.await
+		.unwrap();
 		assert!(part.len() <= crate::capabilities::pod::files::CHUNK_BYTES);
 		offset += part.len() as u64;
 	}
@@ -939,24 +1004,41 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 	// A file that changed size since it was named is refused.
 	runtime.file("large.txt", b"short");
 	assert!(matches!(
-		large.part(0, 0).await,
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(|_| {}, async |outside| {
+			large.part(outside, 0, 0).await
+		}))
+		.await,
 		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
 	));
 }
 
 #[tokio::test]
 async fn an_agent_attachment_takes_the_type_of_a_generated_html_file() {
-	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let (mut scope, _run, _) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("index.html", b"abcdefgh");
 	scope.pod = Some(context(runtime));
 
-	let attachments = snapshot_message_files(&mut scope, &run, &["index.html".into()])
-		.await
-		.unwrap();
+	let attachments = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			snapshot_message_files(outside, scope.pod.clone().unwrap(), &["index.html".into()])
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(attachments.files[0].0.media_type, "text/html");
-	assert_eq!(attachments.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { attachments.part(outside, 0, 0).await }
+		))
+		.await
+		.unwrap(),
+		b"abcdefgh"
+	);
 }
 
 #[tokio::test]
@@ -968,10 +1050,16 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 	let key = Uuid::new_v4();
 	let digest = "original request";
 	let paths = vec![file.path];
-	let first = snapshot_message_files_once(&mut scope, &run, key, digest, false, &paths)
+	let pod = prepare_message_files_once(&mut scope, &run, key, digest, false)
 		.await
 		.unwrap()
 		.unwrap();
+	let first = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| snapshot_message_files(outside, pod, &paths).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(first.files[0].0.size, 8);
 	scope
 		.cache(key, digest, &json!({"sent":true}))
@@ -980,14 +1068,14 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 
 	runtime.file(&paths[0], b"changed");
 	assert!(
-		snapshot_message_files_once(&mut scope, &run, key, digest, false, &paths)
+		prepare_message_files_once(&mut scope, &run, key, digest, false)
 			.await
 			.unwrap()
 			.is_none()
 	);
 	scope.cache_entry = None;
 	assert!(
-		snapshot_message_files_once(&mut scope, &run, key, digest, true, &paths)
+		prepare_message_files_once(&mut scope, &run, key, digest, true)
 			.await
 			.unwrap()
 			.is_none()
@@ -1407,14 +1495,16 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 		let Invocation::Pod(call) = reply.unwrap() else {
 			panic!("expected a Scratch Space request")
 		};
-		let page = call
-			.execute(run)
-			.await
-			.unwrap()
-			.settle(scope, run, name, "test")
-			.await
-			.unwrap()
-			.result;
+		let page = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| call.execute(outside, run).await,
+		))
+		.await
+		.unwrap()
+		.settle(scope, run, name, "test")
+		.await
+		.unwrap()
+		.result;
 		if mid_character {
 			assert_eq!(page["content"], "界");
 			assert_eq!(page["input_correction"]["used"], offset - 1);
@@ -1523,7 +1613,12 @@ async fn a_scratch_read_settles_when_only_the_placement_input_differs() {
 	.unwrap() else {
 		panic!("expected a Scratch Space request")
 	};
-	let completed = call.execute(&run).await.unwrap();
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
 	scope.pod = Some(context(runtime));
 	let page = completed
 		.settle(&mut scope, &run, "file_read", "test")
@@ -1547,7 +1642,12 @@ async fn completed_scratch_call(
 	else {
 		panic!("expected a Scratch Space request")
 	};
-	let completed = call.execute(&run).await.unwrap();
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
 	(scope, run, completed)
 }
 
@@ -1693,7 +1793,12 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let Invocation::Pod(call) = delete_ok else {
 		panic!("expected Pod file operation");
 	};
-	let completed = call.execute(&run).await.unwrap();
+	let completed = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| call.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
 	let settled = completed
 		.settle(&mut scope, &run, "apply_patch", "test")
 		.await
@@ -1728,7 +1833,12 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let Invocation::Pod(recovery) = recovered else {
 		panic!("expected receipt recovery from the Runner");
 	};
-	recovery.execute(&run).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| recovery.execute(outside, &run).await,
+	))
+	.await
+	.unwrap();
 	{
 		let requests = runtime.patches.lock().unwrap();
 		assert_eq!(requests.len(), 2);
@@ -1780,4 +1890,29 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	)
 	.await;
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+}
+
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
+#[tokio::test]
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report.md", b"settled");
+	*runtime.stale.lock().unwrap() = 1;
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
+
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
+		.await
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
+	assert_eq!(
+		crate::settlement_mappers::map_application_error(&error),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

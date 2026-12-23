@@ -12,20 +12,23 @@ fn blob_path(root: &std::path::Path, tenant: &str, file: Uuid) -> std::path::Pat
 		.join(aidash_server::capabilities::objects::digest(
 			tenant.as_bytes(),
 		))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn seed_blob(d: &Deployment, tenant: &str, file: Uuid) {
 	let bytes = fixture_bytes(file);
 	let digest = aidash_server::capabilities::objects::digest(&bytes);
-	sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,4)")
-		.bind(tenant)
-		.bind(digest)
-		.execute(d.federation.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,4,1)",
+	)
+	.bind(tenant)
+	.bind(digest)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let path = blob_path(&d.federation.store.capabilities.0.storage, tenant, file);
 	tokio::fs::create_dir_all(path.parent().unwrap())
 		.await
@@ -376,12 +379,30 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	let child = Uuid::parse_str(child["id"].as_str().unwrap()).unwrap();
 	// Valid under the real parent/dependency writer guards: B owns child A,
 	// while B depends on A. The purge must use parent maintenance, not safe-stall.
-	sqlx::query("UPDATE tasks SET dependencies=ARRAY[$2::uuid] WHERE id=$1")
-		.bind(parent)
-		.bind(child)
-		.execute(d.federation.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(parent)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("dependencies"),
+					reinhardt::query::Expr::cust_with_values(
+						"ARRAY[?::uuid]",
+						[reinhardt::query::Expr::value(child)],
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(parent)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	assert_eq!(
 		node_purge::retained_storage_bytes(&d.federation.store, &tenant, &target)
@@ -555,13 +576,18 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = node_purge::run_step(
-		&d.federation.store,
-		&claimed,
-		aidash_domain::nodes::deletion::PurgeStep::FIRST,
-	)
-	.await
-	.unwrap_err();
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::run_step(
+				outside,
+				&d.federation.store,
+				&claimed,
+				aidash_domain::nodes::deletion::PurgeStep::FIRST,
+			)
+			.await
+		}))
+		.await
+		.unwrap_err();
 	assert!(
 		matches!(error,aidash_server::Error::Conflict(ref reason) if reason.contains("durable cancellation settlement"))
 	);
@@ -578,9 +604,11 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	tokio::fs::remove_file(&path).await.unwrap();
 	tokio::fs::create_dir(&path).await.unwrap();
 	assert!(
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}),)
+		.await
+		.is_err()
 	);
 
 	assert_eq!(d.count(&format!("SELECT count(*) FROM node_deletions WHERE id='{deletion}' AND purge_step='capability_objects' AND purge_failures=1 AND purge_lease IS NULL AND purge_after>clock_timestamp()+interval '29 days'")).await,1);
@@ -598,9 +626,11 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 		.unwrap();
 
 	for claimed in node_purge::claim(&d.federation.store).await.unwrap() {
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}))
+		.await
+		.unwrap();
 	}
 
 	assert_eq!(
@@ -1096,13 +1126,29 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.unwrap();
 	assert_ne!(old.purge_lease, fresh.purge_lease);
 	assert!(
-		node_purge::run_step(&d.federation.store, &old, PurgeStep::CapabilityObjects)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::run_step(
+				outside,
+				&d.federation.store,
+				&old,
+				PurgeStep::CapabilityObjects,
+			)
 			.await
-			.is_err()
-	);
-	node_purge::run_step(&d.federation.store, &fresh, PurgeStep::CapabilityObjects)
+		}),)
 		.await
-		.unwrap();
+		.is_err()
+	);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::run_step(
+			outside,
+			&d.federation.store,
+			&fresh,
+			PurgeStep::CapabilityObjects,
+		)
+		.await
+	}))
+	.await
+	.unwrap();
 	let (status, response) = d
 		.as_deployment_administrator(
 			"POST",
@@ -1112,9 +1158,11 @@ async fn node_purge_fences_expired_claimants_and_yields_to_interstep_tenant_dele
 		.await;
 	assert_eq!(status, 200, "{response}");
 	assert!(
-		node_purge::run_step(&d.federation.store, &fresh, PurgeStep::Rows)
-			.await
-			.is_err()
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::run_step(outside, &d.federation.store, &fresh, PurgeStep::Rows).await
+		}),)
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		d.count(&format!("SELECT count(*) FROM nodes WHERE name='{target}'"))
@@ -1182,17 +1230,82 @@ async fn sibling_reads(
 ) -> (Uuid, Uuid, Uuid) {
 	let bank = Uuid::new_v4();
 	let unit = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,$2,$3,$4,1)",
+	let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::MemoryBanks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(bank)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					["id", "home", "tenant", "thread_id", "revision"]
+						.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Expr::value(bank),
+					reinhardt::query::Expr::value(d.federation.config.deployment.to_string()),
+					reinhardt::query::Expr::value(tenant),
+					reinhardt::query::Expr::value(target_thread),
+					reinhardt::query::Expr::value(1_i64),
+				]);
+		},
 	)
-	.bind(bank)
-	.bind(d.federation.config.deployment.to_string())
-	.bind(tenant)
-	.bind(target_thread)
-	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,$2,$3,1,'target knowledge','world','fact','supported','[]','[]','[]',clock_timestamp(),clock_timestamp(),false,false)").bind(unit).bind(tenant).bind(bank).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::MemoryUnits,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(unit)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"bank_id",
+						"revision",
+						"text",
+						"kind",
+						"learning",
+						"verification",
+						"entities",
+						"evidence",
+						"links",
+						"learned_at",
+						"updated_at",
+						"deleted",
+						"stale",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.from_subquery(
+					reinhardt::query::Query::select()
+						.expr(reinhardt::query::Expr::value(unit))
+						.expr(reinhardt::query::Expr::value(tenant))
+						.expr(reinhardt::query::Expr::value(bank))
+						.expr(reinhardt::query::Expr::value(1_i64))
+						.expr(reinhardt::query::Expr::value("target knowledge"))
+						.expr(reinhardt::query::Expr::value("world"))
+						.expr(reinhardt::query::Expr::value("fact"))
+						.expr(reinhardt::query::Expr::value("supported"))
+						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
+						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
+						.expr(reinhardt::query::Expr::cust("'[]'::jsonb"))
+						.expr(reinhardt::query::Expr::cust("clock_timestamp()"))
+						.expr(reinhardt::query::Expr::cust("clock_timestamp()"))
+						.expr(reinhardt::query::Expr::value(false))
+						.expr(reinhardt::query::Expr::value(false))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let path = format!("/api/threads/{target_thread}/semantic");
 	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	// Semantic indexes are Tenant content (#484): a Tenant member writes them.
@@ -1216,7 +1329,43 @@ async fn sibling_reads(
 			.await
 			.unwrap();
 	let task = Uuid::new_v4();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'reader','sibling Home','OPEN',1,$4)").bind(task).bind(tenant).bind(sibling_thread).bind(&subject).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+	let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Expr::value(task),
+					reinhardt::query::Expr::value(tenant),
+					reinhardt::query::Expr::value(sibling_thread),
+					reinhardt::query::Expr::value("reader"),
+					reinhardt::query::Expr::value("sibling Home"),
+					reinhardt::query::Expr::value("OPEN"),
+					reinhardt::query::Expr::value(1_i64),
+					reinhardt::query::Expr::value(subject.as_str()),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let grant = Uuid::new_v4();
 	let admission = Uuid::new_v4();
 	let operation = Uuid::new_v4();
@@ -1277,9 +1426,11 @@ async fn node_purge_starts_only_from_a_committed_request_or_due_deadline(
 	assert_eq!(claimed.len(), 1);
 	assert_eq!(claimed[0].purge_after, before);
 	assert_eq!(claimed[0].purge_step.as_deref(), Some("capability_objects"));
-	node_purge::purge_node(&d.federation.store, claimed[0].clone())
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed[0].clone()).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		d.count(&format!("SELECT count(*) FROM nodes WHERE name='{node}'"))
 			.await,
@@ -1476,8 +1627,84 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 				.deployment
 				.node(aidash_domain::nodes::NodeName::parse(&target).unwrap())
 				.to_string();
-			sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'Finished task','Purge fixture','COMPLETED',1,'purge-target')").bind(task).bind(&tenant).bind(work[0]).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-			sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,$2,$3,$4,$5,$6,'fixture','1.0.0','COMPLETED',$7,1)").bind(run).bind(&tenant).bind(task).bind(work[0]).bind(&target).bind(&home).bind(&pending).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+			let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_insert_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"thread_id",
+								"title",
+								"description",
+								"status",
+								"revision",
+								"created_by",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(tenant.as_str()),
+							reinhardt::query::Expr::value(work[0]),
+							reinhardt::query::Expr::value("Finished task"),
+							reinhardt::query::Expr::value("Purge fixture"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(1_i64),
+							reinhardt::query::Expr::value("purge-target"),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			aidash_server::database::lock_order::execute_insert_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"tenant",
+								"task_id",
+								"thread_id",
+								"node",
+								"home_node",
+								"agent_id",
+								"agent_version",
+								"phase",
+								"pending",
+								"revision",
+							]
+							.map(reinhardt::query::Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Expr::value(run),
+							reinhardt::query::Expr::value(tenant.as_str()),
+							reinhardt::query::Expr::value(task),
+							reinhardt::query::Expr::value(work[0]),
+							reinhardt::query::Expr::value(target.as_str()),
+							reinhardt::query::Expr::value(home.as_str()),
+							reinhardt::query::Expr::value("fixture"),
+							reinhardt::query::Expr::value("1.0.0"),
+							reinhardt::query::Expr::value("COMPLETED"),
+							reinhardt::query::Expr::value(pending.clone()),
+							reinhardt::query::Expr::value(1_i64),
+						]);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 			if blocker == "embedding" {
 				// The usage row is charged to a Generation request, which pins a
 				// policy revision, so seed the policy, its history and the request
@@ -1530,7 +1757,10 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		.unwrap()
 		.pop()
 		.unwrap();
-	let error = node_purge::purge_node(&d.federation.store, claimed)
+	let error =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}))
 		.await
 		.unwrap_err();
 	if blocker == "gate" {
@@ -1616,9 +1846,11 @@ async fn node_purge_stalls_before_unlink_and_preserves_surviving_reference_and_r
 		let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 		assert_eq!(claimed.len(), 1);
 		assert_eq!(claimed[0].id, deletion);
-		node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+		}))
+		.await
+		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
 		assert_eq!(
 			d.count(&format!(
@@ -1696,9 +1928,11 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 	let mut claimed = node_purge::claim(&d.federation.store).await.unwrap();
 	assert_eq!(claimed.len(), 2);
 	let first = claimed.remove(claimed.iter().position(|r| r.node == target).unwrap());
-	node_purge::purge_node(&d.federation.store, first)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, first).await
+	}))
+	.await
+	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[0].1).exists());
 	assert_eq!(
 		tokio::fs::read(blob_path(storage.path(), &tenant, work[1].1))
@@ -1728,9 +1962,11 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 		1
 	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}' AND state='INVALIDATED' AND receipt IS NULL")).await, 1);
-	node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed.pop().unwrap()).await
+	}))
+	.await
+	.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[1].1).exists());
 	for table in [
 		"memory_remote_reads",
@@ -1827,8 +2063,84 @@ async fn cross_node_execution_evidence(
 		.await
 		.unwrap();
 
-		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'execution','execution','COMPLETED',1,$4)").bind(task).bind(tenant).bind(thread).bind(subject).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-		sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,$2,$3,$4,$5,$6,'fixture','1.0.0','COMPLETED',$7,1)").bind(run).bind(tenant).bind(task).bind(thread).bind(executor).bind(&home).bind(&pending).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+		let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"thread_id",
+							"title",
+							"description",
+							"status",
+							"revision",
+							"created_by",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value("execution"),
+						reinhardt::query::Expr::value("execution"),
+						reinhardt::query::Expr::value("COMPLETED"),
+						reinhardt::query::Expr::value(1_i64),
+						reinhardt::query::Expr::value(subject),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		aidash_server::database::lock_order::execute_insert_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"pending",
+							"revision",
+						]
+						.map(reinhardt::query::Alias::new),
+					)
+					.values_panic([
+						reinhardt::query::Expr::value(run),
+						reinhardt::query::Expr::value(tenant),
+						reinhardt::query::Expr::value(task),
+						reinhardt::query::Expr::value(thread),
+						reinhardt::query::Expr::value(executor),
+						reinhardt::query::Expr::value(home.as_str()),
+						reinhardt::query::Expr::value("fixture"),
+						reinhardt::query::Expr::value("1.0.0"),
+						reinhardt::query::Expr::value("COMPLETED"),
+						reinhardt::query::Expr::value(pending.clone()),
+						reinhardt::query::Expr::value(1_i64),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let (execution_credential, execution_subject) = if executor == target {
 			(target_credential, "purge-target")
 		} else {
@@ -1842,7 +2154,45 @@ async fn cross_node_execution_evidence(
 		result.push((task, run, operation));
 	}
 	let descendant = Uuid::new_v4();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'descendant','descendant','COMPLETED',1,'purge-sibling')").bind(descendant).bind(tenant).bind(sibling_thread).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
+	let mut tx = d.federation.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			descendant,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					reinhardt::query::Expr::value(descendant),
+					reinhardt::query::Expr::value(tenant),
+					reinhardt::query::Expr::value(sibling_thread),
+					reinhardt::query::Expr::value("descendant"),
+					reinhardt::query::Expr::value("descendant"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(1_i64),
+					reinhardt::query::Expr::value("purge-sibling"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO authorization_task_origins (task_id,tenant,source_run_id,root_subject,subject_chain) VALUES ($1,$2,$3,'purge-sibling',ARRAY['purge-sibling','fixture-agent'])").bind(descendant).bind(tenant).bind(result[1].1).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	sqlx::query("INSERT INTO remote_run_message_fences (task_id,tenant,idempotency_key,run_id,content,consumed) VALUES ($1,$2,'retained',$3,'sibling message',true)").bind(descendant).bind(tenant).bind(result[0].1).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	(
@@ -1887,9 +2237,11 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 			.unwrap()
 			.pop()
 			.unwrap();
-		node_purge::purge_node(&d.federation.store, claimed)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			node_purge::purge_node(outside, &d.federation.store, claimed).await
+		}))
+		.await
+		.unwrap();
 		assert!(!blob_path(storage.path(), &tenant, file).exists());
 		assert_eq!(
 			d.count(&format!("SELECT count(*) FROM threads WHERE id='{thread}'"))
@@ -2006,9 +2358,11 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
+	.await
+	.unwrap();
 	sqlx::query(
 		"UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE id=$1",
 	)
@@ -2055,10 +2409,16 @@ async fn node_audit_expiry_after_whole_tenant_purge_does_not_starve_live_tenant_
 	d.finish().await;
 }
 
+/// The purge commits a deleting marker before it deletes an object. When the
+/// store does not confirm the delete, the marker stays: no writer can adopt the
+/// generation that the delete may still reach.
 #[rstest::rstest]
+#[case::deleted(false)]
+#[case::delete_not_confirmed(true)]
 #[tokio::test]
 async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[case] unconfirmed: bool,
 ) {
 	async fn seed_receipt(
 		d: &Deployment,
@@ -2083,15 +2443,16 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 				.join(aidash_server::capabilities::objects::digest(
 					tenant.as_bytes(),
 				))
-				.join("sha256")
+				.join("sha256-g")
 				.join(&digest[..2])
 				.join(&digest[2..4])
-				.join(&digest);
+				.join(&digest)
+				.join("g1");
 			tokio::fs::create_dir_all(path.parent().unwrap())
 				.await
 				.unwrap();
 			tokio::fs::write(path, bytes).await.unwrap();
-			sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3) ON CONFLICT (tenant,digest) DO NOTHING")
+			sqlx::query("INSERT INTO core_blobs (tenant,digest,size,storage_generation) VALUES ($1,$2,$3,1) ON CONFLICT (tenant,digest) DO NOTHING")
                 .bind(tenant).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
 			sqlx::query("INSERT INTO core_objects (id,tenant,area_id,kind,digest,size) VALUES ($1,$2,$3,'working',$4,$5)")
                 .bind(id).bind(tenant).bind(area).bind(&digest).bind(bytes.len() as i64).execute(pool).await.unwrap();
@@ -2165,9 +2526,7 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 		.unwrap()
 		.pop()
 		.unwrap();
-	node_purge::purge_node(&d.federation.store, claimed)
-		.await
-		.unwrap();
+
 	let exclusive_digest = aidash_server::capabilities::objects::digest(exclusive);
 	let shared_digest = aidash_server::capabilities::objects::digest(shared);
 	let path = |digest: &str| {
@@ -2177,11 +2536,49 @@ async fn node_purge_releases_owned_references_and_preserves_shared_blob(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
 			.join(digest)
+			.join("g1")
 	};
+	if unconfirmed {
+		// A directory in the object's place cannot be deleted as a file.
+		let object = path(&exclusive_digest);
+		tokio::fs::remove_file(&object).await.unwrap();
+		tokio::fs::create_dir(&object).await.unwrap();
+		assert!(
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					node_purge::purge_node(outside, &d.federation.store, claimed).await
+				}
+			),)
+			.await
+			.is_err()
+		);
+		let marked: Vec<(String, i64)> = sqlx::query_as(
+			"SELECT digest, storage_generation FROM core_blob_deletions WHERE tenant=$1",
+		)
+		.bind(&tenant)
+		.fetch_all(pool)
+		.await
+		.unwrap();
+		assert_eq!(marked, vec![(exclusive_digest, 1)]);
+		let catalogued: Vec<String> =
+			sqlx::query_scalar("SELECT digest FROM core_blobs WHERE tenant=$1")
+				.bind(&tenant)
+				.fetch_all(pool)
+				.await
+				.unwrap();
+		assert_eq!(catalogued, vec![shared_digest]);
+		d.finish().await;
+		return;
+	}
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &d.federation.store, claimed).await
+	}))
+	.await
+	.unwrap();
 	assert!(!path(&exclusive_digest).exists());
 	assert_eq!(tokio::fs::read(path(&shared_digest)).await.unwrap(), shared);
 	let refs: i64 = sqlx::query_scalar(

@@ -274,20 +274,24 @@ pub async fn tenant_member(fixture: &EndpointFixture) -> (Arc<APIClient>, String
 
 #[allow(dead_code)]
 pub async fn approve(fixture: &EndpointFixture, tenant: &str, id: &str, version: &str) {
-	aidash_server::authorization::Authorization {
-		pool: fixture.runtime.store.pool.clone(),
-	}
-	.set_catalog(
-		tenant,
-		&aidash_domain::nodes::NodeName::derived(tenant),
-		&aidash_server::registry::EntityRef {
-			id: id.into(),
-			version: version.into(),
-		},
-		0,
-		true,
-		"deployment_administrator",
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::authorization::Authorization {
+			pool: fixture.runtime.store.pool.clone(),
+		}
+		.set_catalog(
+			outside,
+			tenant,
+			&aidash_domain::nodes::NodeName::derived(tenant),
+			&aidash_server::registry::EntityRef {
+				id: id.into(),
+				version: version.into(),
+			},
+			0,
+			true,
+			"deployment_administrator",
+		)
+		.await
+	}))
 	.await
 	.expect("the catalog approval is recorded");
 }

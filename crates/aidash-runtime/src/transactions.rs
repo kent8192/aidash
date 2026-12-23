@@ -1,16 +1,24 @@
 //! Independently scheduled recovery keeps unreachable aborted history off active work.
 use crate::background::Passes;
 use aidash_application::{
-	Result,
+	OutsideTx, Result, TaskGroup,
 	transactions::{coordination::Coordinator, participation::Participant},
 };
 use std::time::Duration;
 
 /// Bootstrap supplies separate storage capacity for active and aborted work.
 /// Both loops remain alive while workers drain; the supervisor owns cancellation.
-pub async fn run_coordinator(active: Coordinator, aborted: Coordinator) -> Result<()> {
-	tokio::try_join!(recover(active, false), recover(aborted, true))?;
-	Ok(())
+pub async fn run_coordinator(
+	outside: &mut OutsideTx,
+	active: Coordinator,
+	aborted: Coordinator,
+) -> Result<()> {
+	let mut group = TaskGroup::new();
+	group.spawn(outside, recover(active, false));
+	group.spawn(outside, recover(aborted, true));
+	let outcome = group.join_first().await;
+	outcome.apply_refusal_note();
+	outcome.value
 }
 
 async fn recover(coordinator: Coordinator, aborted: bool) -> Result<()> {

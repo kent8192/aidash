@@ -110,6 +110,24 @@ the Collector. Series carry `k8s_namespace_name`, `k8s_pod_name`, `service_name`
 and `service_instance_id`; the alert guards join on
 `k8s_namespace_name, k8s_pod_name` instead of `instance, job`.
 
+## Archive spool
+
+Server and worker Pods read a Task Layer archive by spooling it whole
+([ADR 0255](../../../docs/adr/0255-keep-blob-io-outside-transactions-and-materialize-checkpoint-trees-asynchronously.md)
+section 4): the worker while it builds a Checkpoint Tree, the server while it
+inspects a live volume. Each Pod gets a private `emptyDir` at
+`/var/lib/aidash/archive-spool`, separate from the `64Mi` `/tmp`.
+
+`server.archiveSpool.sizeLimit` and `worker.archiveSpool.sizeLimit` (default
+`2Gi`, a whole number of `Mi`, `Gi` or `Ti`) size the volume and, through
+`AIDASH_ARCHIVE_SPOOL_BYTES`, the bytes one process may spool at once. An
+archive larger than the limit is refused, so set it above the largest
+checkpoint a Task may save. A larger value also lets archives spool side by
+side. Raise `resources.*.ephemeral-storage` with it: rendering fails unless the
+limit covers this spool, the worker spool below, `/tmp`, and some room for the
+logs and the writable layer. A process that cannot create a file there fails to
+start.
+
 ## Worker spool
 
 Each worker Pod gets a private, disk-backed `emptyDir` at
@@ -129,9 +147,9 @@ overlap another mount. Use `worker.spool.enabled: false` only with images that
 can run without the spool. This omits the volume, mount and both variables.
 
 Both `worker.resources.requests.ephemeral-storage` and
-`worker.resources.limits.ephemeral-storage` default to `3Gi` per Pod. That
-leaves `960Mi` for logs and the container writable layer after the spool and
-`/tmp` fill. When resizing, keep the limit above the sum of both volumes and
+`worker.resources.limits.ephemeral-storage` default to `5Gi` per Pod. That
+leaves `960Mi` for logs and the container writable layer after both spools and
+`/tmp` fill. When resizing, keep the limit above the sum of the three volumes and
 request enough storage for the expected peak. Before rollout, check Node
 capacity for all replicas and any rolling update surge. Treat these defaults
 as starting values and tune them from observed spool, log, RSS and cgroup usage.
@@ -717,3 +735,9 @@ of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.
+
+Jobs of one profile run one at a time on its `ReadWriteOncePod` claim, whatever
+`snapshotStrategy` says. ACP sessions live on the profile and nothing stores them
+across Pods yet, so no job runs on a copy (ADR 0252). `snapshotStrategy`,
+`snapshotHarnesses` and `snapshotWaitSeconds` are checked and reported, and take
+effect only once sessions have their own storage.

@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
+	OutsideTx,
+	outside_tx::Within,
 	ports::{
 		EmbeddingProvider, VectorIndex,
 		generation::dispatch::{
-			DispatchPreparation, DispatchVisibility, GenerationDispatchRepository,
-			GenerationDispatchSettlement,
+			DispatchVisibility, GenerationDispatchRepository, GenerationDispatchSettlement,
 		},
 		semantic::{
 			remote_journal::{JournalRepository, JournalScope},
@@ -44,8 +45,8 @@ impl GenerationDispatchRepository for NoEffects {
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
-		panic!("unexpected begin_preparation effect in disclosure scenario")
+	async fn prepare(&self, _: &Input, _: &str, _: &str) -> Result<()> {
+		panic!("unexpected prepare effect in disclosure scenario")
 	}
 	async fn record(&self, _: Uuid) -> Result<Option<DispatchRecord>> {
 		panic!("unexpected record effect in disclosure scenario")
@@ -72,10 +73,19 @@ impl GenerationDispatchSettlement for NoEffects {
 		panic!("unexpected peer effect in disclosure scenario")
 	}
 }
+async fn run_search(repo: &Repository, node: &str, op: Operation) -> Result<Receipt> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| search(outside, repo, node, op).await,
+	))
+	.await
+}
+
 #[async_trait]
 impl EmbeddingProvider for NoEffects {
 	async fn embed(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: &aidash_domain::semantic::EmbeddingConfig,
 		_: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<aidash_domain::semantic::Embedding> {
@@ -173,12 +183,7 @@ fn operation() -> Operation {
 			inputs_digest: digest(&json!(inputs)),
 		},
 		inputs,
-		query: format!(
-			"{}\n{}\n{}",
-			task().title,
-			task().description,
-			message().content
-		),
+		query: "input text\ntitle\nintent".into(),
 		max_tokens: 8192,
 		metadata: json!({}),
 	}
@@ -338,6 +343,8 @@ struct Journal {
 	native: Option<NativeFixture>,
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
+	/// A receipt another search stores just before this one expires the cache.
+	superseded_by: Mutex<Option<Receipt>>,
 }
 impl Journal {
 	fn new(trace: Trace) -> Self {
@@ -346,6 +353,7 @@ impl Journal {
 		Self {
 			native: None,
 			trace,
+			superseded_by: Mutex::default(),
 			record: Arc::new(Mutex::new(JournalRecord {
 				id: op.id,
 				home_node: op.home_node,
@@ -373,28 +381,69 @@ struct JournalLease {
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
 }
-#[async_trait]
 impl JournalRepository for Journal {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
-		self.trace.lock().unwrap().push("journal");
-		Ok(Box::new(JournalLease {
-			native: self.native.clone(),
-			pending: None,
-			working: self.record.lock().unwrap().clone(),
-			trace: self.trace.clone(),
-			record: self.record.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.trace.lock().unwrap().push("journal");
+			let mut lease = JournalLease {
+				native: self.native.clone(),
+				pending: None,
+				working: self.record.lock().unwrap().clone(),
+				trace: self.trace.clone(),
+				record: self.record.clone(),
+			};
+			let result = work(&mut lease, std::marker::PhantomData).await;
+			if result.is_ok() {
+				if let Some(context) = lease.pending {
+					let native = lease.native.as_ref().unwrap();
+					if native.fault == "commit" {
+						return Err(Error::Internal("injected commit failure".into()));
+					}
+					native.recorded.lock().unwrap().push(context);
+				}
+				*lease.record.lock().unwrap() = lease.working;
+			}
+			result
+		})
 	}
 	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
 	}
-	async fn expire_cached(&self, id: Uuid) -> Result<()> {
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()> {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
-		record.state = "WAITING".into();
-		record.receipt = None;
+		if let Some(newer) = self.superseded_by.lock().unwrap().take() {
+			// Another search refreshed the cache between the claim and this write.
+			record.fence += 1;
+			record.receipt = Some(json!(newer));
+		}
+		if record.fence == fence {
+			record.state = "WAITING".into();
+			record.receipt = None;
+		}
 		Ok(())
+	}
+	async fn save(
+		&self,
+		outside: &mut OutsideTx,
+		attempt: &Attempt,
+		receipt: &Receipt,
+		corpus_digest: &str,
+	) -> Result<()> {
+		crate::semantic::remote_journal::complete(self, outside, attempt, receipt, corpus_digest)
+			.await
 	}
 }
 #[async_trait]
@@ -512,17 +561,6 @@ impl JournalScope for JournalLease {
 	async fn event(&mut self, _: Uuid, _: &str, _: Value) -> Result<()> {
 		panic!("unexpected event effect in disclosure scenario")
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		if let Some(context) = self.pending {
-			let native = self.native.as_ref().unwrap();
-			if native.fault == "commit" {
-				return Err(Error::Internal("injected commit failure".into()));
-			}
-			native.recorded.lock().unwrap().push(context);
-		}
-		*self.record.lock().unwrap() = self.working;
-		Ok(())
-	}
 }
 #[derive(Default)]
 struct Authority {
@@ -561,14 +599,15 @@ impl Repository {
 		r.receipt = Some(json!(cached_receipt(candidate)));
 	}
 }
-struct Scope {
+struct Scope<'a> {
+	_outside: &'a mut crate::OutsideTx,
 	native: Option<NativeFixture>,
 	trace: Trace,
 	authority: Arc<Mutex<Authority>>,
 	denied: Option<&'static str>,
 	tenant_embedding: bool,
 }
-impl Drop for Scope {
+impl Drop for Scope<'_> {
 	fn drop(&mut self) {
 		self.authority.lock().unwrap().active -= 1;
 		self.trace.lock().unwrap().push("drop_lease");
@@ -576,7 +615,10 @@ impl Drop for Scope {
 }
 #[async_trait]
 impl SemanticSearchRepository for Repository {
-	type Scope = Scope;
+	type Scope<'a>
+		= Scope<'a>
+	where
+		Self: 'a;
 	fn home_node_id(&self) -> &str {
 		"aidash://home"
 	}
@@ -599,7 +641,12 @@ impl SemanticSearchRepository for Repository {
 	fn vector(&self) -> &dyn VectorIndex {
 		&self.effects
 	}
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Scope, Description)> {
+	async fn description<'a>(
+		&'a self,
+		outside: &'a mut crate::OutsideTx,
+		node: &str,
+		grant: Uuid,
+	) -> Result<(Scope<'a>, Description)> {
 		assert_eq!(node, "aidash://receiver");
 		assert_eq!(grant, operation().grant_id);
 		let mut authority = self.authority.lock().unwrap();
@@ -619,6 +666,7 @@ impl SemanticSearchRepository for Repository {
 		}
 		Ok((
 			Scope {
+				_outside: outside,
 				native: self.native.clone(),
 				trace: self.trace.clone(),
 				authority: self.authority.clone(),
@@ -627,6 +675,38 @@ impl SemanticSearchRepository for Repository {
 			},
 			description,
 		))
+	}
+	async fn native_context(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: Uuid,
+		_: &Binding,
+		_: &Operation,
+		cycle: i32,
+		budget: usize,
+	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
+		assert_eq!(
+			self.authority.lock().unwrap().active,
+			0,
+			"native_context must run outside any open scope"
+		);
+		self.native
+			.as_ref()
+			.unwrap()
+			.cycles
+			.lock()
+			.unwrap()
+			.push(cycle);
+		if self.native.as_ref().unwrap().fault == "pending" {
+			return Err(Error::RemoteSemantic(Failure::Pending));
+		}
+		let context = self.native.as_ref().unwrap().context.clone();
+		assert!(
+			serde_json::to_vec(&context)?.len() <= budget,
+			"fixture context respects retrieval's wire allowance"
+		);
+		Ok(Some(context))
 	}
 	async fn verify_operation(&self, node: &str, op: &Operation) -> Result<bool> {
 		assert_eq!(node, "aidash://receiver");
@@ -643,7 +723,7 @@ impl SemanticSearchRepository for Repository {
 	}
 }
 #[async_trait]
-impl SemanticSearchScope for Scope {
+impl SemanticSearchScope for Scope<'_> {
 	async fn admission_binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		assert_eq!(grant, operation().grant_id);
 		self.trace.lock().unwrap().push("binding");
@@ -733,33 +813,16 @@ impl SemanticSearchScope for Scope {
 		});
 		result
 	}
+	async fn finish_phase<T: Send>(self, result: Result<T>) -> Result<T> {
+		self.trace.lock().unwrap().push(if result.is_ok() {
+			"finish_ok"
+		} else {
+			"finish_denied"
+		});
+		result
+	}
 	async fn native_stamp(&mut self, _: &Binding) -> Result<Option<String>> {
 		Ok(self.native.as_ref().map(|_| "native".into()))
-	}
-	async fn native_context(
-		&mut self,
-		_: &str,
-		_: &Binding,
-		_: &Operation,
-		cycle: i32,
-		budget: usize,
-	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		self.native
-			.as_ref()
-			.unwrap()
-			.cycles
-			.lock()
-			.unwrap()
-			.push(cycle);
-		if self.native.as_ref().unwrap().fault == "pending" {
-			return Err(Error::RemoteSemantic(Failure::Pending));
-		}
-		let context = self.native.as_ref().unwrap().context.clone();
-		assert!(
-			serde_json::to_vec(&context)?.len() <= budget,
-			"fixture context respects retrieval's wire allowance"
-		);
-		Ok(Some(context))
 	}
 }
 
@@ -871,7 +934,7 @@ async fn native_dependencies_follow_final_budget_fitting_and_failed_receipts_rec
 		record.digest = op.digest().unwrap();
 		record.binding = json!({"operation":op,"semantic":native.binding});
 	}
-	let result = search(&repo, "aidash://receiver", op).await;
+	let result = run_search(&repo, "aidash://receiver", op).await;
 	let recorded = native.recorded.lock().unwrap();
 	if fail {
 		assert!(matches!(
@@ -916,7 +979,7 @@ async fn native_finalization_failures_rollback_dependencies_and_receipt(
 		record.digest = op.digest().unwrap();
 		record.binding = json!({"operation":op,"semantic":native.binding});
 	}
-	let result = search(&repo, "aidash://receiver", op).await;
+	let result = run_search(&repo, "aidash://receiver", op).await;
 	assert!(
 		matches!(result, Err(Error::RemoteSemantic(Failure::Unavailable))),
 		"{result:?}"
@@ -955,7 +1018,7 @@ async fn native_memory_runs_in_the_claimed_journal_cycle() {
 		record.cycle = 2;
 	}
 	// Act
-	let _ = search(&repo, "aidash://receiver", op).await;
+	let _ = run_search(&repo, "aidash://receiver", op).await;
 	// Assert
 	assert_eq!(*native.cycles.lock().unwrap(), vec![2]);
 }
@@ -983,7 +1046,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 		record.error = previous.map(str::to_owned);
 	}
 	// Act
-	let result = search(&repo, "aidash://receiver", op).await;
+	let result = run_search(&repo, "aidash://receiver", op).await;
 	// Assert
 	assert!(
 		matches!(result, Err(Error::RemoteSemantic(Failure::Pending))),
@@ -1007,6 +1070,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 #[case("revision")]
 #[case("input")]
 #[case("query")]
+#[case("retired_query_order")]
 #[case("input_digest")]
 #[case("receiver")]
 #[tokio::test]
@@ -1018,10 +1082,12 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	let mut op = operation();
 	if denied == "query" {
 		op.query = "forged query".into();
+	} else if denied == "retired_query_order" {
+		op.query = "title\nintent\ninput text".into();
 	} else if denied == "input_digest" {
 		op.boundary.inputs_digest = "forged inputs".into();
 	}
-	let result = search(&repo, "aidash://receiver", op).await;
+	let result = run_search(&repo, "aidash://receiver", op).await;
 	if matches!(denied, "disabled" | "input") {
 		assert!(matches!(result, Err(Error::RemoteSemantic(_))));
 	} else {
@@ -1043,7 +1109,7 @@ async fn an_index_reconfigured_to_a_tenant_embedding_keeps_the_same_authority_pa
 	// embedding follows exactly the authority and journal steps of any other.
 	let mut repo = Repository::new();
 	repo.tenant_embedding = true;
-	let receipt = search(&repo, "aidash://receiver", operation())
+	let receipt = run_search(&repo, "aidash://receiver", operation())
 		.await
 		.unwrap();
 	assert_eq!(receipt.operation_id, operation().id);
@@ -1067,7 +1133,7 @@ async fn invalid_operation_or_wrong_home_is_rejected_before_any_source_lease(
 	} else {
 		op.home_node = "aidash://other".into();
 	}
-	assert!(search(&repo, "aidash://receiver", op).await.is_err());
+	assert!(run_search(&repo, "aidash://receiver", op).await.is_err());
 	assert!(repo.trace.lock().unwrap().is_empty());
 	assert_eq!(repo.authority.lock().unwrap().opened, 0);
 }
@@ -1075,7 +1141,7 @@ async fn invalid_operation_or_wrong_home_is_rejected_before_any_source_lease(
 #[tokio::test]
 async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reacquire_authority() {
 	let repo = Repository::new();
-	let receipt = search(&repo, "aidash://receiver", operation())
+	let receipt = run_search(&repo, "aidash://receiver", operation())
 		.await
 		.unwrap();
 	assert_eq!(receipt.operation_id, operation().id);
@@ -1113,7 +1179,7 @@ async fn empty_candidates_complete_one_attempt_without_provider_effects_and_reac
 async fn cached_receipt_replays_only_when_current_candidate_identity_still_matches() {
 	let repo = Repository::new();
 	repo.cached(&digest(&json!([])));
-	let receipt = search(&repo, "aidash://receiver", operation())
+	let receipt = run_search(&repo, "aidash://receiver", operation())
 		.await
 		.unwrap();
 	assert_eq!(receipt.retrieved_at, Utc.timestamp_opt(0, 0).unwrap());
@@ -1128,7 +1194,7 @@ async fn cached_receipt_replays_only_when_current_candidate_identity_still_match
 async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_attempt() {
 	let repo = Repository::new();
 	repo.cached("different candidates");
-	let receipt = search(&repo, "aidash://receiver", operation())
+	let receipt = run_search(&repo, "aidash://receiver", operation())
 		.await
 		.unwrap();
 	assert_eq!(receipt.candidate_digest, digest(&json!([])));
@@ -1137,6 +1203,23 @@ async fn changed_candidate_set_expires_cached_receipt_before_claiming_a_new_atte
 	let claim = trace.iter().position(|v| *v == "claim").unwrap();
 	assert!(expiry < claim);
 	assert!(trace.contains(&"complete"));
+}
+#[rstest]
+#[tokio::test]
+async fn expiring_a_stale_receipt_keeps_the_one_another_search_stored_since() {
+	let repo = Repository::new();
+	repo.cached("different candidates");
+	*repo.journal.superseded_by.lock().unwrap() = Some(cached_receipt(&digest(&json!([]))));
+	let receipt = run_search(&repo, "aidash://receiver", operation())
+		.await
+		.unwrap();
+	assert_eq!(receipt.candidate_digest, digest(&json!([])));
+	let trace = repo.trace.lock().unwrap();
+	assert!(trace.contains(&"expire_cache"));
+	assert!(
+		!trace.contains(&"claim"),
+		"the newer receipt answers without a second paid search"
+	);
 }
 #[rstest]
 #[case(true)]
@@ -1151,7 +1234,7 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 		repo.cached(&digest(&json!([])));
 	}
 	assert!(matches!(
-		search(&repo, "aidash://receiver", operation()).await,
+		run_search(&repo, "aidash://receiver", operation()).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
@@ -1166,7 +1249,7 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 async fn cancelling_receiver_verification_drops_the_original_credential_scope() {
 	let mut repo = Repository::new();
 	repo.blocked = true;
-	let mut pending = Box::pin(search(&repo, "aidash://receiver", operation()));
+	let mut pending = Box::pin(run_search(&repo, "aidash://receiver", operation()));
 	assert!(futures_util::poll!(&mut pending).is_pending());
 	assert_eq!(repo.authority.lock().unwrap().active, 1);
 	drop(pending);

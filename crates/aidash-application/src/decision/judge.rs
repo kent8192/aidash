@@ -21,6 +21,9 @@ pub struct Judgement<'a> {
 	pub instructions: &'a str,
 	pub pending: &'a ToolCall,
 	pub tool: &'a ApprovalTool,
+	/// Expected Visibility Epoch propagated from the parent task into the
+	/// Decision Judge and each of its batches (ADR 0153, ADR 0234).
+	pub expected_visibility_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
 }
 
 /// What a Decision Boundary commits to for an approval: the record judged and
@@ -135,7 +138,39 @@ impl DecisionGate<'_> {
 	/// decision could not be recorded or the Decider was misconfigured; a
 	/// Decider that is merely unavailable yields evidence that blocks the call
 	/// as `Unavailable`, and a spent call allowance yields no decision at all.
-	pub async fn judge_approval(&self, judged: &Judgement<'_>) -> Result<Ruling> {
+	pub async fn judge_approval(
+		&self,
+		outside: &mut crate::OutsideTx,
+		judged: &Judgement<'_>,
+	) -> Result<Ruling> {
+		let expected = judged
+			.expected_visibility_epoch
+			.or_else(crate::task_group::visibility::current_expected_epoch);
+		let (result, outer_stale) = match expected {
+			Some(epoch) => {
+				crate::task_group::visibility::scope_expected_epoch(
+					epoch,
+					self.judge_approval_inner(outside, judged, expected),
+				)
+				.await
+			}
+			None => (
+				self.judge_approval_inner(outside, judged, None).await,
+				false,
+			),
+		};
+		if outer_stale {
+			return Err(Error::VisibilityChanged);
+		}
+		result
+	}
+
+	async fn judge_approval_inner(
+		&self,
+		outside: &mut crate::OutsideTx,
+		judged: &Judgement<'_>,
+		expected_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
+	) -> Result<Ruling> {
 		judged.boundary.validate()?;
 		let config = judged.decider.pin.check(judged.definition)?;
 		if config != judged.decider.config || config.hook != Hook::Approval {
@@ -167,16 +202,30 @@ impl DecisionGate<'_> {
 			let index = u32::try_from(index)
 				.map_err(|_| Error::Invalid("too many Decider Routes".into()))?;
 			match self
-				.judge_route(&input, judged, &config, index, route)
+				.judge_route(
+					outside,
+					&input,
+					judged,
+					&config,
+					index,
+					route,
+					expected_epoch,
+				)
 				.await
 			{
 				Ok(answered) => {
 					return self
-						.conclude(judged, &config, failed_routes, Ok(answered))
+						.conclude(outside, judged, &config, failed_routes, Ok(answered))
 						.await
 						.map(|evidence| Ruling::Decided(Box::new(evidence)));
 				}
 				Err(unanswered) => {
+					// Never convert a stale Visibility Epoch into durable
+					// Blocked(Unavailable) evidence; refuse adoption so the
+					// caller resumes from fresh state (ADR 0153, ADR 0234).
+					if matches!(unanswered.error, Error::VisibilityChanged) {
+						return Err(Error::VisibilityChanged);
+					}
 					tracing::warn!(
 						route = index,
 						model = route.model.as_str(),
@@ -209,13 +258,14 @@ impl DecisionGate<'_> {
 		) {
 			return Ok(Ruling::AllowanceSpent);
 		}
-		self.conclude(judged, &config, failed_routes, Err(unanswered))
+		self.conclude(outside, judged, &config, failed_routes, Err(unanswered))
 			.await
 			.map(|evidence| Ruling::Decided(Box::new(evidence)))
 	}
 
 	async fn conclude(
 		&self,
+		outside: &mut crate::OutsideTx,
 		judged: &Judgement<'_>,
 		config: &DeciderConfig,
 		failed_routes: Vec<u32>,
@@ -272,18 +322,28 @@ impl DecisionGate<'_> {
 			attempts,
 		};
 		evidence.validate()?;
-		self.journal.commit_approval(&evidence).await?;
+		self.journal.commit_approval(outside, &evidence).await?;
 		Ok(evidence)
 	}
 
 	/// One Route's answers, or why it gave none.
+	///
+	/// `DecisionPorts<'a>` borrows non-`'static` references, so batches run
+	/// sequentially inside isolated `refusal_note` and expected Visibility
+	/// Epoch scopes rather than crossing a `'static` `JoinSet` spawn. Notes
+	/// merge in call order, stale adoption is refused even when a batch
+	/// swallowed the error locally, and failures keep priority
+	/// (spent allowance > non-external > placement contention > external > outage).
+	#[allow(clippy::too_many_arguments)]
 	async fn judge_route(
 		&self,
+		outside: &mut crate::OutsideTx,
 		input: &Evaluation<'_>,
 		judged: &Judgement<'_>,
 		config: &DeciderConfig,
 		index: u32,
 		route: &DeciderRoute,
+		expected_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
 	) -> std::result::Result<Answered, Unanswered> {
 		let questions = approval_questions();
 		let route_restrictions = input.decider.restrictions.with_route(route);
@@ -297,7 +357,7 @@ impl DecisionGate<'_> {
 		)?;
 		let state_digest = digest(&built.state);
 		let id = dispatch::decision_id(input, &state_digest, 0, index);
-		let recovered = self.journal.recover(id, input.boundary).await?;
+		let recovered = self.journal.recover(outside, id, input.boundary).await?;
 		dispatch::validate_recovered_identity(
 			input,
 			id,
@@ -356,9 +416,12 @@ impl DecisionGate<'_> {
 			.map(|request| dispatch::record(input, id, &state_digest, request, index))
 			.collect::<Result<Vec<_>>>()?;
 		dispatch::validate_recovered_plan(&records, &requests, &recovered)?;
-		let batches = futures_util::future::join_all(requests.iter().zip(&records).map(
-			|(request, record)| {
-				self.dispatch_batch(
+		let mut batches = Vec::with_capacity(requests.len());
+		for (request, record) in requests.iter().zip(&records) {
+			let output = self
+				.dispatch_batch(
+					outside,
+					expected_epoch,
 					request,
 					record,
 					&recovered,
@@ -366,10 +429,30 @@ impl DecisionGate<'_> {
 					config,
 					&route_restrictions,
 				)
-			},
-		))
-		.await;
-		let mut failure = None;
+				.await;
+			let stale = output.visibility_stale;
+			batches.push(output);
+			if stale {
+				break;
+			}
+		}
+		crate::task_group::merge_refusal_notes(
+			batches.iter().map(|output| output.refusal_note.clone()),
+		);
+		let batches = crate::task_group::adopt_fresh_ordered(batches).map_err(|_| Unanswered {
+			state_digest: Some(state_digest.clone()),
+			attempts: attempts.clone(),
+			answers: answers.clone(),
+			stop: true,
+			error: Error::VisibilityChanged,
+		})?;
+		// No other failure may hide a spent allowance: the caller then leaves the
+		// call to a person and records no decision.
+		let mut allowance_failure: Option<Error> = None;
+		let mut non_external_failure: Option<Error> = None;
+		let mut placement_failure: Option<Error> = None;
+		let mut external_failure: Option<Error> = None;
+		let mut outage_failure: Option<Error> = None;
 		// Only when every failed batch was a fresh dispatch this Route could
 		// not answer may the next Route be asked.
 		let mut unavailable = true;
@@ -389,12 +472,31 @@ impl DecisionGate<'_> {
 			}
 			if let Some((_, error)) = batch.failure {
 				unavailable &= batch.next_route;
-				if failure.is_none() || !matches!(error, Error::DeciderOutage) {
-					failure = Some(error);
+				if matches!(error, Error::Context(Failure::DeciderCallsExhausted)) {
+					allowance_failure = Some(error);
+				} else if matches!(error, Error::DeciderOutage) {
+					if outage_failure.is_none() {
+						outage_failure = Some(error);
+					}
+				} else if error.is_placement_contention() {
+					if placement_failure.is_none() {
+						placement_failure = Some(error);
+					}
+				} else if error.is_external() {
+					if external_failure.is_none() {
+						external_failure = Some(error);
+					}
+				} else if non_external_failure.is_none() {
+					non_external_failure = Some(error);
 				}
 			}
 		}
-		if let Some(error) = failure {
+		if let Some(error) = allowance_failure
+			.or(non_external_failure)
+			.or(placement_failure)
+			.or(external_failure)
+			.or(outage_failure)
+		{
 			return Err(unanswered(&attempts, &answers, !unavailable, error));
 		}
 		if validate_answers(&questions, &answers).is_err() {

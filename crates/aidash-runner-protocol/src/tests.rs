@@ -162,7 +162,7 @@ fn golden_bytes_and_proofs() {
 		assert_eq!(request_wire(&case["request"]), case["wire"]);
 	}
 	// Digests and HMAC proofs over these bytes are checked where they are
-	// computed, in aidash-application (ADR 0236 limits this crate's dependencies).
+	// computed, in aidash-runner-proof (ADR 0236 limits this crate's dependencies).
 	for case in vectors["proofs"].as_array().unwrap() {
 		assert_eq!(receipt_wire(&case["result"]), case["wire"]);
 	}
@@ -206,6 +206,31 @@ fn helper_versions_and_capabilities() {
 	for invalid in ["2", "2.0", "02.0.0", "2.0.0.1", "2.0.x"] {
 		assert!(serde_json::from_value::<SemVer>(json!(invalid)).is_err());
 	}
+}
+
+#[test]
+fn job_profile_modes_round_trip_and_older_runners_omit_them() {
+	let mut request = json!({
+		"operation_id": uuid::Uuid::nil(),
+		"profile_id": "b".repeat(64),
+		"job": {"harness": "codex", "timeout_seconds": 5, "request": {"operation": "authenticate"}},
+	});
+	assert_eq!(round_trip::<JobRequest>(&request), request);
+	request["profile_mode"] = json!("ephemeral_snapshot");
+	request["credential_generation"] = json!(4);
+	assert_eq!(round_trip::<JobRequest>(&request), request);
+
+	let mut health =
+		json!({"protocol": "aidash-external-agent-jobs/1", "verified": true, "sign_in": true});
+	assert_eq!(round_trip::<JobHealth>(&health), health);
+	health["capabilities"] = json!({
+		"profile_modes": ["master_serialized"],
+		"snapshot_strategy": "snapshotter_pod",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": false,
+	});
+	assert_eq!(round_trip::<JobHealth>(&health), health);
 }
 
 #[test]

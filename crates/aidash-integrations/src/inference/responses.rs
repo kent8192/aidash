@@ -45,6 +45,7 @@ impl ResponsesProvider {
 	fn call_context(
 		&self,
 		max_output_tokens: Option<u32>,
+		cache_breakpoints: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -53,7 +54,7 @@ impl ResponsesProvider {
 			model: self.config.model_id.clone(),
 			operations: vec![Operation::Chat],
 			max_output_tokens,
-			cache_breakpoints: false,
+			cache_breakpoints,
 			call: None,
 			hosts: vec![],
 		});
@@ -272,8 +273,7 @@ pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 /// sends conversation state or a previous response ID. A Run's opaque
 /// `session_id` keeps it on one provider, as on chat. Streaming
 /// is added by the caller only when the model streams.
-#[cfg(test)]
-fn openrouter_request_body(
+pub(super) fn openrouter_request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
@@ -303,6 +303,9 @@ fn openrouter_request_body(
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
 	}
+	if config.explicit_cache_only() {
+		body["prompt_cache_options"] = json!({"mode": "explicit"});
+	}
 	Ok(body)
 }
 
@@ -310,14 +313,17 @@ fn openrouter_request_body(
 impl ModelProvider for ResponsesProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
-		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+		aidash_application::model_calls::PlanRetry::unmetered(outside, self, request, progress)
+			.await
 	}
 
 	async fn infer_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		mut request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		retry: &mut aidash_application::model_calls::PlanRetry,
@@ -330,37 +336,43 @@ impl ModelProvider for ResponsesProvider {
 			return Err(Error::InferenceStalled);
 		}
 		let stall = self.config.stream_stall_timeout()?;
-		tokio::time::timeout(deadline, async {
-			request.validate()?;
+		outside
+			.deadline(deadline)
+			.run(async {
+				request.validate()?;
 
-			if request.cache_breakpoints {
-				return Err(Error::Invalid(format!(
-					"model {} does not accept cache breakpoints",
-					self.config.model_id
-				)));
-			}
-			if self.is_plan() {
-				aidash_application::provider_tools::admit_request(
-					&self.config,
-					&self.context,
-					&request.provider_tools,
-				)?;
-				self.infer_plan(&mut request, progress, until, stall, retry)
-					.await
-			} else {
-				self.infer_openrouter(&request, progress, deadline, stall)
-					.await
-			}
-		})
-		.await
-		.map_err(|_| {
-			Error::upstream(
-				Service::ModelProvider,
-				"call model provider",
-				"model inference timed out",
-			)
-		})?
-		.map_err(|error| super::name_input_too_large(error, &self.config))
+				// A plan never takes breakpoints, and an OpenRouter route only
+				// when its definition declares them (ADR 0019, ADR 0251).
+				if request.cache_breakpoints
+					&& (self.is_plan() || !self.config.accepts_cache_breakpoints())
+				{
+					return Err(Error::Invalid(format!(
+						"model {} does not accept cache breakpoints",
+						self.config.model_id
+					)));
+				}
+				if self.is_plan() {
+					aidash_application::provider_tools::admit_request(
+						&self.config,
+						&self.context,
+						&request.provider_tools,
+					)?;
+					self.infer_plan(outside, &mut request, progress, until, stall, retry)
+						.await
+				} else {
+					self.infer_openrouter(outside, &request, progress, deadline, stall)
+						.await
+				}
+			})
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"model inference timed out",
+				)
+			})?
+			.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 
@@ -368,6 +380,7 @@ impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
 	async fn infer_plan(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		until: std::time::Instant,
@@ -424,7 +437,11 @@ impl ResponsesProvider {
 			.as_ref()
 			.map(|(_, s)| s.clone())
 			.unwrap_or_else(|| session.clone());
-		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
+		let context = self.call_context(
+			request.max_output_tokens,
+			false,
+			request.provider_tools.clone(),
+		);
 		let source = self.source();
 		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
@@ -449,6 +466,7 @@ impl ResponsesProvider {
 							reasoning_effort: self.config.reasoning_effort,
 							provider_preferences: None,
 							session_id: effective_session.as_deref(),
+							explicit_cache_only: false,
 							streaming: true,
 						},
 					)?,
@@ -487,7 +505,7 @@ impl ResponsesProvider {
 		};
 		let access = self
 			.access
-			.resolve(&context, &self.config.endpoint, &source)
+			.resolve(outside, &context, &self.config.endpoint, &source)
 			.await?;
 		#[cfg(feature = "test-support")]
 		let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
@@ -515,61 +533,80 @@ impl ResponsesProvider {
 		}
 		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
 		let started = std::time::Instant::now();
-		let response =
-			super::streaming_body::send_with_timeouts(call, upload_progress, true, stall, stall)
+		let outcome = outside
+			.exclusive(async || {
+				let response = super::streaming_body::send_with_timeouts(
+					call,
+					upload_progress,
+					true,
+					stall,
+					stall,
+				)
 				.await?;
-		metrics::histogram!("aidash_model_response_headers_seconds")
-			.record(started.elapsed().as_secs_f64());
-		if response.status().is_success() {
-			let result = read_stream(response, progress, stall, false).await;
-			// A rejected bearer reported after the stream opened still
-			// needs its refresh or reconnection. Progress was shown, so
-			// this call is not replayed; a refreshed token serves the
-			// next attempt.
-			let disposition = match result {
-				Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
-				Err(Error::Plan(Failure::NeedsReconnection)) => {
-					Some(Disposition::RefreshThenReconnect)
+				metrics::histogram!("aidash_model_response_headers_seconds")
+					.record(started.elapsed().as_secs_f64());
+				if response.status().is_success() {
+					return Ok(Ok(read_stream(response, progress, stall, false).await));
 				}
-				_ => None,
-			};
-			if let Some(disposition) = disposition
-				&& self.access.plan_rejected(&context, disposition).await?
-			{
-				return Err(plan_unavailable());
-			}
-			return result;
-		}
-		let status = response.status().as_u16();
-		let body = crate::response::json::<Value>(response, 16_384).await.ok();
-		if let Some(error) =
-			super::exposure_rejection_flag(status, body.as_ref(), in_history_exposure)
-		{
-			return Err(error);
-		}
-		let rejection = plan_rejection(status, body.as_ref());
-		match rejection.disposition {
-			Some(Disposition::RefreshThenReconnect) if retry.deadline().is_none() => {
-				if self
-					.access
-					.plan_rejected(&context, Disposition::RefreshThenReconnect)
-					.await?
+				let status = response.status().as_u16();
+				let body = crate::response::json::<Value>(response, 16_384).await.ok();
+				Ok::<_, Error>(Err((status, body)))
+			})
+			.await?;
+		match outcome {
+			Ok(result) => {
+				// A rejected bearer reported after the stream opened still
+				// needs its refresh or reconnection. Progress was shown, so
+				// this call is not replayed; a refreshed token serves the
+				// next attempt.
+				let disposition = match result {
+					Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
+					Err(Error::Plan(Failure::NeedsReconnection)) => {
+						Some(Disposition::RefreshThenReconnect)
+					}
+					_ => None,
+				};
+				if let Some(disposition) = disposition
+					&& self
+						.access
+						.plan_rejected(outside, &context, disposition)
+						.await?
 				{
-					return Err(retry.refreshed(std::mem::take(request), until));
+					return Err(plan_unavailable());
 				}
+				return result;
 			}
-			// OpenAI asks for a new sign-in only after a terminal refresh
-			// error or a confirmed revocation; a freshly refreshed token's
-			// rejection is neither, so it is retried as unavailability.
-			Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
-			Some(Disposition::MarkIneligible) => {
-				self.access
-					.plan_rejected(&context, Disposition::MarkIneligible)
-					.await?;
+			Err((status, body)) => {
+				if let Some(error) =
+					super::exposure_rejection_flag(status, body.as_ref(), in_history_exposure)
+				{
+					return Err(error);
+				}
+				let rejection = plan_rejection(status, body.as_ref());
+				match rejection.disposition {
+					Some(Disposition::RefreshThenReconnect) if retry.deadline().is_none() => {
+						if self
+							.access
+							.plan_rejected(outside, &context, Disposition::RefreshThenReconnect)
+							.await?
+						{
+							return Err(retry.refreshed(std::mem::take(request), until));
+						}
+					}
+					// OpenAI asks for a new sign-in only after a terminal refresh
+					// error or a confirmed revocation; a freshly refreshed token's
+					// rejection is neither, so it is retried as unavailability.
+					Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
+					Some(Disposition::MarkIneligible) => {
+						self.access
+							.plan_rejected(outside, &context, Disposition::MarkIneligible)
+							.await?;
+					}
+					_ => {}
+				}
+				Err(rejection.error)
 			}
-			_ => {}
 		}
-		Err(rejection.error)
 	}
 
 	/// OpenRouter's Responses API, authenticated by the Tenant's Provider
@@ -577,6 +614,7 @@ impl ResponsesProvider {
 	/// preferences, salt and rejection mapping, and reports usage and cost.
 	async fn infer_openrouter(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: &ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		deadline: std::time::Duration,
@@ -585,17 +623,9 @@ impl ResponsesProvider {
 		for part in &request.content_parts {
 			let modality = match part {
 				ContentPart::Handle(handle) if handle.is_image() => Some("image"),
-				ContentPart::Handle(handle) if handle.is_audio() => {
-					return Err(Error::Invalid(
-						"The OpenRouter Responses adapter does not accept audio input".into(),
-					));
-				}
+				ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
-				ContentPart::Audio { .. } => {
-					return Err(Error::Invalid(
-						"The OpenRouter Responses adapter does not accept audio input".into(),
-					));
-				}
+				ContentPart::Audio { .. } => Some("audio"),
 				_ => None,
 			};
 			if let Some(modality) = modality
@@ -608,8 +638,13 @@ impl ResponsesProvider {
 			}
 		}
 		let mut context = crate::data_protection::context(
+			outside,
 			self.access.as_ref(),
-			&self.call_context(request.max_output_tokens, request.provider_tools.clone()),
+			&self.call_context(
+				request.max_output_tokens,
+				request.cache_breakpoints,
+				request.provider_tools.clone(),
+			),
 		)
 		.await?;
 		aidash_application::provider_tools::admit_request(
@@ -625,6 +660,7 @@ impl ResponsesProvider {
 				let id = self
 					.access
 					.provider_container(
+						outside,
 						&context,
 						&tool.binding.parameters["environment"]["network_policy"],
 					)
@@ -643,6 +679,7 @@ impl ResponsesProvider {
 		let salt = salt_line(self, request)?;
 		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
 		let media_routes = super::verified_routes(
+			outside,
 			&self.clients,
 			&self.config,
 			self.access.as_ref(),
@@ -677,11 +714,21 @@ impl ResponsesProvider {
 			Option<String>,
 			&[ContentPart],
 		) = match replayed {
-			Some((body, replay_session)) => (
-				aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
-				replay_session,
-				&[],
-			),
+			Some((body, replay_session)) => {
+				// A captured prefix keeps the markers it was sent with, so
+				// this call needs the authority to send them again. It is only
+				// replayed when this model accepts them.
+				context
+					.inference
+					.as_mut()
+					.expect("inference context")
+					.cache_breakpoints |= input::has_breakpoints(&body);
+				(
+					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
+					replay_session,
+					&[],
+				)
+			}
 			None => (
 				aidash_domain::provider::wire::build_responses_wire_body(
 					request,
@@ -694,6 +741,7 @@ impl ResponsesProvider {
 						reasoning_effort: self.config.reasoning_effort,
 						provider_preferences: Some(&preferences),
 						session_id: session.as_deref(),
+						explicit_cache_only: self.config.explicit_cache_only(),
 						streaming,
 					},
 				)?,
@@ -731,7 +779,7 @@ impl ResponsesProvider {
 		};
 		let access = self
 			.access
-			.resolve(&context, &self.config.endpoint, &self.source())
+			.resolve(outside, &context, &self.config.endpoint, &self.source())
 			.await?;
 		let in_history_exposure = request.in_history_exposure;
 		// Drop request-side buffers before awaiting the response stream.
@@ -758,29 +806,33 @@ impl ResponsesProvider {
 		}
 		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
 		let started = std::time::Instant::now();
-		let response = super::streaming_body::send_with_timeouts(
-			call,
-			upload_progress,
-			streaming,
-			stall,
-			stall,
-		)
-		.await?;
-		metrics::histogram!("aidash_model_response_headers_seconds")
-			.record(started.elapsed().as_secs_f64());
-		if !response.status().is_success() {
-			return Err(super::model_rejection_for_exposure(
-				response,
-				&self.config,
-				in_history_exposure,
-			)
-			.await);
-		}
-		let result = if streaming {
-			read_stream(response, progress, stall, true).await
-		} else {
-			parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
-		};
+		let result = outside
+			.exclusive(async || {
+				let response = super::streaming_body::send_with_timeouts(
+					call,
+					upload_progress,
+					streaming,
+					stall,
+					stall,
+				)
+				.await?;
+				metrics::histogram!("aidash_model_response_headers_seconds")
+					.record(started.elapsed().as_secs_f64());
+				if !response.status().is_success() {
+					return Err(super::model_rejection_for_exposure(
+						response,
+						&self.config,
+						in_history_exposure,
+					)
+					.await);
+				}
+				if streaming {
+					read_stream(response, progress, stall, true).await
+				} else {
+					parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
+				}
+			})
+			.await;
 		record_token_metrics(&result, self.config.metric_family());
 		result
 	}

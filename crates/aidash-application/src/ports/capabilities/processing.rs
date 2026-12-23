@@ -12,7 +12,13 @@ pub trait OperationProcessingRepository: OperationReconciliationRepository {
 	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>>;
 	async fn mark_acknowledged(&self, id: Uuid) -> Result<()>;
 	async fn storage_blocked(&self, id: Uuid, detail: Value) -> Result<()>;
-	async fn runner_request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
+	async fn runner_request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value>;
 	/// Allocation receipts are collected only when an isolated Runner is configured.
 	fn pod_usage(&self) -> Option<&dyn PodUsageRepository> {
 		None

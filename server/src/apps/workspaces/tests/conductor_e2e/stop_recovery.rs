@@ -669,7 +669,12 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);
@@ -775,7 +780,12 @@ async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
 	};
 	*cursor = next.recovery.thread_event_cursor.unwrap();
 	let saved = store
-		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.save_run(
+			&TEST_FIXTURE,
+			&next,
+			token,
+			aidash_domain::run_state::RunEventKind::WaitingForTeam,
+		)
 		.await
 		.unwrap();
 	let restarted = worker(&scenario);
