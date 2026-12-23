@@ -112,6 +112,7 @@ impl SkillHeadroom for BorrowedHeadroom<'_> {
 }
 
 fn pinned_query(run: Uuid) -> String {
+	// orm-query-exception: a scoped pool, which takes no ORM query, also runs it
 	Query::select()
 		.column(Alias::new("data"))
 		.from(Alias::new("core_records"))

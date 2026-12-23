@@ -87,6 +87,7 @@ impl PlanInputs {
 		if inputs.is_empty() {
 			return Ok(Self(Vec::new()));
 		}
+		// orm-query-exception: the rows decode into the contract's `Message`
 		let rows: Vec<Message> = crate::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
