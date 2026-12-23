@@ -85,27 +85,27 @@ impl ScratchAuthority {
 		owner: Uuid,
 	) -> crate::Result<String> {
 		let scope = TenancyScope::tenant(tenant)?;
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				self.store
-					.pool
-					.scoped_with(outside, &scope, async |tx| {
-						credentials::Owner {
-							kind,
-							tenant,
-							space: Some(space),
-							run: (kind != credentials::PREPARATION).then_some(owner),
-							id: owner,
-							subject: None,
-							expires: None,
-						}
-						.issue(tx)
-						.await
-					})
-					.await
-			},
-		))
-		.await
+		// A tool asks for its credential while its `Access` holds a connection of
+		// the work pool. The credential commits by itself, before it can be
+		// cached, on the control pool, whose capacity work cannot take (ADR 0152,
+		// ADR 0234).
+		self.store
+			.control_pool
+			.scoped(&scope, async |tx| {
+				credentials::Owner {
+					kind,
+					tenant,
+					space: Some(space),
+					run: (kind != credentials::PREPARATION).then_some(owner),
+					id: owner,
+					subject: None,
+					key_owner: None,
+					expires: None,
+				}
+				.issue(tx)
+				.await
+			})
+			.await
 	}
 	/// The Run's credential this process holds, or a new one (#1822).
 	async fn reuse(

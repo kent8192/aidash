@@ -20,8 +20,8 @@ use aidash_domain::semantic::{
 use async_trait::async_trait;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, Func, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, Func, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -462,27 +462,25 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 		let lease = &mut *self.lease;
 
 		let result: NativeResult<Option<native::Entry>> = async {
-			let value: Option<native::Entry> = {
-				let query_bind_1 = thread;
-				let query_bind_2 = key;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("semantic_entries"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ? AND key = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
-				.await?
-			};
-			Ok(value)
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+				.from(Alias::new("semantic_entries"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ? AND key = ?)".to_owned(),
+					vec![Expr::value(thread).into(), Expr::value(key).into()],
+				));
+			crate::database::lock_order::queries::query_optional_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{thread}\0{key}"
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await
 		}
 		.await;
 		result
@@ -679,27 +677,23 @@ impl SemanticEntriesSession for Entries<'_, '_> {
 		let lease = &mut *self.lease;
 
 		let result: NativeResult<Option<native::Entry>> = async {
-			let value: Option<native::Entry> = {
-				let query_bind_1 = thread;
-				let query_bind_2 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("semantic_entries"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(thread_id = ? AND id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
-				.await?
-			};
-			Ok(value)
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+				.from(Alias::new("semantic_entries"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(thread_id = ? AND id = ?)".to_owned(),
+					vec![Expr::value(thread).into(), Expr::value(id).into()],
+				));
+			crate::database::lock_order::queries::query_optional_as(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::SemanticEntries,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await
 		}
 		.await;
 		result

@@ -1,21 +1,17 @@
 //! Periodic generation recovery is process work, independent of the web server.
 use crate::background::Passes;
-use aidash_application::{
-	Result, generation::provisioning, ports::generation::provisioning::GenerationProvisioning,
-	registry::DefinitionValidation,
-};
-use std::{sync::Arc, time::Duration};
+use aidash_application::Result;
+use std::{future::Future, time::Duration};
 
 /// Recovery remains alive while workers drain; the owning supervisor cancels it.
-pub async fn run(
-	repository: Arc<dyn GenerationProvisioning>,
-	validation: DefinitionValidation,
-) -> Result<()> {
+/// The server composes one pass, which is the one its HTTP entry points use too.
+pub async fn run<F>(mut pass: impl FnMut() -> F) -> Result<()>
+where
+	F: Future<Output = Result<usize>>,
+{
 	let mut passes = Passes::new("generation.reconciliation", Duration::from_millis(500));
 	loop {
-		passes
-			.run(provisioning::reconcile(repository.as_ref(), &validation))
-			.await;
+		passes.run(pass()).await;
 		passes.wait().await;
 	}
 }

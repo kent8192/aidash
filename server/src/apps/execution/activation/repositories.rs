@@ -15,8 +15,7 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -90,6 +89,7 @@ impl ActivationRepository for Repository {
 				let mut claim_scope = scheduling::Scope {
 					capabilities,
 					holds_recoveries,
+					candidate_savepoint: false,
 					tx: tx.as_mut(),
 				};
 				aidash_application::activation::claim_with_scope(
@@ -102,13 +102,26 @@ impl ActivationRepository for Repository {
 				.map_err(Error::from)
 			})
 			.await
-			.map_err(|e| self.noted(e))
+			.map_err(|e| match e {
+				// The database error carries this wait back out of the transaction.
+				Error::SweepBusy(_) => aidash_application::Error::ActivationObligationBusy,
+				e => self.noted(e),
+			})
 	}
 	async fn recover(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> aidash_application::Result<Option<(Run, Uuid)>> {
-		durable::recover(
+		match self.recover_outcome(outside).await? {
+			RecoveryOutcome::Claimed(run, token) => Ok(Some((*run, token))),
+			RecoveryOutcome::Idle { .. } => Ok(None),
+		}
+	}
+	async fn recover_outcome(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<RecoveryOutcome> {
+		durable::recover_outcome(
 			outside,
 			&self.harness.federation.store,
 			self.lease_seconds(),
@@ -116,27 +129,45 @@ impl ActivationRepository for Repository {
 		.await
 		.map_err(|e| self.noted(e))
 	}
-	async fn reconcile(&self) -> aidash_application::Result<u64> {
+	async fn audit_waiting(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<AuditPass> {
+		durable::audit_waiting(
+			outside,
+			&self.harness.federation.store,
+			self.lease_seconds(),
+		)
+		.await
+		.map_err(|e| self.noted(e))
+	}
+	async fn reconcile(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		after: RecoveryCursor,
+	) -> aidash_application::Result<ReconcilePage> {
 		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
 			.await
 			.map_err(|e| self.noted(e))?;
-		let count = durable::reconcile(&self.harness.federation.store)
+		let page = durable::reconcile(outside, &self.harness.federation.store, after)
 			.await
 			.map_err(|e| self.noted(e))?;
 		drop(visibility);
-		Ok(count)
+		Ok(page)
 	}
 	async fn publish_batch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		position: Option<StreamPosition>,
 	) -> aidash_application::Result<Vec<Obligation>> {
-		durable::publish_batch(&self.harness.federation.store, token, position)
+		durable::publish_batch(outside, &self.harness.federation.store, token, position)
 			.await
 			.map_err(|e| self.noted(e))
 	}
 	async fn published(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		row: &Obligation,
 		token: Uuid,
 		sequence: u64,
@@ -145,7 +176,14 @@ impl ActivationRepository for Repository {
 		crate::database::sweep::attempt(
 			"activation_publish_ack",
 			row.id,
-			durable::published(&self.harness.federation.store, row, token, sequence, stream),
+			durable::published(
+				outside,
+				&self.harness.federation.store,
+				row,
+				token,
+				sequence,
+				stream,
+			),
 		)
 		.await
 		.map_err(|e| {
@@ -158,11 +196,13 @@ impl ActivationRepository for Repository {
 	}
 	async fn quarantine(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		payload: &[u8],
 		reason: QuarantineReason,
 		sequence: Option<u64>,
 	) -> aidash_application::Result<()> {
 		durable::quarantine(
+			outside,
 			&self.harness.federation.store,
 			payload,
 			reason.as_str(),
@@ -171,8 +211,11 @@ impl ActivationRepository for Repository {
 		.await
 		.map_err(error)
 	}
-	async fn observe(&self) -> aidash_application::Result<()> {
-		durable::observe(&self.harness.federation.store)
+	async fn observe(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<()> {
+		durable::observe(outside, &self.harness.federation.store)
 			.await
 			.map_err(error)
 	}
@@ -219,51 +262,57 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 		.map_err(error)
 	}
 	async fn lock_run(&mut self, id: Uuid) -> aidash_application::Result<Option<RawRun>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.build(PostgresQueryBuilder);
-		self.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(|e| {
-				if e.database_error()
-					.is_some_and(|d| d.code() == Some("55P03"))
-				{
-					aidash_application::Error::RunLockContended
-				} else {
-					error(e.into())
-				}
-			})?
-			.map(scheduling::raw)
-			.transpose()
-			.map_err(error)
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		crate::database::lock_order::query_optional(
+			self.tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await
+		.map_err(|e| {
+			if e.has_database_code("55P03") {
+				aidash_application::Error::RunLockContended
+			} else {
+				error(e)
+			}
+		})?
+		.map(|row| scheduling::raw(row.into_inner()))
+		.transpose()
+		.map_err(error)
 	}
 	async fn lock_obligation(
 		&mut self,
 		id: Uuid,
 	) -> aidash_application::Result<Option<Obligation>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.build(PostgresQueryBuilder);
-		let result = self
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(Error::from);
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let result = crate::database::lock_order::query_optional(
+			self.tx.as_mut(),
+			crate::database::lock_order::LockResource::RunActivations,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await;
 		crate::database::sweep::record("activation_obligation", id, &result);
 		if result.as_ref().is_err_and(crate::database::sweep::busy) {
 			return Err(aidash_application::Error::ActivationObligationBusy);
 		}
 		result?
-			.map(|row| durable::obligation(QueryRow::from_backend_row(row).data))
+			.map(|row| durable::obligation(QueryRow::from_backend_row(row.into_inner()).data))
 			.transpose()
 			.map_err(error)
 	}
@@ -312,7 +361,7 @@ impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 		token: Uuid,
 		seconds: i32,
 	) -> aidash_application::Result<()> {
-		durable::record_claim(self.tx.as_mut(), id, run, token, seconds, "notification")
+		durable::record_claim(&mut *self.tx, id, run, token, seconds, "notification")
 			.await
 			.map_err(error)
 	}

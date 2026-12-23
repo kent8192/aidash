@@ -236,17 +236,15 @@ impl StatusRecovery for Recovery {
 								Run::objects()
 									.filter(Run::field_id().eq(run))
 									.filter(Run::field_control().eq(RunControl::Paused))
-									.filter(
-										Run::field_error()
-											.eq(Some("account_suspended".to_owned())),
-									)
+
 							};
 							let paused_run = suspended()
 								.all_with_executor(access.tx.native_mut())
 								.await
 								.map_err(reinhardt::core::exception::Error::from)
 								.map_err(crate::Error::from)?
-								.pop();
+								.pop()
+				.filter(|paused| paused.pending.0["recovery"]["account_suspension_epoch"].is_u64());
 							if let Some(paused_run) = paused_run {
 								let Some(epoch) = paused_run.pending.0["recovery"]
 									["account_suspension_epoch"]
@@ -275,7 +273,8 @@ impl StatusRecovery for Recovery {
 									Ok(()) => None,
 									Err(error) => match access.named(error.into()) {
 										error @ (crate::Error::Forbidden
-										| crate::Error::Unauthorized
+										| crate::Error::ForbiddenBecause(_)
+						| crate::Error::Unauthorized
 										| crate::Error::CredentialForbidden(_)
 										| crate::Error::AccountSuspended { .. }
 										| crate::Error::ResumeBlocked(_)) => Some(error),
@@ -287,14 +286,30 @@ impl StatusRecovery for Recovery {
 								};
 								// A concurrent control can change the pause while the owner is being
 								// checked. Apply the decision only to the pause we just examined.
-								let row = suspended()
-									.filter(Run::field_revision().eq(revision))
-									.select_for_update()
-									.all_with_executor(access.tx.native_mut())
-									.await
-									.map_err(reinhardt::core::exception::Error::from)
-									.map_err(crate::Error::from)?
-									.pop();
+								let row = crate::database::lock_order::queries::query_optional_model::<Run>(access.tx.native_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					reinhardt::query::Query::select()
+									.column(reinhardt::query::ColumnRef::Asterisk)
+									.from(reinhardt::query::Alias::new("task_executions"))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("id"),
+							reinhardt::query::Expr::value(run),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("control"),
+							reinhardt::query::Expr::value("PAUSED"),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("revision"),
+							reinhardt::query::Expr::value(revision),
+						))
+						.to_owned(),
+				)
+				.await?
+									;
 								let Some(mut row) = row else {
 									access.discard_pending_decisions();
 									return Ok(false);
@@ -332,7 +347,10 @@ impl StatusRecovery for Recovery {
 									recovery.remove("account_suspension_epoch");
 								}
 								row.control = RunControl::Active;
-								row.error = None;
+				if let Some(causes) =
+								row.causes.0.as_object_mut() {
+					causes.remove("current_wait");
+				}
 								row.revision += 1;
 								row.updated_at = Utc::now();
 								Run::objects()
@@ -340,6 +358,17 @@ impl StatusRecovery for Recovery {
 									.await
 									.map_err(reinhardt::core::exception::Error::from)
 									.map_err(crate::Error::from)?;
+				let recovery = row
+					.resume_recovery(&mut **access.tx, self.federation.store.deployment.as_str())
+					.await?;
+				crate::apps::execution::repositories::interventions::transition(
+					&mut **access.tx,
+					run,
+					recovery,
+					"",
+				)
+				.await?
+				.defer_to_sweep();
 								return Ok(true);
 							}
 						}
@@ -352,23 +381,9 @@ impl StatusRecovery for Recovery {
 						.await
 						{
 							Ok(()) => {}
-							Err(crate::Error::Forbidden | crate::Error::Unauthorized) => {
-								use reinhardt::query::{
-									Alias, Expr, ExprTrait, PostgresQueryBuilder, Query,
-									QueryStatementBuilder,
-								};
-								let update = Query::update()
-									.table(Alias::new("task_executions"))
-									.value(Alias::new("error"), "external identity disabled")
-									.and_where(Expr::col("id").eq(Expr::value(run)))
-									.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
-									.and_where(
-										Expr::col("error")
-											.eq(Expr::value("identity status unavailable")),
-									)
-									.to_string(PostgresQueryBuilder);
-								crate::database::native::query(&update)
-									.execute(&mut **access.tx)
+							Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)
+				| crate::Error::Unauthorized,) => {
+								Run::mark_identity_disabled(&mut **access.tx, vec![run])
 									.await?;
 								return Ok(false);
 							}
@@ -380,8 +395,9 @@ impl StatusRecovery for Recovery {
 							}
 							Err(error) => return Err(error),
 						}
-						let scope = TenancyScope::tenant(&subject.tenant)?;
-						Run::resume_identity_pause(pool, &scope, run).await
+						// One transaction holds the owner's authority until the Run resumes.
+						Run::resume_identity_pause(access.tx.as_mut(), run,
+			self.federation.store.deployment.as_str(),).await
 					})
 					.await?
 					.unwrap_or(false);

@@ -14,9 +14,10 @@ mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::NotFound(_) | crate::Error::Conflict(_) | crate::Error::Forbidden => {
-			aidash_application::Error::Invalid(error.to_string())
-		}
+		crate::Error::NotFound(_)
+		| crate::Error::Conflict(_)
+		| crate::Error::Forbidden
+		| crate::Error::ForbiddenBecause(_) => aidash_application::Error::Invalid(error.to_string()),
 		other => other.into(),
 	}
 }
@@ -168,13 +169,28 @@ impl ToolOperations for Operations {
 		crate::bootstrap::build::offering() != aidash_domain::offering::Offering::Cloud
 	}
 
-	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
-		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
-			.await
-			.map_err(Into::into)
+	async fn book_trigger(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		trigger: Uuid,
+	) -> Result<Value> {
+		crate::apps::workspaces::services::duty_events::book(
+			outside,
+			&self.0.store,
+			&self.0.run,
+			trigger,
+		)
+		.await
+		.map_err(Into::into)
 	}
 
-	async fn duty(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+	async fn duty(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		key: &str,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if operation == "duty_notify" {
 			// An event leaves for another Node's Duty (#1013); it needs the
 			// Federation transport, not a Duty of this Node.
@@ -188,6 +204,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_emit" {
 			return crate::apps::workspaces::services::duty_events::emit(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				key,
@@ -198,6 +215,7 @@ impl ToolOperations for Operations {
 		}
 		if operation == "event_cancel" {
 			return crate::apps::workspaces::services::duty_events::cancel(
+				outside,
 				&self.0.home.federation,
 				&self.0.run,
 				input,
@@ -206,6 +224,7 @@ impl ToolOperations for Operations {
 			.map_err(Into::into);
 		}
 		crate::apps::workspaces::services::duties::agent_tool(
+			outside,
 			&self.0.home.federation,
 			&self.0.run,
 			key,
@@ -266,6 +285,16 @@ impl ToolOperations for Operations {
 		)
 		.await
 		.map_err(operation_error)
+	}
+	async fn collection(&self, key: &str, name: &str, input: Value) -> Result<Value> {
+		crate::apps::collections::tools::execute(
+			&self.0.home.federation,
+			&self.0.run,
+			key,
+			name,
+			input,
+		)
+		.await
 	}
 
 	async fn connection_person(&self) -> Result<bool> {
@@ -540,7 +569,7 @@ impl ToolOperations for Operations {
 			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden => error.into(),
+				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => error.into(),
 				other => operation_error(other),
 			})
 	}
@@ -620,6 +649,27 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
+	async fn memory_amend(
+		&self,
+		key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let ctx = &self.0;
+		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+			return ctx
+				.home
+				.forward_memory_amend(key, edit)
+				.await
+				.map_err(operation_error);
+		}
+		ctx.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.memory_amend(&ctx.store, &ctx.run, edit)
+			.await
+			.map_err(operation_error)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,
@@ -668,6 +718,29 @@ impl ToolOperations for Operations {
 		} else {
 			Err(aidash_application::Error::Forbidden)
 		}
+	}
+	async fn memory_lookup(
+		&self,
+		request: aidash_domain::memory::lookup::Lookup,
+		ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		use aidash_domain::memory::lookup::Lookup;
+		let ctx = &self.0;
+		if !ctx.home.local() {
+			let (op, input) = match request {
+				Lookup::List(p) => ("memory_list", json!(p)),
+				Lookup::Grep(p) => ("memory_grep", json!(p)),
+				Lookup::Read(p) => ("memory_read", json!(p)),
+			};
+			return ctx
+				.home
+				.command(op, json!({"run_id":ctx.run.id,"input":input}))
+				.await
+				.map_err(Into::into);
+		}
+		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
+			.await
+			.map_err(Into::into)
 	}
 	async fn memory_recall(
 		&self,
@@ -731,6 +804,17 @@ impl ToolOperations for Operations {
 				prompt,
 				key,
 			)
+			.await
+			.map_err(operation_error)
+	}
+	async fn ask_lost_call(&self, call: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CapabilityUnapproved,
+			))?
+			.ask_lost_call(&home.federation, &self.0.run, call, prompt, key)
 			.await
 			.map_err(operation_error)
 	}

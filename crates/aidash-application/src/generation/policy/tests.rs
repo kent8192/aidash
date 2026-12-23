@@ -351,10 +351,24 @@ impl PolicySession for Scope {
 #[rstest]
 #[tokio::test]
 async fn authorized_subject_update_commits_policy_and_history_with_trusted_actor(
-	spec: Spec,
+	mut spec: Spec,
 	validation: DefinitionValidation,
 ) {
 	let repo = Repository::new();
+	// The spec names the model first, but approvals are locked in key order.
+	let embedding = crate::test_support::entry("an-embedding", "embedding", json!({}));
+	spec.embedding = Some(aidash_domain::generation::policy::Embedding {
+		provider: EntityRef {
+			id: embedding.id.clone(),
+			version: embedding.version.clone(),
+		},
+		calls_per_agent: 1,
+		call_budget: 5,
+	});
+	repo.state.lock().unwrap().approved.insert(
+		(embedding.id.clone(), embedding.version.clone()),
+		json!(embedding),
+	);
 	let result = set(&repo, "tenant", "policy", 0, &spec, &validation)
 		.await
 		.unwrap();
@@ -365,6 +379,7 @@ async fn authorized_subject_update_commits_policy_and_history_with_trusted_actor
 			"begin:tenant:true",
 			"decide:policy:generation.manage",
 			"bundle:tenant",
+			"approved:tenant:an-embedding:1.0.0",
 			"approved:tenant:model:1.0.0",
 			"cas:tenant:policy:0",
 			"history:tenant:policy:1:alice",

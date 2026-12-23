@@ -1,5 +1,5 @@
 //! Provider Credential lifecycle; all Key Material stays in write-only ports.
-use crate::{Error, Result, provider_authorization::Target};
+use crate::{Error, OutsideTx, Result, provider_authorization::Target};
 use aidash_domain::provider_credentials::{
 	Binding, KeyOrigin, Provider, ProviderCredential, State,
 };
@@ -42,7 +42,30 @@ pub trait Store: Send + Sync {
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>>;
 	async fn disable(&self, tenant: &str, version: &str) -> Result<()>;
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()>;
+	/// Ends a resource for good, with every version it still holds. A resource
+	/// lives once: a later create or write of the same name is refused, so a
+	/// writer that lost its claim on the owning record cannot bring the secret
+	/// back. A record that starts a new life takes a new name. An adapter of a
+	/// remote Store only deletes; the server wraps it to keep the names.
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()>;
+	/// Deletes again what reached a deleted name after its deletion, because it
+	/// was sent before. Returns how many names could not be cleaned. A Store that
+	/// refuses such a write itself has nothing to do.
+	async fn sweep_retired(&self, _outside: &mut OutsideTx) -> Result<usize> {
+		Ok(0)
+	}
+	/// Ends a resource whose versions the caller has destroyed one by one. It
+	/// is refused with a conflict while the resource holds a version: a newer
+	/// owner of the same record wrote it, so the caller's claim has expired. A
+	/// Store inside the database decides this and deletes atomically. The
+	/// default checks first and suits a Store whose callers hold a lock over
+	/// the whole cleanup.
+	async fn delete_emptied(&self, tenant: &str, resource: &str) -> Result<()> {
+		if !self.versions(tenant, resource).await?.is_empty() {
+			return Err(not_empty());
+		}
+		self.delete(tenant, resource).await
+	}
 	/// Whether this Store implements OAuth Client secret storage.
 	fn supports_oauth_client_secrets(&self) -> bool {
 		false
@@ -185,6 +208,51 @@ pub trait Store: Send + Sync {
 	) -> Result<String> {
 		self.add_version(tenant, resource, value).await
 	}
+}
+/// A write named a resource that was deleted. The writer decided on it before
+/// the deletion; the record that owned the resource has ended or moved on.
+pub fn retired() -> Error {
+	Error::Conflict("the stored secret was deleted".into())
+}
+/// A cleanup found a version it did not destroy, which a newer owner wrote.
+pub fn not_empty() -> Error {
+	Error::Conflict("the stored secret was replaced while it was being deleted".into())
+}
+/// Settles every version `resource` holds beside `pinned`, the one its record
+/// names. The caller holds the record's claim, so no write of the resource is
+/// under way. A version numbered after the pin was written for a change that
+/// never committed: its value was refused and is destroyed. An earlier one was
+/// replaced and is disabled. `refused` names the version of a write that has
+/// just failed; it goes first and is destroyed whatever is pinned by now.
+pub(crate) async fn settle_versions(
+	store: &dyn Store,
+	tenant: &str,
+	resource: &str,
+	pinned: &str,
+	refused: Option<&str>,
+) -> Result<()> {
+	let number = |version: &str| {
+		version
+			.rsplit_once("/versions/")
+			.and_then(|(_, number)| number.parse::<u64>().ok())
+	};
+	let mut versions = store.versions(tenant, resource).await?;
+	versions.sort_by_key(|version| refused != Some(version.as_str()));
+	for version in versions {
+		if version == pinned {
+			continue;
+		}
+		if refused == Some(version.as_str())
+			|| number(&version)
+				.zip(number(pinned))
+				.is_some_and(|(version, pinned)| version > pinned)
+		{
+			store.destroy(tenant, &version).await?;
+		} else {
+			store.disable(tenant, &version).await?;
+		}
+	}
+	Ok(())
 }
 /// Durable per-Tenant fencing token for Provider Credential mutations and
 /// reconciliation so no DB transaction or advisory lock ever spans validator
@@ -574,9 +642,14 @@ impl Service {
 			row.pinned_version = Some(version);
 			row.state = State::Active;
 			row.revision += 1;
-			self.repository
+			if let Err(error) = self
+				.repository
 				.save_fenced(tenant, claim, 1, &row, "provider_credential.created", actor)
-				.await?;
+				.await
+			{
+				self.settle_failed_write(claim, &row).await;
+				return Err(error);
+			}
 			Ok(Validated {
 				provider_credential: row.into(),
 				warnings: validation.warnings,
@@ -612,7 +685,7 @@ impl Service {
 				.as_deref()
 				.filter(|previous| key_digest.as_deref() != Some(*previous))
 				.and_then(|previous| row.provider.key_settings_url(previous));
-			row.pinned_version = Some(version.clone());
+			row.pinned_version = Some(version);
 			row.fingerprint = fingerprint;
 			row.last4 = last4;
 			row.key_digest = key_digest;
@@ -631,7 +704,7 @@ impl Service {
 				)
 				.await
 			{
-				let _cleanup = self.store.disable(&row.tenant, &version).await;
+				self.settle_failed_write(claim, &row).await;
 				return Err(error);
 			}
 			// The pin and revision are already committed. PostgreSQL's active row
@@ -649,6 +722,19 @@ impl Service {
 			})
 		})
 		.await
+	}
+	/// Destroys what a write stored whose record did not commit. The record,
+	/// read again under the same claim, decides: a commit that only lost its
+	/// answer pinned the version, which then stays. If the claim was lost,
+	/// nothing is destroyed here and reconciliation settles from the record.
+	async fn settle_failed_write(&self, claim: Claim, row: &ProviderCredential) {
+		if self
+			.settle_candidate_fenced(claim, row, true)
+			.await
+			.is_err()
+		{
+			tracing::warn!("a refused Provider Credential value is not destroyed yet");
+		}
 	}
 	/// Stores Key Material that a person pasted or Host Access supplied, as a
 	/// new Provider Credential or, on `Reconnect`, as its new version (#892).
@@ -915,84 +1001,97 @@ impl Service {
 		else {
 			return Ok(false);
 		};
-		let result = async {
-			let mut row = self
-				.repository
-				.get_fenced(&candidate.tenant, claim, candidate.id)
-				.await?;
-			let expected = row.revision;
-			let mut cleaned = false;
-			match row.state {
-				State::Pending if row.created_at <= Utc::now() - Duration::minutes(5) => {
-					// Delete is idempotent across crashes before/after Secret creation.
-					self.store.delete(&row.tenant, &row.secret_resource).await?;
-					row.state = State::Deleted;
-					row.revision += 1;
-					self.repository
-						.save_fenced(
-							&candidate.tenant,
-							claim,
-							expected,
-							&row,
-							"provider_credential.deleted",
-							"provider-credential-reconciler",
-						)
-						.await?;
-					cleaned = true;
-				}
-				State::Active => {
-					let pinned = row.require_active()?;
-					for version in self
-						.store
-						.versions(&row.tenant, &row.secret_resource)
-						.await?
-					{
-						if version != pinned {
-							self.store.disable(&row.tenant, &version).await?;
-						}
-					}
-				}
-				State::Revoked => {
-					for version in self
-						.store
-						.versions(&row.tenant, &row.secret_resource)
-						.await?
-					{
-						self.store.disable(&row.tenant, &version).await?;
-					}
-				}
-				State::Deleted if row.pinned_version.is_some() => {
-					for version in self
-						.store
-						.versions(&row.tenant, &row.secret_resource)
-						.await?
-					{
-						self.store.destroy(&row.tenant, &version).await?;
-					}
-					self.store.delete(&row.tenant, &row.secret_resource).await?;
-					row.pinned_version = None;
-					self.repository
-						.save_fenced(
-							&candidate.tenant,
-							claim,
-							expected,
-							&row,
-							"provider_credential.cleanup_completed",
-							"provider-credential-reconciler",
-						)
-						.await?;
-					cleaned = true;
-				}
-				State::Pending | State::Deleted => {}
-			}
-			Ok(cleaned)
-		}
-		.await;
+		let result = self.settle_candidate_fenced(claim, &candidate, false).await;
 		let _ = self
 			.repository
 			.release_claim(&candidate.tenant, claim)
 			.await;
 		result
+	}
+	/// `abandoned` says that the write behind `candidate` has failed. The
+	/// version it pins there is then the one the write stored.
+	async fn settle_candidate_fenced(
+		&self,
+		claim: Claim,
+		candidate: &ProviderCredential,
+		abandoned: bool,
+	) -> Result<bool> {
+		let mut row = self
+			.repository
+			.get_fenced(&candidate.tenant, claim, candidate.id)
+			.await?;
+		let expected = row.revision;
+		let refused = candidate
+			.pinned_version
+			.as_deref()
+			.filter(|written| abandoned && row.pinned_version.as_deref() != Some(*written));
+		let mut cleaned = false;
+		match row.state {
+			State::Pending if abandoned || row.created_at <= Utc::now() - Duration::minutes(5) => {
+				// Delete is idempotent across crashes before/after Secret creation.
+				self.store.delete(&row.tenant, &row.secret_resource).await?;
+				row.state = State::Deleted;
+				row.revision += 1;
+				self.repository
+					.save_fenced(
+						&candidate.tenant,
+						claim,
+						expected,
+						&row,
+						"provider_credential.deleted",
+						"provider-credential-reconciler",
+					)
+					.await?;
+				cleaned = true;
+			}
+			State::Active => {
+				settle_versions(
+					self.store.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					row.require_active()?,
+					refused,
+				)
+				.await?;
+			}
+			State::Revoked => {
+				for version in self
+					.store
+					.versions(&row.tenant, &row.secret_resource)
+					.await?
+				{
+					if refused == Some(version.as_str()) {
+						self.store.destroy(&row.tenant, &version).await?;
+					} else {
+						self.store.disable(&row.tenant, &version).await?;
+					}
+				}
+			}
+			State::Deleted if row.pinned_version.is_some() => {
+				for version in self
+					.store
+					.versions(&row.tenant, &row.secret_resource)
+					.await?
+				{
+					self.store.destroy(&row.tenant, &version).await?;
+				}
+				self.store.delete(&row.tenant, &row.secret_resource).await?;
+				row.pinned_version = None;
+				self.repository
+					.save_fenced(
+						&candidate.tenant,
+						claim,
+						expected,
+						&row,
+						"provider_credential.cleanup_completed",
+						"provider-credential-reconciler",
+					)
+					.await?;
+				cleaned = true;
+			}
+			State::Pending | State::Deleted => {}
+		}
+		Ok(cleaned)
 	}
 }
 /// Test-only write port (ADR 0006). Tests and CI register Provider Credentials

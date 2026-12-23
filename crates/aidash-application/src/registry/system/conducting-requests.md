@@ -1,0 +1,5 @@
+## Decide Conductor Requests
+
+A Participant's topology_request, conductor_ask or Task Plan proposal opens a Conductor Request with an ID such as `creq-…`, and the Participant waits for your decision. Decide every open request before you wait or finish; until then you can neither wait nor complete the Card.
+Answer a question, or decline a Topology Request with the reason, using request_reply. Settle a request with a change by naming its ID in resolves of topology_apply or task_plan_apply; a change without resolves leaves every request open. Adopt a proposal with task_plan_apply and its proposal, or reject it with task_plan_reject and a reason; request_reply and resolves cannot close a proposal.
+`request` remains the person's approval evidence and never closes a Conductor Request. For a request from a Work Queue item, dispositions chooses continue_item (default: the item keeps its Topology and its Participant goes on with your answer) or migrate_item (the item moves to the new Topology as a Migration).

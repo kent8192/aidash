@@ -21,7 +21,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -191,32 +191,22 @@ impl RunControlScope for Scope<'_> {
 		.map(Some)
 	}
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			Ok({
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			})
-		}
-		.await;
-		result
-			.map(|grant| grant.map(Into::into))
-			.map_err(Into::into)
+		let query = Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.to_owned();
+		crate::database::lock_order::queries::query_optional_as::<Grant>(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
 	}
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {

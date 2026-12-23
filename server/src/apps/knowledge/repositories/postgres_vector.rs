@@ -1,5 +1,6 @@
 //! pgvector executes inside the application's existing PostgreSQL pool.
 //! Physical candidates remain subordinate to the portable source/authority checks.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool},
@@ -9,7 +10,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::semantic::{Embedding, EmbeddingConfig, Point, VectorConfig, VectorFilter};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -118,17 +119,19 @@ impl VectorIndex for Transport {
 						)
 						.execute(&mut **tx)
 						.await?;
-						let width: i32 = native::query_scalar(
-							&Query::select()
-								.column(Alias::new("dimensions"))
-								.from(Alias::new("semantic_vector_collections"))
-								.and_where(
-									Expr::col(Alias::new("collection")).eq(collection.as_str()),
-								)
-								.lock(LockType::Share)
-								.to_string(PostgresQueryBuilder),
+						let mut query = Query::select();
+						query
+							.column(Alias::new("dimensions"))
+							.from(Alias::new("semantic_vector_collections"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()));
+						let width: i32 = lock_order::scalar_one(
+							tx.as_mut(),
+							LockResource::SemanticVectorCollections,
+							vec![LockKey::Text(collection.to_owned())],
+							LockMode::Share,
+							None,
+							query,
 						)
-						.scalar_one(&mut **tx)
 						.await?;
 						if width != dimensions as i32 {
 							return Err(Error::Conflict(
@@ -172,33 +175,40 @@ impl VectorIndex for Transport {
 			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 				Box::pin(async move {
 					pool.scoped_with(outside, &scope, async |tx| {
-						let width: i32 = native::query_scalar(
-							&Query::select()
-								.column(Alias::new("dimensions"))
-								.from(Alias::new("semantic_vector_collections"))
-								.and_where(
-									Expr::col(Alias::new("collection")).eq(collection.as_str()),
-								)
-								.lock(LockType::Share)
-								.to_string(PostgresQueryBuilder),
+						let mut col_query = Query::select();
+						col_query
+							.column(Alias::new("dimensions"))
+							.from(Alias::new("semantic_vector_collections"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()));
+						let width: i32 = lock_order::scalar_one(
+							tx.as_mut(),
+							LockResource::SemanticVectorCollections,
+							vec![LockKey::Text(collection.to_owned())],
+							LockMode::Share,
+							None,
+							col_query,
 						)
-						.scalar_one(&mut **tx)
 						.await?;
 						if width != value_len {
 							return Err(Error::Invalid("embedding dimension mismatch".into()));
 						}
 						// Point IDs are immutable source/index generations. A retry cannot move an ID to another scope.
-						let existing: Option<(String, Value)> = native::query_as(
-							&Query::select()
-								.columns(["collection", "payload"].map(Alias::new))
-								.from(Alias::new("semantic_vectors"))
-								.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
-								.lock(LockType::Update)
-								.to_string(PostgresQueryBuilder),
-						)
-						.columns(&["collection", "payload"])
-						.fetch_optional(&mut **tx)
-						.await?;
+						let mut vec_query = Query::select();
+						vec_query
+							.columns(["collection", "payload"].map(Alias::new))
+							.from(Alias::new("semantic_vectors"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)));
+						let existing: Option<(String, Value)> =
+							lock_order::queries::query_optional_columns(
+								tx.as_mut(),
+								LockResource::SemanticVectors,
+								vec![LockKey::Uuid(point)],
+								LockMode::Update,
+								None,
+								vec_query,
+								&["collection", "payload"],
+							)
+							.await?;
 						if existing
 							.as_ref()
 							.is_some_and(|(c, p)| c != &collection || p != &payload)

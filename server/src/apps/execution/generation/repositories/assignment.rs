@@ -501,24 +501,27 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 		.await?;
 		let access = &mut *self.access;
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::SimpleExpr::from(
-						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			use reinhardt::query::ExprTrait as _;
+			let mut query = reinhardt::query::Query::select();
+			query
+				.expr(reinhardt::query::SimpleExpr::from(
+					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(reinhardt::query::Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_optional(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
 			)
-			.fetch_optional(&mut **access.tx)
 			.await?
-		}
-		.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden)?;
+			crate::database::Record::decode(&row)?
+		};
 		Ok(task)
 	}
 
@@ -655,24 +658,31 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 	/// for the assignment and then sees the new Run using the agent.
 	async fn reusable(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
 		let access = &mut *self.access;
-		let found: Option<Uuid> = crate::database::native::query_scalar(
-			&reinhardt::query::Query::select()
-				.column(reinhardt::query::Alias::new("id"))
-				.from(reinhardt::query::Alias::new("generation_requests"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(tenant = ? AND agent_id = ? AND agent_version = ? AND root_subject = ? AND status = 'ACTIVE' AND expires_at > CLOCK_TIMESTAMP() AND foreign_intent IS NULL)".to_owned(),
-					vec![
-						Expr::value(access.identity.tenant.clone()).into(),
-						Expr::value(entry.id.clone()).into(),
-						Expr::value(entry.version.clone()).into(),
-						Expr::value(access.identity.subject.clone()).into(),
-					],
-				))
-				.limit(1)
-				.lock(reinhardt::query::LockType::Share)
-				.to_string(reinhardt::query::PostgresQueryBuilder),
+		let mut found_query = reinhardt::query::Query::select();
+		found_query
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("generation_requests"))
+			.and_where(SimpleExpr::CustomWithExpr(
+				"(tenant = ? AND agent_id = ? AND agent_version = ? AND root_subject = ? AND status = 'ACTIVE' AND expires_at > CLOCK_TIMESTAMP() AND foreign_intent IS NULL)".to_owned(),
+				vec![
+					Expr::value(access.identity.tenant.clone()).into(),
+					Expr::value(entry.id.clone()).into(),
+					Expr::value(entry.version.clone()).into(),
+					Expr::value(access.identity.subject.clone()).into(),
+				],
+			))
+			.limit(1);
+		let found: Option<Uuid> = crate::database::lock_order::scalar_optional(
+			access.tx.as_mut(),
+			crate::database::lock_order::LockResource::GenerationRequests,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{}:{}:{}",
+				access.identity.tenant, entry.id, entry.version
+			))],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			found_query,
 		)
-		.scalar_optional(&mut **access.tx)
 		.await?;
 		Ok(found.is_some())
 	}

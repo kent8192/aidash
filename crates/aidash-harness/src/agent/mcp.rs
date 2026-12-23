@@ -129,7 +129,13 @@ impl Executor<'_> {
 								},
 								_ => return Err(Error::Invalid("invalid MCP wait".into())),
 							}));
-							store.save_run(run, token, "execution.mcp_waiting").await?;
+							store
+								.save_run(
+									run,
+									token,
+									aidash_domain::run_state::RunEventKind::McpWaiting,
+								)
+								.await?;
 							return Ok(None);
 						}
 						Err(error) => {
@@ -201,7 +207,9 @@ impl Executor<'_> {
 				store
 					.reconciliation_request(run, token, &round_key, &prompt)
 					.await?;
-				store.save_run(run, token, "execution.waiting").await?;
+				store
+					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
+					.await?;
 				return Ok(None);
 			}
 			let round = if invocation.status == "COMPLETED" {
@@ -215,7 +223,6 @@ impl Executor<'_> {
 						result: Result<ToolRound>,
 						refusal_note: Option<RefusalNote>,
 						visibility_stale: bool,
-						timings: timings::Snapshot,
 					},
 					Input(LiveInput),
 				}
@@ -230,9 +237,14 @@ impl Executor<'_> {
 				let round_args = call.call.arguments.clone();
 				let round_key_owned = round_key.clone();
 				let task_scope = self.environment.capture_task_scope();
+				let step_times = timings::share();
 				let expected_epoch = call.visibility.expected_epoch();
 				let mut round_group: aidash_application::TaskGroup<()> =
 					aidash_application::TaskGroup::new();
+				// The round reads under the step's lease. A live input can make the
+				// step give the lease up and take it again while the round waits, so
+				// it is lent only for the start of the round.
+				let lease = call.guard.share_lease().await;
 				let forward_tx = event_tx.clone();
 				if let Err(error) = round_group.try_spawn_with_context(
 					outside,
@@ -250,13 +262,13 @@ impl Executor<'_> {
 				let round_tx = event_tx;
 				if let Err(error) = round_group.try_spawn_root_with_context(
 					outside,
-					child_context(expected_epoch),
+					child_context(expected_epoch).under_lease(&lease),
 					move |child| {
 						Box::pin(async move {
-							let ((result, refusal_note), timings) =
+							let (result, refusal_note) =
 								aidash_application::ports::execution::worker::run_in_task_scope(
 									task_scope,
-									timings::capture(refusal_note::scoped(tool.mcp_round(
+									step_times.during(refusal_note::scoped(tool.mcp_round(
 										child,
 										&state,
 										round_args,
@@ -277,7 +289,6 @@ impl Executor<'_> {
 									result,
 									refusal_note,
 									visibility_stale,
-									timings,
 								})
 								.await;
 						})
@@ -286,6 +297,7 @@ impl Executor<'_> {
 					round_group.abort_and_join().await;
 					return Err(Error::Conflict(error.to_string()));
 				}
+				drop(lease);
 				let mut wire_remaining = std::time::Duration::from_secs(120);
 				let mut round_stale = false;
 				let result = loop {
@@ -295,9 +307,7 @@ impl Executor<'_> {
 							result,
 							refusal_note,
 							visibility_stale,
-							timings,
 						})) => {
-							timings::merge(timings);
 							round_stale = visibility_stale;
 							break (result, refusal_note);
 						}
@@ -612,8 +622,10 @@ impl Executor<'_> {
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
-				let sample =
-					SamplingRequest::parse(&request.params, model.provider_max_output_tokens)?;
+				let sample = SamplingRequest::parse(
+					&request.params,
+					model.provider_max_output_tokens.unwrap_or(u32::MAX),
+				)?;
 				if let Some(saved) = self
 					.environment
 					.store()
@@ -787,13 +799,9 @@ impl Executor<'_> {
 			context: ModelContext::Sampling(SamplingContext {
 				sampling_messages: sample.messages,
 			}),
-			max_output_tokens: sample.max_tokens,
-			disable_provider_transforms: true,
+			max_output_tokens: Some(sample.max_tokens),
 			..Default::default()
 		};
-		request
-			.fit_output(model.context_window, sample.max_tokens as usize)
-			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
 		let model_call = aidash_domain::model_call::Dispatch::new(
 			aidash_domain::model_call::Purpose::McpSampling,
 			&request,
@@ -824,10 +832,6 @@ impl Executor<'_> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						// Sampling does not render the Run's context projection.
-						shadow_estimates: Vec::new(),
-						estimate: request.request_estimate(),
-						calibration_sample: false,
 						cache_identity: None,
 					},
 				)
@@ -872,18 +876,17 @@ impl Executor<'_> {
 			let progress = Arc::new(progress);
 			enum SamplingRace {
 				Interrupted,
-				Revoked(Error),
+				Revoked,
 				Completed {
 					result: Result<aidash_domain::provider::ModelResponse>,
 					retry: aidash_application::model_calls::PlanRetry,
-					timings: timings::Snapshot,
 				},
 			}
 			let interruption_watch = self
 				.environment
 				.watch_inference_interruption(run.id, i64::MAX);
-			let refusal_watch = call.guard.watch_inference_refusal().await?;
 			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
 			let infer_progress = Arc::clone(&progress);
 			let infer_request = request.clone();
@@ -897,10 +900,13 @@ impl Executor<'_> {
 				}) {
 				return Err(Error::Conflict(error.to_string()));
 			}
-			if let Err(error) =
-				group.try_spawn_with_context(outside, independent_child_context(), async move {
-					SamplingRace::Revoked(refusal_watch.await)
-				}) {
+			let (recheck, refusal) = InferenceRecheck::start(outside, Some(call.guard)).await?;
+			if let Some(refusal) = refusal
+				&& let Err(error) =
+					group.try_spawn_with_context(outside, independent_child_context(), async move {
+						let _ = refusal.await;
+						SamplingRace::Revoked
+					}) {
 				group.abort_and_join().await;
 				return Err(Error::Conflict(error.to_string()));
 			}
@@ -909,10 +915,10 @@ impl Executor<'_> {
 				independent_child_context(),
 				move |child| {
 					Box::pin(async move {
-						let (value, snapshot) =
+						let (result, retry) =
 							aidash_application::ports::execution::worker::run_in_task_scope(
 								task_scope,
-								timings::capture(async move {
+								step_times.during(async move {
 									// Sampling has no turn in which the model could correct
 									// broken arguments (#1193).
 									let result = timings::model(infer_provider.infer_attempt(
@@ -929,11 +935,7 @@ impl Executor<'_> {
 								}),
 							)
 							.await;
-						SamplingRace::Completed {
-							result: value.0,
-							retry: value.1,
-							timings: snapshot,
-						}
+						SamplingRace::Completed { result, retry }
 					})
 				},
 			) {
@@ -942,15 +944,12 @@ impl Executor<'_> {
 			}
 			let winner = group.join_first().await;
 			winner.apply_refusal_note();
+			// A check that already started still decides, whoever won the race.
+			let mut checked = recheck.finish().await;
 			let result = match winner.value {
 				SamplingRace::Interrupted => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-				SamplingRace::Revoked(error) => Err(error),
-				SamplingRace::Completed {
-					result,
-					retry,
-					timings,
-				} => {
-					timings::merge(timings);
+				SamplingRace::Revoked => Err(refused(std::mem::replace(&mut checked, Ok(())))),
+				SamplingRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
 				}
@@ -1012,6 +1011,7 @@ impl Executor<'_> {
 					.resume()
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
+				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
 					.resume()
 					.await

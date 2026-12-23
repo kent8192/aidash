@@ -22,7 +22,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -196,10 +196,13 @@ pub(crate) async fn authorize(
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 			// Serialize bounded admission across replicas using a transaction-owned lock.
-			let lock = Query::select()
-				.expr(Expr::cust("pg_advisory_xact_lock(714234282)"))
-				.to_string(PostgresQueryBuilder);
-			execute_query(&lock).execute(&mut **tx).await?;
+			crate::database::lock_order::advisory_xact(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryMcpOauth,
+				crate::database::lock_order::LockKey::Int(714_234_282),
+				vec![Expr::value(714_234_282_i64).into()],
+			)
+			.await?;
 			let prune = Query::delete()
 				.from_table(table("mcp_authorization_requests"))
 				.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
@@ -474,7 +477,9 @@ pub(crate) enum TokenError {
 impl From<Error> for TokenError {
 	fn from(error: Error) -> Self {
 		match error {
-			Error::Unauthorized | Error::Forbidden => Self::InvalidGrant,
+			Error::Unauthorized | Error::Forbidden | Error::ForbiddenBecause(_) => {
+				Self::InvalidGrant
+			}
 			other => Self::Server(other),
 		}
 	}
@@ -578,7 +583,12 @@ async fn exchange(
 		.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-			super::desktop::lock_identity(tx, identity_id, LockType::Share).await?;
+			super::desktop::lock_identity(
+				tx,
+				identity_id,
+				crate::database::lock_order::LockMode::Share,
+			)
+			.await?;
 			// Consume the proof atomically; concurrent exchanges issue at most one session.
 			let take = Query::delete()
 				.from_table(table("mcp_authorization_requests"))
@@ -693,10 +703,15 @@ async fn browser_session(
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)));
 	let session: Option<BrowserSession> = match tx {
 		Some(tx) => {
-			query.lock(LockType::Share);
-			query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_optional(&mut **tx)
-				.await?
+			crate::database::lock_order::queries::query_optional_as(
+				&mut **tx,
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
+			.await?
 		}
 		None => {
 			query_as(&query.to_string(PostgresQueryBuilder))
@@ -770,17 +785,27 @@ async fn refresh(
 		.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-			super::desktop::lock_identity(tx, identity_id, LockType::Share).await?;
+			super::desktop::lock_identity(
+				tx,
+				identity_id,
+				crate::database::lock_order::LockMode::Share,
+			)
+			.await?;
 			let query = Query::select()
 				.columns(SESSION_COLUMNS.map(table))
 				.from(table("dashboard_sessions"))
 				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder);
-			let session: BrowserSession = query_as(&query)
-				.fetch_optional(&mut **tx)
-				.await?
-				.ok_or(Error::Unauthorized)?;
+				.to_owned();
+			let session: BrowserSession = crate::database::lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::DashboardSessions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			if session.identity_id() != identity_id {
 				return Err(Error::Unauthorized);
 			}

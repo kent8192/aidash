@@ -56,6 +56,15 @@ impl ToolOperations for Operations {
 		"aidash://fixture".parse().unwrap()
 	}
 
+	async fn memory_amend(
+		&self,
+		_: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		self.record("memory_amend");
+		Ok(json!({"revision":edit.expected_revision+1}))
+	}
+
 	async fn journal_query(
 		&self,
 		_outside: &mut crate::OutsideTx,
@@ -262,6 +271,14 @@ impl ToolOperations for Operations {
 		self.record("thread.search");
 		self.inputs.lock().unwrap().push(("search".into(), input));
 		Ok(json!({"matches":[]}))
+	}
+	async fn memory_lookup(
+		&self,
+		_request: aidash_domain::memory::lookup::Lookup,
+		_ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		self.record("lookup");
+		Err(Error::Invalid("private backend content".into()))
 	}
 	async fn memory_mutate(
 		&self,
@@ -473,6 +490,8 @@ async fn memory_queries_resolve_nodes_on_the_executing_deployment(
 }
 
 #[rstest]
+#[case("memory_grep",json!({"scope":"tenant","query":r"(a)\1","regex":true}),"unsupported POSIX ERE")]
+#[case("memory_read",json!({"scope":"personal","path":"../x"}),"invalid memory lookup")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil()}]}), "expected_revision")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":false}]}), "/changes/0/expected_revision")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":1.0}]}), "/changes/0/expected_revision")]
@@ -744,9 +763,8 @@ fn fixture() -> Fixture {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 
@@ -916,12 +934,163 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 	}
 }
 
+#[test]
+fn legacy_goal_propose_1_1_0_uses_strict_nullable_saved_topology_in_responses() {
+	let spec: aidash_domain::provider::ToolSpec = serde_json::from_str(include_str!(
+		"../registry/system/legacy/goal_propose_1_1_0.json"
+	))
+	.unwrap();
+	let request = aidash_domain::provider::ModelRequest {
+		instructions: "Propose a Goal.".into(),
+		tools: vec![spec],
+		..Default::default()
+	};
+	let body =
+		aidash_domain::provider::responses::input_body(&request, std::iter::empty()).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "goal_propose");
+	assert_eq!(tool["strict"], true);
+	assert_eq!(
+		tool["parameters"]["required"],
+		json!(["goal", "saved_topology"])
+	);
+	let alternatives = tool["parameters"]["properties"]["saved_topology"]["anyOf"]
+		.as_array()
+		.expect("saved_topology must use anyOf with null");
+	assert!(
+		alternatives.iter().any(|branch| branch["type"] == "null"),
+		"{alternatives:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn goal_propose_invoke_rejects_empty_version_and_blank_goal_while_accepting_strict_nulls(
+	mut fixture: Fixture,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let tool = builtins().remove("goal_propose").unwrap();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"   "}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":""}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"2.x"}]}),
+		json!({"goal":"Review","saved_topology":{"id":"review","version":"1.2.3"}}),
+	] {
+		assert!(
+			matches!(
+				crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tool.invoke(outside, &context, invalid.clone(), "invalid")
+							.await
+					}
+				))
+				.await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	for valid in [
+		json!({"goal":"Review","playbooks":null}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+	] {
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, valid.clone(), "strict-null")
+					.await
+			},
+		))
+		.await
+		.unwrap_or_else(|error| panic!("{valid} failed: {error:?}"));
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
+
+	// 1.2.0 (`PLAYBOOK_VERSION`) rejects null/missing/latest version.
+	fixture.run.agent_version = aidash_domain::tool::conductor::PLAYBOOK_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"Review","playbooks":[{"id":"review"}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"latest"}]}),
+	] {
+		assert!(
+			matches!(
+				crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						tool.invoke(outside, &context, invalid.clone(), "invalid-1-2-0")
+							.await
+					}
+				))
+				.await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+
+	// Legacy (`REGISTRY_VERSION`) rejects empty saved_topology and accepts null.
+	fixture.run.agent_version = aidash_domain::tool::conductor::REGISTRY_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert!(matches!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(
+					outside,
+					&context,
+					json!({"goal":"Review","saved_topology":{"id":"","version":""}}),
+					"invalid-legacy",
+				)
+				.await
+			}
+		))
+		.await,
+		Err(Error::Invalid(_))
+	));
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tool.invoke(
+				outside,
+				&context,
+				json!({"goal":"Review","saved_topology":null}),
+				"legacy-null",
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct", "conduct"]
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION,
+		ASK_VERIFICATION_VERSION, DECISIONS_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION,
+		REGISTRY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
@@ -975,6 +1144,19 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
+		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		(
+			VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			true,
+		),
+		(
+			DECISIONS_VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			false,
+		),
 	] {
 		fixture.run.agent_version = version.into();
 		let context = ToolContext {
@@ -994,7 +1176,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 10]);
 }
 
 #[test]
@@ -2241,6 +2423,36 @@ fn an_incomplete_attachment_upload_says_what_it_had() {
 	));
 }
 
+/// `uncertain_call` belongs to human_request 1.2.0, which only the current
+/// Conductor binds (ADR 0240). Every other Agent keeps the 1.1.0 arguments.
+#[rstest]
+fn only_the_current_conductor_can_name_a_lost_call(mut fixture: Fixture) {
+	use aidash_domain::tool::conductor::{DECISIONS_VERSION, ID, VERSION};
+	let tools = builtins();
+	let tool = &tools["human_request"];
+	let plain = json!({"kind":"CONFIRMATION","prompt":"Did it happen?"});
+	let mut lost_call = plain.clone();
+	lost_call["uncertain_call"] = json!("run:1:0");
+	for (agent, version, allowed) in [
+		(ID, VERSION, true),
+		(ID, DECISIONS_VERSION, false),
+		("worker", VERSION, false),
+	] {
+		fixture.run.agent_id = agent.into();
+		fixture.run.agent_version = version.into();
+		let schema = super::conductor::invocation_schema(tool, &fixture.run);
+		assert!(
+			super::validate_arguments(schema, &plain).is_ok(),
+			"{agent}@{version}"
+		);
+		assert_eq!(
+			super::validate_arguments(schema, &lost_call).is_ok(),
+			allowed,
+			"{agent}@{version}"
+		);
+	}
+}
+
 #[test]
 fn a_blank_or_null_participant_asks_the_requester() {
 	use serde_json::json;
@@ -2261,6 +2473,17 @@ fn a_blank_or_null_participant_asks_the_requester() {
 		Some("reviewer")
 	);
 	assert!(super::named_participant(&json!({"participant": 7})).is_err());
+	// A question about a lost call names exactly one call.
+	assert_eq!(super::uncertain_call(&json!({})).unwrap(), None);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": " "})).unwrap(),
+		None
+	);
+	assert_eq!(
+		super::uncertain_call(&json!({"uncertain_call": "run:1:0"})).unwrap(),
+		Some("run:1:0")
+	);
+	assert!(super::uncertain_call(&json!({"uncertain_call": ["k1", "k2"]})).is_err());
 }
 
 #[rstest]
@@ -2840,4 +3063,137 @@ async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
 		*fixture.operations.calls.lock().unwrap(),
 		["conduct", "conduct"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
+	mut fixture: Fixture,
+) {
+	let tools = builtins();
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	let mut snapshot = crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	);
+	let input = json!({"scope":"tenant"});
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			tools["memory_list"]
+				.invoke(
+					outside,
+					&ToolContext {
+						operations: &fixture.operations,
+						run: &fixture.run,
+					},
+					input.clone(),
+					"unavailable",
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		result,
+		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+	);
+	let agent = snapshot
+		.definitions
+		.iter_mut()
+		.find(|entry| entry.identity == snapshot.agent)
+		.unwrap();
+	agent.definition.config["exposure"] = json!({"version":"deferred@1"});
+	agent.definition.config["remove_default"] = json!(["memory_lookup"]);
+	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	for (name, input) in [
+		("memory_list", input),
+		(
+			"memory_semantic_search",
+			json!({"text":"x","max_tokens":100}),
+		),
+	] {
+		assert!(matches!(
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| { tools[name].invoke(outside, &ctx, input, "disabled").await }
+			))
+			.await,
+			Err(Error::Forbidden)
+		));
+	}
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_amend_refuses_model_verification_conductor_and_background_duty(
+	mut fixture: Fixture,
+) {
+	let tool = &builtins()["memory_amend"];
+	let mut input = json!({"scope":"tenant","path":"a","operation":"create","content":"A","reason":"B","expected_revision":0,"idempotency_key":"C","verified":true});
+	assert!(
+		super::check_call_arguments("memory_amend", &tool.specification().parameters, &input)
+			.is_err()
+	);
+	input.as_object_mut().unwrap().remove("verified");
+	super::check_call_arguments("memory_amend", &tool.specification().parameters, &input).unwrap();
+	let ctx = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert_eq!(
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { tool.invoke(outside, &ctx, input.clone(), "normal").await }
+		))
+		.await
+		.unwrap()["revision"],
+		1
+	);
+	assert_eq!(
+		fixture.operations.calls.lock().unwrap().pop(),
+		Some("memory_amend")
+	);
+	fixture
+		.run
+		.context
+		.standing_instructions
+		.get_or_insert_with(Default::default)
+		.duty = "scheduled".into();
+	for conductor in [false, true] {
+		if conductor {
+			fixture.run.context.standing_instructions = None;
+			fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+			fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+		}
+		assert!(matches!(
+			crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					tool.invoke(
+						outside,
+						&ToolContext {
+							run: &fixture.run,
+							operations: &fixture.operations,
+						},
+						input.clone(),
+						"k",
+					)
+					.await
+				}
+			))
+			.await,
+			Err(Error::Forbidden)
+		));
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }

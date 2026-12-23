@@ -179,8 +179,13 @@ impl Fixture {
 		db::insert(
 			access.tx.as_mut(),
 			"core_blobs",
-			["tenant", "digest", "size"],
-			[tenant.into(), digest.to_string().into(), size.into()],
+			["tenant", "digest", "size", "storage_generation"],
+			[
+				tenant.into(),
+				digest.to_string().into(),
+				size.into(),
+				1_i64.into(),
+			],
 		)
 		.await
 		.unwrap();
@@ -219,7 +224,7 @@ impl Fixture {
 		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&base,
@@ -230,6 +235,7 @@ impl Fixture {
 				run_id: None,
 				operation_id: None,
 				task_id: None,
+				sources: None,
 			},
 		)
 		.await;
@@ -581,7 +587,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
 		result=paid::run(&f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
-			dispatch.begin().await?;
+			dispatch.begin(None).await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
 		}) => panic!("unexpected completion: {result:?}"),
@@ -635,7 +641,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			.unwrap();
 	}
 	let expected = vec![0.0, 1.0, 0.0];
-	late.received(&expected).await.unwrap();
+	late.received(None, &expected).await.unwrap();
 	assert!(f.prompts("alice").await.is_empty());
 	assert!(matches!(
 		f.answer("alice", request.id, id, paid::Decision::Decline)
@@ -656,6 +662,66 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 1);
 }
 
+/// A receipt whose transaction lost its connection may have been stored. The
+/// same owner must not write another record over it (#2015).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_receipt_that_ended_without_confirmation_is_not_followed_by_a_write(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let database = database.await;
+	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
+	let f = Fixture::new(database, "http://127.0.0.1:9").await;
+	let request = f.publish("severed", 1).await;
+	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
+	let pool = &owner_pool;
+	let result = paid::run(
+		&f.store,
+		TENANT,
+		paid::Build::Drive(request.id),
+		part(&entry, &owner, 0),
+		|dispatch| async move {
+			crate::database::run_owner(crate::database::run_root(async |outside| {
+				dispatch.begin(Some(&mut *outside)).await?;
+				let mut held = pool.begin().await.unwrap();
+				sqlx::raw_sql("LOCK TABLE embedding_attempts IN ACCESS EXCLUSIVE MODE")
+					.execute(&mut *held)
+					.await
+					.unwrap();
+				let sever = async {
+					loop {
+						let severed: Vec<bool> = sqlx::query_scalar(
+							"SELECT pg_terminate_backend(pid) FROM pg_locks \
+							 WHERE NOT granted AND relation = 'embedding_attempts'::regclass",
+						)
+						.fetch_all(pool)
+						.await
+						.unwrap();
+						if !severed.is_empty() {
+							break;
+						}
+						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+					}
+				};
+				let vector = [0.0, 1.0, 0.0];
+				let (received, ()) =
+					tokio::join!(dispatch.received(Some(&mut *outside), &vector), sever);
+				held.rollback().await.unwrap();
+				assert!(received.is_err());
+				assert!(!outside.is_usable());
+				received.map(|()| Vec::new())
+			}))
+			.await
+		},
+	)
+	.await;
+	assert!(result.is_err());
+	let records = f.records("embedding_attempts").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[0]["state"], "sending");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn competing_senders_cannot_spend_the_same_approval_twice(
@@ -671,7 +737,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let sent = &sent;
 	let invoke = move |dispatch: paid::Dispatch| async move {
 		barrier.wait().await;
-		dispatch.begin().await?;
+		dispatch.begin(None).await?;
 		sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 		Err(aidash_application::Error::Unavailable("reply lost".into()))
 	};
@@ -701,6 +767,31 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	));
 	assert_eq!(f.records("embedding_attempts").await.len(), 2);
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+
+	// A dispatch refused before it was sent spends neither budget nor consent.
+	f.answer("alice", request.id, second, paid::Decision::Approve)
+		.await
+		.unwrap();
+	let before = f.records("embedding_attempts").await;
+	let refused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|dispatch| async move {
+			dispatch.begin(None).await?;
+			dispatch.withdraw(None).await?;
+			Err(aidash_application::Error::Forbidden)
+		},
+	)
+	.await;
+	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	let after = f.records("embedding_attempts").await;
+	assert_eq!(after.len(), before.len());
+	assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 2);
+	race().await;
+	assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
 #[rstest::rstest]

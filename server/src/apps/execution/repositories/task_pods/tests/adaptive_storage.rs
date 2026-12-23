@@ -92,6 +92,7 @@ async fn start(
 		.await
 		.unwrap(),
 	);
+	ensure_base(store, tenant, space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let placed = place(store, &mut tx, tenant, space, task.id, &settings)
 		.await
@@ -483,14 +484,23 @@ async fn sweep_pressure_requires_the_complete_physical_pool_and_visits_other_poo
 	assert_eq!(expansions(&store).await, [(reserved.layer_id, growth)]);
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 	let mut holder = store.control_pool.begin(&scope).await.unwrap();
-	let held = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(reserved.layer_id))
-		.select_for_update()
-		.all_with_executor(&mut *holder)
-		.await
-		.unwrap()
-		.pop()
-		.unwrap();
+	let held = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
+		&mut *holder,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(
+			reserved.layer_id,
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(reserved.layer_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(held.pending_bytes, Some(1 << 30));
 	*runner.layers.lock().unwrap() = vec![reading(&peer, "north"), reading(&other, "south")];
 	tokio::time::timeout(

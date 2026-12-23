@@ -33,16 +33,29 @@ pub async fn with_lease<'o, T: Send + 'static>(
 		// session makes that check first; the gap before the lock is
 		// milliseconds, and the next Read Recheck stops a Run whose reads were
 		// revoked (#751).
-		Box::pin(with_lease(
-			outside,
-			repository,
-			source,
-			id,
-			false,
-			|_, _, _| Box::pin(async { Ok(()) }),
-		))
+		in_live(outside, repository, source, id, false, |_, _, _| {
+			Box::pin(async { Ok(()) })
+		})
 		.await?;
 	}
+	in_live(outside, repository, source, id, exclusive, work).await
+}
+
+/// One session of [`with_lease`] in the requested mode.
+async fn in_live<'o, T: Send + 'static>(
+	outside: &'o mut crate::OutsideTx,
+	repository: &'o dyn HomeGenerationRepository,
+	source: &'o str,
+	id: Uuid,
+	exclusive: bool,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn HomeGenerationScope,
+		&'s Intent,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
 	let record = repository.load(id).await?;
 	let intent: Intent = serde_json::from_value(record.binding.clone())?;
 	if record.cancelled
@@ -54,12 +67,13 @@ pub async fn with_lease<'o, T: Send + 'static>(
 	{
 		return Err(Error::Forbidden);
 	}
+	let (record, intent) = (&record, &intent);
 	crate::ports::generation::foreign::home::in_saved(
 		repository,
 		outside,
-		record.clone(),
+		record,
 		exclusive,
-		move |scope, within| {
+		move |scope, _within| {
 			Box::pin(async move {
 				let current = scope.current(id).await?;
 				if current.cancelled
@@ -84,7 +98,7 @@ pub async fn with_lease<'o, T: Send + 'static>(
 				{
 					return Err(Error::Forbidden);
 				}
-				work(scope, &intent, within).await
+				work(scope, intent, std::marker::PhantomData).await
 			})
 		},
 	)

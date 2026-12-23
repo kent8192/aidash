@@ -26,7 +26,7 @@ async fn run_visible(scope: &mut dyn InspectionScope, run: &RunMetadata) -> Resu
 	}
 	.await;
 	match result {
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		other => other,
 	}
 }
@@ -109,7 +109,7 @@ pub async fn inspect(
 				let draft = scope.draft(registration.draft_id).await?;
 				match scope.authorize_draft(&draft).await {
 					Ok(()) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				let sessions = scope

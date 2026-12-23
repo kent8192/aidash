@@ -171,55 +171,76 @@ impl FixtureEnv {
 			)
 			.await
 			.unwrap();
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("conducted"), true)
-				.value(Alias::new("node_readable"), true)
-				.and_where(Expr::col("id").eq(Expr::value(card.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card.id)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("conducted"), true)
+					.value(Alias::new("node_readable"), true)
+					.and_where(Expr::col("id").eq(Expr::value(card.id)));
+			},
 		)
-		.execute(&mut **tx)
 		.await
 		.unwrap();
 
+		let run = self
+			.seed_agent_run(tx, card.id, root.id, aidash_domain::tool::conductor::ID)
+			.await;
+		(card.id, run)
+	}
+
+	/// A live Run of `agent` on `task_id`.
+	pub async fn seed_agent_run(
+		&self,
+		tx: &mut native::Transaction,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent: &str,
+	) -> RunMetadata {
 		let run_id = Uuid::new_v4();
 		let home_node = self.store.deployment.node(self.node.clone()).to_string();
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"task_id",
-						"thread_id",
-						"home_node",
-						"node",
-						"created_at",
-						"agent_id",
-						"agent_version",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					run_id.into_value(),
-					self.tenant.clone().into_value(),
-					root.id.into_value(),
-					card.id.into_value(),
-					home_node.into_value(),
-					self.node.as_str().to_owned().into_value(),
-					chrono::Utc::now().into_value(),
-					aidash_domain::tool::conductor::ID.into_value(),
-					"1.0.0".into_value(),
-				])
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_fresh_row(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"home_node",
+							"node",
+							"created_at",
+							"agent_id",
+							"agent_version",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						run_id.into_value(),
+						self.tenant.clone().into_value(),
+						task_id.into_value(),
+						thread_id.into_value(),
+						home_node.into_value(),
+						self.node.as_str().to_owned().into_value(),
+						chrono::Utc::now().into_value(),
+						agent.to_owned().into_value(),
+						"1.0.0".into_value(),
+					]);
+			},
 		)
-		.execute(&mut **tx)
 		.await
 		.unwrap();
 
-		let run: RunMetadata = crate::database::query_as(
+		crate::database::query_as(
 			&Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new("task_executions"))
@@ -228,8 +249,7 @@ impl FixtureEnv {
 		)
 		.fetch_one(&mut **tx)
 		.await
-		.unwrap();
-		(card.id, run)
+		.unwrap()
 	}
 
 	fn stream(&self, card_id: Uuid) -> Stream {
@@ -361,6 +381,11 @@ impl FixtureEnv {
 	}
 
 	pub async fn hide_run_from(&self, revision: i64, subject: &str, run_id: Uuid) {
+		self.hide_from(revision, subject, "run", run_id).await;
+	}
+
+	/// Deny `subject` to read one resource of `kind`, and nothing else.
+	pub async fn hide_from(&self, revision: i64, subject: &str, kind: &str, id: Uuid) {
 		let bundle = serde_json::from_value(json!({
 			"tenant": self.tenant,
 			"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
@@ -373,11 +398,11 @@ impl FixtureEnv {
 					"resources": {"kinds": ["*"]}
 				},
 				{
-					"id": "hide-run",
+					"id": "hide-one",
 					"effect": "deny",
 					"subjects": {"ids": [subject]},
-					"actions": ["run.read"],
-					"resources": {"kinds": ["run"], "ids": [run_id.to_string()]}
+					"actions": [format!("{kind}.read")],
+					"resources": {"kinds": [kind], "ids": [id.to_string()]}
 				}
 			]
 		}))

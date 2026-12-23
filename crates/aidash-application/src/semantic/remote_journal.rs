@@ -80,7 +80,10 @@ pub async fn claim(
 							.receipt
 							.ok_or(Error::RemoteSemantic(Failure::ProviderContract))?,
 					)?;
-					return Ok(Outcome::Ready(Box::new(receipt)));
+					return Ok(Outcome::Ready {
+						receipt: Box::new(receipt),
+						fence: record.fence,
+					});
 				}
 				ClaimPlan::Rejected(failure) => return Err(Error::RemoteSemantic(failure)),
 				ClaimPlan::Expired { failures, delay } => {
@@ -140,6 +143,9 @@ pub async fn dispatched(
 }
 /// `corpus_digest` is the Home Thread corpus read before the retrieval; a
 /// later reuse step is admitted only while the corpus still has it.
+///
+/// Native memory rows come before the operation row in the lock hierarchy
+/// (ADR 0256), so they are recorded first and roll back with a refused attempt.
 pub async fn complete(
 	repository: &dyn JournalRepository,
 	outside: &mut OutsideTx,
@@ -149,7 +155,22 @@ pub async fn complete(
 ) -> Result<()> {
 	with_journal(repository, outside, |scope, _within| {
 		Box::pin(async move {
-			let record = scope.current(attempt).await?;
+			scope.record_native(receipt).await?;
+
+			let record = match scope.current(attempt).await {
+				Err(Error::RemoteSemantic(Failure::Pending)) => {
+					// A save whose commit reply was lost finds its own attempt stored.
+					let stored = scope.locked(attempt.operation_id).await?;
+					if stored.state == "READY"
+						&& stored.attempt_id == Some(attempt.id)
+						&& stored.fence == attempt.fence
+					{
+						return scope.commit().await;
+					}
+					return Err(Error::RemoteSemantic(Failure::Pending));
+				}
+				record => record?,
+			};
 			if record.id != receipt.operation_id
 				|| record.digest != receipt.operation_digest
 				|| record.home_node != receipt.home_node
@@ -161,7 +182,6 @@ pub async fn complete(
 			for source in &receipt.sources {
 				scope.record_source(receipt, source).await?
 			}
-			scope.record_native(receipt).await?;
 			scope.complete_operation(receipt, corpus_digest).await?;
 			scope.complete_attempt(attempt).await?;
 			Ok(())

@@ -10,9 +10,10 @@
 //! (including inline calls) before cutover or rollback. They can ignore a
 //! future retry time after an earlier scan and write an unfenced failure.
 use super::*;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking, queries};
 use aidash_application::{
 	TaskGroup,
-	task_group::{ChildContext, DrainSupervisor, current_drain_supervisor},
+	task_group::{ChildContext, DrainSupervisor},
 };
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
@@ -42,6 +43,27 @@ pub(super) struct LeaseKey {
 	pub(super) attempts: i64,
 	pub(super) owner_token: Uuid,
 	pub(super) fence: Option<aidash_domain::scratch::execution_pod::ExecutionFence>,
+	/// The concurrent transfers and renewals of one claim lock the same rows
+	/// without waiting. They take turns here, so that none of them reports
+	/// another as a foreign owner.
+	turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LeaseKey {
+	/// Hold this only across one short transaction, never across a transfer.
+	pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+		self.turn.lock().await
+	}
+}
+
+/// The context of a child that does part of this publication: it must still
+/// find the Visibility Epoch its caller is held to. A renewal is not such work.
+pub(super) fn correlated(supervisor: &DrainSupervisor) -> ChildContext {
+	let context = ChildContext::new().abort_under(supervisor.clone());
+	match crate::database::visibility::inherited() {
+		Some(epoch) => context.with_expected_epoch(epoch),
+		None => context,
+	}
 }
 
 pub(super) fn clock() -> SimpleExpr {
@@ -58,21 +80,19 @@ pub(super) async fn now(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc
 }
 
 async fn try_key(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-	let query = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_try_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("drive-job:{id}")).into(),
-					Expr::value(0_i64).into(),
-				],
-			)],
-		))
-		.to_string(PostgresQueryBuilder);
-	if !crate::database::native::query_scalar::<bool>(&query)
-		.scalar_one(tx)
-		.await?
+	if !crate::database::lock_order::try_advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(id),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("drive-job:{id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await?
 	{
 		return Err(Error::SweepBusy("Drive job"));
 	}
@@ -89,6 +109,24 @@ fn live_predicate(tenant: &str, job_id: Uuid, attempts: i64, owner_token: Uuid) 
 		.and(db::col("retry_at").gt(clock()))
 }
 
+/// Lock the row of a job if it still matches `query`, without waiting.
+async fn lock_job(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	query: reinhardt::query::SelectStatement,
+) -> Result<Option<crate::database::native::Row>> {
+	lock_order::query_optional(
+		tx,
+		LockResource::DriveJobs,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		query,
+		None,
+	)
+	.await
+}
+
 pub(super) async fn require_token(
 	tx: &mut dyn TransactionExecutor,
 	lease: &LeaseKey,
@@ -103,10 +141,8 @@ pub(super) async fn require_token(
 			lease.attempts,
 			lease.owner_token,
 		))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	if db::rows::<Value>(tx, &query).await?.is_empty() {
+	if lock_job(tx, lease.job_id, query).await?.is_none() {
 		return Err(Error::Unavailable("Drive job lease lost".into()));
 	}
 	Ok(())
@@ -127,10 +163,17 @@ pub(super) async fn claim(
 				.and_where(db::col("id").eq(Expr::value(id)))
 				.and_where(db::col("state").eq("pending"))
 				.and_where(db::due())
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let Some(job) = db::rows::<Job>(tx, &query).await?.pop() else {
+			let Some(job) = crate::database::lock_order::queries::query_optional_model::<Job>(
+				tx,
+				crate::database::lock_order::LockResource::DriveJobs,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				query,
+			)
+			.await?
+			else {
 				return Ok(None);
 			};
 			let owner_token = Uuid::new_v4();
@@ -157,6 +200,7 @@ async fn renew_lease(
 	lease: &LeaseKey,
 	expected_until: DateTime<Utc>,
 ) -> Result<DateTime<Utc>> {
+	let _turn = lease.turn().await;
 	let scope = TenancyScope::tenant(&lease.tenant)?;
 	store
 		.control_pool
@@ -182,10 +226,8 @@ async fn renew_lease(
 					)
 					.and(db::col("retry_at").eq(Expr::value(expected_until))),
 				)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			if db::rows::<Value>(tx.as_mut(), &query).await?.is_empty() {
+			if lock_job(tx.as_mut(), lease.job_id, query).await?.is_none() {
 				return Err(Error::Unavailable("Drive job lease lost".into()));
 			}
 			let until = now(tx.as_mut()).await? + LEASE;
@@ -197,10 +239,6 @@ async fn renew_lease(
 				[("retry_at", Expr::value(until).into())],
 			)
 			.await?;
-			#[derive(Deserialize)]
-			struct StagingId {
-				id: Uuid,
-			}
 			let active_staging = Query::select()
 				.column("id")
 				.from("drive_job_staging")
@@ -208,14 +246,17 @@ async fn renew_lease(
 				.and_where(db::col("job_id").eq(Expr::value(lease.job_id)))
 				.and_where(db::col("owner_token").eq(Expr::value(lease.owner_token)))
 				.and_where(db::col("lease_until").gt(clock()))
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let ids: Vec<Uuid> = db::rows::<StagingId>(tx.as_mut(), &active_staging)
-				.await?
-				.into_iter()
-				.map(|row| row.id)
-				.collect();
+			let ids = queries::locked_ids(
+				tx.as_mut(),
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				active_staging,
+				"id",
+			)
+			.await?;
 			if !ids.is_empty() {
 				let (sql, values) = Query::update()
 					.table("drive_job_staging")
@@ -236,33 +277,50 @@ async fn renew_lease(
 		.await
 }
 
-async fn renew_with_timeout(
+/// Renew once on a task of its own. A renewal cut short leaves that task's root
+/// unusable, never the root the caller settles the job with.
+async fn renew_apart(
 	outside: &mut OutsideTx,
+	supervisor: &DrainSupervisor,
 	store: &Store,
 	lease: &LeaseKey,
 	expected_until: DateTime<Utc>,
 ) -> Result<DateTime<Utc>> {
+	let (store, lease) = (store.clone(), lease.clone());
+	let mut group = TaskGroup::<Result<DateTime<Utc>>>::new();
+	group
+		.try_spawn_root_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			move |child| {
+				Box::pin(async move { renew_lease(child, &store, &lease, expected_until).await })
+			},
+		)
+		.map_err(draining)?;
 	// Don't let control-pool admission suspend the uploader indefinitely.
 	// An unknown renewal outcome is resolved by the fence.
-	tokio::time::timeout(
-		Duration::from_secs(5),
-		renew_lease(outside, store, lease, expected_until),
-	)
-	.await
-	.map_err(|_| Error::Unavailable("Drive job renewal timed out".into()))?
+	tokio::time::timeout(Duration::from_secs(5), group.join_first())
+		.await
+		.map_err(|_| Error::Unavailable("Drive job renewal timed out".into()))?
+		.value
+}
+
+fn draining(error: aidash_application::task_group::DrainError) -> Error {
+	Error::Unavailable(format!("Drive publication draining: {error}"))
 }
 
 async fn renew_loop<T>(
 	outside: &mut OutsideTx,
+	supervisor: DrainSupervisor,
 	store: Store,
 	lease: LeaseKey,
 	latest: Arc<Mutex<(DateTime<Utc>, Instant)>>,
 ) -> Result<T> {
 	loop {
-		let next_renew_at = latest.lock().unwrap_or_else(PoisonError::into_inner).1;
+		let (expected_until, next_renew_at) =
+			*latest.lock().unwrap_or_else(PoisonError::into_inner);
 		tokio::time::sleep_until(next_renew_at).await;
-		let expected_until = latest.lock().unwrap_or_else(PoisonError::into_inner).0;
-		let next_until = renew_with_timeout(outside, &store, &lease, expected_until).await?;
+		let next_until = renew_apart(outside, &supervisor, &store, &lease, expected_until).await?;
 		let next_at = Instant::now() + RENEW_AFTER;
 		*latest.lock().unwrap_or_else(PoisonError::into_inner) = (next_until, next_at);
 	}
@@ -276,31 +334,32 @@ async fn run_during_group<T: Send + 'static>(
 	supervisor: DrainSupervisor,
 	work: impl for<'w> FnOnce(&'w mut OutsideTx) -> BoxFuture<'w, Result<T>> + Send + 'static,
 ) -> Result<T> {
-	let context = || ChildContext::new().abort_under(supervisor.clone());
-	let renew_latest = Arc::clone(&latest);
 	let renew_store = store.clone();
+	let scope = crate::database::task_scope::CapturedTaskScope::capture();
 	let mut group = TaskGroup::<Result<T>>::new();
-	if let Err(error) = group.try_spawn_root_with_context(outside, context(), work) {
-		return Err(Error::Unavailable(format!(
-			"Drive publication draining: {error}"
-		)));
-	}
-	if let Err(error) =
-		group.try_spawn_root_with_context(outside, context(), move |renew_outside| {
-			Box::pin(renew_loop::<T>(
-				renew_outside,
-				renew_store,
-				lease,
-				renew_latest,
-			))
-		}) {
+	group
+		.try_spawn_root_with_context(outside, correlated(&supervisor), move |child| {
+			Box::pin(scope.scope(work(child)))
+		})
+		.map_err(draining)?;
+	let context = ChildContext::new().abort_under(supervisor.clone());
+	if let Err(error) = group.try_spawn_root_with_context(outside, context, move |child| {
+		Box::pin(renew_loop::<T>(
+			child,
+			supervisor,
+			renew_store,
+			lease,
+			latest,
+		))
+	}) {
 		group.abort_and_join().await;
-		return Err(Error::Unavailable(format!(
-			"Drive publication draining: {error}"
-		)));
+		return Err(draining(error));
 	}
 	let outcome = group.join_first().await;
 	outcome.apply_refusal_note();
+	if outcome.visibility_stale {
+		crate::database::visibility::adopt_stale_child();
+	}
 	outcome.value
 }
 
@@ -309,6 +368,7 @@ pub(super) struct Claim<'a> {
 	owner_token: Uuid,
 	until: DateTime<Utc>,
 	renew_at: Instant,
+	turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<'a> Claim<'a> {
@@ -318,6 +378,7 @@ impl<'a> Claim<'a> {
 			owner_token,
 			until,
 			renew_at: Instant::now() + RENEW_AFTER,
+			turn: Arc::default(),
 		}
 	}
 
@@ -335,6 +396,7 @@ impl<'a> Claim<'a> {
 			attempts: self.job.attempts,
 			owner_token: self.owner_token,
 			fence: self.job.plan.fence,
+			turn: Arc::clone(&self.turn),
 		}
 	}
 
@@ -356,10 +418,8 @@ impl<'a> Claim<'a> {
 			.column("id")
 			.from("drive_jobs")
 			.and_where(self.live())
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		Ok(!db::rows::<Value>(tx, &query).await?.is_empty())
+		Ok(lock_job(tx, self.job.id, query).await?.is_some())
 	}
 
 	pub(super) async fn require(&self, tx: &mut dyn TransactionExecutor) -> Result<()> {
@@ -380,28 +440,21 @@ impl<'a> Claim<'a> {
 		work: impl for<'w> FnOnce(&'w mut OutsideTx) -> BoxFuture<'w, Result<T>> + Send + 'static,
 	) -> Result<T> {
 		let lease = self.lease_key();
-		if Instant::now() >= self.renew_at {
-			let next = renew_with_timeout(outside, store, &lease, self.until).await?;
-			self.until = next;
-			self.renew_at = Instant::now() + RENEW_AFTER;
-		}
-		let latest = Arc::new(Mutex::new((self.until, self.renew_at)));
-		let result = match current_drain_supervisor() {
-			Some(supervisor) => {
-				run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work).await
+		// A supervisor of its own, not only the enclosing one: `work` may spawn
+		// further tasks, and a job must not be settled before they are gone.
+		crate::database::provider_io::with_local_drain(async |supervisor| {
+			if Instant::now() >= self.renew_at {
+				self.until = renew_apart(outside, &supervisor, store, &lease, self.until).await?;
+				self.renew_at = Instant::now() + RENEW_AFTER;
 			}
-			None => {
-				crate::database::provider_io::with_local_drain(async |supervisor| {
-					run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work)
-						.await
-				})
-				.await
-			}
-		};
-		let (until, renew_at) = *latest.lock().unwrap_or_else(PoisonError::into_inner);
-		self.until = until;
-		self.renew_at = renew_at;
-		result
+			let latest = Arc::new(Mutex::new((self.until, self.renew_at)));
+			let result =
+				run_during_group(outside, store, lease, Arc::clone(&latest), supervisor, work)
+					.await;
+			(self.until, self.renew_at) = *latest.lock().unwrap_or_else(PoisonError::into_inner);
+			result
+		})
+		.await
 	}
 
 	pub(super) async fn during<T: Send + 'static>(
@@ -412,6 +465,26 @@ impl<'a> Claim<'a> {
 	) -> Result<T> {
 		self.during_root(outside, store, move |_child| Box::pin(work))
 			.await
+	}
+
+	/// Wait for a transfer slot while this claim keeps renewing. Hold it from
+	/// the reservation until adoption.
+	pub(super) async fn transfer_slot(
+		&mut self,
+		outside: &mut OutsideTx,
+		store: &Store,
+	) -> Result<tokio::sync::OwnedSemaphorePermit> {
+		let slots = Arc::clone(&store.scratch_upload_slots);
+		if let Ok(slot) = Arc::clone(&slots).try_acquire_owned() {
+			return Ok(slot);
+		}
+		self.during(outside, store, async move {
+			slots
+				.acquire_owned()
+				.await
+				.map_err(|error| Error::Internal(error.to_string()))
+		})
+		.await
 	}
 
 	/// Original files and optimistic merges use exactly the same handoff.
@@ -429,23 +502,53 @@ impl<'a> Claim<'a> {
 			.and_where(db::col("tenant").eq(self.job.tenant.as_str()))
 			.and_where(db::col("id").eq(Expr::value(self.job.drive_id)))
 			.and_where(db::col("node").eq(self.job.plan.node.as_str()))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Value>(tx, &drive).await?.is_empty() {
+		if crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Drives,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				self.job.drive_id,
+			)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			drive,
+			None,
+		)
+		.await?
+		.is_none()
+		{
 			return Err(Error::Forbidden);
 		}
 		self.require(tx).await?;
 		if digests.is_empty() {
 			return Ok(());
 		}
+		let mut sorted_digests = digests.to_vec();
+		sorted_digests.sort_unstable();
+		sorted_digests.dedup();
 		let query = db::select("core_blobs", &self.job.tenant)
-			.and_where(db::col("digest").is_in(digests.iter().copied()))
+			.and_where(db::col("digest").is_in(sorted_digests.iter().copied()))
 			.order_by("digest", Order::Asc)
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Digest>(tx, &query).await?.len() != digests.len() {
+		let locked = crate::database::lock_order::queries::query_all_models::<Digest>(
+			tx,
+			crate::database::lock_order::LockResource::CoreBlobs,
+			sorted_digests
+				.iter()
+				.map(|digest| {
+					crate::database::lock_order::LockKey::Text(format!(
+						"{}:{digest}",
+						self.job.tenant
+					))
+				})
+				.collect(),
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?;
+		if locked.len() != sorted_digests.len() {
 			return Err(Error::Internal("A reused Drive blob was collected".into()));
 		}
 		Ok(())
@@ -462,13 +565,12 @@ impl<'a> Claim<'a> {
 		let result = serde_json::to_value(publication)?;
 		self.finish(tx.as_mut(), "finished", &result, release)
 			.await?;
-		reconcile::release_job_staging_in(
+		reconcile::expire_job_staging_in(
 			store,
 			tx,
 			&self.job.tenant,
 			self.job.id,
 			self.owner_token,
-			false,
 		)
 		.await?;
 		Ok(result)
@@ -537,13 +639,12 @@ impl<'a> Claim<'a> {
 					report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
 					let result = failed_publication(job.id, &error);
 					self.finish(tx.as_mut(), "failed", &result, true).await?;
-					reconcile::release_job_staging_in(
+					reconcile::expire_job_staging_in(
 						store,
 						tx,
 						&job.tenant,
 						job.id,
 						self.owner_token,
-						false,
 					)
 					.await?;
 					return Ok(Settled::Failed(result));
@@ -571,17 +672,8 @@ impl<'a> Claim<'a> {
 					)
 					.await?;
 				}
-				// Release this attempt's staging reservations before clearing
-				// `owner_token`, so an immediate retry never waits on its own lease.
-				reconcile::release_job_staging_in(
-					store,
-					tx,
-					&job.tenant,
-					job.id,
-					self.owner_token,
-					true,
-				)
-				.await?;
+				reconcile::expire_job_staging_in(store, tx, &job.tenant, job.id, self.owner_token)
+					.await?;
 				Ok(Settled::Retry(error))
 			})
 			.await?;

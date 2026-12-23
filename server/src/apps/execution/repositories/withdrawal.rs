@@ -18,7 +18,7 @@ use aidash_application::{
 use aidash_domain::capabilities::operations::withdrawal::{Change, Snapshot, WriterStop};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
 use serde_json::Value;
@@ -62,19 +62,23 @@ async fn lock_rows(
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(area).into()]),
 			))
 			.to_owned(),
-		LockType::Update,
+		vec![crate::database::lock_order::LockKey::Uuid(area)],
+		crate::database::lock_order::LockMode::Update,
 	)
 	.await?
 	.ok_or_else(|| crate::Error::NotFound("area unavailable".into()))?;
-	let operation: Operation = crate::database::native::query_as(
-		&sessions::select("core_operations")
+	let operation: Operation = crate::database::lock_order::queries::query_one_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::CoreOperations,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		sessions::select("core_operations")
 			.and_where(SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(id).into()]),
 			))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut **tx)
 	.await?;
 	Ok((area, operation))
 }
@@ -262,7 +266,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		operation: Uuid,
-		refusal: Option<Value>,
+		_refusal: Option<Value>,
 	) -> Result<Value> {
 		// A Pod operation has no `/v1` record: stop the Run's foreground work in
 		// its Pod, and report a stop only when the Runner shows it ended (#745).
@@ -361,15 +365,8 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				return pod_cancel(self.store, outside, &row).await;
 			}
 		}
-		operations::remote(
-			self.store,
-			outside,
-			reqwest::Method::POST,
-			&format!("/v1/operations/{operation}/cancel"),
-			refusal,
-		)
-		.await
-		.map_err(Into::into)
+		// A retired writer cannot supply a stop proof.
+		Err(aidash_application::Error::Forbidden)
 	}
 }
 

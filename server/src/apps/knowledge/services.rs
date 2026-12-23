@@ -7,7 +7,9 @@ pub use super::models::states;
 pub mod entries;
 pub(crate) mod keyless_embedding_backfill;
 pub(crate) mod memory_learning;
+pub(crate) mod memory_lookup;
 pub(crate) mod memory_models;
+pub(crate) mod memory_promotion;
 pub mod memory_recovery;
 pub mod native_memory;
 
@@ -25,3 +27,5 @@ pub mod memory_impact;
 
 pub(crate) mod remote_memory;
 pub(crate) mod remote_memory_models;
+
+pub(crate) mod memory_edit;

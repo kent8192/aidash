@@ -19,7 +19,9 @@ pub trait GenerationEmbeddingAuthority: Send {
 #[async_trait]
 pub trait GenerationEmbeddingRepository: Send + Sync {
 	fn node_id(&self) -> &str;
-	/// Atomically charge and reserve every ancestor request, rolling back on error or drop.
+	/// Atomically charge and reserve every ancestor request, rolling back on
+	/// error or drop. A request that stopped or expired, or whose approval or
+	/// policy ended since it was approved, is refused in that transaction.
 	async fn reserve_all(
 		&self,
 		outside: &mut crate::OutsideTx,

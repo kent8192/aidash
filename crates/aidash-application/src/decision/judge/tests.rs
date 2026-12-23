@@ -727,6 +727,24 @@ async fn an_allowance_spent_on_a_later_route_still_leaves_the_call_to_a_person()
 	assert!(matches!(ruling, Ruling::AllowanceSpent), "{ruling:?}");
 	assert_eq!(fixture.dispatched(), [0]);
 	assert!(fixture.recorded().is_empty());
+
+	// Arrange: the first of two batches on one Route is refused after it used
+	// the last call.
+	let fixture = Fixture {
+		allowance: 1,
+		..Fixture::new(Mode::Enforce).split()
+	}
+	.replying(0, Reply::Refused);
+
+	// Act
+	let ruling = rule_as(&fixture, Case::new(), Restrictions::default())
+		.await
+		.unwrap();
+
+	// Assert
+	assert!(matches!(ruling, Ruling::AllowanceSpent), "{ruling:?}");
+	assert_eq!(fixture.dispatched(), [0]);
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]

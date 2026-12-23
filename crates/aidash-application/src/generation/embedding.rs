@@ -86,15 +86,12 @@ pub async fn reserve_many(
 	.await
 }
 
-/// All checks precede this transaction, including when native callers suspend leases.
-pub async fn reserve_approved(
-	outside: &mut crate::OutsideTx,
+/// The one provider and the union of the ancestors that `approved` charges, or
+/// `None` when no generated Agent is involved.
+pub fn charged(
 	approved: Vec<Approved>,
-	repository: Arc<dyn GenerationEmbeddingRepository>,
-	thread: Uuid,
-	input: EmbeddingInput<'_>,
-	origin: Origin,
-) -> Result<Option<Reservation>> {
+	deployment: &str,
+) -> Result<Option<(EntityRef, Vec<Uuid>)>> {
 	let mut requests = std::collections::BTreeSet::new();
 	let mut reference = None;
 	for Approved {
@@ -103,7 +100,7 @@ pub async fn reserve_approved(
 		requests: jobs,
 	} in approved
 	{
-		if node != repository.node_id() {
+		if node != deployment {
 			return Err(Error::Forbidden);
 		}
 		if reference
@@ -115,10 +112,22 @@ pub async fn reserve_approved(
 		reference = Some(provider);
 		requests.extend(jobs);
 	}
-	let Some(reference) = reference else {
+	Ok(reference.map(|reference| (reference, requests.into_iter().collect())))
+}
+
+/// Charge what was approved. An approval ends with its lease, so the repository
+/// decides again in the transaction that charges.
+pub async fn reserve_approved(
+	outside: &mut crate::OutsideTx,
+	approved: Vec<Approved>,
+	repository: Arc<dyn GenerationEmbeddingRepository>,
+	thread: Uuid,
+	input: EmbeddingInput<'_>,
+	origin: Origin,
+) -> Result<Option<Reservation>> {
+	let Some((reference, requests)) = charged(approved, repository.node_id())? else {
 		return Ok(None);
 	};
-	let requests: Vec<_> = requests.into_iter().collect();
 	let request_bytes = i64::try_from(input.byte_len())
 		.map_err(|_| Error::Invalid("embedding input reservation overflow".into()))?;
 	let attempt = Attempt {

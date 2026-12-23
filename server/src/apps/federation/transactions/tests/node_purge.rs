@@ -94,10 +94,11 @@ fn fixture_blob_path(root: &std::path::Path, id: Uuid) -> std::path::PathBuf {
 	let digest = aidash_server::capabilities::objects::digest(&fixture_bytes(id));
 	root.join("tenants")
 		.join(aidash_server::capabilities::objects::digest(b"acme"))
-		.join("sha256")
+		.join("sha256-g")
 		.join(&digest[..2])
 		.join(&digest[2..4])
 		.join(digest)
+		.join("g1")
 }
 async fn file(node: &Node, thread: Uuid) -> Uuid {
 	let area = Uuid::new_v4();
@@ -107,11 +108,13 @@ async fn file(node: &Node, thread: Uuid) -> Uuid {
         .bind(area).bind(&node.address).bind(thread).execute(driver).await.unwrap();
 	let bytes = fixture_bytes(id);
 	let digest = aidash_server::capabilities::objects::digest(&bytes);
-	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ('acme',$1,4)")
-		.bind(&digest)
-		.execute(driver)
-		.await
-		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blobs(tenant,digest,size,storage_generation) VALUES ('acme',$1,4,1)",
+	)
+	.bind(&digest)
+	.execute(driver)
+	.await
+	.unwrap();
 	sqlx::query("INSERT INTO core_objects(id,tenant,area_id,kind,digest,size) VALUES ($1,'acme',$2,'working',$3,4)").bind(id).bind(area).bind(&digest).execute(driver).await.unwrap();
 	sqlx::query("INSERT INTO core_quotas(tenant,used_bytes) VALUES ('acme',4) ON CONFLICT(tenant) DO UPDATE SET used_bytes=core_quotas.used_bytes+4").execute(driver).await.unwrap();
 	let path = fixture_blob_path(&node.f.store.capabilities.0.storage, id);
@@ -273,11 +276,9 @@ async fn purge_and_expire(node: &Node, target: &str) {
 		.into_iter()
 		.find(|row| row.node == target)
 		.unwrap();
-	aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async |outside| {
-			node_purge::purge_node(outside, &node.f.store, deletion).await
-		}),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		node_purge::purge_node(outside, &node.f.store, deletion).await
+	}))
 	.await
 	.unwrap();
 	sqlx::query("UPDATE node_deletions SET purged_at=clock_timestamp()-interval '366 days' WHERE tenant='acme' AND node=$1 AND purged_at IS NOT NULL").bind(target).execute(node.f.store.pool.fixture_driver()).await.unwrap();

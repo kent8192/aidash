@@ -641,7 +641,7 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 			.atomic(&scope, async |tx| current.require(tx, false).await)
 			.await
 			.unwrap();
-		dispatch.unwrap().begin().await?;
+		dispatch.unwrap().begin(None).await?;
 		panic!("a superseded claim was admitted");
 	})
 	.await;

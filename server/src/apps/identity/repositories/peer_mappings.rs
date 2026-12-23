@@ -18,8 +18,7 @@ use aidash_domain::nodes::{DeploymentId, NodeAddress, NodeName};
 use aidash_domain::tenancy::TenantName;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, LockType, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SimpleExpr,
+	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -251,26 +250,21 @@ impl MappingWrite for WriteScope<'_> {
 	}
 	async fn credential_subject(&mut self, tenant: &str, id: Uuid) -> Result<Option<String>> {
 		let result: NativeResult<Option<String>> = async {
-			Ok({
-				let query_bind_1 = tenant;
-				let query_bind_2 = id;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(Alias::new("subject"))))
-						.from(Alias::new("authorization_credentials"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(tenant = ? AND id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **self.tx)
-				.await?
-			})
+			use reinhardt::query::ExprTrait;
+			crate::database::lock_order::scalar_optional(
+				&mut *self.tx,
+				crate::database::lock_order::LockResource::AuthorizationCredentials,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.expr(SimpleExpr::from(Expr::col(Alias::new("subject"))))
+					.from(Alias::new("authorization_credentials"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await
 		}
 		.await;
 		result.map_err(Into::into)
@@ -502,14 +496,13 @@ impl<A: std::ops::DerefMut<Target = Access> + Send> MappingAccess for AccessScop
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>> {
-		if !crate::database::gateway_locks::found(
+		if !crate::database::lock_order::gateway_found_late(
 			&mut **self.access.tx,
-			"public.aidash_lock_peer_mapping(?, ?, ?)",
-			vec![
-				Expr::value(node.as_str()).into(),
-				Expr::value(source.to_string()).into(),
-				Expr::value(subject).into(),
-			],
+			crate::database::lock_order::GatewayLock::PeerMapping {
+				node: node.as_str().to_owned(),
+				source: source.to_string(),
+				subject: subject.to_owned(),
+			},
 		)
 		.await?
 		{

@@ -3,9 +3,12 @@
 //! via a durable per-person claim with a monotonic fencing generation and
 //! database-clock lease expiry so no DB transaction or advisory lock ever spans
 //! Secret Store I/O.
-use super::super::models::{
-	database_time,
-	site_signins::{SiteSignin as Record, SiteSigninClaim as ClaimRecord},
+use super::super::{
+	models::{
+		database_time,
+		site_signins::{SiteSignin as Record, SiteSigninClaim as ClaimRecord},
+	},
+	services::secret_authority::Authority,
 };
 use aidash_application::{
 	Error, Result,
@@ -17,7 +20,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use reinhardt::{
 	db::{backends::TransactionExecutor, orm::Model},
-	query::{Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use uuid::Uuid;
 
@@ -25,7 +28,12 @@ use uuid::Uuid;
 pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 }
-
+/// [`NativeRepository`] for one person's change: it happens only if that
+/// person may still make it (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
+}
 fn framework(e: impl Into<reinhardt::core::exception::Error>) -> Error {
 	crate::Error::from(e.into()).into()
 }
@@ -66,14 +74,7 @@ async fn require_claim(
 	claim: Claim,
 ) -> crate::Result<()> {
 	let now = database_time(tx).await?;
-	let key = owner_key(tenant, subject);
-	let current = ClaimRecord::objects()
-		.filter(ClaimRecord::field_owner_key().eq(key.as_str()))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
+	let current = lock_claim_row(tx, tenant, subject).await?;
 	let valid = current.is_some_and(|row| {
 		row.tenant == tenant
 			&& row.subject == subject
@@ -94,17 +95,19 @@ async fn lock_claim_row(
 	subject: &str,
 ) -> crate::Result<Option<ClaimRecord>> {
 	let key = owner_key(tenant, subject);
-	let row = crate::database::native::query_as::<ClaimRecord>(
-		&Query::select()
-			.column(reinhardt::query::ColumnRef::Asterisk)
+	crate::database::lock_order::queries::query_optional_model::<ClaimRecord>(
+		tx,
+		crate::database::lock_order::LockResource::SiteSigninClaims,
+		vec![crate::database::lock_order::LockKey::Text(key.clone())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
 			.from("site_signin_claims")
 			.and_where(Expr::col("owner_key").eq(Expr::value(key)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
-	.await?;
-	Ok(row)
+	.await
 }
 async fn run_scoped<T: Send + 'static>(
 	pool: &crate::database::native::Pool,
@@ -122,6 +125,165 @@ async fn run_scoped<T: Send + 'static>(
 	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
 	output.apply_refusal_note();
 	output.value.map_err(Into::into)
+}
+impl NativeRepository {
+	async fn upsert_fenced_with(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		row: &SiteSignin,
+		authority: Option<Authority>,
+	) -> Result<()> {
+		if row.tenant != tenant || row.subject != subject {
+			return Err(Error::Forbidden);
+		}
+		let tenant_owned = tenant.to_owned();
+		let subject_owned = subject.to_owned();
+		let row = row.clone();
+		run_scoped(&self.pool, tenant, async move |tx| {
+			// Re-check authority before taking claim/row locks so lock order
+			// matches DashboardIdentities -> site_signin_claims -> SiteSignins.
+			if let Some(authority) = &authority {
+				authority.require(tx).await?;
+			}
+			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
+			let exists = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
+				.await
+				.map_err(|e| crate::Error::Conflict(e.to_string()))?
+				.iter()
+				.any(|r| r.id == row.id);
+			let record = Record::build()
+				.id(row.id)
+				.tenant(row.tenant)
+				.subject(row.subject)
+				.domain(row.domain)
+				.secret_resource(row.secret_resource)
+				.pinned_version(row.pinned_version)
+				.size_bytes(row.size_bytes)
+				.saved_at(row.saved_at)
+				.finish();
+			if exists {
+				Record::objects()
+					.save_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			} else {
+				Record::objects()
+					.insert_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			Ok(())
+		})
+		.await
+	}
+	async fn mark_deleted_fenced_with(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		ids: &[Uuid],
+		authority: Option<Authority>,
+	) -> Result<()> {
+		let tenant_owned = tenant.to_owned();
+		let subject_owned = subject.to_owned();
+		let ids = ids.to_vec();
+		run_scoped(&self.pool, tenant, async move |tx| {
+			if let Some(authority) = &authority {
+				authority.require(tx).await?;
+			}
+			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
+			let rows = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
+				.await
+				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+			for id in ids {
+				let Some(row) = rows.iter().find(|r| r.id == id) else {
+					return Err(crate::Error::ForbiddenBecause(
+						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+					));
+				};
+				let record = Record::build()
+					.id(row.id)
+					.tenant(row.tenant.clone())
+					.subject(row.subject.clone())
+					.domain(row.domain.clone())
+					.secret_resource(row.secret_resource.clone())
+					.pinned_version(String::new())
+					.size_bytes(0)
+					.saved_at(row.saved_at)
+					.finish();
+				Record::objects()
+					.save_with_executor(tx.as_mut(), &record)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			Ok(())
+		})
+		.await
+	}
+}
+
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn list(&self, tenant: &str, subject: &str) -> Result<Vec<SiteSignin>> {
+		self.native.list(tenant, subject).await
+	}
+	async fn acquire_claim(
+		&self,
+		tenant: &str,
+		subject: &str,
+		lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
+		self.native
+			.acquire_claim(tenant, subject, lease_seconds)
+			.await
+	}
+	async fn release_claim(&self, tenant: &str, subject: &str, claim: Claim) -> Result<()> {
+		self.native.release_claim(tenant, subject, claim).await
+	}
+	async fn list_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+	) -> Result<Vec<SiteSignin>> {
+		self.native.list_fenced(tenant, subject, claim).await
+	}
+	async fn upsert_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		row: &SiteSignin,
+	) -> Result<()> {
+		self.native
+			.upsert_fenced_with(tenant, subject, claim, row, Some(self.authority.clone()))
+			.await
+	}
+	async fn mark_deleted_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		ids: &[Uuid],
+	) -> Result<()> {
+		self.native
+			.mark_deleted_fenced_with(tenant, subject, claim, ids, Some(self.authority.clone()))
+			.await
+	}
+	async fn remove_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<()> {
+		self.native.remove_fenced(tenant, subject, claim, id).await
+	}
+	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
+		self.native.subjects(tenant).await
+	}
 }
 
 #[async_trait]
@@ -271,43 +433,18 @@ impl Repository for NativeRepository {
 		claim: Claim,
 		row: &SiteSignin,
 	) -> Result<()> {
-		if row.tenant != tenant || row.subject != subject {
-			return Err(Error::Forbidden);
-		}
-		let tenant_owned = tenant.to_owned();
-		let subject_owned = subject.to_owned();
-		let row = row.clone();
-		run_scoped(&self.pool, tenant, async move |tx| {
-			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
-			let exists = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
-				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?
-				.iter()
-				.any(|r| r.id == row.id);
-			let record = Record::build()
-				.id(row.id)
-				.tenant(row.tenant)
-				.subject(row.subject)
-				.domain(row.domain)
-				.secret_resource(row.secret_resource)
-				.pinned_version(row.pinned_version)
-				.size_bytes(row.size_bytes)
-				.saved_at(row.saved_at)
-				.finish();
-			if exists {
-				Record::objects()
-					.save_with_executor(tx.as_mut(), &record)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			} else {
-				Record::objects()
-					.insert_with_executor(tx.as_mut(), &record)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			Ok(())
-		})
-		.await
+		self.upsert_fenced_with(tenant, subject, claim, row, None)
+			.await
+	}
+	async fn mark_deleted_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		ids: &[Uuid],
+	) -> Result<()> {
+		self.mark_deleted_fenced_with(tenant, subject, claim, ids, None)
+			.await
 	}
 	async fn remove_fenced(
 		&self,
@@ -320,12 +457,17 @@ impl Repository for NativeRepository {
 		let subject_owned = subject.to_owned();
 		run_scoped(&self.pool, tenant, async move |tx| {
 			require_claim(tx.as_mut(), &tenant_owned, &subject_owned, claim).await?;
-			if !list_in(tx.as_mut(), &tenant_owned, &subject_owned)
+			let rows = list_in(tx.as_mut(), &tenant_owned, &subject_owned)
 				.await
-				.map_err(|e| crate::Error::Conflict(e.to_string()))?
-				.iter()
-				.any(|r| r.id == id)
-			{
+				.map_err(|e| crate::Error::Conflict(e.to_string()))?;
+			let Some(row) = rows.iter().find(|r| r.id == id) else {
+				return Err(crate::Error::ForbiddenBecause(
+					aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+				));
+			};
+			// Only tombstones marked through mark_deleted_fenced (which checks
+			// authority) may be deleted here.
+			if !row.pinned_version.is_empty() {
 				return Err(crate::Error::Forbidden);
 			}
 			Record::objects()

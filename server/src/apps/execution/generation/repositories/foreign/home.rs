@@ -36,7 +36,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::{Value, json};
@@ -334,20 +334,21 @@ impl HomeGenerationScope for Scope<'_> {
 	async fn current(&mut self, id: Uuid) -> Result<Record> {
 		let access = &mut self.access;
 		let current: StoredIntent = {
-			let query_bind_1 = id;
-			crate::database::native::query_as(
-				&Query::select()
-					.column(Asterisk)
-					.from(Alias::new("generation_remote_intents"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.column(Asterisk)
+				.from(Alias::new("generation_remote_intents"))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let row = crate::database::lock_order::query_one(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteIntents,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
 			)
-			.fetch_one(&mut **access.tx)
-			.await?
+			.await?;
+			crate::database::native::Decode::decode(&row, &[])?
 		};
 		Ok(current.into())
 	}

@@ -195,6 +195,7 @@ pub(crate) mod approval_decider;
 pub(crate) mod approval_preferences;
 pub mod plan_connections;
 pub mod provider_credentials;
+pub mod retired_secrets;
 
 pub mod secret_store;
 

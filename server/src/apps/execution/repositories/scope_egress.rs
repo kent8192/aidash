@@ -26,6 +26,7 @@ use crate::{Error, Result, store::Store};
 
 mod accounting;
 mod authority;
+mod own_task;
 use accounting::Traffic;
 pub use authority::{RunCredentials, ScratchAuthority};
 
@@ -51,24 +52,26 @@ pub(crate) async fn post_web_traffic(
 		day: now.date_naive(),
 	};
 	// Called while `web_request::send` holds `&mut OutsideTx` on the parent task.
-	let (stopped, traffic) =
+	let (posted, traffic) =
 		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				let stopped = scoped_timed(outside, &store.pool, &tenant, async |tx| {
-					Ok(traffic
+				let posted = scoped_timed(outside, &store.pool, &tenant, async |tx| {
+					traffic
 						.post_for_tenant(&store, tx, &tenant, Some(run))
-						.await?
-						.stop)
+						.await
 				})
 				.await?;
-				Ok::<_, Error>((stopped, traffic))
+				if posted.paused {
+					store.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+				}
+				Ok::<_, Error>((posted, traffic))
 			})
 		})
 		.await
 		.map_err(|error| Error::Internal(error.to_string()))?
 		.value?;
 	traffic.observe(Some(run), now);
-	if stopped {
+	if posted.stop {
 		return Err(Error::Refused("egress_budget_exhausted".into()));
 	}
 	Ok(())
@@ -176,15 +179,37 @@ impl DurableScopes {
 					let _ = locked_state(tx, id, "debit").await?;
 					let mut traffic = None;
 					let bytes = if let Some(request) = request {
-						let mut row = RequestRecord::objects()
-							.filter(RequestRecord::field_id().eq(request))
-							.filter(RequestRecord::field_tenant().eq(id.tenant.clone()))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop()
-							.ok_or(Error::Forbidden)?;
+						use reinhardt::query::ExprTrait as _;
+						let mut req_query = reinhardt::query::Query::select();
+						req_query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(request)),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("tenant")
+									.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+							);
+						let mut row = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							req_query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
+						.ok_or(Error::Forbidden)?;
 						if Some(row.run_id) != settings.run_id {
 							return Err(Error::Forbidden);
 						}
@@ -252,6 +277,7 @@ impl DurableScopes {
 			}),
 		)
 		.await?;
+
 		if let Some(traffic) = &traffic {
 			traffic.observe(settings.run_id, now);
 		}
@@ -348,34 +374,81 @@ async fn locked_state(
 	locked_state_now(tx, id).await
 }
 async fn locked_state_now(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeState> {
-	ScopeState::objects()
-		.filter(ScopeState::field_scope_id().eq(id.scratch_space))
-		.filter(ScopeState::field_tenant().eq(id.tenant.clone()))
-		.filter(ScopeState::field_node().eq(id.node.clone()))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)
+	use reinhardt::query::ExprTrait as _;
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(ScopeState::table_name()))
+		.and_where(
+			reinhardt::query::Expr::col("scope_id")
+				.eq(reinhardt::query::Expr::value(id.scratch_space)),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("node").eq(reinhardt::query::Expr::value(id.node.clone())),
+		);
+	crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressScopeState,
+		vec![crate::database::lock_order::LockKey::Uuid(id.scratch_space)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<ScopeState>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(Error::from)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)
 }
 async fn locked_connection(
 	tx: &mut Transaction,
 	settings: &ScopeSettings,
 	connection: Uuid,
 ) -> Result<ScopeConnection> {
+	use reinhardt::query::ExprTrait as _;
 	let id = &settings.id;
-	let row = ScopeConnection::objects()
-		.filter(ScopeConnection::field_id().eq(connection))
-		.filter(ScopeConnection::field_tenant().eq(id.tenant.clone()))
-		.filter(ScopeConnection::field_node().eq(id.node.clone()))
-		.filter(ScopeConnection::field_scope_id().eq(id.scratch_space))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(ScopeConnection::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(connection)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(id.tenant.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("node").eq(reinhardt::query::Expr::value(id.node.clone())),
+		)
+		.and_where(
+			reinhardt::query::Expr::col("scope_id")
+				.eq(reinhardt::query::Expr::value(id.scratch_space)),
+		);
+	let row = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressScopeConnections,
+		vec![crate::database::lock_order::LockKey::Uuid(connection)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<ScopeConnection>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)?;
 	if row.run_id != settings.run_id {
 		return Err(Error::Forbidden);
 	}
@@ -500,8 +573,19 @@ fn application_error(error: Error) -> aidash_application::Error {
 	}
 }
 
+/// [`DurableScopes`] on the task that calls it. Only `own_task` uses it.
+struct CallerTask(DurableScopes);
+
+impl std::ops::Deref for CallerTask {
+	type Target = DurableScopes;
+
+	fn deref(&self) -> &DurableScopes {
+		&self.0
+	}
+}
+
 #[async_trait]
-impl EgressScopes for DurableScopes {
+impl EgressScopes for CallerTask {
 	async fn resolve(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
 		let scope = self.authority.authenticate(credential).await?;
 		self.initialize(&scope.id)
@@ -547,7 +631,7 @@ impl EgressScopes for DurableScopes {
 		let limits = admission.definition.limits;
 		let request = admission.request;
 		admission.meter = Arc::new(
-			ScopedMeter::new(self.clone(), settings, service, limits, admission.meter)
+			ScopedMeter::new(self.0.clone(), settings, service, limits, admission.meter)
 				.with_request(request),
 		);
 		Ok(ExternalAdmission::Admitted(Box::new(admission)))
@@ -745,13 +829,32 @@ impl EgressScopes for DurableScopes {
 					&self.store.pool,
 					&record.scope.tenant,
 					async |tx| {
-						let existing = ScopeConnection::objects()
-							.filter(ScopeConnection::field_id().eq(record.id))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop();
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(ScopeConnection::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(record.id)),
+							);
+						let existing = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressScopeConnections,
+							vec![crate::database::lock_order::LockKey::Uuid(record.id)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<ScopeConnection>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?;
 						if existing.as_ref().is_some_and(|row| {
 							row.tenant != record.scope.tenant
 								|| row.node != record.scope.node
@@ -857,6 +960,7 @@ impl EgressScopes for DurableScopes {
 					},
 				)
 				.await?;
+
 				if observed {
 					sent.observe(row.run_id, now);
 					accounting::observe_transfer(outside, &self.store.pool, &row, now).await;
@@ -909,6 +1013,9 @@ impl EgressScopes for DurableScopes {
 					.await;
 					if let Err(error) = result {
 						failed.get_or_insert(application_error(error));
+						if !outside.is_usable() {
+							break;
+						}
 					}
 				}
 			},
@@ -1018,11 +1125,40 @@ impl ScopedMeter {
 		self.request = Some(request);
 		self
 	}
+	async fn charge_scope(
+		&self,
+		direction: Direction,
+		bytes: u64,
+		request: Option<Uuid>,
+	) -> aidash_application::Result<()> {
+		let durable = self.durable.clone();
+		let settings = self.settings.clone();
+		let service = self.limits.map(|limits| (self.service.clone(), limits));
+		own_task::on_own_task(async move {
+			durable
+				.charge(
+					&settings,
+					direction,
+					bytes,
+					Utc::now().date_naive(),
+					service
+						.as_ref()
+						.map(|(service, limits)| (service.as_str(), *limits)),
+					request,
+				)
+				.await
+				.map_err(application_error)
+		})
+		.await
+	}
 }
+/// A request and its response are metered on one task, so each side of a debit
+/// runs on its own (see `own_task`).
 #[async_trait]
 impl Meter for ScopedMeter {
 	async fn check_active(&self) -> aidash_application::Result<()> {
-		self.inner.check_active().await
+		let inner = self.inner.clone();
+		own_task::on_own_task(async move { inner.check_active().await }).await
 	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> aidash_application::Result<()> {
 		let bytes = bytes as u64;
@@ -1048,19 +1184,7 @@ impl Meter for ScopedMeter {
 		// other is asked, so that a caller whose timeout cancels this call
 		// between the two still charges each side once.
 		if let Some(owed) = still_owed(&ahead.scope) {
-			let result = self
-				.durable
-				.charge(
-					&self.settings,
-					direction,
-					owed,
-					Utc::now().date_naive(),
-					self.limits.map(|l| (self.service.as_str(), l)),
-					None,
-				)
-				.await
-				.map_err(application_error);
-			match result {
+			match self.charge_scope(direction, owed, None).await {
 				Ok(()) => ahead.scope.bytes += owed,
 				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.scope.bytes += owed;
@@ -1070,7 +1194,10 @@ impl Meter for ScopedMeter {
 			}
 		}
 		if let Some(owed) = still_owed(&ahead.audit) {
-			match self.inner.charge(direction, owed as usize).await {
+			let inner = self.inner.clone();
+			let charged =
+				own_task::on_own_task(async move { inner.charge(direction, owed as usize).await });
+			match charged.await {
 				Ok(()) => ahead.audit.bytes += owed,
 				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.audit.bytes += owed;
@@ -1096,24 +1223,16 @@ impl Meter for ScopedMeter {
 		pending: usize,
 		cumulative: u64,
 	) -> aidash_application::Result<()> {
-		let scope = self
-			.durable
-			.charge(
-				&self.settings,
-				direction,
-				cumulative,
-				Utc::now().date_naive(),
-				self.limits.map(|limits| (self.service.as_str(), limits)),
-				self.request,
-			)
-			.await
-			.map_err(application_error);
+		let scope = self.charge_scope(direction, cumulative, self.request).await;
 		// Always settle both sides, even when the Space vanished. A retry
 		// presents the same target to both durable checkpoints.
-		let audit = self
-			.inner
-			.charge_cumulative(direction, pending, cumulative)
-			.await;
+		let inner = self.inner.clone();
+		let audit = own_task::on_own_task(async move {
+			inner
+				.charge_cumulative(direction, pending, cumulative)
+				.await
+		})
+		.await;
 		if scope
 			.as_ref()
 			.is_err_and(|error| DebitRefusal::of(error).is_none())
@@ -1135,7 +1254,9 @@ impl Meter for ScopedMeter {
 		times: RequestTimes,
 		error: Option<&str>,
 	) -> aidash_application::Result<()> {
-		self.inner.finish(status, times, error).await
+		let (inner, error) = (self.inner.clone(), error.map(str::to_owned));
+		own_task::on_own_task(async move { inner.finish(status, times, error.as_deref()).await })
+			.await
 	}
 }
 

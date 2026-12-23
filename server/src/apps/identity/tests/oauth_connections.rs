@@ -97,16 +97,24 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 			answer_by: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
 			resume: aidash_domain::ResumeState::Thinking(Default::default()),
 		}));
-	let (sql, values) = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "WAITING")
-		.value(Alias::new("pending"), waiting_run.stored_pending().unwrap())
-		.and_where(reinhardt::query::ExprTrait::eq(
-			Expr::col("id"),
-			Expr::value(run.id),
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), waiting_run.stored_pending().unwrap())
+				.and_where(reinhardt::query::ExprTrait::eq(
+					Expr::col("id"),
+					Expr::value(run.id),
+				));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let (status, _) = common::post(
 		&app,
@@ -244,24 +252,30 @@ async fn oauth_connections_answer_only_unanswered_requests_of_the_resource_and_c
 		updated_at: now,
 		revision: 1,
 	};
-	let mut owned = repository.begin(&owner).await.unwrap();
-	owned.save(&row).await.unwrap();
-	owned.commit().await.unwrap();
-	let mut other = repository
-		.begin(&Owner {
-			tenant: "acme".into(),
-			subject: "bob".into(),
-		})
+	let (_, inserted) = repository
+		.find_or_insert_pending(&owner, &row.resource, &row)
 		.await
 		.unwrap();
-	assert!(other.list().await.unwrap().is_empty());
-	assert!(other.delete(id).await.is_err());
-	other.commit().await.unwrap();
-	let mut owned = repository.begin(&owner).await.unwrap();
+	assert!(inserted);
+	let bob = Owner {
+		tenant: "acme".into(),
+		subject: "bob".into(),
+	};
+	assert!(repository.list(&bob).await.unwrap().is_empty());
+	assert!(
+		repository
+			.delete_if_revision(&bob, id, row.revision)
+			.await
+			.is_err()
+	);
 	let mut duplicate = row.clone();
 	duplicate.id = Uuid::now_v7();
-	assert!(owned.save(&duplicate).await.is_err());
-	drop(owned);
+	let (winner, inserted) = repository
+		.find_or_insert_pending(&owner, &row.resource, &duplicate)
+		.await
+		.unwrap();
+	assert!(!inserted);
+	assert_eq!(winner.id, row.id);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -816,16 +830,24 @@ async fn oauth_connections_a_person_can_decline_but_not_connect(
 			answer_by: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
 			resume: aidash_domain::ResumeState::Thinking(Default::default()),
 		}));
-	let (sql, values) = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("phase"), "WAITING")
-		.value(Alias::new("pending"), waiting_run.stored_pending().unwrap())
-		.and_where(reinhardt::query::ExprTrait::eq(
-			Expr::col("id"),
-			Expr::value(run.id),
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), waiting_run.stored_pending().unwrap())
+				.and_where(reinhardt::query::ExprTrait::eq(
+					Expr::col("id"),
+					Expr::value(run.id),
+				));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let path = format!("/api/human-requests/{request}/answer");
 

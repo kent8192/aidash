@@ -144,12 +144,12 @@ pub(crate) async fn run_watchers(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
-) -> Vec<Uuid> {
+) -> Result<Vec<Uuid>> {
 	let due = match repository::due_watchers(&f.store.pool, now, BATCH).await {
 		Ok(due) => due,
 		Err(error) => {
 			tracing::warn!(%error, "due Watchers could not be read");
-			return vec![];
+			return Ok(vec![]);
 		}
 	};
 	let mut started = vec![];
@@ -160,18 +160,20 @@ pub(crate) async fn run_watchers(
 			// A database outage leaves the Watcher due for the next pass.
 			Err(error) if error.is_transient_database() => {
 				tracing::warn!(%error, duty = %id, "a Duty's Watcher waits for the database");
+				outside.continue_after(error)?;
 			}
 			Err(error) => {
 				tracing::warn!(%error, duty = %id, "a Duty's Watcher could not start");
-				if let Err(error) =
-					watcher_failed(outside, f, &tenant, id, now, &error.to_string()).await
-				{
+				let reason = error.to_string();
+				outside.continue_after(error)?;
+				if let Err(error) = watcher_failed(outside, f, &tenant, id, now, &reason).await {
 					tracing::warn!(%error, duty = %id, "a Watcher failure could not be recorded");
+					outside.continue_after(error)?;
 				}
 			}
 		}
 	}
-	started
+	Ok(started)
 }
 
 /// Claims one due Watcher and starts its Task, unless its previous run is open.
@@ -353,12 +355,12 @@ pub(crate) async fn settle_all(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	now: DateTime<Utc>,
-) -> usize {
+) -> Result<usize> {
 	let ended = match repository::ended(&f.store.pool, BATCH).await {
 		Ok(ended) => ended,
 		Err(error) => {
 			tracing::warn!(%error, "ended Duty scripts could not be read");
-			return 0;
+			return Ok(0);
 		}
 	};
 	let mut settled = 0;
@@ -368,10 +370,11 @@ pub(crate) async fn settle_all(
 			Ok(false) => {}
 			Err(error) => {
 				tracing::warn!(%error, task = %script.task, "a Duty script could not be settled");
+				outside.continue_after(error)?;
 			}
 		}
 	}
-	settled
+	Ok(settled)
 }
 
 /// Settles one ended script Task as its Duty's Requester, exactly once.

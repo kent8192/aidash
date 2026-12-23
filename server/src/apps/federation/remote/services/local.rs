@@ -16,6 +16,11 @@
 //! because a shared request of the peer's own would queue behind a writer that
 //! waits for the lock its caller holds. So nothing here may wait for work that
 //! this request's own caller is holding up.
+//!
+//! Like a request off the wire, this one runs on its own task: the caller's task
+//! already holds its one `OutsideTx` root, and maybe its one transaction, and
+//! the peer opens its own (ADR 0234). It stays held to what the caller is held
+//! to: a Configurator call keeps its restriction inside the peer.
 use crate::{
 	Error, Result,
 	apps::federation::transactions::{
@@ -147,6 +152,24 @@ macro_rules! id {
 /// Answer `method path` at the Node `route.target` for the sender `route`
 /// names. A refusal is the same status the wire would answer.
 pub(crate) async fn call(
+	f: &Federation,
+	route: &Route,
+	method: &str,
+	path: &str,
+	body: Option<&Value>,
+) -> Result<Outcome> {
+	let (f, route, body) = (f.clone(), route.clone(), body.cloned());
+	let (method, path) = (method.to_owned(), path.to_owned());
+	let answer: Pin<Box<dyn Future<Output = Result<Outcome>> + Send>> =
+		Box::pin(async move { answer(&f, &route, &method, &path, body.as_ref()).await });
+	let answered = crate::database::provider_io::try_isolated_task_scoped(answer)
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+	answered.apply_refusal_note();
+	answered.value
+}
+
+async fn answer(
 	f: &Federation,
 	route: &Route,
 	method: &str,
@@ -292,25 +315,14 @@ async fn dispatch(
 				body,
 				aidash_domain::topology::migration::nodes::RereadRequest
 			);
-			// Isolate from caller's OutsideTx root (for example reconciliation running
-			// reread_from_coordinator -> Wire::local on the same task) while inheriting
-			// any active DrainSupervisor.
-			let result = match crate::database::provider_io::try_isolated_root(move |outside| {
-				Box::pin(
-					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread_with(
-						outside,
-						f,
-						admitted,
-						input,
-					),
-				)
-			})
-			.await
-			{
-				Ok(result) => result,
-				Err(error) => Err(Error::Conflict(error.to_string())),
-			};
-			respond(result)
+			respond(
+				boxed(|| {
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread(
+						f, admitted, input,
+					)
+				})
+				.await,
+			)
 		}
 		("POST", ["scoped", "previews", "tickets"]) => {
 			let input = input!(body, aidash_domain::federation::preview::TicketRequest);
@@ -548,4 +560,53 @@ pub(crate) fn classify_transaction<T: DeserializeOwned>(
 			format!("transaction participant returned {label}"),
 		),
 	})
+}
+
+#[cfg(test)]
+impl Federation {
+	/// A runtime over a test database, with no provider or peer configured.
+	pub(crate) fn fixture(store: crate::store::Store) -> Self {
+		let deployment = store.deployment.clone();
+		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
+		let config = crate::config::Config {
+			smtp: None,
+			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
+			deployment,
+			endpoint: "http://localhost:8080".into(),
+			database_url: "postgres://localhost/test".into(),
+			nats_url: "nats://localhost:4222".into(),
+			web_dir: "web/dist".into(),
+			lease_seconds: 30,
+			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
+				aidash_domain::offering::Offering::SelfHosted,
+			),
+			demo_data: false,
+			oidc: None,
+			sign_in: None,
+			marketplace: crate::config::marketplace::MarketplaceSettings {
+				endpoint: None,
+				connections: Vec::new(),
+				poll_seconds: 60,
+			},
+			common_auth: None,
+			common_issuers: None,
+			federation: true,
+			deployment_key: None,
+			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
+			preview: None,
+			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
+		};
+		Self {
+			sandbox: Default::default(),
+			store,
+			registry,
+			config,
+			client: reqwest::Client::new(),
+			notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+		}
+	}
 }

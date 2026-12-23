@@ -20,8 +20,8 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef::Asterisk, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -130,16 +130,26 @@ impl ForeignGenerationReceiverScope for Scope<'_> {
 	}
 	async fn existing(&mut self, source: &str, task: Uuid) -> Result<Option<Request>> {
 		let existing: Option<Request> = {
-			let query_bind_1 = source;
-			let query_bind_2 = task;
-			crate::database::query_as(&Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(Alias::new("generation_requests"))
-				.and_where(SimpleExpr::CustomWithExpr("(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **self.access.tx)
-		.await?
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(home_node=? AND task_id=? AND status IN ('PENDING_APPROVAL','QUEUED','ACTIVE'))".to_owned(),
+					vec![Expr::value(source.to_owned()).into(), Expr::value(task).into()],
+				));
+			crate::database::lock_order::query_optional(
+				self.access.tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRequests,
+				vec![crate::database::lock_order::LockKey::Uuid(task)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| crate::database::Record::decode(&row))
+			.transpose()?
 		};
 		Ok(existing)
 	}

@@ -18,6 +18,7 @@ use aidash_domain::scratch::{ScratchSpace, ScratchState};
 use reinhardt::commands::{
 	CapabilityCommand, CapabilityContext, CapabilityRequirement, CommandError, CommandResult,
 };
+use std::ops::ControlFlow;
 use uuid::Uuid;
 
 pub struct Command;
@@ -152,22 +153,18 @@ async fn try_place(
 		.ok_or_else(|| Error::Invalid("Runner unavailable".into()))?
 		.image;
 	use crate::apps::execution::models::task_pods::TaskLayer;
-	use crate::apps::execution::repositories::task_pods;
+	use crate::apps::execution::repositories::{
+		operations::pods::capacity_wait_with_live,
+		task_pods::{self, PlacementWait, inherit::Attempt},
+	};
 	use reinhardt::db::orm::Model;
-	let mut settings = pod_settings(&space, &tenant, policy, image)?;
-	task_pods::cluster::largest_free_bytes(store).await;
+	let settings = pod_settings(&space, &tenant, policy, image)?;
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
-			let effective = store
+			task_pods::cluster::largest_free_bytes(outside, store).await;
+			store
 				.control_pool
 				.scoped_with(outside, &scope, async |tx| {
-					let effective =
-						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-							&mut **tx,
-							&tenant,
-							&policy.task_pods,
-						)
-						.await?;
 					let layers = TaskLayer::objects()
 						.filter(TaskLayer::field_scratch_space_id().eq(id))
 						.filter(TaskLayer::field_task_id().eq(task))
@@ -177,11 +174,9 @@ async fn try_place(
 					if layers.is_empty() {
 						return Err(Error::NotFound("Task Layer in Scratch Space".into()));
 					}
-					Ok(effective)
+					Ok(())
 				})
 				.await?;
-			settings.task_capacity = Some(effective.capacity);
-			settings.task_reservation = effective.reservation;
 			if let Some(bytes) = bytes {
 				// The authorized Layer belongs to this Tenant. Its backing pool
 				// can also carry reservations from other Tenants.
@@ -203,35 +198,77 @@ async fn try_place(
 					})
 					.await?;
 			}
-			let placed = store
-				.control_pool
-				.scoped_with(outside, &scope, async |tx| {
-					match task_pods::place(store, tx, &tenant, id, task, &settings).await? {
-						Some(binding) => Ok(Ok(binding)),
-						None => {
-							// Commit any pool retirement or successful PVC expansion before waiting.
-							let error =
-								crate::apps::execution::repositories::operations::pods::capacity_wait(
-									tx, &tenant, id, task, &settings, policy, None,
-								)
-								.await?;
-							Ok(Err(error))
+			// A Task that inherits a ready Checkpoint Tree needing blob work is
+			// placed again once that work ran outside every transaction (ADR 0255 §4).
+			let mut attempts = task_pods::inherit::Attempts::default();
+			let placed = loop {
+				let prepared = attempts.prepared();
+				let may_prepare = attempts.may_prepare();
+				let attempt = async {
+					let mut settings = settings.clone();
+					let mut tx = store
+						.control_pool
+						.begin(&TenancyScope::tenant(&tenant)?)
+						.await?;
+					let effective =
+						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+							&mut *tx,
+							&tenant,
+							&policy.task_pods,
+						)
+						.await?;
+					settings.task_capacity = Some(effective.capacity);
+					settings.task_reservation = effective.reservation;
+					let wait = match task_pods::try_place(
+						store, &mut tx, &tenant, id, task, &settings, prepared,
+					)
+					.await?
+					{
+						Ok(binding) => {
+							settings.use_task_placement(&binding);
+							tx.commit().await?;
+							return Ok(Attempt::Done(Ok((binding, settings))));
 						}
+						Err(PlacementWait::Prepare(preparation)) if may_prepare => {
+							tx.rollback().await?;
+							return Ok(Attempt::Prepare(preparation));
+						}
+						Err(wait) => wait,
+					};
+					let checkpoint = wait.checkpoint().is_some();
+					// Commit any pool retirement or successful PVC expansion before waiting.
+					let error = capacity_wait_with_live(
+						&mut tx,
+						&tenant,
+						id,
+						task,
+						&settings,
+						policy,
+						wait,
+						&std::collections::HashSet::new(),
+					)
+					.await?;
+					tx.commit().await?;
+					task_pods::outbox::wake();
+					// The copy or tree the Task waits for is built by loops that learn of
+					// the request only now it is committed.
+					if checkpoint {
+						task_pods::wake_checkpoint_work();
 					}
-				})
-				.await?;
-			let binding = match placed {
-				Ok(binding) => binding,
-				Err(Error::TaskPodCapacityPending(pending)) => {
-					task_pods::outbox::wake();
-					return Ok(Err(pending));
+					match error {
+						Error::TaskPodCapacityPending(pending) => Ok(Attempt::Done(Err(pending))),
+						error => Err(error),
+					}
 				}
-				Err(error) => {
-					task_pods::outbox::wake();
-					return Err(error);
+				.await;
+				if let ControlFlow::Break(outcome) = attempts.settle(store, attempt).await {
+					break outcome?;
 				}
 			};
-			settings.use_task_placement(&binding);
+			let (binding, settings) = match placed {
+				Ok(placed) => placed,
+				Err(pending) => return Ok(Err(pending)),
+			};
 			let runner = task_pods::bound_runner(store, &tenant, binding).await?;
 			ensure_output(outside, &runner, &settings).await.map(Ok)
 		},
@@ -332,6 +369,7 @@ async fn ensure_output(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::database::{run_owner, run_root};
 	use aidash_integrations::runner::RunnerHttp;
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	use serde_json::{Value, json};
@@ -463,19 +501,21 @@ mod tests {
 			docker_enabled: false,
 			tenant_id: Some("acme".into()),
 		};
-		let output = ensure_output(&runner, &settings).await.unwrap();
+		let (output, error, unknown) = run_owner(run_root(async |outside| {
+			(
+				ensure_output(outside, &runner, &settings).await,
+				ensure_output(outside, &runner, &settings).await,
+				ensure_output(outside, &runner, &settings).await,
+			)
+		}))
+		.await;
+		let output = output.unwrap();
 		assert_eq!(output, "Execution Pod: ready");
 		assert!(!output.contains("secret-canary"));
-		let error = ensure_output(&runner, &settings)
-			.await
-			.unwrap_err()
-			.to_string();
+		let error = error.unwrap_err().to_string();
 		assert!(!error.contains("secret-canary"));
 		assert!(error.contains("invalid_request"));
-		let unknown = ensure_output(&runner, &settings)
-			.await
-			.unwrap_err()
-			.to_string();
+		let unknown = unknown.unwrap_err().to_string();
 		assert!(!unknown.contains("secret-canary"));
 		assert_eq!(calls.load(Ordering::SeqCst), 3);
 	}

@@ -289,14 +289,14 @@ async fn step_until(world: &World, run: Uuid, mut done: impl FnMut(&Run) -> bool
 			!current.phase().is_terminal(),
 			"Run stopped at {}: {:?}",
 			current.phase().as_str(),
-			current.error
+			current.causes
 		);
 	}
 	let current = world.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }

@@ -133,7 +133,11 @@ impl Steward {
 
 	/// A Tenant Administrator's denial is audited after its transaction rolled back.
 	async fn finish<T>(&self, f: &Federation, result: Result<T>) -> Result<T> {
-		if let (Self::TenantAdministrator(administrator), Err(Error::Forbidden)) = (self, &result) {
+		if let (
+			Self::TenantAdministrator(administrator),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)),
+		) = (self, &result)
+		{
 			administrator.record_denial(&f.store.pool).await?;
 		}
 		result
@@ -245,17 +249,22 @@ impl TenantDeletions {
 				let output =
 					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 						Box::pin(async move {
-							pool.scoped_with(outside, &scope, async |check| {
-								refuse_purged(check, &tenant).await?;
-								steward_check.authorize(check, &tenant, true, true).await?;
-								tenant_deletions::current_locked(check, &tenant)
-									.await?
-									.ok_or_else(|| {
-										Error::Conflict("the Tenant is not deleted".into())
-									})?;
-								Ok(())
-							})
-							.await
+							let mut restorable = false;
+							let ended: Result<()> = pool
+								.scoped_with(outside, &scope, async |check| {
+									refuse_purged(check, &tenant).await?;
+									steward_check.authorize(check, &tenant, true, true).await?;
+									tenant_deletions::current_locked(check, &tenant)
+										.await?
+										.ok_or_else(|| {
+											Error::Conflict("the Tenant is not deleted".into())
+										})?;
+									restorable = true;
+									// An error is what rolls the check back.
+									Err(Error::Conflict("the restore check ends here".into()))
+								})
+								.await;
+							if restorable { Ok(()) } else { ended }
 						})
 					})
 					.await
@@ -358,7 +367,8 @@ impl TenantDeletions {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
 			return Err(Error::Forbidden);
 		}
-		let steward = Steward::DeploymentAdministrator(origin.ok_or(Error::Forbidden)?);
+		let steward =
+			Steward::DeploymentAdministrator(crate::dashboard_auth::required_origin(origin)?);
 		let f = &self.runtime;
 		let result = f
 			.store

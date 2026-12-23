@@ -28,7 +28,9 @@ use aidash_domain::egress::{
 	ExternalService, SERVICE_APPROVAL_LIMITED, SERVICE_METHOD_FORBIDDEN, SERVICE_NOT_APPROVED,
 	SERVICE_NOT_AVAILABLE, ScopeId,
 };
-use aidash_domain::external_agent::{CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, TOOL};
+use aidash_domain::external_agent::{
+	CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, SecretOwnerScope, TOOL,
+};
 use aidash_domain::scratch::ScratchState;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -36,12 +38,28 @@ use reinhardt::db::orm::Model;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Limits a call to the API key whose owner was fixed when the job was sent. A key
+/// that the person or the Tenant adds later must not take over a running job.
+pub(crate) fn key_of(
+	owner: SecretOwnerScope,
+	subject: &str,
+) -> (Option<&str>, aidash_domain::tool::SecretOwner) {
+	use aidash_domain::tool::SecretOwner;
+	match owner {
+		SecretOwnerScope::Personal => (Some(subject), SecretOwner::Personal),
+		// Without a person there is only the shared secret to find.
+		SecretOwnerScope::Tenant => (None, SecretOwner::Any),
+	}
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn mint_gateway_token(
 	tx: &mut Transaction,
 	operation: Uuid,
 	run: Uuid,
 	tenant: &str,
 	subject: &str,
+	key_owner: SecretOwnerScope,
 	expires: i64,
 ) -> Result<String> {
 	super::egress_credentials::Owner {
@@ -51,6 +69,7 @@ pub(crate) async fn mint_gateway_token(
 		run: Some(run),
 		id: operation,
 		subject: Some(subject),
+		key_owner: Some(key_owner),
 		expires: Some(expires),
 	}
 	.issue(tx)
@@ -222,6 +241,10 @@ async fn admit_agent_call<'a>(
 			let _exp = credential
 				.expires
 				.ok_or(aidash_application::Error::Unauthorized)?;
+			let key_owner: SecretOwnerScope = credential
+				.key_owner
+				.and_then(|owner| serde_json::from_value(owner.into()).ok())
+				.ok_or(aidash_application::Error::Unauthorized)?;
 			if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
 				return Err(aidash_application::Error::Forbidden);
 			}
@@ -264,12 +287,13 @@ async fn admit_agent_call<'a>(
 		.as_ref()
 		.ok_or_else(|| aidash_application::Error::Invalid("secret_unavailable".into()))?;
 	let call = claude_secret_call(operation_id, &tenant);
+	let (person, owner) = key_of(key_owner, &subject);
 	let resolved = tenant_secrets
 		.call_secret_for(
 			&tenant,
-			Some(&subject),
+			person,
 			CLAUDE_API_KEY_SECRET,
-			aidash_domain::tool::SecretOwner::Any,
+			owner,
 			CLAUDE_API_ORIGIN,
 			call,
 		)
@@ -306,9 +330,14 @@ pub(crate) async fn external_agent_gateway_active(
 	operation_id: Uuid,
 	tenant: &str,
 ) -> aidash_application::Result<()> {
-	require_active_external_agent_operation(store, operation_id, tenant, None)
-		.await
-		.map(|_| ())
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			require_active_external_agent_operation(outside, store, operation_id, tenant, None)
+				.await
+				.map(|_| ())
+		},
+	))
+	.await
 }
 
 /// Whether one External service may be used from a Scratch Space now.
@@ -698,7 +727,9 @@ impl ServiceSecrets {
 					.pool
 					.scoped_with(outside, &tenant, async |tx| {
 						if revoked(tx, &scope.id.tenant, run).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+							));
 						}
 						let services = space_services(tx, &scope.id).await?;
 						let refusal = |code, available| {
@@ -769,7 +800,9 @@ impl ServiceSecrets {
 				let (credential, route, secret) = if store.server_attaches_secrets() {
 					(None, None, None)
 				} else if let Some(resource) = &definition.oauth_connection {
-					let owner = oauth_owner.as_ref().ok_or(Error::Forbidden)?;
+					let owner = oauth_owner.as_ref().ok_or(Error::ForbiddenBecause(
+						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+					))?;
 					match self
 						.connection_material(&scope.id, owner, resource, &definition)
 						.await
@@ -777,7 +810,7 @@ impl ServiceSecrets {
 						Ok((token, route)) => (token, route, None),
 						// Only a missing, refused or lapsed connection asks the person to
 						// reconnect; a database or broker outage stays an error.
-						Err(Error::Forbidden | Error::NotFound(_)) => {
+						Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 							return Ok(ExternalAdmission::Reconnect {
 								resource: resource.clone(),
 							});
@@ -799,7 +832,9 @@ impl ServiceSecrets {
 					.pool
 					.scoped_with(outside, &tenant, async |tx| {
 						if revoked(tx, &scope.id.tenant, run).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(
+								aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+							));
 						}
 						let services = space_services(tx, &scope.id).await?;
 						let refusal = |code, available| {
@@ -840,6 +875,7 @@ impl ServiceSecrets {
 							definition.limits.map(|limits| (service, limits)),
 						)
 						.await?;
+
 						let id = Uuid::now_v7();
 						let created_at = Utc::now();
 						let expires_at = created_at
@@ -993,14 +1029,33 @@ impl ServiceMeter {
 				self.store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let mut record = RequestRecord::objects()
-							.filter(RequestRecord::field_id().eq(self.request))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop()
-							.ok_or(Error::Forbidden)?;
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let mut record = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
+						.ok_or(Error::Forbidden)?;
 						let counter = match direction {
 							Direction::Sent => &mut record.sent_bytes,
 							Direction::Received => &mut record.received_bytes,
@@ -1017,7 +1072,9 @@ impl ServiceMeter {
 						// A refusal is a decision about bytes already forwarded: they stay.
 						match self.still_usable(tx).await {
 							Ok(()) => Ok(Ok(())),
-							Err(Error::Forbidden) => Ok(Err(Error::Forbidden)),
+							Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) => {
+								Ok(Err(error))
+							}
 							Err(error) => Err(error),
 						}
 					})
@@ -1086,13 +1143,32 @@ impl Meter for ServiceMeter {
 				self.store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let Some(mut record) = RequestRecord::objects()
-							.filter(RequestRecord::field_id().eq(self.request))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop()
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let Some(mut record) = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
 						else {
 							return Ok(());
 						};

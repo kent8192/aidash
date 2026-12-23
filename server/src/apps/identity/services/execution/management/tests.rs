@@ -31,9 +31,8 @@ fn inspection(
 			ledger_worker_ready: false,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: cause.map(|cause| cause.to_string()),
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		},
 		state: None,
@@ -42,6 +41,7 @@ fn inspection(
 			retry: retry.then(|| RetryState {
 				count: 1,
 				at: chrono::Utc::now(),
+				waits: 0,
 			}),
 			..Default::default()
 		}),

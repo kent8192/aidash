@@ -20,8 +20,7 @@ use aidash_domain::{
 	},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -209,17 +208,24 @@ fn same_decision(saved: &DispatchRecord, requested: &DispatchRecord) -> bool {
 /// `FOR NO KEY UPDATE` still orders every write of the Run, yet lets the owners
 /// charged during a reservation insert rows that reference it.
 async fn fence(tx: &mut native::Transaction, boundary: &Boundary) -> Result<()> {
-	let fenced = native::query(
-		&Query::select()
-			.columns(["revision", "observed_input_seq"].map(Alias::new))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+	let mut run_query = Query::select();
+	run_query
+		.columns(["revision", "observed_input_seq"].map(Alias::new))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
+		.and_where(crate::apps::execution::models::RunLease::live(
+			"task_executions",
+		));
+	let fenced = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(boundary.run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		run_query,
+		None,
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
 	let revision: i64 = fenced.try_get("revision")?;
@@ -241,10 +247,9 @@ async fn lease_held_now(tx: &mut native::Transaction, boundary: &Boundary) -> Re
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
-			.and_where(Expr::col("lease_until").gt(SimpleExpr::FunctionCall(
-				"clock_timestamp".into_iden(),
-				vec![],
-			)))
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
@@ -260,18 +265,24 @@ async fn attempts_of(
 	run: Uuid,
 	decision: Uuid,
 ) -> Result<Vec<native::Row>> {
-	native::query(
-		&Query::select()
-			.columns(ATTEMPT_COLUMNS.map(Alias::new))
-			.from(Alias::new(ATTEMPTS))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("decision_id").eq(Expr::value(decision)))
-			.order_by(Alias::new("created_at"), Order::Asc)
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(ATTEMPT_COLUMNS.map(Alias::new))
+		.from(Alias::new(ATTEMPTS))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("decision_id").eq(Expr::value(decision)))
+		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc);
+	crate::database::lock_order::query_all(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::DecisionAttempts,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+		Some("id"),
 	)
-	.fetch_all(&mut **tx)
 	.await
 }
 
@@ -598,16 +609,21 @@ impl<'a> RunDecisionJournal<'a> {
 		let answers = answers.map(serde_json::to_value).transpose()?;
 		let status = status_label(status)?;
 		self.scoped(outside, async |tx| {
-			let saved = native::query(
-				&Query::select()
-					.columns(ATTEMPT_COLUMNS.map(Alias::new))
-					.from(Alias::new(ATTEMPTS))
-					.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
-					.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+			let mut saved_query = Query::select();
+			saved_query
+				.columns(ATTEMPT_COLUMNS.map(Alias::new))
+				.from(Alias::new(ATTEMPTS))
+				.and_where(Expr::col("id").eq(Expr::value(record.attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)));
+			let saved = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::DecisionAttempts,
+				vec![crate::database::lock_order::LockKey::Uuid(record.attempt)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				saved_query,
+				None,
 			)
-			.fetch_optional(&mut **tx)
 			.await?
 			.ok_or_else(|| Error::NotFound("Decision Attempt was never charged".into()))?;
 			let (charged, saved_status, saved_answers) = stored_record(&saved)?;

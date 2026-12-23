@@ -74,6 +74,17 @@ pub trait Repository: Send + Sync {
 		claim: Claim,
 		row: &SiteSignin,
 	) -> Result<()>;
+	/// Records that the listed sign-ins are deleted by clearing their pin and
+	/// size in one short transaction while `claim` remains current. An
+	/// authorized repository re-checks the caller's authority inside this
+	/// transaction before any Secret Store content is destroyed.
+	async fn mark_deleted_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		ids: &[Uuid],
+	) -> Result<()>;
 	async fn remove_fenced(
 		&self,
 		tenant: &str,
@@ -116,6 +127,11 @@ fn check(tenant: &str, person: &str) -> Result<()> {
 		return Err(Error::Invalid("invalid Saved Site Sign-in owner".into()));
 	}
 	Ok(())
+}
+/// Whether the sign-in was deleted. Its row then names no version; it stays
+/// until the Store's contents are gone, so that a value never outlives it.
+fn deleted(row: &SiteSignin) -> bool {
+	row.pinned_version.is_empty()
 }
 fn now() -> f64 {
 	Utc::now().timestamp() as f64
@@ -163,6 +179,7 @@ impl Service {
 		rows.sort_by(|a, b| a.domain.cmp(&b.domain));
 		Ok(rows
 			.into_iter()
+			.filter(|row| !deleted(row))
 			.map(|row| Summary {
 				domain: row.domain,
 				saved_at: row.saved_at,
@@ -202,31 +219,56 @@ impl Service {
 		which: impl Fn(&SiteSignin) -> bool,
 	) -> Result<Deletion> {
 		self.with_claim(tenant, person, async |claim| {
-			let mut deleted = 0;
-			let rows = self.repository.list_fenced(tenant, person, claim).await?;
-			for row in rows.into_iter().filter(|row| which(row)) {
-				// The Store's contents go first, so no value outlives its row.
-				// Concurrent saves/deletes are blocked by the durable claim;
-				// concurrent loads recheck the row pin on read error.
-				self.destroy_contents(&row).await?;
-				self.repository
-					.remove_fenced(tenant, person, claim, row.id)
-					.await?;
-				deleted += 1;
+			let rows: Vec<_> = self
+				.repository
+				.list_fenced(tenant, person, claim)
+				.await?
+				.into_iter()
+				.filter(which)
+				.collect();
+			if rows.is_empty() {
+				return Ok(Deletion { deleted: 0 });
 			}
-			Ok(Deletion { deleted })
+			let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+			self.repository
+				.mark_deleted_fenced(tenant, person, claim, &ids)
+				.await?;
+			self.finish_deletions_fenced(tenant, person, claim).await?;
+			Ok(Deletion {
+				deleted: rows.len(),
+			})
 		})
 		.await
 	}
-	async fn destroy_contents(&self, row: &SiteSignin) -> Result<()> {
-		for version in self
-			.store
-			.versions(&row.tenant, &row.secret_resource)
+	/// Destroys the contents of the person's deleted sign-ins and then removes
+	/// their rows while holding `claim`. After a failure the rows remain, so
+	/// repeating the deletion or the next save finishes it.
+	async fn finish_deletions_fenced(
+		&self,
+		tenant: &str,
+		person: &str,
+		claim: Claim,
+	) -> Result<()> {
+		for row in self
+			.repository
+			.list_fenced(tenant, person, claim)
 			.await?
+			.into_iter()
+			.filter(deleted)
 		{
-			self.store.destroy(&row.tenant, &version).await?;
+			self.destroy_contents(&row.tenant, &row.secret_resource)
+				.await?;
+			self.repository
+				.remove_fenced(tenant, person, claim, row.id)
+				.await?;
 		}
-		self.store.delete(&row.tenant, &row.secret_resource).await
+		Ok(())
+	}
+	async fn destroy_contents(&self, tenant: &str, resource: &str) -> Result<()> {
+		for version in self.store.versions(tenant, resource).await? {
+			self.store.destroy(tenant, &version).await?;
+		}
+		self.store.delete_emptied(tenant, resource).await
 	}
 	/// The stored slice of one site, distinguishing read errors (which may
 	/// indicate a concurrent pin rotation) from corrupt payloads.
@@ -246,9 +288,11 @@ impl Service {
 			Err(_) => ReadSlice::ParseError,
 		}
 	}
-	/// After a save committed its new pins: destroys the other versions of the
-	/// resources it wrote while still holding the durable claim, keeping only
-	/// the pin currently recorded in PostgreSQL.
+	/// After a save ended, also when it failed or its commit was not answered:
+	/// destroys what the resources it wrote hold beside their pins while still
+	/// holding `claim`. A destroyed version cannot be restored, so this keeps
+	/// only the pin PostgreSQL holds now — never one this save merely
+	/// remembers. A failure leaves stale versions for the next save.
 	async fn drop_unpinned_versions(
 		&self,
 		tenant: &str,
@@ -259,10 +303,14 @@ impl Service {
 		let result = async {
 			let rows = self.repository.list_fenced(tenant, person, claim).await?;
 			for resource in &moved {
-				// A row deleted meanwhile destroyed its whole resource already.
-				if let Some(row) = rows.iter().find(|row| &row.secret_resource == resource) {
-					self.drop_old_versions(tenant, resource, &row.pinned_version)
-						.await;
+				match rows.iter().find(|row| &row.secret_resource == resource) {
+					Some(row) if !deleted(row) => {
+						self.drop_old_versions(tenant, resource, &row.pinned_version)
+							.await;
+					}
+					// The save that made the resource was refused, or the row was
+					// deleted meanwhile.
+					Some(_) | None => self.destroy_contents(tenant, resource).await?,
 				}
 			}
 			Result::Ok(())
@@ -301,7 +349,13 @@ impl SiteSignins for Service {
 		// No DB lock is held across Secret Store reads. If a concurrent save
 		// rotates and destroys a pinned version mid-read, re-read the metadata
 		// and retry only the row whose pin changed instead of dropping cookies.
-		let mut rows = self.repository.list(tenant, person).await?;
+		let mut rows: Vec<_> = self
+			.repository
+			.list(tenant, person)
+			.await?
+			.into_iter()
+			.filter(|row| !deleted(row))
+			.collect();
 		let mut slices = BTreeMap::new();
 		for attempt in 0..=LOAD_PIN_RETRIES {
 			let mut failed = Vec::new();
@@ -325,8 +379,11 @@ impl SiteSignins for Service {
 				break;
 			}
 			let refreshed = self.repository.list(tenant, person).await?;
-			let by_id: BTreeMap<Uuid, &SiteSignin> =
-				refreshed.iter().map(|row| (row.id, row)).collect();
+			let by_id: BTreeMap<Uuid, &SiteSignin> = refreshed
+				.iter()
+				.filter(|row| !deleted(row))
+				.map(|row| (row.id, row))
+				.collect();
 			let mut retry_rows = Vec::new();
 			for (id, old_pin) in failed {
 				let Some(latest) = by_id.get(&id) else {
@@ -371,7 +428,19 @@ impl SiteSignins for Service {
 			return Ok(());
 		}
 		self.with_claim(tenant, person, async |claim| {
-			let rows = self.repository.list_fenced(tenant, person, claim).await?;
+			let mut rows = self.repository.list_fenced(tenant, person, claim).await?;
+			if rows.iter().any(deleted) {
+				// A site whose contents cannot be destroyed now is skipped below;
+				// the others are still saved.
+				if self
+					.finish_deletions_fenced(tenant, person, claim)
+					.await
+					.is_err()
+				{
+					tracing::warn!("a removed Saved Site Sign-in is not destroyed yet");
+				}
+				rows = self.repository.list_fenced(tenant, person, claim).await?;
+			}
 			let existing: BTreeMap<&str, &SiteSignin> =
 				rows.iter().map(|row| (row.domain.as_str(), row)).collect();
 			let none = StorageState::default();
@@ -380,6 +449,9 @@ impl SiteSignins for Service {
 			let mut writes = Vec::new();
 			for domain in domains {
 				let row = existing.get(domain.as_str()).copied();
+				if row.is_some_and(deleted) {
+					continue;
+				}
 				// A site this browser loaded that the store no longer holds was deleted while
 				// the Run ran, by the person or a Tenant Administrator: it stays deleted (D15).
 				if row.is_none() && loaded.contains_key(domain) {
@@ -408,7 +480,7 @@ impl SiteSignins for Service {
 				if merged.is_empty() {
 					if let Some(row) = row {
 						total -= row.size_bytes;
-						removals.push(row);
+						removals.push(row.id);
 					}
 					continue;
 				}
@@ -424,56 +496,64 @@ impl SiteSignins for Service {
 					"the saved site sign-ins of this person exceed 1 MiB".into(),
 				));
 			}
-			for row in removals {
-				self.destroy_contents(row).await?;
-				self.repository
-					.remove_fenced(tenant, person, claim, row.id)
-					.await?;
-			}
+			let removed = !removals.is_empty();
 			let mut moved = Vec::new();
-			for (domain, row, encoded) in writes {
-				let id = row.map_or_else(Uuid::now_v7, |row| row.id);
-				let resource = match row {
-					Some(row) => row.secret_resource.clone(),
-					None => {
-						self.store.create_site_signin(tenant, id).await?;
-						self.store.site_signin_resource(id)
-					}
-				};
-				let size = encoded.len() as i64;
-				let pinned = self
-					.store
-					.add_version(tenant, &resource, &SecretString::from(encoded))
-					.await?;
-				if let Err(error) = self
-					.repository
-					.upsert_fenced(
-						tenant,
-						person,
-						claim,
-						&SiteSignin {
-							id,
-							tenant: tenant.into(),
-							subject: person.into(),
-							domain,
-							secret_resource: resource.clone(),
-							pinned_version: pinned.clone(),
-							size_bytes: size,
-							saved_at: Utc::now(),
-						},
-					)
-					.await
-				{
-					let _ = self.store.destroy(tenant, &pinned).await;
-					return Err(error);
+			let saved = async {
+				if removed {
+					self.repository
+						.mark_deleted_fenced(tenant, person, claim, &removals)
+						.await?;
 				}
-				moved.push(resource);
+				for (domain, row, encoded) in writes {
+					let id = row.map_or_else(Uuid::now_v7, |row| row.id);
+					let resource = match row {
+						Some(row) => row.secret_resource.clone(),
+						None => self.store.site_signin_resource(id),
+					};
+					moved.push(resource.clone());
+					if row.is_none() {
+						self.store.create_site_signin(tenant, id).await?;
+					}
+					let size = encoded.len() as i64;
+					let pinned = self
+						.store
+						.add_version(tenant, &resource, &SecretString::from(encoded))
+						.await?;
+					self.repository
+						.upsert_fenced(
+							tenant,
+							person,
+							claim,
+							&SiteSignin {
+								id,
+								tenant: tenant.into(),
+								subject: person.into(),
+								domain,
+								secret_resource: resource,
+								pinned_version: pinned,
+								size_bytes: size,
+								saved_at: Utc::now(),
+							},
+						)
+						.await?;
+				}
+				Result::Ok(())
 			}
+			.await;
 			if !moved.is_empty() {
 				self.drop_unpinned_versions(tenant, person, claim, moved)
 					.await;
 			}
-			Ok(())
+			// The rows decide, also when the commit was not answered.
+			if removed
+				&& self
+					.finish_deletions_fenced(tenant, person, claim)
+					.await
+					.is_err()
+			{
+				tracing::warn!("a removed Saved Site Sign-in is not destroyed yet");
+			}
+			saved
 		})
 		.await
 	}

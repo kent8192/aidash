@@ -91,6 +91,41 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 	let bytes = bytes.to_vec();
 	decode(move || aidash_integrations::media::render_wav(&media_type, &bytes)).await
 }
+
+/// Transcode spooled audio into a dedicated disk-backed worker spool file
+/// (`AIDASH_WORKER_SPOOL_DIR`, never memory-backed `/tmp`, ADR 0246).
+pub(crate) async fn render_wav_to_spool(
+	spool: &Arc<aidash_application::worker_budget::WorkerSpool>,
+	tenant: &str,
+	media_type: &str,
+	input: aidash_application::worker_budget::SpoolFile,
+) -> Result<(
+	aidash_application::worker_budget::SpoolFile,
+	aidash_integrations::media::RenderedWav,
+)> {
+	let output_file = spool
+		.try_create(
+			tenant,
+			aidash_integrations::media::MAX_WAV_BYTES,
+			"audio_transcode",
+		)
+		.map_err(aidash_application::Error::from)?;
+	let media_type = media_type.to_owned();
+	// The blocking decoder owns both spool files, so their reservations and
+	// cleanup last as long as its I/O does: a cancelled or timed-out transcode
+	// keeps running detached, and only when it finishes does it release the
+	// input and drop (remove) the output.
+	decode(move || {
+		let rendered = aidash_integrations::media::render_wav_to_spool(
+			&media_type,
+			input.path(),
+			output_file.path(),
+		);
+		drop(input);
+		Ok((output_file, rendered?))
+	})
+	.await
+}
 /// Media this large is attached without measuring it. Decoding reads it whole
 /// into API memory, whose basis is one tus part per request (ADR 0168); a
 /// provider that cannot take it says so when it is sent (decision 12 of #1168).
@@ -130,7 +165,7 @@ pub(crate) enum UploadStep {
 /// the version and is the only code that can adopt a result.
 pub(crate) struct PngRead {
 	input: PngInput,
-	committed: oneshot::Sender<()>,
+	committed: std::sync::mpsc::Sender<()>,
 	decoder: Decoder<Measurements>,
 }
 
@@ -191,15 +226,22 @@ pub(crate) struct DecodedPng {
 impl PngRead {
 	/// Start the worker under the read lease so that no queued job can be
 	/// admitted under retired authority. Dropping the sender cancels the
-	/// handoff, including on a failed or uncertain read commit.
+	/// handoff, including on a failed or uncertain read commit. A read whose
+	/// settlement stalls frees the decoder slot at the decode deadline.
 	async fn start(input: PngInput, bytes: Vec<u8>) -> Result<Self> {
+		Self::start_within(input, bytes, DECODE_DEADLINE).await
+	}
+
+	async fn start_within(input: PngInput, bytes: Vec<u8>, settle: Duration) -> Result<Self> {
 		if crate::capabilities::objects::digest(&bytes) != input.file.digest {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		let validate = validate_upload("image/png".into(), bytes);
-		let (committed, released) = oneshot::channel();
+		let (committed, released) = std::sync::mpsc::channel();
 		let decoder = Decoder::start(decoder_slots(), move || {
-			released.blocking_recv().map_err(|_| Refusal::Undecodable)?;
+			released
+				.recv_timeout(settle)
+				.map_err(|_| Refusal::Undecodable)?;
 			validate()
 		})
 		.await?;
@@ -215,9 +257,10 @@ impl PngRead {
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::MediaDecodeTimeout);
 		}
+		// The worker stops waiting for this only at its own deadline.
 		self.committed
 			.send(())
-			.map_err(|_| Error::Internal("media decoder stopped".into()))?;
+			.map_err(|_| Error::MediaDecodeTimeout)?;
 		// Even a format refusal is private until the second check.
 		let result = self.decoder.finish(DECODE_DEADLINE).await;
 		if tokio::time::Instant::now() >= deadline {
@@ -334,12 +377,16 @@ async fn publish_upload(
 		AttachmentUpload, MediaMeasurements, upload_stored,
 	};
 	let (object_id, digest) = if source.is_some() || file.claim.is_some() {
-		if let Some(home) = source
-			&& file.claim.is_none()
-		{
-			uploads::claim_attachment(home, file, thread).await?;
-		}
-		let id = uploads::receive_attachment(store, lease.access_mut(), file).await?;
+		let shared = match source {
+			Some(home) => {
+				if file.claim.is_none() {
+					uploads::claim_attachment(home, file, thread).await?;
+				}
+				Some(uploads::shared_generation(home, &file.digest).await?)
+			}
+			None => None,
+		};
+		let id = uploads::receive_attachment(store, lease.access_mut(), file, shared).await?;
 		(id, file.digest.clone())
 	} else {
 		uploads::adopt(
@@ -613,6 +660,22 @@ mod tests {
 			.unwrap();
 		drop(job.committed);
 		assert_eq!(job.decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+
+		// A read whose settlement stalls frees the decoder slot at its limit.
+		let stalled = DECODE_PAUSE
+			.scope(
+				std::cell::Cell::new(Some(Box::new(|| {
+					panic!("a stalled read reached validation")
+				}))),
+				PngRead::start_within(input(), bytes.to_vec(), Duration::from_millis(1)),
+			)
+			.await
+			.unwrap();
+		let PngRead {
+			committed, decoder, ..
+		} = stalled;
+		assert_eq!(decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+		assert!(committed.send(()).is_err());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -626,6 +689,44 @@ mod tests {
 		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
 		assert_eq!(body["code"], "media_decoder_busy");
 		assert!(body["error"].as_str().unwrap().contains("10 seconds"));
+	}
+
+	/// A timed-out decode keeps running detached, so the spool files it owns
+	/// stay reserved until it exits, and are released exactly once.
+	#[tokio::test]
+	async fn a_timed_out_decoder_keeps_its_spool_reservations_until_it_exits() {
+		use aidash_application::worker_budget::WorkerSpool;
+		let dir = std::env::temp_dir().join(format!("aidash-decode-spool-{}", Uuid::new_v4()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let spool = WorkerSpool::new(dir.clone(), 1024).unwrap();
+		let input = spool.try_create("tenant", 300, "test_input").unwrap();
+		let output = spool.try_create("tenant", 700, "test_output").unwrap();
+		let (release, parked) = std::sync::mpsc::channel::<()>();
+		let result = decode_bounded(
+			Arc::new(Semaphore::new(1)),
+			Duration::from_millis(50),
+			move || {
+				let _ = parked.recv();
+				drop(input);
+				Ok(output)
+			},
+		)
+		.await;
+		assert!(matches!(result, Err(crate::Error::MediaDecodeTimeout)));
+		assert_eq!(
+			spool.snapshot().used_bytes,
+			1000,
+			"the parked decoder still owns both files"
+		);
+		release.send(()).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while spool.snapshot().used_bytes != 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("both reservations return when the decoder exits");
+		let _ = std::fs::remove_dir_all(dir);
 	}
 
 	#[tokio::test]

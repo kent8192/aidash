@@ -42,7 +42,7 @@ pub struct Inference {
 	pub provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	pub model: String,
 	pub operations: Vec<Operation>,
-	pub max_output_tokens: u32,
+	pub max_output_tokens: Option<u32>,
 	/// Requests the signed authority to send explicit `cache_control` breakpoints.
 	pub cache_breakpoints: bool,
 	/// The caller's identifier for this provider call, such as a Decision
@@ -362,6 +362,7 @@ impl TenantAccess {
 	/// Current metadata and pinned version of the credential a call may use.
 	async fn active(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		provider: &str,
@@ -433,9 +434,7 @@ impl ProviderAccess for TenantAccess {
 				.resolve(outside, context, endpoint, source)
 				.await;
 		};
-		let (row, version) = outside
-			.exclusive(async || self.active(context, endpoint, provider).await)
-			.await?;
+		let (row, version) = self.active(outside, context, endpoint, provider).await?;
 		if let Some(issuer) = &self.issuer {
 			return issuer.mint(outside, context, &row).await;
 		}
@@ -443,12 +442,8 @@ impl ProviderAccess for TenantAccess {
 			.reader
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("credential broker not configured".into()))?;
-		let bearer = outside
-			.exclusive(async || {
-				reader
-					.read(&context.tenant, &row.secret_resource, &version)
-					.await
-			})
+		let bearer = reader
+			.read_with(outside, &context.tenant, &row.secret_resource, &version)
 			.await?;
 		Ok(Access {
 			endpoint: row.provider.base_url().into(),
@@ -469,8 +464,7 @@ impl ProviderAccess for TenantAccess {
 		if self.issuer.is_none() && self.reader.is_none() {
 			return Err(Error::Invalid("credential broker not configured".into()));
 		}
-		outside
-			.exclusive(async || self.active(context, endpoint, provider).await)
+		self.active(outside, context, endpoint, provider)
 			.await
 			.map(|_| ())
 	}

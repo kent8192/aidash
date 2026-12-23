@@ -61,6 +61,7 @@ pub(in crate::apps::execution::generation::repositories) async fn reconcile(
 				Ok(()) => Expr::cust("NULL"),
 				Err(error) => {
 					tracing::warn!(%id, %error, "generated Agent Subnode cleanup failed");
+					outside.continue_after(error)?;
 					Expr::cust("CURRENT_TIMESTAMP + INTERVAL '5 seconds'")
 				}
 			};

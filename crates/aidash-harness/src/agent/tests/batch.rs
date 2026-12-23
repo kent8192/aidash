@@ -461,9 +461,8 @@ fn bench(
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let tools = names
@@ -559,16 +558,26 @@ impl ExecutionStore for Bench {
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents::default())
+	async fn wait_events(
+		&self,
+		_: &Run,
+		_: i64,
+		_: &aidash_domain::WaitFilter,
+	) -> Result<WaitEvents> {
+		Ok(WaitEvents::default())
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.saves
 			.lock()
 			.unwrap()
-			.push((event.to_owned(), run.clone()));
+			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
 	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
@@ -982,6 +991,9 @@ impl ExecutionHome for Bench {
 
 #[async_trait]
 impl ExecutionAuthority for Bench {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	fn is_remote(&self) -> bool {
 		false
 	}
@@ -1055,7 +1067,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn human_message_media(
 		&self,
-		_messages: &[(i64, Uuid, usize)],
+		_messages: &[(i64, Uuid)],
 		_model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		unexpected("ExecutionAuthority.human_message_media")
@@ -1160,7 +1172,7 @@ impl ExecutionEnvironment for Bench {
 			conversation_memory: false,
 			context_policy: None,
 			tool_parallelism: self.0.parallelism,
-			harness_contract: Default::default(),
+			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
 		})
 	}
@@ -1215,9 +1227,6 @@ impl ExecutionEnvironment for Bench {
 	}
 
 	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
-		Ok(16000)
-	}
-	async fn run_request_headroom(&self, _run: &Run) -> Result<usize> {
 		Ok(16000)
 	}
 	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {
@@ -2898,7 +2907,7 @@ async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse(
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
+	let (bench, mut run) = self::bench(
 		&lab,
 		&["file_read", "file_read"],
 		2,
@@ -3094,7 +3103,7 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 	);
 	let err = advance(&bench, &mut run).await.unwrap_err();
 	assert!(
-		matches!(err, Error::ToolRetry { retry_after: Some(delay), .. } if delay == Duration::from_secs(5)),
+		matches!(&err, Error::ToolRetry { retry_after: Some(delay), .. } if *delay == Duration::from_secs(5)),
 		"expected ToolRetry with max delay 5s over PlacementContention, got {err:?}"
 	);
 
@@ -3110,7 +3119,7 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 		}
 		.boxed()
 	});
-	let (bench, mut run) = bench(
+	let (bench, mut run) = self::bench(
 		&lab,
 		&["file_read", "file_read"],
 		2,
@@ -3118,7 +3127,41 @@ async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_no
 	);
 	let err = advance(&bench, &mut run).await.unwrap_err();
 	assert!(
-		matches!(err, Error::Conflict(message) if message == "non-external conflict"),
+		matches!(&err, Error::Conflict(message) if message == "non-external conflict"),
 		"expected non-external failure to outrank ToolRetry, got {err:?}"
 	);
+}
+
+#[tokio::test]
+async fn tool_batch_raises_a_childs_panic_after_its_siblings_have_stopped() {
+	let started = Arc::new(Notify::new());
+	let sibling = Arc::clone(&started);
+	let lab = Lab::new(move |_, call| {
+		let sibling = Arc::clone(&sibling);
+		async move {
+			if call.path == "p0" {
+				sibling.notified().await;
+				panic!("call 0 failed");
+			}
+			sibling.notify_one();
+			std::future::pending::<Result<Value>>().await
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let panic = tokio::time::timeout(
+		PATIENCE,
+		std::panic::AssertUnwindSafe(advance(&bench, &mut run)).catch_unwind(),
+	)
+	.await
+	.expect("the batch must not wait for a call that ended without a result")
+	.unwrap_err();
+	assert_eq!(panic.downcast_ref::<&str>(), Some(&"call 0 failed"));
+	assert_eq!(lab.in_flight.load(SeqCst), 0, "a sibling is still running");
+	assert!(adopted(&run).is_empty());
 }

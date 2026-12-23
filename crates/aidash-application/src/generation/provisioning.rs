@@ -54,7 +54,7 @@ async fn activate_once(
 					activate_in(scope, requested, validation)
 						.await
 						.map_err(|error| match error {
-							Error::Forbidden => {
+							Error::Forbidden | Error::ForbiddenBecause(_) => {
 								Error::Conflict("generated agent admission denied".into())
 							}
 							error => error,
@@ -274,6 +274,9 @@ pub async fn reconcile_local(
 			)
 			.await
 		};
+		if !outside.is_usable() {
+			return result.map(|()| count);
+		}
 		next_pass_if_busy(result)?;
 	}
 	if count > 0 {
@@ -302,6 +305,7 @@ fn admission_rejected(error: &Error) -> bool {
 		error,
 		Error::Unauthorized
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)
 			| Error::Domain(aidash_domain::Error::Invalid(_) | aidash_domain::Error::Conflict(_))

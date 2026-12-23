@@ -214,37 +214,28 @@ async fn handle_once(
 			return access.finish(Ok(result)).await;
 		}
 		let lists = input.operation == "thread_search" || matches!(next, External::Memory { .. });
-		let saved = match crate::semantic::native_memory::SavedLease::from_lease(
-			crate::semantic::service::Lease::Scoped(Box::new(access)),
-		)
-		.await
-		{
-			Ok(mut saved) => {
-				saved.lists = lists;
-				saved.durable = input.operation == "thread_search";
-				saved
-			}
-			Err(error) => return Err(error),
-		};
+		access.lists = lists;
+		access.durable_audit = input.operation == "thread_search";
+		let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 		let store = f.store.clone();
 		let grant_id = input.grant_id;
 		let admission_id = input.admission_id;
-		let (value, saved) =
-			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-				async move |outside| {
-					let value = match next {
-						External::Replay(_) => unreachable!(),
-						External::Search { thread, query } => Box::pin(
-							crate::apps::identity::repositories::remote_commands::search::thread_search(
-								outside, &saved, &store, thread, &query,
-							),
-						)
-						.await?,
-						External::Memory {
-							key,
-							query,
-							reflect,
-						} => Box::pin(
+		return crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async move |outside| {
+				let value = match next {
+					External::Replay(_) => unreachable!(),
+					External::Search { thread, query } => Box::pin(
+						crate::apps::identity::repositories::remote_commands::search::thread_search(
+							outside, &saved, &store, thread, &query,
+						),
+					)
+					.await?,
+					External::Memory {
+						key,
+						query,
+						reflect,
+					} => {
+						Box::pin(
 							crate::apps::knowledge::services::remote_memory::tools::recall(
 								&store,
 								outside,
@@ -256,28 +247,24 @@ async fn handle_once(
 								reflect,
 							),
 						)
-						.await?,
-					};
-					Ok::<_, crate::Error>((value, saved))
-				},
-			))
-			.await?;
-		let mut check = saved.open(&f.store, Uuid::nil()).await?;
-		let live = crate::authorization::remote::live(
-			check.access().ok_or(crate::Error::Forbidden)?,
-			input.grant_id,
-		)
+						.await?
+					}
+				};
+				saved
+					.scoped_boxed(outside, &store, Uuid::nil(), move |lease, _| {
+						Box::pin(async move {
+							let access = lease.access().ok_or(crate::Error::Forbidden)?;
+							if crate::authorization::remote::live(access, grant_id).await? {
+								Ok(value)
+							} else {
+								Err(crate::Error::Forbidden)
+							}
+						})
+					})
+					.await
+			},
+		))
 		.await;
-		saved.drain(&mut check);
-		return check
-			.finish(live.and_then(|ok| {
-				if ok {
-					Ok(value)
-				} else {
-					Err(crate::Error::Forbidden)
-				}
-			}))
-			.await;
 	}
 	if effects::is_onward(command_scope.local_node(), &input.operation, &input.data) {
 		// Multi-hop delegation (#654): check the child under this lease, release

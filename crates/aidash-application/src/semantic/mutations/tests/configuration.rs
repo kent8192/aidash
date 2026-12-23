@@ -189,11 +189,6 @@ impl SemanticConfigurationSession for Configuration {
 		assert_eq!(revision, 1);
 		Ok(())
 	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.touch("commit")?;
-		self.committed = true;
-		Ok(())
-	}
 }
 
 #[rstest]

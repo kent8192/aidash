@@ -103,14 +103,21 @@ pub(crate) async fn authorize<'a>(
 			// Resolve secret/OAuth material outside both database transactions (ADR 0234).
 			let secrets = ServiceSecrets::new(home.unwrap_or(store).clone());
 			let (value, secret) = if let Some(resource) = &prepared.definition.oauth_connection {
-				let owner = prepared.oauth_owner.as_ref().ok_or(Error::Forbidden)?;
+				let owner = prepared
+					.oauth_owner
+					.as_ref()
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+					))?;
 				let (value, _) = secrets
 					.connection_material(&scope.id, owner, resource, &prepared.definition)
 					.await
 					.map_err(|error| match error {
-						Error::Forbidden | Error::NotFound(_) => Error::Invalid(
-							aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
-						),
+						Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
+							Error::Invalid(
+								aidash_domain::oauth_connections::CONNECTION_REQUIRED.into(),
+							)
+						}
 						other => other,
 					})?;
 				(value, None)
@@ -124,7 +131,9 @@ pub(crate) async fn authorize<'a>(
 					.await?;
 				(value, secret)
 			};
-			let value = value.ok_or(Error::Forbidden)?;
+			let value = value.ok_or(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			))?;
 			match home {
 				Some(authority) => {
 					authority
@@ -201,11 +210,15 @@ async fn authorize_prepare(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+		))?;
 	let _expires_at = record
 		.attachment_deadline
 		.filter(|deadline| *deadline > Utc::now())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+		))?;
 	let digest = format!("{:x}", Sha256::digest(query.unwrap_or_default().as_bytes()));
 	if record.run_id != run
 		|| record.service != service
@@ -216,11 +229,18 @@ async fn authorize_prepare(
 		|| revoked(tx, &scope_id.tenant, run).await?
 		|| !space_services(tx, scope_id).await?.contains(service)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let pin = EntityRef {
 		id: service.to_owned(),
-		version: record.service_version.clone().ok_or(Error::Forbidden)?,
+		version: record
+			.service_version
+			.clone()
+			.ok_or(Error::ForbiddenBecause(
+				aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+			))?,
 	};
 	let entry = approved_service(tx, scope_id, &pin).await?;
 	// A live lease can still predate a withdrawal. A different definition
@@ -228,7 +248,9 @@ async fn authorize_prepare(
 	if let Some(authority) = home_tx.as_deref_mut()
 		&& approved_service(authority, scope_id, &pin).await? != entry
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let definition = aidash_domain::egress::definition(&entry)?;
 	check_service_limits(store, &definition)?;
@@ -246,7 +268,7 @@ async fn authorize_prepare(
 		if let Some(_resource) = &definition.oauth_connection {
 			Some(secrets.connection_owner(tx, scope_id, run).await.map_err(
 				|error| match error {
-					Error::Forbidden | Error::NotFound(_) => {
+					Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_) => {
 						Error::Invalid(aidash_domain::oauth_connections::CONNECTION_REQUIRED.into())
 					}
 					other => other,
@@ -281,15 +303,34 @@ async fn authorize_commit(
 	mut home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
-	let mut record = RequestRecord::objects()
-		.filter(RequestRecord::field_id().eq(id))
-		.filter(RequestRecord::field_tenant().eq(scope_id.tenant.clone()))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
+	use reinhardt::query::ExprTrait as _;
+
+	let mut req_query = reinhardt::query::Query::select();
+	req_query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(scope_id.tenant.clone())),
+		);
+	let mut record = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		req_query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<RequestRecord>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)?;
 	let expires_at = record
 		.attachment_deadline
 		.take()

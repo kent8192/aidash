@@ -71,15 +71,19 @@ pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
 	ROWS.scope(RefCell::default(), future).await
 }
 /// Retry the operation that owns the transaction; each attempt gets a fresh batch.
+/// `retry!(outside; work)` also stops once `outside` may not open another
+/// transaction, because the last one ended without confirming its rollback.
 macro_rules! retry {
-	($work:expr) => {
+	(@while $usable:expr; $work:expr) => {
 		async {
 			let mut attempt = 0;
 			loop {
 				attempt += 1;
 				let result =
 					$crate::apps::execution::models::subnode_journal::batch::scope($work).await;
+				let usable: bool = $usable;
 				if attempt == aidash_application::subnode_journal::MAX_ATTEMPTS
+					|| !usable
 					|| !result.as_ref().is_err_and(
 						$crate::apps::execution::models::subnode_journal::batch::conflicted,
 					) {
@@ -88,12 +92,20 @@ macro_rules! retry {
 			}
 		}
 	};
+	($work:expr) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(@while true; $work)
+	};
+	($outside:expr; $work:expr) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(
+			@while $outside.is_usable(); $work
+		)
+	};
 }
 pub(crate) use retry;
 
 macro_rules! transaction_with {
 	($outside:expr, $pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
-		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
+		$crate::apps::execution::models::subnode_journal::batch::retry!($outside; async {
 			use $crate::apps::execution::models::subnode_journal::batch;
 			$pool
 				.scoped_with($outside, $tenant, async |$tx| {
@@ -107,6 +119,36 @@ macro_rules! transaction_with {
 	};
 }
 pub(crate) use transaction_with;
+
+/// [`transaction_with!`] for the background owners that no task capability
+/// reaches yet: the Card Writer and the Card sweep. Sealing [`Pool::begin`]
+/// (#2202) removes it.
+///
+/// [`Pool::begin`]: crate::database::native::Pool::begin
+macro_rules! transaction {
+	($pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
+			use $crate::apps::execution::models::subnode_journal::batch;
+			let mut owner = $pool.begin($tenant).await?;
+			batch::begin(&mut *owner).await?;
+			let $tx = &mut owner;
+			let result: $crate::Result<_> =
+				$crate::database::native::borrowed(async { $body }).await;
+			let value = match batch::finish(&mut *owner, result).await {
+				Ok(value) => value,
+				Err(cause) => {
+					if let Err(error) = owner.rollback().await {
+						tracing::warn!(%error, "rolling back a journal attempt failed");
+					}
+					return Err(cause);
+				}
+			};
+			owner.commit().await?;
+			Ok(value)
+		})
+	};
+}
+pub(crate) use transaction;
 
 pub(crate) async fn finish<T>(tx: &mut dyn TransactionExecutor, result: Result<T>) -> Result<T> {
 	let value = result?;

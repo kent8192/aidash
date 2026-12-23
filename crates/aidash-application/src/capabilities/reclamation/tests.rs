@@ -183,6 +183,8 @@ impl ReclamationScope for Scope {
 		self.pending = Some(record.clone());
 		Ok(())
 	}
+}
+impl Scope {
 	async fn finish(self, result: Result<bool>) -> Result<()> {
 		let mut state = self.state.lock().unwrap();
 		match result {
@@ -214,26 +216,28 @@ impl RunnerTransport for Repository {
 		path: &str,
 		body: Option<&Value>,
 	) -> Result<Value> {
-		assert_eq!(method, "POST");
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(
 			state.scopes, 0,
 			"Runner called while ReclamationScope is open"
 		);
+		if method == "GET" {
+			assert!(body.is_none());
+			state.calls.push(format!("GET {path}"));
+			return Ok(state.observed.clone());
+		}
+		assert_eq!(method, "POST");
 		state.calls.push(path.into());
 		if path.ends_with("/ack") {
-			assert_eq!(
-				body.unwrap()["digest"],
-				aidash_domain::registry::rules::digest(&json!([
-					"extract/1",
-					state.record.id,
-					file()
-				]))
-			);
+			assert_eq!(body.unwrap(), &json!({"result_digest":"a".repeat(64)}));
 			Ok(json!({"acknowledged":true}))
 		} else {
 			assert!(path.ends_with("/cancel"));
-			assert!(body.is_none());
+			// The exact committed intent and its Runner instance.
+			assert_eq!(
+				body.unwrap(),
+				&json!({"instance":state.record.data["instance"],"job":state.record.data["document_job"]})
+			);
 			Ok(state.observed.clone())
 		}
 	}
@@ -415,7 +419,11 @@ fn reference(repository: &Repository) {
 	let mut state = repository.0.lock().unwrap();
 	state.record.kind = "reference".into();
 	state.record.state = "revoked".into();
-	state.record.data = json!({"operation_id":Uuid::from_u128(3),"instance":"runner","original":file(),"extraction":null,"chunks":[]});
+	state.record.data = json!({"operation_id":Uuid::from_u128(3),"instance":Uuid::from_u128(9),
+		"document_job":{"profile":"document","operation_id":Uuid::from_u128(3),"usage_tenant":"",
+			"operation":{"kind":"extract","mode":30},
+			"input":{"path":"original","size":1,"digest":"a".repeat(64)},
+			"seconds":60,"output_bytes":1024,"disk_bytes":4096},"original":file(),"extraction":null,"chunks":[]});
 	state.kind = "reference_original".into();
 }
 #[rstest]
@@ -435,6 +443,51 @@ async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(reposit
 		]
 	);
 	assert_eq!(state.record.data["original"], json!(file()));
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[case::absent(json!({"status":"absent"}), true)]
+#[case::still_held(json!({"status":"cancelling","termination_confirmed":false}), false)]
+#[tokio::test]
+async fn a_pre_cutover_row_settles_only_on_a_verified_absence(
+	repository: Repository,
+	#[case] observed: Value,
+	#[case] released: bool,
+) {
+	reference(&repository);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		// Committed before #2054, so it names no isolated Document job.
+		state
+			.record
+			.data
+			.as_object_mut()
+			.unwrap()
+			.remove("document_job");
+		state.observed = observed;
+	}
+	let result = run_reclaim(&repository, &repository, Uuid::from_u128(1)).await;
+	let state = repository.0.lock().unwrap();
+	let get = format!("GET /v2/document-jobs/{}", Uuid::from_u128(3));
+	assert!(state.calls.contains(&get));
+	assert!(
+		!state
+			.calls
+			.iter()
+			.any(|path| path.ends_with("/cancel") || path.ends_with("/ack"))
+	);
+	if released {
+		result.unwrap();
+		assert_eq!(state.record.data["runner_released"], true);
+		assert!(state.record.data["original"].is_null());
+	} else {
+		assert!(
+			matches!(result, Err(Error::Conflict(message)) if message == "EXTRACTOR_STOP_PENDING")
+		);
+		assert_eq!(state.record.data["original"], json!(file()));
+	}
 	assert_eq!(state.scopes, 0);
 }
 
@@ -470,12 +523,46 @@ async fn committed_but_undispatched_absence_needs_no_runner_acknowledgement(
 
 #[rstest]
 #[tokio::test]
+async fn an_undispatched_isolated_intent_settles_through_a_bound_cancellation(
+	repository: Repository,
+) {
+	reference(&repository);
+	let operation = Uuid::from_u128(3);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		state.record.data["dispatch_pending"] = json!(true);
+		// The Runner recorded the cancellation for the absent operation.
+		state.observed = json!({"profile":"document","operation_id":operation,"status":"cancelled",
+			"termination_confirmed":true,"writer_frozen":false,"acknowledged":false,
+			"result_digest":"a".repeat(64),"stdout":"","truncated":false,"files":[],"error":null});
+	}
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	let cancel = format!("/v2/document-jobs/{operation}/cancel");
+	let ack = format!("/v2/document-jobs/{operation}/ack");
+	assert_eq!(
+		state
+			.calls
+			.iter()
+			.filter(|path| [&cancel, &ack].contains(path))
+			.collect::<Vec<_>>(),
+		[&cancel, &ack]
+	);
+	assert_eq!(state.record.data["runner_released"], true);
+	assert!(state.record.data["original"].is_null());
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn positive_termination_is_acknowledged_before_reference_bytes_are_reclaimed(
 	repository: Repository,
 ) {
 	reference(&repository);
-	repository.0.lock().unwrap().observed =
-		json!({"status":"cancelled","termination_confirmed":true});
+	repository.0.lock().unwrap().observed = json!({"status":"cancelled","termination_confirmed":true,"operation_id":Uuid::from_u128(3),"profile":"document","writer_frozen":false,"acknowledged":false,"result_digest":"a".repeat(64)});
 	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
@@ -571,7 +658,9 @@ async fn a_reference_changed_during_runner_release_skips_reclamation_for_next_pa
 			assert_eq!(state.scopes, 0);
 			state.calls.push(path.into());
 			if path.ends_with("/cancel") {
-				Ok(json!({"status":"cancelled","termination_confirmed":true}))
+				Ok(
+					json!({"status":"cancelled","termination_confirmed":true,"operation_id":Uuid::from_u128(3),"profile":"document","writer_frozen":false,"acknowledged":false,"result_digest":"a".repeat(64)}),
+				)
 			} else {
 				// The new revision still needs release under the same operation id.
 				state.record.revision += 1;

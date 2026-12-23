@@ -3,9 +3,12 @@
 //! transaction; mutations and reconciliation serialize via durable rows in
 //! `tenant_secret_claims` so no DB transaction or advisory lock ever spans
 //! Secret Store I/O. A Tenant Secret's value is never read here.
-use super::super::models::{
-	database_time,
-	tenant_secrets::{TenantSecret as Record, TenantSecretClaim as ClaimRecord},
+use super::super::{
+	models::{
+		database_time,
+		tenant_secrets::{TenantSecret as Record, TenantSecretClaim as ClaimRecord},
+	},
+	services::secret_authority::Authority,
 };
 use aidash_application::{
 	Error, Result,
@@ -19,7 +22,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Expr, IntoIden, LockType, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	ColumnRef, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -27,6 +30,12 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
+}
+/// [`NativeRepository`] for one person's change: each record commits only if
+/// that person may still make the change (ADR 0234).
+pub(crate) struct AuthorizedRepository {
+	pub native: NativeRepository,
+	pub authority: Authority,
 }
 fn contract(row: Record) -> Result<TenantSecret> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
@@ -54,16 +63,21 @@ async fn lock_claim(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> crate::Result<Option<ClaimRecord>> {
-	Ok(crate::database::native::query_as::<ClaimRecord>(
-		&Query::select()
-			.column(reinhardt::query::ColumnRef::Asterisk)
+	crate::database::lock_order::queries::query_optional_model::<ClaimRecord>(
+		tx,
+		crate::database::lock_order::LockResource::TenantSecretClaims,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
 			.from("tenant_secret_claims")
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(tx)
-	.await?)
+	.await
 }
 async fn require_claim(
 	tx: &mut dyn TransactionExecutor,
@@ -167,6 +181,221 @@ async fn answer_setting_in(
 	)
 	.await?;
 	Ok(())
+}
+impl NativeRepository {
+	async fn insert_fenced_with(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		max_per_tenant: usize,
+		value: &TenantSecret,
+		authority: Option<Authority>,
+	) -> Result<()> {
+		if value.tenant != tenant {
+			return Err(Error::Forbidden);
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let value = value.clone();
+		run_scoped(&self.pool, scope, async move |tx| {
+			// Check authority before taking claim/row locks so lock order
+			// matches DashboardIdentities -> tenant_secret_claims -> TenantSecrets.
+			if let Some(authority) = &authority {
+				authority.require(tx).await?;
+			}
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			let count = Record::objects()
+				.filter(Record::field_tenant().eq(tenant.as_str()))
+				.filter(Record::field_state().ne("deleted"))
+				.count_with_executor(tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)? as usize;
+			if count >= max_per_tenant {
+				return Err(crate::Error::Conflict("Tenant Secret quota reached".into()));
+			}
+			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
+			Record::objects()
+				.insert_with_executor(tx.as_mut(), &row)
+				.await
+				.map_err(|_| {
+					crate::Error::Conflict("a Tenant Secret of that name exists".into())
+				})?;
+			Ok(())
+		})
+		.await
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn save_fenced_with(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &TenantSecret,
+		event: &str,
+		actor: &str,
+		setting_request: Option<(Uuid, &str)>,
+		authority: Option<Authority>,
+	) -> Result<()> {
+		if value.tenant != tenant {
+			return Err(Error::Forbidden);
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let value = value.clone();
+		let event = event.to_owned();
+		let actor = actor.to_owned();
+		let setting_request = setting_request.map(|(id, name)| (id, name.to_owned()));
+		run_scoped(&self.pool, scope, async move |tx| {
+			if let Some(authority) = &authority {
+				authority.require(tx).await?;
+			}
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			let existing = crate::database::lock_order::queries::query_optional_model::<Record>(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TenantSecrets,
+				vec![crate::database::lock_order::LockKey::Uuid(value.id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Record::table_name())
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+					.and_where(Expr::col("id").eq(Expr::value(value.id)))
+					.to_owned(),
+			)
+			.await?
+			.ok_or_else(|| crate::Error::NotFound("Tenant Secret".into()))?;
+			if existing.revision != expected_revision {
+				return Err(crate::Error::Conflict(
+					"stale Tenant Secret revision".into(),
+				));
+			}
+			if let Some((request_id, name)) = setting_request {
+				answer_setting_in(tx.as_mut(), request_id, &name, &actor).await?;
+			}
+			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
+			Record::objects()
+				.save_with_executor(tx.as_mut(), &row)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			// Metadata only: never the value, its Fingerprint or its last characters.
+			crate::apps::execution::models::event_records::append(
+				tx.as_mut(),
+				None,
+				&event,
+				json!({
+					"tenant": value.tenant,
+					"id": value.id,
+					"name": value.name,
+					"owner": value.owner,
+					"hosts": value.hosts,
+					"state": value.state,
+					"revision": value.revision,
+					"actor": actor,
+				}),
+			)
+			.await?;
+			Ok(())
+		})
+		.await
+	}
+}
+
+#[async_trait]
+impl Repository for AuthorizedRepository {
+	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>> {
+		self.native.named(tenant, name).await
+	}
+	async fn owned(
+		&self,
+		tenant: &str,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>> {
+		self.native.owned(tenant, owner, name).await
+	}
+	async fn by_id(&self, tenant: &str, id: Uuid) -> Result<Option<TenantSecret>> {
+		self.native.by_id(tenant, id).await
+	}
+	async fn list(&self, tenant: &str) -> Result<Vec<TenantSecret>> {
+		self.native.list(tenant).await
+	}
+	async fn acquire_claim(&self, tenant: &str, lease_seconds: i64) -> Result<ClaimOutcome> {
+		self.native.acquire_claim(tenant, lease_seconds).await
+	}
+	async fn release_claim(&self, tenant: &str, claim: Claim) -> Result<()> {
+		self.native.release_claim(tenant, claim).await
+	}
+	async fn owned_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>> {
+		self.native.owned_fenced(tenant, claim, owner, name).await
+	}
+	async fn by_id_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<Option<TenantSecret>> {
+		self.native.by_id_fenced(tenant, claim, id).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		max_per_tenant: usize,
+		value: &TenantSecret,
+	) -> Result<()> {
+		self.native
+			.insert_fenced_with(
+				tenant,
+				claim,
+				max_per_tenant,
+				value,
+				Some(self.authority.clone()),
+			)
+			.await
+	}
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &TenantSecret,
+		event: &str,
+		actor: &str,
+		setting_request: Option<(Uuid, &str)>,
+	) -> Result<()> {
+		self.native
+			.save_fenced_with(
+				tenant,
+				claim,
+				expected_revision,
+				value,
+				event,
+				actor,
+				setting_request,
+				Some(self.authority.clone()),
+			)
+			.await
+	}
+	async fn remove_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<()> {
+		self.native.remove_fenced(tenant, claim, id).await
+	}
+	async fn reconciliation_candidates(
+		&self,
+		after: Option<Uuid>,
+		limit: usize,
+	) -> Result<Vec<TenantSecret>> {
+		self.native.reconciliation_candidates(after, limit).await
+	}
+	async fn all(&self, tenant: &str) -> Result<Vec<TenantSecret>> {
+		self.native.all(tenant).await
+	}
 }
 
 #[async_trait]
@@ -331,33 +560,8 @@ impl Repository for NativeRepository {
 		max_per_tenant: usize,
 		value: &TenantSecret,
 	) -> Result<()> {
-		if value.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
-		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let tenant = tenant.to_owned();
-		let value = value.clone();
-		run_scoped(&self.pool, scope, async move |tx| {
-			require_claim(tx.as_mut(), &tenant, claim).await?;
-			let count = Record::objects()
-				.filter(Record::field_tenant().eq(tenant.as_str()))
-				.filter(Record::field_state().ne("deleted"))
-				.count_with_executor(tx.as_mut())
-				.await
-				.map_err(reinhardt::core::exception::Error::from)? as usize;
-			if count >= max_per_tenant {
-				return Err(crate::Error::Conflict("Tenant Secret quota reached".into()));
-			}
-			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
-			Record::objects()
-				.insert_with_executor(tx.as_mut(), &row)
-				.await
-				.map_err(|_| {
-					crate::Error::Conflict("a Tenant Secret of that name exists".into())
-				})?;
-			Ok(())
-		})
-		.await
+		self.insert_fenced_with(tenant, claim, max_per_tenant, value, None)
+			.await
 	}
 	#[allow(clippy::too_many_arguments)]
 	async fn save_fenced(
@@ -370,58 +574,16 @@ impl Repository for NativeRepository {
 		actor: &str,
 		setting_request: Option<(Uuid, &str)>,
 	) -> Result<()> {
-		if value.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
-		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let tenant = tenant.to_owned();
-		let value = value.clone();
-		let event = event.to_owned();
-		let actor = actor.to_owned();
-		let setting_request = setting_request.map(|(id, name)| (id, name.to_owned()));
-		run_scoped(&self.pool, scope, async move |tx| {
-			require_claim(tx.as_mut(), &tenant, claim).await?;
-			let existing = Record::objects()
-				.filter(Record::field_tenant().eq(tenant.as_str()))
-				.filter(Record::field_id().eq(value.id))
-				.select_for_update()
-				.all_with_executor(tx.as_mut())
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.ok_or_else(|| crate::Error::NotFound("Tenant Secret".into()))?;
-			if existing.revision != expected_revision {
-				return Err(crate::Error::Conflict(
-					"stale Tenant Secret revision".into(),
-				));
-			}
-			if let Some((request_id, name)) = setting_request {
-				answer_setting_in(tx.as_mut(), request_id, &name, &actor).await?;
-			}
-			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
-			Record::objects()
-				.save_with_executor(tx.as_mut(), &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			// Metadata only: never the value, its Fingerprint or its last characters.
-			crate::apps::execution::models::event_records::append(
-				tx.as_mut(),
-				None,
-				&event,
-				json!({
-					"tenant": value.tenant,
-					"id": value.id,
-					"name": value.name,
-					"owner": value.owner,
-					"hosts": value.hosts,
-					"state": value.state,
-					"revision": value.revision,
-					"actor": actor,
-				}),
-			)
-			.await?;
-			Ok(())
-		})
+		self.save_fenced_with(
+			tenant,
+			claim,
+			expected_revision,
+			value,
+			event,
+			actor,
+			setting_request,
+			None,
+		)
 		.await
 	}
 	async fn remove_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<()> {
@@ -484,6 +646,25 @@ impl Repository for NativeRepository {
 	}
 }
 
+/// The active shared Tenant Secrets of `tenant`, read inside the caller's
+/// transaction. A pending or deleted name is not usable, so it is left out.
+pub(crate) async fn active_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<Vec<aidash_application::tenant_secrets::Metadata>> {
+	Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.filter(Record::field_owner().is_null())
+		.filter(Record::field_state().eq("active"))
+		.order_by(&["name"])
+		.all_with_executor(tx)
+		.await
+		.map_err(failed)?
+		.into_iter()
+		.map(|row| contract(row).map(Into::into))
+		.collect()
+}
+
 /// The hosts of the active Tenant Secret `name` of `tenant`, read inside the
 /// caller's transaction so definition admission sees what the Tenant sees.
 pub(crate) async fn active_hosts_in<E: reinhardt::db::orm::OrmExecutor>(
@@ -497,34 +678,6 @@ pub(crate) async fn active_hosts_in<E: reinhardt::db::orm::OrmExecutor>(
 		.filter(Record::field_owner().is_null())
 		.filter(Record::field_state().eq("active"))
 		.all_with_db(db)
-		.await
-		.map_err(failed)?;
-	Ok(rows.into_iter().next().map(|row| row.hosts))
-}
-
-/// The same, for the Tenant of the transaction's own scope.
-pub(crate) async fn active_hosts(
-	tx: &mut dyn TransactionExecutor,
-	name: &str,
-) -> Result<Option<Vec<String>>> {
-	let (sql, values) = Query::select()
-		.expr_as(crate::database::scope::tenant(), "tenant".into_iden())
-		.build(PostgresQueryBuilder);
-	let row = tx
-		.fetch_one(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?;
-	let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-	let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
-	if tenant.is_empty() {
-		return Ok(None);
-	}
-	let rows = Record::objects()
-		.filter(Record::field_tenant().eq(&tenant))
-		.filter(Record::field_name().eq(name))
-		.filter(Record::field_owner().is_null())
-		.filter(Record::field_state().eq("active"))
-		.all_with_executor(tx)
 		.await
 		.map_err(failed)?;
 	Ok(rows.into_iter().next().map(|row| row.hosts))

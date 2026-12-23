@@ -421,7 +421,7 @@ pub async fn control<R: HomeRepository>(
 	let is_resume = matches!(
 		action,
 		RemoteExecutionControl::Resume
-			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	);
 	let grant = requester(repository, task, id, is_resume).await?;
@@ -429,11 +429,15 @@ pub async fn control<R: HomeRepository>(
 	let admission = with_scope(repository, move |scope| {
 		Box::pin(async move {
 			if recompact && !scope.is_human() {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				));
 			}
 			let task = managed_task(scope, task, is_resume).await?;
 			let resource = scope.task_resource(&task).await?;
-			let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+			let binding = scope.binding(id).await?.ok_or(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+			))?;
 			let run = scope.resource("run", binding.admission_id, resource.attributes);
 			scope.require(&run, "run.control").await?;
 			Ok(binding.admission_id)
@@ -507,7 +511,10 @@ fn semantic_failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		// The error comes from the peer's status reply, whose 404 used to read as `Forbidden`.
-		Error::Forbidden | Error::Unauthorized | Error::NotFound(_) => Failure::Authority,
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::NotFound(_) => Failure::Authority,
 		Error::Invalid(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -530,7 +537,7 @@ pub async fn list<R: HomeRepository + 'static>(
 	.await
 	{
 		Ok(grants) => (grants, false),
-		Err(Error::Forbidden) => (vec![], true),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => (vec![], true),
 		Err(error) => return Err(error),
 	};
 	let has_requester_grants = !grants.is_empty();
@@ -540,7 +547,7 @@ pub async fn list<R: HomeRepository + 'static>(
 		Box::pin(async move {
 			if let Err(error) = scope.task_read(task).await {
 				denied_for_holder.store(
-					matches!(&error, Error::Forbidden),
+					error.is_forbidden(),
 					std::sync::atomic::Ordering::Relaxed,
 				);
 				return Err(error);
@@ -556,7 +563,7 @@ pub async fn list<R: HomeRepository + 'static>(
 			tracing::warn!(%error, "holder grant lookup failed");
 			vec![]
 		}
-		Err(Error::Forbidden) if task_read_denied => vec![],
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) if task_read_denied => vec![],
 		Err(error) => return Err(error),
 	};
 	let semaphore = Arc::new(Semaphore::new(HOME_GRANT_PAGE));
@@ -897,7 +904,7 @@ async fn holder_may_decline<R: HomeRepository>(
 	})
 	.await
 	{
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		result => result,
 	}
 }
@@ -932,6 +939,7 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
@@ -1075,7 +1083,9 @@ pub async fn delegate_with_model<R: HomeRepository>(
 		Box::pin(async move {
 			// For the model, a missing task and one the Run may not see read the same.
 			let task = scope.task_read(task).await.map_err(|error| match error {
-				Error::Forbidden if by_tool => super::worker_tasks::task_not_visible(task),
+				Error::Forbidden | Error::ForbiddenBecause(_) if by_tool => {
+					super::worker_tasks::task_not_visible(task)
+				}
 				error => error,
 			})?;
 			let resource = scope.task_resource(&task).await?;

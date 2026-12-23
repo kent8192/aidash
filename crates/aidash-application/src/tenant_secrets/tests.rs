@@ -5,6 +5,8 @@ use tokio::sync::Mutex;
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, TenantSecret>,
+	/// The next save is refused, as when its author lost the authority.
+	refuse_save: bool,
 	events: Vec<(String, i64)>,
 }
 #[derive(Clone, Default)]
@@ -96,6 +98,9 @@ impl Repository for Repo {
 		_setting_request: Option<(Uuid, &str)>,
 	) -> Result<()> {
 		let mut data = self.0.lock().await;
+		if std::mem::take(&mut data.refuse_save) {
+			return Err(Error::Forbidden);
+		}
 		let existing = data
 			.rows
 			.get(&value.id)
@@ -412,6 +417,59 @@ async fn replacing_the_value_keeps_the_name_and_disables_the_old_version() {
 		&s.put("alpha", "search", put(None, None, second.revision), "actor")
 			.await
 	));
+}
+
+/// A refused value is destroyed: the replacement's version, or the whole
+/// resource of a secret that was never created.
+#[rstest::rstest]
+#[case::replaced(true)]
+#[case::created(false)]
+#[tokio::test]
+async fn a_refused_value_is_destroyed(#[case] exists: bool) {
+	let (s, repo, store) = service();
+	let mut revision = 0;
+	if exists {
+		revision = s
+			.put(
+				"alpha",
+				"search",
+				put(Some("first-value-aaaa"), Some(&["api.example.com"]), 0),
+				"actor",
+			)
+			.await
+			.unwrap()
+			.revision;
+	}
+	repo.0.lock().await.refuse_save = true;
+	let refused = s
+		.put(
+			"alpha",
+			"search",
+			put(
+				Some("second-value-bbbb"),
+				Some(&["api.example.com"]),
+				revision,
+			),
+			"actor",
+		)
+		.await;
+	assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+	let state = store.state.lock().await;
+	assert_eq!(state.len(), usize::from(exists));
+	assert!(
+		state
+			.values()
+			.flat_map(|versions| versions.values())
+			.all(|(value, _)| !value.contains("second-value-bbbb"))
+	);
+	assert_eq!(
+		state
+			.values()
+			.flat_map(|versions| versions.values())
+			.filter(|(_, state)| *state == "enabled")
+			.count(),
+		usize::from(exists)
+	);
 }
 
 #[tokio::test]

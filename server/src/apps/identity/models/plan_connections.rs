@@ -6,15 +6,13 @@ use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
 use chrono::{DateTime, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, IntoValue, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -217,13 +215,13 @@ impl PlanAuthorization {
 	/// only the latest attempt's callback URL completes.
 	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_advisory_xact_lock".into_iden(),
-					vec![Expr::value(PENDING_LOCK).into()],
-				))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			crate::database::lock_order::advisory_xact(
+				tx,
+				crate::database::lock_order::LockResource::AdvisoryPlanPending,
+				crate::database::lock_order::LockKey::Int(PENDING_LOCK),
+				vec![Expr::value(PENDING_LOCK).into()],
+			)
+			.await?;
 			let now = database_time(tx).await?;
 			if self.expires_at <= now {
 				return Err(Self::ended());
@@ -255,14 +253,25 @@ impl PlanAuthorization {
 	/// works twice.
 	pub(crate) async fn consume(db: &Pool, state_hash: String) -> Result<Self> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_state_hash().eq(state_hash))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or_else(Self::ended)?;
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::PlanAuthorizations,
+				vec![crate::database::lock_order::LockKey::Text(
+					state_hash.clone(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(reinhardt::query::ExprTrait::eq(
+						Expr::col("state_hash"),
+						state_hash,
+					))
+					.to_owned(),
+			)
+			.await?
+			.ok_or_else(Self::ended)?;
 			Self::objects()
 				.filter(Self::field_state_hash().eq(row.state_hash.clone()))
 				.delete_with_conn(tx)

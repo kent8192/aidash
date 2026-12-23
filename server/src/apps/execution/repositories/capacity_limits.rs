@@ -119,13 +119,30 @@ async fn set_in(
 	expected_revision: i64,
 ) -> Result<CoreCapacityLimits> {
 	let tx = checked.executor();
-	let stored = CoreCapacityLimits::objects()
-		.filter(CoreCapacityLimits::field_tenant().eq(key))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(
+			CoreCapacityLimits::table_name(),
+		))
+		.and_where(reinhardt::query::Expr::col("tenant").eq(reinhardt::query::Expr::value(key)));
+	let stored = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::CoreCapacityLimits,
+		vec![crate::database::lock_order::LockKey::Text(key.to_owned())],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<CoreCapacityLimits>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(Error::from)
+	})
+	.transpose()?;
 	if stored.as_ref().map_or(0, |row| row.revision) != expected_revision {
 		return Err(Error::Conflict("CAPACITY_LIMITS_REVISION_CHANGED".into()));
 	}
@@ -225,7 +242,7 @@ pub(crate) async fn set(
 	input: CapacityLimitsInput,
 ) -> Result<CapacityLimitsRow> {
 	require_administrator(actor)?;
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	let limits = CapacityLimits {
 		retained_bytes: input.retained_bytes,
 		scratch_capacity_bytes: input.scratch_capacity_bytes,
@@ -241,7 +258,7 @@ pub(crate) async fn set(
 		}
 		None => DEPLOYMENT_ROW,
 	};
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration)?;
 	let model = store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
@@ -267,7 +284,7 @@ pub(crate) async fn remove(
 	tenant: &str,
 ) -> Result<()> {
 	require_administrator(actor)?;
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	if tenant == DEPLOYMENT_ROW {
 		return Err(Error::Invalid("invalid tenant".into()));
 	}
