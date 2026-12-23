@@ -42,6 +42,7 @@ fn all_waiting_states(t: DateTime<Utc>) -> Vec<WaitingState> {
 			cadence: OutageCadence::Service,
 			cause: None,
 			asked: None,
+			outage_id: None,
 			resume: resume.clone(),
 		},
 		WaitingState::TaskWait {

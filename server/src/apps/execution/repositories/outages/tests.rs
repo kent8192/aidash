@@ -47,7 +47,9 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 				.await
 				.unwrap()
 				.unwrap();
-			assert!(member_wait.next_try <= Utc::now() + Duration::seconds(30));
+			assert_eq!(member_wait.outage_id.as_deref(), Some(first.id.as_str()));
+			assert!(!member_wait.probes);
+			assert_safety_net(&member_wait, 300);
 			let joined = futures_util::future::join_all(others.iter().map(|gate| {
 				let gate = gate.clone();
 				async move {
@@ -324,7 +326,7 @@ async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_g
 
 #[rstest::rstest]
 #[tokio::test]
-async fn admit_returns_due_for_representative_and_caps_non_representative_at_30s(
+async fn admit_returns_due_for_representative_and_the_safety_net_for_others(
 	#[future] database: DatabaseFixture,
 ) {
 	let database = database.await;
@@ -341,12 +343,6 @@ async fn admit_returns_due_for_representative_and_caps_non_representative_at_30s
 	};
 	let (representative, member) = (gate(), gate());
 	let timeout = Duration::seconds(10);
-	let next_try = |refused: aidash_application::Result<Ticket>| {
-		let Err(aidash_application::Error::Port(source)) = refused else {
-			panic!("expected a DependencyWait");
-		};
-		source.downcast_ref::<DependencyWait>().unwrap().next_try
-	};
 	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
 			let ticket = representative.admit(outside, timeout).await.unwrap();
@@ -362,12 +358,13 @@ async fn admit_returns_due_for_representative_and_caps_non_representative_at_30s
 			assert_eq!(failed.next_try, due);
 			assert!(due > Utc::now() + Duration::minutes(30));
 			// The representative keeps the retry it already scheduled.
-			assert_eq!(next_try(representative.admit(outside, timeout).await), due);
-			// Another member looks again after 30 seconds at the latest.
-			let before = Utc::now();
-			let polled = next_try(member.admit(outside, timeout).await);
-			assert!(polled >= before + Duration::seconds(29));
-			assert!(polled <= Utc::now() + Duration::seconds(30));
+			let own = refusal(representative.admit(outside, timeout).await);
+			assert!(own.probes);
+			assert_eq!(own.next_try, due);
+			// Another member sleeps for the hourly cadence unless its turn comes.
+			let other = refusal(member.admit(outside, timeout).await);
+			assert!(!other.probes);
+			assert_safety_net(&other, 3600);
 		},
 	))
 	.await;
@@ -407,6 +404,8 @@ async fn a_dropped_ticket_frees_its_probe_while_the_outage_row_is_locked(
 				})
 				.await
 				.unwrap();
+			// Only a member can take the probe over.
+			refusal(next.admit(outside, timeout).await);
 			let held = HeldTicket {
 				ticket: Some(representative.admit(outside, timeout).await.unwrap()),
 				gate: representative.clone(),
@@ -448,4 +447,201 @@ async fn a_dropped_ticket_frees_its_probe_while_the_outage_row_is_locked(
 		},
 	))
 	.await;
+}
+
+fn refusal(refused: aidash_application::Result<Ticket>) -> DependencyWait {
+	let Err(aidash_application::Error::Port(source)) = refused else {
+		panic!("expected a DependencyWait");
+	};
+	*source.downcast::<DependencyWait>().unwrap()
+}
+
+/// The wait ends `seconds` from now, within the ±20% jitter.
+fn assert_safety_net(wait: &DependencyWait, seconds: i64) {
+	let delay = wait.next_try - Utc::now();
+	assert!(
+		delay >= Duration::seconds(seconds * 8 / 10 - 10)
+			&& delay <= Duration::seconds(seconds * 12 / 10),
+		"expected about {seconds} s, got {delay}"
+	);
+}
+
+/// An open Outage whose members joined one second apart, in the given order.
+fn outage(runs: &[Uuid], due: Time) -> State {
+	let started = due - Duration::minutes(10);
+	State {
+		generation: 1,
+		open: Some(Open {
+			started,
+			reason: "unavailable".into(),
+			attempt: 1,
+			due,
+			representative: runs[0],
+			lease: None,
+			members: runs.iter().copied().collect(),
+			joined: runs
+				.iter()
+				.zip(0..)
+				.map(|(run, second)| (*run, started + Duration::seconds(second)))
+				.collect(),
+			asked: None,
+			passed: BTreeSet::new(),
+		}),
+		release: None,
+	}
+}
+
+fn turn_of(state: &State, run: Uuid, now: Time) -> OutageTurn {
+	state.turn("Provider".into(), run, now)
+}
+
+#[test]
+fn an_overdue_probe_passes_to_every_member_in_join_order() {
+	let now = Utc::now();
+	// The identifiers sort against the order of arrival.
+	let runs: Vec<Uuid> = (1..=3).rev().map(Uuid::from_u128).collect();
+	let mut state = outage(&runs, now);
+	let mut named = Vec::new();
+	let mut at = now;
+	for _ in 0..4 {
+		assert!(
+			state.sweep("Provider", at).0.is_empty(),
+			"the probe just became due"
+		);
+		at += HANDOFF_GRACE;
+		let wakes = state.sweep("Provider", at);
+		let representative = state.open.as_ref().unwrap().representative;
+		assert_eq!(wakes.0, [("representative", vec![representative])]);
+		assert_eq!(turn_of(&state, representative, at), OutageTurn::Now);
+		named.push(representative);
+	}
+	// Two members that cannot probe do not pass the turn only between each other.
+	assert_eq!(named, [runs[1], runs[2], runs[0], runs[1]]);
+}
+
+#[test]
+fn a_running_probe_and_a_lonely_or_unprobed_outage_keep_their_representative() {
+	let now = Utc::now();
+	let runs = [Uuid::from_u128(1), Uuid::from_u128(2)];
+	let late = now - Duration::hours(1);
+	let mut probing = outage(&runs, late);
+	probing.open.as_mut().unwrap().lease = Some((Uuid::new_v4(), now + Duration::minutes(1)));
+	let alone = outage(&runs[..1], late);
+	for (kind, mut state) in [
+		("Provider", probing),
+		("Provider", alone),
+		(ALLOWANCE_KIND, outage(&runs, late)),
+	] {
+		let before = state.clone();
+		assert!(state.sweep(kind, now).0.is_empty());
+		assert_eq!(state, before);
+	}
+}
+
+#[test]
+fn a_member_waits_until_the_representative_misses_its_probe() {
+	let now = Utc::now();
+	let runs = [Uuid::from_u128(1), Uuid::from_u128(2)];
+	let kind = || "Provider".to_owned();
+	let state = outage(&runs, now + Duration::seconds(5));
+	let due = state.open.as_ref().unwrap().due;
+	assert_eq!(
+		turn_of(&state, runs[0], now),
+		OutageTurn::At { due, kind: kind() }
+	);
+	assert_eq!(
+		turn_of(&state, runs[1], due),
+		OutageTurn::Wait { kind: kind() }
+	);
+	assert_eq!(
+		turn_of(&state, runs[1], due + HANDOFF_GRACE),
+		OutageTurn::Now
+	);
+	// A Run that left the Outage goes on.
+	assert_eq!(turn_of(&state, Uuid::from_u128(9), now), OutageTurn::Now);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn detach_and_a_given_up_probe_name_the_earliest_joined_member(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let gate = |run| Gate::new(&pool, "acme", "Provider", &["rep-order"], run);
+	let first = gate(Uuid::new_v4());
+	let second = gate(Uuid::from_u128(u128::MAX - 1));
+	let third = gate(Uuid::from_u128(1));
+	let timeout = Duration::seconds(10);
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let opened = first.admit(outside, timeout).await.unwrap();
+			first
+				.failed(outside, opened, "unavailable", Duration::seconds(1))
+				.await
+				.unwrap();
+			// `second` joins before `third`, even though `third` has the smaller UUID.
+			refusal(second.admit(outside, timeout).await);
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+			refusal(third.admit(outside, timeout).await);
+			// A due probe still belongs to the representative.
+			first
+				.change(outside, |state| {
+					state.open.as_mut().unwrap().due = Utc::now() - Duration::seconds(10);
+				})
+				.await
+				.unwrap();
+			refusal(second.admit(outside, timeout).await);
+			refusal(third.admit(outside, timeout).await);
+
+			let mut tx = pool
+				.begin(&TenancyScope::tenant("acme").unwrap())
+				.await
+				.unwrap();
+			detach(&mut *tx, first.run).await.unwrap();
+			tx.commit().await.unwrap();
+			refusal(third.admit(outside, timeout).await);
+			let ticket = second.admit(outside, timeout).await.unwrap();
+
+			// Something else kept `second` from probing, so `third` is next.
+			second.yield_retry(outside, ticket).await;
+			let representative = second
+				.change(outside, |state| state.open.as_ref().unwrap().representative)
+				.await
+				.unwrap();
+			assert_eq!(representative, third.run);
+			assert!(refusal(third.admit(outside, timeout).await).probes);
+		},
+	))
+	.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn refused_uses_adr_0184_cadence_for_representative_and_members(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.pool().await;
+	let gate = || {
+		Gate::new(
+			&pool,
+			"acme",
+			"Execution Pod",
+			&["pod-refused"],
+			Uuid::new_v4(),
+		)
+	};
+	let own = gate().refused("pod_unavailable").await.unwrap();
+	let delay = own.next_try - Utc::now();
+	assert!(own.probes);
+	assert!(
+		delay <= Duration::milliseconds(2400),
+		"expected about 2 s before the first probe, got {delay}"
+	);
+	let other = gate().refused("pod_unavailable").await.unwrap();
+	assert!(!other.probes);
+	assert_safety_net(&other, 30);
 }

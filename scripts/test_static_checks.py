@@ -4184,6 +4184,388 @@ const first = query === "accepted-inputs-first@1";
             with self.subTest(message):
                 errors = self.check(path, old, new)
                 self.assertTrue(any(message in error for error in errors), errors)
+class OrmQueryTests(unittest.TestCase):
+    MODEL = textwrap.dedent(
+        """\
+        #[model(app_label = "identity", table_name = "authorization_catalog")]
+        pub struct AuthorizationCatalog {
+            #[field(primary_key = true, field_type = "text")]
+            pub tenant: String,
+            #[field(primary_key = true, field_type = "text", db_column = "entry_id")]
+            pub entry_key: String,
+            #[field(primary_key = true, field_type = "text")]
+            pub entry_version: String,
+        }
+        """
+    )
+
+    def make_tree(self, files):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/identity/models/authorization_catalog.rs", self.MODEL)
+        for path, content in files.items():
+            tree.write(path, textwrap.dedent(content))
+        return tree.commit()
+
+    def test_rejects_simple_single_table_query_on_modeled_table(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/simple.rs": """\
+                async fn ops() {
+                    let s = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                    let i = Query::insert().into_table("authorization_catalog").columns(["tenant"]).values_panic(["t".into()]).to_string(PostgresQueryBuilder);
+                    let u = Query::update().table("authorization_catalog").value("entry_version", "2").to_string(PostgresQueryBuilder);
+                    let d = Query::delete().from_table("authorization_catalog").to_string(PostgresQueryBuilder);
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 4, errors)
+        for err in errors:
+            self.assertIn("Model::objects()", err)
+            self.assertIn("orm-query-exception", err)
+
+    def test_allows_orm_objects_complex_queries_exceptions_and_tests(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/good.rs": """\
+                async fn good() {
+                    let _ = AuthorizationCatalog::objects()
+                        .filter(AuthorizationCatalog::field_entry_key().eq("a".to_owned()))
+                        .all_with_executor(tx)
+                        .await;
+                    let sub = Query::select()
+                        .columns(["entry_id", "entry_version"])
+                        .from("authorization_catalog")
+                        .and_where(Expr::col("entry_id").in_subquery(
+                            Query::select().column("id").from("authorization_catalog").to_owned()
+                        ))
+                        .to_string(PostgresQueryBuilder);
+                    let locked = Query::select()
+                        .column("entry_id")
+                        .from("authorization_catalog")
+                        .lock(LockType::Update)
+                        .to_string(PostgresQueryBuilder);
+                    let upsert = Query::insert()
+                        .into_table("authorization_catalog")
+                        .on_conflict(OnConflict::new().do_nothing().to_owned())
+                        .to_string(PostgresQueryBuilder);
+                    // orm-query-exception: projection avoids deserializing wide blob columns
+                    let documented = Query::select()
+                        .column("entry_id")
+                        .from("authorization_catalog")
+                        .to_string(PostgresQueryBuilder);
+                    let unmodeled = Query::select()
+                        .column("id")
+                        .from("ephemeral_scratch_table")
+                        .to_string(PostgresQueryBuilder);
+                }
+
+                #[cfg(test)]
+                mod tests {
+                    fn fixture() {
+                        let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                    }
+                }
+            """
+        })
+        self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+
+    def test_rejects_empty_exception_comment(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/empty_reason.rs": """\
+                fn bad() {
+                    // orm-query-exception:
+                    let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_rejects_renamed_db_column_in_query_and_try_get_even_when_complex(self):
+        tree = self.make_tree({
+            "server/src/apps/knowledge/services/dreaming.rs": """\
+                async fn initial_bug() {
+                    let rows = native::query(
+                        &Query::select()
+                            .columns(["entry_key", "entry_version"])
+                            .from("authorization_catalog")
+                            .and_where(Expr::col("entry_key").in_subquery(
+                                Query::select().column("id").from("registry").to_owned()
+                            ))
+                            .to_string(PostgresQueryBuilder),
+                    )
+                    .fetch_all(tx)
+                    .await?;
+                }
+                async fn try_get_bug() {
+                    let rows = native::query(
+                        &Query::select()
+                            .columns(["entry_id", "entry_version"])
+                            .from("authorization_catalog")
+                            .lock(LockType::Share)
+                            .to_string(PostgresQueryBuilder),
+                    )
+                    .fetch_all(tx)
+                    .await?;
+                    for row in rows {
+                        let _id: String = row.try_get("entry_key")?;
+                    }
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        for error in errors:
+            self.assertIn('the column of "authorization_catalog" is "entry_id"', error)
+
+    def queries(self, body):
+        """The errors for `body` in a repository file."""
+        tree = self.make_tree({"server/src/apps/identity/repositories/query.rs": body})
+        return static_checks.check_orm_queries(tree.root)
+
+    def test_reads_a_column_only_where_a_column_stands(self):
+        good = {
+            "a value": """\
+                fn f() { Query::insert().into_table("authorization_catalog").columns(["entry_id"])
+                    .values_panic(["entry_key".into()]).on_conflict(OnConflict::column("entry_id").to_owned()); }
+            """,
+            "an operand": """\
+                fn f() { Query::update().table("authorization_catalog").value("entry_id", "entry_key")
+                    .and_where(Expr::col("entry_id").eq("entry_key")).returning_col("entry_id"); }
+            """,
+            "an alias": """\
+                async fn f() {
+                    let row = tx.fetch(&Query::select().expr_as(Expr::col("entry_id"), Alias::new("entry_key"))
+                        .from("authorization_catalog").order_by("entry_key", Order::Asc).to_string(B)).await?;
+                    row.try_get("entry_key")
+                }
+            """,
+            "another table": """\
+                fn f() { Query::select().column(("o", "entry_key")).from_as("authorization_catalog", "c")
+                    .join_as(JoinType::InnerJoin, "other", "o", Expr::col(("c", "entry_id")).equals(("o", "entry_key"))); }
+            """,
+        }
+        for case, body in good.items():
+            with self.subTest(case):
+                self.assertEqual(
+                    [error for error in self.queries(body) if "entry_key" in error], []
+                )
+        bad = {
+            "column": 'Query::select().column(Alias::new("entry_key")).from(Alias::new("authorization_catalog"))',
+            "columns": 'Query::select().columns(["tenant", "entry_key"].map(Alias::new)).from("authorization_catalog")',
+            "qualified": 'Query::select().column(("c", "entry_key")).from_as("authorization_catalog", "c")',
+            "model name": 'Query::select().column("entry_key").from(Alias::new(AuthorizationCatalog::table_name()))',
+            "condition": 'Query::delete().from_table("authorization_catalog").and_where(Expr::col("entry_key").eq("a"))',
+            "assignment": 'Query::update().table("authorization_catalog").value("entry_key", "a").returning_all()',
+            "order": 'Query::select().expr(x).from("authorization_catalog").order_by("entry_key", Order::Asc)',
+            "conflict": 'Query::insert().into_table("authorization_catalog").on_conflict(OnConflict::column("entry_key"))',
+        }
+        for case, query in bad.items():
+            with self.subTest(case):
+                errors = [error for error in self.queries(f"fn f() {{ let _ = {query}; }}\n") if "entry_key" in error]
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn('the column of "authorization_catalog" is "entry_id"', errors[0])
+
+    def test_reads_only_the_rows_a_query_returned(self):
+        valid = 'Query::select().column("entry_id").from("authorization_catalog").lock(LockType::Share)'
+        other = 'Query::select().expr_as(Expr::col("id"), "entry_key").from("other")'
+        good = {
+            "a later function": f"""\
+                fn sql() -> String {{ {valid}.to_string(B) }}
+                fn decode(row: Row) -> Result<String> {{ row.try_get("entry_key") }}
+            """,
+            "a row of another query": f"""\
+                async fn f() {{
+                    let rows = tx.fetch_all(&{valid}.to_string(B)).await?;
+                    let row = other(tx).await?;
+                    row.try_get("entry_key")
+                }}
+            """,
+            "a row found by a value of this one": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    let id: String = row.try_get("entry_id")?;
+                    let other = tx.fetch_one(&{other}.and_where(Expr::col("id").eq(id.clone())).to_string(B)).await?;
+                    other.try_get("entry_key")
+                }}
+            """,
+            "a closure over other rows": f"""\
+                async fn f() {{
+                    let a = tx.fetch_all(&{valid}.to_string(B)).await?;
+                    let ids = a.iter().map(|row| row.try_get("entry_id")).collect();
+                    let b = tx.fetch_all(&{other}.to_string(B)).await?;
+                    b.iter().map(|row| row.try_get("entry_key")).collect()
+                }}
+            """,
+            "a sibling match arm": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    match load(tx).await? {{ Some(row) => row.try_get("entry_key"), None => row.try_get("entry_id") }}
+                }}
+            """,
+            "a let chain": f"""\
+                async fn f() {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_id")?; }}
+                    if let Some(row) = load(tx).await? && row.try_get::<bool>("enabled")? {{ row.try_get("entry_key")?; }}
+                }}
+            """,
+            "a row after the loop": f"""\
+                async fn f(row: Row) {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_id")?; }}
+                    row.try_get("entry_key")
+                }}
+            """,
+            "an outer statement": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&Query::select().expr_as(Expr::col("id"), "entry_key").from("other")
+                        .and_where(Expr::col("id").in_subquery({valid}.to_owned())).to_string(B)).await?;
+                    row.try_get("entry_key")
+                }}
+            """,
+            "a written alias": """\
+                async fn f() {
+                    let row = tx.fetch_one(&Query::select().expr(Expr::cust("entry_id AS entry_key"))
+                        .from("authorization_catalog").lock(LockType::Share).to_string(B)).await?;
+                    row.try_get("entry_key")
+                }
+            """,
+        }
+        for case, body in good.items():
+            with self.subTest(case):
+                self.assertEqual(self.queries(body), [])
+        bad = {
+            "a loop": f"""\
+                async fn f() {{
+                    let (sql, values) = {valid}.build(B);
+                    let rows = tx.fetch_all(&sql, values).await?;
+                    for row in rows {{ use_it(row.try_get::<String>("entry_key")?); }}
+                }}
+            """,
+            "a closure": f"""\
+                async fn f() {{
+                    tx.fetch_all(&{valid}.to_string(B)).await?.into_iter().map(|row| row.try_get("entry_key")).collect()
+                }}
+            """,
+            "an optional row": f"""\
+                async fn f() {{
+                    let found = tx.fetch_optional(&{valid}.to_string(B)).await?;
+                    if let Some(row) = found {{ return row.try_get("entry_key"); }}
+                }}
+            """,
+            "a loop over the result": f"""\
+                async fn f() {{
+                    for row in tx.fetch_all(&{valid}.to_string(B)).await? {{ row.try_get("entry_key")?; }}
+                }}
+            """,
+            "a closure over a name": f"""\
+                async fn f() {{
+                    let query = {valid};
+                    let rows = native::query(&query.to_string(B)).fetch_all(tx).await?;
+                    rows.iter().filter(|r| ok(r)).map(|row| {{ let id = row.try_get("entry_key")?; Ok(id) }}).collect()
+                }}
+            """,
+            "the outer name in a condition": f"""\
+                async fn f() {{
+                    let row = tx.fetch_one(&{valid}.to_string(B)).await?;
+                    if row.try_get::<bool>("enabled")? {{ let other = load(tx).await?; return row.try_get("entry_key"); }}
+                }}
+            """,
+        }
+        for case, body in bad.items():
+            with self.subTest(case):
+                self.assertEqual(len(self.queries(body)), 1)
+
+    def test_an_owned_builder_or_value_is_a_simple_query(self):
+        for query in [
+            'Query::select().column("entry_id").from("authorization_catalog").to_owned()',
+            'Query::select().column("entry_id").from("authorization_catalog").and_where(Expr::col("tenant").eq(tenant.to_owned()))',
+        ]:
+            with self.subTest(query):
+                self.assertEqual(len(self.queries(f"fn f() {{ let _ = {query}; }}\n")), 1)
+        errors = self.queries("""\
+            fn f() {
+                let simple = Query::select().column("entry_id").from("authorization_catalog").to_owned();
+                let locked = Query::select().column("entry_id").from("authorization_catalog").lock(LockType::Update).to_owned();
+            }
+        """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("query.rs:2:", errors[0])
+
+    def test_reads_an_attribute_written_over_several_lines(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/models/other.rs": """\
+                #[model(
+                    app_label = "identity",
+                    table_name = "other_catalog"
+                )]
+                pub struct Other {
+                    #[field(
+                        primary_key = true,
+                        db_column = "entry_id"
+                    )]
+                    pub entry_key: BTreeMap<String, Vec<u8>>,
+                    pub tenant: String,
+                }
+            """,
+            "server/src/apps/identity/repositories/other.rs":
+                'fn f() { Query::select().column("entry_key").from("other_catalog"); }\n',
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn('the column of "other_catalog" is "entry_id"', errors[0])
+
+    def test_follows_a_builder_configured_in_later_statements(self):
+        errors = self.queries("""\
+            fn f(all: bool) {
+                let mut query = Query::select();
+                query.column("entry_key").from("authorization_catalog");
+                if !all { query.and_where(Expr::col("tenant").eq("a")); }
+            }
+        """)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn('"entry_key" is the Rust field', errors[0])
+        self.assertIn("instead of Query::select()", errors[1])
+        self.assertEqual(self.queries("""\
+            fn f() {
+                let mut query = Query::select();
+                query.column("entry_id").from("authorization_catalog");
+                query.lock(LockType::Update);
+            }
+        """), [])
+
+    def test_the_baseline_pins_queries_and_not_their_number(self):
+        legacy = "server/src/apps/identity/repositories/legacy.rs"
+        select = 'Query::select().column("entry_id").from("authorization_catalog").to_string(B)'
+        tree = self.make_tree({legacy: f"fn one() {{ let _ = {select}; }}\n"})
+        self.assertTrue(static_checks.write_orm_query_baseline(tree.root))
+
+        def errors(body, name=legacy):
+            tree.write(name, body)
+            tree.commit()
+            return static_checks.check_orm_queries(tree.root)
+
+        self.assertEqual(errors(f"fn one() {{ let _ = {select}; }}\n"), [])
+        self.assertEqual(errors("""fn one() {
+            let _ = Query::select()
+                .column(
+                    "entry_id",
+                )
+                .from("authorization_catalog") // as before
+                .to_string(B);
+        }\n"""), [], "formatting is no change")
+        for case, body in {
+            "replaced": 'fn one() { let _ = Query::delete().from_table("authorization_catalog").to_string(B); }\n',
+            "repeated": f"fn one() {{ let _ = {select}; let _ = {select}; }}\n",
+        }.items():
+            with self.subTest(case):
+                self.assertEqual(len(errors(body)), 1)
+                self.assertFalse(static_checks.write_orm_query_baseline(tree.root))
+        errors("fn one() {}\n")
+        self.assertEqual(len(errors(f"fn one() {{ let _ = {select}; }}\n", legacy.replace("legacy", "moved"))), 1)
+        self.assertTrue(static_checks.write_orm_query_baseline(tree.root))
+        self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

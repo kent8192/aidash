@@ -75,6 +75,14 @@ impl State {
 					if member.stopped {
 						return Err(Refusal::Stopped);
 					}
+					// Nothing of this wave would start, so its Feeder must not
+					// count it as handed over. A Pass still joins a held queue:
+					// refusing it would strand the sender's finished work.
+					if q.state.breaker_hold().is_some() {
+						return Err(Refusal::Invalid(
+							"This Work Queue is in a Breaker Hold. No items were added and you keep your work. Submit the wave again after the queue resumes.".into(),
+						));
+					}
 					(
 						crate::topology::team::enqueue_entries(doc, id, name),
 						Some(member.task),

@@ -343,7 +343,9 @@ fn refresh(state: &mut State, teams: &Teams) {
 		entry.execution = execution_of(team);
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
+	state.plan.include_active_descendants();
 }
+
 /// The plan Task whose team runs on `subnode`, when `conductor` is the Run of a
 /// Task Plan that started it.
 pub(crate) async fn subnode_name(
@@ -742,6 +744,7 @@ pub(crate) async fn require_finished(
 				.members
 				.values()
 				.map(|member| member.task)
+				.chain(queue_producers(&team.runtime).map(|(task, _)| task))
 				.collect::<Vec<_>>();
 			crate::apps::drives::jobs::require_byproducts(
 				tx,
@@ -2046,6 +2049,24 @@ async fn result_visible(
 	visibility
 }
 
+// A queue seat has no persistent Member. Only recorded item Tasks and
+// their own Participants may supply results, never a feeder or an external request.
+fn queue_producers(team: &teams::Runtime) -> impl Iterator<Item = (Uuid, Option<Uuid>)> + '_ {
+	team.queues.values().flat_map(|queue| {
+		queue
+			.state
+			.items
+			.values()
+			.filter_map(|item| item.child_task_id.map(|id| (id, None)))
+			.chain(
+				queue
+					.executions
+					.values()
+					.flat_map(|execution| execution.participants.values().map(|p| (p.task, p.run))),
+			)
+	})
+}
+
 pub(super) async fn confirm(
 	access: &mut Access,
 	f: &Federation,
@@ -2086,7 +2107,14 @@ pub(super) async fn confirm(
 		.completion
 		.as_ref()
 		.is_some_and(|completion| team.runtime.node_tasks.contains_key(&completion.task_id));
-	if !local_result && !node_result {
+	let item_result = queue_producers(&team.runtime).any(|(task, producer)| {
+		producer.is_some_and(|id| message.run_id == Some(id))
+			|| message
+				.completion
+				.as_ref()
+				.is_some_and(|completion| completion.task_id == task)
+	});
+	if !local_result && !node_result && !item_result {
 		return Err(Error::Refused(
 			"The result must have been published by the producing Task.".into(),
 		));
@@ -2351,10 +2379,10 @@ async fn create_subnode_thread(
 	let resource = access.thread(run.thread_id).await?;
 	access.require(&resource, "task.create").await?;
 	let id = Uuid::new_v4();
-	let space = crate::apps::workspaces::repositories::scratch::default_space_id(
+	let space = crate::apps::workspaces::repositories::scratch::thread_space_id(
 		&mut **access.tx,
 		&tenant,
-		run.node.as_str(),
+		run.thread_id,
 	)
 	.await?;
 	f.store

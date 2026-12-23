@@ -196,7 +196,7 @@ pub(super) async fn saved_layer(
 			inherit::Stowed::Failed(error) => return Err(error.into()),
 			inherit::Stowed::Unsaved => Source::Recovered(Box::new(layer.clone())),
 		}
-	} else if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+	} else if let Some(id) = whole(layer) {
 		Source::Version(stint::version(access.tx.native_mut(), id).await?)
 	} else {
 		Source::Recovered(Box::new(layer.clone()))
@@ -381,6 +381,15 @@ impl Read {
 					.begin(&TenancyScope::tenant(tenant)?)
 					.await?;
 				let version = inspection::readable(&mut *tx, &layer).await?;
+				let tree = match &version {
+					Some(version)
+						if Some(version.id) == layer.retained_version_id
+							&& fold::final_children::archived(&layer) =>
+					{
+						Some(SavedTree::archived(&mut tx, &layer, version.clone()).await?)
+					}
+					_ => None,
+				};
 				tx.commit().await?;
 				let version = version.ok_or_else(|| {
 					Error::NotFound(format!(
@@ -388,7 +397,10 @@ impl Read {
 						layer.task_id
 					))
 				})?;
-				files_of(store, tenant, &version).await?
+				match tree {
+					Some(tree) => (tree.names(), tree.draw(store).await?.0),
+					None => files_of(store, tenant, &version).await?,
+				}
 			}
 			Source::Recovered(layer) => {
 				let mut tx = store
@@ -799,25 +811,101 @@ pub(crate) struct SavedTree {
 	patch: Option<SpaceBaseVersion>,
 	/// What the Layer inherited beside it.
 	inherited: Option<SpaceBaseVersion>,
+	/// What the Layer's Fold left out, laid over all of it.
+	archive: Option<SpaceBaseVersion>,
+	/// The tree of the Layer's saved copy, whose upper lies over `base` and
+	/// `inherited`; no other part is set beside those.
+	copy: Option<Box<CopyTree>>,
+}
+
+/// The ready tree of a saved copy, and the uninstalled patch the next mount
+/// would lay under it.
+#[derive(Clone, Debug)]
+struct CopyTree {
+	tree: ReadyTree,
+	patch: Option<LayerPatch>,
+}
+
+/// Why a Layer's files come from no [`SavedTree`].
+#[derive(Clone, Debug)]
+pub(crate) enum Unserved {
+	/// The answer for every path.
+	Answer(TaskLayerFileLookup),
+	/// The Layer's newest copy, or its tree, is on its way: ask again later.
+	/// Somebody must ask for a tree nobody asked for yet.
+	Pending(Option<TreeRequest>),
+}
+
+/// The tree of a saved copy that a read waits for.
+#[derive(Clone, Debug)]
+pub(crate) struct TreeRequest {
+	tenant: String,
+	layer: Uuid,
+	wait: inherit::TreeWait,
+}
+
+impl TreeRequest {
+	/// Ask for the tree unless it is being built. The caller holds no
+	/// transaction.
+	pub(crate) async fn ask(&self, store: &Store) -> Result<()> {
+		inherit::request_stowed(store, &self.tenant, self.layer, &self.wait).await
+	}
 }
 
 /// Names a [`SavedTree`]. Recorded versions never change, so equal keys
 /// show equal files.
-pub(crate) type SavedTreeKey = (Uuid, Option<Uuid>, Option<Uuid>);
+pub(crate) type SavedTreeKey = (Uuid, [Option<Uuid>; 5]);
+
+/// The one recorded version that holds `layer`'s kept files. A retained
+/// archive is none: it holds only what the Fold left out.
+fn whole(layer: &TaskLayer) -> Option<Uuid> {
+	layer.result_version_id.or(layer
+		.retained_version_id
+		.filter(|_| !fold::final_children::archived(layer)))
+}
 
 impl SavedTree {
 	/// A folded or retained result, else the Layer's base with its saved
-	/// patch.
+	/// patch and what its Fold left out.
 	async fn of(tx: &mut crate::database::native::Transaction, layer: &TaskLayer) -> Result<Self> {
-		if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+		if let Some(id) = whole(layer) {
 			return Ok(Self {
 				tenant: layer.tenant.clone(),
 				named: id,
 				base: stint::version(tx, id).await?,
 				patch: None,
 				inherited: None,
+				archive: None,
+				copy: None,
 			});
 		}
+		match layer.retained_version_id {
+			Some(id) => {
+				let archive = stint::version(tx, id).await?;
+				Self::archived(tx, layer, archive).await
+			}
+			None => Self::composed(tx, layer).await,
+		}
+	}
+
+	/// The tree `archive`, `layer`'s retained version, was kept for.
+	async fn archived(
+		tx: &mut crate::database::native::Transaction,
+		layer: &TaskLayer,
+		archive: SpaceBaseVersion,
+	) -> Result<Self> {
+		Ok(Self {
+			named: archive.id,
+			archive: Some(archive),
+			..Self::composed(tx, layer).await?
+		})
+	}
+
+	/// The Layer's base with its saved patch.
+	async fn composed(
+		tx: &mut crate::database::native::Transaction,
+		layer: &TaskLayer,
+	) -> Result<Self> {
 		let patch = match layer.patch_version_id {
 			Some(id) => Some(stint::version(tx, id).await?),
 			None => None,
@@ -834,34 +922,84 @@ impl SavedTree {
 			base: stint::version(tx, layer.base_version_id).await?,
 			patch,
 			inherited,
+			archive: None,
+			copy: None,
+		})
+	}
+
+	/// The tree of a saved copy over the lowers `layer` has now, as the next
+	/// mount lays them: a Rebase may have replaced its base since the capture.
+	async fn copied(
+		tx: &mut crate::database::native::Transaction,
+		layer: &TaskLayer,
+		tree: ReadyTree,
+	) -> Result<Self> {
+		Ok(Self {
+			named: tree.effective_work.id,
+			patch: None,
+			copy: Some(Box::new(CopyTree {
+				tree,
+				patch: fold::uninstalled_patch(layer)?,
+			})),
+			..Self::composed(tx, layer).await?
 		})
 	}
 
 	/// What names the files [`SavedTree::draw`] gives.
 	fn names(&self) -> Named {
-		match &self.patch {
-			None => Named::version(self.named),
-			Some(patch) => Named {
-				version: None,
-				composed_of: Some(json!({"base": self.base.id, "patch": patch.id})),
-			},
+		let patch = self.patch.as_ref().map(|patch| patch.id);
+		let composed_of = match (&self.archive, patch) {
+			(None, None) => return Named::version(self.named),
+			(None, Some(patch)) => json!({"base": self.base.id, "patch": patch}),
+			(Some(archive), patch) => {
+				json!({"base": self.base.id, "patch": patch, "retained": archive.id})
+			}
+		};
+		Named {
+			version: None,
+			composed_of: Some(composed_of),
 		}
 	}
 
 	pub(crate) fn key(&self) -> SavedTreeKey {
+		let id = |version: &Option<SpaceBaseVersion>| version.as_ref().map(|v| v.id);
+		let copy = self.copy.as_ref();
 		(
 			self.base.id,
-			self.patch.as_ref().map(|v| v.id),
-			self.inherited.as_ref().map(|v| v.id),
+			[
+				id(&self.patch),
+				id(&self.inherited),
+				id(&self.archive),
+				copy.map(|copy| copy.tree.upper_manifest.id),
+				copy.and_then(|copy| Some(copy.patch.as_ref()?.id)),
+			],
 		)
 	}
 
 	/// The files, and the paths an inherited member hides. Reads blobs; the
 	/// caller holds no transaction.
 	async fn draw(&self, store: &Store) -> Result<(fold::Files, BTreeSet<String>)> {
+		if let Some(copy) = &self.copy {
+			let work = inherit::stowed_work(
+				store,
+				&self.tenant,
+				&copy.tree,
+				&self.base,
+				self.inherited.as_ref(),
+				copy.patch.as_ref(),
+			)
+			.await?;
+			return Ok((work.files, work.special));
+		}
 		let draft = publication::Draft::new(store, &self.tenant).await?;
 		let base = draft.files(&self.base).await?;
-		fold::recovered_work(&draft, base, self.patch.as_ref(), self.inherited.as_ref()).await
+		let (mut files, special) =
+			fold::recovered_work(&draft, base, self.patch.as_ref(), self.inherited.as_ref())
+				.await?;
+		if let Some(archive) = &self.archive {
+			fold::final_children::restore(&draft, archive, &mut files).await?;
+		}
+		Ok((files, special))
 	}
 
 	/// The digest of each of `paths` that is a regular file here; `None` when
@@ -895,26 +1033,144 @@ impl SavedTree {
 	}
 }
 
-/// Where the files of `layer`, which no live Pod serves, are read from; the
-/// answer for every path when that takes no stored tree.
+/// Where the files of `layer`, which no live Pod serves, are read from, or why
+/// that is no stored tree.
 pub(crate) async fn saved_tree(
 	tx: &mut crate::database::native::Transaction,
 	layer: &TaskLayer,
-) -> Result<std::result::Result<SavedTree, TaskLayerFileLookup>> {
-	if layer.discarded || layer.state == LayerState::Unsaved.as_str() {
-		return Ok(Err(TaskLayerFileLookup::Unavailable));
+) -> Result<std::result::Result<SavedTree, Unserved>> {
+	let answer = |answer| Ok(Err(Unserved::Answer(answer)));
+	if layer.discarded || layer.thread_deleted || layer.state == LayerState::Unsaved.as_str() {
+		return answer(TaskLayerFileLookup::Unavailable);
 	}
-	let kept = layer.result_version_id.is_some() || layer.retained_version_id.is_some();
-	let untouched = layer.last_stint_id.is_none();
-	let started = layer.patch_version_id.is_some() || layer.inherited_version_id.is_some();
-	if kept || !layer.has_volume || (untouched && started) {
+	if (layer.fold_pending || layer.state == LayerState::Recovering.as_str())
+		&& whole(layer).is_none()
+	{
+		// Its files are being published, or its last copy is being checked.
+		return Ok(Err(Unserved::Pending(None)));
+	}
+	if layer.result_version_id.is_some() || layer.retained_version_id.is_some() {
 		return Ok(Ok(SavedTree::of(tx, layer).await?));
 	}
-	Ok(Err(if untouched {
-		TaskLayerFileLookup::Missing
-	} else {
-		TaskLayerFileLookup::Unavailable
+	let restores = layer.state == LayerState::Stowed.as_str() && layer.restore.is_some();
+	if !layer.has_volume && !restores {
+		return Ok(Ok(SavedTree::of(tx, layer).await?));
+	}
+	match newest_copy(tx, layer).await? {
+		NewestCopy::Settling => return Ok(Err(Unserved::Pending(None))),
+		NewestCopy::Missing => return answer(TaskLayerFileLookup::Unavailable),
+		NewestCopy::Never => {}
+		NewestCopy::Saved => match inherit::stowed(tx, layer).await? {
+			inherit::Stowed::Ready(tree) => {
+				return Ok(Ok(SavedTree::copied(tx, layer, tree).await?));
+			}
+			inherit::Stowed::Waiting(wait) => {
+				return Ok(Err(Unserved::Pending(Some(TreeRequest {
+					tenant: layer.tenant.clone(),
+					layer: layer.id,
+					wait,
+				}))));
+			}
+			inherit::Stowed::Failed(_) | inherit::Stowed::Unsaved => {
+				return answer(TaskLayerFileLookup::Unavailable);
+			}
+		},
+	}
+	if layer.last_stint_id.is_some() {
+		return answer(TaskLayerFileLookup::Unavailable);
+	}
+	if layer.patch_version_id.is_some() || layer.inherited_version_id.is_some() {
+		return Ok(Ok(SavedTree::of(tx, layer).await?));
+	}
+	answer(TaskLayerFileLookup::Missing)
+}
+
+/// What the checkpoints of a Layer say about its newest copy.
+enum NewestCopy {
+	/// A stop or a capture that can still change it is running.
+	Settling,
+	Saved,
+	/// The Layer's last Stint was not saved and will not be.
+	Missing,
+	/// The Layer has neither a copy nor an ended Stint.
+	Never,
+}
+
+/// Whether a Pod of `layer` may still write: it was told to stop and the
+/// Runner has not shown it gone.
+async fn stopping(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+) -> Result<bool> {
+	use crate::apps::execution::models::task_pods::TaskPod;
+	use aidash_domain::scratch::lifecycle::PodState;
+
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	Ok(pods.iter().any(|pod| {
+		pod.state == PodState::Draining.as_str()
+			|| pod.retiring.0.as_array().is_some_and(|old| !old.is_empty())
 	}))
+}
+
+async fn newest_copy(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+) -> Result<NewestCopy> {
+	use crate::apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd};
+	use aidash_domain::scratch::lifecycle::CheckpointState;
+
+	if stopping(tx, layer).await? {
+		return Ok(NewestCopy::Settling);
+	}
+	let ended = LayerStintEnd::objects()
+		.filter(LayerStintEnd::field_layer_id().eq(layer.id))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	if !ended.is_empty() {
+		return Ok(NewestCopy::Settling);
+	}
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	let is = |row: &LayerCheckpoint, state: CheckpointState| row.state == state.as_str();
+	let saved = checkpoints
+		.iter()
+		.filter(|row| is(row, CheckpointState::Saved) && row.digest.is_some())
+		.map(|row| row.position)
+		.max();
+	// An older capture that is still retried cannot replace a newer copy.
+	let newer = |row: &&LayerCheckpoint| saved.is_none_or(|saved| row.position > saved);
+	if checkpoints.iter().filter(newer).any(|row| {
+		is(row, CheckpointState::Pending)
+			|| (is(row, CheckpointState::Lost) && row.retry_at.is_some())
+	}) {
+		return Ok(NewestCopy::Settling);
+	}
+	// The last Stint's own copy shows whether the newest one includes it.
+	// Without one, the Layer was already stopping when that Stint ended and its
+	// final copy includes it, unless the volume was lost before.
+	let final_copy = checkpoints.iter().any(|row| {
+		Some(row.position) == saved && row.final_generation == Some(layer.task_generation)
+	});
+	let current = layer.last_stint_id.is_none_or(|stint| {
+		match checkpoints.iter().find(|row| row.stint_id == Some(stint)) {
+			Some(row) => saved.is_some_and(|saved| row.position <= saved),
+			None => final_copy || !layer.lost,
+		}
+	});
+	Ok(match saved {
+		Some(_) if current => NewestCopy::Saved,
+		None if layer.last_stint_id.is_none() => NewestCopy::Never,
+		Some(_) | None => NewestCopy::Missing,
+	})
 }
 
 async fn stored(

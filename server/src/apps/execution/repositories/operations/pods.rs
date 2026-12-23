@@ -1006,8 +1006,6 @@ pub(crate) async fn recheck_attachment_space(
 	}
 	// A replacement Pod can serve the same Scratch Space. Publish only the
 	// bytes or Goal evidence read under the current placement and authority.
-	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
-	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
 	// Another server process, or this one after a long idle, holds a different
 	// secret. Recheck the original credential against its durable Run and
 	// Space binding (#1466).
@@ -1026,11 +1024,25 @@ pub(crate) async fn recheck_attachment_space(
 			.space_id()
 			.is_none_or(|space| space.to_string() != current.scratch_space_id())
 		|| pod.settings != current.settings
-		|| pod.runtime.execution_fence() != current.runtime.execution_fence()
 	{
-		return Err(aidash_application::Error::Forbidden);
+		return Err(Error::Forbidden);
 	}
-	Ok(())
+	match (
+		pod.runtime.execution_fence(),
+		current.runtime.execution_fence(),
+	) {
+		(read, now) if read == now => Ok(()),
+		// The Task's Pod was replaced, which advances its Task generation too
+		// (ADR 0181). The worker tries the step again and reads the replacement;
+		// a Conflict would fail the Run and Forbidden would pause it as if its
+		// grant were gone (#1719).
+		(Some(read), Some(now)) if read.task_id == now.task_id => Err(Error::Unavailable(
+			"the Task Pod was replaced while a file was read".into(),
+		)),
+		_ => Err(Error::ForbiddenBecause(
+			aidash_domain::forbidden::ForbiddenReason::ReadRecheckFailed,
+		)),
+	}
 }
 
 /// The running Pod of another Task in the Run's Scratch Space, to read its Task

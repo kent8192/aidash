@@ -322,6 +322,7 @@ struct State {
 	judged_states: Mutex<Vec<Value>>,
 	/// The Duty script the Run executes instead of a model (#1011).
 	duty_script: aidash_domain::duties::scripts::TaskScript,
+	outage_turn: Mutex<aidash_application::ports::activation::OutageTurn>,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -579,6 +580,19 @@ impl ExecutionStore for Backend {
 			}
 		}
 		self.persist(run, event.as_str(), None)
+	}
+	async fn outage_turn(
+		&self,
+		_: Uuid,
+		_: &str,
+		_: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		Ok(self.0.outage_turn.lock().unwrap().clone())
+	}
+	async fn release_lease(&self, _: Uuid, token: Uuid) -> Result<()> {
+		assert_eq!(token, self.0.token);
+		self.record("release_lease");
+		Ok(())
 	}
 	async fn start_inference(
 		&self,
@@ -2327,6 +2341,7 @@ fn fixture() -> Fixture {
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
 		duty_script: Default::default(),
+		outage_turn: Mutex::new(aidash_application::ports::activation::OutageTurn::Now),
 	}));
 	Fixture { backend, run }
 }
@@ -2757,6 +2772,73 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 	let retry = retried.recovery.retry.unwrap();
 	assert_eq!(retry.count, 1);
 	assert_eq!(retry.at, check_at + Duration::seconds(2));
+}
+
+#[rstest]
+#[tokio::test]
+async fn outage_safety_net_wake_extends_without_resuming_or_recording_resumed(
+	mut fixture: Fixture,
+) {
+	use aidash_application::ports::activation::OutageTurn;
+	use aidash_domain::run_state::OutageCadence;
+	use chrono::{Duration, Utc};
+
+	let now = Utc::now();
+	let old_wake = now - Duration::seconds(5);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+		service: "ChatGPT plan usage limit".into(),
+		started_at: now - Duration::hours(1),
+		wake_at: old_wake,
+		cadence: OutageCadence::PlanAllowance,
+		cause: Some("plan_allowance".into()),
+		asked: None,
+		outage_id: Some("outage-plan-1".into()),
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	*fixture.backend.0.outage_turn.lock().unwrap() = OutageTurn::Wait {
+		kind: "Provider".into(),
+	};
+	let token = fixture.backend.0.token;
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&fixture.backend)
+				.advance(
+					outside,
+					&mut fixture.run,
+					token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_waiting");
+	assert_eq!(saved.phase(), RunPhase::Waiting);
+	let RunState::Waiting(wait) = &saved.state else {
+		panic!("expected WaitingState::Outage");
+	};
+	let WaitingState::Outage {
+		wake_at, outage_id, ..
+	} = wait.as_ref()
+	else {
+		panic!("expected WaitingState::Outage");
+	};
+	assert!(*wake_at > old_wake + Duration::minutes(40));
+	assert_eq!(outage_id.as_deref(), Some("outage-plan-1"));
+	assert!(
+		!fixture
+			.backend
+			.0
+			.writes
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|(kind, _)| kind == "execution.outage_resumed")
+	);
 }
 
 #[rstest]
@@ -11359,6 +11441,8 @@ fn provider_wait() -> aidash_application::recovery::DependencyWait {
 		service: "Provider".into(),
 		reason: "plan_allowance".into(),
 		asked: None,
+		outage_id: None,
+		probes: true,
 		started_at: now,
 		next_try: now + chrono::Duration::hours(1),
 	}

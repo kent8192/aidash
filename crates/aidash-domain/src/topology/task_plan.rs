@@ -206,6 +206,25 @@ pub struct Transition {
 }
 
 impl ActivePlan {
+	/// Call after recomputing each entry from its own team. A returned parent
+	/// remains stoppable until the last live descendant has settled.
+	pub fn include_active_descendants(&mut self) {
+		let mut pending: Vec<_> = self
+			.entries
+			.values()
+			.filter(|entry| matches!(entry.execution, Execution::Running | Execution::Stopping))
+			.filter_map(|entry| entry.task.parent.clone())
+			.collect();
+		while let Some(id) = pending.pop() {
+			if let Some(entry) = self.entries.get_mut(&id)
+				&& entry.execution == Execution::Finished
+			{
+				entry.execution = Execution::Running;
+				pending.extend(entry.task.parent.clone());
+			}
+		}
+	}
+
 	pub fn transition(&self, change: Change) -> Result<Transition, Vec<Violation>> {
 		self.transition_with_migrations(change, &BTreeSet::new())
 	}

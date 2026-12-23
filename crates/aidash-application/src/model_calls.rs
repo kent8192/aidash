@@ -137,6 +137,8 @@ mod tests {
 
 		let now = chrono::Utc::now();
 		let wait = DependencyWait {
+			outage_id: None,
+			probes: true,
 			service: "Provider".into(),
 			reason: "plan_allowance".into(),
 			asked: None,

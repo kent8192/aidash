@@ -994,7 +994,7 @@ async fn conduct_inner(
 	// stored limit for each queue is what the scaler dispatches under.
 	let limits = crate::apps::workspaces::repositories::queue_limits::caps(
 		&mut **management.access.tx,
-		run.thread_id,
+		task.thread_id,
 	)
 	.await?;
 	work_queues::sync_queues(&doc, &limits, &mut runtime)?;
@@ -3302,9 +3302,10 @@ pub(super) fn participate<'a>(
 	run: &'a Run,
 	op: &'a str,
 	input: Value,
+	submitted: Option<Vec<topology::QueueItemSpec>>,
 	key: &'a str,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
-	Box::pin(participate_inner(access, f, run, op, input, key))
+	Box::pin(participate_inner(access, f, run, op, input, submitted, key))
 }
 
 use topology::team::ask_request_id;
@@ -3315,6 +3316,7 @@ async fn participate_inner(
 	run: &Run,
 	op: &str,
 	input: Value,
+	submitted: Option<Vec<topology::QueueItemSpec>>,
 	key: &str,
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
@@ -3458,8 +3460,10 @@ async fn participate_inner(
 		return Ok(result);
 	}
 	if op == "queue_enqueue" {
-		let output =
-			work_queues::enqueue(access, f, &mut state, run, root, &who, &input, &key).await?;
+		let output = work_queues::enqueue(
+			access, f, &mut state, run, root, &who, &input, submitted, &key,
+		)
+		.await?;
 		persist(access, root, &mut state).await?;
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,

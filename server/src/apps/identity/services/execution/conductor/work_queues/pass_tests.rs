@@ -28,6 +28,67 @@ pub(crate) fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+/// Run `test` with a tokio runtime whose workers have the debug stack of the
+/// server and the worker. Setup may use the larger stack of the calling thread;
+/// only what the test spawns is held to the worker's.
+fn run_worker_stack_test<F: std::future::Future<Output = ()> + 'static>(
+	database: DatabaseFuture,
+	test: impl FnOnce(DatabaseFixture) -> F + Send + 'static,
+) {
+	std::thread::Builder::new()
+		.stack_size(64 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.thread_stack_size(crate::bootstrap::management::DEBUG_WORKER_STACK_BYTES)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { test(database.await).await })
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[test]
+fn work_queue_evaluation_and_settlement_futures_stay_bounded() {
+	// An early sign that a phase lost its box (#2127). The stack in use is
+	// covered by `the_evaluator_settles_an_item_on_the_worker_stack`.
+	const MAX_FUTURE_BYTES: usize = 64 * 1024;
+	fn assert_future_size<'a, Fut: std::future::Future>(
+		name: &str,
+		_: impl FnOnce(
+			&'a mut aidash_application::OutsideTx,
+			&'a Federation,
+			&'a TenancyScope,
+			&'a str,
+		) -> Fut,
+	) {
+		let bytes = std::mem::size_of::<Fut>();
+		assert!(
+			bytes <= MAX_FUTURE_BYTES,
+			"{name} future is {bytes} bytes (limit {MAX_FUTURE_BYTES} bytes); box inner phases"
+		);
+	}
+
+	assert_future_size("work_queues::evaluation_pass", |_, f, _, _| {
+		evaluation_pass(f)
+	});
+	assert_future_size("work_queues::evaluate_card", |outside, f, _, tenant| {
+		evaluate_card(outside, f, tenant, Uuid::nil(), Utc::now())
+	});
+	assert_future_size("work_queues::card_pass", |outside, f, scope, _| {
+		card_pass(outside, f, scope, Uuid::nil(), Uuid::nil(), None)
+	});
+	assert_future_size("judge::settle_ready_items", |outside, f, scope, _| {
+		judge::settle_ready_items(outside, f, scope, Uuid::nil(), false)
+	});
+	assert_future_size("judge::drive_settlement", |outside, f, scope, _| {
+		judge::drive_settlement(outside, f, scope, Uuid::nil(), false, None)
+	});
+}
+
 pub(crate) async fn queue_card(
 	database: &DatabaseFixture,
 	entries: &[&str],
@@ -742,10 +803,17 @@ async fn reject_open_transaction(database: DatabaseFixture) {
 
 #[rstest::rstest]
 fn conduct_and_home_complete_dispatch_outside_transaction(database: DatabaseFuture) {
-	run_settlement_test(database, exercise_queue);
+	run_settlement_test(database, |database| exercise_queue(database, false));
 }
 
-async fn exercise_queue(database: DatabaseFixture) {
+/// #2127: judging and settling the first ready item overflowed the stack of the
+/// server and the worker. The pass runs as it does there, on a runtime worker.
+#[rstest::rstest]
+fn the_evaluator_settles_an_item_on_the_worker_stack(database: DatabaseFuture) {
+	run_worker_stack_test(database, |database| exercise_queue(database, true));
+}
+
+async fn exercise_queue(database: DatabaseFixture, settle_via_evaluator: bool) {
 	use crate::apps::identity::services::interaction;
 	use reinhardt::test::{fixtures::server::test_server_guard, stub::StubRouter};
 	use std::sync::Arc;
@@ -1040,6 +1108,65 @@ async fn exercise_queue(database: DatabaseFixture) {
 	tx.commit().await.unwrap();
 	let reader = store.run(&scope, reader_id).await.unwrap();
 	start(reader.task_id).await;
+	if settle_via_evaluator {
+		// Commit the return without the dispatch that follows it in a worker, so
+		// that the evaluator finds the item ready for judgment.
+		use crate::apps::execution::models::subnode_journal::batch;
+		let mut access = super::super::super::access_for_run(&store, &reader.metadata(), true)
+			.await
+			.unwrap()
+			.unwrap();
+		access.set_node(reader.node.clone());
+		let returned = batch::scope(async {
+			batch::begin(&mut **access.tx).await?;
+			let returned = teams::participate(
+				&mut access,
+				&f,
+				&reader,
+				"work_return",
+				json!({"content":"Page one transcribed"}),
+				"return-1",
+			)
+			.await;
+			batch::finish(&mut **access.tx, returned).await
+		})
+		.await;
+		let returned = access.finish(returned).await.unwrap();
+		assert_eq!(returned["status"], "returned");
+
+		let federation = f.clone();
+		let mut pass = tokio::spawn(async move { evaluation_pass(&federation).await });
+		let mut judged = 0;
+		loop {
+			tokio::select! {
+				passed = &mut pass => {
+					passed.unwrap().unwrap();
+					break;
+				},
+				Some((body, release)) = requests.recv() => {
+					judged += 1;
+					assert!(body.to_string().contains("Page one transcribed"), "{body}");
+					release.send(()).unwrap();
+				}
+			}
+		}
+		assert_eq!(judged, 1);
+		// The Card Writer settles the verdict in a task of its own.
+		let status = async || {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+			tx.commit().await.unwrap();
+			saved.state.queues["pages"].state.items[item].status
+		};
+		tokio::time::timeout(std::time::Duration::from_secs(60), async {
+			while status().await != QueueItemStatus::Completed {
+				tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+			}
+		})
+		.await
+		.expect("the Card Writer settles the judged item");
+		return;
+	}
 	let mut observed = Vec::new();
 	{
 		let mut result = Box::pin(crate::database::run_owner(crate::database::run_root(
