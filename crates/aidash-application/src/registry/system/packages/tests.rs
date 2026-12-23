@@ -202,7 +202,9 @@ fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() 
 	use aidash_domain::{
 		external_agent::{GROUP, PROVIDER, TOOL},
 		registry::bindings::{DEFAULT_TOOLS, REQUIRED_TOOLS},
-		tool::{Continuation, DisclosureBoundary, ToolEffect, ToolReach, builtin_contract},
+		tool::{
+			Continuation, DisclosureBoundary, Settles, ToolEffect, ToolReach, builtin_contract,
+		},
 	};
 
 	let validation = validation(true);
@@ -226,7 +228,10 @@ fn external_delegation_is_an_explicit_binding_with_local_idempotent_admission() 
 	let contract = builtin_contract(TOOL).unwrap();
 	assert_eq!(contract.reach, ToolReach::Never);
 	assert_eq!(contract.disclosure, DisclosureBoundary::External);
-	assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+	assert_eq!(
+		contract.behavior.effect,
+		ToolEffect::Idempotent(Settles::Record)
+	);
 	assert_eq!(contract.behavior.continuation, Continuation::Operation);
 	assert!(contract.behavior.tool_call_approval);
 	assert!(contract.replay_safe());

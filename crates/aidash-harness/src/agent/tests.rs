@@ -3488,7 +3488,7 @@ impl ExecutionTool for Advertised {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> ToolSpec {
 		self.specification.clone()
@@ -3518,7 +3518,7 @@ impl ExecutionTool for SkillList {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
@@ -3560,7 +3560,7 @@ impl ExecutionTool for RecordReader {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
@@ -3593,7 +3593,7 @@ impl ExecutionTool for Observer {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
@@ -6312,7 +6312,7 @@ impl ExecutionTool for Scripted {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn mcp_rounds(&self) -> bool {
 		self.mcp
@@ -8263,7 +8263,7 @@ impl ExecutionTool for RefusedEarlyRead {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> ToolSpec {
 		self.tool.specification()
@@ -10955,9 +10955,8 @@ fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) 
 	};
 	let result = |status: &str, code: &str| json!({"status":status,"error":{"code":code}});
 	let rejected = result("rejected", "invalid_arguments");
-	// A rejection for an unstated reason, a failure and a success each break the row.
+	// A failure and a success each break the row.
 	for other in [
-		result("rejected", "untyped_error"),
 		result("failed", "invalid_arguments"),
 		json!({"status":"done","data":{"error":"offset must be positive"}}),
 	] {

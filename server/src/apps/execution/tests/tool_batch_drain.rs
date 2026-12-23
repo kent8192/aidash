@@ -90,9 +90,9 @@ impl ExecutionTool for DelayedReadTool {
 	fn agent_result(
 		&self,
 		receipt: Value,
-		replay_safe: bool,
+		_replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		aidash_domain::agent_result::AgentResult::Done { data: receipt }
 	}
 
 	fn concurrent_call(&self, _input: &Value) -> Option<ConcurrentCall> {

@@ -176,95 +176,6 @@ fn a_long_wait_is_reported_beside_the_status(#[case] seconds: u64, #[case] expec
 }
 
 #[rstest]
-#[case::error_text(json!({"error": "no such file"}), false, AgentStatus::Uncertain, "no such file")]
-#[case::error_of_a_replay_safe_tool(
-	json!({"error": "no such file"}),
-	true,
-	AgentStatus::Failed,
-	"no such file"
-)]
-#[case::error_object(
-	json!({"error": {"kind": "batch_admission_paused"}}),
-	true,
-	AgentStatus::Failed,
-	r#"{"error":{"kind":"batch_admission_paused"}}"#
-)]
-#[case::blocked(
-	json!({"status": "blocked"}),
-	true,
-	AgentStatus::Failed,
-	r#"{"status":"blocked"}"#
-)]
-#[case::outside_tool_error(
-	json!({"is_error": true, "content": []}),
-	false,
-	AgentStatus::Failed,
-	r#"{"content":[],"is_error":true}"#
-)]
-#[case::mcp_spelling(
-	json!({"isError": true}),
-	false,
-	AgentStatus::Failed,
-	r#"{"isError":true}"#
-)]
-fn an_old_form_error_is_quoted_and_never_done(
-	#[case] value: Value,
-	#[case] replay_safe: bool,
-	#[case] status: AgentStatus,
-	#[case] quoted: &str,
-) {
-	let result = AgentResult::from_untyped(value, replay_safe);
-
-	assert_eq!(result.status(), status);
-	let explanation = result.explanation().unwrap();
-	assert_eq!(explanation.may_have_run(), Some(true));
-	assert_eq!(explanation.quotes()[0].author(), &QuoteAuthor::Untyped);
-	assert_eq!(explanation.quotes()[0].text(), quoted);
-}
-
-#[rstest]
-#[case::plain(json!({"content": "text"}))]
-#[case::null_error(json!({"error": null}))]
-#[case::no_outside_error(json!({"is_error": false, "content": []}))]
-// A rejected plan is what `task_plan_reject` was asked to do.
-#[case::rejecting_succeeded(json!({"status": "rejected"}))]
-#[case::nested_item_error(json!({"items": [{"error": "one item"}]}))]
-#[case::not_an_object(json!("text"))]
-fn an_old_form_success_keeps_its_value(#[case] value: Value) {
-	assert_eq!(
-		AgentResult::from_untyped(value.clone(), false),
-		AgentResult::Done { data: value }
-	);
-}
-
-#[rstest]
-#[case::refused_before_anything(
-	json!({"status": "refused", "reason": "held"}),
-	AgentStatus::Rejected,
-	false
-)]
-#[case::refused_after_a_part_was_kept(
-	json!({"status": "refused", "part_committed": true}),
-	AgentStatus::Failed,
-	true
-)]
-fn an_old_form_refusal_says_whether_anything_was_kept(
-	#[case] value: Value,
-	#[case] status: AgentStatus,
-	#[case] may_have_run: bool,
-) {
-	let result = AgentResult::from_untyped(value, false);
-
-	assert_eq!(result.status(), status);
-	assert_eq!(
-		result.explanation().unwrap().may_have_run(),
-		Some(may_have_run)
-	);
-	// One code covers every old-form reason, so none counts toward a Repeat Pause.
-	assert_eq!(result.repeat_code(), None);
-}
-
-#[rstest]
 fn a_typed_rejection_counts_by_its_code_and_nothing_else_does() {
 	assert_eq!(
 		AgentResult::rejected(&explanation()).repeat_code(),
@@ -413,7 +324,6 @@ fn an_old_form_value_is_not_a_result(#[case] value: Value) {
 
 #[rstest]
 #[case::rejected("rejected", "declined", Some("declined"))]
-#[case::untyped("rejected", "untyped_error", None)]
 #[case::failed("failed", "declined", None)]
 #[case::uncertain("uncertain", "declined", None)]
 fn a_stored_result_counts_as_it_did_before_storage(

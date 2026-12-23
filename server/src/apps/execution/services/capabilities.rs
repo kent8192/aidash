@@ -97,24 +97,7 @@ impl Tool for Builtin {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		use aidash_domain::coordination;
-		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| {
-			if !coordination::owns(self.0.name) {
-				return aidash_domain::agent_result::AgentResult::from_untyped(
-					receipt,
-					replay_safe,
-				);
-			}
-			let result = coordination::unnamed(self.0.name, receipt, replay_safe);
-			debug_assert!(
-				result
-					.explanation()
-					.is_none_or(|error| error.code() != coordination::UNNAMED),
-				"{} reports an error that names no case",
-				self.0.name
-			);
-			result
-		})
+		aidash_domain::tool::builtin_result(self.0.name, receipt, replay_safe)
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.0.contract()

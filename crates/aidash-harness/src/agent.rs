@@ -27,8 +27,8 @@ use aidash_domain::{
 	registry::bindings::{AgentBindings, BindingSnapshot},
 	semantic::{Failure, InputRead},
 	tool::{
-		AuthorityRefusal, Continuation, RefusalCheck, RefusedCall, RefusedToolCall, ResultFitting,
-		ToolIdentity, ToolUseMode,
+		AuthorityRefusal, BuiltinTool, Continuation, RefusalCheck, RefusedCall, RefusedToolCall,
+		ResultFitting, ToolIdentity, ToolUseMode,
 	},
 	unassigned, *,
 };
@@ -4370,7 +4370,7 @@ impl<'a> Executor<'a> {
 							let tools = self.environment.binding_resolver().tools(run).await?;
 							run.context.push(ContextEvent::GoalFeedback {
 								notice: GoalNotice::HoldingWork {
-									tools: offered(run, &tools, &["pass", "work_return"]),
+									tools: offered(run, &tools, &[BuiltinTool::Pass, BuiltinTool::WorkReturn]),
 								},
 							});
 							run.step += 1;
@@ -4412,7 +4412,7 @@ impl<'a> Executor<'a> {
 								run.context.push(ContextEvent::GoalFeedback {
 									notice: GoalNotice::TasksNotStarted {
 										tasks: activity.not_started.clone(),
-										tools: offered(run, &tools, &["task_plan_apply"]),
+										tools: offered(run, &tools, &[BuiltinTool::TaskPlanApply]),
 									},
 								});
 								run.step += 1;
@@ -4446,7 +4446,7 @@ impl<'a> Executor<'a> {
 								run.context.push(ContextEvent::GoalFeedback {
 									notice: GoalNotice::PlaybookReasonsOwed {
 										keys,
-										tools: offered(run, &tools, &["task_plan_apply"]),
+										tools: offered(run, &tools, &[BuiltinTool::TaskPlanApply]),
 									},
 								});
 								run.step += 1;
@@ -4713,7 +4713,7 @@ impl<'a> Executor<'a> {
 						let (error, way) = if loaded {
 							(CallError::LoadedThisResponse(call.name.clone()), None)
 						} else {
-							(CallError::NotLoaded(call.name.clone()), boundary::means(run, &tools, "capability_load"))
+							(CallError::NotLoaded(call.name.clone()), boundary::means(run, &tools, BuiltinTool::CapabilityLoad))
 						};
 						let refused = AgentResult::rejected(&error.explain().offering(way));
 						return self.record_refusal(run, token, &call, cursor, refused).await;
@@ -4945,7 +4945,7 @@ impl<'a> Executor<'a> {
 					let cause = run.state.tool()?.connection.as_ref()
 						.and_then(|state| state.cause.as_ref())
 						.ok_or_else(|| Error::Conflict("typed connection refusal was not checkpointed".into()))?;
-					Ok(Outcome::Refused(boundary::connection_refused(cause, boundary::means(run, &tools, "connection_request"))))
+					Ok(Outcome::Refused(boundary::connection_refused(cause, boundary::means(run, &tools, BuiltinTool::ConnectionRequest))))
 				};
 				let completed = |result: Option<Value>| InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result, uncertain_reason: None, retrying: false, unexecuted: false };
 				// Set when the outcome is not the journal row's own.
@@ -6129,10 +6129,10 @@ struct Answer<'a> {
 }
 
 /// The names under which the Run holds `operations`, for a notice to offer.
-fn offered(run: &Run, tools: &Tools, operations: &[&str]) -> Vec<String> {
+fn offered(run: &Run, tools: &Tools, operations: &[BuiltinTool]) -> Vec<String> {
 	operations
 		.iter()
-		.filter_map(|operation| boundary::means(run, tools, operation))
+		.filter_map(|operation| boundary::means(run, tools, *operation))
 		.map(|means| means.as_str().to_owned())
 		.collect()
 }
@@ -7252,6 +7252,8 @@ fn append_thread_language(instructions: &mut String, task: &str) {
 
 #[cfg(test)]
 mod page_image_tests;
+#[cfg(test)]
+mod test_receipts;
 #[cfg(test)]
 mod tests;
 

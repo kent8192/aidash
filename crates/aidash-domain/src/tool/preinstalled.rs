@@ -1,6 +1,6 @@
 //! Deployment-provided tools under Tenant control (ADR 0187).
 use super::{
-	ToolContract, ToolEffect, ToolIdentity, provider_tools,
+	Settles, ToolContract, ToolEffect, ToolIdentity, provider_tools,
 	providers::{ToolDescriptor, ToolTier},
 };
 use serde_json::Value;
@@ -93,7 +93,7 @@ pub fn mcp_effect(read_only_hint: Option<bool>) -> ToolEffect {
 	if read_only_hint == Some(true) {
 		ToolEffect::ReadOnly
 	} else {
-		ToolEffect::Unsafe
+		ToolEffect::Unsafe(Settles::Person)
 	}
 }
 
@@ -101,7 +101,7 @@ pub fn mcp_effect(read_only_hint: Option<bool>) -> ToolEffect {
 pub fn web_request_effect(method: &str) -> ToolEffect {
 	match method {
 		"GET" | "HEAD" => ToolEffect::ReadOnly,
-		_ => ToolEffect::Unsafe,
+		_ => ToolEffect::Unsafe(Settles::Person),
 	}
 }
 
@@ -156,7 +156,9 @@ impl ToolDescriptor {
 	pub fn preinstalled_effect(&self) -> Option<ToolEffect> {
 		match self.preinstalled()? {
 			Preinstalled::Internal(MemoryGroup::Lookup) => return Some(ToolEffect::ReadOnly),
-			Preinstalled::Internal(MemoryGroup::Edit) => return Some(ToolEffect::Idempotent),
+			Preinstalled::Internal(MemoryGroup::Edit) => {
+				return Some(ToolEffect::Idempotent(Settles::Record));
+			}
 			Preinstalled::External if self.provider == WEB_REQUEST_PROVIDER => return None,
 			Preinstalled::External => {}
 		}
@@ -202,7 +204,7 @@ mod tests {
 				.preinstalled(),
 			Some(Preinstalled::External)
 		);
-		assert_eq!(mcp_effect(None), ToolEffect::Unsafe);
+		assert_eq!(mcp_effect(None), ToolEffect::Unsafe(Settles::Person));
 		for operation in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
 			let lookup = operation != "memory_amend";
 			let descriptor = core_descriptor(node, operation).unwrap();
@@ -212,7 +214,7 @@ mod tests {
 			let expected = if lookup {
 				ToolEffect::ReadOnly
 			} else {
-				ToolEffect::Idempotent
+				ToolEffect::Idempotent(Settles::Record)
 			};
 			assert_eq!(descriptor.preinstalled_effect(), Some(expected));
 			assert_eq!(contract.behavior.effect, expected);

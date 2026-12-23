@@ -137,7 +137,7 @@ pub fn batchable(behavior: &ToolBehavior) -> bool {
 	matches!(
 		(behavior.concurrency, behavior.effect),
 		(Concurrency::SharedRead, ToolEffect::ReadOnly)
-			| (Concurrency::MemoryEdit, ToolEffect::Idempotent)
+			| (Concurrency::MemoryEdit, ToolEffect::Idempotent(_))
 	) && behavior.fitting.is_none()
 		&& behavior.continuation == Continuation::Ordinary
 		&& !behavior.tool_call_approval

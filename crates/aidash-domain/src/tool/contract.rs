@@ -1,5 +1,5 @@
 //! Runtime tool declarations. Names are assigned here; consumers evaluate attributes.
-use super::{Concurrency, ToolConfig};
+use super::{BuiltinTool, Concurrency, ToolConfig};
 use crate::{
 	agent_plugin::{PluginName, ServerName},
 	capabilities::CoreCapabilities,
@@ -51,14 +51,55 @@ pub fn describe_scratch_paths(
 	spec.description.push_str(guidance);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Whether the same call may be repeated safely, and who can settle an outcome Aidash does
+/// not know (ADR 0258). A contract cannot say the first without the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolEffect {
-	/// Addressed user resources remain unchanged; audit receipts are allowed.
+	/// Addressed user resources remain unchanged; audit receipts are allowed. There is no
+	/// outcome to settle.
 	ReadOnly,
 	/// Repeating the same invocation key does not duplicate its effect.
-	Idempotent,
+	Idempotent(Settles),
 	/// No replay guarantee; severity and approval are separate declarations.
-	Unsafe,
+	Unsafe(Settles),
+}
+
+/// Who settles an unknown outcome. Aidash's own record of the invocation is always asked
+/// first; this names who is asked when it does not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settles {
+	/// Aidash's own record of the operation holds the answer.
+	Record,
+	/// The Agent can see what happened by reading with this tool, when the Run has it, and a
+	/// person otherwise.
+	Reading(BuiltinTool),
+	/// Only a person can.
+	Person,
+}
+
+impl ToolEffect {
+	/// The tool that reads what is in question after an unknown outcome.
+	pub fn reading(self) -> Option<BuiltinTool> {
+		match self {
+			Self::Idempotent(Settles::Reading(tool)) | Self::Unsafe(Settles::Reading(tool)) => {
+				Some(tool)
+			}
+			Self::ReadOnly
+			| Self::Idempotent(Settles::Record | Settles::Person)
+			| Self::Unsafe(Settles::Record | Settles::Person) => None,
+		}
+	}
+}
+
+/// A contract digest pins the class alone, as it did before a contract named who settles.
+impl Serialize for ToolEffect {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(match self {
+			Self::ReadOnly => "ReadOnly",
+			Self::Idempotent(_) => "Idempotent",
+			Self::Unsafe(_) => "Unsafe",
+		})
+	}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ToolUseMode {
@@ -464,7 +505,7 @@ pub struct ToolContract {
 }
 impl ToolContract {
 	pub fn replay_safe(&self) -> bool {
-		self.behavior.effect != ToolEffect::Unsafe
+		!matches!(self.behavior.effect, ToolEffect::Unsafe(_))
 	}
 	/// The digest that pins this provider contract into a Run's Binding snapshot.
 	pub fn digest(&self) -> crate::Result<String> {
@@ -541,7 +582,7 @@ impl ToolContract {
 		// before that declaration changed their effect and approval gate. Only
 		// restore this older contract when the Run pinned its exact digest.
 		if matches!(self.identity, ToolIdentity::Registry(_)) && self.behavior.read_only_operation {
-			self.behavior.effect = ToolEffect::Unsafe;
+			self.behavior.effect = ToolEffect::Unsafe(Settles::Person);
 			self.behavior.tool_call_approval = true;
 			self.behavior.read_only_operation = false;
 			if self.digest()? == digest {
@@ -561,7 +602,7 @@ impl ToolContract {
 				// A read-only tool the Agent version declares still passes the
 				// Tool call gate, so an explicit deny refuses it (ADR 0076).
 				read_only_operation: read_only,
-				..external_behavior(ToolEffect::Unsafe, !read_only)
+				..external_behavior(ToolEffect::Unsafe(Settles::Person), !read_only)
 			},
 			disclosure: DisclosureBoundary::External,
 			reach: ToolReach::Never,
@@ -577,7 +618,7 @@ impl ToolContract {
 			provider_owned: false,
 			identity: ToolIdentity::AgentPlugin(identity),
 			authorization: ToolAuthorization::none(),
-			behavior: external_behavior(ToolEffect::Unsafe, false),
+			behavior: external_behavior(ToolEffect::Unsafe(Settles::Person), false),
 			disclosure: DisclosureBoundary::Local,
 			reach: ToolReach::Never,
 		}
@@ -592,12 +633,23 @@ impl ToolContract {
 			ToolConfig::Http { replay, .. } | ToolConfig::Mcp { replay, .. }
 				if replay == "idempotent" =>
 			{
-				(ToolEffect::Idempotent, true, DisclosureBoundary::External)
+				(
+					ToolEffect::Idempotent(Settles::Person),
+					true,
+					DisclosureBoundary::External,
+				)
 			}
-			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => {
-				(ToolEffect::Unsafe, true, DisclosureBoundary::External)
-			}
-			ToolConfig::Agent { .. } => (ToolEffect::Idempotent, false, DisclosureBoundary::Home),
+			ToolConfig::Http { .. } | ToolConfig::Mcp { .. } => (
+				ToolEffect::Unsafe(Settles::Person),
+				true,
+				DisclosureBoundary::External,
+			),
+			// The delegation is recorded by Aidash on both sides.
+			ToolConfig::Agent { .. } => (
+				ToolEffect::Idempotent(Settles::Record),
+				false,
+				DisclosureBoundary::Home,
+			),
 			ToolConfig::Native { operation, .. } => (
 				ToolEffect::ReadOnly,
 				false,
@@ -758,6 +810,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 	use AuthorizationRequirement::*;
 	use ResourceTarget::*;
 	let reach = builtin_reach(name)?;
+	let effect = BuiltinTool::parse(crate::tool::thread_tools::current(name))?.effect();
 	let mut contract = ToolContract {
 		provider_owned: false,
 		identity: ToolIdentity::Builtin(format!("builtin:{name}")),
@@ -768,7 +821,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		},
 		behavior: ToolBehavior {
 			connection_request: false,
-			effect: ToolEffect::Idempotent,
+			effect,
 			fitting: None,
 			continuation: Continuation::Ordinary,
 			catch_up: false,
@@ -794,7 +847,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 	let name = crate::tool::thread_tools::current(name);
 	match name {
 		"journal_read" | "journal_search" | "journal_query" => {
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.fitting = match name {
 				"journal_read" => Some(ResultFitting::JournalText),
 				"journal_search" => Some(ResultFitting::JournalSearch),
@@ -846,7 +898,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => {
 			auth.requirements
 				.push(resource("memory.read", "memory", Agent));
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.concurrency = Concurrency::SharedRead;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
@@ -854,7 +905,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.concurrency = Concurrency::MemoryEdit;
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
-			behavior.effect = ToolEffect::Idempotent;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"memory_mutate" => {
@@ -873,7 +923,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				"memory",
 				Agent,
 			));
-			behavior.effect = ToolEffect::ReadOnly;
 			if matches!(name, "memory_repl" | "memory_semantic_search") {
 				contract.disclosure = DisclosureBoundary::Local;
 			}
@@ -884,15 +933,12 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.continuation = Continuation::Human;
 			behavior.connection_request = name == "connection_request";
 		}
-		"agent_discover" => {
-			behavior.effect = ToolEffect::ReadOnly;
-		}
+		"agent_discover" => {}
 		// A Run's own declaration. It names no resource and changes nothing
 		// outside its Task; the last call before the final answer wins.
 		"task_outcome" => {}
 		"thread_read" | "thread_observe" | "task_wait" | "thread_search" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
-			behavior.effect = ToolEffect::ReadOnly;
 			match name {
 				"thread_read" => {
 					behavior.fitting = Some(ResultFitting::ThreadRecord);
@@ -911,20 +957,17 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"skill_read" => {
 			auth.core = Some(CorePermission::Skills);
 			auth.requirements.push(ConfiguredSkill);
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.fitting = Some(ResultFitting::SkillText);
 			behavior.media_pending = true;
 		}
 		"skill_asset_read" => {
 			auth.core = Some(CorePermission::Skills);
 			auth.requirements.push(ConfiguredSkill);
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.fitting = Some(ResultFitting::SkillAsset);
 			behavior.media_pending = true;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"capability_search" | "capability_describe" => {
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.media_pending = true;
 			contract.disclosure = DisclosureBoundary::Local;
 			behavior.fitting = Some(if name == "capability_describe" {
@@ -939,14 +982,12 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		}
 		"skill_list" | "skill_load" => {
 			auth.core = Some(CorePermission::Skills);
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.media_pending = name == "skill_list";
 			behavior.concurrency = Concurrency::SharedRead;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"drive_search" | "drive_publish_status" => {
 			auth.core = Some(CorePermission::Files);
-			behavior.effect = ToolEffect::ReadOnly;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"drive_publish" | "drive_copy" => {
@@ -955,7 +996,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		}
 		"file_read" | "file_search" => {
 			auth.core = Some(CorePermission::Files);
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.media_pending = true;
 			behavior.yields_model_media = name == "file_read";
 			behavior.concurrency = Concurrency::SharedRead;
@@ -994,9 +1034,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// A Run's Background processes in its Execution Pod (#745).
 		"process_list" | "process_log" | "process_stop" => {
 			auth.core = Some(CorePermission::Shell);
-			if name != "process_stop" {
-				behavior.effect = ToolEffect::ReadOnly;
-			}
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"file_share" => {
@@ -1006,16 +1043,13 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			// A Live preview runs a Sandboxed command under the shell permission;
 			// it changes state outside the model's files.
 			auth.core = Some(CorePermission::Shell);
-			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"outbound_get" => {
 			auth.core = Some(CorePermission::Outbound);
-			behavior.effect = ToolEffect::ReadOnly;
 			contract.disclosure = DisclosureBoundary::External;
 		}
 		super::preinstalled::WEB_REQUEST_OPERATION => {
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
@@ -1024,14 +1058,12 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// called by their pinned names; this operation does nothing of its own.
 		"mcp_stdio" => {
 			auth.core = Some(CorePermission::Shell);
-			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		crate::external_agent::TOOL => {
 			auth.core = Some(CorePermission::ExternalAgent);
 			auth.requirements.push(ExternalAgentDirection);
 			behavior.continuation = Continuation::Operation;
-			behavior.effect = ToolEffect::Idempotent;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
@@ -1040,14 +1072,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// only read the page.
 		op if crate::browser::FORWARDED_TOOLS.contains(&op) => {
 			auth.core = Some(CorePermission::Shell);
-			behavior.effect = if matches!(
-				op,
-				"browser_snapshot" | "browser_take_screenshot" | "browser_wait_for"
-			) {
-				ToolEffect::ReadOnly
-			} else {
-				ToolEffect::Unsafe
-			};
 			contract.disclosure = DisclosureBoundary::External;
 		}
 		// Hands the browser to the person at the root of the Run's chain and waits for them
@@ -1063,12 +1087,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// A change passes that person's Approval Mode and Approval Rules as a
 		// Tool call approval; the use case checks `schedule.create` as them.
 		"duty_create" | "duty_update" | "duty_delete" => {
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"duty_list" => {
-			behavior.effect = ToolEffect::ReadOnly;
-		}
+		"duty_list" => {}
 		// An Agent creates and deletes Nodes as the person at the root of its
 		// Run's chain, who must hold `node.create` (#1012, ADR 0143). A call
 		// passes that person's Approval Mode and Approval Rules as a Tool call
@@ -1076,7 +1097,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// their Agent subjects into the policy, and deleting one fences its
 		// admissions, so both are Authority Changes the Run must not block.
 		"aidash_api_catalog" | "tenant_overview" => {
-			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
 		"topology_search"
@@ -1085,12 +1105,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		| "topology_check"
 		| "task_plan_read"
 		| "queue_delivery_read"
-		| "queue_wave_read" => behavior.effect = ToolEffect::ReadOnly,
-		"task_plan_apply" | "task_plan_observe" => {
-			behavior.effect = ToolEffect::Idempotent;
-			behavior.continuation = Continuation::Wait;
-		}
-		"task_plan_confirm"
+		| "queue_wave_read"
+		| "task_plan_confirm"
 		| "task_plan_reject"
 		| "team_stop"
 		| "request_reply"
@@ -1099,27 +1115,24 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		| "taint_waive"
 		| "pilot_decide"
 		| "report_invalid_input"
-		| "playbook_draft" => behavior.effect = ToolEffect::Idempotent,
+		| "playbook_draft"
+		| "write_note"
+		| "queue_delivery_decide" => {}
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
 				behavior.continuation = Continuation::Wait;
 			}
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"write_note" | "queue_delivery_decide" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "conductor_ask"
-		| "queue_enqueue" => {
-			behavior.effect = ToolEffect::Idempotent;
+		"task_plan_apply" | "task_plan_observe" | "ask" | "pass" | "work_return"
+		| "work_handoff" | "topology_request" | "conductor_ask" | "queue_enqueue" => {
 			behavior.continuation = Continuation::Wait;
 		}
 		op if super::configurator::TOOLS.contains(&op) => {
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			behavior.authority_change = true;
 		}
 		"node_create" | "node_delete" => {
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			behavior.authority_change = true;
 		}
@@ -1127,196 +1140,25 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// Node, so the person at the root of the chain approves it like a
 		// change of their Duties. It is input there, never a requester.
 		"duty_notify" => {
-			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 			contract.disclosure = DisclosureBoundary::External;
 		}
 		// Delayed emit and cancellation cannot replay safely against firing,
 		// replacement, or cancellation on the same `(node, topic, key)`.
-		"event_emit" | "event_cancel" => {
-			behavior.effect = ToolEffect::Unsafe;
-		}
-		"record_query" => {
-			behavior.effect = ToolEffect::ReadOnly;
-		}
-		"record_write" | "collection_create" | "collection_rule_set" => {
-			behavior.effect = ToolEffect::Unsafe;
-		}
+		"event_emit"
+		| "event_cancel"
+		| "record_query"
+		| "record_write"
+		| "collection_create"
+		| "collection_rule_set" => {}
 		_ => return None,
 	}
 	Some(contract)
 }
 
-/// Every builtin `builtin_contract` knows under its current name; `builtin_reach` has no
-/// default. The Workspace tools saved Agents pin ([`crate::tool::thread_tools::WORKSPACE_TOOLS`])
-/// are known too, with their Thread tool's contract and Reach (#1008).
-pub const ALL_BUILTINS: &[&str] = &[
-	"journal_read",
-	"journal_search",
-	"journal_query",
-	"capability_search",
-	"capability_describe",
-	"capability_load",
-	"capability_unload",
-	"task_wait",
-	"task_outcome",
-	"task_create",
-	"task_assign",
-	"deliverable_note",
-	"thread_message",
-	"thread_read",
-	"thread_observe",
-	"thread_search",
-	"memory_list",
-	"memory_grep",
-	"memory_read",
-	"memory_amend",
-	"memory_recall",
-	"memory_reflect",
-	"memory_repl",
-	"memory_semantic_search",
-	"memory_mutate",
-	"file_share",
-	"attachment_copy",
-	"skill_read",
-	"skill_asset_read",
-	"file_read",
-	"file_search",
-	"drive_search",
-	"drive_copy",
-	"drive_publish",
-	"drive_publish_status",
-	"subnode_create",
-	"subnode_task",
-	"subnode_add_member",
-	"subnode_remove_member",
-	"subnode_dissolve",
-	"delete_subnode",
-	"subnode_message",
-	"human_request",
-	"connection_request",
-	"setting_request",
-	"outbound_get",
-	"document_read",
-	"document_create",
-	"document_poll",
-	"document_cancel",
-	"shell",
-	"shell_poll",
-	"shell_cancel",
-	"code_interpreter",
-	"python_poll",
-	"python_cancel",
-	"apply_patch",
-	"file_save",
-	"file_remove",
-	"file_copy",
-	"process_list",
-	"process_log",
-	"process_stop",
-	"live_preview_start",
-	"live_preview_stop",
-	"agent_discover",
-	"task_delegate",
-	"skill_list",
-	"skill_load",
-	"mcp_stdio",
-	"duty_create",
-	"duty_update",
-	"duty_delete",
-	"duty_list",
-	"duty_notify",
-	"event_emit",
-	"event_cancel",
-	"collection_create",
-	"collection_rule_set",
-	"record_query",
-	"record_write",
-	"node_create",
-	"node_delete",
-	"aidash_api",
-	"goal_propose",
-	"topology_search",
-	"playbook_search",
-	"playbook_read",
-	"playbook_draft",
-	"topology_check",
-	"topology_apply",
-	"task_plan_read",
-	"task_plan_apply",
-	"task_plan_confirm",
-	"task_plan_reject",
-	"task_plan_observe",
-	"team_stop",
-	"request_reply",
-	"queue_resume",
-	"taint_confirm",
-	"taint_waive",
-	"pilot_decide",
-	"ask",
-	"pass",
-	"work_return",
-	"write_note",
-	"topology_request",
-	"conductor_ask",
-	"queue_enqueue",
-	"queue_delivery_read",
-	"queue_delivery_decide",
-	"queue_wave_read",
-	"report_invalid_input",
-	"work_handoff",
-	"aidash_api_catalog",
-	"tenant_overview",
-	"scratch_space_configure",
-	"node_update",
-	"member_invite",
-	"member_set_groups",
-	"registry_create",
-	"catalog_approve",
-	"catalog_review_approve",
-	"provider_binding_set",
-	"budget_set",
-	"approval_mode_set",
-	"approval_rule_set",
-	"tenant_instructions_set",
-	"data_protection_set",
-	"tenant_secret_set",
-	"stint_start",
-	"marketplace_install",
-	"mcp_server_add",
-	"tool_add",
-	"agent_plugin_add",
-	"skill_add",
-	"reference_upload",
-	"duty_template_install",
-	"agent_create",
-	"generation_policy_set",
-	"node_registration",
-	crate::external_agent::TOOL,
-	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
-	// checked by a test.
-	"browser_navigate",
-	"browser_navigate_back",
-	"browser_snapshot",
-	"browser_click",
-	"browser_type",
-	"browser_fill_form",
-	"browser_press_key",
-	"browser_select_option",
-	"browser_hover",
-	"browser_drag",
-	"browser_file_upload",
-	"browser_handle_dialog",
-	"browser_wait_for",
-	"browser_tabs",
-	"browser_take_screenshot",
-	"browser_close",
-	"browser_handover",
-];
-
 #[cfg(test)]
 mod tests {
-	use super::ALL_BUILTINS;
+	use crate::tool::ALL_BUILTINS;
 	#[test]
 	fn browser_tools_are_sandboxed_builtins_with_human_handover() {
 		for name in crate::browser::FORWARDED_TOOLS
@@ -1386,7 +1228,11 @@ mod tests {
 		config.operations.remove("memory_reflect");
 		assert!(!AgentFlag::MemoryRead.permitted(&config));
 		for (name, action, effect) in [
-			("memory_mutate", "memory.write", ToolEffect::Idempotent),
+			(
+				"memory_mutate",
+				"memory.write",
+				ToolEffect::Idempotent(Settles::Record),
+			),
 			("memory_recall", "memory.read", ToolEffect::ReadOnly),
 			("memory_reflect", "memory.reflect", ToolEffect::ReadOnly),
 		] {
@@ -1409,9 +1255,21 @@ mod tests {
 	#[test]
 	fn schedule_changes_need_a_tool_call_approval_and_stay_at_home() {
 		for (name, approval, effect) in [
-			("duty_create", true, ToolEffect::Unsafe),
-			("duty_update", true, ToolEffect::Unsafe),
-			("duty_delete", true, ToolEffect::Unsafe),
+			(
+				"duty_create",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
+			(
+				"duty_update",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
+			(
+				"duty_delete",
+				true,
+				ToolEffect::Unsafe(Settles::Reading(BuiltinTool::DutyList)),
+			),
 			("duty_list", false, ToolEffect::ReadOnly),
 		] {
 			let contract = builtin_contract(name).unwrap();
@@ -1434,7 +1292,11 @@ mod tests {
 			// Assert
 			assert!(contract.behavior.tool_call_approval, "{name}");
 			assert!(contract.behavior.authority_change, "{name}");
-			assert_eq!(contract.behavior.effect, ToolEffect::Unsafe, "{name}");
+			assert_eq!(
+				contract.behavior.effect,
+				ToolEffect::Unsafe(Settles::Person),
+				"{name}"
+			);
 			assert_eq!(contract.reach, ToolReach::Never, "{name}");
 			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
 			assert_eq!(
@@ -1453,7 +1315,10 @@ mod tests {
 	fn a_node_event_leaves_the_node_only_with_the_persons_approval() {
 		let contract = builtin_contract("duty_notify").unwrap();
 		assert!(contract.behavior.tool_call_approval);
-		assert_eq!(contract.behavior.effect, ToolEffect::Unsafe);
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Unsafe(Settles::Person)
+		);
 		assert_eq!(contract.disclosure, DisclosureBoundary::External);
 		// A Run that arrived through Federation never sends one.
 		assert_eq!(contract.reach, ToolReach::Never);
@@ -1466,7 +1331,10 @@ mod tests {
 	fn task_outcome_declares_its_own_task_and_names_no_resource() {
 		let contract = builtin_contract("task_outcome").expect("declared builtin");
 		assert_eq!(contract.reach, ToolReach::Run);
-		assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Idempotent(Settles::Record)
+		);
 		assert_eq!(contract.authorization.flag, None);
 		assert!(contract.authorization.requirements.is_empty());
 		assert_eq!(
@@ -1589,7 +1457,10 @@ mod tests {
 			assert_eq!(contract.disclosure, DisclosureBoundary::Home, "{name}");
 		}
 		let decide = builtin_contract("queue_delivery_decide").unwrap();
-		assert_eq!(decide.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(
+			decide.behavior.effect,
+			ToolEffect::Idempotent(Settles::Record)
+		);
 		assert_eq!(decide.behavior.continuation, Continuation::Ordinary);
 		assert!(!decide.behavior.tool_call_approval);
 		assert_eq!(decide.disclosure, DisclosureBoundary::Home);
@@ -1768,7 +1639,7 @@ mod tests {
 			assert_eq!(
 				contract.behavior.effect,
 				if contract.behavior.exposure_update {
-					ToolEffect::Idempotent
+					ToolEffect::Idempotent(Settles::Record)
 				} else {
 					ToolEffect::ReadOnly
 				}
@@ -2001,7 +1872,10 @@ mod tests {
 		for read_only in [false, true] {
 			let contract = ToolContract::agent_plugin(plugin_tool(), read_only);
 			assert_eq!(contract.identity, ToolIdentity::AgentPlugin(plugin_tool()));
-			assert_eq!(contract.behavior.effect, ToolEffect::Unsafe);
+			assert_eq!(
+				contract.behavior.effect,
+				ToolEffect::Unsafe(Settles::Person)
+			);
 			assert!(!contract.replay_safe());
 			assert_eq!(contract.behavior.tool_call_approval, !read_only);
 			assert_eq!(contract.behavior.read_only_operation, read_only);
@@ -2029,7 +1903,10 @@ mod tests {
 	#[test]
 	fn attachment_copy_is_a_write_operation() {
 		let contract = builtin_contract("attachment_copy").unwrap();
-		assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(
+			contract.behavior.effect,
+			ToolEffect::Idempotent(Settles::Reading(BuiltinTool::FileRead))
+		);
 		assert!(!contract.behavior.read_only_operation);
 	}
 	#[test]
@@ -2147,10 +2024,20 @@ mod tests {
 		// Only read-only skips approval; idempotence separately permits replay.
 		for (replay, effect, approval, safe) in [
 			("read_only", ToolEffect::ReadOnly, false, true),
-			("idempotent", ToolEffect::Idempotent, true, true),
-			("unsafe", ToolEffect::Unsafe, true, false),
-			("READ_ONLY", ToolEffect::Unsafe, true, false),
-			("", ToolEffect::Unsafe, true, false),
+			(
+				"idempotent",
+				ToolEffect::Idempotent(Settles::Person),
+				true,
+				true,
+			),
+			("unsafe", ToolEffect::Unsafe(Settles::Person), true, false),
+			(
+				"READ_ONLY",
+				ToolEffect::Unsafe(Settles::Person),
+				true,
+				false,
+			),
+			("", ToolEffect::Unsafe(Settles::Person), true, false),
 		] {
 			for config in [
 				ToolConfig::Http {

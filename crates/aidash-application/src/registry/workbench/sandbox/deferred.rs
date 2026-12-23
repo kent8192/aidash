@@ -12,7 +12,7 @@ use aidash_domain::{
 		AgentConfig,
 		bindings::{BindingSnapshot, EXPOSURE_TOOLS, ResolvedBinding},
 	},
-	tool::providers::ToolDescriptor,
+	tool::{BuiltinTool, providers::ToolDescriptor},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -141,7 +141,7 @@ impl Deferred {
 			return Ok(Some(if exposed(&state.effective())? {
 				refused(PodFault::CapabilityLoadedThisResponse { alias })
 			} else {
-				let load = Means::bound("capability_load", &self.specifications);
+				let load = Means::bound(BuiltinTool::CapabilityLoad.name(), &self.specifications);
 				let fault = PodFault::CapabilityNotLoaded { alias };
 				Evaluated::Result(json!(AgentResult::rejected(&fault).offering(load)))
 			}));

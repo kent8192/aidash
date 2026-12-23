@@ -1,6 +1,6 @@
 //! Reading a stored result back.
 
-use super::{AgentStatus, REPORTED_WAIT, Statement, untyped::UNTYPED_CODE};
+use super::{AgentStatus, REPORTED_WAIT, Statement};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -49,7 +49,7 @@ impl<'a> Recorded<'a> {
 	/// [`AgentResult::repeat_code`]: super::AgentResult::repeat_code
 	pub fn repeat_code(self) -> Option<&'a str> {
 		match self.status {
-			AgentStatus::Rejected => self.code.filter(|code| *code != UNTYPED_CODE.as_str()),
+			AgentStatus::Rejected => self.code,
 			AgentStatus::Done
 			| AgentStatus::Waiting
 			| AgentStatus::Failed

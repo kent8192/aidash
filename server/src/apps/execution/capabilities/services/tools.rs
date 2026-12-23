@@ -19,15 +19,7 @@ impl Tool for CoreTool {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		use aidash_domain::tool::outside::{external_agent, outbound};
-		if aidash_domain::capabilities::faults::covers(self.name) {
-			return aidash_domain::capabilities::faults::result_of(self.name, receipt, replay_safe);
-		}
-		aidash_domain::tool::ReceiptRefusal::result(&receipt).unwrap_or_else(|| match self.name {
-			"outbound_get" => outbound::result(receipt),
-			aidash_domain::external_agent::TOOL => external_agent::result(receipt),
-			_ => aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe),
-		})
+		aidash_domain::tool::builtin_result(self.name, receipt, replay_safe)
 	}
 	fn contract(&self) -> aidash_domain::tool::ToolContract {
 		self.contract.clone()

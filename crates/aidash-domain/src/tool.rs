@@ -2,6 +2,8 @@
 use crate::registry::EntityRef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub mod builtin;
+pub use builtin::{ALL_BUILTINS, BuiltinTool, builtin_result};
 pub mod concurrency;
 pub mod conductor;
 pub mod configurator;

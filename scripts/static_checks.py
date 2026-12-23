@@ -5703,29 +5703,16 @@ def check_forbidden_reasons(root):
     return errors
 
 
-# Production uses of the adapter for tool values that are not typed yet (#2199). Each tool
-# family removes its own; a new tool builds its result itself.
-UNTYPED_ADAPTER_BASELINE = 4
-
-
 def check_agent_results(root):
-    """An `impl Explain` names every case, and the old-form adapter only goes away (ADR 0258).
+    """An `impl Explain` names every case (ADR 0258).
 
     A `_ =>` arm, or a bare binding, would give a new case the words of another."""
-    errors, uses = [], 0
+    errors = []
     for name in tracked(root, "*.rs"):
         source = (root / name).read_text()
-        if "from_untyped" not in source and "Explain" not in source:
+        if "Explain" not in source:
             continue
         tokens = RustTokens(source)
-        if not is_test_rs(name):
-            test_items = tokens.test_items()
-            uses += sum(
-                text == "from_untyped"
-                and tokens.at(index - 1) != "fn"
-                and not any(first <= index < last for first, last in test_items)
-                for index, text in enumerate(tokens.text)
-            )
         for opener, text in enumerate(tokens.text):
             if text != "{":
                 continue
@@ -5742,16 +5729,6 @@ def check_agent_results(root):
                         f"{name}:{line}: the arm `{word} =>` takes every case that is left; "
                         "an impl Explain names each one (ADR 0258)"
                     )
-    if uses > UNTYPED_ADAPTER_BASELINE:
-        errors.append(
-            f"AgentResult::from_untyped is used {uses} times, up from {UNTYPED_ADAPTER_BASELINE}; "
-            "build the tool's AgentResult from an Explain type instead (#2199)"
-        )
-    elif uses < UNTYPED_ADAPTER_BASELINE:
-        errors.append(
-            f"AgentResult::from_untyped is used {uses} times, down from {UNTYPED_ADAPTER_BASELINE}; "
-            f"set UNTYPED_ADAPTER_BASELINE to {uses}, or a new use could come back unseen (#2199)"
-        )
     return errors
 
 

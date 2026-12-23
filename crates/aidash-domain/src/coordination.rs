@@ -352,13 +352,18 @@ impl Explain for Unnamed<'_> {
 	}
 }
 
-/// The result of a receipt of one of these tools that names no refusal. It is a success,
-/// unless it reports an error in the old form: every such receipt is meant to name its case,
-/// so that one reads as [`UNNAMED`] instead of passing as a success. A configuration tool
-/// answers with a body of the Deployment's API, whose fields are never read as an error.
-/// Nor is a `blocked` status, which a Task itself can hold.
+/// The result of a builtin's receipt that names no refusal. It is a success, unless it
+/// reports an error without naming a case: every such receipt is meant to name one, so it
+/// reads as [`UNNAMED`] instead of passing as a success. A configuration tool answers with a
+/// body of the Deployment's API, whose fields are never read as an error.
 pub fn unnamed(tool: &str, receipt: Value, replay_safe: bool) -> AgentResult {
-	let errored = receipt.get("status").and_then(Value::as_str) == Some("refused")
+	let status = receipt.get("status").and_then(Value::as_str);
+	let errored = status == Some("refused")
+		// A Task itself can hold `blocked`, so only other tools report an error with it.
+		|| status == Some("blocked") && !owns(tool)
+		|| ["is_error", "isError"]
+			.iter()
+			.any(|key| receipt.get(key) == Some(&Value::Bool(true)))
 		|| receipt.get("error").is_some_and(|error| !error.is_null());
 	if !errored || crate::tool::configurator::TOOLS.contains(&tool) {
 		return AgentResult::Done { data: receipt };

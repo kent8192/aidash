@@ -737,7 +737,7 @@ mod tests {
 		let mut contract = research_contract(crate::research::Operation::Fetch);
 		assert!(permits_tool(ID, VERSION, &descriptor, &contract));
 		assert!(!permits_tool(ID, TOPOLOGY_VERSION, &descriptor, &contract));
-		contract.behavior.effect = ToolEffect::Unsafe;
+		contract.behavior.effect = ToolEffect::Unsafe(crate::tool::Settles::Person);
 		assert!(!permits_tool(ID, VERSION, &descriptor, &contract));
 	}
 

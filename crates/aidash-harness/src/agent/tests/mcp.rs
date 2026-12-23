@@ -41,7 +41,7 @@ impl ExecutionTool for Remote {
 		receipt: Value,
 		replay_safe: bool,
 	) -> aidash_domain::agent_result::AgentResult {
-		aidash_domain::agent_result::AgentResult::from_untyped(receipt, replay_safe)
+		crate::agent::test_receipts::read(receipt, replay_safe)
 	}
 	fn specification(&self) -> ToolSpec {
 		ToolSpec {

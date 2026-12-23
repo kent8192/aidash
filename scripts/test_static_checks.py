@@ -3756,12 +3756,11 @@ class WaitResolverTests(unittest.TestCase):
 
 
 class AgentResultTests(unittest.TestCase):
-    def errors(self, source, path="server/src/apps/new.rs", baseline=0):
+    def errors(self, source, path="server/src/apps/new.rs"):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(path, textwrap.dedent(source)).commit()
-        with mock.patch.object(static_checks, "UNTYPED_ADAPTER_BASELINE", baseline):
-            return static_checks.check_agent_results(tree.root)
+        return static_checks.check_agent_results(tree.root)
 
     def test_an_explanation_names_every_case(self):
         for arm in ("_", "other"):
@@ -3787,20 +3786,6 @@ class AgentResultTests(unittest.TestCase):
             ),
             [],
         )
-
-    def test_the_adapter_is_counted_outside_tests(self):
-        source = """\
-            pub fn from_untyped(value: Value) -> Self { todo(value) }
-            fn a(value: Value) { AgentResult::from_untyped(value, true); }
-            #[cfg(test)]
-            mod tests {
-                fn b(value: Value) { AgentResult::from_untyped(value, true); }
-            }
-            """
-        self.assertEqual(self.errors(source, baseline=1), [])
-        self.assertIn("up from 0", self.errors(source, baseline=0)[0])
-        self.assertIn("set UNTYPED_ADAPTER_BASELINE to 1", self.errors(source, baseline=2)[0])
-        self.assertEqual(self.errors(source, path="server/src/apps/tests/new.rs"), [])
 
 
 class ForbiddenReasonTests(unittest.TestCase):

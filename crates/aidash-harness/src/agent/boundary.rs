@@ -8,6 +8,7 @@ use aidash_domain::agent_result::{
 	Statement, ToolName, add_notice, restate,
 };
 use aidash_domain::capabilities::faults;
+use aidash_domain::tool::BuiltinTool;
 use aidash_domain::{ForbiddenReason, TaskModelRefusal};
 use aidash_domain::{agent_code, statement};
 use std::time::Duration;
@@ -107,12 +108,21 @@ impl Outcome {
 			Self::Receipt(receipt) => tool.agent_result(receipt.clone(), replay_safe),
 		};
 		// An explanation that already offers something was made where the tools were known.
-		let ways = result
+		let unoffered = result
 			.explanation()
-			.filter(|error| error.available().is_empty())
-			.map_or(&[][..], |error| faults::ways(error.code()));
+			.filter(|error| error.available().is_empty());
+		let mut ways = unoffered.map_or_else(Vec::new, |error| faults::ways(error.code()).to_vec());
+		// The Agent looks an uncertain call up with its reading tool before a person is
+		// asked (ADR 0258).
+		if unoffered.is_some()
+			&& matches!(result, AgentResult::Uncertain { .. })
+			&& let Some(reading) = tool.contract().behavior.effect.reading()
+			&& !ways.contains(&reading)
+		{
+			ways.push(reading);
+		}
 		let result = result.offering(
-			ways.iter()
+			ways.into_iter()
 				.filter_map(|operation| means(run, tools, operation)),
 		);
 		sealed(result, waiting, waited)
@@ -245,10 +255,10 @@ pub(super) fn observe(
 
 /// The Run's tool for the host operation `operation`, if it has one. A Binding may give it any
 /// alias, so it is offered by the name the model knows.
-pub(super) fn means(run: &Run, tools: &Tools, operation: &str) -> Option<Means> {
+pub(super) fn means(run: &Run, tools: &Tools, operation: BuiltinTool) -> Option<Means> {
 	let name = tools.iter().find_map(|(name, tool)| {
 		let contract = tool.contract();
-		(named_operation(run, &contract.identity) == Some(operation)).then_some(name)
+		(named_operation(run, &contract.identity) == Some(operation.name())).then_some(name)
 	})?;
 	Means::bound(name, tools)
 }
@@ -340,7 +350,7 @@ impl Explain for CallError {
 					statement!("Independent first reading does not allow this call."),
 					FailsAgain,
 				),
-				QuoteAuthor::Untyped,
+				QuoteAuthor::Node,
 				words,
 			),
 			Self::LoadedThisResponse(name) => Explanation::new(
@@ -436,7 +446,7 @@ impl Explain for CallError {
 					statement!("The selected media was not delivered to the model."),
 					Unknown,
 				),
-				QuoteAuthor::Untyped,
+				QuoteAuthor::Node,
 				words,
 			),
 			Self::Refused(words) => quoting(
@@ -445,7 +455,7 @@ impl Explain for CallError {
 					statement!("The call was refused; the reason is quoted here."),
 					FailsAgain,
 				),
-				QuoteAuthor::Untyped,
+				QuoteAuthor::Node,
 				words,
 			),
 			Self::InputUnreadable(words) => quoting(
@@ -463,7 +473,7 @@ impl Explain for CallError {
 					statement!("The call rests on a Task Pod read that is out of date."),
 					MaySucceed,
 				),
-				QuoteAuthor::Untyped,
+				QuoteAuthor::Node,
 				words,
 			),
 			Self::RecipientLimit(words) => quoting(
@@ -472,7 +482,7 @@ impl Explain for CallError {
 					statement!("The recipient cannot take this input now."),
 					MaySucceed,
 				),
-				QuoteAuthor::Untyped,
+				QuoteAuthor::Node,
 				words,
 			),
 			// Quoted whole: it names the model and whether this person may approve it.

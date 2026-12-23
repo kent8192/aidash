@@ -15,7 +15,6 @@ mod person;
 mod recorded;
 mod statement;
 mod transport;
-mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
 pub use notice::{AgentNotice, Notify, named};
@@ -31,11 +30,14 @@ pub use statement::{
 	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };
 pub use transport::{CHANGE_MAY_HAVE_STARTED, OUTSIDE_BODY, outside_body};
-pub use untyped::PART_COMMITTED;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
+
+/// Set by the few Aidash tools that refuse a call after part of it is already kept, such as
+/// a saved proposal or a delivered notice. Such a refusal is not `rejected`.
+pub const PART_COMMITTED: &str = "part_committed";
 
 /// A call that waited this long or longer says how long it waited.
 pub const REPORTED_WAIT: Duration = Duration::from_secs(300);
@@ -144,12 +146,10 @@ impl AgentResult {
 	}
 
 	/// The code the repeat guard compares, when this result counts toward a Repeat Pause:
-	/// a typed `rejected` one. Failures and waits do not count.
+	/// a `rejected` one. Failures and waits do not count.
 	pub fn repeat_code(&self) -> Option<AgentCode> {
 		match self {
-			Self::Rejected { error } => {
-				Some(error.code()).filter(|code| *code != untyped::UNTYPED_CODE)
-			}
+			Self::Rejected { error } => Some(error.code()),
 			Self::Done { .. }
 			| Self::Waiting { .. }
 			| Self::Failed { .. }

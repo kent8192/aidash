@@ -130,7 +130,7 @@ mod tests {
 	#[test]
 	fn a_typed_refusal_keeps_the_words_it_quotes() {
 		let receipt = json!({"status": "rejected", "error": {
-			"code": "untyped_error", "message": "general", "quotes": [{"text": "stale"}]
+			"code": "conflict", "message": "general", "quotes": [{"text": "stale"}]
 		}});
 		let decoded: PublishReceipt = serde_json::from_value(receipt).unwrap();
 		assert_eq!(decoded.immediate_failure().unwrap().message, "stale");

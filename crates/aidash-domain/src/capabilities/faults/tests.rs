@@ -1375,7 +1375,7 @@ fn only_receipts_of_this_family_are_read_here(#[case] name: &str, #[case] covere
 	assert_eq!(covers(name), covered);
 }
 
-/// A tool of this family that `covers` does not name would be read as an untyped receipt.
+/// A tool of this family that `covers` does not name would have its receipts read without its own cases.
 /// `attachment_copy` is not here: the shared builtin adapter reads its refusals. The tools of
 /// `core.scratch@1` are retired and are only ever refused.
 #[test]
@@ -1408,5 +1408,6 @@ fn every_tool_of_this_family_has_its_receipts_read_here() {
 #[case(PodFault::CopyWouldDisclose.explain().code(), &["file_read"])]
 #[case(RunnerAnswer::InvalidPath.code(), &[])]
 fn a_way_forward_is_offered_by_operation(#[case] code: AgentCode, #[case] operations: &[&str]) {
-	assert_eq!(ways(code), operations);
+	let names: Vec<_> = ways(code).iter().map(|tool| tool.name()).collect();
+	assert_eq!(names, operations);
 }

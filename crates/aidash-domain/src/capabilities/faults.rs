@@ -14,7 +14,7 @@ use crate::agent_result::{
 };
 use crate::capabilities::errors::{BACKGROUND_LIMIT_PREFIX, COMMAND_TIMED_OUT, CapabilityError};
 use crate::capabilities::operations::AUTHORITY_WITHDRAWN;
-use crate::tool::ReceiptRefusal;
+use crate::tool::{BuiltinTool, ReceiptRefusal};
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1902,13 +1902,15 @@ pub fn covers(name: &str) -> bool {
 
 /// The host operations that are a way forward from the result code `code`. A result offers
 /// the ones the Run has in `available`, so no statement names a tool the Run may not have.
-pub fn ways(code: AgentCode) -> &'static [&'static str] {
+pub fn ways(code: AgentCode) -> &'static [BuiltinTool] {
 	match code.as_str() {
-		"command_not_found" | "not_background" | "process_unavailable" => &["process_list"],
-		"command_conflict" => &["shell_poll"],
-		"retired_tool" => &["shell", "apply_patch"],
-		"scratch_disk_full" | "python_unavailable" => &["shell"],
-		"copy_would_disclose" => &["file_read"],
+		"command_not_found" | "not_background" | "process_unavailable" => {
+			&[BuiltinTool::ProcessList]
+		}
+		"command_conflict" => &[BuiltinTool::ShellPoll],
+		"retired_tool" => &[BuiltinTool::Shell, BuiltinTool::ApplyPatch],
+		"scratch_disk_full" | "python_unavailable" => &[BuiltinTool::Shell],
+		"copy_would_disclose" => &[BuiltinTool::FileRead],
 		_ => &[],
 	}
 }
