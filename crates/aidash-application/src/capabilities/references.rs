@@ -151,7 +151,7 @@ pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> R
 	};
 	let readability = classify(scope, &original, &file.prefix).await?;
 	settle(&mut record, &original, readability);
-	scope.update(outside, &mut record).await?;
+	scope.update(&mut record).await?;
 	Ok(added(lifecycle::view(&record)?, false))
 }
 /// How the original is read, decided from its parts: a book is never held
@@ -207,7 +207,7 @@ pub async fn revoke(scope: &mut dyn ReferenceScope, id: Uuid, revision: i64) -> 
 	}
 	record.state = "revoked".into();
 	record.expires_at = Some(Utc::now());
-	scope.update(outside, &mut record).await
+	scope.update(&mut record).await
 }
 /// Revoking one file refuses new Runs of every Agent version that binds it,
 /// and the error names the file's path, so a Run never starts with part of

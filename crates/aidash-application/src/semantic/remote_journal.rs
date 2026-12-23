@@ -65,7 +65,7 @@ pub async fn claim(
 	id: Uuid,
 ) -> Result<Claim> {
 	enum Outcome {
-		Ready(Box<Receipt>),
+		Ready { receipt: Box<Receipt>, fence: i64 },
 		Expired { delay: Option<i64> },
 		Attempt(Attempt),
 	}
@@ -115,7 +115,7 @@ pub async fn claim(
 	})
 	.await?;
 	match outcome {
-		Outcome::Ready(receipt) => Ok(Claim::Ready(receipt)),
+		Outcome::Ready { receipt, fence } => Ok(Claim::Ready { receipt, fence }),
 		Outcome::Expired { delay } => Err(Error::RemoteSemantic(if delay.is_some() {
 			Failure::Pending
 		} else {
@@ -165,7 +165,7 @@ pub async fn complete(
 						&& stored.attempt_id == Some(attempt.id)
 						&& stored.fence == attempt.fence
 					{
-						return scope.commit().await;
+						return Ok(());
 					}
 					return Err(Error::RemoteSemantic(Failure::Pending));
 				}
