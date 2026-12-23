@@ -68,7 +68,7 @@ pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<
 			Some(d.identity.local()) == agent.model
 				&& d.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
-		.ok_or(crate::Error::Forbidden)?
+		.ok_or_else(|| crate::Error::Internal("binding snapshot holds no model definition".into()))?
 		.definition
 		.clone();
 	let model: ModelConfig = ModelConfig::from_stored(entry.config)?;
