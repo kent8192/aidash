@@ -32,7 +32,7 @@ use aidash_domain::{
 	ControlSource, RunControlAction, RunPhase,
 	context::{Context, lifecycle::JournalState},
 	run_state::RecoveryState,
-	topology::{QueueItemStatus, journal::ErasedItem},
+	topology::{journal::ErasedItem, work_queue::QueueItemStatus},
 };
 use chrono::{Duration, Utc};
 use reinhardt::query::{

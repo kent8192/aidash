@@ -1297,6 +1297,6 @@ async fn an_erased_item_leaves_no_text_in_its_stream(#[future(awt)] database: Da
 	assert!(!json!(events).to_string().contains(RESULT));
 	let items = &state.queues["items"].state.items;
 	assert_eq!(json!(items["p1"].status), "failed");
-	assert_eq!(items["s1"].instruction, "Summarize: [erased]");
+	assert_eq!(items["s1"].spec.instruction, "Summarize: [erased]");
 	tx.commit().await.unwrap();
 }
