@@ -30,6 +30,7 @@ use aidash_application::{
 	task_group::{DrainSupervisor, TaskGroupError, current_drain_supervisor},
 	tenancy::TenancyScope,
 };
+use aidash_domain::drive::refusal::DriveReason;
 use aidash_domain::{
 	Run, RunMetadata,
 	capabilities::files::FileSelector,
@@ -210,7 +211,7 @@ pub(super) async fn publish(
 	let mut attempt = access.finish(first).await;
 	let admitted = loop {
 		if let ControlFlow::Break(admitted) = rounds.settle(outside, store, attempt).await {
-			break admitted?;
+			break admitted;
 		}
 		attempt = crate::apps::identity::services::execution::with_run_access(
 			outside,
@@ -223,6 +224,18 @@ pub(super) async fn publish(
 		)
 		.await
 		.and_then(|admitted| admitted.ok_or(Error::Forbidden));
+	};
+	let admitted = match admitted {
+		Ok(admitted) => admitted,
+		Err(error) => {
+			// An earlier attempt of this call may have created the job before the refusal.
+			if super::tools::refusal_of(&error).is_some()
+				&& recorded(outside, store, &tenant, operation).await?
+			{
+				return Ok(super::tools::unread(operation, &error));
+			}
+			return Err(error);
+		}
 	};
 	let AdmittedPublish {
 		node,
@@ -295,7 +308,7 @@ pub(super) async fn publish(
 					return Err(Error::Forbidden);
 				}
 				let size = i64::try_from(file.size)
-					.map_err(|_| Error::Invalid("Drive file size is out of range".into()))?;
+					.map_err(|_| Error::Invalid(DriveReason::FileSizeRange.reason().into()))?;
 				let media_type = mime_guess::from_path(&path)
 					.first_or_octet_stream()
 					.to_string();
@@ -335,16 +348,14 @@ pub(super) async fn publish(
 					|| !path.to_ascii_lowercase().ends_with(".csv")
 					|| key.is_empty()
 				{
-					return Err(Error::Invalid(
-						"csv_keys must name selected CSV files and nonempty columns".into(),
-					));
+					return Err(Error::Invalid(DriveReason::CsvKeys.reason().into()));
 				}
 			}
 			let fence = context
 				.runtime
 				.execution_fence()
 				.filter(|fence| fence.task_id == run.task_id)
-				.ok_or_else(|| Error::Conflict("Drive source has no Task generation".into()))?;
+				.ok_or_else(|| Error::Conflict(DriveReason::NoTaskGeneration.reason().into()))?;
 			let plan = Plan {
 				exchange: None,
 				destination: destination.to_owned(),
@@ -399,32 +410,67 @@ pub(super) async fn publish(
 		Enqueued::Created { estimated_seconds } => estimated_seconds,
 	};
 	if estimated_seconds <= 60 {
-		if let Some(result) = process(outside, store, &tenant, operation).await? {
-			return Ok(result);
-		}
-		// A competing publisher may have committed while the inline call
-		// was staging. Disclose only its saved result under current access.
-		let mut value = crate::apps::identity::services::execution::with_run_access(
-			outside,
-			store,
-			&metadata,
-			false,
-			async |access| {
-				let job = load(access.tx.as_mut(), &tenant, operation)
-					.await?
-					.ok_or_else(|| Error::NotFound("Drive publication job not found".into()))?;
-				authorize(access, run, &job).await?;
-				status_value(access, &job).await
-			},
-		)
-		.await?
-		.ok_or(Error::Forbidden)?;
-		if value["status"] == "pending" {
-			value["estimated_seconds"] = json!(estimated_seconds);
-		}
-		return Ok(value);
+		// The job exists now, so a refusal from here on leaves its outcome unread.
+		return match inline_result(outside, store, run, &tenant, operation, estimated_seconds).await
+		{
+			Err(error) if super::tools::refusal_of(&error).is_some() => {
+				Ok(super::tools::unread(operation, &error))
+			}
+			result => result,
+		};
 	}
 	Ok(json!({"status":"pending","job_id":operation,"estimated_seconds":estimated_seconds}))
+}
+
+/// Publish a small job within the call that created it.
+async fn inline_result(
+	outside: &mut OutsideTx,
+	store: &Store,
+	run: &Run,
+	tenant: &str,
+	operation: Uuid,
+	estimated_seconds: u64,
+) -> Result<Value> {
+	if let Some(result) = process(outside, store, tenant, operation).await? {
+		return Ok(result);
+	}
+	// A competing publisher may have committed while the inline call
+	// was staging. Disclose only its saved result under current access.
+	let mut value = crate::apps::identity::services::execution::with_run_access(
+		outside,
+		store,
+		&run.metadata(),
+		false,
+		async |access| {
+			let job = load(access.tx.as_mut(), tenant, operation)
+				.await?
+				.ok_or_else(|| Error::NotFound("Drive publication job not found".into()))?;
+			authorize(access, run, &job).await?;
+			status_value(access, &job).await
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if value["status"] == "pending" {
+		value["estimated_seconds"] = json!(estimated_seconds);
+	}
+	Ok(value)
+}
+
+/// Whether a publication job of this operation is stored.
+async fn recorded(
+	outside: &mut OutsideTx,
+	store: &Store,
+	tenant: &str,
+	operation: Uuid,
+) -> Result<bool> {
+	let scope = TenancyScope::tenant(tenant)?;
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			Ok(load(tx.as_mut(), tenant, operation).await?.is_some())
+		})
+		.await
 }
 
 async fn estimate_transfer(
@@ -889,7 +935,7 @@ async fn pod(
 ) -> Result<PodContext> {
 	pods::tool_context(store, access, run, placed)
 		.await?
-		.ok_or_else(|| Error::Conflict("Drive publishing requires an Execution Pod".into()))
+		.ok_or_else(|| Error::Conflict(DriveReason::NoExecutionPod.reason().into()))
 }
 
 async fn manifest(
@@ -898,9 +944,7 @@ async fn manifest(
 	selector: &FileSelector,
 ) -> Result<BTreeMap<String, ManifestFile>> {
 	if selector.paths.is_empty() {
-		return Err(Error::Invalid(
-			"Drive selector must name one or more paths".into(),
-		));
+		return Err(Error::Invalid(DriveReason::SelectorPaths.reason().into()));
 	}
 	let mut files = BTreeMap::new();
 	for root in &selector.paths {

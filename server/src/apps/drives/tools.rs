@@ -4,10 +4,15 @@ use crate::apps::execution::capabilities::serializers::contracts::{
 	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
 use crate::apps::execution::capabilities::services::extraction;
-use crate::capabilities::errors::CapabilityError;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::{Run, agent_result::Explain, nodes::NodeName, tool::ReceiptRefusal};
+use aidash_domain::{
+	Run,
+	agent_result::Explain,
+	drive::refusal::{DataRefusal, DriveItemError, DriveReason, DriveRefusal, PublicationFailure},
+	nodes::NodeName,
+	tool::ReceiptRefusal,
+};
 use reinhardt::query::{Alias, Expr, ExprTrait, Order};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -27,17 +32,73 @@ pub(crate) fn handles(name: &str, input: &Value) -> bool {
 		|| name == "file_search" && input["scope"] == "drive"
 }
 
-/// What a Drive call that this Node's authority refuses answers. A read changed nothing, so
-/// it names its refusal; a publication or a copy may already have had an effect.
-pub(crate) fn refused(key: &str, name: &str) -> Value {
-	let refusal = ReceiptRefusal::DriveAccess;
-	let message = refusal.explain().message().as_str().to_owned();
-	let mut receipt = json!({"operation_id":key,"status":"blocked",
-		"error":CapabilityError::message(403, &message)});
-	if !matches!(name, "drive_publish" | "drive_copy") {
-		receipt["refusal"] = json!(refusal);
-	}
+/// The Drive refusal `error` stands for, or `None` for a failure that is not the call's to
+/// answer, such as a database that does not respond.
+pub(super) fn refusal_of(error: &Error) -> Option<DriveRefusal> {
+	let raised = |reason: &str| DriveReason::read(reason).map(DriveRefusal::Reason);
+	Some(match error {
+		Error::Forbidden => DriveRefusal::Access,
+		// What is hidden from the caller reads as what is not there.
+		Error::ForbiddenBecause(reason)
+			if reason.explain().code() == aidash_domain::forbidden::not_found().code() =>
+		{
+			DriveRefusal::NotFound
+		}
+		Error::ForbiddenBecause(_) => DriveRefusal::Access,
+		Error::Invalid(reason) => raised(reason).unwrap_or_else(|| DriveRefusal::Invalid {
+			detail: reason.clone(),
+		}),
+		Error::Conflict(reason) => raised(reason).unwrap_or_else(|| DriveRefusal::Conflict {
+			detail: reason.clone(),
+		}),
+		Error::NotFound(_) => DriveRefusal::NotFound,
+		Error::ScratchAccessDenied(_) => DriveRefusal::ScratchAccess,
+		_ => return None,
+	})
+}
+
+/// The receipt of a Drive call refused with `error`, when `error` is a refusal.
+pub(crate) fn refused(key: &str, error: &Error) -> Option<Value> {
+	let mut receipt = DataRefusal::Drive(refusal_of(error)?).receipt();
+	receipt["operation_id"] = json!(key);
+	Some(receipt)
+}
+
+/// The receipt of a publication whose job exists although `error` kept this call from
+/// reading how it stands.
+pub(super) fn unread(job: Uuid, error: &Error) -> Value {
+	let mut receipt = DataRefusal::Drive(DriveRefusal::PublicationUnread {
+		job,
+		detail: error.to_string(),
+	})
+	.receipt();
+	receipt["job_id"] = json!(job);
 	receipt
+}
+
+/// Name the refusal of a publication that ended without a Drive version. The job's stored
+/// result keeps its own fields, which the HTTP API and Goal evidence read.
+fn publication(mut result: Value) -> Value {
+	let refusal = match result["status"].as_str() {
+		Some("failed") => result["job_id"]
+			.as_str()
+			.and_then(|job| Uuid::parse_str(job).ok())
+			.map(|job| DriveRefusal::PublicationFailed {
+				job,
+				failure: PublicationFailure::read(
+					result["error_code"].as_str().unwrap_or_default(),
+				),
+				detail: result["error"].as_str().unwrap_or_default().into(),
+			}),
+		Some("conflict") => Some(DriveRefusal::PublicationConflict {
+			detail: json!({"paths": result["paths"], "evidence": result["evidence"]}).to_string(),
+		}),
+		_ => None,
+	};
+	if let Some(refusal) = refusal {
+		result["refusal"] = json!(ReceiptRefusal::Data(DataRefusal::Drive(refusal)));
+	}
+	result
 }
 
 pub(crate) use super::index::Search;
@@ -81,7 +142,9 @@ pub(crate) async fn invoke(
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
-		return jobs::publish(outside, store, access, run, input, key).await;
+		return jobs::publish(outside, store, access, run, input, key)
+			.await
+			.map(publication);
 	}
 	if name == "drive_copy" {
 		return copy(outside, store, access, run, input, None).await;
@@ -96,7 +159,9 @@ pub(crate) async fn invoke(
 		"file_search" => files(store, &mut access, run, input).await,
 		"drive_publish_status" => {
 			let input: Status = serde_json::from_value(input)?;
-			jobs::status(&mut access, run, input.job_id).await
+			jobs::status(&mut access, run, input.job_id)
+				.await
+				.map(publication)
 		}
 		_ => Err(Error::Invalid("unknown Drive operation".into())),
 	};
@@ -117,7 +182,7 @@ impl Read {
 	pub(crate) fn ready(self) -> Result<Value> {
 		match self {
 			Self::Ready(value) => Ok(value),
-			Self::Draw { .. } => Err(Error::Conflict("FILE_CHANGED".into())),
+			Self::Draw { .. } => Err(Error::Conflict(DriveReason::FileChanged.reason().into())),
 		}
 	}
 }
@@ -136,9 +201,7 @@ pub(crate) async fn read(
 			&& input.attachment_id.is_none()
 			&& input.scope.is_none()
 	}) else {
-		return Err(Error::Invalid(
-			"provide only the Drive file selector".into(),
-		));
+		return Err(Error::Invalid(DriveReason::Selector.reason().into()));
 	};
 	let prefix = input.snapshot_prefix.unwrap_or(false);
 	let pin = prefix || input.pin_snapshot.unwrap_or(false);
@@ -171,7 +234,7 @@ pub(crate) async fn read(
 	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
 		super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
 		if drawn.is_some() {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+			return Err(Error::Conflict(DriveReason::FileChanged.reason().into()));
 		}
 		return Ok(Read::Ready(
 			json!({"status":"absent","path":path,"version":version}),
@@ -181,7 +244,7 @@ pub(crate) async fn read(
 	// source grant. Keep the original entry as well as the page digest.
 	let drawn = match drawn {
 		Some((expected, _)) if expected != entry.id => {
-			return Err(Error::Conflict("FILE_CHANGED".into()));
+			return Err(Error::Conflict(DriveReason::FileChanged.reason().into()));
 		}
 		Some((_, page)) => Some(page),
 		None => None,
@@ -201,20 +264,22 @@ pub(crate) async fn read(
 		.as_ref()
 		.is_some_and(|expected| expected != &entry.file.digest)
 	{
-		return Err(Error::Conflict("Drive file digest changed".into()));
+		return Err(Error::Conflict(DriveReason::DigestChanged.reason().into()));
 	}
 	db::record_reads(access, run, [entry.id]).await?;
 	if (input.page.is_some() || input.visual.is_some())
 		&& input.representation != Some(Representation::PageImage)
 	{
 		return Err(Error::Invalid(
-			"page applies only to representation=page_image".into(),
+			DriveReason::PageWithoutImage.reason().into(),
 		));
 	}
 	match input.representation.unwrap_or(Representation::Text) {
 		Representation::PageImage => {
 			if input.offset.is_some() || input.max_bytes.is_some() {
-				return Err(Error::Invalid("a page image has no byte range".into()));
+				return Err(Error::Invalid(
+					DriveReason::PageImageByteRange.reason().into(),
+				));
 			}
 			let model = run
 				.context
@@ -235,7 +300,7 @@ pub(crate) async fn read(
 			let size = entry.file.size as u64;
 			let limit = input.max_bytes.unwrap_or(64 * 1024);
 			if offset > size || !(1..=1024 * 1024).contains(&limit) {
-				return Err(Error::Invalid("invalid Drive read range".into()));
+				return Err(Error::Invalid(DriveReason::ReadRange.reason().into()));
 			}
 			let (start, text) = if offset == size {
 				(offset, String::new())
@@ -266,9 +331,7 @@ pub(crate) async fn read(
 			if input.expected_digest.as_deref() != Some(entry.file.digest.as_str())
 				|| !entry.file.media_type.starts_with("image/")
 			{
-				return Err(Error::Invalid(
-					"model_input requires an image and its exact digest".into(),
-				));
+				return Err(Error::Invalid(DriveReason::ModelInputImage.reason().into()));
 			}
 			Ok(Read::Ready(
 				json!({"status": "completed", "metadata": entry.file, "selection": {
@@ -319,7 +382,7 @@ fn drive_text_range(
 	eof: bool,
 ) -> Result<(usize, &str)> {
 	fn invalid() -> Error {
-		Error::Invalid("Drive file is not readable as UTF-8 at that offset".into())
+		Error::Invalid(DriveReason::NotUtf8.reason().into())
 	}
 	let mut start = requested;
 	while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
@@ -490,13 +553,13 @@ impl SearchCursor {
 	}
 	pub(super) fn decode(encoded: &str, query: &str) -> Result<Self> {
 		use base64::Engine as _;
-		let invalid = || Error::Invalid("INVALID_CURSOR".into());
+		let invalid = || Error::Invalid(DriveReason::CursorInvalid.reason().into());
 		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
 			.decode(encoded)
 			.map_err(|_| invalid())?;
 		let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
 		if cursor.query != query {
-			return Err(Error::Conflict("STALE_CURSOR".into()));
+			return Err(Error::Conflict(DriveReason::CursorStale.reason().into()));
 		}
 		Ok(cursor)
 	}
@@ -511,9 +574,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 	let input: ToolFileSearch = serde_json::from_value(input)?;
 	let limit = input.limit.unwrap_or(50);
 	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
-		return Err(Error::Invalid(
-			"invalid Drive file search limit or query".into(),
-		));
+		return Err(Error::Invalid(DriveReason::FileSearchLimit.reason().into()));
 	}
 	let matcher = match input.mode {
 		SearchMode::Regex => Some(
@@ -619,7 +680,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 					});
 					break 'drives;
 				}
-				unavailable.push(json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","media_type":entry.file.media_type}));
+				unavailable.push(json!({"drive":location,"error":DriveItemError::NoText.explain(),"media_type":entry.file.media_type}));
 				continue;
 			}
 			let start_line = resume
@@ -637,7 +698,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 					Line::Read(_) => None,
 					// One very long line, such as minified JSON, names its file
 					// and the search goes on with the next one.
-					Line::TooLong => Some("SEARCH_LINE_LIMIT"),
+					Line::TooLong => Some(DriveItemError::LineTooLong),
 				};
 				index += 1;
 				if unreadable.is_none() && index <= start_line {
@@ -646,7 +707,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 				let unreadable = unreadable.or_else(|| {
 					std::str::from_utf8(&line)
 						.is_err()
-						.then_some("REPRESENTATION_UNAVAILABLE")
+						.then_some(DriveItemError::NoText)
 				});
 				if let Some(error) = unreadable {
 					if matches.len() + unavailable.len() >= limit {
@@ -658,7 +719,8 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 						});
 						break 'drives;
 					}
-					unavailable.push(json!({"drive":location,"error":error,"line":index}));
+					unavailable
+						.push(json!({"drive":location,"error":error.explain(),"line":index}));
 					break;
 				}
 				let Line::Read(read) = read else {
@@ -841,7 +903,7 @@ pub(super) async fn encode_image(
 
 fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 	if pattern.len() > 1024 {
-		return Err(Error::Invalid("Drive glob exceeds 1024 bytes".into()));
+		return Err(Error::Invalid(DriveReason::GlobTooLong.reason().into()));
 	}
 	let mut regex = String::from("^");
 	let mut chars = pattern.chars().peekable();

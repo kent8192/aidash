@@ -39,6 +39,8 @@ struct Script {
 	answer: Option<Value>,
 	open_fails: bool,
 	stream_fails: bool,
+	stream_unavailable: bool,
+	empty_fails: bool,
 	completion: Option<Value>,
 	ran: Vec<&'static str>,
 }
@@ -65,6 +67,9 @@ impl CopyPhases for Script {
 		_: (),
 	) -> Result<u64> {
 		self.ran.push("stream");
+		if self.stream_unavailable {
+			return Err(Error::Unavailable("store".into()));
+		}
 		if self.stream_fails {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
@@ -76,8 +81,14 @@ impl CopyPhases for Script {
 			.clone()
 			.ok_or_else(|| Error::Conflict("RUN_NOT_ACTIVE".into()))
 	}
+	fn destination(&self, _: &()) -> String {
+		"shared/drive/a.txt".into()
+	}
 	async fn empty(&mut self, _: &mut aidash_application::OutsideTx, _: &()) -> Result<()> {
 		self.ran.push("empty");
+		if self.empty_fails {
+			return Err(Error::Unavailable("pod".into()));
+		}
 		Ok(())
 	}
 }
@@ -100,7 +111,7 @@ async fn a_completed_copy_keeps_its_bytes() {
 #[tokio::test]
 async fn an_answer_at_admission_copies_nothing() {
 	let mut script = Script {
-		answer: Some(copy_would_disclose()),
+		answer: Some(would_disclose()),
 		..Default::default()
 	};
 	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -108,7 +119,7 @@ async fn an_answer_at_admission_copies_nothing() {
 	))
 	.await
 	.unwrap();
-	assert_eq!(value, copy_would_disclose());
+	assert_eq!(value, would_disclose());
 	assert_eq!(script.ran, ["admit"]);
 }
 
@@ -116,7 +127,7 @@ async fn an_answer_at_admission_copies_nothing() {
 async fn a_copy_refused_on_its_second_admission_is_emptied() {
 	// The audience widened while the bytes moved.
 	let mut script = Script {
-		completion: Some(copy_would_disclose()),
+		completion: Some(would_disclose()),
 		..Default::default()
 	};
 	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
@@ -124,26 +135,69 @@ async fn a_copy_refused_on_its_second_admission_is_emptied() {
 	))
 	.await
 	.unwrap();
-	assert_eq!(value, copy_would_disclose());
+	assert_eq!(value["status"], "refused", "{value}");
+	assert_eq!(value["error"]["code"], "copy_would_disclose", "{value}");
+	assert_eq!(value["part_committed"], true, "{value}");
 	assert_eq!(script.ran, ["admit", "open", "stream", "complete", "empty"]);
 }
 
 #[rstest]
-#[case::run_stopped(false)]
-#[case::write_failed(true)]
+#[case::run_stopped(false, "run_not_active")]
+#[case::write_failed(true, "object_integrity")]
 #[tokio::test]
-async fn a_copy_that_fails_after_its_bytes_began_is_emptied(#[case] stream_fails: bool) {
+async fn a_copy_that_fails_after_its_bytes_began_is_emptied(
+	#[case] stream_fails: bool,
+	#[case] code: &str,
+) {
 	let mut script = Script {
 		stream_fails,
 		..Default::default()
 	};
-	assert!(
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, &mut script).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(value["error"]["code"], code, "{value}");
+	assert_eq!(value["part_committed"], true, "{value}");
+	assert_eq!(
+		value["refusal"]["data"]["drive"]["copy_undone"]["emptied"], true,
+		"{value}"
+	);
+	assert_eq!(script.ran.last(), Some(&"empty"));
+}
+
+#[tokio::test]
+async fn a_copy_that_could_not_be_emptied_says_so() {
+	let mut script = Script {
+		stream_fails: true,
+		empty_fails: true,
+		..Default::default()
+	};
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| three_phases(outside, &mut script).await,
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		value["refusal"]["data"]["drive"]["copy_undone"]["emptied"], false,
+		"{value}"
+	);
+}
+
+#[tokio::test]
+async fn a_failure_that_is_no_refusal_stays_an_error_after_emptying() {
+	let mut script = Script {
+		stream_unavailable: true,
+		..Default::default()
+	};
+	assert!(matches!(
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| three_phases(outside, &mut script).await,
 		))
-		.await
-		.is_err()
-	);
+		.await,
+		Err(Error::Unavailable(_))
+	));
 	assert_eq!(script.ran.last(), Some(&"empty"));
 }
 

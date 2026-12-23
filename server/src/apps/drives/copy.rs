@@ -12,9 +12,13 @@ use crate::apps::execution::repositories::operations::pods::OutsideDone;
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
-	scratch::copy_would_disclose, tenancy::TenancyScope,
+	tenancy::TenancyScope,
 };
-use aidash_domain::Run;
+use aidash_domain::{
+	Run,
+	drive::refusal::{DataRefusal, DriveReason, DriveRefusal},
+	tool::ReceiptRefusal,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +41,20 @@ pub(crate) fn destination(path: &str) -> Result<String> {
 	let path = format!("{DESTINATION}/{}", aidash_domain::drive::path(path)?);
 	aidash_domain::registry::rules::validate_path(&path)?;
 	Ok(path)
+}
+
+/// The answer when someone who reads the Scratch Space could not read the file.
+fn would_disclose() -> Value {
+	DataRefusal::Drive(DriveRefusal::CopyWouldDisclose).receipt()
+}
+
+/// Why the second admission of a copy did not complete it.
+fn cause_of(answer: &Value) -> DriveRefusal {
+	match ReceiptRefusal::deserialize(&answer["refusal"]) {
+		Ok(ReceiptRefusal::Data(DataRefusal::Drive(refusal))) => refusal,
+		// The only other answer is that the file is no longer there.
+		_ => DriveRefusal::Reason(DriveReason::CopiedFileChanged),
+	}
 }
 
 /// A copy the caller may make now.
@@ -97,6 +115,8 @@ trait CopyPhases: Send {
 	/// Phase 3, in a second short transaction: admit the copy again and record
 	/// its result.
 	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
+	/// Where the copy lands.
+	fn destination(&self, admitted: &Self::Admitted) -> String;
 	/// Leave the destination empty.
 	async fn empty(
 		&mut self,
@@ -137,10 +157,27 @@ async fn three_phases<P: CopyPhases>(
 			Ok(value)
 		}
 		other if began => {
-			if let Err(error) = phases.empty(outside, &admitted).await {
-				tracing::warn!(%error, "a refused Drive copy could not be emptied");
-			}
-			other
+			let emptied = match phases.empty(outside, &admitted).await {
+				Ok(()) => true,
+				Err(error) => {
+					tracing::warn!(%error, "a refused Drive copy could not be emptied");
+					false
+				}
+			};
+			// The destination lost what it held, so the call is not one that did nothing.
+			let cause = match other {
+				Ok(answer) => cause_of(&answer),
+				Err(error) => match super::tools::refusal_of(&error) {
+					Some(refusal) => refusal,
+					None => return Err(error),
+				},
+			};
+			Ok(DataRefusal::Drive(DriveRefusal::CopyUndone {
+				path: phases.destination(&admitted),
+				emptied,
+				cause: Box::new(cause),
+			})
+			.receipt())
 		}
 		other => other,
 	}
@@ -222,6 +259,9 @@ impl CopyPhases for Phases<'_> {
 		)
 		.await
 	}
+	fn destination(&self, admitted: &Box<Admitted>) -> String {
+		admitted.path.clone()
+	}
 	async fn empty(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
@@ -293,7 +333,7 @@ async fn admit(
 
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
-		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		return Err(Error::Conflict(DriveReason::RunNotActive.reason().into()));
 	}
 	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 	let node = store.deployment.parse_tool_node(&input.drive.node)?;
@@ -317,7 +357,7 @@ async fn admit(
 	// owner and the next checks what it placed.
 	let pod = pods::context_under_lease(store, access, &metadata, placed, pods::space_refused)
 		.await?
-		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+		.ok_or_else(|| Error::Conflict(DriveReason::RuntimeUnavailable.reason().into()))?;
 	let space_id = Uuid::parse_str(pod.scratch_space_id()).map_err(|_| Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let space = scratch::read(&mut **access.tx, &tenant, space_id)
@@ -325,7 +365,7 @@ async fn admit(
 		.ok_or(Error::Forbidden)?;
 	// Everyone who can read the Scratch Space must be able to read the file.
 	let Some(readers) = scratch::copy_audience(access, &space).await? else {
-		return Ok(Admission::Answer(copy_would_disclose()));
+		return Ok(Admission::Answer(would_disclose()));
 	};
 	for subject in readers {
 		if !access
@@ -346,7 +386,7 @@ async fn admit(
 		match visible {
 			Ok(true) => {}
 			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
-				return Ok(Admission::Answer(copy_would_disclose()));
+				return Ok(Admission::Answer(would_disclose()));
 			}
 			Err(error) => return Err(error),
 		}
@@ -408,7 +448,7 @@ async fn complete(
 	};
 	if now.entry.id != copied.entry.id || now.digest != copied.digest {
 		return Err(Error::Conflict(
-			"FILE_CHANGED: the Drive file changed while it was copied; copy it again".into(),
+			DriveReason::CopiedFileChanged.reason().into(),
 		));
 	}
 	let value = json!({

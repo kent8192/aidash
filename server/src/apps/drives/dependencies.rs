@@ -1,6 +1,7 @@
 //! Run-scoped observations of managed Drive inputs.
 use super::repository::{self as db, Drive, Entry, Grant};
 use crate::{Error, Result, authorization::access::Access};
+use aidash_domain::drive::refusal::DriveReason;
 use aidash_domain::{Run, nodes::NodeName};
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
@@ -129,9 +130,7 @@ pub(super) async fn version(
 		.to_owned();
 	if let Some(pin) = db::rows::<Pin>(access.tx.as_mut(), &query).await?.pop() {
 		if requested.is_some_and(|v| v != pin.version) {
-			return Err(Error::Conflict(
-				"Run already pinned a different Drive version".into(),
-			));
+			return Err(Error::Conflict(DriveReason::VersionPinned.reason().into()));
 		}
 		Ok((pin.version, true))
 	} else {
