@@ -44,6 +44,7 @@ struct Operations {
 	connection: bool,
 	anonymous_preinstalled: bool,
 	person: bool,
+	refuse_delegation: bool,
 }
 impl Operations {
 	fn record(&self, name: &'static str) {
@@ -195,6 +196,9 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.record("task.delegate");
 		assert_eq!(id, self.task.id);
+		if self.refuse_delegation {
+			return Err(Error::Refused("not delegable".into()));
+		}
 		self.inputs
 			.lock()
 			.unwrap()
@@ -790,6 +794,7 @@ fn fixture() -> Fixture {
 	Fixture {
 		operations: Operations {
 			proxy: None,
+			refuse_delegation: false,
 			skill_text: "界ab".into(),
 			connection: false,
 			anonymous_preinstalled: true,
@@ -1620,6 +1625,35 @@ async fn the_child_writer_can_change_a_goal_without_delegating_again(fixture: Fi
 	assert_eq!(
 		*fixture.operations.inputs.lock().unwrap(),
 		[("child-goal".into(), json!(goal))]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refused_delegation_after_the_goal_is_set_says_the_goal_was_kept(mut fixture: Fixture) {
+	// Arrange
+	fixture.operations.refuse_delegation = true;
+	let task_id = fixture.operations.task.id;
+	let tool = builtins().remove("task_delegate").unwrap();
+	// Act
+	let output = invoke_builtin(
+		&tool,
+		&ToolContext {
+			operations: &fixture.operations,
+			run: &fixture.run,
+		},
+		json!({"task_id": task_id, "goal": "Check the receipts.",
+			"node_id": "aidash://remote", "agent": {"id": "worker", "version": "1.0.0"}}),
+		"goal-then-delegate",
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(output["status"], "refused", "{output}");
+	assert_eq!(output["part_committed"], true, "{output}");
+	assert_eq!(
+		output["refusal"]["coordination"]["goal_set_not_delegated"]["task"],
+		json!(task_id)
 	);
 }
 

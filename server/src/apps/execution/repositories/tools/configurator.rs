@@ -5,15 +5,24 @@ use crate::{
 	Error, Result, apps::identity::services::configurator::Caller, federation::Federation,
 };
 use aidash_application::tools::configurator::{normalize_nodes, route};
-use aidash_domain::{Run, tool::configurator::permits};
+use aidash_domain::{
+	Run, agent_result::Explain, coordination::Refusal, tool::configurator::permits,
+};
 use futures_util::StreamExt;
 use reinhardt::{InjectionContext, Request, http::Handler};
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+	Arc, OnceLock,
+	atomic::{AtomicBool, Ordering},
+};
 
 struct Api<'a> {
 	runtime: &'a Federation,
 	caller: Caller,
+	/// Set once a request that changes something has succeeded.
+	applied: AtomicBool,
+	/// Set while a request that changes something has no answer other than a server error.
+	unanswered: AtomicBool,
 }
 
 impl Api<'_> {
@@ -28,7 +37,7 @@ impl Api<'_> {
 		// Configurator must not redirect one, so the person changes them (ADR 0151).
 		if secrets && method != "GET" && body.get("hosts").is_some() {
 			return Err(Error::Invalid(
-				"The Tenant Configurator cannot change a Tenant Secret's hosts. Ask the person with setting_request using a secret form that names the Secret and its hosts.".into(),
+				"The Tenant Configurator cannot change a Tenant Secret's hosts. A person changes them, and setting_request can ask one with a secret form that names the Secret and its hosts.".into(),
 			));
 		}
 		if !permits(self.caller.tenant(), method, path)
@@ -60,6 +69,7 @@ impl Api<'_> {
 		}
 		let method = http::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid HTTP method".into()))?;
+		let writes = method != http::Method::GET;
 		let mut request = Request::builder()
 			.method(method)
 			.uri(path)
@@ -77,10 +87,19 @@ impl Api<'_> {
 		let context = Arc::new(InjectionContext::builder(services).build());
 		request.set_di_context(context.clone());
 		let router = crate::routes().into_server().with_di_context(context);
+		if writes {
+			self.unanswered.store(true, Ordering::SeqCst);
+		}
 		self.caller
 			.during(async {
 				let mut response = router.handle(request).await?;
 				let status = response.status;
+				if writes && !status.is_server_error() {
+					self.unanswered.store(false, Ordering::SeqCst);
+					if status.is_success() {
+						self.applied.store(true, Ordering::SeqCst);
+					}
+				}
 				if status == http::StatusCode::NO_CONTENT {
 					return Ok(Value::Null);
 				}
@@ -147,7 +166,9 @@ impl Api<'_> {
 		] {
 			out[name] = match self.call("GET", &path, Value::Null).await {
 				Ok(v) => v,
-				Err(e) => json!({"error":e.to_string()}),
+				Err(e) => json!({"error":
+					Refusal::ConfigurationUnread { words: e.to_string() }.explain()
+				}),
 			};
 		}
 		Ok(out)
@@ -287,7 +308,7 @@ impl Api<'_> {
 			.await
 			.map_err(|error| match error {
 				Error::Invalid(reason) => Error::Invalid(format!(
-					"Draft {id} at revision {} was saved. Correct this draft and retry registration: {reason}",
+					"Draft {id} at revision {} was saved. Registration was refused: {reason}",
 					saved["revision"]
 				)),
 				other => other,
@@ -297,7 +318,7 @@ impl Api<'_> {
 			.await
 			.map_err(|error| match error {
 				Error::Invalid(reason) => Error::Invalid(format!(
-					"Draft {id} was registered as {}@{}. Retry approval of the registered version: {reason}",
+					"Draft {id} was registered as {}@{}. Approval of the registered version was refused: {reason}",
 					registered["entry"]["id"], registered["entry"]["version"]
 				)),
 				other => other,
@@ -498,9 +519,11 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 	let api = Api {
 		runtime: f,
 		caller: Caller::from_run(f, run).await?,
+		applied: AtomicBool::new(false),
+		unanswered: AtomicBool::new(false),
 	};
 	normalize_nodes(&f.store.deployment, name, &mut input)?;
-	match name {
+	let result = match name {
 		"aidash_api" => {
 			api.call(
 				input["method"].as_str().unwrap_or(""),
@@ -515,6 +538,26 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		"data_protection_set" => api.set_data_protection(input).await,
 		"catalog_review_approve" => api.review_approve(serde_json::from_value(input)?).await,
 		_ => api.typed(name, input).await,
+	};
+	match result {
+		// An error here would read as "nothing ran", which is untrue after a change.
+		Err(
+			error @ (Error::Invalid(_)
+			| Error::Json(_)
+			| Error::NotFound(_)
+			| Error::Conflict(_)
+			| Error::Internal(_)),
+		) => {
+			let words = error.to_string();
+			if api.unanswered.load(Ordering::SeqCst) {
+				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
+			} else if api.applied.load(Ordering::SeqCst) {
+				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
+			} else {
+				Err(error)
+			}
+		}
+		result => result,
 	}
 }
 

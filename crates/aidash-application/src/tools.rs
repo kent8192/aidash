@@ -6,7 +6,7 @@ use crate::{
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
 use aidash_domain::{
-	NewTask, Run,
+	NewTask, Run, coordination,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
 	tool::ToolConfig,
@@ -932,38 +932,51 @@ impl Builtin {
 				}
 				let created = ctx.operations.create_task(key, &task).await?;
 				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
-					let agent = serde_json::from_value(assignee["agent"].clone())?;
-					let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
-					crate::registry::bindings::execution::validate_bound_input(
-						binding, &arguments,
-					)?;
-					binding.narrow.apply(&mut arguments)?;
-					let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-						serde_json::from_value(binding.definition.config.clone())?;
-					let mut contract = descriptor.declared_contract(binding.identity.clone())?;
-					contract.behavior.concurrency = contract
-						.behavior
-						.concurrency
-						.narrowed(binding.narrow.concurrency);
-					let call = aidash_domain::provider::ToolCall {
-						id: format!("{key}:delegate"),
-						name: binding.alias.clone().ok_or(Error::Forbidden)?,
-						arguments,
-					};
-					ctx.operations
-						.authorize_delegation(&call, &contract)
-						.await?;
-					let delegation = ctx
-						.operations
-						.delegate_with_key(
-							&format!("{key}:delegate"),
-							created.id,
-							required(&assignee, "node_id")?,
-							&agent,
-							task.task_model.as_ref(),
-						)
-						.await?;
-					return Ok(json!({"task":created, "delegation":delegation}));
+					let delegated = async {
+						let agent: EntityRef =
+							serde_json::from_value(assignee["agent"].clone())?;
+						let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
+						crate::registry::bindings::execution::validate_bound_input(
+							binding, &arguments,
+						)?;
+						binding.narrow.apply(&mut arguments)?;
+						let descriptor: aidash_domain::tool::providers::ToolDescriptor =
+							serde_json::from_value(binding.definition.config.clone())?;
+						let mut contract =
+							descriptor.declared_contract(binding.identity.clone())?;
+						contract.behavior.concurrency = contract
+							.behavior
+							.concurrency
+							.narrowed(binding.narrow.concurrency);
+						let call = aidash_domain::provider::ToolCall {
+							id: format!("{key}:delegate"),
+							name: binding.alias.clone().ok_or(Error::Forbidden)?,
+							arguments,
+						};
+						ctx.operations
+							.authorize_delegation(&call, &contract)
+							.await?;
+						let delegation = ctx
+							.operations
+							.delegate_with_key(
+								&format!("{key}:delegate"),
+								created.id,
+								required(&assignee, "node_id")?,
+								&agent,
+								task.task_model.as_ref(),
+							)
+							.await?;
+						Ok::<Value, Error>(delegation)
+					}
+					.await;
+					return after_kept_step(
+						delegated
+							.map(|delegation| json!({"task":created, "delegation":delegation})),
+						|words| coordination::Refusal::TaskCreatedNotDelegated {
+							task: created.id,
+							words,
+						},
+					);
 				}
 				Ok(json!(created))
 			}
@@ -1008,27 +1021,25 @@ impl Builtin {
 				let node = required(&input, "node_id")?;
 				let agent: EntityRef = serde_json::from_value(input["agent"].clone())
 					.map_err(|e| Error::Invalid(e.to_string()))?;
+				let selection =
+					if input.get("model").is_some() || input.get("reasoning_effort").is_some() {
+						child_task_model(ctx.run, &input)?
+					} else {
+						None
+					};
 				if let Some(goal) = goal {
 					ctx.operations.set_child_goal(key, id, goal).await?;
 				}
-				Ok(json!(
-					ctx.operations
-						.delegate_with_key(
-							key,
-							id,
-							node,
-							&agent,
-							if input.get("model").is_some()
-								|| input.get("reasoning_effort").is_some()
-							{
-								child_task_model(ctx.run, &input)?
-							} else {
-								None
-							}
-							.as_ref()
-						)
-						.await?
-				))
+				let delegated = ctx
+					.operations
+					.delegate_with_key(key, id, node, &agent, selection.as_ref())
+					.await;
+				match goal {
+					Some(_) => after_kept_step(delegated, |words| {
+						coordination::Refusal::GoalSetNotDelegated { task: id, words }
+					}),
+					None => delegated,
+				}
 			}
 			"deliverable_note" => {
 				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
@@ -1330,6 +1341,24 @@ impl Builtin {
 			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
 			_ => Err(Error::Invalid("unknown tool".into())),
 		}
+	}
+}
+/// `result` of the last step of a call whose earlier step is already kept. An `Invalid`,
+/// `Refused`, `NotFound` or `Json` would tell the Agent that nothing ran, so it becomes a receipt
+/// that says what was kept.
+fn after_kept_step(
+	result: Result<Value>,
+	refusal: impl FnOnce(String) -> coordination::Refusal,
+) -> Result<Value> {
+	match result {
+		Err(
+			error @ (Error::Invalid(_)
+			| Error::Refused(_)
+			| Error::NotFound(_)
+			| Error::Json(_)
+			| Error::Domain(aidash_domain::Error::Invalid(_))),
+		) => Ok(refusal(error.to_string()).after_kept_part()),
+		other => other,
 	}
 }
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
