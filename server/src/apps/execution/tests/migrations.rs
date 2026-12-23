@@ -767,6 +767,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0189_oauth_client_changes"),
 	("identity", "0190_retired_secret_resources"),
 	("identity", "0191_identity_restorations"),
+	("identity", "0200_time_zones"),
 	("identity", "0192_site_signin_claims"),
 	("identity", "0193_site_signin_claims_state"),
 	("identity", "0194_oauth_refresh_claims"),

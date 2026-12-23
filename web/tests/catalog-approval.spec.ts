@@ -1602,6 +1602,41 @@ test("a person can turn Catalog Approval Request mail off", async ({
   await expect(setting).not.toBeChecked();
 });
 
+test.describe("time zones in the account menu", () => {
+  test.use({ timezoneId: "Asia/Tokyo" });
+
+  test("the browser's zone is recorded once, then the person changes it (#1867)", async ({
+    page,
+  }) => {
+    await dashboard(page, tenantSubject, () => []);
+    const changes: unknown[] = [];
+    let own: string | null = null;
+    await page.route("**/api/tenants/acme/time-zone/mine", async (route) => {
+      if (route.request().method() === "POST") {
+        const change = route.request().postDataJSON();
+        changes.push(change);
+        if (!(change.if_unset && own !== null)) own = change.time_zone;
+      }
+      await route.fulfill({
+        json: { own, tenant_default: "UTC", effective: own ?? "UTC" },
+      });
+    });
+    await page.goto("/collaboration");
+    await expect
+      .poll(() => changes)
+      .toEqual([{ time_zone: "Asia/Tokyo", if_unset: true }]);
+    await page
+      .getByRole("button", { name: "Account settings", exact: true })
+      .click();
+    const zone = page.getByTestId("time-zone-selector");
+    await expect(zone).toHaveValue("Asia/Tokyo");
+    await zone.selectOption("Europe/Paris");
+    await expect.poll(() => own).toBe("Europe/Paris");
+    await expect(zone).toHaveValue("Europe/Paris");
+    expect(changes).toHaveLength(2);
+  });
+});
+
 test("an approval-request mail link opens the named Node's review", async ({
   page,
 }) => {

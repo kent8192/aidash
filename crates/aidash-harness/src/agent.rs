@@ -1671,6 +1671,7 @@ impl<'a> Executor<'a> {
 					// The selected projection can already include folds that have
 					// not been adopted by the Run. A retry by itself changes none.
 					probe.compactions = plan.pruned.prefix_rewrites();
+					probe.authorization_rewrites = plan.pruned.authorization_rewrites;
 					probe.generation = u64::from(plan.pruned.exposure.head_generation);
 					probe.fallback = plan.pruned.exposure.fallback;
 					// The continuation repeats the main request's Run attachments.
@@ -2640,19 +2641,62 @@ impl<'a> Executor<'a> {
 				}
 				let mut context = run.context.clone();
 				if !isolated {
+					let mut recall_updated = false;
+					let mut recall_rewrote = false;
 					for entry in &mut context.history {
 						if let context::ContextEvent::MemoryRecall {
 							sources,
-							documents, content, ..
-						} = &mut entry.event {
-							*content = Some(if !documents.is_empty() {
+							documents,
+							content,
+							..
+						} = &mut entry.event
+						{
+							let hydrated = if !documents.is_empty() {
 								self.environment.hydrate_start_l0(run, documents).await?
 							} else if sources.is_empty() {
 								json!({"status":"empty"})
 							} else {
 								self.environment.hydrate_start_memory(run, sources).await?
-							});
+							};
+							let hydrated =
+								aidash_application::memory::canonical_start_recall(hydrated);
+							let digest = aidash_domain::registry::rules::digest(&hydrated);
+							let previous_digest = context
+								.memory_recall_digests
+								.get(&entry.seq)
+								.cloned()
+								.or_else(|| {
+									content.as_ref().map(|prev| {
+										aidash_domain::registry::rules::digest(
+											&aidash_application::memory::canonical_start_recall(
+												prev.clone(),
+											),
+										)
+									})
+								});
+							// A sent recall without a digest is from before digests
+							// were kept: its old bytes are unknown.
+							let rewrote = match previous_digest {
+								Some(previous) => previous != digest,
+								None => entry.seq <= context.journal.inferred_through,
+							};
+							recall_rewrote |= rewrote;
+							if context.memory_recall_digests.get(&entry.seq) != Some(&digest) {
+								context.memory_recall_digests.insert(entry.seq, digest);
+								recall_updated = true;
+							}
+							*content = Some(hydrated);
 						}
+					}
+					if recall_rewrote {
+						context.record_authorization_rewrite();
+					}
+					if recall_updated || recall_rewrote {
+						run.context
+							.memory_recall_digests
+							.clone_from(&context.memory_recall_digests);
+						run.context.authorization_rewrites = context.authorization_rewrites;
+						store.checkpoint_memory_recall(run, token).await?;
 					}
 				}
 				capture_declared_coverage(&mut context, &tools, false);
@@ -3481,6 +3525,7 @@ impl<'a> Executor<'a> {
 							.filter(|(slot,_)| slot.ends_with("skills"))
 							.map(|(_,text)| text.clone()).collect();
 						probe.compactions = context.prefix_rewrites();
+						probe.authorization_rewrites = context.authorization_rewrites;
 						probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);

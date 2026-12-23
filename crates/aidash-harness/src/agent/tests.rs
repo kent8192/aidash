@@ -123,6 +123,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	main_probes: Mutex<Vec<(u64, u64, bool)>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
@@ -2021,6 +2022,13 @@ impl ModelProvider for Backend {
 			});
 		}
 		request.validate().unwrap();
+		if let Some(probe) = progress.cache_probe() {
+			self.0.main_probes.lock().unwrap().push((
+				probe.compactions,
+				probe.authorization_rewrites,
+				probe.strict,
+			));
+		}
 		self.record("provider.infer");
 		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
 			self.record("provider.compatibility_rebuild");
@@ -2152,6 +2160,7 @@ fn fixture() -> Fixture {
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		main_probes: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
@@ -9878,6 +9887,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 			PluginToolsPinned,
 			McpCheckpoint,
 			MemoryNotice,
+			MemoryRecallPinned,
 			Waiting,
 			WaitingForHandoff,
 			WaitingForTeam,

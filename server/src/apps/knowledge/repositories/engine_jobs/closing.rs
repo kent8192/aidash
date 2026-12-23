@@ -16,7 +16,10 @@ use std::{
 };
 
 use crate::apps::knowledge::services::memory_models::Models;
-use aidash_application::memory::dreaming::{PARALLELISM, Slice, slices};
+use aidash_application::memory::{
+	dreaming::{PARALLELISM, Slice, slices},
+	log_admission,
+};
 use aidash_domain::memory::dreaming::Episode;
 const PAGE: u64 = 128;
 
@@ -453,7 +456,13 @@ pub(super) async fn learn(
 			for (offset, model, result) in results {
 				let episode = &mut episodes[offset];
 				let before = episode.facts.len();
-				episode.merge(result.facts, !result.dropped.is_empty());
+				log_admission(
+					format_args!("ClosingExtraction"),
+					result.dropped(),
+					&result.canonicalization,
+				);
+				let incomplete = !result.dropped().is_empty();
+				episode.merge(result.facts, incomplete);
 				episode.merge_meta(result.topic_slug, result.title, result.summary);
 				if models.shadow_units() {
 					let index = (batch * PARALLELISM + offset) * Answer::MAX_CALLS + call;

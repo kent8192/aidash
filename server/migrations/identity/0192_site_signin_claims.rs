@@ -7,7 +7,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0192_site_signin_claims", "identity")
-		.add_dependency("identity", "0191_identity_restorations")
+		.add_dependency("identity", "0200_time_zones")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
