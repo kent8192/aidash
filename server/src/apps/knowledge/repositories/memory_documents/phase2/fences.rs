@@ -459,6 +459,7 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 	}
 	// Amendments outlive body history. Wipe even superseded directions, keeping
 	// only the stable identifiers needed by the successor constraint.
+	let mut erased_amendments = vec![];
 	if erase {
 		for mut a in Amendment::objects()
 			.filter(Amendment::field_tenant().eq(tenant))
@@ -475,11 +476,17 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 					.save_with_executor(&mut **tx, &a)
 					.await
 					.map_err(FrameworkError::from)?;
+				erased_amendments.push(a.id);
 			}
 		}
 	}
+	// A fact comes back when the verdict against it loses its winner or support.
+	let verdicts =
+		reconciliation_store::verdicts_on(tx, tenant, id, &action, fence.subject.as_deref())
+			.await?;
 	let mut indexes = BTreeMap::new();
-	let mut docs = documents(tx, tenant, affected.keys().copied().collect()).await?;
+	let ids: BTreeSet<Uuid> = affected.keys().chain(&verdicts.revived).copied().collect();
+	let mut docs = documents(tx, tenant, ids.into_iter().collect()).await?;
 	// The order in which several document rows are locked.
 	docs.sort_unstable_by_key(|doc| doc.id);
 	for mut doc in docs {
@@ -487,7 +494,10 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		if fence.subject.is_some() && subject(&owner) != fence.subject.as_deref() {
 			continue;
 		}
-		let revisions = &affected[&doc.id];
+		let Some(revisions) = affected.get(&doc.id) else {
+			reconciliation_store::synthesize_again(tx, tenant, doc.id).await?;
+			continue;
+		};
 		if erase {
 			native::query(
 				&Query::delete()
@@ -501,6 +511,9 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 			.await?;
 		}
 		if !revisions.contains(&doc.revision) {
+			if verdicts.revived.contains(&doc.id) {
+				reconciliation_store::synthesize_again(tx, tenant, doc.id).await?;
+			}
 			continue;
 		}
 		let topic = root(&doc);
@@ -543,6 +556,16 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 			doc.metadata.0["processed"] = json!(doc.revision);
 		}
 		publish::save_locked(tx, &doc).await?;
+	}
+	if erase {
+		reconciliation_store::erase(
+			tx,
+			tenant,
+			verdicts.named,
+			affected.into_keys().collect(),
+			erased_amendments,
+		)
+		.await?;
 	}
 	super::candidates::revoke_for_source(tx, tenant, id, &action, fence.created_at).await?;
 	recovery.withdraw(id, &prior, &action).await?;

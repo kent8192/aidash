@@ -349,25 +349,21 @@ impl Model for JournalModel {
 				})
 			}
 			Action::Take => {
-				let batch = take(&w.state);
-				if let Change::Taken { tasks, .. } = &batch {
-					for id in tasks.keys() {
-						if let Some(old_task) = w.state.queues["q"].state.items[id].child_task_id {
-							let mut reused = batch.clone();
-							if let Change::Taken { tasks, .. } = &mut reused {
-								tasks.insert(id.clone(), old_task);
-							}
-							w.revived |= !matches!(
-								decide(&w.state, command(&w.state, reused)),
-								Ok(Decision::Refused {
-									reason: Refusal::DuplicateTask,
-									..
-								})
-							);
-						}
-					}
+				let next = next_dispatch(&w.state).unwrap();
+				let Change::ItemDispatched { item, .. } = &next else {
+					unreachable!()
+				};
+				if let Some(old_task) = w.state.queues["q"].state.items[item].child_task_id {
+					let reused = dispatch_with(item.parse().unwrap(), old_task, false);
+					w.revived |= !matches!(
+						decide(&w.state, command(&w.state, reused)),
+						Ok(Decision::Refused {
+							reason: Refusal::DuplicateTask,
+							..
+						})
+					);
 				}
-				batch
+				next
 			}
 			Action::BindParticipant(k) => {
 				let item_rec = &w.state.queues["q"].state.items[&k.to_string()];

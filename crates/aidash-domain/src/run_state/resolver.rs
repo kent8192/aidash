@@ -586,13 +586,24 @@ impl Run {
 				phase: self.phase(),
 			});
 		}
+		if let Some((request, _)) = self.state.settle_wait() {
+			// Card Settle Wait takes precedence even over an overlaid Pause
+			// whose owner has not yet been materialized (ADR 0222 / ADR 0231).
+			if self.control != RunControl::Paused && pause_owner.is_some() {
+				return Err(Error::Invalid(
+					"only a paused Run may carry a PauseOwner".into(),
+				));
+			}
+			return Ok(RunActivity::Suspended(WaitResolver::CardSettle {
+				request_id: Some(request),
+			}));
+		}
 		let control = RunControlState::from_parts(self.control, pause_owner)?;
-		let settle_request = self.state.settle_wait().map(|(request, _)| Some(request));
 		Ok(RunActivity::derive(
 			&self.state,
 			&self.recovery,
 			control,
-			settle_request,
+			None,
 		))
 	}
 }

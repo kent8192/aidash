@@ -443,7 +443,7 @@ fn draining_member_tools(
 			if matches!(exec.phase, ItemPhase::Failed | ItemPhase::Cancelled) {
 				continue;
 			}
-			let Some(doc) = exec.document.as_ref() else {
+			let Some(doc) = exec.pinned_document() else {
 				continue;
 			};
 			if !doc.participants.iter().any(|p| p.id() == id) {
@@ -515,7 +515,7 @@ fn resolve_conducted_authority(
 		);
 		let mut tools = aidash_domain::topology::team::tools(doc, &id);
 		if let Some((queue,item,_))=crate::authorization::execution::conductor::work_queues::participant_location(&saved.runtime,task_id)
-            && saved.runtime.queues[&queue].executions[&item].evidence_requirements.iter().any(|r|
+            && saved.runtime.queues[&queue].executions[&item].evidence_requirements().iter().any(|r|
                 matches!(r,aidash_domain::topology::EvidenceRequirement::IndependentReading{participants,..} if participants.contains(&id)))
             && !tools.contains(&"work_return") {
             tools.push("work_return");
@@ -536,7 +536,7 @@ mod tests {
 		Saved,
 		work_queues::{
 			ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
-			WorkQueueRuntime,
+			WorkQueueRuntime, fixtures,
 		},
 	};
 	use aidash_domain::{
@@ -664,8 +664,8 @@ mod tests {
 
 		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
-		exec.document = Some(v1);
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&v1));
 		exec.phase = ItemPhase::Completed;
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
@@ -723,8 +723,8 @@ mod tests {
 
 		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
-		exec.document = Some(v1);
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&v1));
 		exec.phase = ItemPhase::Running;
 		q_rt.executions.insert("p1".into(), exec);
 		saved.runtime.queues.insert("pages".into(), q_rt);
@@ -757,8 +757,8 @@ mod tests {
 
 		let slot: QueuedSlot = queued_slots(&v2).into_iter().next().unwrap();
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
-		exec.document = Some(v1);
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&v1));
 		exec.phase = ItemPhase::Running;
 		exec.participants = BTreeMap::from([(
 			"reader".into(),
@@ -863,8 +863,8 @@ mod tests {
 			.find(|slot| slot.queue == "q2")
 			.unwrap();
 		let mut q2_rt = WorkQueueRuntime::new("q2", Some(2), slot2);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["q2_reviewer".into()]));
-		exec.document = Some(doc);
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["q2_reviewer".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.phase = ItemPhase::Running;
 		exec.participants = BTreeMap::from([(
 			"q2_reviewer".into(),

@@ -48,31 +48,20 @@ use uuid::Uuid;
 pub(crate) mod candidates;
 pub(crate) mod fences;
 mod publish;
+pub(crate) mod reconciliation_store;
 use fences::Admission;
 pub(crate) use fences::{admit, delete_inputs, delivered};
 pub(crate) use publish::record;
 
 fn scope(d: &Document) -> Result<MemoryScope> {
-	let required = |s: &Option<String>| s.clone().ok_or(Error::Forbidden);
-	Ok(match d.scope_kind.as_str() {
-		"node" => MemoryScope::Node(NodeName::parse(&required(&d.node)?)?),
-		"personal" => MemoryScope::Personal(match d.owner_kind.as_deref() {
-			Some("subject") => PersonalOwner::Subject(required(&d.owner_id)?),
-			Some("remote_participant") => PersonalOwner::RemoteParticipant {
-				home_node: required(&d.home_node)?,
-				participant: required(&d.owner_id)?,
-			},
-			Some("duty") => PersonalOwner::Duty {
-				duty_id: required(&d.owner_id)?
-					.parse()
-					.map_err(|_| Error::Forbidden)?,
-				thread_generation: d.thread_generation.ok_or(Error::Forbidden)?,
-			},
-			_ => return Err(Error::Forbidden),
-		}),
-		"tenant" => MemoryScope::Tenant,
-		_ => return Err(Error::Forbidden),
-	})
+	reconciliation_store::parse_scope_cols(
+		&d.scope_kind,
+		d.node.as_deref(),
+		d.owner_kind.as_deref(),
+		d.owner_id.as_deref(),
+		d.home_node.as_deref(),
+		d.thread_generation,
+	)
 }
 fn subject(scope: &MemoryScope) -> Option<&str> {
 	match scope {
@@ -371,7 +360,11 @@ async fn episode_summary(tx: &mut Tx, job: &Job) -> Result<Option<(String, Sourc
 		.docs
 		.iter()
 		.chain(&gathered.external_docs)
-		.filter(|doc| doc.doc_kind == "episode" && !doc.revoked)
+		.filter(|doc| {
+			doc.doc_kind == "episode"
+				&& !doc.revoked
+				&& !gathered.retired_episodes.contains(&doc.id)
+		})
 		.collect();
 	episodes.sort_by_key(|episode| std::cmp::Reverse(age(episode)));
 	for episode in episodes {
@@ -624,15 +617,19 @@ struct Input {
 	// one carries the sources of the document it came from.
 	title: String,
 	title_sources: Sources,
-	// The summary of the newest episode, and the one that the topic had before.
+	// The summary of each episode with its age and ID. The newest one that no
+	// verdict retired counts, and otherwise the one that the topic had before.
+	summaries: Vec<((DateTime<Utc>, Uuid), String, Sources)>,
 	summary: Option<(String, Sources)>,
-	summary_age: Option<(DateTime<Utc>, Uuid)>,
 	topic_summary: Option<(String, Sources)>,
 	verified_summary: Option<(DateTime<Utc>, String, Sources)>,
-	contributing_nodes: BTreeSet<String>,
-	procedure_like: bool,
-	multi_task_like: bool,
 	tenant_dreaming_active: bool,
+	// Every fact of an episode is retired, so nothing else on it counts either.
+	retired_episodes: BTreeSet<Uuid>,
+	// The verdicts that the rebuild rests on, and what they can be about.
+	reconciliation: String,
+	facts: BTreeSet<Uuid>,
+	confirmed: BTreeSet<Uuid>,
 }
 fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	let mut q = Query::select();
@@ -688,14 +685,12 @@ impl Input {
 		self.title_sources = sources.clone();
 	}
 	fn summarize(&mut self, episode: &Document, sources: &Sources) {
-		let age = age(episode);
-		if self.summary_age.is_none_or(|newest| newest < age)
-			&& let Some(summary) = episode.metadata.0["summary"]
-				.as_str()
-				.and_then(sanitize_summary)
+		if let Some(summary) = episode.metadata.0["summary"]
+			.as_str()
+			.and_then(sanitize_summary)
 		{
-			self.summary_age = Some(age);
-			self.summary = Some((summary, sources.clone()));
+			self.summaries
+				.push((age(episode), summary, sources.clone()));
 		}
 	}
 	/// Every part repeats the summary, but only the first one is kept current.
@@ -720,26 +715,64 @@ impl Input {
 		}
 	}
 }
-fn note_text_signals(input: &mut Input, learning: Option<&str>, text: &str) {
-	if learning == Some("procedure") || aidash_domain::memory::tacit::is_procedure_text(text) {
-		input.procedure_like = true;
-	}
-	if aidash_domain::memory::tacit::is_multi_task_text(text) {
-		input.multi_task_like = true;
+/// One statement with the marks that the maturity rules of a Tenant read.
+fn statement(text: String, learning: Option<&str>, nodes: &BTreeSet<String>) -> Fact {
+	Fact {
+		procedure_like: learning == Some("procedure")
+			|| aidash_domain::memory::tacit::is_procedure_text(&text),
+		multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(&text),
+		text,
+		nodes: nodes.clone(),
+		..Default::default()
 	}
 }
 
-fn note_origin_nodes(input: &mut Input, meta: &Value) {
-	if let Some(node) = meta["origin_node"].as_str().filter(|s| !s.is_empty()) {
-		input.contributing_nodes.insert(node.to_owned());
-	}
-	if let Some(nodes) = meta["contributing_nodes"].as_array() {
-		for node in nodes.iter().filter_map(Value::as_str) {
-			if !node.is_empty() {
-				input.contributing_nodes.insert(node.to_owned());
-			}
-		}
-	}
+/// The Nodes that an episode of the Tenant itself came from.
+fn origin_nodes(meta: &Value) -> BTreeSet<String> {
+	meta["origin_node"]
+		.as_str()
+		.into_iter()
+		.chain(
+			(meta["contributing_nodes"].as_array().into_iter())
+				.flatten()
+				.filter_map(Value::as_str),
+		)
+		.filter(|node| !node.is_empty())
+		.map(str::to_owned)
+		.collect()
+}
+
+/// What an episode states. Only its structured facts have an ID that a verdict
+/// can name.
+fn episode_facts(doc: &Document, refs: &Sources, nodes: &BTreeSet<String>) -> Result<Vec<Fact>> {
+	let meta = &doc.metadata.0;
+	let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
+	let run = serde_json::from_value(meta["origin_run_id"].clone())?;
+	let complete = |fact: Fact| Fact {
+		case,
+		run,
+		sources: refs.clone(),
+		..fact
+	};
+	let Some(facts) = meta["facts"].as_array() else {
+		return Ok(vec![complete(statement(
+			doc.body.clone(),
+			meta["learning"].as_str(),
+			nodes,
+		))]);
+	};
+	facts
+		.iter()
+		.enumerate()
+		.map(|(i, fact)| {
+			let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+			Ok(Fact {
+				id: serde_json::from_value(meta["fact_ids"][i].clone()).unwrap_or_default(),
+				contradicted: fact["verification"] == "contradicted",
+				..complete(statement(text.into(), fact["learning"].as_str(), nodes))
+			})
+		})
+		.collect()
 }
 
 async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
@@ -825,31 +858,8 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					.unwrap_or_else(|| doc.title.clone());
 				input.retitle(title, &refs);
 				input.summarize(&doc, &refs);
-				note_origin_nodes(&mut input, meta);
-				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
-				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
-				if let Some(facts) = meta["facts"].as_array() {
-					for fact in facts {
-						let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-						note_text_signals(&mut input, fact["learning"].as_str(), text);
-						input.signal.episodes.push(Fact {
-							text: text.into(),
-							case,
-							run,
-							contradicted: fact["verification"] == "contradicted",
-							sources: refs.clone(),
-						});
-					}
-				} else {
-					note_text_signals(&mut input, meta["learning"].as_str(), &doc.body);
-					input.signal.episodes.push(Fact {
-						text: doc.body.clone(),
-						case,
-						run,
-						contradicted: false,
-						sources: refs,
-					})
-				}
+				let facts = episode_facts(&doc, &refs, &origin_nodes(meta))?;
+				input.signal.episodes.extend(facts);
 			} else {
 				if input.title.is_empty() {
 					input.retitle(doc.title.clone(), &refs);
@@ -865,11 +875,57 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	if tenant_dreaming {
 		gather_node_inputs(tx, job, &mut input).await?;
 	}
+	apply_verdicts(tx, job, &mut input).await?;
 	if input.title.is_empty() {
 		// Every document that named the topic is gone. Its path is still known.
 		input.title = job.path.clone();
 	}
 	Ok(input)
+}
+
+/// The verdicts in force on this topic. What only a retired episode said must not
+/// come back as the summary of the topic.
+async fn apply_verdicts(tx: &mut Tx, job: &Job, input: &mut Input) -> Result<()> {
+	input.facts = (input.signal.episodes.iter())
+		.filter_map(|f| f.id)
+		.collect();
+	input.confirmed = input.signal.confirmed.iter().map(|d| d.id).collect();
+	let active = reconciliation_store::load_active(
+		tx,
+		&job.tenant,
+		&job.scope,
+		&input.facts,
+		&input.confirmed,
+	)
+	.await?;
+	input.undecided |= active.undecided;
+	input.read.extend(&active.read);
+	input.reconciliation = active.generation();
+	let verdicts = synthesis::Verdicts::new(&active.supersessions);
+	for doc in input.docs.iter().chain(&input.external_docs) {
+		if doc.doc_kind == "episode"
+			&& let Some(ids) = doc.metadata.0["fact_ids"].as_array()
+			&& !ids.is_empty()
+			&& (ids.iter())
+				.all(|id| verdicts.retires(serde_json::from_value(id.clone()).unwrap_or_default()))
+		{
+			input.retired_episodes.insert(doc.id);
+		}
+	}
+	let known = input.summaries.len();
+	input
+		.summaries
+		.retain(|((_, episode), ..)| !input.retired_episodes.contains(episode));
+	if input.summaries.len() < known {
+		// The topic's own summary can repeat one that was just left out.
+		input.topic_summary = None;
+	}
+	input.summary = (input.summaries.iter())
+		.max_by_key(|(age, ..)| *age)
+		.map(|(_, summary, sources)| (summary.clone(), sources.clone()));
+	input.signal.supersessions = active.supersessions;
+	input.signal.counter_evidence = active.counter_evidence;
+	Ok(())
 }
 
 /// Collect the directions in force, and move the section that each one confirms
@@ -992,35 +1048,13 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		}
 		input.summarize(&doc, &refs);
 		covered_nodes.insert(node_name.clone());
-		input.contributing_nodes.insert(node_name);
 		input.read.extend(&refs);
-		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
-		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
-		if let Some(facts) = meta["facts"].as_array() {
-			for fact in facts {
-				let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-				note_text_signals(input, fact["learning"].as_str(), text);
-				input.signal.episodes.push(Fact {
-					text: text.into(),
-					case,
-					run,
-					contradicted: fact["verification"] == "contradicted",
-					sources: refs.clone(),
-				});
-			}
-		} else {
-			note_text_signals(input, meta["learning"].as_str(), &doc.body);
-			input.signal.episodes.push(Fact {
-				text: doc.body.clone(),
-				case,
-				run,
-				contradicted: false,
-				sources: refs,
-			});
-		}
+		let facts = episode_facts(&doc, &refs, &BTreeSet::from([node_name]))?;
+		input.signal.episodes.extend(facts);
 		input.external_docs.push(doc);
 	}
 	for (node_name, doc) in deferred_topics {
+		let nodes = BTreeSet::from([node_name.clone()]);
 		let refs = sources(tx, &doc).await?;
 		// The Node may not have rebuilt this topic yet. Only its edits are left,
 		// and the Tenant would miss them until the topic changes again.
@@ -1042,20 +1076,16 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 				}
 			}
 			if !edits.is_empty() {
-				input.contributing_nodes.insert(node_name);
 				if !waiting {
 					input.read.extend(&refs);
 				}
 				for (_, text, edit_refs) in edits {
 					input.read.extend(&edit_refs);
 					for text in statements(&text) {
-						note_text_signals(input, None, text);
 						input.signal.episodes.push(Fact {
-							text: text.to_owned(),
 							case: doc.id,
-							run: None,
-							contradicted: false,
 							sources: edit_refs.clone(),
+							..statement(text.to_owned(), None, &nodes)
 						});
 					}
 				}
@@ -1075,7 +1105,10 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		// Standalone Node topics contribute unverified extractive facts only;
 		// Node-level Verified amendments never auto-verify Tenant scope.
 		for trimmed in statements(&doc.body) {
-			if trimmed.starts_with("Applies when:") || trimmed.starts_with("[Next part](") {
+			if trimmed.starts_with("Applies when:")
+				|| trimmed.starts_with("[Next part](")
+				|| synthesis::is_counter_evidence(trimmed)
+			{
 				continue;
 			}
 			let stripped_verified = trimmed.strip_prefix("[Verified] ").map(str::trim);
@@ -1086,18 +1119,16 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			if clean.is_empty() {
 				continue;
 			}
-			note_text_signals(input, meta["learning"].as_str(), &clean);
 			input.signal.episodes.push(Fact {
-				text: clean,
 				case,
 				run,
 				contradicted,
 				sources: refs.clone(),
+				..statement(clean, meta["learning"].as_str(), &nodes)
 			});
 			pushed = true;
 		}
 		if pushed {
-			input.contributing_nodes.insert(node_name);
 			input.read.extend(&refs);
 			input.external_docs.push(doc);
 		}

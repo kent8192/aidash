@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|conductor-entry-points|run-input-admission|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|da-revocation|lent-lease|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers|registry-policies|runner-refusals|runner-image-sources|runner-python-imports|runner-fixtures|runner-routes] [--root DIR]
 """
 
 import argparse
@@ -1590,6 +1590,51 @@ def check_conductor_effect_applier(root):
     return errors
 
 
+ENTRY_POINT_IDS = re.compile(r"\.\s*entry_points\b")
+RUNTIME_MEMBERS = re.compile(r"\bruntime\s*\.\s*members\b")
+RUN_INPUT_ADMISSION = re.compile(
+    r"\bRunInput\s*::\s*(?:team_message|admit\w*)\s*\(|\badmit_(?:notice|to_run)\s*\("
+)
+BESIDE_CALL = re.compile(r"\bbeside\s*\(")
+
+
+def check_conductor_entry_points(root):
+    """An Entry Point ID is not always a persistent member (#2116, ADR 0260)."""
+    errors = []
+    base = root / CONDUCTOR_DIR
+    for path in sorted(base.rglob("*.rs")) if base.exists() else []:
+        with_strings, code = _strip_test_items(*_scan_rust_lex(path.read_text()))
+        for name, line, _, _, body in _iter_rust_functions(with_strings, code):
+            if ENTRY_POINT_IDS.search(body) and RUNTIME_MEMBERS.search(body):
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}:{line}: {name} must not look up "
+                    "document.entry_points in runtime.members. A Work Queue member or a Node has "
+                    "no member Task. Match every EntryPoint of classified_entry_points() (#2116)"
+                )
+    return errors
+
+
+def check_run_input_admission(root):
+    """RunInput admission reads through the transaction that writes the input (ADR 0260)."""
+    errors = []
+    base = root / "server/src"
+    for path in sorted(base.rglob("*.rs")) if base.exists() else []:
+        raw = path.read_text()
+        if not BESIDE_CALL.search(raw):
+            continue
+        with_strings, code = _strip_test_items(*_scan_rust_lex(raw))
+        for name, line, _, _, body in _iter_rust_functions(with_strings, code):
+            if BESIDE_CALL.search(body) and (
+                name == "admit_notice" or RUN_INPUT_ADMISSION.search(body)
+            ):
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}:{line}: {name} admits a RunInput, so it "
+                    "must not open native::beside. A second connection cannot read the Run this "
+                    "transaction created. Read through the borrowed executor (ADR 0260)"
+                )
+    return errors
+
+
 RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS = ("server/src", "crates")
 RUNNER_OUTSIDE_LOCKS_PORT_TRAITS = (
     (
@@ -2607,6 +2652,11 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/knowledge/views/memory.rs", "mutate"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participant"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "participants"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_acknowledge"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_counter_evidence_list"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_pin_clear"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersession_undo"): 1,
+    ("server/src/apps/knowledge/views/memory.rs", "reconciliation_supersessions_list"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "units"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "update_learning"): 1,
     ("server/src/apps/knowledge/views/memory.rs", "upgrade"): 1,
@@ -2677,6 +2727,7 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/execution/views/management.rs", "subnode_dissolve"): 1,
     ("server/src/apps/federation/peer/views/management.rs", "discover"): 1,
     ("server/src/apps/identity/services/execution/conductor/journal/reconcile.rs", "reconcile_subnode"): 3,
+    ("server/src/apps/identity/services/execution/testing.rs", "message_limit_in_transaction"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "recheck_admitting_run"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "replace_projected_topology"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "stage_queue_correction"): 1,
@@ -5398,7 +5449,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2907
+FORBIDDEN_BASELINE = 2904
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -6508,6 +6559,8 @@ CHECKS = {
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
+    "conductor-entry-points": check_conductor_entry_points,
+    "run-input-admission": check_run_input_admission,
     "host-receipt-continuations": check_host_receipt_continuations,
     "work-queue-request-intake": check_work_queue_request_intake,
     "journal-replay": check_journal_replay,

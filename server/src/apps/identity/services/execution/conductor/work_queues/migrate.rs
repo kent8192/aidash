@@ -4,9 +4,9 @@
 //!
 //! The order is fixed. The Card ledger records the transfer first
 //! (`MigratedToSuccessor`), so its requests never read as origin-ended; the
-//! item then pins the new revision and queues a notice for each seat that
-//! carries on; `ItemMigrated` ends the old attempt through ADR 0218 effects,
-//! which never wake the old Run; and the successor seats start last.
+//! item then queues a notice for each seat that carries on; `ItemMigrated` pins
+//! the new revision (ADR 0260) and ends the old attempt through ADR 0218
+//! effects, which never wake the old Run; and the successor seats start last.
 use super::*;
 use crate::apps::execution::models::{HumanRequest, Invocation, LostCall, LostOutcome};
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
@@ -94,20 +94,18 @@ pub(crate) async fn migrate_item(
 			scope.attempt
 		)));
 	}
-	if exec.revision == state.revision {
+	if exec
+		.pinned()
+		.and_then(|pin| i64::try_from(pin.revision).ok())
+		== Some(state.revision)
+	{
 		return Err(Error::Refused(format!(
 			"Item {item_id} already runs on Topology revision {}; use continue_item.",
 			state.revision
 		)));
 	}
-	let pinned_doc = {
-		let mut doc = state.document.clone();
-		// Sources can contain sibling inputs. Only the host needs the whole batch.
-		for queue in &mut doc.load_balancing {
-			queue.source = None;
-		}
-		doc
-	};
+	// The Journal pins this same document when it records the Migration.
+	let pinned_doc = state.document.without_sources();
 	let balancing = pinned_doc
 		.load_balancing
 		.iter()
@@ -207,20 +205,13 @@ pub(crate) async fn migrate_item(
 	)
 	.await?;
 
-	// 2. Pin the new revision and queue the successor seats' notices. What the
-	// item produced, its open Asks and its deliveries stay as they are.
+	// 2. Queue the successor seats' notices. What the item produced, its open
+	// Asks and its deliveries stay as they are.
 	let revision = state.revision;
-	let evidence = balancing
+	// The Journal refuses to pin evidence the item cannot give.
+	balancing
 		.effective_evidence(&row.spec)
 		.map_err(Error::Refused)?;
-	let members = queue_members_in_doc(&pinned_doc, queue_name).unwrap_or_default();
-	let instructions: BTreeMap<String, String> = state
-		.state
-		.playbook_instructions
-		.iter()
-		.filter(|(id, _)| members.contains(*id))
-		.map(|(id, written)| (id.clone(), written.clone()))
-		.collect();
 	let notices: Vec<PendingItemNotice> = seats
 		.iter()
 		.map(|(seat, carried)| PendingItemNotice {
@@ -245,10 +236,6 @@ pub(crate) async fn migrate_item(
 			))?;
 		queue
 			.update_progress(item_id, |prog| {
-				prog.revision = revision;
-				prog.document = Some(pinned_doc.clone());
-				prog.evidence_requirements = evidence;
-				prog.playbook_instructions = instructions;
 				prog.pending_notices.extend(notices);
 				for (seat, texts) in texts {
 					prog.carried_texts.entry(seat).or_default().extend(texts);
@@ -280,7 +267,7 @@ pub(crate) async fn migrate_item(
 	}
 	state.append_item_progress(&mut **access.tx).await?;
 
-	// 3. End the old attempt and bind the successor Item Task.
+	// 3. End the old attempt, bind the successor Item Task and pin the revision.
 	let (event, _) = state
 		.append_in_with_policy(
 			&f.store,
@@ -500,8 +487,7 @@ fn check_seats(
 			)));
 		}
 		let previous = exec
-			.document
-			.as_ref()
+			.pinned_document()
 			.and_then(|d| d.participants.iter().find(|p| p.id() == seat));
 		let next = doc.participants.iter().find(|p| p.id() == seat);
 		if !previous
@@ -681,7 +667,7 @@ mod tests {
 				Some(conductor),
 			)
 			.unwrap();
-		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
 		for (name, status) in [
 			("reader", ItemParticipantStatus::Waiting),
 			("done", ItemParticipantStatus::Completed),
@@ -826,7 +812,7 @@ mod tests {
 			producer: None,
 			text: id.into(),
 		};
-		let mut exec = ItemExecution::new("page-1", 2, BTreeSet::from(["reader".to_owned()]));
+		let mut exec = ItemExecution::new("page-1", BTreeSet::from(["reader".to_owned()]));
 		exec.outcome_warnings = vec![text("unrecorded:k1")];
 		exec.carried_texts
 			.insert("reader".into(), vec![text("reply:cr-1")]);

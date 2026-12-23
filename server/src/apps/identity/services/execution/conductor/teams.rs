@@ -1,11 +1,13 @@
 //! Apply Subnode Journal decisions and deliver their notices to the recipients.
+use super::entry_inputs::PlanInputsSpec;
 use super::*;
 use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
-use aidash_domain::topology::journal::{
-	AppliedTopology, Change as JournalChange, ParticipantBinding, Route,
+use aidash_domain::topology::{
+	EntryPoint,
+	journal::{AppliedTopology, Change as JournalChange, ParticipantBinding, Route},
 };
 use aidash_domain::{
 	HandoffOutcome, Task, TeamActionOutcome, ToolContinuation, ToolOutcome, WorkReturnOutcome,
@@ -548,6 +550,7 @@ pub(super) fn conduct<'a>(
 	input: &'a Value,
 	key: &'a str,
 	node_inputs: &'a [ConfirmedInput],
+	plan_inputs: PlanInputsSpec,
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(conduct_inner(
 		access,
@@ -560,6 +563,7 @@ pub(super) fn conduct<'a>(
 		input,
 		key,
 		node_inputs,
+		plan_inputs,
 	))
 }
 
@@ -575,6 +579,7 @@ async fn conduct_inner(
 	input: &Value,
 	key: &str,
 	node_inputs: &[ConfirmedInput],
+	plan_inputs: PlanInputsSpec,
 ) -> Result<Value> {
 	let mut previous = saved(access, task.thread_id).await?;
 	// A document names a model only as id@version. A Participant on the Card's
@@ -615,15 +620,21 @@ async fn conduct_inner(
 		} else {
 			nodes::arrival(access, task.thread_id).await?
 		};
-		let queued_members = work_queues::queued_member_ids(&state.runtime);
-		let has_non_queued_entry = state
-			.document
-			.entry_points
-			.iter()
-			.any(|id| !queued_members.contains(id));
+		// A queued Entry Point receives this instruction with each source item.
+		// Persistent members and Nodes receive it as one notice.
+		let mut queued = BTreeSet::new();
+		let mut routed = false;
+		for entry in state.document.classified_entry_points() {
+			match entry {
+				EntryPoint::Queued { id, .. } => {
+					queued.insert(id.to_owned());
+				}
+				EntryPoint::Persistent { .. } | EntryPoint::Node { .. } => routed = true,
+			}
+		}
 		let queue_tasks =
 			work_queues::handoff_sources(access, f, &mut state, run, task, text, key).await?;
-		let dispatch = if has_non_queued_entry {
+		let dispatch = if routed {
 			let mut notices: Vec<Notice> = state
 				.change(
 					&mut **access.tx,
@@ -632,11 +643,7 @@ async fn conduct_inner(
 				)
 				.await?
 				.into_iter()
-				.filter(|n| {
-					n.recipient
-						.as_ref()
-						.is_none_or(|id| !queued_members.contains(id))
-				})
+				.filter(|n| n.recipient.as_ref().is_none_or(|id| !queued.contains(id)))
 				.collect();
 			let node = f.config.deployment.node(run.node.clone()).to_string();
 			for notice in &mut notices {
@@ -786,8 +793,7 @@ async fn conduct_inner(
 	let mut layer_notices = Vec::new();
 	let fresh = input["from"].as_str() == Some("fresh");
 	let mut pending_instructions = BTreeMap::new();
-	if let Some(mut state) = previous {
-		work_queues::restore_pinned_documents(&mut state);
+	if let Some(state) = previous {
 		runtime = state.runtime;
 		let same_document = serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?;
 		if same_document {
@@ -894,7 +900,7 @@ async fn conduct_inner(
 						.values()
 						.flat_map(|q| q.executions.values())
 						.filter(|exec| !exec.phase.is_terminal())
-						.filter_map(|exec| exec.document.as_ref())
+						.filter_map(work_queues::ItemExecution::pinned_document)
 						.flat_map(|d| d.participants.iter())
 						.filter_map(|p| match p {
 							Participant::Agent { agent, .. }
@@ -1188,7 +1194,7 @@ async fn conduct_inner(
 		.values()
 		.flat_map(|q| q.executions.values())
 		.filter(|exec| !exec.phase.is_terminal())
-		.filter_map(|exec| exec.document.as_ref())
+		.filter_map(work_queues::ItemExecution::pinned_document)
 		.flat_map(|d| d.threads.iter().map(|t| t.id.clone()))
 		.collect();
 	for (thread_name, id) in std::mem::take(&mut runtime.links) {
@@ -1293,6 +1299,7 @@ async fn conduct_inner(
 		links: state.runtime.links.clone(),
 		limits,
 		bindings,
+		confirmed_inputs: plan_inputs.resolve(&state.state),
 	};
 	state
 		.change(
@@ -1476,9 +1483,14 @@ async fn park(
 	Ok(())
 }
 
-/// A Router or Watcher has exactly one script invocation. The Duty's business
-/// event reaches all Entry Points after the Router decides to start work.
-pub(super) async fn start_script(
+/// Start the one Task that runs a Router or Watcher script. The script runs
+/// in the first persistent Entry Point, and no other Entry Point starts:
+///
+/// - Further persistent Entry Points and Nodes receive the Duty's business
+///   event only after the Router decides to start work.
+/// - A Work Queue starts a Run per item, and its source is that later work. A
+///   script is neither, so the source stays unread here.
+pub(crate) async fn start_script(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -1486,21 +1498,22 @@ pub(super) async fn start_script(
 	task: &Task,
 	key: &str,
 ) -> Result<Value> {
-	let description = task.description.as_str();
-	let entry = state
-		.document
-		.entry_points
-		.first()
-		.ok_or(Error::Forbidden)?;
+	let entry = script_entry(&state.document)
+		.map(str::to_owned)
+		.ok_or_else(|| {
+			refusal(
+				"A Duty script needs an Entry Point that is neither a Work Queue member nor a Node.",
+			)
+		})?;
 	let member_task = state
 		.runtime
 		.members
-		.get(entry)
+		.get(&entry)
 		.ok_or(Error::Forbidden)?
 		.task;
 	let notice = Notice {
-		recipient: Some(entry.clone()),
-		messages: vec![description.to_owned()],
+		recipient: Some(entry),
+		messages: vec![task.description.clone()],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
@@ -1510,62 +1523,20 @@ pub(super) async fn start_script(
 	.receipt())
 }
 
+fn script_entry(document: &Topology) -> Option<&str> {
+	document
+		.classified_entry_points()
+		.into_iter()
+		.find_map(|entry| match entry {
+			EntryPoint::Persistent { id } => Some(id),
+			EntryPoint::Queued { .. } | EntryPoint::Node { .. } => None,
+		})
+}
+
 struct FileExchange {
 	conductor: bool,
 	recipients: BTreeMap<String, Uuid>,
 	files: Vec<ChannelAttachment>,
-}
-
-/// Recheck the precise result records at every receiving Entry Point before launch.
-pub(super) async fn require_entry_inputs(
-	access: &mut Access,
-	f: &Federation,
-	state: &Saved,
-	messages: &[aidash_domain::Message],
-) -> Result<()> {
-	if messages.is_empty() {
-		return Ok(());
-	}
-	for id in &state.document.entry_points {
-		if state
-			.document
-			.participants
-			.iter()
-			.any(|seat| matches!(seat, Participant::Node { id: node, .. } if node == id))
-		{
-			// The Node grant pins and rechecks its own copy of the input references.
-			continue;
-		}
-		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
-		let run = member.run.ok_or(Error::Forbidden)?;
-		let receiver = goals::task(&mut **access.tx, member.task, false).await?;
-		let chain = super::recipient_subjects(access, run).await?;
-		let identity = access.identity.clone();
-		let mut reader = access.publisher_view(identity, chain).await?;
-		reader.context = json!({"thread_id":receiver.thread_id,"task_id":receiver.id});
-		for message in messages {
-			reader.context["subnode_read_threads"] =
-				json!(delivery_proof_threads(&mut reader, message.thread_id).await?);
-			let source = reader.thread(message.thread_id).await?;
-			if !reader.decide(&source, "thread.read").await?
-				|| !reader.message_visible(message).await?
-			{
-				return Err(Error::Refused(format!(
-					"Entry Point {id} cannot read confirmed result {}.",
-					message.id
-				)));
-			}
-			admit_notice(
-				&mut reader,
-				f,
-				run,
-				message,
-				&RunInput::plan_input_key(message.id),
-			)
-			.await?;
-		}
-	}
-	Ok(())
 }
 
 pub(super) fn file_exchange_id(run: Uuid, key: &str, input: &Value) -> Uuid {
@@ -2617,7 +2588,7 @@ fn find_external_item_request(
 	let part = exec.participants.get(&req.asker);
 	let asker_task = part.map_or(req.asker_task, |p| p.task);
 	let asker_run = part.and_then(|p| p.run);
-	let doc = exec.document.as_ref().unwrap_or(&state.document);
+	let doc = exec.pinned_document().unwrap_or(&state.document);
 	let asker_agent = doc.participants.iter().find_map(|p| match p {
 		Participant::Agent { id, agent, .. }
 		| Participant::ExternalAgent {
@@ -2804,7 +2775,7 @@ async fn participate_external_item_reply(
 			.queues
 			.get(&target.queue)
 			.and_then(|q| q.executions.get(&target.item))
-			.and_then(|e| e.document.as_ref())
+			.and_then(work_queues::ItemExecution::pinned_document)
 			.unwrap_or(&state.document);
 		pinned
 			.threads
@@ -2951,10 +2922,7 @@ async fn participate_external_item_reply(
 				.get(&target.queue)
 				.and_then(|q| q.executions.get(&target.item))
 				.ok_or(Error::Forbidden)?;
-			let doc = exec
-				.document
-				.clone()
-				.unwrap_or_else(|| state.document.clone());
+			let doc = exec.pinned_document().unwrap_or(&state.document).clone();
 			let mut preview_work = exec.work.clone();
 			let preview_notices = preview_work
 				.answer_request(&doc, who, &target.request_id, text)
@@ -4600,7 +4568,10 @@ pub(crate) async fn request_message(
 	access.context = context;
 	Ok(visible?.then_some(message))
 }
-async fn admit_notice(
+/// Admit one Message to `run`. The limit is read on this transaction, since it
+/// may have admitted the receiver itself, and before `team_message` locks the
+/// inbox head, a leaf lock (ADR 0227).
+pub(super) async fn admit_notice(
 	access: &mut Access,
 	f: &Federation,
 	run: Uuid,
@@ -4616,15 +4587,7 @@ async fn admit_notice(
 		message.thread_id,
 	)
 	.await?;
-	let limit = match f.run_message_limit(&receiver).await {
-		// Applying a saved team and handing it work can admit the receiver
-		// in this transaction, before other connections can read its Run.
-		Err(Error::NotFound(_)) => {
-			let tenant = aidash_domain::tenancy::TenantName::new(access.identity.tenant.clone())?;
-			f.new_run_message_limit(&receiver, &tenant).await?
-		}
-		result => result?,
-	};
+	let limit = f.message_limit_in(&mut **access.tx, &receiver).await?;
 	crate::apps::identity::services::run_inputs::publish(
 		&mut **access.tx,
 		message.thread_id,
@@ -4983,7 +4946,7 @@ mod tests {
 	use super::*;
 	use crate::apps::identity::services::execution::conductor::work_queues::{
 		ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemPhase,
-		OpenRequest, OpenRequestKind, WorkQueueRuntime,
+		OpenRequest, OpenRequestKind, WorkQueueRuntime, fixtures,
 	};
 	use aidash_domain::topology::{
 		Topology,
@@ -5128,8 +5091,8 @@ mod tests {
 
 		let reader_task_1 = Uuid::new_v4();
 		let reader_run_1 = Uuid::new_v4();
-		let mut exec1 = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
-		exec1.document = Some(doc.clone());
+		let mut exec1 = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec1, fixtures::pin(&doc));
 		exec1.phase = ItemPhase::Running;
 		exec1.links.insert("expert_consult".into(), item_link);
 		exec1.participants.insert(
@@ -5159,8 +5122,8 @@ mod tests {
 		q_rt.executions.insert("p1".into(), exec1);
 
 		// Terminal execution must be ignored even if it still lists an old request.
-		let mut exec_done = ItemExecution::new("p0", 1, BTreeSet::from(["reader".into()]));
-		exec_done.document = Some(doc.clone());
+		let mut exec_done = ItemExecution::new("p0", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec_done, fixtures::pin(&doc));
 		exec_done.phase = ItemPhase::Completed;
 		exec_done.open_requests.push(OpenRequest {
 			request_id: "req-0".into(),
@@ -5193,8 +5156,8 @@ mod tests {
 
 		// Add a second active item asking the same expert; falls back to team_link when item has no link.
 		let reader_task_2 = Uuid::new_v4();
-		let mut exec2 = ItemExecution::new("p2", 1, BTreeSet::from(["reader".into()]));
-		exec2.document = Some(doc);
+		let mut exec2 = ItemExecution::new("p2", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec2, fixtures::pin(&doc));
 		exec2.phase = ItemPhase::Running;
 		exec2.open_requests.push(OpenRequest {
 			request_id: "req-2".into(),
@@ -5253,8 +5216,8 @@ mod tests {
 
 		let slot: QueuedSlot = queued_slots(&doc).into_iter().next().unwrap();
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
-		let mut exec = ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()]));
-		exec.document = Some(doc.clone());
+		let mut exec = ItemExecution::new("p1", BTreeSet::from(["reader".into()]));
+		fixtures::start(&mut exec, fixtures::pin(&doc));
 		exec.phase = ItemPhase::Running;
 		q_rt.executions.insert("p1".into(), exec);
 		state.runtime.queues.insert("pages".into(), q_rt);
@@ -5468,7 +5431,7 @@ mod tests {
 		let mut q_rt = WorkQueueRuntime::new("pages", Some(2), slot);
 		q_rt.executions.insert(
 			"p1".into(),
-			ItemExecution::new("p1", 1, BTreeSet::from(["reader".into()])),
+			ItemExecution::new("p1", BTreeSet::from(["reader".into()])),
 		);
 		state.runtime.queues.insert("pages".into(), q_rt);
 		assert!(!is_settled(&state));
@@ -5525,6 +5488,27 @@ mod tests {
 			.answer(&doc, "collector", "done")
 			.unwrap();
 		assert!(is_settled(&state));
+	}
+
+	#[test]
+	fn a_script_runs_in_the_first_persistent_entry_point_only() {
+		let mut doc = queue_with_external_expert_doc();
+		doc.participants.push(
+			serde_json::from_value(json!({
+				"id": "remote", "node": "aidash://calm-heron/able-oak-abcd1234", "why": "Another Node"
+			}))
+			.unwrap(),
+		);
+		let mut entries = |ids: &[&str]| {
+			doc.entry_points = ids.iter().map(|id| (*id).to_owned()).collect();
+			script_entry(&doc).map(str::to_owned)
+		};
+		assert_eq!(
+			entries(&["reader", "remote", "expert", "feeder"]).as_deref(),
+			Some("expert")
+		);
+		// A queued or remote Entry Point has no local member to run the script.
+		assert_eq!(entries(&["reader", "remote"]), None);
 	}
 
 	#[test]
