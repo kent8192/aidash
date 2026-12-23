@@ -2,6 +2,7 @@ use super::*;
 use crate::{
 	generation::test_support, ports::generation::foreign::receiver::ForeignGenerationReceiverScope,
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	Task, TaskStatus,
 	generation::{
@@ -192,7 +193,7 @@ impl ForeignGenerationReceiverScope for Scope {
 			_ => assert_eq!(resource.id, "policy"),
 		};
 		if w.denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))
 		} else {
 			Ok(())
 		}
@@ -320,7 +321,7 @@ async fn invalid_home_description_is_rejected_before_mapped_authority(
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	assert_eq!(repository.0.lock().unwrap().events, vec!["describe"]);
 }
@@ -342,7 +343,7 @@ async fn current_receiver_denial_prevents_request_and_publication(
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(_))
 	));
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);
@@ -459,7 +460,7 @@ async fn preparation_requires_a_generated_assignment(repository: Repository) {
 			Uuid::from_u128(4)
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 0);

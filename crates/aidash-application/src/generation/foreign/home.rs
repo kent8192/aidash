@@ -4,6 +4,7 @@ use crate::{
 	Error, Result,
 	ports::generation::foreign::home::{HomeGenerationRepository, HomeGenerationScope},
 };
+use aidash_domain::ForbiddenReason;
 use aidash_domain::{
 	TaskStatus,
 	generation::intent::{Input, Intent, Prepared},
@@ -65,7 +66,7 @@ async fn in_live<'o, T: Send + 'static>(
 			.receiver()
 			.is_some_and(|receiver| intent.home_node != receiver)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	let (record, intent) = (&record, &intent);
 	crate::ports::generation::foreign::home::in_saved(
@@ -81,7 +82,7 @@ async fn in_live<'o, T: Send + 'static>(
 					|| current.subject_chain != record.subject_chain
 					|| current.credential_id != record.credential_id
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 				}
 				scope.replace_subjects(record.subject_chain.clone());
 				let task = if exclusive {
@@ -90,13 +91,13 @@ async fn in_live<'o, T: Send + 'static>(
 					scope.task(intent.task.id).await?
 				};
 				if task.revision != intent.task.revision || task.status != TaskStatus::Open {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 				home_authority(scope, &task, source, &intent.policy_id).await?;
 				if intent.home_node != scope.home_address()
 					|| scope.lineage(repository.node_id()).await? != intent.lineage
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 				work(scope, intent, std::marker::PhantomData).await
 			})
@@ -112,7 +113,7 @@ pub async fn request(
 	input: Input,
 ) -> Result<Prepared> {
 	let Some(Principal::Subject { tenant, subject }) = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	input.validate(repository.node_id())?;
 	let input_ref = &input;
@@ -167,7 +168,7 @@ pub async fn request(
 		.prepare(&home_node, &input.node_id, input.id)
 		.await?;
 	if prepared.intent_id != input.id || prepared.node_id != input.node_id {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if prepared.prepared {
 		let agent_subject = aidash_domain::agent_subject(
@@ -246,7 +247,7 @@ pub async fn cancel(
 	id: Uuid,
 ) -> Result<bool> {
 	let Some(Principal::Subject { tenant, .. }) = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::ActorNotAllowed));
 	};
 	let record = repository.load(id).await?;
 	let intent: Intent = serde_json::from_value(record.binding)?;
@@ -254,7 +255,7 @@ pub async fn cancel(
 		|| record.tenant != *tenant
 		|| Some(record.credential_id) != repository.credential_id()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	crate::ports::generation::foreign::home::in_scope(repository, outside, move |scope, _| {
 		Box::pin(async move {
