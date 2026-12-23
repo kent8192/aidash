@@ -13,7 +13,7 @@ pub mod code {
 	pub const EFFECT_UNCERTAIN: &str = "OUTBOUND_EFFECT_UNCERTAIN";
 	pub const RESPONSE_LIMIT: &str = "OUTBOUND_RESPONSE_LIMIT";
 	pub const STOPPED: &str = "OUTBOUND_STOPPED";
-	pub const AUTHORITY_WITHDRAWN: &str = "AUTHORITY_WITHDRAWN";
+	pub use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 }
 
 /// The key of the record that says whether the fetch may have been made.

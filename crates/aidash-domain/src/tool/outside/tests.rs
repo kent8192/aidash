@@ -445,6 +445,21 @@ fn a_delegation_refused_before_a_job_keeps_its_code_and_text(
 	AgentStatus::Failed,
 	"external_agent_signed_in_again"
 )]
+#[case::withdrawn_before_it_ran(
+	json!({"status":"withdrawn", "error":"AUTHORITY_WITHDRAWN", "effects_may_have_occurred": false}),
+	AgentStatus::Failed,
+	"external_agent_authority_withdrawn"
+)]
+#[case::withdrawn_while_it_ran(
+	json!({"status":"withdrawn", "error":"AUTHORITY_WITHDRAWN", "effects_may_have_occurred": true}),
+	AgentStatus::Uncertain,
+	"external_agent_authority_withdrawn"
+)]
+#[case::withdrawn_during_a_sign_in(
+	json!({"status":"authentication_required", "error":"AUTHORITY_WITHDRAWN"}),
+	AgentStatus::Uncertain,
+	"external_agent_authority_withdrawn"
+)]
 #[case::no_api_key(
 	json!({"status":"anthropic_api_key_required", "prompt_queued": false}),
 	AgentStatus::Rejected,
@@ -522,6 +537,11 @@ fn an_outbound_record_that_fetched_nothing_says_why(
 	Job::Failed,
 	"external_agent_failed",
 	"The External Agent's job failed."
+)]
+#[case(
+	Job::Withdrawn,
+	"external_agent_authority_withdrawn",
+	"The authority for the External Agent's job was withdrawn before it finished."
 )]
 #[case(
 	Job::MaterialChanged,

@@ -3,6 +3,7 @@
 use crate::agent_result::{
 	AgentResult, Explain, Explanation, Quote, QuoteAuthor, SameCall, ToolName,
 };
+use crate::capabilities::operations::withdrawal::AUTHORITY_WITHDRAWN;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -75,6 +76,8 @@ impl Explain for Admission {
 pub enum Job {
 	Cancelled,
 	Failed,
+	/// The authority the job ran under was withdrawn before it finished.
+	Withdrawn,
 	/// A material changed while it was staged, so the job was not started.
 	MaterialChanged,
 	Uncertain,
@@ -103,6 +106,13 @@ impl Explain for Job {
 			Self::Failed => (
 				agent_code!("external_agent_failed"),
 				statement!("The External Agent's job failed."),
+				Unknown,
+			),
+			Self::Withdrawn => (
+				agent_code!("external_agent_authority_withdrawn"),
+				statement!(
+					"The authority for the External Agent's job was withdrawn before it finished."
+				),
 				Unknown,
 			),
 			Self::MaterialChanged => (
@@ -199,6 +209,8 @@ const RECORD: [&str; 25] = [
 	"allowance_wait_ms",
 ];
 
+const EFFECTS_MAY_HAVE_OCCURRED: &str = "effects_may_have_occurred";
+
 /// A job receipt as the Agent reads it. A job that is running, or completed, is `done`; a
 /// status Aidash does not know is never `done`.
 pub fn result(receipt: Value) -> AgentResult {
@@ -208,6 +220,9 @@ pub fn result(receipt: Value) -> AgentResult {
 		Some("prepared" | "submitted" | "running" | "cancelling" | "completed") => {
 			return AgentResult::Done { data: receipt };
 		}
+		// A withdrawal during a sign-in leaves the status the job already had.
+		_ if receipt["error"] == AUTHORITY_WITHDRAWN => Job::Withdrawn,
+		Some("withdrawn") => Job::Withdrawn,
 		Some("cancelled") => Job::Cancelled,
 		Some("failed") if receipt[CAUSE] == MATERIAL_CHANGED => Job::MaterialChanged,
 		Some("failed") => Job::Failed,
@@ -236,6 +251,10 @@ pub fn result(receipt: Value) -> AgentResult {
 		Job::MaterialChanged => AgentResult::rejected(&error),
 		Job::ApiKeyRequired if queued == Some(false) => AgentResult::rejected(&error),
 		Job::Uncertain | Job::Unknown => AgentResult::uncertain(&error),
+		Job::Withdrawn if receipt[EFFECTS_MAY_HAVE_OCCURRED] == false => {
+			AgentResult::failed(&error, false)
+		}
+		Job::Withdrawn => AgentResult::uncertain(&error),
 		Job::Cancelled | Job::Failed => AgentResult::failed(&error, queued != Some(false)),
 		// A queued prompt may have had effects whatever stopped it.
 		Job::AuthenticationRequired
