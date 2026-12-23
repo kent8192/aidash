@@ -1,4 +1,4 @@
-//! Provider timeouts, Request Estimators and Projection Version declarations
+//! Provider timeouts, retired estimator overrides and Projection Version declarations
 //! survive registry HTTP requests, persisted local overrides and the database
 //! constraints.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
@@ -301,13 +301,13 @@ async fn projection_measurement_options_round_trip_without_changing_defaults(
 		"verified_at": now - chrono::Duration::minutes(1),
 		"expires_at": now + chrono::Duration::hours(1)
 	});
-	entry["config"]["estimate_diagnostics"] = json!({
-		"token_encoding":"o200k_base",
-		"calibrations":{"native":{"ratio_ppm":250000,"samples":20}}
-	});
+	entry["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_max_output_tokens");
 	// A Provider Route restricts OpenRouter routing, which needs a Provider
 	// Credential (#1169). This Node has no Secret Store, so the Keyless model
-	// refuses the route and round-trips only the estimate diagnostics.
+	// refuses the route and round-trips without a catalog maximum.
 	let refused = assert_json(
 		registrar
 			.post("/api/registry", &entry, "json")

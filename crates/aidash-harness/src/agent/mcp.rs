@@ -129,7 +129,13 @@ impl Executor<'_> {
 								},
 								_ => return Err(Error::Invalid("invalid MCP wait".into())),
 							}));
-							store.save_run(run, token, "execution.mcp_waiting").await?;
+							store
+								.save_run(
+									run,
+									token,
+									aidash_domain::run_state::RunEventKind::McpWaiting,
+								)
+								.await?;
 							return Ok(None);
 						}
 						Err(error) => {
@@ -201,7 +207,9 @@ impl Executor<'_> {
 				store
 					.reconciliation_request(run, token, &round_key, &prompt)
 					.await?;
-				store.save_run(run, token, "execution.waiting").await?;
+				store
+					.save_run(run, token, aidash_domain::run_state::RunEventKind::Waiting)
+					.await?;
 				return Ok(None);
 			}
 			let round = if invocation.status == "COMPLETED" {
@@ -210,53 +218,160 @@ impl Executor<'_> {
 					.ok_or_else(|| Error::Conflict("MCP round has no saved result".into()))?;
 				serde_json::from_value::<ToolRound>(raw)?
 			} else {
-				let (sender, mut inputs) = mpsc::channel(1);
+				enum McpRoundEvent {
+					Finished {
+						result: Result<ToolRound>,
+						refusal_note: Option<RefusalNote>,
+						visibility_stale: bool,
+					},
+					Input(LiveInput),
+				}
+				let (event_tx, mut event_rx) = mpsc::channel(2);
+				let (input_tx, mut input_rx) = mpsc::channel(1);
 				let state = run.clone();
-				let input_handler: Arc<dyn PluginInputs> = Arc::new(LiveInputs(sender));
+				let input_handler: Arc<dyn PluginInputs> = Arc::new(LiveInputs(input_tx));
 				let tool = Arc::clone(&call.tool);
 				// Freeze the payload of this send while live callbacks update
 				// the logical call's cumulative wait in the outer checkpoint.
 				let wire_checkpoint = checkpoint.clone();
 				let round_args = call.call.arguments.clone();
 				let round_key_owned = round_key.clone();
-				let mut future =
-					aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+				let task_scope = self.environment.capture_task_scope();
+				let step_times = timings::share();
+				let expected_epoch = call.visibility.expected_epoch();
+				let mut round_group: aidash_application::TaskGroup<()> =
+					aidash_application::TaskGroup::new();
+				// The round reads under the step's lease. A live input can make the
+				// step give the lease up and take it again while the round waits, so
+				// it is lent only for the start of the round.
+				let lease = call.guard.share_lease().await;
+				let forward_tx = event_tx.clone();
+				if let Err(error) = round_group.try_spawn_with_context(
+					outside,
+					independent_child_context(),
+					async move {
+						while let Some(input) = input_rx.recv().await {
+							if forward_tx.send(McpRoundEvent::Input(input)).await.is_err() {
+								break;
+							}
+						}
+					},
+				) {
+					return Err(Error::Conflict(error.to_string()));
+				}
+				let round_tx = event_tx;
+				if let Err(error) = round_group.try_spawn_root_with_context(
+					outside,
+					child_context(expected_epoch).under_lease(&lease),
+					move |child| {
 						Box::pin(async move {
-							tool.mcp_round(
-								child,
-								&state,
-								round_args,
-								&round_key_owned,
-								Some(&wire_checkpoint),
-								Some(input_handler),
-							)
-							.await
+							let (result, refusal_note) =
+								aidash_application::ports::execution::worker::run_in_task_scope(
+									task_scope,
+									step_times.during(refusal_note::scoped(tool.mcp_round(
+										child,
+										&state,
+										round_args,
+										&round_key_owned,
+										Some(&wire_checkpoint),
+										Some(input_handler),
+									))),
+								)
+								.await;
+							if let Some(note) = refusal_note.clone() {
+								refusal_note::set(note);
+							}
+							let visibility_stale =
+								aidash_application::task_group::visibility::current_epoch_is_stale(
+								);
+							let _ = round_tx
+								.send(McpRoundEvent::Finished {
+									result,
+									refusal_note,
+									visibility_stale,
+								})
+								.await;
 						})
-					});
+					},
+				) {
+					round_group.abort_and_join().await;
+					return Err(Error::Conflict(error.to_string()));
+				}
+				drop(lease);
 				let mut wire_remaining = std::time::Duration::from_secs(120);
+				let mut round_stale = false;
 				let result = loop {
 					let wire_started = tokio::time::Instant::now();
-					tokio::select! {
-						output = future.wait() => break (output.value, output.refusal_note),
-						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::upstream(aidash_application::upstream::Service::Mcp, "call tool", "MCP request timed out")), None),
-						Some(input) = inputs.recv() => {
+					match tokio::time::timeout(wire_remaining, event_rx.recv()).await {
+						Ok(Some(McpRoundEvent::Finished {
+							result,
+							refusal_note,
+							visibility_stale,
+						})) => {
+							round_stale = visibility_stale;
+							break (result, refusal_note);
+						}
+						Ok(Some(McpRoundEvent::Input(input))) => {
 							wire_remaining = wire_remaining.saturating_sub(wire_started.elapsed());
-							let answer = self.mcp_live_input(outside, run, token, &mut call, &checkpoint, input.id, input.request).await;
-							if answer.as_ref().is_err_and(|error| !matches!(error, Error::Invalid(code) | Error::Domain(aidash_domain::Error::Invalid(code)) if code.starts_with("MCP_"))) {
+							let answer = self
+								.mcp_live_input(
+									outside,
+									run,
+									token,
+									&mut call,
+									&checkpoint,
+									input.id,
+									input.request,
+								)
+								.await;
+							if answer.as_ref().is_err_and(|error| {
+								!matches!(
+									error,
+									Error::Invalid(code)
+										| Error::Domain(aidash_domain::Error::Invalid(code))
+										if code.starts_with("MCP_")
+								)
+							}) {
 								let error = answer.expect_err("failed input");
-								let _ = input.reply.send(Err(Error::Invalid("MCP_INPUT_CLOSED".into())));
-								self.environment.close_plugin_sessions(outside, run.id).await;
+								let _ = input
+									.reply
+									.send(Err(Error::Invalid("MCP_INPUT_CLOSED".into())));
+								round_group.abort_and_join().await;
+								self.environment
+									.close_plugin_sessions(outside, run.id)
+									.await;
 								return Err(error);
 							}
 							// A live callback checkpoints its own human wait while
 							// this wire round still owns the logical continuation.
 							if let Some(saved) = &run.state.tool()?.mcp {
-								checkpoint.waited_millis = checkpoint.waited_millis.max(saved.waited_millis);
+								checkpoint.waited_millis =
+									checkpoint.waited_millis.max(saved.waited_millis);
 							}
 							let _ = input.reply.send(answer);
 						}
+						Ok(None) => {
+							break (
+								Err(Error::Conflict("MCP round task ended unexpectedly".into())),
+								None,
+							);
+						}
+						Err(_) => {
+							break (
+								Err(Error::upstream(
+									aidash_application::upstream::Service::Mcp,
+									"call tool",
+									"MCP request timed out",
+								)),
+								None,
+							);
+						}
 					}
 				};
+				round_group.abort_and_join().await;
+				if round_stale {
+					return Err(Error::VisibilityChanged);
+				}
 				let delivered = DeliveredTool {
 					name: &call.call.name,
 					arguments: &call.call.arguments,
@@ -470,7 +585,7 @@ impl Executor<'_> {
 						run.revision = waiting.revision;
 						saved_wait = true;
 					}
-					call.guard.suspend().await?;
+					call.guard.release().await?;
 					call.visibility.suspend().await?;
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 					call.visibility.resume().await?;
@@ -507,8 +622,10 @@ impl Executor<'_> {
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
-				let sample =
-					SamplingRequest::parse(&request.params, model.provider_max_output_tokens)?;
+				let sample = SamplingRequest::parse(
+					&request.params,
+					model.provider_max_output_tokens.unwrap_or(u32::MAX),
+				)?;
 				if let Some(saved) = self
 					.environment
 					.store()
@@ -682,13 +799,9 @@ impl Executor<'_> {
 			context: ModelContext::Sampling(SamplingContext {
 				sampling_messages: sample.messages,
 			}),
-			max_output_tokens: sample.max_tokens,
-			disable_provider_transforms: true,
+			max_output_tokens: Some(sample.max_tokens),
 			..Default::default()
 		};
-		request
-			.fit_output(model.context_window, sample.max_tokens as usize)
-			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
 		let model_call = aidash_domain::model_call::Dispatch::new(
 			aidash_domain::model_call::Purpose::McpSampling,
 			&request,
@@ -719,10 +832,6 @@ impl Executor<'_> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						// Sampling does not render the Run's context projection.
-						shadow_estimates: Vec::new(),
-						estimate: request.request_estimate(),
-						calibration_sample: false,
 						cache_identity: None,
 					},
 				)
@@ -734,7 +843,7 @@ impl Executor<'_> {
 				return Err(error);
 			}
 			let preparing = async {
-				call.guard.suspend().await?;
+				call.guard.release().await?;
 				call.visibility.suspend().await?;
 				store.start_inference(run, token, attempt).await
 			}
@@ -765,34 +874,85 @@ impl Executor<'_> {
 			)
 			.await;
 			let progress = Arc::new(progress);
+			enum SamplingRace {
+				Interrupted,
+				Revoked,
+				Completed {
+					result: Result<aidash_domain::provider::ModelResponse>,
+					retry: aidash_application::model_calls::PlanRetry,
+				},
+			}
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, i64::MAX);
+			let task_scope = self.environment.capture_task_scope();
+			let step_times = timings::share();
 			let infer_provider = Arc::clone(&provider);
 			let infer_progress = Arc::clone(&progress);
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
-			let infer =
-				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			let mut group: aidash_application::TaskGroup<SamplingRace> =
+				aidash_application::TaskGroup::new();
+			if let Err(error) =
+				group.try_spawn_with_context(outside, independent_child_context(), async move {
+					let _ = interruption_watch.await;
+					SamplingRace::Interrupted
+				}) {
+				return Err(Error::Conflict(error.to_string()));
+			}
+			let (recheck, refusal) = InferenceRecheck::start(outside, Some(call.guard)).await?;
+			if let Some(refusal) = refusal
+				&& let Err(error) =
+					group.try_spawn_with_context(outside, independent_child_context(), async move {
+						let _ = refusal.await;
+						SamplingRace::Revoked
+					}) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			if let Err(error) = group.try_spawn_root_with_context(
+				outside,
+				independent_child_context(),
+				move |child| {
 					Box::pin(async move {
-						let result = timings::model(infer_provider.infer_attempt(
-							child,
-							infer_request,
-							infer_progress.as_ref(),
-							&mut infer_retry,
-						))
-						.await
-						.and_then(aidash_application::model_calls::require_parsed_arguments);
-						(result, infer_retry)
+						let (result, retry) =
+							aidash_application::ports::execution::worker::run_in_task_scope(
+								task_scope,
+								step_times.during(async move {
+									// Sampling has no turn in which the model could correct
+									// broken arguments (#1193).
+									let result = timings::model(infer_provider.infer_attempt(
+										child,
+										infer_request,
+										infer_progress.as_ref(),
+										&mut infer_retry,
+									))
+									.await
+									.and_then(
+										aidash_application::model_calls::require_parsed_arguments,
+									);
+									(result, infer_retry)
+								}),
+							)
+							.await;
+						SamplingRace::Completed { result, retry }
 					})
-				});
-			let result = tokio::select! {
-				// Sampling has no turn in which the model could correct broken arguments (#1193).
-				output = infer.join() => {
-					output.apply_refusal_note();
-					let (result, retry) = output.value;
+				},
+			) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			let winner = group.join_first().await;
+			winner.apply_refusal_note();
+			// A check that already started still decides, whoever won the race.
+			let mut checked = recheck.finish().await;
+			let result = match winner.value {
+				SamplingRace::Interrupted => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
+				SamplingRace::Revoked => Err(refused(std::mem::replace(&mut checked, Ok(())))),
+				SamplingRace::Completed { result, retry } => {
 					plan_retry = retry;
 					result
 				}
-				_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-				error = wait_for_inference_refusal(call.guard) => Err(error),
 			};
 			let outcome = match &result {
 				Ok(response) => UsageOutcome::Completed(response.reported.clone()),
@@ -810,6 +970,7 @@ impl Executor<'_> {
 				},
 			};
 			cache::settle(
+				outside,
 				store,
 				run,
 				attempt.0,
@@ -835,9 +996,9 @@ impl Executor<'_> {
 			.await?;
 			if let Some(reservation) = reservation {
 				match &result {
-					Ok(response) => reservation.settle(response).await?,
+					Ok(response) => reservation.settle(outside, response).await?,
 					Err(error) => match error.terminal_usage() {
-						Some(response) => reservation.settle(response).await?,
+						Some(response) => reservation.settle(outside, response).await?,
 						None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
 							reservation.abort().await?
 						}
@@ -850,6 +1011,7 @@ impl Executor<'_> {
 					.resume()
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
+				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
 					.resume()
 					.await

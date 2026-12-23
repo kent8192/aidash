@@ -58,6 +58,18 @@ struct Fixture {
 	split: bool,
 	/// Fail every dispatch after this many, as a later batch on one Route would.
 	fail_after_batch: Option<usize>,
+	/// Optional expected Visibility Epoch passed in `Judgement`.
+	expected_visibility_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
+	/// Optional per-batch callback keyed by batch question IDs.
+	batch_hook: Option<
+		std::sync::Arc<
+			dyn Fn(
+					&[String],
+				) -> Option<std::result::Result<BTreeMap<String, Probability>, DispatchError>>
+				+ Send
+				+ Sync,
+		>,
+	>,
 	saved: Mutex<Saved>,
 }
 impl Fixture {
@@ -73,6 +85,8 @@ impl Fixture {
 			fail_commit: false,
 			split: false,
 			fail_after_batch: None,
+			expected_visibility_epoch: None,
+			batch_hook: None,
 			saved: Mutex::new(Saved::default()),
 		}
 	}
@@ -138,7 +152,12 @@ impl DecisionAuthority for Fixture {
 }
 #[async_trait]
 impl DecisionJournal for Fixture {
-	async fn recover(&self, decision: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut crate::OutsideTx,
+		decision: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		let saved = self.saved.lock().unwrap();
 		Ok(saved
 			.permits
@@ -159,7 +178,11 @@ impl DecisionJournal for Fixture {
 			})
 			.collect())
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		let mut saved = self.saved.lock().unwrap();
 		if saved.permits.len() >= self.allowance {
 			return Err(Error::Context(Failure::DeciderCallsExhausted));
@@ -173,6 +196,7 @@ impl DecisionJournal for Fixture {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -184,7 +208,11 @@ impl DecisionJournal for Fixture {
 			.insert(permit.record.attempt, (status, answers.cloned()));
 		Ok(())
 	}
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(
+		&self,
+		_: &mut crate::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()> {
 		if self.fail_commit {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
@@ -278,6 +306,11 @@ impl PreparedDispatch for Dispatch<'_> {
 				)
 				.into());
 			}
+		}
+		if let Some(hook) = &self.fixture.batch_hook
+			&& let Some(outcome) = hook(&self.questions)
+		{
+			return outcome;
 		}
 		match self
 			.fixture
@@ -431,6 +464,7 @@ async fn rule_as(fixture: &Fixture, case: Case, binding: Restrictions) -> Result
 						instructions: "You are the reporting agent.",
 						pending: &pending,
 						tool: &tool,
+						expected_visibility_epoch: fixture.expected_visibility_epoch,
 					},
 				)
 				.await
@@ -693,6 +727,24 @@ async fn an_allowance_spent_on_a_later_route_still_leaves_the_call_to_a_person()
 	assert!(matches!(ruling, Ruling::AllowanceSpent), "{ruling:?}");
 	assert_eq!(fixture.dispatched(), [0]);
 	assert!(fixture.recorded().is_empty());
+
+	// Arrange: the first of two batches on one Route is refused after it used
+	// the last call.
+	let fixture = Fixture {
+		allowance: 1,
+		..Fixture::new(Mode::Enforce).split()
+	}
+	.replying(0, Reply::Refused);
+
+	// Act
+	let ruling = rule_as(&fixture, Case::new(), Restrictions::default())
+		.await
+		.unwrap();
+
+	// Assert
+	assert!(matches!(ruling, Ruling::AllowanceSpent), "{ruling:?}");
+	assert_eq!(fixture.dispatched(), [0]);
+	assert!(fixture.recorded().is_empty());
 }
 
 #[tokio::test]
@@ -808,4 +860,114 @@ async fn a_decision_that_cannot_be_recorded_is_a_fault_and_settles_nothing() {
 
 	assert!(matches!(result, Err(Error::Conflict(_))));
 	assert!(fixture.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn stale_expected_visibility_epoch_swallowed_in_batch_refuses_adoption_and_commits_nothing() {
+	use crate::task_group::{ExpectedVisibilityEpoch, visibility};
+
+	let mut fixture = Fixture::new(Mode::Enforce).split();
+	fixture.expected_visibility_epoch = Some(ExpectedVisibilityEpoch(7));
+	fixture.batch_hook = Some(std::sync::Arc::new(|questions| {
+		assert_eq!(
+			visibility::current_expected_epoch(),
+			Some(ExpectedVisibilityEpoch(7))
+		);
+		// Swallow the staleness error locally and still return valid answers.
+		let err = visibility::check_expected_epoch(8).unwrap_err();
+		assert_eq!(err.expected, 7);
+		assert_eq!(err.observed, 8);
+		Some(Ok(questions
+			.iter()
+			.map(|id| (id.clone(), Probability::new(0.0).unwrap()))
+			.collect()))
+	}));
+
+	let ruling = rule_as(&fixture, Case::new(), fixture.binding.clone()).await;
+
+	assert!(
+		matches!(ruling, Err(Error::VisibilityChanged)),
+		"expected VisibilityChanged, got {ruling:?}"
+	);
+	assert!(
+		fixture.recorded().is_empty(),
+		"stale judgement must never commit Blocked(Unavailable) evidence"
+	);
+	assert_eq!(
+		fixture.dispatched().len(),
+		1,
+		"second batch must not dispatch once the first observed staleness"
+	);
+}
+
+#[tokio::test]
+async fn split_batches_merge_refusal_notes_in_call_order_and_keep_error_priority() {
+	use crate::authorization::refusal_note::{self, Note};
+	use aidash_domain::tool::RefusalCheck;
+
+	let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let hook_calls = std::sync::Arc::clone(&calls);
+	let mut fixture = Fixture::routed(
+		Mode::Enforce,
+		vec![DeciderRoute::jev("typesafe/jev-1.14"), clef()],
+	)
+	.split();
+	fixture.batch_hook = Some(std::sync::Arc::new(move |_| {
+		let index = hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		if index == 0 {
+			refusal_note::set(Note::new(RefusalCheck::Policy, Some("batch.0")));
+			Some(Err(DispatchError::Refused(403)))
+		} else {
+			refusal_note::set(Note::new(RefusalCheck::Catalog, Some("batch.1")));
+			Some(Err(Error::upstream(
+				crate::upstream::Service::ModelProvider,
+				"route decision",
+				"later outage",
+			)
+			.into()))
+		}
+	}));
+
+	let (evidence, note) = refusal_note::within(async {
+		let evidence = judge(&fixture).await;
+		(evidence, refusal_note::take())
+	})
+	.await;
+
+	assert_eq!(
+		note,
+		Some(Note::new(RefusalCheck::Catalog, Some("batch.1"))),
+		"notes merge in call order (batch 0 then batch 1)"
+	);
+	// Refused (non-external, stop=true) beats DeciderOutage, so Route 1 is never asked.
+	assert_eq!(fixture.dispatched(), [0, 0]);
+	assert_eq!(evidence.failed_routes, [0]);
+	assert_eq!(evidence.verdict, Verdict::Blocked(BlockReason::Unavailable));
+}
+
+#[tokio::test]
+async fn split_batches_keep_ordered_attempts_and_deterministic_evidence_id() {
+	let fixture = Fixture::new(Mode::Enforce)
+		.split()
+		.replying(0, Reply::Answers([0.1, 0.2, 0.3, 0.4, 0.1]));
+	let first = judge(&fixture).await;
+	let second = judge_as(&fixture, Case::new().resumed(), fixture.binding.clone())
+		.await
+		.unwrap();
+
+	assert_eq!(first.attempts.len(), 2);
+	assert_eq!(first.answers.len(), 5);
+	assert_eq!(second.id, first.id);
+	assert_eq!(
+		second
+			.attempts
+			.iter()
+			.map(|attempt| attempt.id)
+			.collect::<Vec<_>>(),
+		first
+			.attempts
+			.iter()
+			.map(|attempt| attempt.id)
+			.collect::<Vec<_>>()
+	);
 }

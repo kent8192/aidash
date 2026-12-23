@@ -145,6 +145,38 @@ pub struct DriveJobsRow {
 	pub attempts: i64,
 	#[field(null = true)]
 	pub retry_at: Option<DateTime<Utc>>,
+	/// Immutable token generated per job claim so staging reservations and
+	/// renewals stay fenced to one claim generation across lease extensions.
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+}
+
+#[model(app_label = "execution", table_name = "drive_job_staging")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveJobStagingRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_job_staging_drive_jobs_fkey",
+		db_index = false
+	)]
+	pub job: ForeignKeyField<DriveJobsRow>,
+	#[field]
+	pub owner_token: Uuid,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field]
+	pub size: i64,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field]
+	pub lease_until: DateTime<Utc>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }
 
 #[model(app_label = "execution", table_name = "drive_job_blobs")]

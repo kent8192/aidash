@@ -1,5 +1,72 @@
 # Aidash native migration history
 
+For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
+`app_run_reads` (referencing `task_executions(tenant, id)`) and
+`app_read_audit` (with partial unique indexes that coalesce allowed reads
+per policy revision while recording every denial) after
+`workspaces/0149_collections_state`, using only typed Reinhardt operations.
+
+`workspaces/0151_app_aidash_data_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all three tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0152_app_aidash_data_state` registers ORM
+migration state for the three tables (including the `app_run_reads_run_fkey`
+relation) without issuing DDL.
+
+For #1655, `workspaces/0147_collections` adds the five versioned collection
+tables (`collections`, `collection_rules`, `collection_records`,
+`collection_record_versions` and `collection_unique_values`) after
+`workspaces/0144_thread_card_relation`, extends `duty_triggers` with nullable
+`collection_name` and `filter_json` plus a partial `data_change` lookup
+index, and updates `duty_triggers_kind_check` and `duty_events_source_check`
+to admit `data_change`. It uses only typed Reinhardt operations.
+
+`workspaces/0148_collections_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all five collection tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0149_collections_state` registers ORM
+migration state for the five tables and the two new `duty_triggers` columns
+without issuing DDL.
+
+`registry/0130_collection_tools` backs up and replaces
+`public.aidash_descriptor_is_valid(jsonb)` after
+`registry/0129_queue_resume_tool` to allow the four
+`core.collections@1` built-in operations (`collection_create`,
+`collection_rule_set`, `record_query` and `record_write`, with matching
+`default_alias`) and reject those operation names under other providers.
+Reinhardt has no typed operation for PostgreSQL function bodies, so the
+forward and reverse DDL live in SQL assets under `registry/sql/`. The reverse
+migration switches to `aidash.scope = 'deployment'` to scan all Tenants and
+refuses reversal (SQLSTATE `55000`) while any registered tool declares
+`core.collections@1` or one of those four operations.
+
+For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
+validator after `registry/0129_internal_preinstalled_tools`.
+The registered `queue_resume` operation uses the Conductor provider and the
+existing task plan read contract. Reinhardt has no typed operation for
+PostgreSQL function bodies. The reverse migration checks every Tenant and
+refuses to remove the validator while any registered tool uses the operation.
+
+For #2075 (ADR 0253), `registry/0133_conductor_decision_tools` extends the same
+validator after `registry/0132_accepted_inputs_query_policy` to admit
+the Conductor's `taint_confirm`, `taint_waive` and `pilot_decide`. Reinhardt has
+no typed operation for PostgreSQL function bodies. The reverse migration checks
+every Tenant and refuses while any registered tool uses one of them.
+
+`execution/0310_merge_placement_and_journals` joins the placement and cache
+history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
+joins Drive index staging with Tenant Dreaming. Both preserve the migration
+identifiers on each branch and make no schema or data changes.
+
+For #1969, `registry/0129_internal_preinstalled_tools` extends the Registry
+descriptor validator to admit Internal Preinstalled Memory operations.
+Reinhardt has no typed operation for PostgreSQL function bodies. Reversal
+refuses to invalidate registered descriptors across Tenants.
+
 For #1673, `execution/0305_event_publication` prepares the optional event
 buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
 session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
@@ -45,6 +112,20 @@ task plan read contract. The two recipient operations are intrinsic.
 Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
 migration checks every Tenant and refuses to remove the validator while
 any registered tool uses the operation.
+
+For #2098, `registry/0134_request_reply` extends the same validator after
+`registry/0128_merge_topology_and_external_agent_descriptor`. Conductor
+0.1.17 answers Conductor Requests with `request_reply` (ADR 0240), a
+Conductor provider operation with the task plan read's descriptor shape;
+without it every Tenant creation fails the `registry_tool_config` check. The
+reverse migration checks every Tenant and refuses while any registered tool
+declares `request_reply`.
+
+For #2016, `registry/0135_extraction_claims` adds `claim_id` to
+`agent_knowledge_extractions`. The ID names one claim of a Reference Document
+extraction, so a worker can tell its own claim from a later one after a lapse,
+a cancellation or a lost COMMIT reply (ADR 0233, section 4). A typed operation
+adds the nullable column; there is no backfill.
 
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
@@ -1464,6 +1545,13 @@ replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
 
+Issue #1933 adds `execution/0303_provider_usage`. Historical estimates remain
+on Usage Records. New records leave these fields null and the obsolete
+calibration sample table is removed. `registry/0129_keyless_output` permits
+Keyless models to omit the provider output maximum. `execution/0322_merge_provider_usage`
+and `registry/0131_merge_registry_tools_and_keyless_output` join those heads
+with `develop/0.1.0` without schema or data changes.
+
 `execution/0306_upload_transfer_leases` adds nullable fields to the physical
 reservation ledger from 0118. A transfer keeps its own UUID and deadline.
 The tus ID identifies the protected upload and survives termination until
@@ -1488,3 +1576,189 @@ placement wait fence and cache retention. Both are empty migrations. Keep
 the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
+
+`execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
+Apply it before deploying the readers in ADR 0239. Roll back writers and
+readers before reversing the column addition. Reversal loses delivery proof.
+
+`identity/0185_cache_placement` gives the server and worker the same
+Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
+privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
+Apply before starting the new binary. Old cache entries expire under their
+old keys. Roll the binaries back before dropping the function.
+
+`execution/0323_task_settlements` (after `execution/0322_merge_provider_usage`)
+creates `execution_task_settlements` and
+`execution_external_effect_acknowledgements` (ADR 0253, #2075). Both are keyed
+by Tenant first, because one database can hold the Home and the executing side
+of a Run in different Tenants. Checks tie each subject to its identifiers and
+its dispositions. It also adds the nullable `space_ancestor_seq` to
+`execution_task_layers`, which records the Folds that the Space Base of a layer
+rests on. `workspaces/0154_task_abandoned_by_run` records which Run and
+which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
+(after both) creates `workspace_deliverable_lineage_events`, adds the nullable
+`deliverable_id` to `channel_attachments`, which names the Deliverable an
+attachment is a copy of, and lets a Task name the deliverable of a closed Root
+that it corrects. The raw SQL of 0323 and 0155
+covers only what Reinhardt has no typed operation for: forced row-level
+security, Tenant policies, identity and expression indexes, partial and
+descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a
+Task that failed before 0323 has no settlement and cannot be resumed (ADR 0253
+Section 1). This is an intentional breaking change before the first deployment.
+Reversal drops the recorded settlements. Reversing 0155 is refused with
+SQLSTATE `55000` while a Task corrects a closed Root or a confirmed Deliverable
+Taint exists, because the older schema has no place for either. That guard is a
+read-only block that runs before any DDL, which Reinhardt cannot express.
+
+`identity/0186_remote_execution_resume` (after `identity/0185_cache_placement`)
+adds the nullable `resume` column to `authorization_remote_execution` (ADR 0253
+Section 5). The Home keeps the last resume it sent for a grant there, so it can
+send the same one again or end the Task as it was when the Node refuses.
+Reversal drops it, and a resume whose answer was lost can no longer be repeated.
+
+`registry/0132_accepted_inputs_query_policy` replaces
+`public.aidash_source_declaration_is_valid(jsonb,text)` so a Context Source
+declaration must name the `accepted-inputs-first@1` Query Policy (ADR 0249,
+#2135). The upgrade refuses (SQLSTATE `55000`) while a stored definition or a Run
+Binding snapshot uses the retired `task-inputs@1`, either by name or because its
+declaration omits `query`, which meant the same. A published package never
+blocks it: its row is immutable history, and installation refuses one that names
+the retired policy and pins the current one where a package names none.
+Snapshots of the built-in Memory are
+exempt, because Rust still recognizes the bytes of the release that admitted
+those Runs. No stored bytes are rewritten. A definition without a
+`context_source` declares no policy and does not block the upgrade; its adapter
+uses the query order of the running release.
+Reverse migration restores the 0045 body.
+
+`execution/0324_external_agent_profile_holds` (database-only, after
+`0323_task_settlements`) creates `external_agent_profiles`,
+`external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
+foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
+in SQL assets (ADR 0252). `external_agent_profiles.due_at` says when a hold must be
+looked at again and has a partial index, so the sweep reads only due accounts;
+`external_agent_aimd_signals.retry_after_until` says until when a throttled harness
+asked to wait. `execution/0325_external_agent_profile_holds_state`
+records the matching ORM state.
+
+`execution/0326_settle_wait_state` (after `0325_external_agent_profile_holds_state`)
+gives `settle_requests` a `request_id` and moves every Run whose request is in
+flight to the Settle Wait state that names it (ADR 0227 Section 1). It also
+replaces `aidash_stint_transition()`, so that entering Settle Wait does not end
+the Stint. Apply it before starting the new binary. Reversal puts each waiting
+Run back in the phase it resumes.
+
+`execution/0327_conductor_request_ledgers` (after `0326_settle_wait_state`)
+creates `conductor_request_ledgers`,
+one row per Card holding its Conductor Request ledger (ADR 0240). The Card
+Writer writes it only while it holds the Card's `card_heads` row. SQL assets
+add the tenant-scoped foreign key to `threads`, the forced Tenant row policy
+and the partial index the 30-second Card sweep reads, which Reinhardt has no
+typed operations for. Nothing is backfilled: a Card gets its row when its
+Conductor (0.1.17 or later) runs with `[deployment] conductor_requests_enabled`.
+Roll back the writers before reversing it; reversal drops every open request.
+
+`execution/0328_blob_deletion_fencing` (after `execution/0327_conductor_request_ledgers`)
+prepares blob I/O outside transactions (ADR 0255, #2101, #1903). Every
+`core_blob_uploads` reservation now names its `purpose`: existing rows are
+backfilled to `object`, or `tus` when they carry a transfer ID. Staging
+reservations (`snapshot`, `checkpoint_tree`, `fold`, `stint_rebase`,
+`space_base`) must also name an `owner_id`, a digest, a lease and a positive
+`storage_generation`; object and tus reservations get theirs together with
+their digest. `core_blobs.storage_generation` names the generation-scoped key a
+catalogued blob lives under. It has no default and is `NOT NULL`: a store
+written by an earlier build is not supported, so the migration refuses a
+database that catalogues any blob. Create such a database again.
+`core_blob_deletions` holds one deleting marker per Tenant digest while a
+collector deletes one generation's object outside any transaction; it has the
+same forced Tenant row policy as the other blob tables. The server draws
+storage and deletion generations at random, so that Cells with their own
+databases never pick the same key on shared object storage; the database holds
+no allocator. Typed operations create the columns, checks, indexes and table.
+`purpose` has no default and an older binary neither writes it nor honours
+markers and generation keys, so this migration needs the standard upgrade
+order: scale the server and every worker to zero, let them drain, migrate, then
+start the new version. Raw SQL is used only for the row policy
+and the purpose backfill, which Reinhardt cannot express, and for the
+reverse-only preconditions. Before reversing, stop every writer and let
+collection finish: the downgrade refuses while any reservation bound to a
+generation, catalogued blob or deleting marker remains, because an older binary
+reads no generation keys and knows no markers. Once the new version has stored a
+blob, go back by restoring the backup taken before the upgrade.
+
+`execution/0329_checkpoint_trees` (after `execution/0328_blob_deletion_fencing`)
+and its state-only companion `execution/0330_checkpoint_trees_state` add
+Checkpoint Trees (ADR 0255, #2101, #1903). A saved checkpoint records
+its fixed capture provenance (input base and inherited versions, Space
+ancestor with its position in the lineage log, patch provenance as JSON, capture Task generation, derivation
+format and archive size) and its materialization (state, counted attempts,
+error, request and update times, the three published versions and the
+retained and restore byte counts). CHECKs tie the states together: a ready
+tree names all three versions and both byte counts, only a saved checkpoint
+has an in-flight or published tree, and an error kind always comes with
+its detail. Tenant-scoped foreign keys pin every input and output version.
+`execution_space_base_versions.constructing_for` names the checkpoint whose
+tree is still building a version; the version collector keeps such a row
+only while that tree is pending. Layer commands gain `command_kind`
+(`lifecycle` or `materialize_checkpoint`), a cascading `checkpoint_id` and a
+claim token and expiry, so the Layer outbox never runs a materialize command
+and the dedicated Materializer claims at most one per checkpoint. A
+snapshot's input pin in `execution_layer_captures` also records the Space
+ancestor and patch version, so a rebase while the snapshot streams cannot
+collect a version its capture provenance is about to name. Capacity
+waits gain the checkpoint they pinned, so a capacity deadline never bounces a
+wait whose checkpoint is still being captured or materialized, and a shortage
+in between does not lose the pin. Commands and waits name a checkpoint of
+their own Tenant. Typed operations create every column and index and every
+other constraint. Raw SQL is used only for the wait's foreign key, whose
+`SET NULL (checkpoint_id)` keeps the Tenant and has no typed form, and for the
+reverse-only drain checks. An older binary cannot read a materialize command and
+would collect the inputs of a pending tree, so the upgrade order of 0328 applies:
+drain the server and every worker, migrate, then start the new version (ADR 0255,
+Compatibility gate). Before
+reversing, stop the
+Materializer and let it drain: the downgrade refuses while any materialize
+command or version under construction remains, because an older binary
+cannot parse the command and would read the version as published.
+
+For #2016, `execution/0331_activation_wake_schedule` stores on each Run what
+wakes it (`wake_kind`) and when (`next_wake_at`), so that an activation scan
+finds its candidates read-only through an index (ADR 0257). Typed operations add
+both columns. Raw SQL is used for the CHECK constraint, the partial and
+expression indexes, the PL/pgSQL functions and triggers that keep the columns
+current, and the backfill of existing Runs. A wait that the domain cannot decode
+is due at once, so that it is repaired. `aidash_compute_task_execution_wake`
+repeats the domain's wake rules: a change to `due()` or to a waiting state needs
+a migration that replaces the function. The reverse migration restores the
+earlier activation triggers.
+
+`execution/0332_card_judge_requests` adds the queue through which a Work Queue
+judgment reaches the Card Writer (ADR 0233, section 3). Its `card_id` only
+routes the request and has no foreign key, because a worker that adds a request
+must not lock the Card. A typed operation creates the table. Raw SQL is used for
+the Tenant-scoped foreign keys, the CHECK and uniqueness constraints, the
+partial indexes, the default of `created_at` and row level security. Before
+reversing, stop the judges and let the Card Writer apply every waiting request:
+the reverse migration drops the table with the requests it still holds.
+
+`execution/0333_drive_job_staging` and its state-only companion
+`execution/0334_drive_job_staging_state` let a Drive job upload without an open
+transaction (ADR 0234, #2015). `drive_jobs.owner_token` fences the claim of one
+worker, and `drive_job_staging` holds one leased row per job and digest from
+before the upload until the publication. `core_blob_uploads` accepts the
+purpose `drive_job`, whose `owner_id` is the job. Raw SQL is used only for the
+forced Tenant row policy.
+
+`identity/0187_plan_refresh_claims` and its state-only companion
+`identity/0188_plan_refresh_claims_state` add
+`plan_connection_refresh_claims`, one row per Plan Connection that leases a
+token refresh, a disconnect or a retirement to one worker while it talks to the
+provider outside a transaction (ADR 0007, ADR 0234).
+`identity/0189_oauth_client_changes` reserves an OAuth Client for one change
+while its secret is written, and `identity/0190_retired_secret_resources` keeps
+the name of a deleted Secret Store resource: `credential_store_resources` for the
+PostgreSQL Store, and the Deployment-wide `retired_secret_names`, which outlives
+a Tenant's purge, for a Store outside the database.
+`identity/0191_identity_restorations` records a restoration of an External
+Identity before the common authentication service is asked for it, so that one
+whose administrator lost the grant meanwhile is withdrawn (ADR 0234).

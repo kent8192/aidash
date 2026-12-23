@@ -1,5 +1,6 @@
 //! Live authority and source revisions are held through all four recall arms and delivery.
 use super::{access::Lease, candidates, native_memory as repository, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::semantic::services::{memory_models::Models, native_memory as service};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::ports::{VectorIndex, memory::*};
@@ -10,7 +11,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -29,11 +30,53 @@ pub(crate) struct Scope<'a, 'scope> {
 
 /// Opens a fresh short-lived [`Lease`] for each Memory Read or Write phase so
 /// no database transaction spans a provider call (ADR 0234).
-#[async_trait]
 pub(crate) trait PhaseLease: Send + Sync {
-	async fn open(&self, writes: bool) -> Result<Lease<'static>>;
+	fn with_lease<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		writes: bool,
+		work: Box<
+			dyn for<'l, 'a> FnOnce(
+					&'l mut Lease<'a>,
+					aidash_application::outside_tx::Within<'a, 'o>,
+				) -> futures_util::future::BoxFuture<'l, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Collect any unconfirmed Peer notices observed before finishing a lease.
 	fn drain(&self, _lease: &mut Lease<'_>) {}
+}
+
+pub(crate) async fn with_phase<'o, T: Send + 'static>(
+	open: &'o dyn PhaseLease,
+	outside: &'o mut aidash_application::OutsideTx,
+	writes: bool,
+	work: impl for<'l, 'a> FnOnce(
+		&'l mut Lease<'a>,
+		aidash_application::outside_tx::Within<'a, 'o>,
+	) -> futures_util::future::BoxFuture<'l, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	open.with_lease(
+		outside,
+		writes,
+		Box::new(move |lease, within| {
+			Box::pin(async move {
+				let value = work(lease, within).await?;
+				*slot_for_work.lock().expect("phase lease slot") = Some(value);
+				Ok(())
+			})
+		}),
+	)
+	.await?;
+	slot.lock()
+		.expect("phase lease slot")
+		.take()
+		.ok_or_else(|| Error::Internal("phase lease lost its value".into()))
 }
 
 /// [`MemoryPhases`] backed by fresh PostgreSQL transactions opened per phase.
@@ -58,22 +101,45 @@ impl NativePhases<'_> {
 		> + Send,
 	) -> aidash_application::Result<T> {
 		outside.assert_current_task("NativePhases::run_phase");
-		let mut lease = self.open.open(writes).await?;
-		let mut scope = Scope {
-			store: self.store,
-			lease: &mut lease,
-			models: self.models,
-			delivered: self.delivered,
-			start_keyword_scores: self.start_keyword_scores.as_deref_mut(),
-			reopened: self.reopened,
-		};
-		let result = work(&mut scope).await;
+		let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+		let slot_for_work = std::sync::Arc::clone(&slot);
+		let store = self.store;
+		let models = self.models;
+		let open = self.open;
+		let delivered = &mut *self.delivered;
+		let start_keyword_scores = self.start_keyword_scores.as_deref_mut();
+		let reopened = self.reopened;
+		let result = open
+			.with_lease(
+				outside,
+				writes,
+				Box::new(move |lease, _within| {
+					Box::pin(async move {
+						let mut scope = Scope {
+							store,
+							lease,
+							models,
+							delivered,
+							start_keyword_scores,
+							reopened,
+						};
+						let value = work(&mut scope).await;
+						open.drain(lease);
+						let value = value.map_err(Error::from)?;
+						*slot_for_work.lock().expect("native phase slot") = Some(value);
+						Ok(())
+					})
+				}),
+			)
+			.await;
 		self.reopened = true;
-		self.open.drain(&mut lease);
-		lease
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
+		result.map_err(aidash_application::Error::from)?;
+		slot.lock()
+			.expect("native phase slot")
+			.take()
+			.ok_or_else(|| {
+				aidash_application::Error::Internal("native phase lost its value".into())
+			})
 	}
 }
 
@@ -137,30 +203,62 @@ fn automatic_changes(
 	Ok(changes)
 }
 
+/// Store the facts of one part of a versioned source as Units, for a Duty that
+/// keeps them. The caller has authorized the answers of all parts. Units stored
+/// earlier would outlive an answer that is set aside, and a second answer could
+/// not use its operation ID again. `lease` is one opened to write.
+pub(crate) async fn store_source_facts(
+	lease: &mut Lease<'_>,
+	models: &Models,
+	source: &Evidence,
+	part: usize,
+	facts: &[Content],
+) -> Result<()> {
+	if !models.shadow_units() {
+		return Ok(());
+	}
+	let operation_id =
+		crate::semantic::native_memory::request_id(models.operation, &format!("part:{part}"))?;
+	let changes = automatic_changes(operation_id, source, facts)?;
+	if changes.is_empty() {
+		return Ok(());
+	}
+	repository::mutate_versioned(
+		lease,
+		&Mutation {
+			operation_id,
+			provider: models.provider.clone(),
+			bank: models.bank.clone(),
+			changes,
+		},
+		&models.policy.bounds,
+		models.managed_pin().ok_or(Error::Forbidden)?,
+	)
+	.await?;
+	Ok(())
+}
+
 impl Scope<'_, '_> {
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
 		let bank_id = repository::bank_id(self.lease, bank, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let revision: i64 = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("revision"))
-				.from(Alias::new("memory_banks"))
-				.and_where(Expr::col("id").eq(Expr::value(bank_id)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+		let authority = self.authority_revision(bank).await?;
+		let mut revision_query = Query::select();
+		revision_query
+			.column(Alias::new("revision"))
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col("id").eq(Expr::value(bank_id)));
+		let keys = vec![LockKey::Uuid(bank_id)];
+		let behavior = lock_order::late(self.lease.tx(), LockResource::MemoryBanks, &keys);
+		let revision: i64 = lock_order::scalar_one(
+			self.lease.tx().as_mut(),
+			LockResource::MemoryBanks,
+			keys,
+			LockMode::Share,
+			behavior,
+			revision_query,
 		)
-		.scalar_one(&mut **self.lease.tx())
-		.await?;
-		let authority: Option<i64> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("revision"))
-				.from(Alias::new("authorization_bundles"))
-				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **self.lease.tx())
 		.await?;
 		Ok(serde_json::to_string(&(
 			revision,
@@ -168,12 +266,33 @@ impl Scope<'_, '_> {
 			self.lease.saved()?,
 		))?)
 	}
+	/// Keep the Tenant's policy revision (140) with what is read under it. The
+	/// bank is usually held already, so this row is never waited for then.
+	async fn authority_revision(&mut self, bank: &Bank) -> Result<Option<i64>> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("revision"))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col("tenant").eq(bank.tenant.as_str()));
+		let keys = vec![LockKey::Text(bank.tenant.clone())];
+		let behavior = lock_order::late(self.lease.tx(), LockResource::AuthorizationBundles, &keys);
+		lock_order::scalar_optional(
+			self.lease.tx().as_mut(),
+			LockResource::AuthorizationBundles,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+		)
+		.await
+	}
 	async fn snapshot_mode(
 		&mut self,
 		bank: &Bank,
 		limit: usize,
 		mode: repository::ListMode,
 	) -> aidash_application::Result<Snapshot> {
+		self.authority_revision(bank).await?;
 		let units = repository::list_mode(
 			self.lease,
 			bank,
@@ -250,7 +369,7 @@ impl Scope<'_, '_> {
 				.ok_or(Error::Forbidden)?;
 			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
 				Ok(audience) => audience,
-				Err(Error::Forbidden) => return Ok(Vec::new()),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return Ok(Vec::new()),
 				Err(error) => return Err(error.into()),
 			};
 			// A query that selected another Node reads that Node's shared
@@ -283,7 +402,8 @@ impl Scope<'_, '_> {
 			.await
 			{
 				Ok(()) => visible.push(unit),
-				Err(Error::Forbidden | Error::Conflict(_)) if !delivery => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_))
+					if !delivery => {}
 				Err(error) => return Err(error.into()),
 			}
 		}
@@ -291,13 +411,14 @@ impl Scope<'_, '_> {
 	}
 	/// Lock the Thread's index again in a fresh read transaction and require
 	/// the generation the points were read from.
+
 	async fn same_index(
 		&mut self,
 		bank: &Bank,
 		index_revision: i64,
 	) -> Result<crate::apps::knowledge::serializers::contracts::Index> {
-		let now = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let now = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -308,6 +429,39 @@ impl Scope<'_, '_> {
 		}
 		Ok(now)
 	}
+	async fn lock_entry_rows(
+		&mut self,
+		ids: &lock_order::SortedIds<Uuid>,
+	) -> Result<std::collections::BTreeMap<Uuid, native::Row>> {
+		let mut map = std::collections::BTreeMap::new();
+		if ids.is_empty() {
+			return Ok(map);
+		}
+		let mut entry_query = Query::select();
+		entry_query
+			.columns(["id", "point_id", "index_revision", "state", "metadata"].map(Alias::new))
+			.from(Alias::new("semantic_entries"))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("deleted").eq(false))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+		let keys: Vec<LockKey> = ids.iter().copied().map(LockKey::Uuid).collect();
+		let behavior = lock_order::late(self.lease.tx(), LockResource::SemanticEntries, &keys);
+		let rows = lock_order::query_all(
+			self.lease.tx().as_mut(),
+			LockResource::SemanticEntries,
+			keys,
+			LockMode::Share,
+			behavior,
+			entry_query,
+			None,
+			Some("id"),
+		)
+		.await?;
+		for row in rows {
+			map.insert(row.try_get::<Uuid>("id")?, row);
+		}
+		Ok(map)
+	}
 	/// The vector point of a Unit embedded at its current revision in this
 	/// index generation, or `None` while it is not.
 	async fn indexed_point(
@@ -315,6 +469,7 @@ impl Scope<'_, '_> {
 		bank: &Bank,
 		id: Uuid,
 		index_revision: i64,
+		row: Option<&native::Row>,
 	) -> Result<Option<Uuid>> {
 		let unit = units::load(self.lease, id, false)
 			.await?
@@ -322,18 +477,7 @@ impl Scope<'_, '_> {
 		if unit.bank != *bank || !unit.visible() {
 			return Err(Error::Conflict("memory search scope changed".into()));
 		}
-		let Some(row) = native::query(
-			&Query::select()
-				.columns(["point_id", "index_revision", "state", "metadata"].map(Alias::new))
-				.from(Alias::new("semantic_entries"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("deleted").eq(false))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **self.lease.tx())
-		.await?
-		else {
+		let Some(row) = row else {
 			return Ok(None);
 		};
 		let metadata: Value = row.try_get("metadata")?;
@@ -491,7 +635,7 @@ impl MemoryScope for Scope<'_, '_> {
 		.await;
 		let units = match selected {
 			Ok(unit) => vec![unit],
-			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => vec![],
 			Err(error) => return Err(error.into()),
 		};
 		// The requester and audience checks of every other snapshot (#1274).
@@ -664,6 +808,11 @@ impl MemoryScope for Scope<'_, '_> {
 		if self.models.provider.id == memory_defaults::MEMORY_ID
 			&& self.models.provider.version == memory_defaults::VERSION
 		{
+			// The answers of every part of a versioned source have to be authorized
+			// first. See `store_source_facts`.
+			if run.is_versioned_learning_source() {
+				return Ok(Vec::new());
+			}
 			let changes = automatic_changes(self.models.operation, run, content)?;
 			if !changes.is_empty() {
 				let mutation = Mutation {
@@ -672,13 +821,7 @@ impl MemoryScope for Scope<'_, '_> {
 					bank: bank.clone(),
 					changes,
 				};
-				if run.is_versioned_learning_source() {
-					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
-					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
-				} else {
-					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
-						.await?;
-				}
+				repository::mutate_origin(self.lease, &mutation, bounds, self.models.run).await?;
 			}
 			return Ok(Vec::new());
 		}
@@ -724,8 +867,8 @@ impl MemoryScope for Scope<'_, '_> {
 		if Some(model) != self.models.policy.embedding.as_ref() {
 			return Err(Error::Conflict("memory embedding role changed".into()).into());
 		}
-		let index = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let index = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -740,13 +883,15 @@ impl MemoryScope for Scope<'_, '_> {
 		}
 		let mut points = Vec::with_capacity(allowed.len());
 		let mut point_to_unit = std::collections::BTreeMap::new();
-		for id in allowed {
+		let sorted_allowed: lock_order::SortedIds<Uuid> = allowed.iter().copied().collect();
+		let entry_rows = self.lock_entry_rows(&sorted_allowed).await?;
+		for id in sorted_allowed.iter().copied() {
 			let point = self
-				.indexed_point(bank, *id, index.revision)
+				.indexed_point(bank, id, index.revision, entry_rows.get(&id))
 				.await?
 				.ok_or(Error::SemanticUnavailable)?;
 			points.push(point);
-			point_to_unit.insert(point, *id);
+			point_to_unit.insert(point, id);
 		}
 		Ok(PreparedSemantic {
 			index_revision: index.revision,
@@ -763,8 +908,8 @@ impl MemoryScope for Scope<'_, '_> {
 		if !self.models.policy.thread_index_embedding {
 			return Ok(None);
 		}
-		let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
+		let Some(index) = crate::semantic::models::SemanticIndexe::locked_late(
+			self.lease.tx(),
 			bank.thread,
 			false,
 		)
@@ -778,10 +923,15 @@ impl MemoryScope for Scope<'_, '_> {
 		}
 		let mut points = Vec::with_capacity(allowed.len());
 		let mut point_to_unit = std::collections::BTreeMap::new();
-		for id in allowed {
-			if let Some(point) = self.indexed_point(bank, *id, index.revision).await? {
+		let sorted_allowed: lock_order::SortedIds<Uuid> = allowed.iter().copied().collect();
+		let entry_rows = self.lock_entry_rows(&sorted_allowed).await?;
+		for id in sorted_allowed.iter().copied() {
+			if let Some(point) = self
+				.indexed_point(bank, id, index.revision, entry_rows.get(&id))
+				.await?
+			{
 				points.push(point);
-				point_to_unit.insert(point, *id);
+				point_to_unit.insert(point, id);
 			}
 		}
 		if points.is_empty() {

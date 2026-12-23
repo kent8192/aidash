@@ -4,10 +4,10 @@
 # Usage: scripts/licensing-inventory.sh <outdir>
 #
 # The output directory receives:
-#   inventory-rust-{root,enterprise,desktop}.json
+#   inventory-rust-{root,runner,enterprise,desktop}.json
 #   inventory-npm-{web,desktop,enterprise-web}.json
-#   notices-rust-{root,enterprise,desktop}.md
-#   cargo-deny-{root,enterprise,desktop}.txt
+#   notices-rust-{root,runner,enterprise,desktop}.md
+#   cargo-deny-{root,runner,enterprise,desktop}.txt
 #   metadata.json and commands.txt
 #
 # The JSON inventories are normalised from `cargo metadata` and the npm
@@ -181,6 +181,7 @@ def write(filename: str, data: dict) -> None:
 
 
 rust_inventory("root", "Cargo.toml")
+rust_inventory("runner", "runner/Cargo.toml")
 rust_inventory("enterprise", "enterprise/Cargo.toml")
 rust_inventory("desktop", "desktop/src-tauri/Cargo.toml")
 npm_inventory("web", "web/package-lock.json")
@@ -206,6 +207,7 @@ write("metadata.json", {
     "tools": tools,
     "workspaces": {
         "root": "Cargo.toml",
+        "runner": "runner/Cargo.toml",
         "enterprise": "enterprise/Cargo.toml",
         "desktop": "desktop/src-tauri/Cargo.toml",
         "web": "web/package-lock.json",
@@ -224,6 +226,9 @@ fi
 run "$OUT/cargo-deny-root.txt" \
   cargo deny --manifest-path Cargo.toml check --config deny.toml licenses \
   --hide-inclusion-graph
+run "$OUT/cargo-deny-runner.txt" \
+  cargo deny --manifest-path runner/Cargo.toml check --config deny.toml licenses \
+  --hide-inclusion-graph
 run "$OUT/cargo-deny-enterprise.txt" \
   cargo deny --manifest-path enterprise/Cargo.toml check --config enterprise/deny.toml licenses \
   --hide-inclusion-graph
@@ -234,6 +239,9 @@ run "$OUT/cargo-deny-desktop.txt" \
 run "$OUT/cargo-about-root.txt" \
   cargo about generate --workspace --locked --manifest-path Cargo.toml \
   --config about.toml --output-file "$OUT/notices-rust-root.md" about.hbs
+run "$OUT/cargo-about-runner.txt" \
+  cargo about generate --workspace --locked --manifest-path runner/Cargo.toml \
+  --config about.toml --output-file "$OUT/notices-rust-runner.md" about.hbs
 run "$OUT/cargo-about-enterprise.txt" \
   cargo about generate --workspace --locked --manifest-path enterprise/Cargo.toml \
   --config about.toml --output-file "$OUT/notices-rust-enterprise.md" about.hbs

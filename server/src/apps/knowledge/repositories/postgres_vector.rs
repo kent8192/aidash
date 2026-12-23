@@ -1,5 +1,6 @@
 //! pgvector executes inside the application's existing PostgreSQL pool.
 //! Physical candidates remain subordinate to the portable source/authority checks.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{
 	Error, Result,
 	database::native::{self, Pool},
@@ -9,7 +10,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::semantic::{Embedding, EmbeddingConfig, Point, VectorConfig, VectorFilter};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -94,42 +95,59 @@ impl VectorIndex for Transport {
 				));
 			}
 			// Collections are Deployment-wide; no Tenant's vectors are touched.
-			let mut tx = self.pool.begin(&TenancyScope::NoTenant).await?;
-			native::query(
-				&Query::insert()
-					.into_table(Alias::new("semantic_vector_collections"))
-					.columns([Alias::new("collection"), Alias::new("dimensions")])
-					.from_subquery(
-						Query::select()
-							.expr(Expr::value(collection))
-							.expr(Expr::value(dimensions as i32))
-							.to_owned(),
-					)
-					.on_conflict(
-						OnConflict::column(Alias::new("collection"))
-							.do_nothing()
-							.to_owned(),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			let width: i32 = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("dimensions"))
-					.from(Alias::new("semantic_vector_collections"))
-					.and_where(Expr::col(Alias::new("collection")).eq(collection))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?;
-			if width != dimensions as i32 {
-				return Err(Error::Conflict(
-					"embedding dimensions changed without a new index generation".into(),
-				));
-			}
-			tx.commit().await
+			let pool = self.pool.clone();
+			let collection = collection.to_owned();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
+						native::query(
+							&Query::insert()
+								.into_table(Alias::new("semantic_vector_collections"))
+								.columns([Alias::new("collection"), Alias::new("dimensions")])
+								.from_subquery(
+									Query::select()
+										.expr(Expr::value(collection.as_str()))
+										.expr(Expr::value(dimensions as i32))
+										.to_owned(),
+								)
+								.on_conflict(
+									OnConflict::column(Alias::new("collection"))
+										.do_nothing()
+										.to_owned(),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+						let mut query = Query::select();
+						query
+							.column(Alias::new("dimensions"))
+							.from(Alias::new("semantic_vector_collections"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()));
+						let width: i32 = lock_order::scalar_one(
+							tx.as_mut(),
+							LockResource::SemanticVectorCollections,
+							vec![LockKey::Text(collection.to_owned())],
+							LockMode::Share,
+							None,
+							query,
+						)
+						.await?;
+						if width != dimensions as i32 {
+							return Err(Error::Conflict(
+								"embedding dimensions changed without a new index generation"
+									.into(),
+							));
+						}
+						Ok(())
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value
 		}
 		.await;
 		result.map_err(Into::into)
@@ -148,87 +166,111 @@ impl VectorIndex for Transport {
 			let thread: Uuid = serde_json::from_value(payload["thread_id"].clone())?;
 			let tenant = payload["tenant"]
 				.as_str()
-				.ok_or_else(|| Error::Invalid("missing vector tenant".into()))?;
-			let mut tx = self
-				.pool
-				.begin(&aidash_application::tenancy::TenancyScope::tenant(tenant)?)
-				.await?;
-			let width: i32 = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("dimensions"))
-					.from(Alias::new("semantic_vector_collections"))
-					.and_where(Expr::col(Alias::new("collection")).eq(collection))
-					.lock(LockType::Share)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?;
-			if width != values.len() as i32 {
-				return Err(Error::Invalid("embedding dimension mismatch".into()));
-			}
-			// Point IDs are immutable source/index generations. A retry cannot move an ID to another scope.
-			let existing: Option<(String, Value)> = native::query_as(
-				&Query::select()
-					.columns(["collection", "payload"].map(Alias::new))
-					.from(Alias::new("semantic_vectors"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["collection", "payload"])
-			.fetch_optional(&mut *tx)
-			.await?;
-			if existing
-				.as_ref()
-				.is_some_and(|(c, p)| c != collection || p != &payload)
-			{
-				return Err(Error::Conflict(
-					"vector point identity already belongs to another source revision".into(),
-				));
-			}
-			native::query(
-				&Query::insert()
-					.into_table(Alias::new("semantic_vectors"))
-					.columns([
-						Alias::new("id"),
-						Alias::new("collection"),
-						Alias::new("thread_id"),
-						Alias::new("tenant"),
-						Alias::new("embedding"),
-						Alias::new("payload"),
-					])
-					.from_subquery(
-						Query::select()
-							.expr(Expr::value(point))
-							.expr(Expr::value(collection))
-							.expr(Expr::value(thread))
-							.expr(Expr::value(tenant))
-							.expr(embedding)
-							.expr(Expr::value(payload.clone()))
-							.to_owned(),
-					)
-					.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			// Also check the winner after a concurrent insert; an existing ID must never silently succeed.
-			let actual: (String, Value) = native::query_as(
-				&Query::select()
-					.columns(["collection", "payload"].map(Alias::new))
-					.from(Alias::new("semantic_vectors"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["collection", "payload"])
-			.fetch_one(&mut *tx)
-			.await?;
-			if actual.0 != collection || actual.1 != payload {
-				return Err(Error::Conflict(
-					"concurrent vector identity conflict".into(),
-				));
-			}
-			tx.commit().await
+				.ok_or_else(|| Error::Invalid("missing vector tenant".into()))?
+				.to_owned();
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let pool = self.pool.clone();
+			let collection = collection.to_owned();
+			let value_len = values.len() as i32;
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &scope, async |tx| {
+						let mut col_query = Query::select();
+						col_query
+							.column(Alias::new("dimensions"))
+							.from(Alias::new("semantic_vector_collections"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()));
+						let width: i32 = lock_order::scalar_one(
+							tx.as_mut(),
+							LockResource::SemanticVectorCollections,
+							vec![LockKey::Text(collection.to_owned())],
+							LockMode::Share,
+							None,
+							col_query,
+						)
+						.await?;
+						if width != value_len {
+							return Err(Error::Invalid("embedding dimension mismatch".into()));
+						}
+						// Point IDs are immutable source/index generations. A retry cannot move an ID to another scope.
+						let mut vec_query = Query::select();
+						vec_query
+							.columns(["collection", "payload"].map(Alias::new))
+							.from(Alias::new("semantic_vectors"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)));
+						let existing: Option<(String, Value)> =
+							lock_order::queries::query_optional_columns(
+								tx.as_mut(),
+								LockResource::SemanticVectors,
+								vec![LockKey::Uuid(point)],
+								LockMode::Update,
+								None,
+								vec_query,
+								&["collection", "payload"],
+							)
+							.await?;
+						if existing
+							.as_ref()
+							.is_some_and(|(c, p)| c != &collection || p != &payload)
+						{
+							return Err(Error::Conflict(
+								"vector point identity already belongs to another source revision"
+									.into(),
+							));
+						}
+						native::query(
+							&Query::insert()
+								.into_table(Alias::new("semantic_vectors"))
+								.columns([
+									Alias::new("id"),
+									Alias::new("collection"),
+									Alias::new("thread_id"),
+									Alias::new("tenant"),
+									Alias::new("embedding"),
+									Alias::new("payload"),
+								])
+								.from_subquery(
+									Query::select()
+										.expr(Expr::value(point))
+										.expr(Expr::value(collection.as_str()))
+										.expr(Expr::value(thread))
+										.expr(Expr::value(tenant.as_str()))
+										.expr(embedding)
+										.expr(Expr::value(payload.clone()))
+										.to_owned(),
+								)
+								.on_conflict(
+									OnConflict::column(Alias::new("id")).do_nothing().to_owned(),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+						// Also check the winner after a concurrent insert; an existing ID must never silently succeed.
+						let actual: (String, Value) = native::query_as(
+							&Query::select()
+								.columns(["collection", "payload"].map(Alias::new))
+								.from(Alias::new("semantic_vectors"))
+								.and_where(Expr::col(Alias::new("id")).eq(Expr::value(point)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.columns(&["collection", "payload"])
+						.fetch_one(&mut **tx)
+						.await?;
+						if actual.0 != collection || actual.1 != payload {
+							return Err(Error::Conflict(
+								"concurrent vector identity conflict".into(),
+							));
+						}
+						Ok(())
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value
 		}
 		.await;
 		result.map_err(Into::into)
@@ -257,25 +299,36 @@ impl VectorIndex for Transport {
 		collection: &str,
 	) -> aidash_application::Result<()> {
 		provider(config)?;
-		let mut tx = self.pool.begin(&CLEANUP).await?;
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_vectors"))
-				.and_where(Expr::col(Alias::new("collection")).eq(collection))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_vector_collections"))
-				.and_where(Expr::col(Alias::new("collection")).eq(collection))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		let pool = self.pool.clone();
+		let collection = collection.to_owned();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				pool.scoped_with(outside, &CLEANUP, async |tx| {
+					native::query(
+						&Query::delete()
+							.from_table(Alias::new("semantic_vectors"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					native::query(
+						&Query::delete()
+							.from_table(Alias::new("semantic_vector_collections"))
+							.and_where(Expr::col(Alias::new("collection")).eq(collection.as_str()))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	async fn query(
 		&self,

@@ -20,13 +20,9 @@ fn an_image_read_in_parts_sends_what_its_whole_bytes_would() {
 		builder.push(part).unwrap();
 	}
 	let encoded = builder.finish().unwrap();
-	// Assert: the same request part, token allowance and request digest.
+	// Assert: the same request part, projection frame and request digest.
 	assert_eq!(encoded.openrouter(), whole.openrouter());
-	assert_eq!(encoded.estimate_frame(), whole.estimate_frame());
-	assert_eq!(
-		ModelRequest::media_tokens(std::slice::from_ref(&encoded)),
-		ModelRequest::media_tokens(std::slice::from_ref(&whole))
-	);
+	assert_eq!(encoded.part_frame(), whole.part_frame());
 	let ContentPart::EncodedImage { size, sha256, .. } = &encoded else {
 		panic!("{encoded:?}");
 	};

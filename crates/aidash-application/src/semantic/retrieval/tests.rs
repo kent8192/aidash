@@ -100,6 +100,8 @@ struct Scope {
 	embedded: Option<(Uuid, EmbeddingConfig, String, Option<Uuid>)>,
 	embed_failure: Option<Failure>,
 	attachment_seen: bool,
+	/// The Run may read the attachment this often before it is withdrawn.
+	attachment_reads: usize,
 	/// The next source reads stop at a Node that did not answer (#770).
 	silent_sources: usize,
 	silence: Option<String>,
@@ -121,6 +123,7 @@ impl Scope {
 			embedded: None,
 			embed_failure: None,
 			attachment_seen: false,
+			attachment_reads: usize::MAX,
 			silent_sources: 0,
 			silence: None,
 		}
@@ -217,6 +220,10 @@ impl SemanticRetrievalSession for Scope {
 		_: usize,
 	) -> Result<crate::ports::semantic::IndexImage> {
 		self.touch("query_attachment");
+		if self.attachment_reads == 0 {
+			return Err(Error::Forbidden);
+		}
+		self.attachment_reads -= 1;
 		Ok(crate::ports::semantic::IndexImage {
 			media_type: "image/png".into(),
 			bytes: b"\x89PNG\r\n\x1a\nattachment".to_vec(),
@@ -402,26 +409,28 @@ impl SemanticRetrievalSession for TestPhase<'_> {
 	}
 }
 
-#[async_trait]
-impl crate::ports::semantic::retrieval::SemanticRetrievalPhase for TestPhase<'_> {
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.0.calls.lock().unwrap().push("phase_close");
-		Ok(())
-	}
-	async fn rollback(self: Box<Self>, error: Error) -> Error {
-		self.0.calls.lock().unwrap().push("phase_close");
-		error
-	}
-}
-
-#[async_trait]
 impl SemanticRetrievalPhases for TestPhases<'_> {
-	async fn open(
-		&mut self,
-		_outside: &mut crate::OutsideTx,
-	) -> Result<Box<dyn crate::ports::semantic::retrieval::SemanticRetrievalPhase + '_>> {
-		self.0.calls.lock().unwrap().push("phase_open");
-		Ok(Box::new(TestPhase(self.0)))
+	fn with_phase<'o>(
+		&'o mut self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticRetrievalSession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.0.calls.lock().unwrap().push("phase_open");
+			let result = {
+				let mut phase = TestPhase(self.0);
+				work(&mut phase, std::marker::PhantomData).await
+			};
+			self.0.calls.lock().unwrap().push("phase_close");
+			result
+		})
 	}
 }
 
@@ -1132,9 +1141,8 @@ fn run() -> aidash_domain::Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -1488,9 +1496,35 @@ async fn a_selected_attachment_is_embedded_as_the_query() {
 			.iter()
 			.filter(|call| **call == "query_attachment")
 			.count(),
-		2,
-		"the attachment is read again after the vector search"
+		3,
+		"the attachment is read again before it is sent and after the vector search"
 	);
+}
+
+#[tokio::test]
+async fn an_attachment_withdrawn_during_the_point_check_is_never_embedded() {
+	// Arrange
+	let (calls, mut scope, vector) = fixture();
+	let run_id = Uuid::from_u128(12);
+	scope.index.spec["embedding"]["inputs"] = json!(["text", "image"]);
+	scope.attachment_seen = true;
+	scope.attachment_reads = 1;
+
+	// Act
+	let result = run_search(
+		&mut scope,
+		&vector,
+		index().thread_id,
+		&attachment_query(run_id),
+		Some(run_id),
+		None,
+	)
+	.await;
+
+	// Assert
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(calls.lock().unwrap().contains(&"present"));
+	assert!(!scope.image_embedded);
 }
 
 fn silent_entry() -> aidash_domain::unconfirmed::Unconfirmed {

@@ -196,7 +196,10 @@ fn validate_recovered_answers(prior: &RecoveredAttempt, request: &PreparedReques
 }
 
 pub(super) fn error_reason(error: &Error, origin: Reason) -> Reason {
-	if matches!(error, Error::Forbidden | Error::Unauthorized) {
+	if matches!(
+		error,
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized
+	) {
 		Reason::Forbidden
 	} else {
 		origin
@@ -283,177 +286,198 @@ pub(super) fn recovered_attempt_evidence(prior: &RecoveredAttempt) -> AttemptEvi
 
 impl DecisionGate<'_> {
 	/// One batch on one Route. `route` holds the Binding restrictions with the
-	/// Route's own threshold.
+	/// Route's own threshold. Each batch starts a fresh `refusal_note` and
+	/// checks the parent's expected Visibility Epoch (ADR 0153, ADR 0234).
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn dispatch_batch(
 		&self,
 		outside: &mut crate::OutsideTx,
+		expected_epoch: Option<crate::task_group::ExpectedVisibilityEpoch>,
 		request: &PreparedRequest,
 		record: &DispatchRecord,
 		recovered: &[RecoveredAttempt],
 		input: &Evaluation<'_>,
 		config: &DeciderConfig,
 		route: &Restrictions,
-	) -> BatchResult {
-		let mut batch = BatchResult::default();
-		let mut origin = Reason::AuthorityFailure;
-		let result = async {
-			let current = self
-				.authority
-				.check(
-					input.boundary,
-					&input.decider.pin,
-					&input.disclosure.sources,
-				)
-				.await?;
-			batch.approve(current, input, config, route)?;
-			if input
-				.disclosure
-				.source_expiry
-				.is_some_and(|deadline| deadline <= self.journal.now())
-			{
-				return Err(Error::Forbidden);
-			}
-			if let Some(prior) = recovered
-				.iter()
-				.find(|prior| prior.permit.record.attempt == record.attempt)
-			{
-				origin = if prior.status == AttemptStatus::Failed {
-					Reason::InvalidAnswers
-				} else {
-					Reason::JournalFailure
-				};
-				return batch.recover(prior.clone(), request);
-			}
-			origin = Reason::ProviderFailure;
-			let transport = self
-				.provider
-				.prepare(outside, record.route as usize, request, record.attempt)
-				.await?;
-			origin = Reason::JournalFailure;
-			let permit = match self.journal.reserve(record).await? {
-				Reservation::Fresh(permit) => {
-					validate_permit(record, &permit, false)?;
-					permit
+	) -> crate::task_group::IsolatedOutput<BatchResult> {
+		let run = crate::authorization::refusal_note::scoped(async {
+			let mut batch = BatchResult::default();
+			let mut origin = Reason::AuthorityFailure;
+			let result = async {
+				let current = self
+					.authority
+					.check(
+						input.boundary,
+						&input.decider.pin,
+						&input.disclosure.sources,
+					)
+					.await?;
+				batch.approve(current, input, config, route)?;
+				if input
+					.disclosure
+					.source_expiry
+					.is_some_and(|deadline| deadline <= self.journal.now())
+				{
+					return Err(Error::Forbidden);
 				}
-				Reservation::Recovered(prior) => {
-					validate_permit(record, &prior.permit, true)?;
-					if prior.status == AttemptStatus::Failed {
-						origin = Reason::InvalidAnswers;
-					}
-					return batch.recover(prior, request);
-				}
-			};
-			batch.evidence = Some(attempt_evidence(&permit, AttemptStatus::NotDispatched));
-			origin = Reason::AuthorityFailure;
-			// Reservation may wait on remote owners. Recheck after that await, and make
-			// the live deadline check after the authority await immediately before I/O.
-			let approval = self
-				.authority
-				.check(
-					input.boundary,
-					&input.decider.pin,
-					&input.disclosure.sources,
-				)
-				.await
-				.and_then(|current| batch.approve(current, input, config, route))
-				.and_then(|()| {
-					if input
-						.disclosure
-						.source_expiry
-						.is_some_and(|deadline| deadline <= self.journal.now())
-					{
-						Err(Error::Forbidden)
+				if let Some(prior) = recovered
+					.iter()
+					.find(|prior| prior.permit.record.attempt == record.attempt)
+				{
+					origin = if prior.status == AttemptStatus::Failed {
+						Reason::InvalidAnswers
 					} else {
-						Ok(())
+						Reason::JournalFailure
+					};
+					return batch.recover(prior.clone(), request);
+				}
+				origin = Reason::ProviderFailure;
+				let transport = self
+					.provider
+					.prepare(outside, record.route as usize, request, record.attempt)
+					.await?;
+				origin = Reason::JournalFailure;
+				let permit = match self.journal.reserve(outside, record).await? {
+					Reservation::Fresh(permit) => {
+						validate_permit(record, &permit, false)?;
+						permit
 					}
-				});
-			if let Err(error) = approval {
-				if self
-					.journal
-					.finish_attempt(&permit, None, AttemptStatus::NotDispatched)
+					Reservation::Recovered(prior) => {
+						validate_permit(record, &prior.permit, true)?;
+						if prior.status == AttemptStatus::Failed {
+							origin = Reason::InvalidAnswers;
+						}
+						return batch.recover(prior, request);
+					}
+				};
+				batch.evidence = Some(attempt_evidence(&permit, AttemptStatus::NotDispatched));
+				origin = Reason::AuthorityFailure;
+				// Reservation may wait on remote owners. Recheck after that await, and make
+				// the live deadline check after the authority await immediately before I/O.
+				let approval = self
+					.authority
+					.check(
+						input.boundary,
+						&input.decider.pin,
+						&input.disclosure.sources,
+					)
 					.await
-					.is_err()
+					.and_then(|current| batch.approve(current, input, config, route))
+					.and_then(|()| {
+						if input
+							.disclosure
+							.source_expiry
+							.is_some_and(|deadline| deadline <= self.journal.now())
+						{
+							Err(Error::Forbidden)
+						} else {
+							Ok(())
+						}
+					});
+				if let Err(error) = approval {
+					if self
+						.journal
+						.finish_attempt(outside, &permit, None, AttemptStatus::NotDispatched)
+						.await
+						.is_err()
+					{
+						batch.evidence.as_mut().unwrap().status = AttemptStatus::Uncertain;
+					}
+					return Err(error);
+				}
+				origin = Reason::InvalidAnswers;
+				let reported = transport.dispatch_reported(outside).await;
+				reported
+					.provider_report
+					.validate_route(&config.routes[record.route as usize])?;
+				let (status, answers, failure) = match reported.result {
+					Ok(answers) if validate_answers(&request.questions, &answers).is_ok() => {
+						(AttemptStatus::Answered, Some(answers), None)
+					}
+					Ok(_) | Err(DispatchError::InvalidAnswers) => (
+						AttemptStatus::Failed,
+						None,
+						Some((
+							Reason::InvalidAnswers,
+							Error::Invalid("invalid decision answers".into()),
+							true,
+						)),
+					),
+					Err(DispatchError::ProviderFailure(error)) => (
+						AttemptStatus::Uncertain,
+						None,
+						Some((
+							Reason::ProviderFailure,
+							match error {
+								Error::Upstream(_)
+								| Error::Internal(_)
+								| Error::Unavailable(_)
+								| Error::ProviderRejected {
+									status: 429 | 502..=504,
+									..
+								} => Error::DeciderOutage,
+								_ => Error::Invalid("decision provider request failed".into()),
+							},
+							true,
+						)),
+					),
+					// The provider answered with a refusal, so nothing was decided,
+					// and every other Route would be refused alike.
+					Err(DispatchError::Refused(status)) => (
+						AttemptStatus::Failed,
+						None,
+						Some((
+							Reason::ProviderFailure,
+							Error::Invalid(format!("decision provider refused with HTTP {status}")),
+							false,
+						)),
+					),
+				};
+				batch.evidence.as_mut().unwrap().status = status;
+				origin = Reason::JournalFailure;
+				if let Err(error) = self
+					.journal
+					.finish_reported_attempt(
+						outside,
+						&permit,
+						answers.as_ref(),
+						status,
+						&reported.provider_report,
+					)
+					.await
 				{
 					batch.evidence.as_mut().unwrap().status = AttemptStatus::Uncertain;
+					return Err(error);
 				}
-				return Err(error);
+				batch.evidence.as_mut().unwrap().provider_report = reported.provider_report;
+				batch.answers = answers.unwrap_or_default();
+				if let Some((reason, error, next_route)) = failure {
+					origin = reason;
+					batch.next_route = next_route;
+					return Err(error);
+				}
+				Ok(())
 			}
-			origin = Reason::InvalidAnswers;
-			let reported = transport.dispatch_reported(outside).await;
-			reported
-				.provider_report
-				.validate_route(&config.routes[record.route as usize])?;
-			let (status, answers, failure) = match reported.result {
-				Ok(answers) if validate_answers(&request.questions, &answers).is_ok() => {
-					(AttemptStatus::Answered, Some(answers), None)
-				}
-				Ok(_) | Err(DispatchError::InvalidAnswers) => (
-					AttemptStatus::Failed,
-					None,
-					Some((
-						Reason::InvalidAnswers,
-						Error::Invalid("invalid decision answers".into()),
-						true,
-					)),
-				),
-				Err(DispatchError::ProviderFailure(error)) => (
-					AttemptStatus::Uncertain,
-					None,
-					Some((
-						Reason::ProviderFailure,
-						match error {
-							Error::Upstream(_)
-							| Error::Internal(_)
-							| Error::Unavailable(_)
-							| Error::ProviderRejected {
-								status: 429 | 502..=504,
-								..
-							} => Error::DeciderOutage,
-							_ => Error::Invalid("decision provider request failed".into()),
-						},
-						true,
-					)),
-				),
-				// The provider answered with a refusal, so nothing was decided,
-				// and every other Route would be refused alike.
-				Err(DispatchError::Refused(status)) => (
-					AttemptStatus::Failed,
-					None,
-					Some((
-						Reason::ProviderFailure,
-						Error::Invalid(format!("decision provider refused with HTTP {status}")),
-						false,
-					)),
-				),
-			};
-			batch.evidence.as_mut().unwrap().status = status;
-			origin = Reason::JournalFailure;
-			if let Err(error) = self
-				.journal
-				.finish_reported_attempt(
-					&permit,
-					answers.as_ref(),
-					status,
-					&reported.provider_report,
+			.await;
+			if let Err(error) = result {
+				batch.failure = Some((error_reason(&error, origin), error));
+			}
+			batch
+		});
+		let ((value, refusal_note), visibility_stale) = match expected_epoch {
+			Some(epoch) => crate::task_group::visibility::scope_expected_epoch(epoch, run).await,
+			None => {
+				let output = run.await;
+				(
+					output,
+					crate::task_group::visibility::current_epoch_is_stale(),
 				)
-				.await
-			{
-				batch.evidence.as_mut().unwrap().status = AttemptStatus::Uncertain;
-				return Err(error);
 			}
-			batch.evidence.as_mut().unwrap().provider_report = reported.provider_report;
-			batch.answers = answers.unwrap_or_default();
-			if let Some((reason, error, next_route)) = failure {
-				origin = reason;
-				batch.next_route = next_route;
-				return Err(error);
-			}
-			Ok(())
+		};
+		crate::task_group::IsolatedOutput {
+			value,
+			refusal_note,
+			visibility_stale,
 		}
-		.await;
-		if let Err(error) = result {
-			batch.failure = Some((error_reason(&error, origin), error));
-		}
-		batch
 	}
 }

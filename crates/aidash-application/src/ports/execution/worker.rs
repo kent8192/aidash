@@ -34,6 +34,29 @@ pub fn noop_task_scope() -> Box<dyn TaskScope> {
 	Box::new(NoopTaskScope)
 }
 
+/// Run `work` inside a captured [`TaskScope`] so isolated child tasks inherit
+/// the caller's task scope (fair share, logging label, audit batching) while
+/// leaving ownership relaxations and exceptions unset (ADR 0234).
+pub async fn run_in_task_scope<T: Send>(
+	scope: Arc<dyn TaskScope>,
+	work: impl Future<Output = T> + Send,
+) -> T {
+	let slot = Arc::new(std::sync::Mutex::new(None));
+	let target = Arc::clone(&slot);
+	scope
+		.run(Box::pin(async move {
+			let value = work.await;
+			*target
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+		}))
+		.await;
+	slot.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.take()
+		.expect("TaskScope::run must poll the wrapped future to completion")
+}
+
 #[async_trait]
 pub trait WorkerLeases: Send + Sync {
 	async fn current_id(&self, token: Uuid) -> Result<Uuid>;

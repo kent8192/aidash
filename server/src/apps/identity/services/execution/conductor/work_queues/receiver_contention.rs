@@ -1,5 +1,7 @@
 //! A busy recipient must roll back the entire queue notification, including earlier recipients.
-use super::{Message, RunInput, Store, notify_run_caused};
+use super::{
+	Message, RunInput, Store, migrate::deliver_carried_text, notify_run_caused, relay_run_text,
+};
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
@@ -9,7 +11,7 @@ use aidash_domain::{
 	run_state::{ReadyState, RunState, encode},
 };
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder};
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
@@ -30,41 +32,45 @@ async fn receiver(store: &Store, scope: &TenancyScope, thread: &Thread, agent: &
 		.unwrap();
 	let run = Uuid::new_v4();
 	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
-	let insert = Query::insert()
-		.into_table("task_executions")
-		.columns([
-			"id",
-			"tenant",
-			"task_id",
-			"thread_id",
-			"node",
-			"home_node",
-			"agent_id",
-			"agent_version",
-			"phase",
-			"control",
-			"pending",
-		])
-		.values_panic([
-			Expr::value(run),
-			Expr::value("acme"),
-			Expr::value(task.id),
-			Expr::value(thread.id),
-			Expr::value(thread.node.as_str()),
-			Expr::value(format!("{}/{}", store.deployment, thread.node)),
-			Expr::value(agent),
-			Expr::value("1"),
-			Expr::value("READY"),
-			Expr::value("ACTIVE"),
-			Expr::value(pending),
-		])
-		.to_string(PostgresQueryBuilder);
 	store
 		.pool
 		.scoped(scope, async move |tx| {
-			crate::database::native::query(&insert)
-				.execute(&mut **tx)
-				.await?;
+			crate::database::lock_order::execute_fresh_row(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns([
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"pending",
+						])
+						.values_panic([
+							Expr::value(run),
+							Expr::value("acme"),
+							Expr::value(task.id),
+							Expr::value(thread.id),
+							Expr::value(thread.node.as_str()),
+							Expr::value(format!("{}/{}", store.deployment, thread.node)),
+							Expr::value(agent),
+							Expr::value("1"),
+							Expr::value("READY"),
+							Expr::value("ACTIVE"),
+							Expr::value(pending),
+						]);
+				},
+			)
+			.await?;
 			Ok(())
 		})
 		.await
@@ -154,6 +160,187 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 		assert!(inputs[0].message_id.is_some() && inputs[0].wakes_team());
 	}
 	check.commit().await.unwrap();
+}
+
+/// #1847, #1906: a Run's worker holds its Run row through a step. A sender
+/// waits only for the Run's inbox head, so a team notice and a member's
+/// result both reach a Run whose row is held, without waiting for it. Runs
+/// created before the input ledger (the fixture above) still need the row
+/// once to mark them ledger-ready, and are refused instead of waiting.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let creator = receiver(&store, &scope, &thread, "collect").await;
+	let member = receiver(&store, &scope, &thread, "review").await;
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	{
+		use reinhardt::query::{Alias, ExprTrait as _};
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::SortedIds::new([creator, member])
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("ledger_worker_ready"), true)
+					.and_where(Expr::col("id").is_in([Expr::value(creator), Expr::value(member)]));
+			},
+		)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let member = store.run(&scope, member).await.unwrap().metadata();
+	let mut holder = store.pool.begin(&scope).await.unwrap();
+	RunInput::locked_run(&mut *holder, creator).await.unwrap();
+
+	let notice = format!("{TEAM_NOTICE_PREFIX}{creator}:wq:pages:1");
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	timeout(Duration::from_secs(5), async {
+		notify_run_caused(&store, &mut tx, creator, "ready", notice.clone(), None)
+			.await
+			.unwrap();
+		store
+			.accept_member_message_in(&mut *tx, creator, &member, "Reviewed.", "result-1", 1 << 20)
+			.await
+			.unwrap();
+	})
+	.await
+	.expect("a sender waited for the receiver's Run row");
+	tx.commit().await.unwrap();
+	holder.rollback().await.unwrap();
+
+	let mut check = store.pool.begin(&scope).await.unwrap();
+	let inputs = RunInput::for_run(&mut *check, creator).await.unwrap();
+	assert_eq!(inputs.len(), 2, "{inputs:?}");
+	assert!(inputs.iter().any(|input| input.idempotency_key == notice));
+	assert!(inputs.iter().any(|input| input.content == "Reviewed."));
+	check.commit().await.unwrap();
+}
+
+/// ADR 0221: a text one Run wrote reaches another as a message of its
+/// producer, whether the host relays a Topology Request to a Conductor under
+/// an older contract or a Migration carries a reply to a successor. Each text
+/// stays its own message, and an ended receiver gets none.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: DatabaseFixture) {
+	use aidash_domain::topology::work_queue::execution::CarriedText;
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let conductor = receiver(&store, &scope, &thread, "conductor").await;
+	let participant = receiver(&store, &scope, &thread, "reader").await;
+	let successor = receiver(&store, &scope, &thread, "successor").await;
+	let next = receiver(&store, &scope, &thread, "next").await;
+	let ended = receiver(&store, &scope, &thread, "ended").await;
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(ended)],
+		false,
+		|update| {
+			update
+				.value("control", "CANCELLED")
+				.and_where(Expr::col("id").eq(Expr::value(ended)));
+		},
+	)
+	.await
+	.unwrap();
+	for to in [conductor, ended] {
+		relay_run_text(
+			&store,
+			&mut tx,
+			to,
+			"Topology Request: a wider review.",
+			format!("{TEAM_NOTICE_PREFIX}wq-topo-req:{to}"),
+			participant,
+			None,
+		)
+		.await
+		.unwrap();
+	}
+	let carried = |id: &str, producer, text: &str| CarriedText {
+		id: id.into(),
+		producer: Some(producer),
+		text: text.into(),
+	};
+	let texts = [
+		carried("asked:1", participant, "Which format?"),
+		carried("reply:1", conductor, "Use Markdown."),
+	];
+	// A retry leaves one message per text, and the next Run of the seat gets
+	// its own: the first may have ended before it read them.
+	for text in texts.iter().chain(&texts) {
+		for to in [successor, next] {
+			deliver_carried_text(&store, &mut tx, to, text, None)
+				.await
+				.unwrap();
+		}
+	}
+	let mut producers = Vec::new();
+	for to in [conductor, successor, next, ended] {
+		for input in RunInput::for_run(&mut *tx, to).await.unwrap() {
+			let producer = crate::database::native::query_scalar::<Option<Uuid>>(
+				&Query::select()
+					.column("producer_run_id")
+					.from("authorization_publications")
+					.and_where(Expr::col("resource_kind").eq("message"))
+					.and_where(Expr::col("resource_id").eq(Expr::value(input.message_id.unwrap())))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+			producers.push((to, input.content, producer));
+		}
+	}
+	tx.rollback().await.unwrap();
+	assert_eq!(
+		producers,
+		[
+			(
+				conductor,
+				"Topology Request: a wider review.".to_owned(),
+				Some(participant)
+			),
+			(successor, "Which format?".to_owned(), Some(participant)),
+			(successor, "Use Markdown.".to_owned(), Some(conductor)),
+			(next, "Which format?".to_owned(), Some(participant)),
+			(next, "Use Markdown.".to_owned(), Some(conductor)),
+		]
+	);
 }
 
 #[rstest::rstest]

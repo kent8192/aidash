@@ -278,7 +278,12 @@ async fn leased(f: &Federation, _app: &TestApplication, token: &str) -> (Run, Uu
 	}
 	let run = f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	(run, worker)
@@ -368,12 +373,23 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	);
 	first.decision = Uuid::new_v4();
 	let first = seal(first);
+	async fn with_outside<T>(
+		work: impl for<'o> AsyncFnOnce(&'o mut aidash_application::OutsideTx) -> T,
+	) -> T {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+	}
 	// Act: reserve, then reserve the same attempt again.
-	let Reservation::Fresh(permit) = journal.reserve(&first).await.unwrap() else {
+	let Reservation::Fresh(permit) = with_outside(async |o| journal.reserve(o, &first).await)
+		.await
+		.unwrap()
+	else {
 		panic!("a new attempt is charged");
 	};
 	assert_eq!(permit.owner_receipts.len(), 1);
-	let Reservation::Recovered(pending) = journal.reserve(&first).await.unwrap() else {
+	let Reservation::Recovered(pending) = with_outside(async |o| journal.reserve(o, &first).await)
+		.await
+		.unwrap()
+	else {
 		panic!("a charged attempt is recovered");
 	};
 	// Assert: an unfinished reservation recovers as uncertain with the same receipts.
@@ -384,7 +400,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	changed.request_digest = format!("sha256:{}", "f".repeat(64));
 	let changed = seal(changed);
 	assert!(matches!(
-		journal.reserve(&changed).await,
+		with_outside(async |o| journal.reserve(o, &changed).await).await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 	let mut overlapping = record(
@@ -398,7 +414,7 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	overlapping.decision = first.decision;
 	let overlapping = seal(overlapping);
 	assert!(matches!(
-		journal.reserve(&overlapping).await,
+		with_outside(async |o| journal.reserve(o, &overlapping).await).await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 	let answers: BTreeMap<_, _> = first
@@ -412,9 +428,12 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 		*receipt = Uuid::new_v4();
 	}
 	assert!(matches!(
-		journal
-			.finish_attempt(&mixed, Some(&answers), AttemptStatus::Answered)
-			.await,
+		with_outside(async |o| {
+			journal
+				.finish_attempt(o, &mixed, Some(&answers), AttemptStatus::Answered)
+				.await
+		})
+		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 	let mut narrowed = permit.clone();
@@ -422,12 +441,23 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	let narrowed_answers =
 		BTreeMap::from([(first.questions[0].clone(), Probability::new(0.25).unwrap())]);
 	assert!(matches!(
-		journal
-			.finish_attempt(&narrowed, Some(&narrowed_answers), AttemptStatus::Answered)
-			.await,
+		with_outside(async |o| {
+			journal
+				.finish_attempt(
+					o,
+					&narrowed,
+					Some(&narrowed_answers),
+					AttemptStatus::Answered,
+				)
+				.await
+		})
+		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
-	let Reservation::Recovered(still) = journal.reserve(&first).await.unwrap() else {
+	let Reservation::Recovered(still) = with_outside(async |o| journal.reserve(o, &first).await)
+		.await
+		.unwrap()
+	else {
 		panic!("a charged attempt is recovered");
 	};
 	assert_eq!(still.status, AttemptStatus::Uncertain);
@@ -440,58 +470,77 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 		cost_usd: Some(ProviderCost::new(0.0).unwrap()),
 	};
 	assert!(matches!(
-		journal
-			.finish_reported_attempt(
-				&permit,
-				None,
-				AttemptStatus::NotDispatched,
-				&provider_report
-			)
-			.await,
+		with_outside(async |o| {
+			journal
+				.finish_reported_attempt(
+					o,
+					&permit,
+					None,
+					AttemptStatus::NotDispatched,
+					&provider_report,
+				)
+				.await
+		})
+		.await,
 		Err(aidash_application::Error::Invalid(_))
 	));
-	journal
-		.finish_reported_attempt(
-			&permit,
-			Some(&answers),
-			AttemptStatus::Answered,
-			&provider_report,
-		)
-		.await
-		.unwrap();
-	journal
-		.finish_reported_attempt(
-			&permit,
-			Some(&answers),
-			AttemptStatus::Answered,
-			&provider_report,
-		)
-		.await
-		.unwrap();
-	assert!(matches!(
+	with_outside(async |o| {
 		journal
-			.finish_attempt(&permit, None, AttemptStatus::Failed)
-			.await,
+			.finish_reported_attempt(
+				o,
+				&permit,
+				Some(&answers),
+				AttemptStatus::Answered,
+				&provider_report,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	with_outside(async |o| {
+		journal
+			.finish_reported_attempt(
+				o,
+				&permit,
+				Some(&answers),
+				AttemptStatus::Answered,
+				&provider_report,
+			)
+			.await
+	})
+	.await
+	.unwrap();
+	assert!(matches!(
+		with_outside(async |o| {
+			journal
+				.finish_attempt(o, &permit, None, AttemptStatus::Failed)
+				.await
+		})
+		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
-	let recovered = journal
-		.recover(first.decision, &first.boundary)
-		.await
-		.unwrap();
+	let recovered =
+		with_outside(async |o| journal.recover(o, first.decision, &first.boundary).await)
+			.await
+			.unwrap();
 	assert_eq!(recovered.len(), 1);
 	assert_eq!(recovered[0].status, AttemptStatus::Answered);
 	assert_eq!(recovered[0].answers.as_ref(), Some(&answers));
 	assert_eq!(recovered[0].provider_report, provider_report);
 	// A retry cannot erase known provider facts while keeping the same answer/status.
 	assert!(matches!(
-		journal
-			.finish_reported_attempt(
-				&permit,
-				Some(&answers),
-				AttemptStatus::Answered,
-				&AttemptProviderReport::Unknown
-			)
-			.await,
+		with_outside(async |o| {
+			journal
+				.finish_reported_attempt(
+					o,
+					&permit,
+					Some(&answers),
+					AttemptStatus::Answered,
+					&AttemptProviderReport::Unknown,
+				)
+				.await
+		})
+		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 
@@ -521,20 +570,22 @@ async fn a_charged_attempt_is_recovered_and_never_charged_twice(
 	];
 	for mixed in &mixed_batches {
 		assert!(matches!(
-			journal.reserve(mixed).await,
+			with_outside(async |o| journal.reserve(o, mixed).await).await,
 			Err(aidash_application::Error::Conflict(_))
 		));
 	}
 	assert_eq!(count(&f.store, "decision_attempts", run.id).await, 1);
 	assert!(matches!(
-		journal.reserve(&sibling).await.unwrap(),
+		with_outside(async |o| journal.reserve(o, &sibling).await)
+			.await
+			.unwrap(),
 		Reservation::Fresh(_)
 	));
 	// The call limit pauses the Run instead of charging a third attempt.
 	let mut third = record(&f.store, &run, worker, &decider, &["q3_call"], 'a');
 	third.decision = Uuid::new_v4();
 	assert!(matches!(
-		journal.reserve(&seal(third)).await,
+		with_outside(async |o| journal.reserve(o, &seal(third)).await).await,
 		Err(aidash_application::Error::Context(
 			Failure::DeciderCallsExhausted
 		))
@@ -568,15 +619,22 @@ async fn every_charge_rechecks_the_current_allowance(
 		charged.decision = Uuid::new_v4();
 		seal(charged)
 	};
+	let reserve = async |q: &str| {
+		let charged = charge(q);
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+			journal.reserve(o, &charged).await
+		}))
+		.await
+	};
 	// Arrange: one attempt is charged under the admitted limit.
 	assert!(matches!(
-		journal.reserve(&charge("q1_call")).await.unwrap(),
+		reserve("q1_call").await.unwrap(),
 		Reservation::Fresh(_)
 	));
 	// Act + Assert: a current limit lowered below the calls made is already spent.
 	policy.set(Some(allowance(&decider, 1)));
 	assert!(matches!(
-		journal.reserve(&charge("q2_call")).await,
+		reserve("q2_call").await,
 		Err(aidash_application::Error::Context(
 			Failure::DeciderCallsExhausted
 		))
@@ -584,7 +642,7 @@ async fn every_charge_rechecks_the_current_allowance(
 	// A Decider the current policy no longer allows pauses the Run as unapproved.
 	policy.set(None);
 	assert!(matches!(
-		journal.reserve(&charge("q3_call")).await,
+		reserve("q3_call").await,
 		Err(aidash_application::Error::Context(
 			Failure::DeciderUnapproved
 		))
@@ -594,14 +652,14 @@ async fn every_charge_rechecks_the_current_allowance(
 	repinned.decider.provider_implementation = "node-decision-adapter:other".into();
 	policy.set(Some(repinned));
 	assert!(matches!(
-		journal.reserve(&charge("q4_call")).await,
+		reserve("q4_call").await,
 		Err(aidash_application::Error::Invalid(_))
 	));
 	assert_eq!(count(&f.store, "decision_attempts", run.id).await, 1);
 	// Restoring the policy charges again.
 	policy.set(Some(allowance(&decider, 10)));
 	assert!(matches!(
-		journal.reserve(&charge("q5_call")).await.unwrap(),
+		reserve("q5_call").await.unwrap(),
 		Reservation::Fresh(_)
 	));
 	assert_eq!(count(&f.store, "decision_attempts", run.id).await, 2);
@@ -633,23 +691,31 @@ async fn a_lost_lease_or_stale_revision_is_a_conflict_and_recovery_keeps_the_ori
 	let charged = seal(charged);
 	let mut stranger = charged.clone();
 	stranger.boundary.worker = Uuid::new_v4();
+	async fn with_outside<T>(
+		work: impl for<'o> AsyncFnOnce(&'o mut aidash_application::OutsideTx) -> T,
+	) -> T {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+	}
 	assert!(matches!(
-		journal.reserve(&stranger).await,
+		with_outside(async |o| journal.reserve(o, &stranger).await).await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 	let mut stale = charged.clone();
 	stale.boundary.run_revision += 1;
 	assert!(matches!(
-		journal.reserve(&stale).await,
+		with_outside(async |o| journal.reserve(o, &stale).await).await,
 		Err(aidash_application::Error::Conflict(_))
 	));
 	let mut altered = charged.clone();
 	altered.boundary.step += 1;
 	assert!(matches!(
-		journal.reserve(&altered).await,
+		with_outside(async |o| journal.reserve(o, &altered).await).await,
 		Err(aidash_application::Error::Conflict(_))
 	));
-	let Reservation::Fresh(permit) = journal.reserve(&charged).await.unwrap() else {
+	let Reservation::Fresh(permit) = with_outside(async |o| journal.reserve(o, &charged).await)
+		.await
+		.unwrap()
+	else {
 		panic!("a new attempt is charged");
 	};
 	// Act: the lease moves to another worker before the attempt finishes.
@@ -675,26 +741,43 @@ async fn a_lost_lease_or_stale_revision_is_a_conflict_and_recovery_keeps_the_ori
 	let outdated =
 		RunDecisionJournal::new(&f.store, run.clone(), allowance(&decider, 10), &policy).unwrap();
 	assert!(matches!(
-		outdated.recover(charged.decision, &resumed.boundary).await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |o| outdated
+				.recover(o, charged.decision, &resumed.boundary)
+				.await
+		))
+		.await,
 		Err(aidash_application::Error::Conflict(_))
 	));
-	let recovered = journal
-		.recover(charged.decision, &resumed.boundary)
-		.await
-		.unwrap();
+	let recovered = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |o| {
+			journal
+				.recover(o, charged.decision, &resumed.boundary)
+				.await
+		}),
+	)
+	.await
+	.unwrap();
 	// Assert: the attempt keeps its original worker fence and is never re-charged.
 	assert_eq!(recovered.len(), 1);
 	assert_eq!(recovered[0].permit, permit);
 	assert_eq!(recovered[0].status, AttemptStatus::Uncertain);
 	assert!(matches!(
-		journal.reserve(&resumed).await.unwrap(),
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |o| journal.reserve(o, &resumed).await
+		))
+		.await
+		.unwrap(),
 		Reservation::Recovered(_)
 	));
 	// A late result of the old worker is still recorded.
-	journal
-		.finish_attempt(&permit, None, AttemptStatus::Uncertain)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+		journal
+			.finish_attempt(o, &permit, None, AttemptStatus::Uncertain)
+			.await
+	}))
+	.await
+	.unwrap();
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, successor)
 		.await
@@ -823,6 +906,7 @@ async fn judge_call(
 				instructions: "Follow the task",
 				pending: &pending,
 				tool: &tool,
+				expected_visibility_epoch: None,
 			},
 		)
 		.await
@@ -1025,14 +1109,26 @@ async fn approval_evidence_that_is_not_the_decision_it_names_is_refused(
 	other_worker.boundary.worker = Uuid::new_v4();
 	for tampered in [other_state, other_approval, unnamed, unbacked, other_worker] {
 		assert!(
-			journal.commit_approval(&tampered).await.is_err(),
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |o| journal.commit_approval(o, &tampered).await
+			))
+			.await
+			.is_err(),
 			"{tampered:?}"
 		);
 	}
 	assert!(approval_rows(&f.store, run.id).await.is_empty());
 	// The honest evidence is recorded, and recording it again changes nothing.
-	journal.commit_approval(&saved).await.unwrap();
-	journal.commit_approval(&saved).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+		journal.commit_approval(o, &saved).await
+	}))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |o| {
+		journal.commit_approval(o, &saved).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(approval_rows(&f.store, run.id).await.len(), 1);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)

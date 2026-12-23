@@ -2,8 +2,8 @@
 //! of routes declares the Offerings that serve it; an Offering mounts only
 //! its own, so a route it does not serve does not exist there.
 use crate::apps::{
-	execution, federation, identity, knowledge, marketplace, operations, registry, uploads,
-	workspaces,
+	collections, execution, federation, identity, knowledge, marketplace, operations, registry,
+	uploads, workspaces,
 };
 use aidash_domain::offering::Offering;
 use reinhardt::{UnifiedRouter, routes};
@@ -38,6 +38,7 @@ const GROUPS: &[Group] = &[
 	(EVERY_OFFERING, federation::transactions::urls::url_patterns),
 	(EVERY_OFFERING, registry::workbench::urls::url_patterns),
 	(EVERY_OFFERING, uploads::urls::url_patterns),
+	(EVERY_OFFERING, collections::urls::url_patterns),
 	// Last: it holds the dashboard's catch-all GET and HEAD routes.
 	(EVERY_OFFERING, execution::urls::url_patterns),
 ];

@@ -1,7 +1,7 @@
 //! Cross-Node `queue_delivery_read` and `queue_delivery_decide` relay gate tests (ADR 0212).
 use super::*;
 
-use aidash_server::database::native::{query, query_scalar};
+use aidash_server::database::native::query_scalar;
 use reinhardt::query::{ExprTrait as _, Func, QueryStatementBuilder as _};
 
 async fn count_rows(p: &Pair, table: &str, column: &str) -> i64 {
@@ -38,17 +38,23 @@ async fn counts_zero_read_grants(p: &Pair) {
 
 async fn set_claim(p: &Pair, owner: Option<&str>) {
 	let status = if owner.is_some() { "CLAIMED" } else { "OPEN" };
-	query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), status)
-			.value(Alias::new("owner"), Expr::value(owner.map(str::to_owned)))
-			.and_where(Expr::col("id").eq(Expr::value(p.task)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(p.task)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), status)
+				.value(Alias::new("owner"), Expr::value(owner.map(str::to_owned)))
+				.and_where(Expr::col("id").eq(Expr::value(p.task)));
+		},
 	)
-	.execute(p.a.store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]

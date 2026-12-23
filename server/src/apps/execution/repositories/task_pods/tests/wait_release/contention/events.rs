@@ -21,6 +21,7 @@ enum Dependency {
 impl Queue {
 	async fn renew_reader(&self) {
 		let worker = self.reader.lease_owner.unwrap();
+		let before = self.lease_until(self.reader.id).await;
 		let start = std::time::Instant::now();
 		assert!(
 			self.rig
@@ -36,12 +37,21 @@ impl Queue {
 			.await
 			.unwrap();
 		assert_eq!(reader.lease_owner, Some(worker));
-		assert!(reader.lease_until > self.reader.lease_until);
+		assert!(self.lease_until(reader.id).await > before);
 		eprintln!(
 			"reader={} lease renewed in {:?}",
 			reader.id,
 			start.elapsed()
 		);
+	}
+
+	async fn lease_until(&self, run: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+		let mut tx = self.rig.store.pool.begin(&self.rig.scope).await.unwrap();
+		let until = crate::apps::execution::models::RunLease::deadline(tx.as_mut(), run)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		until
 	}
 
 	async fn notify(&self, queue: &mut Access, receiver: Uuid) {
@@ -104,19 +114,21 @@ impl Queue {
 		});
 		// First establish the exact contested row, before starting the
 		// opposing event write. A corrected owner must yield at this point.
+		let mut recipient = Some(recipient);
 		let outcome = tokio::select! {
 			result = &mut acquire => {
 				self.renew_reader().await;
-				recipient.rollback_attempt().await.unwrap();
+				recipient.take().unwrap().rollback_attempt().await.unwrap();
 				(early, result, None)
 			}
 			() = row_wait(&self.observer, writer, holder, table) => {
 				self.renew_reader().await;
+				let mut rec = recipient.take().unwrap();
 				let competing_write = async {
 					let result = self.rig.store.accept_run_message_in(
-						&mut **recipient.tx, self.creator, "alice", CONTENT, KEY, 4096,
+						&mut **rec.tx, self.creator, "alice", CONTENT, KEY, 4096,
 					).await;
-					recipient.rollback_attempt().await.unwrap();
+					rec.rollback_attempt().await.unwrap();
 					result
 				};
 				// Either backend can be the deadlock victim. Drain both
@@ -230,6 +242,16 @@ async fn queue_yields_busy_rows_before_publishing_events(
 		.await
 		.expect("same-key retry stalled after rollback");
 	if let Some(message) = competing {
+		// ADR 0222: a Card writer waits its turn for the Card instead of
+		// refusing. The queue has not taken the event lock first, so the
+		// competing write does not wait for it and nothing cycles.
+		if matches!(target, Dependency::Card) {
+			assert!(
+				!early && row.is_ok() && message.is_ok(),
+				"a Card writer must wait without a cycle: early={early}, row={row:?}, message={message:?}"
+			);
+			return;
+		}
 		let deadlocked =
 			|result: &Result<()>| result.as_ref().is_err_and(|e| e.has_database_code("40P01"));
 		assert!(

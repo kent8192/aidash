@@ -1,13 +1,11 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
 
-test("a Completion Message starts a correction Task for the selected version and path", async ({
-  page,
-}) => {
-  const { errors } = await setup(page, { subject: true, locale: "en-US" });
-  const thread = "thread-one";
-  const drive = "27f076f5-acf3-4719-bd7c-8065f49ec688";
-  const completion = "ed53aed2-4dd3-41b6-b4e9-6dc160a12492";
+const thread = "thread-one";
+const drive = "27f076f5-acf3-4719-bd7c-8065f49ec688";
+const completion = "ed53aed2-4dd3-41b6-b4e9-6dc160a12492";
+
+async function showCompletion(page: Page) {
   await page.route(
     (url) => url.pathname === `/api/threads/${thread}/message-history`,
     (route) =>
@@ -47,6 +45,13 @@ test("a Completion Message starts a correction Task for the selected version and
         },
       }),
   );
+}
+
+test("a Completion Message starts a correction Task for the selected version and path", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  await showCompletion(page);
   let attempts = 0;
   await page.route(
     (url) => url.pathname === `/api/threads/${thread}/tasks`,
@@ -94,11 +99,73 @@ test("a Completion Message starts a correction Task for the selected version and
         ],
       },
     },
-    parent_id: null,
+    parent_id: "task-0",
   });
   expect(first.headers()["idempotency-key"]).toBeTruthy();
   expect(retry.headers()["idempotency-key"]).toBe(
     first.headers()["idempotency-key"],
   );
+  expect(errors).toEqual([]);
+});
+
+test("the result of a closed Thread is corrected in a new Thread", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  await showCompletion(page);
+  const created_at = "2026-09-22T10:00:00Z";
+  await page.route(
+    (url) => url.pathname === `/api/threads/${thread}`,
+    (route) =>
+      route.fulfill({
+        json: {
+          thread: {
+            id: thread,
+            title: "Deck",
+            node: "default-node",
+            created_at,
+          },
+          tasks: [
+            {
+              id: "root",
+              thread_id: thread,
+              title: "Deck",
+              status: "COMPLETED",
+              parent_id: null,
+              dependencies: [],
+              requirements: {},
+              created_at,
+            },
+          ],
+          events: [],
+          messages: [],
+          unconfirmed: [],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === `/api/threads/${thread}/corrections`,
+    (route) => route.fulfill({ json: { id: "thread-new" } }),
+  );
+  await page.goto(`/collaboration?channel=${thread}`);
+  await page.getByText("Request a correction", { exact: true }).click();
+  await page
+    .getByRole("textbox", { name: "Correction instructions" })
+    .fill("The first slide names the wrong year.");
+  const [request] = await Promise.all([
+    page.waitForRequest(
+      (sent) =>
+        new URL(sent.url()).pathname === `/api/threads/${thread}/corrections`,
+    ),
+    page.getByRole("button", { name: "Create correction task" }).click(),
+  ]);
+  expect(request.postDataJSON()).toEqual({
+    completion_message_id: completion,
+    drive_versions: [{ drive_id: drive, version: 1, paths: ["draft.pptx"] }],
+    reason: "The first slide names the wrong year.",
+  });
+  await expect(
+    page.getByRole("link", { name: "A new Thread corrects it." }),
+  ).toHaveAttribute("href", "/collaboration?channel=thread-new");
   expect(errors).toEqual([]);
 });

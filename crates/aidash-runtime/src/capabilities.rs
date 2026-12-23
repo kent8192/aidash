@@ -43,7 +43,7 @@ pub async fn read_recheck_loop(
 		if let Err(error) = read_recheck::pass(repository, &mut schedule, Instant::now()).await {
 			tracing::warn!(%error, "read recheck pass pending");
 		}
-		tokio::select! {_=stopping.changed()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+		let _ = tokio::time::timeout(Duration::from_secs(1), stopping.changed()).await;
 	}
 }
 #[cfg(test)]

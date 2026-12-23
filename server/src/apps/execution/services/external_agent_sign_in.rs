@@ -30,6 +30,7 @@ use crate::{
 };
 
 async fn authorize_request(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
@@ -37,8 +38,7 @@ async fn authorize_request(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&runtime.store, &identity).await?;
-	let result = async {
+	Access::scoped(outside, &runtime.store, &identity, async |access| {
 		let row = HumanRequest::read_in(access.tx.as_mut(), request_id, false)
 			.await?
 			.filter(|row| row.kind == SIGN_IN_REQUEST_KIND)
@@ -86,27 +86,26 @@ async fn authorize_request(
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()));
 		}
 		Ok(facts)
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 async fn fetch_challenge(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	facts: &ExternalAgentSignInFacts,
 ) -> Result<Challenge> {
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
-	let raw = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| runner.request(outside, "GET", &path, None).await,
-	))
-	.await
-	.map_err(|error| match error {
-		aidash_application::Error::Conflict(_) => {
-			Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
-		}
-		_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
-	})?;
+	let raw = runner
+		.request(outside, "GET", &path, None)
+		.await
+		.map_err(|error| match error {
+			aidash_application::Error::Conflict(_) => {
+				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+			}
+			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+		})?;
 	let challenge: Challenge = serde_json::from_value(raw)
 		.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
 	validate_challenge(facts.harness, &challenge)
@@ -115,37 +114,38 @@ async fn fetch_challenge(
 }
 
 pub(crate) async fn challenge(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
 ) -> Result<SignInChallenge> {
-	let facts = authorize_request(runtime, actor, request_id).await?;
-	fetch_challenge(runtime, &facts).await
+	let facts = authorize_request(outside, runtime, actor, request_id).await?;
+	fetch_challenge(outside, runtime, &facts).await
 }
 
 pub(crate) async fn deliver_callback(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	request_id: Uuid,
 	input: CallbackInput,
 ) -> Result<CallbackAccepted> {
-	let facts = authorize_request(runtime, actor, request_id).await?;
-	let challenge = fetch_challenge(runtime, &facts).await?;
+	let facts = authorize_request(outside, runtime, actor, request_id).await?;
+	let challenge = fetch_challenge(outside, runtime, &facts).await?;
 	validate_callback_url(&challenge, &input.callback_url)?;
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth/callback", facts.external_agent_job);
 	let body = json!({ "callback_url": input.callback_url });
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| runner.request(outside, "POST", &path, Some(&body)).await,
-	))
-	.await
-	.map_err(|error| match error {
-		aidash_application::Error::Invalid(message) => Error::Invalid(message),
-		aidash_application::Error::Conflict(_) => {
-			Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
-		}
-		_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
-	})?;
+	runner
+		.request(outside, "POST", &path, Some(&body))
+		.await
+		.map_err(|error| match error {
+			aidash_application::Error::Invalid(message) => Error::Invalid(message),
+			aidash_application::Error::Conflict(_) => {
+				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+			}
+			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+		})?;
 	Ok(CallbackAccepted { accepted: true })
 }
 
