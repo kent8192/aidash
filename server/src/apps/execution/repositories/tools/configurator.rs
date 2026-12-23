@@ -628,6 +628,15 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 		"catalog_review_approve" => api.review_approve(serde_json::from_value(input)?).await,
 		_ => api.typed(name, input).await,
 	};
+	settle(
+		result,
+		api.unanswered.load(Ordering::SeqCst),
+		api.applied.load(Ordering::SeqCst),
+	)
+}
+
+/// What a configuration call answers, given whether a change of it is unanswered or applied.
+fn settle(result: Result<Value>, unanswered: bool, applied: bool) -> Result<Value> {
 	match result {
 		// An error here would read as "nothing ran", which is untrue after a change.
 		Err(
@@ -639,9 +648,9 @@ async fn perform(f: &Federation, run: &Run, name: &str, mut input: Value) -> Res
 			| Error::ToolRefused(_)),
 		) => {
 			let words = error.to_string();
-			if api.unanswered.load(Ordering::SeqCst) {
+			if unanswered {
 				Ok(Refusal::ConfigurationOutcomeUnknown { words }.receipt("uncertain"))
-			} else if api.applied.load(Ordering::SeqCst) {
+			} else if applied {
 				Ok(Refusal::ConfigurationPartlyApplied { words }.after_kept_part())
 			} else {
 				// What the API itself answered, kept as a quote.
@@ -729,4 +738,46 @@ fn expand(doc: &Value, schema: &Value, depth: usize) -> Value {
 		return expand(doc, value, depth + 1);
 	}
 	schema.clone()
+}
+
+#[cfg(test)]
+mod settle_tests {
+	use super::*;
+	use rstest::rstest;
+
+	fn failure() -> Result<Value> {
+		Err(Error::Invalid("409 /api/x: {}".into()))
+	}
+
+	#[rstest]
+	#[case::unanswered(true, false, "uncertain")]
+	#[case::partly_applied(false, true, "refused")]
+	fn a_failure_after_a_change_is_a_receipt(
+		#[case] unanswered: bool,
+		#[case] applied: bool,
+		#[case] status: &str,
+	) {
+		let receipt = settle(failure(), unanswered, applied).unwrap();
+
+		assert_eq!(receipt["status"], status, "{receipt}");
+		let refusal: aidash_domain::tool::ReceiptRefusal =
+			serde_json::from_value(receipt["refusal"].clone()).unwrap();
+		let explanation = refusal.explain();
+		assert_eq!(
+			explanation.code().as_str(),
+			if unanswered {
+				"configuration_outcome_unknown"
+			} else {
+				"configuration_partly_applied"
+			}
+		);
+	}
+
+	#[rstest]
+	fn a_failure_before_any_change_is_the_typed_refusal_of_the_api() {
+		assert!(matches!(
+			settle(failure(), false, false),
+			Err(Error::ToolRefused(_))
+		));
+	}
 }

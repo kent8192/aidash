@@ -3270,3 +3270,19 @@ fn a_delegation_the_target_may_hold_is_uncertain_not_refused() {
 		serde_json::json!(task)
 	);
 }
+
+#[rstest]
+fn a_refused_delegation_after_task_create_says_the_task_exists() {
+	use aidash_domain::coordination;
+
+	let task = Uuid::new_v4();
+	let refused = Err(Error::ToolRefused(CallRefusal::TaskIdInvalid.refused()));
+
+	let receipt = super::after_kept_step(refused, |words| {
+		coordination::Refusal::TaskCreatedNotDelegated { task, words }
+	})
+	.unwrap();
+
+	assert_eq!(receipt["status"], "refused", "{receipt}");
+	assert_eq!(receipt[aidash_domain::agent_result::PART_COMMITTED], true);
+}

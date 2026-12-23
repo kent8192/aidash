@@ -6550,3 +6550,46 @@ mod preview_tests {
 		assert_eq!(preview_utf8_prefix(vec![0xff, 0xfe, b'a'], true), None);
 	}
 }
+
+#[cfg(test)]
+mod blocked_tests {
+	use super::*;
+	use aidash_domain::coordination::call::CallRefusal;
+	use rstest::rstest;
+
+	#[rstest]
+	#[case::invalid(Error::Invalid("detail".into()), "blocked_invalid_input")]
+	#[case::conflict(Error::Conflict("detail".into()), "blocked_by_state")]
+	#[case::not_found(Error::NotFound("detail".into()), "not_found")]
+	#[case::forbidden(Error::Forbidden, "blocked_forbidden")]
+	#[case::typed(Error::ToolRefused(CallRefusal::UnknownTool.refused()), "unknown_tool")]
+	fn a_blocked_call_names_its_case(#[case] error: Error, #[case] code: &str) {
+		let receipt = blocked("key", error).unwrap();
+
+		assert_eq!(receipt["status"], "blocked", "{receipt}");
+		let refusal: aidash_domain::tool::ReceiptRefusal =
+			serde_json::from_value(receipt["refusal"].clone()).unwrap();
+		let explanation = aidash_domain::agent_result::Explain::explain(&refusal);
+		assert_eq!(explanation.code().as_str(), code);
+	}
+
+	#[rstest]
+	fn another_failure_stays_the_calls_failure() {
+		assert!(matches!(
+			blocked("key", Error::Internal("broken".into())),
+			Err(Error::Internal(_))
+		));
+	}
+
+	#[rstest]
+	#[case::replay_safe("file_read", "failed")]
+	#[case::unsafe_tool("shell", "uncertain")]
+	fn an_error_after_work_does_not_claim_that_nothing_ran(
+		#[case] tool: &str,
+		#[case] status: &str,
+	) {
+		let receipt = blocked_in_work(tool, "key", Error::Conflict("detail".into())).unwrap();
+
+		assert_eq!(receipt["status"], status, "{receipt}");
+	}
+}
