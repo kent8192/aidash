@@ -1280,7 +1280,7 @@ async fn an_erased_item_leaves_no_text_in_its_stream(#[future(awt)] database: Da
 	let mut tx = pool.begin(&scope).await.unwrap();
 	stream
 		.rewrite(&mut *tx, |events| {
-			let mut erased = ErasedItem::new("items".into(), "p1".into(), []);
+			let mut erased = ErasedItem::new("items".into(), "p1".into(), [], []);
 			for event in events.iter() {
 				erased.learn(&event.change);
 			}

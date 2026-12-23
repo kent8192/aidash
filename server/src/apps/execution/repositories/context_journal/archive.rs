@@ -619,8 +619,10 @@ impl Store {
 				.scoped_with(outside, scope, async |tx| {
 					let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
 					let state: JournalState = row.try_get("journal_state")?;
+					// An erasure marks the events once the Run has ended. It can still
+					// wait for an operation then.
+					let erasing = row.try_get::<Option<bool>>("erasure_pending")? == Some(true);
 					if row.try_get::<Option<bool>>("purge_pending")? != Some(true)
-						|| row.try_get::<Option<bool>>("erasure_pending")? == Some(true)
 						|| matches!(state, JournalState::Active | JournalState::Closed)
 					{
 						return Ok(false);
@@ -648,9 +650,15 @@ impl Store {
 						return Ok(true);
 					}
 					update(tx, run, |update| {
-						update
-							.value("purge_pending", false)
-							.value("maintenance_at", Utc::now() + Duration::hours(1));
+						update.value("purge_pending", false).value(
+							"maintenance_at",
+							Utc::now()
+								+ if erasing {
+									Duration::seconds(super::erasure::UNSETTLED)
+								} else {
+									Duration::hours(1)
+								},
+						);
 						if state != JournalState::Archived {
 							// Nothing names the bytes any more, so they are collected.
 							update

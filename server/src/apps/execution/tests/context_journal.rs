@@ -1735,19 +1735,85 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 			.is_err()
 	);
 
-	// The worker ends the cancelled Run, and maintenance completes the erasure.
+	// The worker ends the cancelled Run. One of its operations has no outcome, and
+	// another still runs.
 	run.state = RunState::Cancelled(TerminalState {});
 	f.store
 		.save_run(&TEST_FIXTURE, &run, worker, RunEventKind::Cancelled)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE run_context_journals SET maintenance_at=NULL WHERE run_id=$1")
+	let (uncertain, running) = (Uuid::new_v4(), Uuid::new_v4());
+	for (operation, kind, state) in [
+		(uncertain, aidash_domain::external_agent::TOOL, "uncertain"),
+		(running, "shell", "running"),
+	] {
+		sqlx::query(
+			"INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, \
+			 request_key, digest, kind, state, runner_instance, epoch, generation, revision, \
+			 policy_revision, subjects, input, result) VALUES \
+			 ($1,$1,$2,$1,'acme','alice',$3,'fixture',$4,$5,'lost',0,0,0,0,'[]'::jsonb,$6,$7)",
+		)
+		.bind(operation)
 		.bind(id)
+		.bind(operation.to_string())
+		.bind(kind)
+		.bind(state)
+		.bind(json!({"command": "observation 5"}))
+		.bind(json!({"stdout": "observation 6", "runner_acknowledged": false}))
 		.execute(db)
 		.await
 		.unwrap();
-	f.store.sweep_context_journals().await.unwrap();
+	}
+	let sweep = async || {
+		sqlx::query("UPDATE run_context_journals SET maintenance_at=NULL WHERE run_id=$1")
+			.bind(id)
+			.execute(db)
+			.await
+			.unwrap();
+		f.store.sweep_context_journals().await.unwrap();
+	};
+	let operations = async || {
+		sqlx::query_scalar::<_, Value>(
+			"SELECT jsonb_object_agg(id, jsonb_build_array(input, result)) FROM core_operations \
+			 WHERE run_id=$1",
+		)
+		.bind(id)
+		.fetch_one(db)
+		.await
+		.unwrap()
+	};
+	let gone = json!([
+		{},
+		{"stdout": "[erased]", "runner_acknowledged": false, "erased": true},
+	]);
+	sweep().await;
+	// The events do not wait for the operations, and nobody has to settle one.
 	assert!(journal_rows(&f.store, id).await.is_empty());
+	let kept = operations().await;
+	assert_eq!(kept[uncertain.to_string()], gone);
+	assert!(
+		kept[running.to_string()]
+			.to_string()
+			.contains("observation")
+	);
+	let pending: bool = sqlx::query_scalar(
+		"SELECT erasure_pending AND maintenance_at < now() + interval '10 minutes' FROM \
+		 run_context_journals WHERE run_id=$1",
+	)
+	.bind(id)
+	.fetch_one(db)
+	.await
+	.unwrap();
+	assert!(pending);
+
+	// Maintenance completes the erasure when the last operation has ended.
+	sqlx::query("UPDATE core_operations SET state='completed' WHERE id=$1")
+		.bind(running)
+		.execute(db)
+		.await
+		.unwrap();
+	sweep().await;
+	assert_eq!(operations().await[running.to_string()], gone);
 	let state: (String, bool, Value) = sqlx::query_as(
 		"SELECT r.phase, j.journal_state='Erased' AND NOT j.erasure_pending AND NOT \
 		 j.purge_pending AND j.provider_activity_summary IS NULL, r.context FROM \

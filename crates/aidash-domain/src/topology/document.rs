@@ -15,6 +15,42 @@ pub struct Topology {
 	pub load_balancing: Vec<LoadBalancing>,
 }
 
+impl Topology {
+	/// The free texts. Names, routes and evidence requirements are not among them,
+	/// and neither is a shorthand item, whose text is also its identity.
+	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		let Self {
+			participants,
+			threads,
+			why_entry_exit,
+			load_balancing,
+			entry_points: _,
+			exit_points: _,
+		} = self;
+		participants
+			.iter_mut()
+			.map(Participant::why_mut)
+			.chain(threads.iter_mut().map(|thread| &mut thread.why))
+			.chain([why_entry_exit])
+			.chain(load_balancing.iter_mut().flat_map(|queue| {
+				let items = match &mut queue.source {
+					Some(QueueSource::Items { items }) => items.as_mut_slice(),
+					_ => &mut [],
+				};
+				[&mut queue.completion_criteria, &mut queue.why]
+					.into_iter()
+					.chain(items.iter_mut().flat_map(|item| {
+						match item {
+							QueueItemInput::Structured(item) => Some(item),
+							QueueItemInput::Shorthand(_) => None,
+						}
+						.into_iter()
+						.flat_map(QueueItemSpec::texts_mut)
+					}))
+			}))
+	}
+}
+
 // Keep each wire variant closed while giving callers pure Registry or identity
 // references. Agent instructions, roles, tools, Secrets, and models live on the
 // Registry definition; work-specific instructions live on the Task (ADR 0193).
@@ -54,6 +90,9 @@ macro_rules! participants {
         impl Participant {
             pub fn id(&self) -> &str { match self { $(Self::$kind { id, .. } => id),+ } }
             pub fn why(&self) -> &str { match self { $(Self::$kind { why, .. } => why),+ } }
+            pub(super) fn why_mut(&mut self) -> &mut String {
+                match self { $(Self::$kind { why, .. } => why),+ }
+            }
             pub fn model(&self) -> Option<&str> {
                 match self { $(Self::$kind { model, .. } => model.as_deref()),+ }
             }
@@ -304,6 +343,18 @@ pub struct QueueItemSpec {
 	pub completion_criteria: Option<String>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub evidence_requirements: Vec<EvidenceRequirement>,
+}
+
+impl QueueItemSpec {
+	/// The free texts: the instruction and the criteria.
+	pub(super) fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+		[
+			Some(&mut self.instruction),
+			self.completion_criteria.as_mut(),
+		]
+		.into_iter()
+		.flatten()
+	}
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

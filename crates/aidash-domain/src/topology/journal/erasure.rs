@@ -8,6 +8,9 @@ const REDACTED: &str = "[erased]";
 /// A shorter result is too common to be recognized inside another text.
 const QUOTABLE: usize = 8;
 
+/// A short reason, such as "cancelled", is a common phrase and not evidence.
+const QUOTABLE_REASON: usize = 32;
+
 /// One item whose evidence is erased, and the results that it handed to others.
 #[derive(Debug)]
 pub struct ErasedItem {
@@ -18,13 +21,22 @@ pub struct ErasedItem {
 }
 
 impl ErasedItem {
-	/// `results` are texts of the item that are known outside its journal.
-	pub fn new(queue: String, item: String, results: impl IntoIterator<Item = String>) -> Self {
+	/// `results` and `reasons` are texts of the item that are known outside its
+	/// journal: what it produced, and why it did not.
+	pub fn new(
+		queue: String,
+		item: String,
+		results: impl IntoIterator<Item = String>,
+		reasons: impl IntoIterator<Item = String>,
+	) -> Self {
 		let mut erased = Self {
 			queue,
 			item,
 			results: results.into_iter().collect(),
 		};
+		for reason in reasons {
+			erased.learn_reason(&reason);
+		}
 		erased.order();
 		erased
 	}
@@ -36,16 +48,10 @@ impl ErasedItem {
 			Change::Settled {
 				queue,
 				item,
-				outcome:
-					Outcome::Completed {
-						summary: Some(text),
-						..
-					}
-					| Outcome::Conflict(text)
-					| Outcome::Failed(text)
-					| Outcome::Refused(text)
-					| Outcome::Retry(text)
-					| Outcome::Reconcile(text),
+				outcome: Outcome::Completed {
+					summary: Some(text),
+					..
+				},
 				..
 			}
 			| Change::QueueDelivered {
@@ -54,6 +60,17 @@ impl ErasedItem {
 				content: text,
 				..
 			} if self.is(queue, item) => self.results.push(text.clone()),
+			Change::Settled {
+				queue,
+				item,
+				outcome:
+					Outcome::Conflict(text)
+					| Outcome::Failed(text)
+					| Outcome::Refused(text)
+					| Outcome::Retry(text)
+					| Outcome::Reconcile(text),
+				..
+			} if self.is(queue, item) => self.learn_reason(text),
 			Change::QueuePassRecorded {
 				queue, item, pass, ..
 			} if self.is(queue, item) => self.results.push(pass.content.clone()),
@@ -71,6 +88,12 @@ impl ErasedItem {
 			_ => return,
 		}
 		self.order();
+	}
+
+	fn learn_reason(&mut self, reason: &str) {
+		if reason.trim().len() >= QUOTABLE_REASON {
+			self.results.push(reason.to_owned());
+		}
 	}
 
 	fn order(&mut self) {
@@ -299,16 +322,16 @@ impl Change {
 			// The instruction of an item is its input. A later stage gets the
 			// result of an earlier one there.
 			Self::Enqueued { items, .. } => {
-				erased.quoted_in(items.iter_mut().map(|item| &mut item.instruction))
+				erased.quoted_in(items.iter_mut().flat_map(|item| item.texts_mut()))
 			}
-			Self::QueuePassEnqueued { item, .. } => erased.quoted(&mut item.instruction),
+			Self::QueuePassEnqueued { item, .. } => erased.quoted_in(item.texts_mut()),
 			Self::QueuePassAdmitted {
 				queue,
 				item,
 				initial_work,
 				..
 			} => {
-				let mut changed = erased.quoted(&mut item.instruction);
+				let mut changed = erased.quoted_in(item.texts_mut());
 				if let Some(work) = initial_work {
 					changed |= if erased.is(queue, &item.item_id) {
 						redact_all(work.texts_mut())
@@ -359,19 +382,24 @@ impl Change {
 				PendingNode::Notice { content, .. } => erased.quoted(content),
 				PendingNode::Dispatch { .. } => false,
 			},
-			// These name identities, host decisions and documents that a person or
-			// the Conductor wrote. Name a new variant here or above.
+			// The Conductor may quote a result in a document or a handover.
+			Self::TopologyApplied(applied) => erased.quoted_in(applied.document.texts_mut()),
+			Self::WorkMigrated { record, document } => {
+				erased.quoted_in(record.plan.texts_mut().chain(document.texts_mut()))
+			}
+			Self::PlaybookInstructions { instructions } => {
+				erased.quoted_in(instructions.values_mut())
+			}
+			Self::NodeMigration(event) => erased.quoted_in(event.texts_mut()),
+			// These name identities and host decisions. Name a new variant here or
+			// above.
 			Self::ItemParticipantUpdated {
 				wait_reason: None, ..
 			}
 			| Self::Woken { pending: None, .. }
 			| Self::NodeDelivery { delivery: None, .. }
-			| Self::NodeMigration(_)
 			| Self::MemberRestarted { .. }
 			| Self::MemberTaskEnded { .. }
-			| Self::WorkMigrated { .. }
-			| Self::TopologyApplied(_)
-			| Self::PlaybookInstructions { .. }
 			| Self::PlaybookInstructionDelivered { .. }
 			| Self::ParticipantJoined { .. }
 			| Self::ParticipantLeft { .. }
@@ -418,7 +446,7 @@ mod tests {
 	const RESULT: &str = "the private result of the page";
 
 	fn page() -> ErasedItem {
-		ErasedItem::new("batch".into(), "page".into(), [])
+		ErasedItem::new("batch".into(), "page".into(), [], [])
 	}
 
 	fn settled(item: &str, outcome: Outcome) -> Change {
@@ -536,11 +564,84 @@ mod tests {
 			"sibling",
 			Outcome::Failed("another reason".into()),
 		));
+		erased.learn(&settled("page", Outcome::Failed("cancelled".into())));
+		let mut unrelated = Change::QueuesClosed {
+			reason: "The batch was cancelled.".into(),
+		};
+		assert!(!unrelated.erase(&erased));
 		let mut note = Change::Routed(Route::HandedOff {
 			text: format!("page: {RESULT}\nsibling: another reason"),
 		});
 		assert!(note.erase(&erased));
 		assert!(text(&note).contains("page: [erased]\\nsibling: another reason"));
+
+		let mut handover = Change::PlaybookInstructions {
+			instructions: BTreeMap::from([("seat".into(), format!("Check this: {RESULT}"))]),
+		};
+		let mut migrated = Change::WorkMigrated {
+			record: Box::new(crate::topology::migration::Record {
+				plan: serde_json::from_value(serde_json::json!({
+					"id": "retry",
+					"reason": format!("The page gave {RESULT}"),
+					"evidence": RESULT,
+					"mappings": [
+						{
+							"sources": ["w1"],
+							"destinations": [{ "holder": "seat", "instruction": RESULT }],
+							"overlap_reason": RESULT,
+						},
+						{ "sources": ["w2"], "destinations": [], "retire_reason": RESULT },
+					],
+				}))
+				.unwrap(),
+				signature: "original".into(),
+				reorganization: "retry-seat".into(),
+				from_revision: 1,
+				sources: vec![],
+			}),
+			document: Box::new(
+				serde_json::from_value(serde_json::json!({
+					"participants": [{ "agent": "writer", "id": "seat", "why": RESULT }],
+					"threads": [{
+						"id": "main",
+						"participants": ["seat"],
+						"writers": ["seat"],
+						"ask": [],
+						"pass": [],
+						"why": RESULT,
+					}],
+					"entry_points": ["seat"],
+					"exit_points": ["seat"],
+					"why_entry_exit": RESULT,
+					"load_balancing": [{
+						"queue": "batch",
+						"members": ["seat"],
+						"source": { "items": [{
+							"item_id": "page",
+							"instruction": RESULT,
+							"completion_criteria": RESULT,
+						}] },
+						"completion_criteria": RESULT,
+						"why": RESULT,
+					}],
+				}))
+				.unwrap(),
+			),
+		};
+		let mut aborted = Change::NodeMigration(Box::new(
+			crate::topology::migration::nodes::Event::DecisionRecorded {
+				migration_id: "retry".into(),
+				decision: crate::topology::migration::nodes::CoordinatorDecision::Aborted {
+					reason: RESULT.into(),
+					decided_at: chrono::Utc::now(),
+				},
+				final_checks_passed: false,
+			},
+		));
+		for change in [&mut handover, &mut migrated, &mut aborted] {
+			assert!(change.erase(&erased), "{change:?}");
+			assert!(!text(change).contains(RESULT), "{change:?}");
+		}
 
 		let mut downstream = Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: 1,

@@ -325,9 +325,9 @@ removes their context, cached closing requests, model progress, tool inputs and
 results, External Agent reports, goal verdicts and queue evidence, and withdraws the
 memory that was learned from them, with its versions. In the Subnode Journal it also
 removes what the texts of other work quote from the erased queue item. Messages and
-Files that a Run published belong to their Thread and stay. A tool operation whose
-outcome is still unknown keeps its record until a person settles it, and the erasure
-waits for that. The events and the archive go last.
+Files that a Run published belong to their Thread and stay. A tool operation can
+outlast its Run while its Runner stops it. Its input and result go when it ends, and
+the rest does not wait for that. The events and the archive go last.
 Interrupted cleanup resumes from the durable fence, and no late writer can put the
 content back.
 

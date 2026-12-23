@@ -45,8 +45,8 @@ use uuid::Uuid;
 /// How long the workers get to end a cancelled Run before the next look.
 const SETTLING: i64 = 10;
 
-/// How long an operation without an outcome gets before the next look.
-const UNSETTLED: i64 = 300;
+/// How long an operation that outlasts its Run gets before the next look.
+pub(super) const UNSETTLED: i64 = 300;
 
 /// A Work Queue item that the Run worked on.
 struct Item {
@@ -56,6 +56,7 @@ struct Item {
 	settled: bool,
 	/// What the item's own row states. Other work can quote it.
 	results: Vec<String>,
+	error: Option<String>,
 }
 
 impl Store {
@@ -132,30 +133,22 @@ impl Store {
 			})
 			.await?;
 		purge::erase_run(outside, self, run).await?;
-		let complete = self
-			.pool
+		self.pool
 			.scoped_with(outside, &scope, async |tx| {
-				// An operation can outlast its Run, for example while a person has
-				// to say how it ended. The erasure looks again until none is left.
+				// An operation can outlast its Run while its Runner stops it. The
+				// events do not wait for that, but the erasure looks again until
+				// none is left.
 				let complete = operations_erased(tx, run).await?;
 				update(tx, run, |update| {
-					update.value("provider_activity_summary", Option::<Value>::None);
-					if complete {
-						update
-							.value("erasure_pending", false)
-							.value("purge_pending", true);
-					} else {
-						update.value("maintenance_at", Utc::now() + Duration::seconds(UNSETTLED));
-					}
+					update
+						.value("provider_activity_summary", Option::<Value>::None)
+						.value("erasure_pending", !complete)
+						.value("purge_pending", true);
 				})
-				.await?;
-				Ok(complete)
+				.await
 			})
 			.await?;
-		if complete {
-			self.prune_journal(outside, &scope, run).await?;
-		}
-		Ok(())
+		self.prune_journal(outside, &scope, run).await
 	}
 
 	/// Stop what still works with the erased content. Returns whether the Run and
@@ -349,7 +342,8 @@ async fn items(tx: &mut Transaction, task: Uuid) -> Result<Vec<Item>> {
 			// The column also has states that `QueueItemStatus` does not name.
 			settled: serde_json::from_value::<QueueItemStatus>(json!(row.status))
 				.is_ok_and(QueueItemStatus::is_terminal),
-			results: ["/summary", "/error", "/pass/content"]
+			error: row.record.0["error"].as_str().map(str::to_owned),
+			results: ["/summary", "/pass/content"]
 				.iter()
 				.filter_map(|path| row.record.0.pointer(path)?.as_str())
 				.map(str::to_owned)
@@ -501,11 +495,9 @@ async fn operations(tx: &mut Transaction, run: Uuid) -> Result<Vec<CoreOperation
 impl CoreOperations {
 	fn erased(&self) -> Option<(Value, Value)> {
 		aidash_domain::capabilities::operations::erasure::erased(
-			&self.kind,
 			&self.state,
 			&self.input.0,
 			&self.result.0,
-			self.runner_instance.as_deref(),
 		)
 	}
 }
@@ -575,6 +567,7 @@ async fn redact_events(tx: &mut Transaction, item: &Item) -> Result<()> {
 		item.queue.clone(),
 		item.item.clone(),
 		item.results.iter().cloned(),
+		item.error.clone(),
 	);
 	item.stream
 		.rewrite(&mut **tx, |events| {
