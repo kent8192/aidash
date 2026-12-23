@@ -836,7 +836,11 @@ pub fn validate_selected_media(
 }
 
 pub fn media_observation_budget(pending: &ToolCallState) -> usize {
-	(pending.request_window / 16).clamp(256, 4096)
+	observation_budget(pending.request_window)
+}
+
+pub(crate) fn observation_budget(window: usize) -> usize {
+	(window / 16).clamp(256, 4096)
 }
 
 pub fn record_media_observation(
@@ -865,22 +869,37 @@ pub fn record_media_observation(
 			end -= 1;
 		}
 	}
+	// Pinned ADR 0203 Runs keep history strictly append-only; removing
+	// already-sent observations without a rewrite boundary breaks the prefix.
+	// Compaction trims them instead.
+	if context.cache_features().rendering {
+		return;
+	}
+	trim_media_observations(context, budget, u64::MAX);
+}
+
+/// Keep the newest model observations within `budget`. Only entries up to
+/// `through` are removed. Returns whether any was.
+pub(crate) fn trim_media_observations(context: &mut Context, budget: usize, through: u64) -> bool {
 	let mut used = 0_usize;
 	let mut remove = Vec::new();
 	for index in (0..context.history.len()).rev() {
-		let event = &context.history[index].event;
+		let entry = &context.history[index];
+		let event = &entry.event;
 		if matches!(event, ContextEvent::ModelMediaObservation { .. }) {
 			let bytes = event.to_string().len();
-			if used.saturating_add(bytes) > budget {
+			if used.saturating_add(bytes) > budget && entry.seq <= through {
 				remove.push(index);
 			} else {
 				used += bytes;
 			}
 		}
 	}
+	let trimmed = !remove.is_empty();
 	for index in remove {
 		context.history.remove(index);
 	}
+	trimmed
 }
 
 pub fn stale_media_pending(

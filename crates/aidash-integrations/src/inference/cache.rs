@@ -1912,4 +1912,71 @@ mod tests {
 		assert_eq!(restored.evidence.cause, Cause::Authorization);
 		assert!(!restored.evidence.violation);
 	}
+
+	#[test]
+	fn record_media_observation_preserves_pinned_native_cache_probe_prefix() {
+		use aidash_application::execution::{media_observation_budget, record_media_observation};
+		use aidash_domain::{
+			ToolCallState,
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion, native,
+				rollout::{Features, Pin},
+			},
+		};
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					rendering: true,
+					..Default::default()
+				},
+				task_state: false,
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let pinned = json!({"task_id": Uuid::nil().to_string(), "goal": "summarize pages"});
+		let budget = media_observation_budget(&ToolCallState {
+			request_window: 8192,
+			..Default::default()
+		});
+		assert_eq!(budget, 512);
+		let mut previous = None;
+		for step in 1..=6 {
+			record_media_observation(
+				&mut context,
+				&format!("step-{step} {}", "obs".repeat(200)),
+				Some(step),
+				budget,
+			);
+			let request = ModelRequest {
+				instructions: "contract".into(),
+				context: ModelContext::Native(native::native_context(&context, &pinned)),
+				..Default::default()
+			};
+			let body = request.input_body();
+			let mut next = probe("tenant-a", 1, previous.take());
+			next.strict = true;
+			next.compactions = context.prefix_rewrites();
+			let diagnostic = observe(&next, &request, &body);
+			assert!(
+				!diagnostic.evidence.violation,
+				"step {step}: {diagnostic:?}"
+			);
+			assert_ne!(
+				diagnostic.evidence.cause,
+				Cause::UnexpectedHistory,
+				"step {step}: {diagnostic:?}"
+			);
+			previous = Some(diagnostic.snapshot);
+		}
+		let total_bytes: usize = context
+			.events()
+			.filter(|event| matches!(event, ContextEvent::ModelMediaObservation { .. }))
+			.map(|event| event.to_string().len())
+			.sum();
+		assert!(total_bytes > budget);
+		assert_eq!(context.prefix_rewrites(), 0);
+	}
 }
