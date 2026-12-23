@@ -2,7 +2,7 @@ use super::*;
 use crate::{
 	authorization::{identity::Actor, thread::Threads},
 	dashboard_auth::BrowserOrigin,
-	database::visibility::VisibilityEpoch,
+	database::{provider_io, visibility::VisibilityEpoch},
 	domain::Event,
 	federation::Federation,
 };
@@ -120,6 +120,9 @@ impl<T> Control<T> {
 #[async_trait::async_trait]
 trait Watch<T: Send + Sync + 'static>: Clone + Send + Sync + 'static {
 	fn service(&self) -> &Service;
+	/// The slot every task of a connection is registered with, so shutdown
+	/// waits for their transactions (ADR 0234).
+	fn drains(&self) -> Drains;
 	/// Unlocked current authority, checked every `AUTH_INTERVAL`.
 	async fn idle_authority(&self) -> Result<()>;
 	/// Browser session and slower resource checks, every `BROWSER_INTERVAL`.
@@ -132,16 +135,24 @@ trait Watch<T: Send + Sync + 'static>: Clone + Send + Sync + 'static {
 	) -> std::result::Result<Option<Frame>, Closed>;
 }
 
+type Drains = Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>;
+
+/// A registered task that stops when this is dropped.
+struct Stopped(JoinHandle<()>);
+impl Drop for Stopped {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
 struct Tasks<T = Event> {
 	control: Arc<Control<T>>,
-	reader: JoinHandle<()>,
-	monitor: JoinHandle<()>,
+	_reader: Stopped,
+	_monitor: Stopped,
 }
 impl<T> Drop for Tasks<T> {
 	fn drop(&mut self) {
 		self.control.close(Closed::Disconnected);
-		self.reader.abort();
-		self.monitor.abort();
 	}
 }
 
@@ -250,6 +261,9 @@ impl Watch<Event> for Context {
 	fn service(&self) -> &Service {
 		&self.service
 	}
+	fn drains(&self) -> Drains {
+		self.f.store.run_drains.service_slot("sse")
+	}
 	async fn idle_authority(&self) -> Result<()> {
 		self.authority(false).await
 	}
@@ -290,15 +304,18 @@ impl Watch<Event> for Context {
 								.await
 								.map_err(|_| Closed::Authority)
 						} else {
-							Ok(scope
-								.can_emit_listing(event)
+							Ok(
+								provider_io::run_owner(provider_io::run_root(async |outside| {
+									scope.can_emit_listing(outside, event).await
+								}))
 								.await
 								.map_err(|_| Closed::Authority)?
 								.then(|| {
 									event
 										.cloud_event(self.f.store.deployment.as_str())
 										.to_string()
-								}))
+								}),
+							)
 						}
 					}
 					.await;
@@ -394,39 +411,49 @@ impl Service {
 			cursor,
 			sender,
 		);
-		Ok(stream(context, control, reader, pages))
+		stream(context, control, reader, pages)
 	}
 }
 
 /// Run the reader and authority monitor beside a body that authorizes each
-/// frame immediately before handing it to the response.
+/// frame immediately before handing it to the response. Without its monitor a
+/// connection would outlive its authority and the shutdown, so a connection
+/// that cannot register both tasks is refused.
 fn stream<T, C>(
 	context: C,
 	control: Arc<Control<T>>,
 	reader: impl Future<Output = Result<()>> + Send + 'static,
 	mut pages: mpsc::Receiver<()>,
-) -> EventStream<T>
+) -> Result<EventStream<T>>
 where
 	T: Send + Sync + 'static,
 	C: Watch<T>,
 {
+	let drains = context.drains();
+	let refused = |_| Error::Unavailable("node is draining".into());
 	let reader_control = control.clone();
-	let reader = tokio::spawn(async move {
-		let mut closed = reader_control.closed.subscribe();
-		// allow-same-task-mux: pure SSE reader shutdown watch racing already-isolated reader future; no DB tx, provider, or Runner work
-		tokio::select! {
-			biased;
-			_ = closed.wait_for(|state| state.is_some()) => {},
-			result = reader => {
-				if result.is_err() { reader_control.close(Closed::Database); }
+	let reader = provider_io::spawn_detached_root_under(drains.clone(), move |outside| {
+		Box::pin(async move {
+			let mut closed = reader_control.closed.subscribe();
+			let mut group = aidash_application::TaskGroup::new();
+			group.spawn(outside, async move {
+				let _ = closed.wait_for(|state| state.is_some()).await;
+				Ok(())
+			});
+			group.spawn(outside, reader);
+			if group.join_first().await.value.is_err() {
+				reader_control.close(Closed::Database);
 			}
-		}
-	});
-	let monitor_context = context.clone();
-	let monitor_control = control.clone();
-	let monitor = tokio::spawn(async move {
-		monitor(monitor_context, monitor_control).await;
-	});
+		})
+	})
+	.map(Stopped)
+	.map_err(refused)?;
+	let monitor = provider_io::spawn_detached_under(
+		drains.clone(),
+		monitor(context.clone(), control.clone()),
+	)
+	.map(Stopped)
+	.map_err(refused)?;
 	let body_control = control.clone();
 	let stream = async_stream::stream! {
 		let mut closed = body_control.closed.subscribe();
@@ -450,17 +477,42 @@ where
 				let last = consumed.is_some();
 				// Database/visibility waits are server work, not a slow reader.
 				body_control.progress(false);
-				// allow-same-task-mux: pure SSE frame delivery racing close watch; no DB tx, provider, or Runner work
-				let frame = tokio::select! {
-					biased;
-					_ = closed.wait_for(|state| state.is_some()) => return,
-					frame = context.frame(&event, &body_control) => frame,
-				};
-				let frame = match frame {
-					Ok(frame) => frame,
-					Err(reason) => {
-						body_control.close(reason);
+				let event = Arc::new(event);
+				let frame = loop {
+					let (answer, answered) = oneshot::channel();
+					let (check_context, check_control, check_event) =
+						(context.clone(), body_control.clone(), event.clone());
+					let checking = provider_io::spawn_detached_under(
+						drains.clone(),
+						async move {
+							let frame = check_context.frame(&check_event, &check_control).await;
+							let _ = answer.send((frame, Instant::now()));
+						},
+					);
+					let Ok(_checking) = checking.map(Stopped) else {
+						body_control.close(Closed::Shutdown);
 						return;
+					};
+					// allow-same-task-mux: pure SSE frame channel wait racing close watch; the frame's DB work runs on its own registered task
+					let answered = tokio::select! {
+						biased;
+						_ = closed.wait_for(|state| state.is_some()) => return,
+						answered = answered => answered,
+					};
+					match answered {
+						// The body was not polled for a while: what the check found may
+						// no longer hold, so decide again.
+						Ok((Ok(_), checked)) if checked.elapsed() > AUTH_INTERVAL => continue,
+						Ok((Ok(frame), _)) => break frame,
+						Ok((Err(reason), _)) => {
+							body_control.close(reason);
+							return;
+						}
+						// The process is stopping, so the check was aborted.
+						Err(_) => {
+							body_control.close(Closed::Shutdown);
+							return;
+						}
 					}
 				};
 				body_control.progress(!last);
@@ -479,15 +531,15 @@ where
 		}
 	}
 	.boxed();
-	EventStream {
+	Ok(EventStream {
 		inner: stream,
 		tasks: Tasks {
 			control,
-			reader,
-			monitor,
+			_reader: reader,
+			_monitor: monitor,
 		},
 		ended: false,
-	}
+	})
 }
 
 async fn read(
@@ -525,12 +577,15 @@ async fn read(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&context.service, false);
-		let page = context
-			.scope
-			.stream_page(cursor, context.thread, || {
-				context.service.record_read(reasons)
-			})
-			.await;
+		let page = provider_io::run_owner(provider_io::run_root(async |outside| {
+			context
+				.scope
+				.stream_page(outside, cursor, context.thread, || {
+					context.service.record_read(reasons)
+				})
+				.await
+		}))
+		.await;
 		drop(visibility);
 		let (events, scanned, more) = match page {
 			// A commit during the page: read it again from the same cursor (ADR 0153).
@@ -562,7 +617,7 @@ async fn read(
 async fn monitor<T: Send + Sync + 'static, C: Watch<T>>(context: C, control: Arc<Control<T>>) {
 	// Independent isolated tasks keep a stalled authority query from extending
 	// the output deadline, and keep an idle/unpolled body from skipping revocation.
-	let _ = crate::database::provider_io::try_isolated_root(move |child| {
+	let _ = provider_io::try_isolated_root(move |child| {
 		Box::pin(async move {
 			let mut closed = control.closed.subscribe();
 			let mut stopping = context.service().inner.stopping.subscribe();

@@ -291,6 +291,8 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| (method == http::Method::PUT && draft)
 	{
 		12 * 1024 * 1024
+	} else if method == http::Method::POST && path == "/api/app" {
+		aidash_domain::collections::MAX_VALUE_BYTES
 	} else if method == http::Method::PUT
 		&& path.strip_prefix("/api/executions/").is_some_and(|path| {
 			path.split_once("/external-agent-history/")
@@ -514,10 +516,10 @@ impl Middleware for Gateway {
 		if let Some(parent) = crate::telemetry::remote_parent(&request.headers) {
 			let _ = span.set_parent(parent);
 		}
-		let response = self
-			.process_in_span(request, next)
-			.instrument(span.clone())
-			.await;
+		let response =
+			crate::database::contention::operation("http", self.process_in_span(request, next))
+				.instrument(span.clone())
+				.await;
 		if let Ok(response) = &response {
 			span.record("http.status", response.status.as_u16());
 		}

@@ -9,11 +9,12 @@ use crate::apps::registry::serializers::contracts::{
 use crate::apps::registry::services::agent_plugin_import;
 use crate::{
 	Error, Result,
-	apps::registry::repositories::requests::TenantRegistration,
+	apps::registry::repositories::{requests::TenantRegistration, sql::SqlScope},
 	authorization::{access::Access, catalog, identity::Actor},
 	federation::Federation,
 	registry::{EntityRef, Entry, Search},
 };
+use aidash_application::ports::registry::DefinitionLookup as _;
 use aidash_application::tenant_secrets::readiness::{Fact, Kind, Target};
 use http::HeaderMap;
 use reinhardt::injectable;
@@ -34,7 +35,11 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entries = catalog::list(&f.store, &identity, &search).await?;
+		let entries =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| catalog::list(outside, &f.store, &identity, &search).await,
+			))
+			.await?;
 		crate::marketplace::registry_response(&f.store, &identity, entries, false).await
 	}
 	pub(crate) async fn registry_get(
@@ -46,7 +51,12 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let entry = catalog::get(&f.store, &identity, &EntityRef { id, version }).await?;
+		let entry = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				catalog::get(outside, &f.store, &identity, &EntityRef { id, version }).await
+			}),
+		)
+		.await?;
 		crate::marketplace::registry_response(&f.store, &identity, vec![entry], true).await
 	}
 	/// The versions in the subject's Tenant it may read, each with its approval
@@ -382,7 +392,8 @@ impl RegistryManagement {
 			error @ (aidash_application::Error::Upstream(_)
 			| aidash_application::Error::Internal(_)
 			| aidash_application::Error::Unavailable(_)
-			| aidash_application::Error::Forbidden) => {
+			| aidash_application::Error::Forbidden
+			| aidash_application::Error::ForbiddenBecause(_)) => {
 				tracing::debug!(%error, "MCP tool hint unavailable");
 				Error::Invalid("the MCP server could not be read".into())
 			}
@@ -457,7 +468,6 @@ impl RegistryManagement {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let tenant = aidash_domain::tenancy::TenantName::new(&identity.tenant)?;
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
 				Access::scoped(outside, &f.store, &identity, async |access| {
@@ -476,7 +486,7 @@ impl RegistryManagement {
 					if !access.decide(&collection, "registry.read").await? {
 						return Err(Error::Forbidden);
 					}
-					let agent = f.registry.get(&tenant, &id, &version).await?;
+					let agent = SqlScope(&mut access.tx).definition(&id, &version).await?;
 					if agent.kind != "agent" {
 						return Err(Error::NotFound("Agent".into()));
 					}
@@ -555,8 +565,7 @@ impl RegistryManagement {
 					}
 					targets.sort_by(|left, right| left.item.cmp(&right.item));
 					let can_manage = tenant_secret_readiness::can_manage(access).await?;
-					tenant_secret_readiness::facts(&f.store, &identity.tenant, can_manage, targets)
-						.await
+					tenant_secret_readiness::facts(&f.store, access, can_manage, targets).await
 				})
 				.await
 			},

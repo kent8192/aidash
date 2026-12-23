@@ -31,6 +31,7 @@ impl Guard {
 		Arc::new(StdioHost {
 			store: store.clone(),
 			access: self.access.clone(),
+			authority: self.authority(),
 			run: self.run.clone(),
 			tenancy: self.tenancy.clone(),
 		})
@@ -44,6 +45,8 @@ fn hex(bytes: &[u8]) -> String {
 struct StdioHost {
 	store: Store,
 	access: Arc<RwLock<AuthoritySlot>>,
+	/// The same lease, for Pod work it runs released.
+	authority: super::WorkerAuthority,
 	run: Run,
 	tenancy: TenancyScope,
 }
@@ -80,15 +83,18 @@ impl StdioHost {
 		access.require(&resource, "tool.invoke").await
 	}
 
-	/// The Run's Scratch Space, whose Pod holds the live data.
+	/// The Run's Scratch Space, whose Pod holds the live data, while the Run
+	/// may still use it.
 	async fn space(&self, access: &mut Access) -> crate::Result<Uuid> {
-		crate::apps::execution::repositories::operations::pods::run_space(
+		crate::apps::execution::repositories::operations::pods::readable_space(
 			&self.store,
 			access,
 			&self.run.metadata(),
+			crate::apps::execution::repositories::operations::pods::space_refused,
 		)
-		.await
-		.map_err(Into::into)
+		.await?
+		.map(|(space, _)| space)
+		.ok_or(crate::Error::Forbidden)
 	}
 
 	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
@@ -111,24 +117,49 @@ impl StdioHost {
 impl StdioPluginHost for StdioHost {
 	// Each read runs in its own short transaction under the Run's lease, committed before any
 	// Pod call.
-	async fn pod(&self) -> Result<Option<StdioPod>> {
+	async fn pod(&self, outside: &mut aidash_application::OutsideTx) -> Result<Option<StdioPod>> {
 		use crate::apps::execution::repositories::operations::{pod_sessions, pods};
 		let tenant = self.access.read().await.identity().tenant.clone();
 		pods::require_app_writable_storage(&self.store, &tenant, self.run.metadata().task_id)
 			.await?;
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(outer.active_ref()?).await?;
-		let result = async {
-			let context =
-				pods::tool_context(&self.store, &mut access, &self.run.metadata()).await?;
-			if let Some(context) = &context {
-				pod_sessions::register_stdio(&mut access, self.run.id, context.scratch_space_id())
+		let mut rounds = super::OutsideRounds::default();
+		let attempted = loop {
+			let placed = rounds.take();
+			let attempt = async {
+				let outer = self.access.read().await;
+				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let result = async {
+					let context = pods::context_under_lease(
+						&self.store,
+						&mut access,
+						&self.run.metadata(),
+						placed.as_ref(),
+						pods::space_refused,
+					)
 					.await?;
+					if let Some(context) = &context {
+						pod_sessions::register_stdio(
+							&mut access,
+							self.run.id,
+							context.scratch_space_id(),
+						)
+						.await?;
+					}
+					Ok(context)
+				}
+				.await;
+				access.finish(result).await
 			}
-			Ok(context)
-		}
-		.await;
-		access.finish(result).await.map_err(Into::into)
+			.await;
+			if let std::ops::ControlFlow::Break(attempted) = self
+				.authority
+				.settle_outside(outside, &mut rounds, &self.store, &self.run, None, attempt)
+				.await
+			{
+				break attempted;
+			}
+		};
+		attempted.map_err(Into::into)
 	}
 
 	async fn approved(&self) -> Result<bool> {
@@ -246,23 +277,32 @@ impl StdioPluginHost for StdioHost {
 			.is_local(self.store.deployment.as_str())
 			.then_some(self.run.thread_id);
 		let data = json!({"plugin": plugin.as_str(), "cause": cause});
-		let result = async {
-			let mut tx = self.store.pool.begin(&self.tenancy).await?;
-			self.store
-				.run_event(
-					&mut tx,
-					self.run.id,
-					thread,
-					"agent_plugin_data_not_saved",
-					data,
-				)
-				.await?;
-			tx.commit().await?;
-			crate::Result::Ok(())
-		}
+		let store = self.store.clone();
+		let tenancy = self.tenancy.clone();
+		let run_id = self.run.id;
+		let result = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &tenancy, async |tx| {
+						store
+							.run_event(tx, run_id, thread, "agent_plugin_data_not_saved", data)
+							.await
+					})
+					.await
+			})
+		})
 		.await;
-		if let Err(error) = result {
-			tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+		match result {
+			Ok(output) => {
+				output.apply_refusal_note();
+				if let Err(error) = output.value {
+					tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+				}
+			}
+			Err(error) => {
+				tracing::warn!(run_id = %self.run.id, %error, "plugin data failure not recorded");
+			}
 		}
 	}
 }

@@ -58,7 +58,8 @@ struct Entry {
 	id: String,
 	deadline: Instant,
 	captured: Option<Capture>,
-	task: IsolatedHandle<()>,
+	/// Aborts the listener when the entry goes.
+	_task: IsolatedHandle<()>,
 }
 
 static LISTENERS: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Default::default);
@@ -157,7 +158,7 @@ where
 			id,
 			deadline,
 			captured: None,
-			task,
+			_task: task,
 		},
 	);
 	true

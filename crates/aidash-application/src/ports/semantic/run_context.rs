@@ -28,6 +28,7 @@ pub trait RunSemanticRepository: Send + Sync {
 	fn remote(&self) -> bool;
 	async fn remote_context(
 		&self,
+		outside: &mut crate::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,

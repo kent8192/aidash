@@ -137,27 +137,32 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		aidash_server::bootstrap::ProcessRole::Server,
 	)
 	.unwrap();
-	personal_credentials::clients(&f)
-		.put(
-			"acme",
-			&owner.subject,
-			None,
-			Put {
-				owner: Ownership::Me,
-				issuer: issuer.clone(),
-				client_id: "client".into(),
-				client_secret: Some("secret".into()),
-				expected_revision: 0,
-				provider: Some(OAuthProvider {
-					authorization_endpoint: format!("{issuer}/authorize"),
-					token_endpoint: format!("{issuer}/token"),
-					resource: resource.clone(),
-					scopes: vec!["offline.access".into()],
-				}),
-			},
-		)
-		.await
-		.unwrap();
+	let clients = personal_credentials::clients(&f);
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		clients
+			.put(
+				outside,
+				"acme",
+				&owner.subject,
+				None,
+				Put {
+					owner: Ownership::Me,
+					issuer: issuer.clone(),
+					client_id: "client".into(),
+					client_secret: Some("secret".into()),
+					expected_revision: 0,
+					provider: Some(OAuthProvider {
+						authorization_endpoint: format!("{issuer}/authorize"),
+						token_endpoint: format!("{issuer}/token"),
+						resource: resource.clone(),
+						scopes: vec!["offline.access".into()],
+					}),
+				},
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let connection = f.store.oauth_connections.clone().unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	f.store.keyless.permit_origin_of(&origin).unwrap();
@@ -172,20 +177,24 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: f.store.pool.clone(),
 	};
-	authorization
-		.set_catalog(
-			"acme",
-			&node,
-			&aidash_domain::registry::EntityRef {
-				id: "fixture".into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authorization
+			.set_catalog(
+				outside,
+				"acme",
+				&node,
+				&aidash_domain::registry::EntityRef {
+					id: "fixture".into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let settings = aidash_domain::scratch::ScratchSettings {
 		external_services: ["fixture".to_owned()].into(),
 		..Default::default()

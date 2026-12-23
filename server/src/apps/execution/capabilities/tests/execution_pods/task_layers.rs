@@ -5,6 +5,7 @@
 //! final copy from the Runner's `/v2/layer/checkpoint` archive and deletes
 //! the volume.
 use super::*;
+use reinhardt::query::ExprTrait as _;
 
 /// An ended Task whose Layer sits on a stopped Pod.
 struct Ended {
@@ -47,11 +48,31 @@ impl Pod {
 	/// End the Task. A running capability worker delivers the end to the
 	/// Layer machine, which stops the Pod and saves the final copy.
 	async fn end(&self, ended: &Ended) {
-		sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE id = $1")
-			.bind(ended.run.task_id)
-			.execute(self.f.store.pool.fixture_driver())
+		let mut tx = self
+			.f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				ended.run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value("status", "FAILED").and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(ended.run.task_id)),
+				);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// `(released, discarded, discarded_by, has_volume)` of the Layer:
@@ -546,7 +567,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"worker did not return its work: {:?} {:?}",
-			current.error,
+			current.causes,
 			tool_results(&current)
 		);
 		if !harness.worker_once().await.unwrap() {
@@ -904,14 +925,43 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 			.insert("tmp/cache.bin".into(), b"tool state\n".to_vec());
 	}
 	let pool = p.f.store.pool.fixture_driver();
-	sqlx::query(
-		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+		.bind(first_run.id)
+		.execute(pool)
+		.await
+		.unwrap();
+	let waiting_state = waiting_pending_state();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			first_run.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "WAITING")
+				.value("pending", waiting_state)
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::null(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(first_run.id)),
+				);
+		},
 	)
-	.bind(first_run.id)
-	.bind(waiting_pending_state())
-	.execute(pool)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	let reader_layer_id: Uuid =
 		sqlx::query_scalar("SELECT id FROM execution_task_layers WHERE task_id = $1")
@@ -1008,12 +1058,34 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	p.end(&second_ended).await;
 	p.wait_for(&second_ended, |state| state.0).await;
 
-	sqlx::query("UPDATE task_executions SET phase = 'READY', pending = $2 WHERE id = $1")
-		.bind(first_run.id)
-		.bind(ready_pending_state())
-		.execute(pool)
-		.await
-		.unwrap();
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let ready_state = ready_pending_state();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			first_run.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "READY")
+				.value("pending", ready_state)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(first_run.id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let rev: i64 = sqlx::query_scalar("SELECT revision FROM task_executions WHERE id = $1")
 		.bind(first_run.id)
 		.fetch_one(pool)
@@ -1084,43 +1156,139 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	let second_run = delegate_task_in_new_thread(&p, "Reviewer blocked by live").await;
 	let conductor_run_id = Uuid::new_v4();
 	let conductor_task_id = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, revision, created_by, owner)
-		 SELECT $1, tenant, thread_id, 'Conductor', 'Coordinate', 'RUNNING', 1, created_by, $3
-		 FROM tasks WHERE id = $2",
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let task_source = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::value(conductor_task_id))
+		.column("tenant")
+		.column("thread_id")
+		.expr(reinhardt::query::Expr::value("Conductor"))
+		.expr(reinhardt::query::Expr::value("Coordinate"))
+		.expr(reinhardt::query::Expr::value("RUNNING"))
+		.expr(reinhardt::query::Expr::value(1_i64))
+		.column("created_by")
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::ID,
+		))
+		.from("tasks")
+		.and_where(
+			reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(second_run.task_id)),
+		)
+		.to_owned();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(conductor_task_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+					"owner",
+				])
+				.from_subquery(task_source);
+		},
 	)
-	.bind(conductor_task_id)
-	.bind(second_run.task_id)
-	.bind(aidash_domain::tool::conductor::ID)
-	.execute(pool)
 	.await
 	.unwrap();
-	sqlx::query(
-		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-		 SELECT $1, tenant, $2, thread_id, node, home_node, $3, '1', 'WAITING', 'ACTIVE', $4
-		 FROM task_executions WHERE id = $5",
+	let run_source = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::value(conductor_run_id))
+		.column("tenant")
+		.expr(reinhardt::query::Expr::value(conductor_task_id))
+		.column("thread_id")
+		.column("node")
+		.column("home_node")
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::ID,
+		))
+		.expr(reinhardt::query::Expr::value("1"))
+		.expr(reinhardt::query::Expr::value("WAITING"))
+		.expr(reinhardt::query::Expr::value("ACTIVE"))
+		.expr(reinhardt::query::Expr::value(waiting_pending_state()))
+		.from("task_executions")
+		.and_where(
+			reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(second_run.id)),
+		)
+		.to_owned();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(conductor_run_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.from_subquery(run_source);
+		},
 	)
-	.bind(conductor_run_id)
-	.bind(conductor_task_id)
-	.bind(aidash_domain::tool::conductor::ID)
-	.bind(waiting_pending_state())
-	.bind(second_run.id)
-	.execute(pool)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	// Finish the capability sweep before entering WAITING. A concurrent
 	// poll can lock this Run, which the release path must then skip.
 	worker.stop().await;
 	// The committed background operation protects the reader while it waits.
-	sqlx::query(
-		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+	let mut tx =
+		p.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+		.bind(first_run.id)
+		.execute(pool)
+		.await
+		.unwrap();
+	let waiting_state = waiting_pending_state();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			first_run.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "WAITING")
+				.value("pending", waiting_state)
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::null(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(first_run.id)),
+				);
+		},
 	)
-	.bind(first_run.id)
-	.bind(waiting_pending_state())
-	.execute(pool)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	let req = json!({"idempotency_key":Uuid::new_v4(),"command":"echo reviewer","expected_revision":1,"timeout_seconds":30});
 	let (status, refused) = p.shell(second_run.id, req.clone()).await;

@@ -188,7 +188,9 @@ impl Providers {
 				config: transport,
 				transport: crate::bootstrap::tool_transport(&self.federation.store)
 					.with_preinstalled(
-						descriptor.tier == aidash_domain::tool::providers::ToolTier::Preinstalled,
+						aidash_application::registry::system::is_external_preinstalled(
+							&binding.definition,
+						),
 					),
 			})
 		} else {

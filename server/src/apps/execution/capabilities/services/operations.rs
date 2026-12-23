@@ -37,77 +37,117 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		let network_stopping = stopping.clone();
 		let references_store = store.clone();
 		let references_stopping = stopping.clone();
-		join_isolated_under(
-			&supervisor,
-			[
-				Box::pin(async move {
-					let repository =
-						crate::bootstrap::operation_processing_repository(&execution_store);
-					let runner = crate::bootstrap::runner_transport(&execution_store);
-					crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-						async move |outside| {
-							aidash_runtime::capabilities::execution_loop(
-								outside,
-								&repository,
-								&runner,
-								execution_stopping,
-							)
-							.await
-							.map_err(crate::Error::from)
-						},
-					))
-					.await
-				}) as IsolatedLoop,
-				Box::pin(async move {
-					let repository =
-						crate::bootstrap::operation_processing_repository(&recheck_store);
-					aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+		let mut loops: Vec<IsolatedLoop> = materializer_loops(&store, &stopping);
+		loops.extend([
+			Box::pin(async move {
+				let repository =
+					crate::bootstrap::operation_processing_repository(&execution_store);
+				let runner = crate::bootstrap::runner_transport(&execution_store);
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| {
+						aidash_runtime::capabilities::execution_loop(
+							outside,
+							&repository,
+							&runner,
+							execution_stopping,
+						)
 						.await
 						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					read_recheck_maintenance(&maintenance_store, maintenance_stopping)
-						.await
-						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					crate::apps::execution::repositories::placement::watch_releases(
-						&placement_store,
-						placement_stopping,
-					)
+					},
+				))
+				.await
+			}) as IsolatedLoop,
+			Box::pin(async move {
+				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
+				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
 					.await
 					.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					task_pod_leases(&leases_store, leases_stopping)
-						.await
-						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
-						.await
-						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					crate::bootstrap::capability_background_jobs(&network_store)
-						.network(network_stopping)
-						.await
-						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					crate::bootstrap::capability_background_jobs(&references_store)
-						.references(references_stopping)
-						.await
-						.map_err(crate::Error::from)
-				}),
-				Box::pin(async move {
-					super::reclamation::run_under(store, stopping, reclamation_supervisor).await
-				}),
-			],
-		)
-		.await
+			}),
+			Box::pin(async move {
+				read_recheck_maintenance(&maintenance_store, maintenance_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::apps::execution::repositories::placement::watch_releases(
+					&placement_store,
+					// No Run worker of this composition listens for local commits.
+					std::sync::Arc::default(),
+					placement_stopping,
+				)
+				.await
+				.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				task_pod_leases(&leases_store, leases_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&network_store)
+					.network(network_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&references_store)
+					.references(references_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				super::reclamation::run_under(store, stopping, reclamation_supervisor).await
+			}),
+		]);
+		join_isolated_under(&supervisor, loops).await
 	})
 	.await
+}
+
+/// The dedicated Checkpoint Tree Materializer (ADR 0255 §3b): its workers,
+/// the heartbeat that renews their claims, its maintenance pass and the Fold
+/// workers it wakes, each on its own task so a long transfer never stalls the
+/// Layer outbox.
+fn materializer_loops(
+	store: &Store,
+	stopping: &tokio::sync::watch::Receiver<bool>,
+) -> Vec<super::reclamation::IsolatedLoop> {
+	use crate::apps::execution::repositories::task_pods::{fold, materialize};
+	let mut loops: Vec<super::reclamation::IsolatedLoop> = Vec::new();
+	for _ in 0..materialize::WORKERS {
+		let (store, stopping) = (store.clone(), stopping.clone());
+		loops.push(Box::pin(async move {
+			materialize::worker(&store, stopping)
+				.await
+				.map_err(crate::Error::from)
+		}));
+	}
+	for _ in 0..fold::WORKERS {
+		let (store, stopping) = (store.clone(), stopping.clone());
+		loops.push(Box::pin(async move {
+			fold::worker(&store, stopping)
+				.await
+				.map_err(crate::Error::from)
+		}));
+	}
+	let (heartbeat_store, heartbeat_stopping) = (store.clone(), stopping.clone());
+	loops.push(Box::pin(async move {
+		materialize::heartbeat(&heartbeat_store, heartbeat_stopping)
+			.await
+			.map_err(crate::Error::from)
+	}));
+	let (maintenance_store, maintenance_stopping) = (store.clone(), stopping.clone());
+	loops.push(Box::pin(async move {
+		materialize::maintenance(&maintenance_store, maintenance_stopping)
+			.await
+			.map_err(crate::Error::from)
+	}));
+	loops
 }
 
 pub(crate) async fn read_recheck_maintenance(
@@ -293,7 +333,7 @@ pub(crate) async fn prepare_pod(
 		)
 		.await?;
 	aidash_application::capabilities::pod::accept(
-		&mut crate::bootstrap::operation_admission_scope(store, access, run, area),
+		&mut crate::bootstrap::operation_admission_scope(store, access, run, area, None),
 		&run.metadata(),
 		request,
 		expected_session_id,

@@ -109,38 +109,55 @@ impl DraftRepository for Repository {
 		let preview = preview.cloned();
 		Box::pin(async move {
 			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
-			let candidate = if let (Some(preview), Actor::Subject(identity)) = (&preview, &actor) {
-				pool.scoped_with(outside, &tenancy, async |tx| {
-					identity.lock_with_mode(tx, false).await?;
-					crate::apps::identity::repositories::catalog_carry::has_source(
-						tx,
-						&identity.tenant,
-						preview,
-					)
-					.await
-				})
-				.await?
-			} else {
-				false
-			};
-			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
-				Box::pin(async move {
-					if candidate && let Actor::Subject(identity) = &actor {
-						identity.lock_with_mode(tx, true).await?;
+			// A registration that may carry an approval takes the policy lock
+			// exclusively before the draft and Node rows (#873). Whether it may is
+			// decided under the shared lock that the same transaction then keeps,
+			// so no approval can appear between the decision and the write.
+			let mut work = Some(work);
+			let mut exclusive = false;
+			loop {
+				let mut may_carry = false;
+				let outcome = pool
+					.scoped_with(outside, &tenancy, async |tx| {
+						if let (Some(preview), Actor::Subject(identity)) = (&preview, &actor) {
+							identity.lock_with_mode(tx, exclusive).await?;
+							if !exclusive
+								&& crate::apps::identity::repositories::catalog_carry::has_source(
+									tx,
+									&identity.tenant,
+									preview,
+								)
+								.await
+								.map_err(crate::Error::from)?
+							{
+								may_carry = true;
+								return Err(crate::Error::Conflict(
+									"the registration may carry an approval".into(),
+								));
+							}
+						}
+						let work = work.take().expect("the publication runs once");
+						let mut scope = Scope {
+							tx,
+							actor: actor.clone(),
+							runtime: runtime.clone(),
+							carry_results: Vec::new(),
+						};
+						work(&mut scope, PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+					.await;
+				match outcome {
+					Err(error)
+						if may_carry
+							&& !crate::database::native::is_unconfirmed_disposal(&error) =>
+					{
+						exclusive = true;
 					}
-					let mut scope = Scope {
-						tx,
-						actor,
-						runtime,
-						carry_results: Vec::new(),
-					};
-					work(&mut scope, PhantomData)
-						.await
-						.map_err(crate::Error::from)
-				})
-			})
-			.await
-			.map_err(Into::into)
+					outcome => return outcome.map_err(Into::into),
+				}
+			}
 		})
 	}
 	fn embed_reference_images<'o>(

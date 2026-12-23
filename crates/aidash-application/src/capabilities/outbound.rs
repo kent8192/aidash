@@ -1,34 +1,24 @@
 //! Outbound execution commits intent before I/O and never retries an uncertain external effect.
 use crate::{
-	Error, OutsideTx, Result,
+	Error, OutsideTx, Result, TaskGroup,
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
-	task_group::spawn_isolated_root,
 };
-use aidash_domain::capabilities::{
-	outbound::{attempted, completed},
-	records::Record,
-};
+use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
 use uuid::Uuid;
+
+/// The longest one outbound fetch may take.
+const FETCH_LIMIT: StdDuration = StdDuration::from_secs(60);
+
 async fn check_withdrawn(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
 	record: &Record,
 	waiting: &mut bool,
 ) -> bool {
-	let checked = async {
-		let mut scope = repository.begin(record).await?;
-		let checked = async {
-			let current = scope.load(record.id).await?;
-			scope.authorize(&current).await?;
-			Ok(None)
-		}
-		.await;
-		scope.finish(checked).await
-	}
-	.await;
-	match checked {
-		Ok(_) => {
+	match repository.check_withdrawn(outside, record).await {
+		Ok(()) => {
 			*waiting = false;
 			false
 		}
@@ -54,19 +44,15 @@ pub async fn drive(
 	if snapshot.state == "attempted" {
 		return repository.fail(id, "OUTBOUND_EFFECT_UNCERTAIN").await;
 	}
-	let mut scope = repository.begin(&snapshot).await?;
-	let accepted = async {
-		let mut record = scope.load(id).await?;
-		if record.state != "approved" {
-			return Ok(None);
-		}
-		attempted(&mut record, Utc::now(), Utc::now() + Duration::seconds(90));
-		scope.authorize(&record).await?;
-		scope.update(&mut record).await?;
-		Ok(Some(record))
-	}
-	.await;
-	let Some(record) = scope.finish(accepted).await? else {
+	let Some(record) = repository
+		.admit_attempt(
+			outside,
+			&snapshot,
+			Utc::now(),
+			Utc::now() + Duration::seconds(90),
+		)
+		.await?
+	else {
 		return Ok(());
 	};
 	let policy = repository.fetch_policy();
@@ -75,46 +61,38 @@ pub async fn drive(
 			let targets = record.data["targets"].clone();
 			// Run the HTTP fetch in an isolated child root so the DB withdrawal poll
 			// never shares a task or transaction boundary with external I/O (ADR 0234).
-			let mut fetch = spawn_isolated_root(outside, move |child| {
-				Box::pin(async move { transport.fetch(child, &url, &targets, &policy).await })
+			// The child also keeps the time limit: a check that waits for the database
+			// neither extends the fetch nor discards one that already finished.
+			let mut fetch = TaskGroup::new();
+			fetch.spawn_root(outside, move |child| {
+				Box::pin(async move {
+					child
+						.deadline(FETCH_LIMIT)
+						.run(transport.fetch(child, &url, &targets, &policy))
+						.await
+				})
 			});
-			let deadline = tokio::time::Instant::now() + StdDuration::from_secs(60);
 			let mut waiting = false;
-			if check_withdrawn(repository, &record, &mut waiting).await {
-				Err(Error::Forbidden)
-			} else {
-				loop {
-					let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-					if remaining.is_zero() {
-						break Err(Error::upstream(
+			loop {
+				if check_withdrawn(outside, repository, &record, &mut waiting).await {
+					// Wait until the fetch has stopped before recording the outcome.
+					fetch.abort_and_join().await;
+					break Err(Error::Forbidden);
+				}
+				if let Ok(finished) =
+					tokio::time::timeout(StdDuration::from_millis(200), fetch.join_next()).await
+				{
+					let output = finished.expect("the group holds one fetch");
+					output.apply_refusal_note();
+					// A timeout is not the transport's answer: the caller's recovery
+					// settles the attempt.
+					break output.value.map_err(|_| {
+						Error::upstream(
 							crate::upstream::Service::Web,
 							"fetch outbound document",
 							"outbound timeout",
-						));
-					}
-					match tokio::time::timeout(
-						StdDuration::from_millis(200).min(remaining),
-						fetch.wait(),
-					)
-					.await
-					{
-						Ok(output) => {
-							output.apply_refusal_note();
-							break output.value;
-						}
-						Err(_) => {
-							if deadline <= tokio::time::Instant::now() {
-								break Err(Error::upstream(
-									crate::upstream::Service::Web,
-									"fetch outbound document",
-									"outbound timeout",
-								));
-							}
-							if check_withdrawn(repository, &record, &mut waiting).await {
-								break Err(Error::Forbidden);
-							}
-						}
-					}
+						)
+					})?;
 				}
 			}
 		}
@@ -127,18 +105,9 @@ pub async fn drive(
 		}
 		Err(_) => return repository.fail(id, "OUTBOUND_STOPPED").await,
 	};
-	let mut scope = repository.begin(&record).await?;
-	let result = async {
-		let mut record = scope.load(id).await?;
-		let run = scope.authorize(&record).await?;
-		let (file_id, digest) = scope.put(record.area_id, &bytes).await?;
-		completed(&mut record, file_id, digest, status, &bytes, &final_url);
-		scope.update(&mut record).await?;
-		scope.event(&run, id, status).await?;
-		Ok(None)
-	}
-	.await;
-	scope.finish(result).await.map(|_| ())
+	repository
+		.complete_attempt(outside, &record, status, &bytes, &final_url)
+		.await
 }
 pub async fn reconcile(
 	outside: &mut OutsideTx,

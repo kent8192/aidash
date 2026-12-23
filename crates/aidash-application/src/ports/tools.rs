@@ -218,7 +218,7 @@ pub use crate::ports::capabilities::pod_operations::PodContext as StdioPod;
 #[async_trait]
 pub trait StdioPluginHost: Send + Sync {
 	/// The Execution Pod of the Run's Scratch Space. `None` when this Deployment runs none.
-	async fn pod(&self) -> Result<Option<StdioPod>>;
+	async fn pod(&self, outside: &mut crate::OutsideTx) -> Result<Option<StdioPod>>;
 	/// Whether the Tenant approves the built-in `mcp_stdio` group on this Node.
 	async fn approved(&self) -> Result<bool>;
 	/// The gates a bound shell call passes at dispatch: capabilities admission, a writable
@@ -350,6 +350,7 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value>;
 	async fn deliverable_note(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
@@ -412,7 +413,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	/// Books the next event of a Duty Trigger for this Run (#1011, decision
 	/// B): the event then wakes this Run instead of starting a new Task.
-	async fn book_trigger(&self, _trigger: Uuid) -> Result<Value> {
+	async fn book_trigger(&self, _outside: &mut crate::OutsideTx, _trigger: Uuid) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Duty events are unavailable to this Run".into(),
 		))
@@ -420,7 +421,13 @@ pub trait ToolOperations: Send + Sync {
 	/// A Duty tool call (#1011, ADR 0134). The Home acts for the person at the
 	/// root of the Run's chain and refuses a federated Run and a Run whose
 	/// chain starts at no person.
-	async fn duty(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
+	async fn duty(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_key: &str,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Duties are unavailable to this Run".into(),
 		))
@@ -445,6 +452,27 @@ pub trait ToolOperations: Send + Sync {
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
+	/// A Versioned Collections tool call (#1655). The Home enforces Tenant/Node
+	/// scope and collection permissions for the calling Run.
+	async fn collection(&self, _key: &str, _name: &str, _input: Value) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Collections are unavailable to this Run".into(),
+		))
+	}
+	async fn memory_lookup(
+		&self,
+		_request: aidash_domain::memory::lookup::Lookup,
+		_ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn memory_amend(
+		&self,
+		_key: &str,
+		_edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,
@@ -465,6 +493,12 @@ pub trait ToolOperations: Send + Sync {
 		_key: &str,
 	) -> Result<HumanRequest> {
 		Err(crate::Error::Forbidden)
+	}
+	/// Ask a person what became of tool call `call`, whose answer was lost.
+	async fn ask_lost_call(&self, _call: &str, _prompt: &str, _key: &str) -> Result<HumanRequest> {
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
 	}
 	async fn memory_query(
 		&self,

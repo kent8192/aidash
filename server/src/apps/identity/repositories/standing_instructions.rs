@@ -6,8 +6,7 @@ use aidash_domain::standing_instructions::{StandingInstructions, validate_standi
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 /// One stored text, or the empty text at revision 0.
@@ -41,27 +40,40 @@ async fn lock_owner(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	target: Target<'_>,
-	lock: LockType,
+	lock: crate::database::lock_order::LockMode,
 ) -> Result<()> {
-	let query = match target {
-		Target::Tenant => Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(lock)
-			.to_string(PostgresQueryBuilder),
-		Target::Node(node) => Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new("nodes"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("name").eq(node))
-			.lock(lock)
-			.to_string(PostgresQueryBuilder),
+	let (resource, key, query) = match target {
+		Target::Tenant => (
+			crate::database::lock_order::LockResource::Tenants,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			Query::select()
+				.column(Alias::new("name"))
+				.from(Alias::new("tenants"))
+				.and_where(Expr::col("name").eq(tenant))
+				.to_owned(),
+		),
+		Target::Node(node) => (
+			crate::database::lock_order::LockResource::Nodes,
+			crate::database::lock_order::LockKey::Text(node.to_owned()),
+			Query::select()
+				.column(Alias::new("name"))
+				.from(Alias::new("nodes"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("name").eq(node))
+				.to_owned(),
+		),
 	};
-	if native::query(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.is_none()
+	if crate::database::lock_order::query_optional(
+		&mut *tx,
+		resource,
+		vec![key],
+		lock,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.is_none()
 	{
 		return Err(Error::NotFound(match target {
 			Target::Tenant => "tenant not found".into(),
@@ -104,7 +116,13 @@ pub(crate) async fn get(
 	tenant: &str,
 	target: Target<'_>,
 ) -> Result<Stored> {
-	lock_owner(tx, tenant, target, LockType::KeyShare).await?;
+	lock_owner(
+		tx,
+		tenant,
+		target,
+		crate::database::lock_order::LockMode::KeyShare,
+	)
+	.await?;
 	read(tx, tenant, target).await
 }
 
@@ -119,7 +137,13 @@ pub(crate) async fn set(
 	by: &str,
 ) -> Result<i64> {
 	validate_standing_text(text).map_err(|error| Error::Invalid(error.to_string()))?;
-	lock_owner(tx, tenant, target, LockType::Update).await?;
+	lock_owner(
+		tx,
+		tenant,
+		target,
+		crate::database::lock_order::LockMode::Update,
+	)
+	.await?;
 	let current = read(tx, tenant, target).await?.revision;
 	if current != expected || current == i64::MAX {
 		return Err(Error::Conflict("instructions revision changed".into()));

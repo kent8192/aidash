@@ -136,6 +136,7 @@ impl RunSemanticRepository for Repository {
 	}
 	async fn remote_context(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		task: &Task,
 		inputs: &[(InputRead, String)],
 		query: &str,
@@ -240,7 +241,7 @@ async fn local_context_commits_every_dependency_before_releasing_source_authorit
 	assert_eq!(state.records, vec![(id(6), 2), (id(7), 3), (id(6), 2)]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(123));
 	assert_eq!(
@@ -351,7 +352,7 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 	assert_eq!(state.calls, vec!["remote", "refresh"]);
 	assert_eq!(
 		state.query.as_deref(),
-		Some("title 東京\ndescription\nline one\nline two\n\nlast")
+		Some("last\n\nline one\nline two\ntitle 東京\ndescription")
 	);
 	assert_eq!(state.budget, Some(17));
 	assert!(state.records.is_empty());

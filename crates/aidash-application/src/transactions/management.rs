@@ -62,6 +62,7 @@ pub async fn list(
 				Ok(()) => {}
 				Err(
 					Error::Forbidden
+					| Error::ForbiddenBecause(_)
 					| Error::Unauthorized
 					| Error::NotFound(_)
 					| Error::Upstream(_)

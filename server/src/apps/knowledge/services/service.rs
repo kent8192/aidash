@@ -472,19 +472,17 @@ impl OwnedInput {
 	}
 }
 
+use crate::authorization::access::PinnedAuthority;
 use aidash_application::{
-	generation::embedding::{self as generation, Approved, Origin},
-	ports::{
-		generation::embedding::GenerationEmbeddingRepository,
-		semantic::embedding::EmbeddingAllowance,
-	},
+	generation::embedding::{self as generation, Origin},
+	ports::semantic::embedding::EmbeddingAllowance,
 };
 
-/// The generated ancestors that pay for a call, approved under the caller's
-/// lease. Reserving opens a transaction, so it waits until that lease closes.
+/// The authority whose generated ancestors pay for a call. The caller's lease
+/// closes before the reservation opens, and a request may stop or expire in
+/// between, so the reservation decides again instead of keeping an approval.
 struct Allowance {
-	approved: Approved,
-	repository: std::sync::Arc<dyn GenerationEmbeddingRepository>,
+	authority: PinnedAuthority,
 	thread: Uuid,
 	origin: Origin,
 }
@@ -492,19 +490,24 @@ struct Allowance {
 impl Allowance {
 	async fn reserve(
 		self,
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> aidash_application::Result<Option<Box<dyn EmbeddingAllowance>>> {
-		let Self {
-			approved,
-			repository,
-			thread,
-			origin,
-		} = self;
-		Ok(
-			generation::reserve_approved(vec![approved], repository, thread, input, origin)
-				.await?
-				.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
+		Ok(crate::generation::embedding::reserve_many(
+			outside,
+			&[&self.authority],
+			store,
+			self.authority.tenancy()?,
+			self.thread,
+			config,
+			input,
+			self.origin,
+			false,
 		)
+		.await?
+		.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>))
 	}
 }
 
@@ -526,6 +529,7 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		self: Box<Self>,
 		outside: &mut aidash_application::OutsideTx,
 	) -> aidash_application::Result<Vec<f32>> {
+		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			mut transport,
@@ -536,15 +540,14 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		} = *self;
 		let input = input.input();
 		crate::apps::knowledge::repositories::paid::run_reserved_index(
+			outside,
 			&store,
 			replacement,
-			async {
-				match allowance {
-					Some(allowance) => allowance.reserve(input).await,
-					None => Ok(None),
-				}
+			async |outside| match allowance {
+				Some(allowance) => allowance.reserve(outside, &store, &config, input).await,
+				None => Ok(None),
 			},
-			|dispatch, reservation| async move {
+			async |outside, dispatch, reservation| {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
 					outside,
@@ -632,21 +635,21 @@ pub(crate) async fn prepare_embedding_input(
 	};
 	input.validate(config)?;
 	let allowance = if let Some(access) = lease.access() {
-		let tenancy = access.tenancy()?;
-		generation::authorize(
+		let approved = generation::authorize(
 			&mut crate::bootstrap::generation_embedding_authority_scope(access),
 			store.deployment.as_str(),
 			config,
 		)
-		.await?
-		.map(|approved| Allowance {
-			approved,
-			repository: std::sync::Arc::new(crate::bootstrap::generation_embedding_repository(
-				store, tenancy,
-			)),
-			thread,
-			origin,
-		})
+		.await?;
+		// Pinned after the check, so the provider is one of its approved entries.
+		match approved {
+			Some(_) => Some(Allowance {
+				authority: access.pinned(&store.pool)?,
+				thread,
+				origin,
+			}),
+			None => None,
+		}
 	} else {
 		None
 	};

@@ -109,9 +109,16 @@ pub(crate) enum InferenceReservation {
 	Remote(Box<super::remote::protocol::Reservation>),
 }
 impl InferenceReservation {
-	pub(crate) async fn settle(self, response: &ModelResponse) -> Result<()> {
+	pub(crate) async fn settle(
+		self,
+		outside: &mut OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()> {
 		match self {
-			Self::Local(reservation) => reservation.settle(response).await.map_err(Into::into),
+			Self::Local(reservation) => reservation
+				.settle(outside, response)
+				.await
+				.map_err(Into::into),
 			Self::Remote(reservation) => reservation.settle(response).await,
 		}
 	}

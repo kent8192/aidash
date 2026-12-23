@@ -1,6 +1,6 @@
 //! Attribute provider-reported usage to the generated ancestors of a Run.
 use crate::apps::execution::generation::models::GenerationUsage;
-use crate::{Error, authorization::access::Access};
+use crate::authorization::access::Access;
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
@@ -48,16 +48,20 @@ impl GenerationInferenceRepository for NativeInferenceRepository {
 	}
 	async fn record(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		requests: &[Uuid],
 		run: Uuid,
 		attempt: Uuid,
 		reported: Option<i64>,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(&self.scope).await?.into_executor().await?;
-		for request in requests {
-			GenerationUsage::record(tx.as_mut(), *request, attempt, run, reported).await?;
-		}
-		tx.commit().await.map_err(Error::from)?;
-		Ok(())
+		self.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				for request in requests {
+					GenerationUsage::record(tx.as_mut(), *request, attempt, run, reported).await?;
+				}
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
 	}
 }

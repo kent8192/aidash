@@ -223,16 +223,15 @@ pub(super) async fn recorded_run(
 	);
 	authorization.replace("acme", 1, serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"read","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(), "deployment_administrator").await.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
@@ -414,19 +413,24 @@ pub(super) async fn run_visible(
 		client: reqwest::Client::new(),
 		notify: Arc::new(tokio::sync::Notify::new()),
 	};
-	let state = scope
-		.state(
-			aidash_server::config::DeploymentIdentity {
-				id: store.deployment.to_string(),
-				endpoint: "http://127.0.0.1:9".into(),
-				protocol_version: "0.1".into(),
-				key_rollover: None,
-				key: None,
-			},
-			&federation,
-			None,
-			None,
-		)
+	let state =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.state(
+					outside,
+					aidash_server::config::DeploymentIdentity {
+						id: store.deployment.to_string(),
+						endpoint: "http://127.0.0.1:9".into(),
+						protocol_version: "0.1".into(),
+						key_rollover: None,
+						key: None,
+					},
+					&federation,
+					None,
+					None,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	state.runs.iter().any(|inspection| inspection.id == run)

@@ -3,10 +3,10 @@ use crate::{
 	apps::identity::services::execution::{AuthoritySlot, authorize_guard, reopen_slot},
 	domain::{Run, RunMetadata},
 	federation::Federation,
-	registry::AgentConfig,
 };
 use aidash_application::{
 	Error, Result,
+	authorization::execution::guard::AuthorizedRunTarget,
 	ports::authorization::resume::{WorkerResumeRepository, WorkerResumeScope},
 };
 use async_trait::async_trait;
@@ -18,14 +18,14 @@ pub(crate) struct Resume<'a> {
 	pub(crate) remote: Option<&'a Federation>,
 	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
 	pub(crate) run: &'a Run,
-	pub(crate) agent: &'a AgentConfig,
+	pub(crate) target: &'a AuthorizedRunTarget,
 }
 struct Scope<'a> {
 	scratch_space_id: uuid::Uuid,
 	federation: &'a Federation,
 	access: OwnedRwLockWriteGuard<AuthoritySlot>,
 	run: &'a Run,
-	agent: &'a AgentConfig,
+	target: &'a AuthorizedRunTarget,
 }
 #[async_trait]
 impl WorkerResumeRepository for Resume<'_> {
@@ -59,7 +59,7 @@ impl WorkerResumeRepository for Resume<'_> {
 			federation: self.federation,
 			access: self.access.clone().write_owned().await,
 			run: self.run,
-			agent: self.agent,
+			target: self.target,
 		}))
 	}
 	async fn wait(&self, delay: Duration) {
@@ -88,12 +88,18 @@ impl WorkerResumeScope for Scope<'_> {
 	}
 	async fn inference(&mut self) -> Result<()> {
 		let access = self.access.active_mut()?;
-		aidash_application::authorization::inference::authorize(
-			&mut crate::bootstrap::inference_approval_scope(access, self.run, false),
-			&self.run.metadata(),
-			self.agent,
-		)
-		.await
+		match self.target {
+			AuthorizedRunTarget::Internal(agent) => {
+				aidash_application::authorization::inference::authorize(
+					&mut crate::bootstrap::inference_approval_scope(access, self.run, false),
+					&self.run.metadata(),
+					agent,
+				)
+				.await
+			}
+			// Direct External Agent seats run zero Aidash LLM inference calls (ADR 0252).
+			AuthorizedRunTarget::External(_) => Ok(()),
+		}
 	}
 	fn retryable(&self, error: &Error) -> bool {
 		matches!(

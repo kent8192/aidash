@@ -78,7 +78,7 @@ pub(crate) async fn post(
 	key: Uuid,
 	edit: EditRequest,
 ) -> Result<PostedRequest> {
-	let posted = crate::apps::execution::models::subnode_journal::batch::retry!(async {
+	let posted = crate::apps::execution::models::subnode_journal::batch::retry!(outside; async {
 		Lease::scoped_message_create(outside, &f.store, actor.clone(), thread, async |lease| {
 			post_locked(f, lease, thread, key, &edit).await
 		})
@@ -101,6 +101,14 @@ async fn post_locked(
 	if document.len() > aidash_domain::topology::MAX_DOCUMENT_BYTES {
 		return Err(Error::Invalid("Topology document exceeds 256 KiB.".into()));
 	}
+	use crate::authorization::execution::conductor::requests;
+	// The Card's head comes before the Conductor's Run row, which
+	// `root_execution` and the admission below take, and before the Conductor
+	// or its ending state is read (ADR 0240 §6, invariants 1 & 4). A wait
+	// being saved holds the head and then wants that same Run row.
+	requests::lock(&mut **lease.tx(), thread)
+		.await?
+		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 	if conducted::closed(lease.tx(), thread).await? {
 		return Err(Error::Conflict("The Thread is closed.".into()));
 	}
@@ -109,17 +117,30 @@ async fn post_locked(
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
+	// An admitted Graph View edit opens a Conductor Request under the
+	// contract (ADR 0240 §1).
+	let admission = format!("graph-view:{key}");
+	let conductor = requests::contract(&f.store, &mut **lease.tx(), thread).await?;
+	if let Some(conductor) = &conductor {
+		requests::refuse_if_ending(&mut **lease.tx(), conductor).await?;
+	}
+	let contract = conductor.is_some();
 	if edit.task_plan {
 		use crate::authorization::execution::conductor::plan;
 		if let Some(withdraw) = edit.document.get("withdraw") {
 			let id: Uuid = serde_json::from_value(withdraw.clone())?;
-			plan::withdraw(lease.access_mut(), thread, id).await?;
+			plan::withdraw(lease.access_mut(), &f.store, thread, id).await?;
 			return Ok(PostedRequest {
 				message_id: id,
 				plan_review: Some(json!({"status":"withdrawn"})),
 			});
 		}
 		let sender = lease.access_mut().identity.subject.clone();
+		let request = contract.then(|| {
+			aidash_domain::conductor_request::ConductorRequestId::mint(thread, &admission)
+		});
+		// A conflicting edit stays an unadmitted Draft without a Message and
+		// opens no request until it is admitted for review.
 		let review = plan::propose(
 			lease.access_mut(),
 			thread,
@@ -128,6 +149,8 @@ async fn post_locked(
 			run.id,
 			edit.document.clone(),
 			&edit.reason,
+			request,
+			plan::ProposalConflict::Draft,
 		)
 		.await?;
 		if review["status"] != "reviewing" {
@@ -163,6 +186,18 @@ async fn post_locked(
 			limit,
 		)
 		.await?;
+		if review["request_id"].is_string() {
+			open_person_request(
+				f,
+				lease,
+				thread,
+				&admission,
+				message.message.id,
+				Some(key),
+				&edit.reason,
+			)
+			.await?;
+		}
 		return Ok(PostedRequest {
 			message_id: message.message.id,
 			plan_review: Some(review),
@@ -239,6 +274,19 @@ async fn post_locked(
 			limit,
 		)
 		.await?;
+		if contract {
+			open_person_request(
+				f,
+				lease,
+				thread,
+				&admission,
+				message.message.id,
+				None,
+				&edit.reason,
+			)
+			.await?;
+		}
+		// Events come last in the transaction (ADR 0240 §6, invariant 5).
 		let sender = lease.sender();
 		record_topology_request_events(
 			&f.store,
@@ -255,6 +303,43 @@ async fn post_locked(
 		message_id: message.message.id,
 		plan_review: None,
 	})
+}
+
+/// Open the Conductor Request of an admitted Graph View edit: a person's
+/// Topology Request, linked to its Task Plan proposal when it is one.
+async fn open_person_request(
+	f: &Federation,
+	lease: &mut Lease,
+	card: Uuid,
+	admission: &str,
+	message: Uuid,
+	proposal: Option<Uuid>,
+	reason: &str,
+) -> Result<()> {
+	use crate::authorization::execution::conductor::requests;
+	use aidash_domain::conductor_request::{
+		ConductorRequestKind, LedgerCommand, OpenRequest, RequestOrigin,
+	};
+	let mut ledger = requests::lock(&mut **lease.tx(), card)
+		.await?
+		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+	requests::decide(
+		&f.store,
+		&mut **lease.tx(),
+		&mut ledger,
+		LedgerCommand::Open(OpenRequest {
+			admission_key: admission.into(),
+			kind: ConductorRequestKind::TopologyRequest,
+			origin: RequestOrigin::Person { message },
+			proposal,
+			text: reason.into(),
+			journal: None,
+		}),
+		None,
+		None,
+	)
+	.await?;
+	Ok(())
 }
 
 async fn authorize_migration_controls(
@@ -916,6 +1001,7 @@ mod tests {
 			migration_mode(&mut alice_access, card_id).await.unwrap(),
 			Mode::Automatic
 		);
+		alice_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		let mode_edit: EditRequest = serde_json::from_value(json!({
 			"expected_revision": 0,
@@ -969,6 +1055,7 @@ mod tests {
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.
+		let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 		authorize_migration_controls(&mut alice_access, card_id, &mode_edit)
 			.await
 			.unwrap();

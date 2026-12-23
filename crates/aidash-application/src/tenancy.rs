@@ -132,6 +132,9 @@ pub enum DeploymentScopeReason {
 	/// Tenants (#557, #1011). Each one is then handled in its Tenant's scope,
 	/// as its Requester.
 	DutyTicks,
+	/// Finding the Cards whose Settle Requests no Card Writer is handling
+	/// (#1847). Each Card is then settled in its own Tenant's scope.
+	SettleSweep,
 	/// Reading current Data Protection policies along a Run's delegation ancestry.
 	DataProtectionEvaluation,
 	/// Finding the owner, and so the Tenant, of a Plan Connection a Run's
@@ -200,6 +203,7 @@ impl DeploymentScopeReason {
 			Self::RunTenant => "run-tenant",
 			Self::ScratchSpaceTenant => "scratch-space-tenant",
 			Self::DutyTicks => "duty-ticks",
+			Self::SettleSweep => "settle-sweep",
 			Self::DataProtectionEvaluation => "data-protection-evaluation",
 			Self::PlanConnectionOwner => "plan-connection-owner",
 			Self::OAuthAuthorization => "oauth-authorization",
@@ -252,6 +256,7 @@ impl DeploymentScopeReason {
 			| Self::RunTenant
 			| Self::ScratchSpaceTenant
 			| Self::DutyTicks
+			| Self::SettleSweep
 			| Self::DataProtectionEvaluation
 			| Self::PlanConnectionOwner
 			| Self::ActivityObserver
@@ -313,6 +318,7 @@ mod tests {
 			DeploymentScopeReason::RunTenant,
 			DeploymentScopeReason::ScratchSpaceTenant,
 			DeploymentScopeReason::DutyTicks,
+			DeploymentScopeReason::SettleSweep,
 			DeploymentScopeReason::DataProtectionEvaluation,
 			DeploymentScopeReason::PlanConnectionOwner,
 			DeploymentScopeReason::OAuthAuthorization,

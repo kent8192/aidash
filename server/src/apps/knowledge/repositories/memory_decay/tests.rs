@@ -743,16 +743,15 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 		.await
 		.unwrap();
 	for role in ["a", "m", "e"] {
-		authorization
-			.set_catalog(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(role),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}

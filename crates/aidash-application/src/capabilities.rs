@@ -104,7 +104,6 @@ pub mod runner;
 pub mod reconciliation;
 
 pub mod processing;
-mod stopped_logs;
 
 pub mod read_recheck;
 

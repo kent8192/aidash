@@ -80,30 +80,11 @@ impl Adapter<'_> {
 		if definition.goal.is_none() {
 			return Ok(());
 		}
-		let tenant = tenant(self.access);
-		let pinned: Option<EntityRef> = if let Some(agent) = &definition.agent {
-			let entry = crate::apps::identity::services::catalog::entry(
-				self.access,
-				agent,
-				"agent.execute",
-			)
-			.await?;
-			serde_json::from_value(entry.config["model"].clone())?
-		} else {
-			None
-		};
-		let working = definition
-			.task_model
-			.as_ref()
-			.map(|selection| &selection.model)
-			.or(pinned.as_ref());
-		crate::apps::identity::repositories::goal_judge::validate_window(
-			&mut **self.access.tx,
-			&tenant,
-			definition.goal.as_deref(),
-			working,
-		)
-		.await
+		if let Some(agent) = &definition.agent {
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		}
+		aidash_domain::goal::validate_goal(definition.goal.as_deref()).map_err(Into::into)
 	}
 
 	/// A Duty's named Scratch Space must be one its Requester may pick for a
@@ -217,7 +198,9 @@ impl DutyScope for Adapter<'_> {
 	async fn sees_thread(&mut self, thread: Uuid) -> aidash_application::Result<bool> {
 		let resource = match self.access.thread(thread).await {
 			Ok(resource) => resource,
-			Err(Error::NotFound(_) | Error::Forbidden) => return Ok(false),
+			Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error.into()),
 		};
 		Ok(self.access.decide(&resource, "thread.read").await?)
@@ -467,6 +450,7 @@ impl DutyScope for Adapter<'_> {
 			// space replaced the deleted Thread's own one (#991, ADR 0145).
 			Err(
 				error @ (aidash_application::Error::Forbidden
+				| aidash_application::Error::ForbiddenBecause(_)
 				| aidash_application::Error::NotFound(_)),
 			) => {
 				let space = crate::apps::workspaces::repositories::scratch::read(
@@ -484,7 +468,7 @@ impl DutyScope for Adapter<'_> {
 						"the Duty's new Thread opens in the Node's default Scratch Space, which you \
 						 cannot use"
 					}
-					Some(_) if matches!(error, aidash_application::Error::Forbidden) => {
+					Some(_) if error.is_forbidden() => {
 						"the Node's default Scratch Space cannot be used with the current Node access \
 						 or execution policy"
 					}
@@ -1108,38 +1092,63 @@ pub(crate) async fn start_with(
 	{
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
-	if handoff["team_wait"] == true {
-		run.recovery.team_tasks = serde_json::from_value(
-			handoff
-				.get("team_wait_tasks")
-				.unwrap_or(&handoff["team_tasks"])
-				.clone(),
-		)?;
-		run.recovery.team_wait = true;
-	} else {
-		run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
+	// A Duty start always hands work off; its Run waits on what it handed.
+	use aidash_domain::{TeamWaitCause, ToolContinuation, conductor_wait::AbandoningWait};
+	let continuation = aidash_domain::ToolContinuation::decode_wait_receipt(
+		aidash_domain::WaitReceipt::ConductorHandoff,
+		&handoff,
+	)
+	.map_err(|error| Error::Invalid(error.to_string()))?;
+	let (wait, tasks) = match &continuation {
+		ToolContinuation::AwaitTeam(TeamWaitCause::Handoff { tasks, wait_tasks }) => (
+			AbandoningWait::TeamWait,
+			wait_tasks.as_ref().unwrap_or(tasks).clone(),
+		),
+		ToolContinuation::AwaitTeam(_) => (AbandoningWait::TeamWait, Vec::new()),
+		ToolContinuation::AwaitSingleHandoff { task_id } => {
+			(AbandoningWait::HandoffWait, vec![*task_id])
+		}
+		_ => return Err(Error::Invalid("expected a team or handoff wait".into())),
+	};
+	// The Card Writer verifies the wait like any other Conductor wait
+	// (ADR 0240 §6): the Duty's Run is new, so no other transaction holds it.
+	if let Some((denial, _)) = conductor::requests::conductor_wait(
+		&f.store,
+		&mut **access.tx,
+		&run,
+		true,
+		Some(wait),
+		&tasks,
+	)
+	.await?
+	{
+		return Err(Error::ConductorWaitDenied(Box::new(denial)));
 	}
+	continuation.install(&mut run.recovery);
 	run.suspend(|resume| WaitingState::TaskWait {
 		wake_at: Utc::now() + Duration::hours(1),
 		cursor: 0,
 		resume,
 	})?;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let changed = crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(run.revision))
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending()?;
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), pending)
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("revision").eq(run.revision));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
-	if changed.rows_affected() != 1 {
+	if changed != 1 {
 		return Err(Error::Conflict("Duty Run changed".into()));
 	}
 	Ok(task.id)
@@ -1285,18 +1294,19 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 					Ok(false) => {}
 					Err(error) => {
 						tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
+						outside.continue_after(error)?;
 					}
 				}
 			}
 			// What Routers decided and Watchers found (#1011).
-			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await;
+			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
 			if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
 				f.notify.notify_waiters();
 			}
 			if super::duty_events::deliver_pending(outside, f, now).await? {
 				f.notify.notify_waiters();
 			}
-			forget(outside, f, now).await;
+			forget(outside, f, now).await?;
 			// A tick that failed transiently stays due, oldest first. Paging past it
 			// tries each due Duty at most once per pass, so a few that keep
 			// failing cannot hold back the rest of the Deployment; only ticks that
@@ -1311,6 +1321,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 					let before = report.handled();
 					if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
 						tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
+						outside.continue_after(error)?;
 					}
 					if report.handled() > before {
 						handled += 1;
@@ -1324,7 +1335,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 				}
 			}
 			// Watchers run on their own interval, apart from the time trigger.
-			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await;
+			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
 			Ok::<(), Error>(())
 		},
 	))
@@ -1431,7 +1442,11 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 
 /// Rows a Duty keeps only for a while (#1011): webhook deliveries past their
 /// retention, and bookings whose Run ended, which no event can reach.
-async fn forget(outside: &mut aidash_application::OutsideTx, f: &Federation, now: DateTime<Utc>) {
+async fn forget(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	use crate::apps::workspaces::repositories::duty_events;
 	/// Rows of each kind forgotten per pass; the rest wait for the next.
 	const FORGET: u64 = 1000;
@@ -1441,10 +1456,12 @@ async fn forget(outside: &mut aidash_application::OutsideTx, f: &Federation, now
 	}
 	if let Err(error) = duty_events::finish_plan_observations(outside, &f.store.pool).await {
 		tracing::warn!(%error, "ended Task Plan observations could not be settled");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");
 	}
+	Ok(())
 }
 
 /// Settles one ended tick and counts a failure toward the Duty's pause.
@@ -1520,6 +1537,7 @@ fn refusal_code(message: &str) -> bool {
 fn classify(error: &Error) -> Option<Miss> {
 	match error {
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::AccountSuspended { .. }
 		| Error::NotFound(_)
 		| Error::Invalid(_)
@@ -1553,6 +1571,7 @@ pub(super) fn requester_refused(error: &Error) -> bool {
 		Error::Unauthorized
 			| Error::CredentialUnauthorized(_)
 			| Error::Forbidden
+			| Error::ForbiddenBecause(_)
 			| Error::CredentialForbidden(_)
 			| Error::AccountSuspended { .. }
 	)
@@ -1660,7 +1679,7 @@ async fn fire(
 		.await
 		{
 			Ok(()) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden)) => {
+			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::ThreadDeleted,
 					"the Duty's Thread was deleted".into(),
@@ -1703,7 +1722,7 @@ async fn fire(
 		}
 		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
-			Err(error @ (Error::NotFound(_) | Error::Forbidden)) => {
+			Err(error @ (Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_))) => {
 				stopping = Some((
 					Halt::AgentVersionUnusable,
 					format!(
@@ -2050,6 +2069,7 @@ fn refuse_configurator_duty(caller: &str, agent: Option<&EntityRef>) -> Result<(
 /// up Duties too (#1012). Its approval was already decided by that person's
 /// Approval Mode and Approval Rules before the call ran.
 pub async fn agent_tool(
+	outside: &mut OutsideTx,
 	f: &Federation,
 	run: &aidash_domain::Run,
 	key: &str,
@@ -2085,9 +2105,7 @@ pub async fn agent_tool(
 		tenant: tenant.clone(),
 		subject: requester.clone(),
 	};
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| {
-			Access::scoped(outside, store, &identity, async |access| {
+	Access::scoped(outside, store, &identity, async |access| {
 				let run_thread = access.thread(run.thread_id).await?;
 				let mut scope = Adapter {
 					access,
@@ -2218,9 +2236,6 @@ pub async fn agent_tool(
 			_ => return Err(Error::Invalid("unknown Duty tool".into())),
 		})
 	})
-	.await
-		},
-	))
 	.await
 }
 

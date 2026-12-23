@@ -5,7 +5,7 @@ use aidash_application::{
 	Result,
 	ports::generation::{
 		foreign::maintenance::{ForeignGenerationMaintenance, ForeignGenerationVisibility},
-		provisioning::{GenerationProvisioning, GenerationTerminalSession},
+		provisioning::{GenerationProvisioning, GenerationTerminalScope},
 	},
 };
 use aidash_domain::{RunPhase, generation::requests::Request};
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 pub(crate) struct NativeMaintenance {
 	pub federation: Federation,
+	pub provisioning: super::super::provisioning::NativeProvisioning,
 }
 impl ForeignGenerationVisibility for VisibilityEpoch {}
 /// Foreign generation maintenance reconciles intents and requests of every
@@ -155,10 +156,20 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 	async fn run_phase(&self, id: Uuid) -> Result<RunPhase> {
 		Ok(self.federation.store.run(&reconcile(), id).await?.phase())
 	}
-	async fn begin_terminal(&self, job: &Request) -> Result<Box<dyn GenerationTerminalSession>> {
-		crate::bootstrap::generation_provisioning_repository(&self.federation)
-			.begin_terminal(job)
-			.await
+	fn with_terminal<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		job: &'o Request,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationTerminalScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		self.provisioning.with_terminal(outside, job, work)
 	}
 	fn warn_cancel(&self, id: Uuid, error: &aidash_application::Error, retry: bool) {
 		if retry {

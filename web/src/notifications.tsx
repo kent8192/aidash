@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { requestText } from "./collaboration/browser-handover-model";
+import { elicitationMessage } from "./collaboration/elicitation";
 import {
   Bell,
   CalendarX2,
@@ -38,7 +38,7 @@ import {
 } from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
 import { ConnectionRequestActions } from "./connections/connection-actions";
-import { apiFetch } from "./transport";
+import { ApiError, apiFetch } from "./transport";
 import { approvalNotice } from "./approval-notice";
 import { connectionAction } from "./notifications/connection";
 import type { Locale } from "./ui";
@@ -71,6 +71,7 @@ const copy = {
     failed: "タスクが失敗しました",
     duty_stopped: "職務が止まりました",
     joined: "招待による参加",
+    app: "アプリからの通知",
     updates: (count: number) => `${count}件の更新があります`,
     view: "通知を確認",
     close: "通知を閉じる",
@@ -87,6 +88,7 @@ const copy = {
     failed: "Task failed",
     duty_stopped: "Duty stopped",
     joined: "Invitation accepted",
+    app: "App notice",
     updates: (count: number) => `${count} updates`,
     view: "View notifications",
     close: "Dismiss notification",
@@ -99,6 +101,7 @@ const icons = {
   failed: TriangleAlert,
   duty_stopped: CalendarX2,
   joined: CheckCircle2,
+  app: Bell,
 };
 const iconTone = {
   approval: "text-warning",
@@ -107,7 +110,54 @@ const iconTone = {
   failed: "text-destructive",
   duty_stopped: "text-warning",
   joined: "text-success",
+  app: "text-brand",
 };
+type AppNotificationItem = {
+  id: string;
+  node: string | null;
+  title: string;
+  body: string;
+  link: string | null;
+  sourceKind: string;
+  createdAt: string;
+  readAt: string | null;
+};
+async function fetchAppNotifications(): Promise<AppNotificationItem[]> {
+  const payload = await apiFetch<{
+    data?: { myNotifications?: AppNotificationItem[] };
+    errors?: { extensions?: { code?: string } }[];
+  }>("/api/app", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query:
+        "query { myNotifications(limit: 50) { id node title body link sourceKind createdAt readAt } }",
+    }),
+  });
+  if (
+    Array.isArray(payload?.errors) &&
+    payload.errors.some(
+      (error) =>
+        error?.extensions?.code === "FORBIDDEN" ||
+        error?.extensions?.code === "UNAUTHORIZED",
+    )
+  )
+    throw new ApiError("App notification access denied", 403);
+  if (payload?.errors?.length || !Array.isArray(payload?.data?.myNotifications))
+    throw new Error("Unable to load App notifications");
+  return payload.data.myNotifications;
+}
+function markAppNotificationRead(id: string) {
+  void apiFetch("/api/app", {
+    method: "POST",
+    keepalive: true,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: "mutation($id: ID!) { markNotificationRead(id: $id) }",
+      variables: { id },
+    }),
+  }).catch(() => undefined);
+}
 type InvitationApprovalNotice = {
   id: string;
   identity: { display_name: string | null; verified_email: string | null };
@@ -121,6 +171,7 @@ function frame(
   schedules: DutyNotices | undefined,
   administration: TenantAdministration | undefined,
   joins: InvitationApprovalNotice[] | undefined,
+  appNotices: AppNotificationItem[] | undefined,
   ja: boolean,
 ): NoticeFrame | null {
   if (!data) return null;
@@ -236,7 +287,7 @@ function frame(
           : request.kind === "APPROVAL_REQUIRED"
             ? "approval"
             : "input",
-      detail: requestText(request).slice(0, 180),
+      detail: elicitationMessage(request).slice(0, 180),
       threadTitle:
         node === data.deployment.id
           ? (data.threads.find((thread) => thread.id === request.thread_id)
@@ -309,6 +360,34 @@ function frame(
           id: approval.id,
           node: data.deployment.id,
           thread: "",
+        },
+      });
+    }
+  }
+  if (appNotices && data.access.kind === "subject") {
+    const scope = JSON.stringify([
+      data.deployment.id,
+      data.access.tenant,
+      data.access.subject,
+      "app-notifications",
+    ]);
+    scopes.push(scope);
+    for (const notice of appNotices) {
+      entries.push({
+        key: JSON.stringify([scope, notice.id]),
+        scope,
+        signature: notice.readAt ? `${notice.id}:read` : `${notice.id}:unread`,
+        kind: "app",
+        quiet: notice.readAt !== null,
+        detail: notice.body.slice(0, 180),
+        threadTitle: notice.title,
+        occurredAt: notice.createdAt,
+        target: {
+          kind: "app",
+          id: notice.id,
+          node: notice.node ?? data.deployment.id,
+          thread: "",
+          link: notice.link ?? undefined,
         },
       });
     }
@@ -393,6 +472,27 @@ export function NotificationProvider({
       !!administration.data?.actions?.includes("registration.read"),
     refetchInterval: 60_000,
   });
+  const appNotices = useQuery({
+    queryKey: [
+      "app-notifications",
+      data?.deployment.id,
+      tenant,
+      data?.access.kind === "subject" ? data.access.subject : null,
+    ],
+    queryFn: async ({ client, queryKey }) => {
+      try {
+        return await fetchAppNotifications();
+      } catch (error) {
+        // A later outage must not restore a snapshot from before a denial.
+        if (error instanceof ApiError && [401, 403, 410].includes(error.status))
+          client.setQueryData(queryKey, []);
+        throw error;
+      }
+    },
+    enabled: tenant !== null,
+    refetchInterval: 30_000,
+    retry: false,
+  });
   const [store] = useState(
     () =>
       new NoticeStore(
@@ -420,6 +520,9 @@ export function NotificationProvider({
       const current = store.getCurrent(item.id);
       if (!current) return;
       store.markRead(current.id);
+      if (current.target.kind === "app") {
+        markAppNotificationRead(current.target.id);
+      }
       setCenterOpen(false);
       toast.dismiss(toastId);
       select.current(current.target);
@@ -435,13 +538,17 @@ export function NotificationProvider({
         schedules,
         administration.isError ? undefined : administration.data,
         joins.isError ? undefined : joins.data,
+        appNotices.data,
         locale === "ja-JP",
       ),
     );
     if (centerOpen) store.markRead();
     if (
       active.current.length &&
-      !active.current.some((id) => store.getCurrent(id))
+      !active.current.some((id) => {
+        const item = store.getCurrent(id);
+        return item && !item.quiet;
+      })
     ) {
       toast.dismiss(toastId);
       active.current = [];
@@ -519,6 +626,7 @@ export function NotificationProvider({
     administration.isError,
     joins.data,
     joins.isError,
+    appNotices.data,
     locale,
     store,
     toastId,

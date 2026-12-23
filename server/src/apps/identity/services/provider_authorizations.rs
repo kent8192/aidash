@@ -92,6 +92,7 @@ impl ProviderAuthorizations {
 	/// callers have no browser to bind and are refused.
 	pub(crate) async fn start(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		headers: HeaderMap,
@@ -102,7 +103,7 @@ impl ProviderAuthorizations {
 		let f = &self.runtime;
 		let config = oidc::required_config(f)?;
 		let provider = Provider::credential(&provider)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
 		if session.id != origin.session()?.id {
 			return Err(Error::Forbidden);
@@ -129,7 +130,7 @@ impl ProviderAuthorizations {
 			}
 		};
 		self.management()
-			.permit_authorization(&actor, &tenant, provider, target)
+			.permit_authorization(outside, &actor, &tenant, provider, target)
 			.await?;
 		let callback = callback_uri(config.public_origin, provider);
 		let request = authorization::begin(provider, &callback, &tenant)?;
@@ -181,6 +182,7 @@ impl ProviderAuthorizations {
 	/// new start supersedes earlier ones) and reports `denied`.
 	pub(crate) async fn callback(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		headers: HeaderMap,
 		provider: String,
 		query: CallbackQuery,
@@ -250,6 +252,7 @@ impl ProviderAuthorizations {
 				match self
 					.management()
 					.complete_authorization(
+						outside,
 						actor.clone(),
 						pending.tenant.clone(),
 						provider,
@@ -265,7 +268,13 @@ impl ProviderAuthorizations {
 							// Report `connected` only when Runs will use the new key.
 							if self
 								.management()
-								.bind_if_unbound(actor, pending.tenant.clone(), provider, id)
+								.bind_if_unbound(
+									outside,
+									actor,
+									pending.tenant.clone(),
+									provider,
+									id,
+								)
 								.await
 							{
 								Outcome::Connected
@@ -287,7 +296,9 @@ impl ProviderAuthorizations {
 						let reason = match error {
 							Error::Invalid(_) => "rejected",
 							Error::Conflict(_) => "conflict",
-							Error::Forbidden | Error::Unauthorized => "forbidden",
+							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
+								"forbidden"
+							}
 							_ => "unavailable",
 						};
 						tracing::warn!(

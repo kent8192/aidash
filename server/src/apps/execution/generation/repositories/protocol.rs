@@ -91,13 +91,9 @@ struct Lease {
 #[async_trait]
 impl GenerationProtocolReservation for ReservationLease {
 	async fn reserve(&mut self, usage: &Usage) -> Result<Vec<Reserved>> {
-		let tenancy = self.access.tenancy()?;
-		aidash_application::generation::reservation::reserve(
-			&mut crate::bootstrap::generation_usage_authority_scope(&mut self.access),
-			&crate::bootstrap::generation_reservation_repository(&self.store, tenancy),
-			usage,
-		)
-		.await
+		crate::generation::remote::reserve(&mut self.access, &self.store, usage)
+			.await
+			.map_err(Into::into)
 	}
 	async fn finish_reservations(
 		self: Box<Self>,

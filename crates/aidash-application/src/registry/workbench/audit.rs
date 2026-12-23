@@ -52,7 +52,7 @@ pub async fn read(
 				}
 				match scope.authorize_draft(&draft).await {
 					Ok(()) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 					Err(e) => return Err(e),
 				}
 				items.push(AuditItem {
@@ -117,7 +117,7 @@ pub async fn read(
 	for id in repository.incidents(outside, &reference).await? {
 		let events = match repository.incident_events(outside, id).await {
 			Ok(e) => e,
-			Err(Error::Forbidden) => continue,
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => continue,
 			Err(e) => return Err(e),
 		};
 		for event in events {
