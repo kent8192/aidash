@@ -1679,3 +1679,6 @@ pub fn result_of(name: &str, receipt: Value, replay_safe: bool) -> AgentResult {
 		Ran::Unknown => AgentResult::uncertain(&explanation),
 	}
 }
+
+#[cfg(test)]
+mod tests;
