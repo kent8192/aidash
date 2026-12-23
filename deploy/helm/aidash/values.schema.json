@@ -247,7 +247,22 @@
                   "minimum": 0,
                   "maximum": 65535
                 },
-                "gatewayOrigin": { "type": "string" }
+                "gatewayOrigin": { "type": "string" },
+                "snapshotStrategy": {
+                  "enum": ["serialized", "csi_clone", "snapshotter_pod"]
+                },
+                "snapshotHarnesses": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": ["claude_code", "codex", "antigravity"]
+                  }
+                },
+                "snapshotWaitSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                }
               }
             },
             "enabled": {
@@ -297,6 +312,7 @@
         },
         "guard": {
           "type": "object",
+          "description": "Runs aidash-node-guard watch from the trusted control image.",
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -309,6 +325,7 @@
         },
         "installer": {
           "type": "object",
+          "description": "Runs aidash-node-guard gvisor-installer install from the trusted control image.",
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -350,7 +367,7 @@
               "minimum": 1
             },
             "maximum_seconds": {
-              "description": "Operation time limit. The Runner's admission probe always requests 30 seconds (runner/control.py verify_isolation), and the node guard rejects Python cells above 600 seconds.",
+              "description": "Operation time limit. The Runner's admission probe always requests 30 seconds, and the node guard rejects Python cells above 600 seconds.",
               "type": "integer",
               "minimum": 30,
               "maximum": 600
@@ -544,15 +561,41 @@
       "properties": { "existingSecret": { "type": "string" } },
       "additionalProperties": false
     },
-    "server": { "$ref": "#/definitions/role" },
+    "server": {
+      "allOf": [
+        { "$ref": "#/definitions/role" },
+        {
+          "type": "object",
+          "required": ["spool"],
+          "properties": {
+            "spool": { "$ref": "#/definitions/spool" },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/workerResources" },
+                "limits": { "$ref": "#/definitions/workerResources" }
+              }
+            }
+          }
+        }
+      ]
+    },
     "worker": {
       "allOf": [
         { "$ref": "#/definitions/role" },
         {
           "type": "object",
-          "required": ["slots"],
+          "required": ["slots", "spool"],
           "properties": {
             "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "spool": { "$ref": "#/definitions/spool" },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/workerResources" },
+                "limits": { "$ref": "#/definitions/workerResources" }
+              }
+            },
             "metrics": false,
             "autoscaling": {
               "type": "object",
@@ -632,6 +675,30 @@
     }
   },
   "definitions": {
+    "spool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "path", "sizeLimit"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": {
+          "type": "string",
+          "pattern": "^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"
+        },
+        "sizeLimit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti)$"
+        },
+        "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "workerResources": {
+      "type": "object",
+      "required": ["ephemeral-storage"],
+      "properties": {
+        "ephemeral-storage": { "type": ["string", "integer"] }
+      }
+    },
     "image": {
       "type": "object",
       "required": ["repository", "tag", "pullPolicy"],
@@ -643,7 +710,7 @@
     },
     "role": {
       "type": "object",
-      "required": ["replicas", "resources"],
+      "required": ["replicas", "resources", "archiveSpool"],
       "properties": {
         "serviceAccount": {
           "type": "object",
@@ -658,6 +725,17 @@
         },
         "existingSecret": { "type": "string" },
         "replicas": { "type": "integer", "minimum": 0 },
+        "archiveSpool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sizeLimit"],
+          "properties": {
+            "sizeLimit": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+            }
+          }
+        },
         "resources": { "type": "object", "required": ["requests", "limits"] }
       }
     }

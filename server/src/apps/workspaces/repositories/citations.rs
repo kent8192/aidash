@@ -47,7 +47,7 @@ pub(crate) fn require_supported(citations: &[CitedFileVersion]) -> Result<()> {
 pub(crate) async fn for_messages(
 	store: &Store,
 	federation: Option<&crate::federation::Federation>,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<ChannelCitation>>> {
 	if ids.is_empty() {

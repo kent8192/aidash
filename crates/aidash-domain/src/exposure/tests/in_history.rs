@@ -17,6 +17,7 @@ fn capability(alias: &str, kind: CapabilityKind, bytes: usize) -> Capability {
 		detail: json!({"origin": "test"}),
 		mandatory: false,
 		eager: false,
+		budget_exempt: false,
 	}
 }
 fn eager(alias: &str, bytes: usize) -> Capability {
@@ -48,6 +49,57 @@ fn started(catalog: &[Capability], budgets: &DeferredBudgets) -> ExposureState {
 	let mut state = in_history();
 	state.advance(budgets, catalog).unwrap();
 	state
+}
+
+#[test]
+fn journal_intrinsics_append_once_after_offload_and_rebase_only_when_needed() {
+	let budgets = budgets(4096, 1200, 1000);
+	let mut catalog = vec![
+		eager("reader", 100),
+		capability("search", CapabilityKind::Tool, 600),
+	];
+	let mut state = started(&catalog, &budgets);
+	let initial = state.head.clone();
+	state.stage(loaded(&catalog[1], 1));
+	state.advance_with_journal(&budgets, &catalog).unwrap();
+	state.stage(unloaded("search"));
+	let mut crossing = state.clone();
+	catalog.push(Capability {
+		mandatory: true,
+		..capability("journal_read", CapabilityKind::Tool, 200)
+	});
+	let change = state.advance_with_journal(&budgets, &catalog).unwrap();
+	assert!(!change.rebased);
+	let entry = change.entry.unwrap();
+	assert_eq!(entry.tools, ["journal_read"]);
+	assert_eq!(entry.unavailable, ["search"]);
+	assert_eq!(state.head, initial);
+	let mut resumed: ExposureState =
+		serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+	assert!(
+		resumed
+			.advance_with_journal(&budgets, &catalog)
+			.unwrap()
+			.entry
+			.is_none()
+	);
+	assert_eq!(resumed.visible_set(&catalog).schema_bytes, 900);
+	let mut handed = started(&catalog, &budgets);
+	assert!(
+		handed
+			.advance_with_journal(&budgets, &catalog)
+			.unwrap()
+			.entry
+			.is_none()
+	);
+	assert!(handed.head_view().unwrap().tools.contains("journal_read"));
+	catalog[2].definition_bytes = 600;
+	let change = crossing.advance_with_journal(&budgets, &catalog).unwrap();
+	assert!(change.rebased);
+	assert!(change.entry.is_none());
+	assert_eq!(crossing.head_generation, 1);
+	assert!(crossing.head_view().unwrap().tools.contains("journal_read"));
+	assert!(!crossing.head_view().unwrap().tools.contains("search"));
 }
 
 #[test]
@@ -451,4 +503,40 @@ fn a_provider_owned_load_or_unload_rewrites_the_head() {
 		!rebuild.rebase_for_provider_tools(provider_owned),
 		"head rebuild already sends it"
 	);
+}
+
+#[test]
+fn third_call_and_reload_preserve_the_head_until_the_budget_crossing() {
+	let catalog = [
+		eager("base", 400),
+		capability("one", CapabilityKind::Tool, 400),
+		capability("two", CapabilityKind::Tool, 400),
+		capability("big", CapabilityKind::Tool, 700),
+	];
+	let budgets = budgets(4096, 1200, 1000);
+	let mut state = started(&catalog, &budgets);
+	let head = state.head.clone();
+	for (ordinal, update) in [
+		loaded(&catalog[1], 1),
+		unloaded("one"),
+		loaded(&catalog[1], 3),
+		unloaded("one"),
+		loaded(&catalog[2], 5),
+		unloaded("two"),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		state.stage(update);
+		let delta = state.advance(&budgets, &catalog).unwrap();
+		assert!(!delta.rebased);
+		assert_eq!(state.head, head);
+		assert!(delta.entry.is_some());
+		if ordinal % 2 == 1 {
+			assert_eq!(select(&budgets, &catalog, &state).unwrap().tools.len(), 1);
+		}
+	}
+	state.stage(loaded(&catalog[3], 7));
+	assert!(state.advance(&budgets, &catalog).unwrap().rebased);
+	assert_eq!(state.head_generation, 1);
 }

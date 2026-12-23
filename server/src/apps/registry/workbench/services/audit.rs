@@ -19,12 +19,14 @@ pub async fn provide_audit(#[inject] runtime: Federation) -> AuditHistory {
 impl AuditHistory {
 	pub(crate) async fn audit(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		(id, version): (String, String),
 		query: AuditQuery,
 	) -> Result<AuditPage> {
 		aidash_application::registry::workbench::audit::read(
 			&crate::bootstrap::workbench_audit_repository(&self.runtime, actor),
+			outside,
 			EntityRef { id, version },
 			query,
 		)

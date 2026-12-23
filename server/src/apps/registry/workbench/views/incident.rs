@@ -21,7 +21,12 @@ pub async fn create(
 	Path((id, version)): Path<(String, String)>,
 	Json(input): Json<CreateIncident>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.create(actor, (id, version), input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.create(outside, actor, (id, version), input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -34,7 +39,12 @@ pub async fn list(
 	#[inject] actor: Actor,
 	Path((id, version)): Path<(String, String)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, (id, version)).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.list(outside, actor, (id, version)).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -47,7 +57,12 @@ pub async fn get(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.get(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.get(outside, actor, id).await,
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -61,7 +76,12 @@ pub async fn update(
 	Path(id): Path<Uuid>,
 	Json(input): Json<UpdateIncident>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.update(actor, id, input).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.update(outside, actor, id, input).await,
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -74,5 +94,10 @@ pub async fn events(
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.events(actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.events(outside, actor, id).await,
+		))
+		.await,
+	)
 }

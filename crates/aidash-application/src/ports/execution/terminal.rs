@@ -1,5 +1,9 @@
 //! Failure and terminal-input outboxes remain independent of runnable activation.
-use crate::{Result, recovery::AuthorityFailure};
+use crate::{
+	Result,
+	ports::execution::worker::{TaskScope, noop_task_scope},
+	recovery::AuthorityFailure,
+};
 use aidash_domain::{RunMetadata, Task, TaskStatus};
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -16,6 +20,12 @@ pub trait FailureScope: Send {
 	async fn finish_authority(&mut self, result: Result<TaskStatus>) -> Result<TaskStatus>;
 	async fn pause_authority(&mut self, failure: &AuthorityFailure) -> Result<()>;
 	async fn finish(&mut self, result: Result<TaskStatus>) -> Result<()>;
+	/// Capture task-local context before entering an isolated keepalive child.
+	fn capture_task_scope(&self) -> Box<dyn TaskScope> {
+		noop_task_scope()
+	}
+	/// Rebind this delivery's Visibility Epoch holder to the current Tokio task.
+	fn rebind_visibility(&mut self) {}
 }
 
 #[async_trait]

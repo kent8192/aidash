@@ -62,6 +62,26 @@ fn metadata_digest_retains_the_original_serialized_input() {
 			.digest
 	);
 }
+/// The answer to a failure notice can be lost. The sender reads the Task again
+/// before it resends, and the Home has moved its revision on by then.
+#[rstest]
+fn a_resent_end_of_an_attempt_is_the_same_request() {
+	let first = json!({
+		"key":"settlement","run_id":Uuid::from_u128(1),"revision":7,"status":"FAILED","keys":[],
+		"through_seq":2,"settlement_version":3,"settlement":{"id":"settlement"}
+	});
+	let sent = prepare("run_message_terminal_transition", &first).unwrap();
+	let mut again = first.clone();
+	again["revision"] = json!(8);
+	again["through_seq"] = json!(3);
+	let resent = prepare("run_message_terminal_transition", &again).unwrap();
+	assert_eq!(resent.request_key, sent.request_key);
+	assert_eq!(resent.digest, sent.digest);
+	let mut other = first;
+	other["status"] = json!("CANCELLED");
+	let other = prepare("run_message_terminal_transition", &other).unwrap();
+	assert_ne!(other.digest, sent.digest);
+}
 #[rstest]
 #[case::human("human:", true)]
 #[case::subject("subject-human:tenant:", true)]

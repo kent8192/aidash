@@ -57,7 +57,7 @@ Ordinary thread, task, Registry, model, tool and execution permissions are also 
 
 ## Budget contract
 
-Each completed provider call records its reported tokens for the generated executor and its distinct generated ancestors. Money Budgets apply Soft and Hard Limits to recorded spend. Each Inference Attempt’s Usage Record stores provider cost, input and output tokens, cache breakdowns and the request estimate. Missing provider fields remain unknown.
+Each completed provider call records its reported tokens for the generated executor and its distinct generated ancestors. Money Budgets apply Soft and Hard Limits to recorded spend. Each Inference Attempt’s Usage Record stores provider cost, input and output tokens, and cache breakdowns. Missing provider fields remain unknown.
 
 ## Context recovery
 
