@@ -5403,7 +5403,7 @@ UNTYPED_ADAPTER_BASELINE = 4
 
 
 def check_agent_results(root):
-    """An `impl Explain` names every case, and the old-form adapter only goes away (ADR 0255).
+    """An `impl Explain` names every case, and the old-form adapter only goes away (ADR 0258).
 
     A `_ =>` arm, or a bare binding, would give a new case the words of another."""
     errors, uses = [], 0
@@ -5434,7 +5434,7 @@ def check_agent_results(root):
                     line = source.count("\n", 0, tokens.offset[start]) + 1
                     errors.append(
                         f"{name}:{line}: the arm `{word} =>` takes every case that is left; "
-                        "an impl Explain names each one (ADR 0255)"
+                        "an impl Explain names each one (ADR 0258)"
                     )
     if uses > UNTYPED_ADAPTER_BASELINE:
         errors.append(
