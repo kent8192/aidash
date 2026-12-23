@@ -8,6 +8,10 @@ use crate::{
 	registry::EntityRef,
 };
 use aidash_application::OutsideTx;
+use aidash_domain::{
+	capabilities::faults::{FaultKind, PodCause},
+	tool::ReceiptRefusal,
+};
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -262,7 +266,7 @@ async fn dispatch(
 		principal: &principal,
 	};
 	let ran = request.execute(outside, &metadata, &claims).await;
-	with_run_access(outside, &f, actor, id, async |access, run| {
+	let output = with_run_access(outside, &f, actor, id, async |access, run| {
 		if access.snapshot.revision != policy_revision {
 			return Err(
 				aidash_application::capabilities::files::scratch_policy_changed(run.id, name)
@@ -276,7 +280,25 @@ async fn dispatch(
 		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
 		service::envelope(output)
 	})
-	.await
+	.await?;
+	answer_person(output)
+}
+
+/// A person's client keeps its idempotency key only after an error. A call whose receipt
+/// says it did not succeed is therefore answered with the status and sentence of that
+/// receipt's `error`, so the same patch can be asked for again (#2188).
+fn answer_person(output: Envelope) -> Result<Envelope> {
+	let Ok(ReceiptRefusal::Pod(PodCause::Ended(end))) =
+		serde_json::from_value(output.result["refusal"].clone())
+	else {
+		return Ok(output);
+	};
+	Err(match end.kind() {
+		FaultKind::Invalid => Error::Invalid(end.sentence()),
+		FaultKind::Conflict => Error::Conflict(end.sentence()),
+		FaultKind::NotFound => Error::NotFound(end.sentence()),
+		FaultKind::Forbidden => Error::Forbidden,
+	})
 }
 
 pub(crate) async fn shell(

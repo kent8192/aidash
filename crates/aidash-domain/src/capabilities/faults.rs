@@ -1385,6 +1385,16 @@ impl PodEnd {
 
 	/// The receipt a tool call that ended this way returns. Its `error` is what people and
 	/// the HTTP API read.
+	/// The kind of the receipt's `error`, as HTTP answers it.
+	pub fn kind(&self) -> FaultKind {
+		self.row().kind
+	}
+
+	/// The sentence of the receipt's `error`.
+	pub fn sentence(&self) -> String {
+		self.row().text
+	}
+
 	pub fn receipt(&self, operation_id: &str) -> Value {
 		let status = match self.status() {
 			EndStatus::Failed => "failed",
