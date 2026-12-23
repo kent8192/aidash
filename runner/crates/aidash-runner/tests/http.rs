@@ -1,0 +1,524 @@
+use aidash_runner::*;
+use aidash_runner_protocol::{control::*, version::*};
+use axum::{
+	body::Bytes,
+	http::request::Parts,
+	response::{IntoResponse, Response},
+};
+use opentelemetry::trace::TraceContextExt;
+use rcgen::{
+	BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType, IsCa, KeyPair,
+};
+use std::{fs, net::SocketAddr, sync::Arc};
+use tokio::{
+	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+	net::{TcpListener, TcpStream},
+	sync::Notify,
+	time::{Duration, timeout},
+};
+use tokio_rustls::{
+	TlsConnector,
+	rustls::{ClientConfig, RootCertStore, pki_types::PrivatePkcs8KeyDer},
+};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use uuid::Uuid;
+
+#[derive(Default)]
+struct Controller {
+	accepted: Notify,
+	release: Notify,
+	done: Notify,
+	chunks: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+#[async_trait::async_trait]
+impl ControlPlane for Controller {
+	async fn health(&self) -> Reply<RunnerHealth> {
+		Ok(RunnerHealth {
+			protocol: "aidash-runner/1".into(),
+			runtime_class: "runsc".into(),
+			image: "test".into(),
+			maximum_seconds: 10,
+			instance: Uuid::nil(),
+			verified: false,
+			probe: None,
+			python_verified: false,
+		})
+	}
+	async fn handshake(&self) -> Reply<Handshake> {
+		let v = SemVer {
+			major: 1,
+			minor: 0,
+			patch: 0,
+		};
+		Ok(Handshake {
+			admission: PodHealth {
+				protocol: "aidash-runner/3".into(),
+				verified: false,
+				error: Some("probe pending".into()),
+			},
+			runner: RunnerManifest {
+				protocol_version: WireProtocolVersion(v),
+				capabilities: Default::default(),
+			},
+			helper: HelperManifest {
+				protocol_version: HelperProtocolVersion(v),
+				capabilities: Default::default(),
+			},
+			node_guard: NodeGuardManifest {
+				protocol_version: NodeGuardProtocolVersion(v),
+				capabilities: Default::default(),
+			},
+			sandbox: SandboxManifest {
+				protocol_version: SandboxProtocolVersion(v),
+				capabilities: Default::default(),
+			},
+			acp: AcpManifest {
+				protocol_version: AcpProtocolVersion(v),
+				capabilities: Default::default(),
+			},
+		})
+	}
+	async fn activity(&self) -> Reply<Activity> {
+		Ok(Activity {
+			protocol: "aidash-runner-activity/1".into(),
+			counts: Default::default(),
+			busy: true,
+			last_work_completed: 0.into(),
+		})
+	}
+	async fn receipts(&self, q: ReceiptQuery) -> Reply<ReceiptPage> {
+		Ok(ReceiptPage {
+			instance: Uuid::nil(),
+			receipts: vec![],
+			next_after: q.after,
+			pending_evidence: 0,
+		})
+	}
+	async fn acknowledge(&self, id: Uuid, ack: AllocationAck) -> Reply<AllocationAcknowledgement> {
+		self.accepted.notify_one();
+		self.release.notified().await;
+		self.done.notify_one();
+		Ok(AllocationAcknowledgement {
+			allocation_id: id,
+			instance: ack.instance,
+			digest: ack.digest,
+			acknowledged: true,
+		})
+	}
+	async fn dispatch(&self, parts: Parts, body: Bytes) -> Reply<Response> {
+		if parts.uri.path() == "/v2/large" {
+			return Ok(vec![0u8; 8 << 20].into_response());
+		}
+		if parts.uri.path() == "/v2/refuse" {
+			return Err(Failure(
+				axum::http::StatusCode::CONFLICT,
+				Box::new(Refusal {
+					code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
+					message: "placement retired".into(),
+					detail: None,
+				}),
+			));
+		}
+		if (parts.uri.path() == "/v2/document-jobs"
+			|| (parts.uri.path().starts_with("/v2/journal-eval/sessions/")
+				&& parts.uri.path().ends_with("/query")))
+			&& let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+			&& let Some(op) = v["operation_id"].as_str()
+			&& let Some(data) = v["chunk"]["data"].as_str()
+		{
+			let decoded = decode_b64(data);
+			let mut map = self.chunks.lock().unwrap();
+			map.entry(op.to_owned())
+				.or_default()
+				.extend_from_slice(&decoded);
+			let total = map[op].len();
+			return Ok(serde_json::json!({"received": total})
+				.to_string()
+				.into_response());
+		}
+		let trace = tracing::Span::current()
+			.context()
+			.span()
+			.span_context()
+			.trace_id();
+		Ok(format!("{} {trace}", body.len()).into_response())
+	}
+}
+
+async fn start(auth: Auth) -> (SocketAddr, Arc<Controller>) {
+	static INIT: std::sync::Once = std::sync::Once::new();
+	INIT.call_once(|| telemetry::initialize().unwrap());
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let plane = Arc::new(Controller::default());
+	tokio::spawn(serve(listener, auth, plane.clone()));
+	(addr, plane)
+}
+async fn send(mut stream: impl AsyncRead + AsyncWrite + Unpin, route: &str, body: &[u8]) -> String {
+	let request = format!(
+		"{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-request-id: abc\r\ntraceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-01\r\nContent-Length: {}\r\n\r\n",
+		body.len()
+	);
+	stream.write_all(request.as_bytes()).await.unwrap();
+	let _ = stream.write_all(body).await;
+	let mut response = String::new();
+	let _ = timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+		.await
+		.unwrap();
+	response
+}
+
+#[tokio::test]
+async fn limits_and_trace() {
+	let (addr, _) = start(Auth::Loopback).await;
+	for (route, size) in [
+		("POST /v3/external-agent-jobs", (2 << 20) + 1024),
+		("POST /v2/document-jobs", 6 << 20),
+		(
+			"POST /v2/journal-eval/sessions/00000000-0000-0000-0000-000000000000/query",
+			6 << 20,
+		),
+		("POST /v2/mcp/call", 6 << 20),
+		("POST /v3/tasks/t/browser/call", 6 << 20),
+		("PATCH /v2/base/chunk", 16 << 20),
+		("PATCH /v3/spaces/s/base/blobs/d", 3 << 20),
+		("POST /v3/external-agent-jobs/j/inputs/f", 3 << 20),
+	] {
+		let r = send(
+			TcpStream::connect(addr).await.unwrap(),
+			route,
+			&vec![1; size],
+		)
+		.await;
+		assert!(
+			r.starts_with("HTTP/1.1 200")
+				&& r.contains("x-request-id: abc")
+				&& r.ends_with(&format!("{size} 0123456789abcdef0123456789abcdef")),
+			"{r}"
+		);
+	}
+	for (route, size) in [
+		("POST /v2/commands/submit", 2 << 20),
+		("POST /v3/external-agent-jobs", (2 << 20) + 1024),
+		("POST /v2/document-jobs", 6 << 20),
+		(
+			"POST /v2/journal-eval/sessions/00000000-0000-0000-0000-000000000000/query",
+			6 << 20,
+		),
+		("POST /v2/mcp/call", 6 << 20),
+		("PATCH /v2/base/chunk", 16 << 20),
+	] {
+		let r = send(
+			TcpStream::connect(addr).await.unwrap(),
+			route,
+			&vec![0; size + 1],
+		)
+		.await;
+		assert!(r.starts_with("HTTP/1.1 413"), "{r}");
+	}
+}
+
+fn encode_b64(bytes: &[u8]) -> String {
+	const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+	for chunk in bytes.chunks(3) {
+		let b0 = chunk[0] as u32;
+		let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+		let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+		let n = (b0 << 16) | (b1 << 8) | b2;
+		out.push(T[((n >> 18) & 63) as usize] as char);
+		out.push(T[((n >> 12) & 63) as usize] as char);
+		out.push(if chunk.len() > 1 {
+			T[((n >> 6) & 63) as usize] as char
+		} else {
+			'='
+		});
+		out.push(if chunk.len() > 2 {
+			T[(n & 63) as usize] as char
+		} else {
+			'='
+		});
+	}
+	out
+}
+
+fn decode_b64(s: &str) -> Vec<u8> {
+	let val = |b: u8| match b {
+		b'A'..=b'Z' => b - b'A',
+		b'a'..=b'z' => b - b'a' + 26,
+		b'0'..=b'9' => b - b'0' + 52,
+		b'+' => 62,
+		b'/' => 63,
+		_ => 0,
+	};
+	let mut out = Vec::with_capacity(s.len() * 3 / 4);
+	for q in s.as_bytes().chunks(4) {
+		let n = ((val(q[0]) as u32) << 18)
+			| ((val(q[1]) as u32) << 12)
+			| ((val(q[2]) as u32) << 6)
+			| (val(q[3]) as u32);
+		out.push(((n >> 16) & 0xff) as u8);
+		if q[2] != b'=' {
+			out.push(((n >> 8) & 0xff) as u8);
+		}
+		if q[3] != b'=' {
+			out.push((n & 0xff) as u8);
+		}
+	}
+	out
+}
+
+#[tokio::test]
+async fn isolated_profile_6mib_chunk_contract() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	let first_chunk: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+	let second_chunk: Vec<u8> = (0..65536).map(|i| ((i * 7) % 251) as u8).collect();
+	let expected = [first_chunk.as_slice(), second_chunk.as_slice()].concat();
+
+	for (label, route) in [
+		("document", "POST /v2/document-jobs"),
+		(
+			"journal",
+			"POST /v2/journal-eval/sessions/11111111-1111-1111-1111-111111111111/query",
+		),
+	] {
+		let op = Uuid::new_v4().to_string();
+		for (offset, chunk) in [(0usize, &first_chunk), (first_chunk.len(), &second_chunk)] {
+			let payload = serde_json::json!({
+				"profile": if label == "document" { "document" } else { "journal_eval" },
+				"operation_id": op,
+				"input": {"path": if label == "document" { "original" } else { "journal.jsonl" }, "size": expected.len(), "digest": "a".repeat(64)},
+				"chunk": {"offset": offset, "data": encode_b64(chunk)},
+			})
+			.to_string();
+			assert!(payload.len() > (2 << 20) || offset > 0);
+			assert!(payload.len() <= (6 << 20));
+			let r = send(
+				TcpStream::connect(addr).await.unwrap(),
+				route,
+				payload.as_bytes(),
+			)
+			.await;
+			assert!(
+				r.starts_with("HTTP/1.1 200"),
+				"{label} offset={offset}: {r}"
+			);
+		}
+		assert_eq!(
+			plane.chunks.lock().unwrap()[&op],
+			expected,
+			"{label} bytes mismatch"
+		);
+	}
+}
+
+#[tokio::test]
+async fn default_stderr_logs_successful_get_and_refusal() {
+	if std::env::var_os("AIDASH_TEST_STDERR_CHILD").is_some() {
+		let (addr, _) = start(Auth::Loopback).await;
+		let get_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"GET /v1/health",
+			b"",
+		)
+		.await;
+		assert!(get_resp.starts_with("HTTP/1.1 200"), "{get_resp}");
+		let ref_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"POST /v2/refuse",
+			b"{}",
+		)
+		.await;
+		assert!(ref_resp.starts_with("HTTP/1.1 409"), "{ref_resp}");
+		return;
+	}
+	let exe = std::env::current_exe().unwrap();
+	let output = std::process::Command::new(exe)
+		.args([
+			"--exact",
+			"default_stderr_logs_successful_get_and_refusal",
+			"--nocapture",
+		])
+		.env("AIDASH_TEST_STDERR_CHILD", "1")
+		.env_remove("RUST_LOG")
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "{output:?}");
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	let events: Vec<serde_json::Value> = stderr
+		.lines()
+		.filter_map(|line| serde_json::from_str(line).ok())
+		.filter(|v: &serde_json::Value| v["fields"]["message"] == "runner_request")
+		.collect();
+	let get_event = events
+		.iter()
+		.find(|v| v["fields"]["method"] == "GET" && v["fields"]["path"] == "/v1/health")
+		.unwrap_or_else(|| panic!("missing GET /v1/health stderr record in:\n{stderr}"));
+	assert_eq!(get_event["fields"]["status"], 200);
+	assert_eq!(get_event["fields"]["code"], "");
+	assert_eq!(
+		get_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+
+	let ref_event = events
+		.iter()
+		.find(|v| v["fields"]["method"] == "POST" && v["fields"]["path"] == "/v2/refuse")
+		.unwrap_or_else(|| panic!("missing POST /v2/refuse stderr record in:\n{stderr}"));
+	assert_eq!(ref_event["fields"]["status"], 409);
+	assert_eq!(ref_event["fields"]["code"], "stale_generation");
+	assert_eq!(
+		ref_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+}
+
+#[tokio::test]
+async fn disconnect_after_accept_and_during_write() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	let body = serde_json::json!({"instance":Uuid::nil(),"digest":"test"}).to_string();
+	client
+		.write_all(
+			format!(
+				"POST /v1/allocations/{}/ack HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+				Uuid::nil(),
+				body.len()
+			)
+			.as_bytes(),
+		)
+		.await
+		.unwrap();
+	timeout(Duration::from_secs(3), plane.accepted.notified())
+		.await
+		.unwrap();
+	drop(client);
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	plane.release.notify_one();
+	timeout(Duration::from_secs(3), plane.done.notified())
+		.await
+		.unwrap();
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	client
+		.write_all(b"GET /v2/large HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		.await
+		.unwrap();
+	let mut prefix = [0; 1024];
+	client.read_exact(&mut prefix).await.unwrap();
+	assert!(prefix.starts_with(b"HTTP/1.1 200"));
+	drop(client);
+	assert!(
+		send(
+			TcpStream::connect(addr).await.unwrap(),
+			"GET /v1/health",
+			b""
+		)
+		.await
+		.starts_with("HTTP/1.1 200")
+	);
+}
+
+fn ca() -> CertifiedIssuer<'static, KeyPair> {
+	let mut params = CertificateParams::default();
+	params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+	CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+}
+fn leaf(
+	ca: &CertifiedIssuer<'_, KeyPair>,
+	role: &str,
+	cell: &str,
+) -> (rcgen::Certificate, KeyPair) {
+	let mut dn = DistinguishedName::new();
+	let suffix = if cell.is_empty() {
+		String::new()
+	} else {
+		dn.push(DnType::OrganizationalUnitName, cell);
+		format!(".{cell}")
+	};
+	dn.push(DnType::CommonName, role);
+	let mut params =
+		CertificateParams::new(vec![format!("{role}{suffix}.workload.aidash.internal")]).unwrap();
+	params.distinguished_name = dn;
+	let key = KeyPair::generate().unwrap();
+	(params.signed_by(&key, ca).unwrap(), key)
+}
+
+#[tokio::test]
+async fn workload_authorization_and_rotation() {
+	let dir = tempfile::tempdir().unwrap();
+	let install = |ca: &CertifiedIssuer<'_, KeyPair>| {
+		let (cert, key) = leaf(ca, "runner", "blue");
+		fs::write(dir.path().join("tls.crt"), cert.pem()).unwrap();
+		fs::write(dir.path().join("tls.key"), key.serialize_pem()).unwrap();
+		fs::write(dir.path().join("ca.pem"), ca.pem()).unwrap();
+	};
+	let first = ca();
+	install(&first);
+	let (addr, _) = start(Auth::Workload(dir.path().into())).await;
+	let second = ca();
+	for issuer in [&first, &second] {
+		if std::ptr::eq(issuer, &second) {
+			install(issuer);
+		}
+		for (role, cell, path, status) in [
+			("activity", "blue", "/v1/activity", 200),
+			("activity", "blue", "/v2/health", 403),
+			("activity", "blue", "/unknown", 403),
+			("activity", "red", "/v1/activity", 403),
+			("worker", "blue", "/v1/health", 200),
+			("worker", "red", "/v1/health", 403),
+			("server", "red", "/v1/health", 403),
+			("server", "", "/v1/health", 200),
+			("server", "", "/v2/health", 200),
+			("server", "", "/v3/health", 200),
+			("server", "", "/v1/allocations/receipts", 200),
+		] {
+			let (cert, key) = leaf(issuer, role, cell);
+			let mut roots = RootCertStore::empty();
+			roots.add(issuer.der().clone()).unwrap();
+			let config = ClientConfig::builder_with_provider(Arc::new(
+				tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+			))
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_client_auth_cert(
+				vec![cert.der().clone()],
+				PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+			)
+			.unwrap();
+			let stream = TlsConnector::from(Arc::new(config))
+				.connect(
+					"runner.blue.workload.aidash.internal".try_into().unwrap(),
+					TcpStream::connect(addr).await.unwrap(),
+				)
+				.await
+				.unwrap();
+			let r = send(stream, &format!("GET {path}"), b"").await;
+			assert!(
+				r.starts_with(&format!("HTTP/1.1 {status}")),
+				"{role} {cell} {path} {r}"
+			);
+			if status == 200 && matches!(path, "/v2/health" | "/v3/health") {
+				let v: serde_json::Value =
+					serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+				assert_eq!(v["verified"], false);
+				for peer in ["runner", "helper", "node_guard", "sandbox", "acp"] {
+					assert_eq!(v[peer]["protocol_version"], "1.0.0");
+				}
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn bearer_is_required_even_on_localhost() {
+	let (addr, _) = start(Auth::Bearer("local-token".into())).await;
+	for (token, status) in [("wrong", 401), ("local-token", 200)] {
+		let mut stream = TcpStream::connect(addr).await.unwrap();
+		stream.write_all(format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+		let mut r = String::new();
+		stream.read_to_string(&mut r).await.unwrap();
+		assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+	}
+}

@@ -167,5 +167,7 @@ mod leases;
 mod run_fixtures;
 #[path = "database_thread_locks.rs"]
 mod thread_locks;
+#[path = "database_trigger_locks.rs"]
+mod trigger_locks;
 #[path = "database_waiting_requests.rs"]
 mod waiting_requests;

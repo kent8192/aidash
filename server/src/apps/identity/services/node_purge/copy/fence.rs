@@ -3,7 +3,7 @@
 //! fenced across the Directory commit, including a crash on either side of it.
 use super::*;
 use crate::database::native;
-use reinhardt::query::{LockType, OnConflict};
+use reinhardt::query::OnConflict;
 
 const COPIES: &str = "cell_node_copies";
 pub(super) struct Move<'a> {
@@ -41,12 +41,20 @@ impl Move<'_> {
 			.from(Alias::new("node_names"))
 			.and_where(self.claim())
 			.and_where(Expr::exists(registered))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder);
-		let row = native::query(&claim)
-			.fetch_optional(&mut *tx)
-			.await?
-			.ok_or_else(|| Error::Conflict("unknown Node or unregistered target Cell".into()))?;
+			.to_owned();
+		let row = crate::database::lock_order::query_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::NodeNames,
+			vec![crate::database::lock_order::LockKey::Text(
+				self.node.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			claim,
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("unknown Node or unregistered target Cell".into()))?;
 		let cell: String = row.try_get("cell")?;
 		if cell != self.source && cell != self.target {
 			return Err(Error::Conflict("Node placement changed".into()));
@@ -83,9 +91,20 @@ impl Move<'_> {
 			.from(Alias::new(COPIES))
 			.and_where(Expr::col("tenant").eq(self.tenant))
 			.and_where(Expr::col("node").eq(self.node))
-			.lock_exclusive()
-			.to_string(PostgresQueryBuilder);
-		let Some(row) = native::query(&sql).fetch_optional(tx).await? else {
+			.to_owned();
+		let Some(row) = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::CellNodeCopies,
+			vec![crate::database::lock_order::LockKey::Text(
+				self.node.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			sql,
+			None,
+		)
+		.await?
+		else {
 			return Ok(None);
 		};
 		let phase = row.try_get::<String>("phase")?;

@@ -114,9 +114,15 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let Ok(rows) = crate::apps::execution::repositories::outages::list(
-			&pool,
-			DeploymentScopeReason::UsageSampling,
+		let Ok(rows) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::apps::execution::repositories::outages::list(
+					outside,
+					&pool,
+					DeploymentScopeReason::UsageSampling,
+				)
+				.await
+			}),
 		)
 		.await
 		else {

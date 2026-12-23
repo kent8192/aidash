@@ -3,7 +3,8 @@ use crate::apps::registry::workbench::models::{AgentDraft, AgentTestProfile};
 use crate::{authorization::identity::Actor, federation::Federation};
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::profile::{
 		ProfileConfiguration, ProfileDraftScope, ProfileRepository,
 	},
@@ -19,7 +20,8 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
@@ -35,10 +37,10 @@ impl ProfileConfiguration for Configuration {
 		self.keyless.destination(endpoint)
 	}
 }
-struct Scope {
+struct Scope<'t> {
 	configured: bool,
 	node: String,
-	tx: crate::database::native::Transaction,
+	tx: &'t mut crate::database::native::Transaction,
 	actor: Actor,
 }
 #[async_trait]
@@ -46,21 +48,42 @@ impl ProfileRepository for Repository<'_> {
 	fn principal(&self) -> Principal {
 		super::authority::principal(&self.actor)
 	}
-	async fn begin_draft(&self) -> Result<Box<dyn ProfileDraftScope + '_>> {
-		self.tenant_actions()
-			.check_binding(&self.runtime.store.pool)
-			.await?;
-		Ok(Box::new(Scope {
-			configured: self.runtime.store.provider_credentials.is_some(),
-			node: self.runtime.config.deployment.to_string(),
-			tx: self
-				.runtime
-				.store
-				.pool
-				.begin(&self.actor.tenancy()?)
-				.await?,
-			actor: self.actor.clone(),
-		}))
+	fn with_draft<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ProfileDraftScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.runtime.store.pool;
+		let actor = self.actor.clone();
+		let configured = self.runtime.store.provider_credentials.is_some();
+		let node = self.runtime.config.deployment.to_string();
+		let actions = self.tenant_actions();
+		Box::pin(async move {
+			actions.check_binding(pool).await?;
+			let tenancy = actor.tenancy().map_err(crate::Error::from)?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						configured,
+						node,
+						tx,
+						actor,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 	async fn page(&self, tenant: &str) -> Result<Vec<TestProfile>> {
 		self.runtime
@@ -199,39 +222,27 @@ impl Repository<'_> {
 	}
 }
 #[async_trait]
-impl ProfileDraftScope for Scope {
+impl ProfileDraftScope for Scope<'_> {
 	async fn bindings(
 		&mut self,
 		entry: &aidash_domain::registry::Entry,
 	) -> aidash_application::Result<aidash_domain::registry::bindings::BindingSnapshot> {
 		let node = self.node.clone();
 		let configured = self.configured;
-		crate::apps::registry::repositories::bindings::preview(
-			&mut *self.tx,
-			&node,
-			entry,
-			configured,
-		)
-		.await
+		crate::apps::registry::repositories::bindings::preview(self.tx, &node, entry, configured)
+			.await
 	}
 	async fn draft(&mut self, id: Uuid) -> Result<Draft> {
-		Ok(AgentDraft::read(&mut self.tx, id, false).await?.into())
+		Ok(AgentDraft::read(self.tx, id, false).await?.into())
 	}
 	async fn authorize(&mut self, draft: &Draft, action: &str, shares: bool) -> Result<()> {
 		let policy = self.tx.pool().dashboard_policy();
 		aidash_application::registry::workbench::authorize(
-			&mut crate::bootstrap::draft_authority_scope(&mut self.tx, &self.actor, policy),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, policy),
 			draft,
 			action,
 			shares,
 		)
 		.await
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		Box::new(self.tx)
-			.commit()
-			.await
-			.map_err(crate::Error::from)
-			.map_err(Into::into)
 	}
 }

@@ -112,7 +112,6 @@ pub(crate) async fn state_response(
 				move |access| {
 					Box::pin(async move {
 						access.begin_state_registry_preload();
-						access.prepare_state_builtin_definitions().await?;
 						let mut catalog = crate::bootstrap::catalog_scope(access);
 						aidash_application::ports::catalog::CatalogScope::documents(&mut catalog)
 							.await?;

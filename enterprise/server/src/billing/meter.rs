@@ -7,7 +7,7 @@
 //! and Dedicated. Metering of a Tenant stops while a Tenant Deletion is
 //! recorded for it, and the records outlive the Tenant's purge until the
 //! Deployment's retention period ends. Egress gateway bytes are not metered.
-use super::settings::Settings;
+use super::service::Billing;
 use super::store;
 use aidash_application::usage::{PodTime, StorageSample, UsageEvents};
 use aidash_server::database::native::Pool;
@@ -53,10 +53,12 @@ pub fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
 const TICK: Duration = Duration::from_secs(3600);
 
 /// One pass of the hourly service: the day's storage sample, taken once per
-/// UTC day, and the retention sweep.
+/// UTC day, the retention sweep, and the Tier changes without a known outcome.
+/// `billing` is what serves the requests, so that a Tier change is settled with
+/// the processor that got it.
 pub async fn maintain(
 	store: Store,
-	settings: Settings,
+	billing: Billing,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_server::Result<()> {
 	let mut sampled = None::<NaiveDate>;
@@ -78,12 +80,15 @@ pub async fn maintain(
 		}
 		if let Err(error) = store::sweep(
 			&store.control_pool,
-			cutoff(now, settings.usage_retention_years),
+			cutoff(now, billing.settings.usage_retention_years),
 			now,
 		)
 		.await
 		{
 			tracing::warn!(%error, "the usage retention sweep failed");
+		}
+		if let Err(error) = billing.reconcile_tier_changes().await {
+			tracing::warn!(%error, "reconciling the Tier changes failed");
 		}
 		let _ = tokio::time::timeout(TICK, stopping.changed()).await;
 	}

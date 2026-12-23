@@ -14,7 +14,12 @@
 //! Nothing durable exists before phase 3 commits: a staged file is removed
 //! when it drops, so a message refused or failed at any phase leaves none.
 use super::WorkerAuthority;
-use crate::{Error, Result, authorization::access::Access, store::Store};
+use crate::{
+	Error, Result,
+	apps::{execution::repositories::task_pods, workspaces::repositories::lineage},
+	authorization::access::Access,
+	store::Store,
+};
 use aidash_application::{capabilities::files::MessageFiles, tenancy::TenancyScope};
 use aidash_domain::Run;
 use serde_json::json;
@@ -167,47 +172,56 @@ impl SendPhases for Local<'_> {
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Option<Admitted>> {
-		let prepared: Result<Option<(String, _)>> = {
-			let outer = self.worker.access.read().await;
-			let mut access = Access::under_lease(&outer).await?;
-			let prepare: Result<Option<(String, _)>> = async {
-				self.writable(&mut access).await?;
-				// Older successful posts predate the receipt. The invocation
-				// journal has already checked this key's complete original input.
-				let posted = self.posted(&mut access).await?;
-				let Some(pod) =
-					aidash_application::capabilities::files::prepare_message_files_once(
-						&mut crate::bootstrap::file_scope(
-							Some(self.store),
-							&mut access,
-							Some(self.run),
-						),
-						&self.run.metadata(),
-						self.receipt_key,
-						&self.receipt_digest,
+		let worker = self.worker;
+		let this = &*self;
+		// Placing the Task Pod runs with the lease released (ADR 0255 §4).
+		let mut rounds = super::OutsideRounds::default();
+		let prepared = loop {
+			let placed = rounds.take();
+			let attempt = async {
+				let outer = worker.access.read().await;
+				let mut access = Access::under_lease(outer.active_ref()?).await?;
+				let prepare: Result<Option<(String, _)>> = async {
+					this.writable(&mut access).await?;
+					// Older successful posts predate the receipt. The invocation
+					// journal has already checked this key's complete original input.
+					let posted = this.posted(&mut access).await?;
+					let mut scope =
+						crate::bootstrap::file_scope(Some(this.store), &mut access, Some(this.run));
+					scope.outside = placed;
+					let pod = aidash_application::capabilities::files::prepare_message_files_once(
+						&mut scope,
+						&this.run.metadata(),
+						this.receipt_key,
+						&this.receipt_digest,
 						posted,
 					)
-					.await?
-				else {
-					return Ok(None);
-				};
-				Ok(Some((access.identity.tenant.clone(), pod)))
+					.await?;
+					Ok(pod.map(|pod| (access.identity.tenant.clone(), pod)))
+				}
+				.await;
+				access.finish(prepare).await
 			}
 			.await;
-			access.finish(prepare).await
+			if let std::ops::ControlFlow::Break(prepared) = worker
+				.settle_outside(outside, &mut rounds, this.store, this.run, None, attempt)
+				.await
+			{
+				break prepared;
+			}
 		};
 		let Some((tenant, pod)) = prepared? else {
 			return Ok(None);
 		};
 		let files = aidash_application::capabilities::files::snapshot_message_files(
-			outside, pod, self.paths,
+			outside, pod, this.paths,
 		)
 		.await?;
 		// An Agent describes every image it posts, so people and Agents
 		// that cannot see it can still find and understand it (#622
 		// decision 7).
 		if let Some((file, _)) = files.files.iter().find(|(file, _)| {
-			file.media_type.starts_with("image/") && !self.descriptions.contains_key(&file.path)
+			file.media_type.starts_with("image/") && !this.descriptions.contains_key(&file.path)
 		}) {
 			return Err(Error::Invalid(format!(
 				"{} is an image: give it an Image Description in image_descriptions",
@@ -221,13 +235,13 @@ impl SendPhases for Local<'_> {
 			.files
 			.iter()
 			.fold(0_u64, |total, (file, _)| total.saturating_add(file.size));
-		self.store
+		this.store
 			.capabilities
 			.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
-		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let outer = worker.access.read().await;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let fits = async {
-			if self
+			if this
 				.store
 				.capabilities
 				.free_bytes(&mut access)
@@ -270,8 +284,21 @@ impl SendPhases for Local<'_> {
 		{
 			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 		}
+		let unchanged = task_pods::unchanged(
+			self.store,
+			&admitted.tenant,
+			self.run.task_id,
+			admitted
+				.files
+				.files
+				.iter()
+				.zip(&staged)
+				.map(|((file, _), staged)| (file.path.as_str(), staged.digest.as_str()))
+				.collect(),
+		)
+		.await?;
 		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let checked: Result<bool> = async {
 			self.writable(&mut access).await?;
 			self.posted(&mut access).await
@@ -303,6 +330,21 @@ impl SendPhases for Local<'_> {
 					staged.size,
 					&staged.digest,
 					self.run.id,
+				)
+				.await?;
+				lineage::outputs::record_attached_in(
+					&mut **lease.access_mut().tx,
+					&admitted.tenant,
+					&lineage::outputs::AttachedFile {
+						task: self.run.task_id,
+						run: Some(self.run.id),
+						path: &file.path,
+						digest: &staged.digest,
+						bytes: staged.size,
+						unchanged_in: unchanged.base_of(&file.path),
+						thread: self.run.thread_id,
+						attachment: attachment.id,
+					},
 				)
 				.await?;
 				ids.push(attachment.id);

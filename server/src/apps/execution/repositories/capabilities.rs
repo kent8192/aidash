@@ -33,6 +33,9 @@ pub(crate) struct Admission<'a> {
 		(String, String),
 		aidash_application::external_agent::ResolvedMaterial,
 	>,
+	/// What the owner of `access`'s transaction ran outside it for this
+	/// admission (ADR 0255 §4).
+	pub(crate) outside: Option<super::operations::pods::OutsideDone>,
 }
 impl From<Shell> for ShellRequest {
 	fn from(input: Shell) -> Self {
@@ -199,8 +202,10 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		&mut self,
 		source: aidash_domain::external_agent::Material,
 	) -> Result<aidash_application::external_agent::ResolvedMaterial> {
+		let mut scope = crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run));
+		scope.outside = self.outside.clone();
 		let plan = aidash_application::external_agent::prepare_material(
-			&mut crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run)),
+			&mut scope,
 			&self.run.metadata(),
 			source,
 		)
@@ -214,27 +219,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			} => self
 				.external_scratch
 				.get(&(path, expected_digest))
-				.map(
-					|material| aidash_application::external_agent::ResolvedMaterial {
-						source: match &material.source {
-							aidash_domain::external_agent::Material::File {
-								file_id,
-								expected_digest,
-							} => aidash_domain::external_agent::Material::File {
-								file_id: *file_id,
-								expected_digest: expected_digest.clone(),
-							},
-							aidash_domain::external_agent::Material::Scratch {
-								path,
-								expected_digest,
-							} => aidash_domain::external_agent::Material::Scratch {
-								path: path.clone(),
-								expected_digest: expected_digest.clone(),
-							},
-						},
-						file: material.file.clone(),
-					},
-				)
+				.cloned()
 				.ok_or_else(|| aidash_application::Error::Conflict("FILE_CHANGED".into())),
 		}
 	}
@@ -318,6 +303,14 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			model: operation.result["model"].as_str().map(str::to_owned),
 			materials,
 		})
+	}
+	async fn external_agent_credential_generation(
+		&mut self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<u64> {
+		super::external_agent_profiles::credential_generation_for(self.access, harness)
+			.await
+			.map_err(Into::into)
 	}
 	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
 		aidash_application::usage::require(

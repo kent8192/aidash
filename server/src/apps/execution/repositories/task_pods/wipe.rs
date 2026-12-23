@@ -1,11 +1,9 @@
 //! A Thread wipe is resumable at the existing Runner receipt boundary.
 //! Never carry the queue selection transaction into placement or storage.
 use super::*;
-use crate::database::native::{query, query_scalar};
 use aidash_application::tenancy::TenancyScope;
 use reinhardt::query::{
-	Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _,
+	Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 
 pub(crate) struct ThreadWipe<'a> {
@@ -21,8 +19,13 @@ impl ThreadWipe<'_> {
 	/// Use the same opaque xmin ticket as the Runner. It must never be
 	/// compared numerically: transaction IDs wrap.
 	pub(super) async fn lock(&self, tx: &mut dyn TransactionExecutor, active: bool) -> Result<()> {
-		let thread = query_scalar::<Uuid>(
-			&Query::select()
+		let thread = crate::database::lock_order::scalar_optional::<Uuid>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(self.thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column("id")
 				.from("threads")
 				.and_where(Expr::col("id").eq(Expr::value(self.thread)))
@@ -35,17 +38,19 @@ impl ThreadWipe<'_> {
 				} else {
 					Expr::col("deleted_at").is_null()
 				})
-				.lock(LockType::NoKeyUpdate)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
 		if thread.is_none() {
 			return Err(Error::TransactionPending);
 		}
-		query_scalar::<Uuid>(
-			&Query::select()
+		crate::database::lock_order::scalar_optional::<Uuid>(
+			tx,
+			crate::database::lock_order::LockResource::ScratchSpaces,
+			vec![crate::database::lock_order::LockKey::Uuid(self.space)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column("id")
 				.from("scratch_spaces")
 				.and_where(Expr::col("id").eq(Expr::value(self.space)))
@@ -57,11 +62,8 @@ impl ThreadWipe<'_> {
 				} else {
 					Expr::col("state").ne("active")
 				})
-				.lock(LockType::Share)
-				.lock_behavior(LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_optional(tx)
 		.await?
 		.ok_or(Error::TransactionPending)?;
 		Ok(())
@@ -96,18 +98,22 @@ impl ThreadWipe<'_> {
 				}
 			}
 		}
-		let updated = query(
-			&Query::update()
-				.table("threads")
-				.value("scratch_wipe_requested", false)
-				.and_where(Expr::col("id").eq(Expr::value(self.thread)))
-				.and_where(Expr::col("tenant").eq(self.tenant.to_owned()))
-				.and_where(Expr::col("xmin").cast_as("text").eq(self.ticket.to_owned()))
-				.to_string(PostgresQueryBuilder),
+		let updated = crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(self.thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("scratch_wipe_requested", false)
+					.and_where(Expr::col("id").eq(Expr::value(self.thread)))
+					.and_where(Expr::col("tenant").eq(self.tenant.to_owned()))
+					.and_where(Expr::col("xmin").cast_as("text").eq(self.ticket.to_owned()));
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
-		if updated.rows_affected() != 1 {
+		if updated != 1 {
 			return Err(Error::TransactionPending);
 		}
 		tx.commit().await?;
@@ -309,7 +315,7 @@ pub(crate) async fn wipe_thread(
 		settings.task_capacity = None;
 		settings.use_task_placement(&binding);
 		tx.commit().await?;
-		await_running(store, &binding).await?;
+		await_running(outside, store, &binding).await?;
 		let writer = bound_runner(store, tenant, binding.clone()).await?;
 		aidash_application::capabilities::pod::try_ensure_staged(outside, &writer, &settings)
 			.await
@@ -480,10 +486,16 @@ async fn discard_deleted(store: &Store, wipe: &ThreadWipe<'_>) -> Result<()> {
 		.from("tasks")
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.order_by("id", Order::Asc)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	query_scalar::<Uuid>(&tasks).scalar_all(&mut *tx).await?;
+		.to_owned();
+	crate::database::lock_order::scalar_all::<Uuid>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		tasks,
+	)
+	.await?;
 	locks::space(&mut *tx, tenant, space).await?;
 	locks::deletion_set(&mut *tx, space).await?;
 	let tasks = Query::select()

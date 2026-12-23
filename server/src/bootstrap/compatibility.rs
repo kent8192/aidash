@@ -242,6 +242,8 @@ fn configure_egress_broker(
 		settings.tenant_secret_broker.as_ref(),
 		false,
 	)?;
+	// Egress only resolves pins. It neither deletes secrets nor may it read the
+	// names of deleted ones, so this adapter keeps none.
 	let adapter = extension.provider_credential_store(fields, None)?.store;
 	if calls.is_some() {
 		super::install_tenant_secrets(store, adapter.clone(), None, calls, None);

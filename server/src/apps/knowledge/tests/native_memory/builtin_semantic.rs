@@ -286,12 +286,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 	.await
 	.unwrap();
 	assert_eq!(projection_state(&store, friday).await, None);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 1, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 1, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert!(projection_state(&store, friday).await.is_some());
@@ -469,23 +473,32 @@ async fn builtin_memory_uses_thread_index_embedding(
 
 	// The warning counts the two vectors, excluding the pending projection.
 	// Disabling the index deletes the facts' embeddings, so it must be confirmed.
-	let refused = aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, false),
-	)
-	.await;
+	let refused =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::configure(
+				outside,
+				&store,
+				&actor,
+				thread,
+				index_change(&endpoint, 2, false, false),
+			)
+			.await
+		}))
+		.await;
 	assert!(
 		matches!(&refused, Err(aidash_server::Error::Conflict(message)) if message.contains("deletes the embeddings of 2 memory facts")),
 		"unexpected unconfirmed change: {refused:?}"
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 2, false, true),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 2, false, true),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(recall(&store, &bank, question).await, Recall::Empty);
@@ -512,12 +525,16 @@ async fn builtin_memory_uses_thread_index_embedding(
 		projection_state(&store, friday).await.as_deref(),
 		Some("DELETED")
 	);
-	aidash_server::semantic::service::configure(
-		&store,
-		&actor,
-		thread,
-		index_change(&endpoint, 3, true, false),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&actor,
+			thread,
+			index_change(&endpoint, 3, true, false),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	assert_eq!(

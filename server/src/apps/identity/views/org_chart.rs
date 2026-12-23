@@ -16,7 +16,12 @@ pub async fn chart(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.org_chart(actor, origin, tenant).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.org_chart(outside, actor, origin, tenant).await,
+		))
+		.await,
+	)
 }
 
 #[post(
@@ -30,5 +35,14 @@ pub async fn stop_flow(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path((tenant, root_task)): Path<(String, Uuid)>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.stop_flow(actor, origin, tenant, root_task).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.stop_flow(outside, actor, origin, tenant, root_task)
+					.await
+			},
+		))
+		.await,
+	)
 }

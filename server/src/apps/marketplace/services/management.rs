@@ -104,7 +104,7 @@ async fn finish_handoff<T: Serialize>(
 	let denial = result.as_ref().err().and_then(|error| {
 		access.marketplace_audit.clone().map(|mut audit| {
 			audit["outcome"] = serde_json::json!(match error {
-				Error::Forbidden => "denied",
+				Error::Forbidden | Error::ForbiddenBecause(_) => "denied",
 				Error::Unauthorized => "unauthorized",
 				Error::Conflict(_) => "conflict",
 				_ => "failed",
@@ -116,21 +116,21 @@ async fn finish_handoff<T: Serialize>(
 	Ok((result, denial.map(|audit| (tenancy, audit))))
 }
 
+/// Commits a refusal's evidence on its own audit transaction. The refused work
+/// may have ended without a confirmed rollback, which leaves the caller's token
+/// unusable, so the audit does not borrow it (ADR 0234).
 async fn record_denial(
-	outside: &mut aidash_application::OutsideTx,
 	store: &crate::store::Store,
 	denial: Option<(aidash_application::tenancy::TenancyScope, serde_json::Value)>,
 ) -> Result<()> {
-	if let Some((tenancy, audit)) = denial {
-		store
-			.pool
-			.scoped_with(outside, &tenancy, async |tx| {
-				store.event(tx, None, "marketplace.audit", audit).await?;
-				Ok(())
-			})
-			.await?;
+	let Some((tenancy, audit)) = denial else {
+		return Ok(());
+	};
+	let mut tx = store.pool.begin_audit(&tenancy).await?;
+	if let Err(error) = store.event(&mut tx, None, "marketplace.audit", audit).await {
+		return Err(tx.abandon(error).await);
 	}
-	Ok(())
+	tx.commit().await
 }
 
 pub(crate) async fn with_handoff_meta<T: Serialize, M>(
@@ -153,7 +153,7 @@ pub(crate) async fn with_handoff_meta<T: Serialize, M>(
 		response
 	})
 	.await;
-	record_denial(outside, store, denial).await?;
+	record_denial(store, denial).await?;
 	result.map(|response| (response, meta))
 }
 
@@ -185,7 +185,7 @@ pub(crate) async fn with_install_handoff<T: Serialize>(
 		response
 	})
 	.await;
-	record_denial(outside, store, denial).await?;
+	record_denial(store, denial).await?;
 	result
 }
 
@@ -224,7 +224,7 @@ pub(crate) async fn with_locked_handoff_boxed<T: Serialize + Send + 'static>(
 	)
 	.await;
 	let recorded = denial.lock().expect("denial lock").take();
-	record_denial(outside, store, recorded).await?;
+	record_denial(store, recorded).await?;
 	result
 }
 
@@ -781,13 +781,9 @@ impl MarketplaceManagement {
 							}
 						})
 						.collect::<Vec<_>>();
-					let facts: Vec<Fact> = tenant_secret_readiness::facts(
-						&f.store,
-						&identity.tenant,
-						can_manage,
-						targets,
-					)
-					.await?;
+					let facts: Vec<Fact> =
+						tenant_secret_readiness::facts(&f.store, access, can_manage, targets)
+							.await?;
 					Ok(facts)
 				})
 				.await
@@ -796,3 +792,6 @@ impl MarketplaceManagement {
 		.await
 	}
 }
+
+#[cfg(test)]
+mod tests;

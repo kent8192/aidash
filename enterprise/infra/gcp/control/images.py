@@ -17,8 +17,12 @@ from policy import IMAGE_KINDS
 
 ROOT = Path(__file__).resolve().parents[4]
 KINDS = IMAGE_KINDS
-# runner/control.py PROBE_PROTOCOL of this trusted checkout.
+# Rust Runner admission check of this trusted checkout.
 SANDBOX_PROBE_PROTOCOL = "aidash-admission-probe/2"
+# The trusted runner/Dockerfile copies this crate from the selected source. An
+# older source has another workspace layout, and the image build must not
+# generate a manifest for it (ADR 0236).
+SANDBOX_SHARED_CRATE = "crates/aidash-runner-proof/Cargo.toml"
 # Reviewed linux/amd64 manifests; auxiliary services follow the same archive
 # publication path as source builds and never pull mutable tags on a host.
 AUXILIARY_IMAGES = {
@@ -30,12 +34,12 @@ SOURCE_BUILDS = {
     # Aidash's Environments run the Enterprise build (ADR 0032).
     "app": ("enterprise/Dockerfile", ".", ["--target", "runtime"]),
     "postgres": ("deploy/postgres/Dockerfile", ".", []),
-    "sandbox": ("runner/Dockerfile", "runner", []),
+    "sandbox": ("runner/Dockerfile", ".", []),
 }
 TRUSTED_BUILDS = {
     "nats": ("deploy/nats/Dockerfile", ".", []),
     "observer": ("enterprise/infra/gcp/observer/Dockerfile", "enterprise/infra/gcp/observer", []),
-    "control": ("runner/control.Dockerfile", "runner", []),
+    "control": ("runner/control.Dockerfile", ".", []),
     "edge": ("enterprise/infra/gcp/helm/environment/edge.Dockerfile", "enterprise/infra/gcp/helm/environment", []),
 }
 
@@ -75,13 +79,23 @@ def main():
                 "Selected source does not support trusted-proxy authentication rate limits"
             )
         # The sandbox image runs the source's admission probe for the trusted
-        # Runner, which accepts only this evidence contract (runner/control.py).
-        probe = args.source / "runner/probe.py"
+        # Runner, which accepts only this evidence contract.
+        probe = args.source / "runner/admission_probe.py"
+        if not probe.exists():
+            probe = args.source / "runner/probe.py"
         if args.kind == "sandbox" and (
-            not probe.is_file() or f'"{SANDBOX_PROBE_PROTOCOL}"' not in probe.read_text()
+            not probe.is_file()
+            or not re.search(
+                rf"""^PROTOCOL[ \t]*=[ \t]*(['"]){re.escape(SANDBOX_PROBE_PROTOCOL)}\1[ \t]*$""",
+                probe.read_text(), re.MULTILINE,
+            )
         ):
             raise SystemExit(
                 f"Selected source's sandbox admission probe does not speak {SANDBOX_PROBE_PROTOCOL}"
+            )
+        if args.kind == "sandbox" and not (args.source / SANDBOX_SHARED_CRATE).is_file():
+            raise SystemExit(
+                f"Selected source predates the Runner workspace layout: no {SANDBOX_SHARED_CRATE}"
             )
         tag = f"aidash-{args.kind}:{args.sha}"
         if args.kind in AUXILIARY_IMAGES:

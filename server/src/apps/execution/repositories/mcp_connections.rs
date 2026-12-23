@@ -231,7 +231,13 @@ impl Sessions {
 			&[config.url.as_str(), &server.digest, &credential],
 			self.run.id,
 		);
-		let ticket = gate.admit(timeout).await?;
+		let gate_admit = gate.clone();
+		let ticket = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move { gate_admit.admit(outside, timeout).await })
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		let result = operation.await;
 		let failure = match &result {
 			Err(Error::ToolNotDelivered {
@@ -254,13 +260,28 @@ impl Sessions {
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+			if let Some(wait) =
+				crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+					Box::pin(async move { gate.failed(outside, ticket, reason, minimum).await })
+				})
+				.await
+				.map_err(|_| Error::Conflict("node is draining".into()))?
+				.value?
+			{
 				return Err(Error::Port(Box::new(wait)));
 			}
 		} else if result.is_ok() {
-			gate.answered(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.answered(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		} else {
-			gate.yield_retry(ticket).await;
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { gate.yield_retry(outside, ticket).await })
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?;
 		}
 		result
 	}

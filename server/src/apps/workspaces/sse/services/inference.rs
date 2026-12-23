@@ -65,7 +65,10 @@ impl RunContext {
 
 	async fn visible(&self) -> Result<bool> {
 		let probe = self.probe();
-		self.base.scope.can_emit(&probe).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.base.scope.can_emit(outside, &probe).await,
+		))
+		.await
 	}
 
 	/// The same decision when the stream is opened. A Node that did not answer
@@ -73,7 +76,15 @@ impl RunContext {
 	/// and is answered `403` (#751).
 	async fn visible_on_open(&self) -> Result<bool> {
 		let probe = self.probe();
-		self.base.scope.can_emit_naming_silence(&probe).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.base
+					.scope
+					.can_emit_naming_silence(outside, &probe)
+					.await
+			},
+		))
+		.await
 	}
 
 	fn render(&self, delivery: &Delivery) -> Frame {
@@ -122,6 +133,9 @@ impl RunContext {
 impl Watch<Delivery> for RunContext {
 	fn service(&self) -> &Service {
 		&self.base.service
+	}
+	fn drains(&self) -> Drains {
+		Watch::<Event>::drains(&self.base)
 	}
 	async fn idle_authority(&self) -> Result<()> {
 		self.base.authority(false).await
@@ -294,7 +308,7 @@ impl Service {
 			cursor,
 			sender,
 		);
-		Ok(stream(context, control, reader, pages))
+		stream(context, control, reader, pages)
 	}
 }
 

@@ -15,6 +15,8 @@ pub struct ConversationRequest<'a> {
 	/// The Node the Thread goes to; the Tenant's default Node when absent.
 	pub node: Option<&'a NodeName>,
 	pub scratch_space_id: Option<uuid::Uuid>,
+	/// Omit Personal L0 auto-injection so the Run stays clean for later sharing.
+	pub share_intended: bool,
 }
 
 pub async fn conversation(
@@ -59,6 +61,10 @@ pub async fn conversation(
 	scope.require_thread("message.create").await?;
 	scope.message(thread.id, input.request).await?;
 	scope.require_thread("task.create").await?;
+	let mut requirements = json!({});
+	if input.share_intended {
+		requirements[aidash_domain::memory::l0::SHARE_INTENDED_REQUIREMENT] = json!(true);
+	}
 	let task = scope
 		.create_task(
 			thread.id,
@@ -67,7 +73,7 @@ pub async fn conversation(
 				title: input.title.into(),
 				description: input.request.into(),
 				goal: input.goal.map(str::to_owned),
-				requirements: json!({}),
+				requirements,
 				dependencies: vec![],
 				parent_id: None,
 			},

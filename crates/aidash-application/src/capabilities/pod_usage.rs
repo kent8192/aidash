@@ -1,9 +1,8 @@
 //! Deliver complete provider allocations independently of execution authority.
 use crate::{Error, Result, ports::capabilities::pod_usage::*, usage::PodTime};
+use aidash_runner_proof::allocation_digest;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -13,20 +12,6 @@ pub struct Cursor {
 }
 fn unavailable() -> Error {
 	Error::Unavailable("allocation provider evidence or journal identity unavailable".into())
-}
-fn canonical(value: Value) -> Value {
-	match value {
-		Value::Object(values) => Value::Object(
-			values
-				.into_iter()
-				.collect::<BTreeMap<_, _>>()
-				.into_iter()
-				.map(|(key, value)| (key, canonical(value)))
-				.collect(),
-		),
-		Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-		value => value,
-	}
 }
 fn timestamp(value: &str) -> Result<DateTime<Utc>> {
 	DateTime::parse_from_rfc3339(value)
@@ -71,15 +56,7 @@ fn event(receipt: &AllocationReceipt, instance: Uuid) -> Result<PodTime> {
 	if latest != ended_at {
 		return Err(unavailable());
 	}
-	let mut value = serde_json::to_value(receipt)?;
-	value
-		.as_object_mut()
-		.ok_or_else(unavailable)?
-		.remove("digest");
-	let digest = format!(
-		"{:x}",
-		Sha256::digest(serde_json::to_vec(&canonical(value))?)
-	);
+	let digest = allocation_digest(&serde_json::to_value(receipt)?);
 	if digest != receipt.digest {
 		return Err(unavailable());
 	}
@@ -153,6 +130,7 @@ pub async fn sweep(
 					),
 				)
 			});
+			outside.continue_after(error)?;
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.

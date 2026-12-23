@@ -336,6 +336,7 @@ impl NodeRegistrations {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn answer_tool_ask(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -368,7 +369,7 @@ impl NodeRegistrations {
 					.await?;
 				match found {
 					Found::Receiver(run) => {
-						self.answer_as_receiver(administrator, registration, run, &input)
+						self.answer_as_receiver(outside, administrator, registration, run, &input)
 							.await
 					}
 					Found::Home(grant) => {
@@ -386,6 +387,7 @@ impl NodeRegistrations {
 	/// laid over the ask is lifted only by whoever holds it (ADR 0101, ADR 0118 as amended).
 	async fn answer_as_receiver(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		administrator: &Arc<TenantAdministrator>,
 		registration: (&str, &NodeName, &NodeAddress),
 		run: Uuid,
@@ -403,31 +405,37 @@ impl NodeRegistrations {
 				// decline any other: the call is answered with a Declined Call and the Run goes on.
 				let store = &f.store;
 				// Policy, gate, then the Run, the order a Home's cancel of the admission takes.
-				let mut tx = store.pool.begin(&administrator.scope()?).await?;
-				require_manage(administrator, &mut *tx, registration).await?;
-				crate::transactions::gate::read_in(&mut tx).await?;
-				if !asks::lock_ask(&mut *tx, run, &input.call, &key, AskSide::Receiver).await? {
-					return Err(not_waiting());
-				}
 				let declined = store
-					.decline_call_in(
-						&mut tx,
-						run,
-						&input.call,
-						&administrator.identity.subject,
-						false,
-					)
+					.pool
+					.scoped_with(outside, &administrator.scope()?, async |tx| {
+						require_manage(administrator, &mut **tx, registration).await?;
+						crate::transactions::gate::read_in(tx).await?;
+						if !asks::lock_ask(&mut **tx, run, &input.call, &key, AskSide::Receiver)
+							.await?
+						{
+							return Err(not_waiting());
+						}
+						let declined = store
+							.decline_call_in(
+								tx,
+								run,
+								&input.call,
+								&administrator.identity.subject,
+								false,
+							)
+							.await?;
+						crate::apps::execution::models::event_records::append_run(
+							&mut **tx,
+							run,
+							None,
+							"execution.tool_ask_answered",
+							json!({"run_id": run, "side": "receiver", "choice": "decline", "key": key, "by": administrator.identity.subject}),
+						)
+						.await?;
+						audit(&mut **tx, &by, tenant).await?;
+						Ok(declined)
+					})
 					.await?;
-				crate::apps::execution::models::event_records::append_run(
-					&mut *tx,
-					run,
-					None,
-					"execution.tool_ask_answered",
-					json!({"run_id": run, "side": "receiver", "choice": "decline", "key": key, "by": administrator.identity.subject}),
-				)
-				.await?;
-				audit(&mut *tx, &by, tenant).await?;
-				tx.commit().await?;
 				store.run_control_committed(run, declined.run.control);
 			}
 			choice => {
