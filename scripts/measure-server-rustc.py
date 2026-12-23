@@ -67,7 +67,10 @@ def main(command, proc=pathlib.Path("/proc"), interval=INTERVAL_SECONDS):
             break
         except subprocess.TimeoutExpired:
             if proc.is_dir():
-                sample(proc, peaks)
+                try:
+                    sample(proc, peaks)
+                except Exception as error:  # A failed reading must not end the build.
+                    print(f"could not read the compiler's memory: {error}", file=sys.stderr)
     for pid, peak in sorted(peaks.items()):
         print(f"aidash_server rustc pid={pid} highest_peak_rss_kib={peak}", flush=True)
     return status if status >= 0 else 128 - status

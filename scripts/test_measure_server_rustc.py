@@ -49,6 +49,13 @@ class MeasureTest(unittest.TestCase):
         status, _ = self.run_command("import os; os.kill(os.getpid(), 9)")
         self.assertEqual(status, 137)
 
+    def test_a_failed_reading_does_not_end_the_command(self):
+        (self.proc / "meminfo").unlink()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            status, _ = self.run_command("import time; time.sleep(0.3); raise SystemExit(5)")
+        self.assertEqual(status, 5)
+        self.assertIn("could not read the compiler's memory", errors.getvalue())
+
     def test_without_proc_the_command_only_runs(self):
         status, output = self.run_command("import time; time.sleep(0.3)", self.proc / "missing")
         self.assertEqual((status, output), (0, ""))
