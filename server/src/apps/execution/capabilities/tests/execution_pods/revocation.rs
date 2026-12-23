@@ -6,29 +6,12 @@
 use super::runner::refusal;
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DuringAttachmentRead {
-	RevokeMembership,
-	KeepMembership,
-	ReplacePod,
-}
-
-#[rstest::rstest]
-#[case::membership_revoked(DuringAttachmentRead::RevokeMembership)]
-#[case::membership_retained(DuringAttachmentRead::KeepMembership)]
-#[case::completion_pod_replaced(DuringAttachmentRead::ReplacePod)]
-#[tokio::test]
-async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
-	#[case] change: DuringAttachmentRead,
-	#[future] pod: Pod,
-) {
-	use aidash_domain::{RunControl, RunPhase};
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	use tokio::time::{sleep, timeout};
-
-	let mut p = pod.await;
+/// A Run alice started in bob's named Scratch Space, which she is a member
+/// of: bob's token, the Space's members URL and the Run.
+async fn shared_space_run(
+	p: &mut Pod,
+	goal: Option<&str>,
+) -> (String, String, aidash_server::domain::Run) {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let owner = common::subject_credential(&p.f.store, "acme", "bob").await;
 	let space = common::expect(
@@ -54,7 +37,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			"/api/threads",
 			json!({
 				"title":"Report","request":"Attach the report.",
-				"goal":(change != DuringAttachmentRead::ReplacePod).then_some("Deliver report.txt."),
+				"goal":goal,
 				"target_kind":"node","target":{"id":node,"version":"1"},"scratch_space_id":space["id"]
 			}),
 		)
@@ -63,12 +46,108 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	);
 	p.task = serde_json::from_value(opened["task"]["id"].clone()).unwrap();
 	let run = p.admit().await;
+	(owner, members, run)
+}
+
+/// A person who may no longer use a Scratch Space reads nothing more from it:
+/// neither an image the Runner was still sending when she was removed, nor a
+/// search she could make before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_removed_member_reads_no_image_and_no_saved_tree(#[future] pod: Pod) {
+	let mut p = pod.await;
+	let (owner, members, run) = shared_space_run(&mut p, None).await;
+	let search = format!("/api/executions/{}/files/search", run.id);
+	let listing = json!({"scope":"scratch","mode":"path","query":""});
+	let (status, listed) = p.post(&search, listing.clone()).await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["read"]["source"], "space_base", "{listed}");
+
+	let (read_started, read) = tokio::sync::oneshot::channel();
+	{
+		let mut runner = p.runner.lock();
+		runner.files.insert("chart.png".into(), b"image".to_vec());
+		runner.read_started = Some(read_started);
+	}
+	let refused = {
+		// The step owns a transaction capability, so it runs as the worker's
+		// step does: on a task of its own, beside the removal.
+		let (f, run) = (p.f.clone(), run.clone());
+		let mut image = tokio::spawn(aidash_server::database::run_owner(
+			aidash_server::database::run_root(async move |outside| {
+				let step = aidash_server::authorization::services::execution::Step::begin(&f, &run)
+					.await
+					.unwrap();
+				step.scratch_image(outside, &f.store, "chart.png").await
+			}),
+		));
+		// The read stays suspended after the Runner got it until the removal
+		// commits.
+		tokio::select! {
+			biased;
+			started = read => started.expect("the Runner reads the image"),
+			result = &mut image => panic!("the image was read before the Runner was asked: {result:?}"),
+		}
+		common::expect(
+			common::post(
+				&p.app,
+				&owner,
+				&format!("{members}/remove"),
+				json!({"subject":"alice"}),
+			)
+			.await,
+			200,
+		);
+		image.await.unwrap().expect_err("the image is withheld")
+	};
+	assert!(
+		matches!(refused, aidash_server::Error::Forbidden),
+		"{refused:?}"
+	);
+
+	let (status, refused) = p.post(&search, listing).await;
+	assert_ne!(status, 200, "{refused}");
+	assert!(refused.get("matches").is_none(), "{refused}");
+	p.close().await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DuringAttachmentRead {
+	RevokeMembership,
+	KeepMembership,
+	ReplacePod,
+	RevokeCredential,
+}
+
+#[rstest::rstest]
+#[case::membership_revoked(DuringAttachmentRead::RevokeMembership)]
+#[case::membership_retained(DuringAttachmentRead::KeepMembership)]
+#[case::completion_pod_replaced(DuringAttachmentRead::ReplacePod)]
+#[case::completion_credential_revoked(DuringAttachmentRead::RevokeCredential)]
+#[tokio::test]
+async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
+	#[case] change: DuringAttachmentRead,
+	#[future] pod: Pod,
+) {
+	use aidash_domain::{RunControl, RunPhase};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use tokio::time::{sleep, timeout};
+
+	let mut p = pod.await;
+	let during_read = matches!(
+		change,
+		DuringAttachmentRead::ReplacePod | DuringAttachmentRead::RevokeCredential
+	);
+	let (owner, members, run) =
+		shared_space_run(&mut p, (!during_read).then_some("Deliver report.txt.")).await;
 	let (read_started, read) = tokio::sync::oneshot::channel();
 	{
 		let mut runner = p.runner.lock();
 		runner.files.insert("report.txt".into(), b"report".to_vec());
 		runner.next_manifest_error = Some(refusal(409, "stale_generation"));
-		if change == DuringAttachmentRead::ReplacePod {
+		if during_read {
 			runner.read_started = Some(read_started);
 		} else {
 			runner.ensure_error = Some(refusal(409, "space_base_staging"));
@@ -116,16 +195,30 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 		p.runner.lock().ensure_error = None;
 	};
 	let current = timeout(Duration::from_secs(120), async {
-		if change != DuringAttachmentRead::ReplacePod {
+		if !during_read {
 			return tokio::join!(advance, release).0;
 		}
 		// The Runner has checked the lease and received a read on generation 1.
-		// Suspend the worker here so it cannot publish until the replacement commits.
+		// Suspend publication until the revocation or replacement commits.
 		tokio::pin!(advance);
 		tokio::select! {
 			biased;
 			started = read => started.expect("Runner did not read the attachment"),
 			_ = &mut advance => panic!("Run ended without reading the attachment"),
+		}
+		if change == DuringAttachmentRead::RevokeCredential {
+			// A new credential issued during recheck cannot authorize an earlier read.
+			let revoke = Query::delete()
+				.from_table(Alias::new("workload_egress_credentials"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("kind").eq("aidash-run-v1"))
+				.to_string(PostgresQueryBuilder);
+			let revoked = sqlx::query(&revoke)
+				.execute(p.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			assert!(revoked.rows_affected() > 0);
+			return advance.await;
 		}
 		let replace = Query::update()
 			.table(Alias::new("execution_task_pods"))
@@ -147,7 +240,7 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.to_string()
 			.contains("aidash_deliverable_record")
 	});
-	if change == DuringAttachmentRead::ReplacePod {
+	if during_read {
 		assert!(!judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 		// An upload staged for a later completion is still absent from history.
@@ -177,14 +270,14 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 				"{message}"
 			);
 		}
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 	} else if change == DuringAttachmentRead::RevokeMembership {
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
 		assert!(!judged, "revoked evidence reached the Goal judge");
 		assert_eq!(p.runner.calls("/v2/files/read"), 0);
 	} else {
-		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.error);
+		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
 		assert!(judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 	}

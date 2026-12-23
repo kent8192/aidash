@@ -273,14 +273,31 @@ pub struct EgressCredential {
 	pub tenant: String,
 	#[field(field_type = "text")]
 	pub kind: String,
-	#[field(null = true)]
-	pub space_id: Option<Uuid>,
-	#[field(null = true)]
-	pub run_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "workload_egress_credentials_space_id_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		null = true
+	)]
+	pub space: ForeignKeyField<crate::apps::workspaces::models::ScratchSpace>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "workload_egress_credentials_run_id_fkey",
+		db_index = false,
+		on_delete = Cascade,
+		null = true
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub owner_id: Uuid,
 	#[field(field_type = "text", null = true)]
 	pub subject: Option<String>,
+	/// `personal` or `tenant`: whose API key an External Agent job was sent with.
+	#[field(field_type = "text", null = true)]
+	pub key_owner: Option<String>,
 	#[field(null = true)]
 	pub expires: Option<i64>,
 }

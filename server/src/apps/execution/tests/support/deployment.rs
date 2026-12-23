@@ -62,6 +62,12 @@ pub fn deployment_command_excluding(
 			}
 		}
 	}
+	staged_deployment_command(database_url, directory)
+}
+
+/// Run against the settings and migration graph already staged in this directory.
+pub fn staged_deployment_command(database_url: &str, directory: &Path) -> Command {
+	let settings = directory.join("settings");
 	let mut command = Command::new(env!("CARGO_BIN_EXE_manage"));
 	command
 		.env_clear()

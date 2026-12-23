@@ -2,6 +2,7 @@
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::ExprTrait as _;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
@@ -118,30 +119,19 @@ async fn verify_audio_batches(
 	member: &str,
 	case: AudioBatchCase<'_>,
 ) {
-	let handoff = common::start_conducted_handoff(
+	let audio_run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: case.agent_version.into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Audio batching",
 		"Inspect both clips",
-		"Inspect both clips",
+		case.agent_version,
+		None,
 	)
 	.await;
-	let audio_run = handoff.agent_run;
 	let audio_thread = audio_run.thread_id.to_string();
-	// Both messages must fit the admitted Binding's ledger budget. The audio
-	// still forces separate provider requests; tool declarations determine the
-	// remaining window, so a fixed text length is not a stable fixture boundary.
+	// Both clips are admitted. The provider rejects requests containing
+	// both clips, forcing whole-message intake and then replay eviction.
 	let message_limit = f.run_message_limit(&audio_run).await.unwrap();
 	let message_text = |index| {
 		if case.with_text {
@@ -153,14 +143,7 @@ async fn verify_audio_batches(
 	let leading_text = case
 		.leading_text
 		.map(|text| text.chars().take(message_limit / 2).collect::<String>());
-	// Reserve space for media framing and intake context while keeping this
-	// clip near the actual window. The leading instruction then needs its own
-	// request, even when Binding declarations reduce the available headroom.
-	let audio_limit = message_limit
-		.saturating_mul(4)
-		.saturating_sub(3_072)
-		.saturating_mul(16);
-	let first_audio = wav_bytes(case.first_audio.len().min(audio_limit));
+	let first_audio = wav_bytes(case.first_audio.len());
 	if let Some(content) = &leading_text {
 		let (status, sent) = common::post(
 			app,
@@ -198,6 +181,8 @@ async fn verify_audio_batches(
 	}
 	let mut audio_batches = Vec::new();
 	let mut saw_prefix_batch = false;
+	let mut saw_rejection = false;
+	let mut prefix_tools = None;
 	for _ in 0..12 {
 		assert!(
 			worker.worker_once().await.unwrap(),
@@ -207,7 +192,7 @@ async fn verify_audio_batches(
 				.run(&TEST_FIXTURE, audio_run.id)
 				.await
 				.unwrap()
-				.error
+				.causes
 		);
 		while let Ok(body) = received.try_recv() {
 			let parts = chat_media_parts(&body);
@@ -215,15 +200,37 @@ async fn verify_audio_batches(
 				.iter()
 				.filter_map(|part| part["input_audio"]["data"].as_str().map(str::to_owned))
 				.collect();
+			if audio.len() == 2 {
+				assert_eq!(
+					audio[0],
+					base64::engine::general_purpose::STANDARD.encode(&first_audio)
+				);
+				assert_eq!(
+					audio[1],
+					base64::engine::general_purpose::STANDARD.encode(&second_audio)
+				);
+				saw_rejection = true;
+				continue;
+			}
 			if audio.is_empty() {
 				if let Some(prefix) = &leading_text
 					&& body["messages"].to_string().contains(prefix.as_str())
 				{
-					assert!(body.get("tools").is_none());
+					if audio_run.context.cache_features().rendering {
+						// Preserve declarations but prohibit calls during media intake.
+						assert_eq!(body["tool_choice"], "none");
+						assert!(!body["tools"].as_array().unwrap().is_empty());
+						prefix_tools = Some(body["tools"].clone());
+					} else {
+						assert!(body.get("tools").is_none());
+					}
 					saw_prefix_batch = true;
 				}
 			} else {
 				assert_eq!(audio.len(), 1, "audio messages must fit individually");
+				if let Some(tools) = &prefix_tools {
+					assert_eq!(&body["tools"], tools);
+				}
 				if case.with_text {
 					let context = common::captured_context(&body);
 					let messages = context["snapshot"]["run_messages"].as_array().unwrap();
@@ -241,6 +248,10 @@ async fn verify_audio_batches(
 			break;
 		}
 	}
+	assert!(
+		saw_rejection,
+		"the provider must see the complete batch first"
+	);
 	assert_eq!(
 		audio_batches,
 		vec![
@@ -254,7 +265,18 @@ async fn verify_audio_batches(
 			"the leading text must be deferred separately"
 		);
 	}
-	assert!(worker.worker_once().await.unwrap());
+	for _ in 0..4 {
+		if f.store
+			.run(&TEST_FIXTURE, audio_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
 	assert_eq!(
 		f.store
 			.run(&TEST_FIXTURE, audio_run.id)
@@ -266,104 +288,47 @@ async fn verify_audio_batches(
 	);
 }
 
-async fn verify_attachment_labels_count_toward_admission(
+async fn input_ids(f: &Federation, run: Uuid) -> Vec<(i64, Option<Uuid>, String)> {
+	f.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| (input.seq, input.message_id, input.idempotency_key))
+		.collect()
+}
+
+async fn verify_attachment_labels_do_not_gate_inference(
 	app: &common::TestApplication,
 	f: &Federation,
 	member: &str,
 ) {
-	let handoff = common::start_conducted_handoff(
+	let run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.1".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Media label budget",
 		"Inspect audio",
-		"Inspect audio",
+		"1.0.1",
+		None,
 	)
 	.await;
-	let run = handoff.agent_run;
 	let thread = run.thread_id.to_string();
-	let seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(1, |input| input.seq + 1);
+	let initial = input_ids(f, run.id).await;
 	let short_name = "s.wav";
 	let long_name = format!("{}.wav", "x".repeat(251));
-	let short_label = format!("Run message {seq} attachment: {short_name}");
-	let entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"model",
-			"1.0.1",
-		)
-		.await
-		.unwrap();
-	let model = serde_json::from_value(entry.config).unwrap();
-	use aidash_domain::provider::{ContentPart, ModelContext, ModelRequest};
-	let request = aidash_application::execution::media::admission_request(
-		&model,
-		json!({"run_message":""}),
-		vec![
-			ContentPart::Text(short_label),
-			ContentPart::Audio {
-				format: "wav".into(),
-				bytes: vec![],
-			},
-		],
-	);
-	let run_request = ModelRequest {
-		context: ModelContext::Native(aidash_domain::projection::native::native_context(
-			&Default::default(),
-			&Value::Null,
-		)),
-		..request.clone()
-	};
-	let framing = request
-		.estimated_total_tokens()
-		.max(run_request.estimated_total_tokens());
-	// Leave a little room for the short label while the 255-byte filename
-	// pushes the same audio beyond the Run batch or the media check budget.
-	let audio_tokens = (f.run_message_limit(&run).await.unwrap() * 4)
-		.checked_sub(framing + 16)
-		.unwrap();
-	let audio = wav_bytes(audio_tokens * 16);
+	let audio = wav_bytes(1_000_000);
 	let long = upload(app, member, &thread, &long_name, "audio/wav", &audio).await;
 	let short = upload(app, member, &thread, short_name, "audio/wav", &audio).await;
 	let path = format!("/api/executions/{}/message", run.id);
-	let (status, rejected) = common::post(
+	let (status, accepted) = common::post(
 		app,
 		member,
 		&path,
 		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[long["id"]]}),
 	)
 	.await;
-	assert_eq!(status, 400, "{rejected}");
-	assert!(
-		rejected["error"]
-			.as_str()
-			.unwrap()
-			.contains("context window")
-	);
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(status, 200, "{accepted}");
 	let (status, sent) = common::post(
 		app,
 		member,
@@ -372,14 +337,12 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	assert_eq!(status, 200, "{sent}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	let accepted = input_ids(f, run.id).await;
+	assert!(accepted.starts_with(&initial));
+	assert_eq!(accepted.len(), initial.len() + 2);
+	let (seq, message, _) = accepted.last().unwrap();
+	assert!(*seq > initial.last().map_or(0, |input| input.0));
+	assert!(message.is_some());
 }
 
 async fn verify_expired_route_retry(
@@ -424,61 +387,41 @@ async fn verify_expired_route_retry(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.2"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let handoff = common::start_conducted_handoff(
+	let run = media_run(
 		f,
+		app,
 		member,
-		&aidash_server::registry::EntityRef {
-			id: "research".into(),
-			version: "1.0.2".into(),
-		},
-		Some(aidash_server::domain::TaskModel {
-			model: aidash_server::registry::EntityRef {
-				id: "model".into(),
-				version: "1.0.0".into(),
-			},
-			reasoning_effort: None,
-		}),
 		"Retry after route expiry",
 		"Inspect media",
-		"Inspect media",
+		"1.0.2",
+		None,
 	)
 	.await;
-	let run = handoff.agent_run;
 	let thread = run.thread_id.to_string();
 	let image = upload(app, member, &thread, "retry.png", "image/png", PNG).await;
 	let key = Uuid::new_v4();
 	let input = json!({"content":"retry", "idempotency_key":key, "attachment_ids":[image["id"]]});
 	let path = format!("/api/executions/{}/message", run.id);
+	let initial = input_ids(f, run.id).await;
 	let (status, body) = common::post(app, member, &path, input.clone()).await;
 	assert_eq!(status, 200, "{body}");
+	let accepted = input_ids(f, run.id).await;
+	assert_eq!(accepted.len(), initial.len() + 1);
+	assert!(accepted.starts_with(&initial));
 	let expired = (route_expires_at - chrono::Utc::now() + chrono::Duration::seconds(1))
 		.to_std()
 		.unwrap_or_default();
 	tokio::time::sleep(expired).await;
 	let (status, body) = common::post(app, member, &path, input).await;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 	assert!(worker.worker_once().await.unwrap());
 	assert!(worker.worker_once().await.unwrap());
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "THINKING");
 	assert_eq!(paused.context.media_inferred_seq, 0);
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 }
 
 async fn verify_separate_format_routes(
@@ -657,8 +600,9 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		.await
 		.unwrap();
 	model.version = "1.0.1".into();
-	// Final media batches include the Native history and the full tool set.
-	model.config["context_window"] = json!(88_000);
+	// The ten-image request needs about 90k with the full tool set, Native
+	// history and Reply Room. Keep the paired audio clips over the window.
+	model.config["context_window"] = json!(96_000);
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["media_routes"] = json!([{
 		"tag":"fixture/verified", "formats":["image/png", "wav"],
@@ -995,10 +939,16 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		media_batches.len(),
 		final_member_run.phase().as_str(),
 		final_member_run.control,
-		final_member_run.error,
+		final_member_run.causes,
 		final_member_run.state,
 		final_member_run.lease_owner,
-		final_member_run.lease_until,
+		sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+			"SELECT until FROM run_leases WHERE run_id = $1"
+		)
+		.bind(final_member_run.id)
+		.fetch_optional(f.store.pool.fixture_driver())
+		.await
+		.unwrap(),
 		f.store
 			.task(&TEST_FIXTURE, final_member_run.task_id)
 			.await
@@ -1081,7 +1031,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	))
 	.await;
 	Box::pin(verify_expired_route_retry(&app, &f, &worker, &member)).await;
-	Box::pin(verify_attachment_labels_count_toward_admission(
+	Box::pin(verify_attachment_labels_do_not_gate_inference(
 		&app, &f, &member,
 	))
 	.await;
@@ -1112,8 +1062,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	assert!(cached.3 > 44);
 	// Attachment objects are content-addressed blobs in the local store.
 	let blob = async |object: Uuid| {
-		let (tenant, digest): (String, String) =
-			sqlx::query_as("SELECT tenant, digest FROM core_objects WHERE id = $1")
+		let (tenant, digest, generation): (String, String, i64) =
+			sqlx::query_as("SELECT o.tenant, o.digest, b.storage_generation FROM core_objects o JOIN core_blobs b USING (tenant, digest) WHERE o.id = $1")
 				.bind(object)
 				.fetch_one(f.store.pool.fixture_driver())
 				.await
@@ -1126,10 +1076,11 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.join(aidash_server::capabilities::objects::digest(
 				tenant.as_bytes(),
 			))
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
 			.join(&digest)
+			.join(format!("g{generation}"))
 	};
 	assert_eq!(tokio::fs::read(blob(cached.0).await).await.unwrap(), source);
 	let wav = tokio::fs::read(blob(cached.1).await).await.unwrap();
@@ -1227,7 +1178,15 @@ fn media_router(
 					.filter(|part| part["type"] == "image_url")
 					.count();
 				let no_tools = body.get("tools").is_none();
+				let audio_count = chat_media_parts(&body)
+					.iter()
+					.filter(|part| part["type"] == "input_audio")
+					.count();
 				sent.send(body).unwrap();
+				if audio_count > 1 {
+					return reinhardt::Response::new(http::StatusCode::PAYLOAD_TOO_LARGE)
+						.with_json(&json!({})).unwrap();
+				}
 				if image_count == 5 && empty_media_observation.swap(false, Ordering::SeqCst) {
 					assert!(no_tools, "media intake must not advertise task tools");
 					return reinhardt::Response::ok().with_json(&json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"id":"ignored-media-call","function":{"name":"thread_read","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})).unwrap();
@@ -1404,7 +1363,12 @@ async fn drive_model_input_reaches_inference(
 
 /// File operations issued by the real attachment-copy and message paths share
 /// this Pod filesystem. The server still owns staging, visibility and replay.
-async fn file_pod(f: &mut Federation) -> TestServerGuard {
+async fn file_pod(
+	f: &mut Federation,
+) -> (
+	TestServerGuard,
+	aidash_integrations::runner::fixture::Fixture,
+) {
 	use base64::engine::general_purpose::STANDARD;
 	use sha2::{Digest, Sha256};
 	let files =
@@ -1457,7 +1421,8 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 						.map(|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": pod["claim_uid"], "bytes": null}))
 						.collect();
 					json!({"boot": Uuid::from_u128(1), "next": 0,
-						"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+						"observed_at": chrono::Utc::now().timestamp(),
+						"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 						"snapshot": {"pods": pods, "volumes": volumes,
 							"nodes": [{"name": "node", "uid": "n", "boot_id": "b"}]},
 						"observations": []})
@@ -1537,8 +1502,9 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		)
 		.unwrap(),
 	);
-	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
-	peer
+	let (runtime, fixture) = common::runner_stub(profile).await;
+	f.store.capabilities = runtime;
+	(peer, fixture)
 }
 
 async fn named_space(app: &common::TestApplication, token: &str) -> Value {
@@ -1627,6 +1593,13 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// Child Tasks take snapshots of the parent's live Layer. Run the
+	// normal lease reconciliation throughout the multi-Agent exchange.
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let operations = tokio::spawn(aidash_server::capabilities::operations::run(
+		f.store.clone(),
+		stopping,
+	));
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1903,6 +1876,8 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		listed["attachments"][0]["no_assigned_agent_can_read"], false,
 		"{listing}"
 	);
+	stop.send(true).unwrap();
+	operations.await.unwrap().unwrap();
 	drop(server);
 	cleanup(f, &url, &schema).await;
 }
@@ -1921,14 +1896,28 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 		.unwrap()
 		.last()
 		.map_or(0, |input| input.seq);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(common::tool_pending(
-			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
-		))
-		.bind(run)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let pending = common::tool_pending(
+		json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
+	);
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "TOOL_CALL")
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1952,7 +1941,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	panic!(
 		"missing result of {call}: phase {:?}, error {:?}",
 		saved.phase(),
-		saved.error
+		saved.causes
 	)
 }
 
@@ -2573,19 +2562,31 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 		&format!("/api/threads/{thread}/semantic/index"),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
-	let revision = index["revision"].as_i64().unwrap_or(0);
-	aidash_server::semantic::service::configure(
-		&f.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(
-			json!({"expected_revision":revision,"acknowledge_memory_embeddings":false,"spec":spec}),
+	assert_eq!(status, 404, "{index}");
+	assert_eq!(index["error"], "semantic index");
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&f.store,
+			&actor,
+			thread.parse().unwrap(),
+			serde_json::from_value(
+				json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
+			)
+			.unwrap(),
 		)
-		.unwrap(),
-	)
+		.await
+	}))
 	.await
 	.unwrap();
+	let (status, index) = common::get(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/semantic/index"),
+	)
+	.await;
+	assert_eq!(status, 200, "{index}");
+	assert_eq!(index["revision"], 1);
 	let (status, photo) = upload_described(
 		&app,
 		&token,

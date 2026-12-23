@@ -38,55 +38,49 @@ pub(crate) async fn lock_generation(
 	tenant: &str,
 	fence: ExecutionFence,
 ) -> Result<()> {
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
-		.filter(TaskPod::field_id().eq(fence.pod_id))
-		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
-		.filter(
-			TaskPod::field_generation().eq(i64::try_from(fence.pod_generation.get())
-				.map_err(|_| Error::Conflict("stale Pod generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
-		.filter(TaskLayer::field_task_id().eq(fence.task_id))
-		.filter(
-			TaskLayer::field_task_generation().eq(i64::try_from(fence.task_generation.get())
-				.map_err(|_| Error::Conflict("stale Task generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?;
-	if layer.is_empty() {
-		return Err(Error::Conflict("stale Task generation".into()));
-	}
+	use reinhardt::query::{Expr, ExprTrait as _, Query};
+	// A caller can already hold a Drive job or a Layer publication. Never
+	// wait for a retiring incarnation to finish before checking the receipt.
+	let pod_generation = i64::try_from(fence.pod_generation.get())
+		.map_err(|_| Error::Conflict("stale Pod generation".into()))?;
+	let task_generation = i64::try_from(fence.task_generation.get())
+		.map_err(|_| Error::Conflict("stale Task generation".into()))?;
+	let layer = crate::database::lock_order::scalar_optional::<Option<Uuid>>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(fence.pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column("layer_id")
+			.from("execution_task_pods")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(fence.pod_id)))
+			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
+			.and_where(Expr::col("generation").eq(pod_generation))
+			.to_owned(),
+	)
+	.await?
+	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
+	.ok_or(Error::Forbidden)?;
+	crate::database::lock_order::scalar_optional::<Uuid>(
+		tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(layer)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("id").eq(Expr::value(layer)))
+			.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
+			.and_where(Expr::col("task_generation").eq(task_generation))
+			.to_owned(),
+	)
+	.await?
+	.ok_or_else(|| Error::Conflict("stale Task generation".into()))?;
 	Ok(())
-}
-
-pub(super) async fn base(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	if let Some(version) = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	{
-		return Ok(version);
-	}
-	bases::install(store, tx, tenant, space, &SpaceBaseManifest::default()).await
 }
 
 pub(super) fn to_binding(
@@ -202,49 +196,6 @@ fn next_backoff(previous_ms: i64) -> i64 {
 	doubled.clamp(PLACEMENT_BACKOFF_START_MS, PLACEMENT_BACKOFF_MAX_MS)
 }
 
-pub(super) async fn lock_space(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	space: Uuid,
-) -> Result<()> {
-	use reinhardt::query::{
-		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-	};
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
-}
-
-async fn lock_thread_space(
-	tx: &mut crate::database::native::Transaction,
-	thread: Uuid,
-) -> Result<(String, Uuid)> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let location = crate::database::native::query(
-		&Query::select()
-			.columns(["tenant", "scratch_space_id"])
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **tx)
-	.await?;
-	let tenant: String = location.try_get("tenant")?;
-	let space: Uuid = location.try_get("scratch_space_id")?;
-	lock_space(&mut **tx, &tenant, space).await?;
-	Ok((tenant, space))
-}
-
 /// Record that `task`'s Task Layer starts from a snapshot of `source`'s Layer
 /// although `source` is not its parent: a Work Queue item and the Participant
 /// that enqueued it (#1386). Read once, when the Layer is placed.
@@ -309,6 +260,27 @@ pub(crate) async fn hand_over(
 	from: Uuid,
 	to: Uuid,
 ) -> Result<bool> {
+	// A restarted participant must not seize a Layer which another
+	// hand-over or a release changed since discovery. Include the podless case.
+	use reinhardt::query::{Expr, ExprTrait as _, Order, Query};
+	let ids = crate::database::lock_order::SortedIds::new(vec![from, to]);
+	crate::database::lock_order::scalar_all::<Uuid>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		ids.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.order_by("id", Order::Asc)
+			.to_owned(),
+	)
+	.await?;
 	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(from))
 		.all_with_executor(&mut **tx)
@@ -319,9 +291,21 @@ pub(crate) async fn hand_over(
 	else {
 		return Ok(false);
 	};
-	let Some(mut rows) = lifecycle::load(tx, found.id).await? else {
-		return Ok(false);
-	};
+	let space = found.scratch_space_id;
+	locks::space(tx, &found.tenant, space).await?;
+	locks::before_delete(tx, space, from).await?;
+	locks::versions(tx, space).await?;
+	let mut rows = lifecycle::load(tx, found.id)
+		.await?
+		.ok_or(Error::TransactionPending)?;
+	if rows.layer.task_id != from
+		|| rows.layer.task_generation != found.task_generation
+		|| rows.layer.scratch_space_id != space
+		|| rows.layer.tenant != found.tenant
+	{
+		return Err(Error::TransactionPending);
+	}
+
 	inspection::require_complete(&rows.layer)?;
 	if rows.layer.state == LayerState::Released.as_str() {
 		// A released Layer has no volume to give: the new Task starts from the
@@ -356,14 +340,23 @@ pub(crate) async fn hand_over(
 	layer.result_version_id = None;
 	layer.result_parked = None;
 	layer.completion_sequence = None;
+	layer.fold_pending = false;
 	layer.cleanup_receipt = None;
-	let space = layer.scratch_space_id;
 	lifecycle::apply_rows(tx, rows, &Event::HandedOver { task_id: to }, Utc::now()).await?;
 	bases::collect_versions(&mut **tx, space).await?;
 	Ok(true)
 }
 
+/// Give `space` its first base, which [`place`] refuses to do without.
+#[cfg(test)]
+pub(crate) async fn ensure_base(store: &Store, tenant: &str, space: Uuid) {
+	bases::ensure(store, tenant, space).await.unwrap();
+}
+
 /// A wipe can retry any deferred placement without reclaiming other Pods.
+/// The caller owns `tx`, so a placement that must first prepare an inherited
+/// Checkpoint Tree outside any transaction is refused; [`try_place`] lets
+/// its owner prepare and place again.
 pub(crate) async fn place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -372,17 +365,99 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
-	Ok(try_place(store, tx, tenant, space, task, settings)
-		.await?
-		.ok())
+	match try_place(store, tx, tenant, space, task, settings, None).await? {
+		Ok(placement) => Ok(Some(placement)),
+		Err(PlacementWait::Prepare(_)) => Err(Error::Conflict(format!(
+			"Task {task} starts from files that must be prepared outside this transaction"
+		))),
+		Err(_) => Ok(None),
+	}
 }
 
 /// An expected placement delay. Only resource shortages can benefit from
 /// releasing another Task's Pod.
+#[derive(Debug)]
 pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
-	Checkpoint,
+	/// The Task waits for a checkpoint: the copy it asked another Layer for,
+	/// when it knows which one (ADR 0255 §3c), or its own Layer's save.
+	Checkpoint(Option<Uuid>),
+	/// The files the Task starts from need blob work first. The transaction's
+	/// owner rolls back, runs [`inherit::prepare`] outside any transaction and
+	/// places again with the result.
+	Prepare(Box<inherit::Preparation>),
+}
+
+impl PlacementWait {
+	/// The checkpoint this wait is on, if it names one.
+	pub(crate) fn checkpoint(&self) -> Option<Option<Uuid>> {
+		match self {
+			Self::Checkpoint(pinned) => Some(*pinned),
+			Self::Prepare(preparation) => Some(preparation.checkpoint()),
+			Self::Budget | Self::Cluster(_) => None,
+		}
+	}
+}
+
+/// Wake the loops a checkpoint wait depends on, after the transaction that
+/// recorded it committed: the Layer outbox captures the copy and the
+/// Materializer builds its tree.
+pub(crate) fn wake_checkpoint_work() {
+	outbox::wake();
+	materialize::wake();
+}
+
+#[derive(Clone, Copy)]
+enum PlacementMode {
+	Maintenance,
+	Tool { capacity: Option<cluster::Reading> },
+}
+
+/// Called only in a dedicated placement transaction. Keep visibility checks,
+/// admission, commit and subsequent credential issuance outside this boundary.
+pub(super) async fn place_for_tool(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &mut ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+	// A foreign key, unique index or nested write can still acquire a lock
+	// implicitly. Bound those waits for this transaction only (ADR 0113).
+	crate::database::authority_change::limit_locks(&mut **tx, std::time::Duration::from_millis(1))
+		.await?;
+	let result = crate::database::sweep::bounded(allocate(
+		store,
+		tx,
+		tenant,
+		space,
+		task,
+		settings,
+		// Read the detached poll once so adaptive sizing and the shortage
+		// decision use the same sample.
+		PlacementMode::Tool {
+			capacity: cluster::cached(store),
+		},
+		prepared,
+	))
+	.await;
+	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
+	match result {
+		Err(Error::SweepBusy(resource)) => Err(Error::Framework({
+			crate::database::contention::refused_by_aidash("task_pod_placement");
+			DatabaseError::new(
+				DatabaseErrorKind::Transaction,
+				format!("Task Pod placement blocked on {resource}"),
+			)
+			.with_code("55P03")
+			.into()
+		})),
+		result => result,
+	}
 }
 
 /// Preserve the decision made under the Space lock even if a checkpoint
@@ -396,15 +471,97 @@ pub(crate) async fn try_place(
 	space: Uuid,
 	task: Uuid,
 	settings: &ExecutionPodSettings,
+	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	lock_space(&mut **tx, tenant, space).await?;
+	allocate(
+		store,
+		tx,
+		tenant,
+		space,
+		task,
+		&mut settings.clone(),
+		PlacementMode::Maintenance,
+		prepared,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn allocate(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &mut ExecutionPodSettings,
+	mode: PlacementMode,
+	prepared: Option<&inherit::Prepared>,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	if let Some(prepared) = prepared {
+		prepared.lock(tx).await?;
+	}
+	let mut locked = Locked::borrow(tx, tenant, space)
+		.await?
+		.with_prepared(prepared.cloned())
+		.with_deployment(store.deployment.clone())
+		.with_storage(
+			match mode {
+				PlacementMode::Tool { capacity } => capacity.map(|reading| reading.profile),
+				PlacementMode::Maintenance => cluster::profile(store),
+			},
+			store
+				.in_process
+				.get()
+				.map(|r| r.config.scratch_policy.task_pods.clone()),
+		);
+	place_locked(&mut locked, tenant, space, task, settings, mode).await
+}
+
+async fn place_locked(
+	locked: &mut Locked<'_>,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &mut ExecutionPodSettings,
+	mode: PlacementMode,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?;
+	let behavior = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	let mut pods: Vec<TaskPod> = {
+		use reinhardt::query::{Expr, ExprTrait as _};
+		crate::database::lock_order::queries::query_all_models(
+			&mut **tx,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
+	};
+	// An expired sibling is still charged until its retirement is observed.
+	// Fence it through the same reducer and roll back the entire attempt on
+	// a busy Layer, including any earlier ticks in this ledger.
+	for pod in &mut pods {
+		if pod.task_id != Some(task)
+			&& live(pod)
+			&& pod.lease_expires_at.is_some_and(|d| d <= now)
+			&& let Some(id) = pod.layer_id
+		{
+			let applied = lifecycle::apply(tx, id, &Event::Tick, now)
+				.await?
+				.ok_or(Error::TransactionPending)?;
+			*pod = applied.rows.pod.ok_or(Error::TransactionPending)?;
+		}
+	}
 	// A discarded Layer of a Task that goes on is left behind; the Task
 	// starts a new one from the Space Base, as before #1731.
 	let current = TaskLayer::objects()
@@ -432,7 +589,7 @@ pub(crate) async fn try_place(
 			}
 			// The volume is being saved, verified or deleted; the Task gets a
 			// Pod once the Layer is Active or Stowed again.
-			_ => return Ok(Err(PlacementWait::Checkpoint)),
+			_ => return Ok(Err(PlacementWait::Checkpoint(None))),
 		}
 	}
 	// A Pod whose lease ran out is Lost before it is reused.
@@ -451,16 +608,24 @@ pub(crate) async fn try_place(
 	}
 	let existing = rows.as_ref().and_then(|r| r.pod.as_ref());
 	let has_volume = rows.as_ref().is_some_and(|r| r.layer.has_volume);
+	let blocked = waits::blocks_placement(
+		tx,
+		task,
+		rows.as_ref().and_then(|r| r.pod.as_ref()).is_some_and(live),
+		mode,
+	)
+	.await?;
+
 	if let Some(found) = &rows
 		&& let Some(pod) = &found.pod
 		&& live(pod)
 	{
 		if pod.state == PodState::Draining.as_str() {
-			return Ok(Err(PlacementWait::Checkpoint));
+			return Ok(Err(PlacementWait::Checkpoint(None)));
 		}
 		// A Pod the node cannot schedule or grow holds new commands under the
 		// capacity deadline (#1503 decision 9).
-		if waits::blocks_placement(tx, task, true).await? {
+		if blocked {
 			return Ok(Err(PlacementWait::Budget));
 		}
 		// Already placed: the Pod is starting or running.
@@ -472,23 +637,32 @@ pub(crate) async fn try_place(
 	let mut sizing = None;
 	let mut warm = size;
 	if !has_volume {
-		if storage::under_pressure(&mut **tx, space).await? {
-			return Ok(Err(PlacementWait::Budget));
-		}
-		let target = storage::size(
-			store,
-			tx,
+		let target = match storage::size(
+			locked,
 			tenant,
 			space,
 			task,
 			size.storage_bytes,
 			rows.as_ref().map(|r| &r.layer),
 		)
-		.await?;
+		.await?
+		{
+			storage::Sizing::Volume(target) => target,
+			storage::Sizing::Checkpoint(checkpoint) => {
+				return Ok(Err(PlacementWait::Checkpoint(Some(checkpoint))));
+			}
+		};
 		size.storage_bytes = target.bytes;
+		if let PlacementMode::Tool { .. } = mode {
+			settings.task_capacity = Some(size);
+		}
+		if storage::under_pressure(&mut **locked.tx(), space).await? {
+			return Ok(Err(PlacementWait::Budget));
+		}
 		warm.storage_bytes = target.warm;
 		sizing = Some(target);
 	}
+	let tx = locked.tx();
 	let pooled_candidate = pods.iter().find(|p| {
 		p.state == PodState::Pooled.as_str()
 			&& p.task_id.is_none()
@@ -503,11 +677,21 @@ pub(crate) async fn try_place(
 	} else {
 		None
 	};
+	// A warm claim reuses a volume already included in the Runner budget.
+	if !has_volume
+		&& pooled.is_none()
+		&& let PlacementMode::Tool {
+			capacity: Some(reading),
+		} = mode
+		&& let Some(reason) = cluster::refusal(reading.free, size.storage_bytes)
+	{
+		return Ok(Err(PlacementWait::Cluster(reason)));
+	}
 	let budget = settings.capacity();
 	// An evicted Pod is not recreated until its capacity wait clears (#1503
 	// decision 10), and a Task whose Pods keep ending soon waits out a backoff
 	// before the next placement (#1503 decision 12).
-	if waits::blocks_placement(tx, task, false).await? {
+	if blocked {
 		return Ok(Err(PlacementWait::Budget));
 	}
 	if existing.is_some_and(|pod| pod.next_placement_at.is_some_and(|at| at > now)) {
@@ -585,15 +769,50 @@ pub(crate) async fn try_place(
 			found
 		}
 		None => {
-			let version = base(store, tx, tenant, space).await?;
-			let (space_ancestor_id, version, inherited, retry_notice) =
-				fold::child_base(store, tx, tenant, space, task, version).await?;
+			let waiting = stint::pending_for(tx, space, task).await?;
+			let children = stint::child_inputs(tx, &waiting).await?;
+			let Some(version) = bases::current_version(&mut **tx, space).await? else {
+				return Ok(Err(PlacementWait::Prepare(inherit::Preparation::new(
+					tenant,
+					space,
+					inherit::Lower::Empty,
+				))));
+			};
+			let (space_ancestor, version, inherited, retry_notice) =
+				match fold::child_base(locked, tenant, space, task, version).await? {
+					Ok(base) => base,
+					Err(PlacementWait::Prepare(preparation)) => {
+						return Ok(Err(PlacementWait::Prepare(
+							preparation.with_children(children),
+						)));
+					}
+					Err(wait) => return Ok(Err(wait)),
+				};
+			// Completed children lie over the first lower; merging them reads
+			// blobs, so it was prepared for exactly this lower and these results.
+			let first = if children.is_empty() {
+				None
+			} else {
+				let prepared = locked.prepared();
+				let Some(first) = prepared.and_then(|p| p.first(&version, &children)) else {
+					let lower = prepared
+						.and_then(|p| p.source_of(&version))
+						.unwrap_or(inherit::Lower::Stored(version));
+					return Ok(Err(PlacementWait::Prepare(
+						inherit::Preparation::new(tenant, space, lower).with_children(children),
+					)));
+				};
+				let first = first.clone();
+				locked.promote_prepared().await?;
+				Some(first)
+			};
+			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
 				tenant,
 				space,
 				task,
-				space_ancestor_id,
+				space_ancestor,
 				&version,
 				inherited.as_ref(),
 				size.storage_bytes as i64,
@@ -601,7 +820,9 @@ pub(crate) async fn try_place(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(store, tx, &mut l, &version).await?;
+			if let Some(first) = &first {
+				stint::apply_first(tx, &mut l, first, waiting).await?;
+			}
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -620,6 +841,7 @@ pub(crate) async fn try_place(
 			}
 		}
 	};
+	let tx = locked.tx();
 	let pod_id = match (&rows.pod, pooled) {
 		(Some(pod), _) => pod.id,
 		(None, Some(spare)) => {
@@ -678,7 +900,11 @@ pub(crate) async fn try_place(
 /// runs only on a Pod the server saw Running). A Pod still starting gets its
 /// `EnsurePod` and an observation poll here once: the background loops may
 /// be busy or, in a test, not running. Never waits.
-pub(crate) async fn pod_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart> {
+pub(crate) async fn pod_start(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<PodStart> {
 	let seen = seen_start(store, placement).await?;
 	if seen != PodStart::Starting {
 		return Ok(seen);
@@ -686,7 +912,7 @@ pub(crate) async fn pod_start(store: &Store, placement: &TaskPlacement) -> Resul
 	if let Err(error) = outbox::run_layer_now(store, placement.layer_id).await {
 		tracing::debug!(%error, layer_id = %placement.layer_id, "Task Pod request deferred");
 	}
-	if let Err(error) = observations::poll(store).await {
+	if let Err(error) = observations::poll_with(outside, store).await {
 		tracing::debug!(%error, "Task Pod observation poll failed");
 	}
 	seen_start(store, placement).await
@@ -717,10 +943,14 @@ async fn seen_start(store: &Store, placement: &TaskPlacement) -> Result<PodStart
 
 /// Wait until the server saw the placed Pod run, for a caller that is not a
 /// tool call and holds no transaction (a Thread wipe).
-pub(crate) async fn await_running(store: &Store, placement: &TaskPlacement) -> Result<()> {
+pub(crate) async fn await_running(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	placement: &TaskPlacement,
+) -> Result<()> {
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
 	loop {
-		match pod_start(store, placement).await? {
+		match pod_start(outside, store, placement).await? {
 			PodStart::Running => return Ok(()),
 			PodStart::Starting => {}
 			PodStart::Replaced => {
@@ -742,7 +972,7 @@ pub(crate) async fn await_running(store: &Store, placement: &TaskPlacement) -> R
 /// Stowed (`Wait`), which stops the Pod and frees its room. The caller holds
 /// the Space lock.
 pub(super) async fn retire_provisioning(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
 ) -> Result<()> {
@@ -750,7 +980,7 @@ pub(super) async fn retire_provisioning(
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.filter(TaskPod::field_state().eq(PodState::Provisioning.as_str().to_owned()))
-		.all_with_executor(&mut **tx)
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
@@ -800,6 +1030,11 @@ impl PodCapacityReport {
 	}
 }
 
+/// Fail process start when Task Layer archives cannot be spooled here.
+pub(crate) async fn check_spool() -> Result<()> {
+	snapshot::check_spool().await
+}
+
 /// The lease reconciliation pass: Runner observations, then the server clock
 /// for every slot with something due (#1731).
 pub(crate) async fn maintain(store: &Store) -> Result<()> {
@@ -838,8 +1073,14 @@ impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
 		extend_staging(self, space).await.map_err(Into::into)
 	}
 
-	async fn pod_start(&self, placement: &TaskPlacement) -> aidash_application::Result<PodStart> {
-		pod_start(self, placement).await.map_err(Into::into)
+	async fn pod_start(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		placement: &TaskPlacement,
+	) -> aidash_application::Result<PodStart> {
+		pod_start(outside, self, placement)
+			.await
+			.map_err(Into::into)
 	}
 }
 
@@ -992,12 +1233,13 @@ pub(crate) async fn existing(
 /// The placement of `task`'s Task Layer while the Layer still holds its
 /// volume, in any state: a read of the volume itself (a checkpoint stream)
 /// needs no live sandbox, so a Layer being saved or released can still be
-/// read. NotFound once the volume is gone.
+/// read. NotFound once the volume is gone. The second value is the volume the
+/// server observed, if it did.
 pub(crate) async fn volume_placement(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
-) -> Result<TaskPlacement> {
+) -> Result<(TaskPlacement, Option<String>)> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
@@ -1006,7 +1248,7 @@ pub(crate) async fn volume_placement(
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
-	let held = TaskLayer::objects()
+	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_lost().eq(false))
@@ -1015,24 +1257,40 @@ pub(crate) async fn volume_placement(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.is_some();
-	if !held {
-		return Err(Error::NotFound("Task Pod".into()));
-	}
-	pinned_placement(tx, &pod).await
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	Ok((pinned_placement(tx, &pod).await?, layer.claim_uid))
 }
 
 mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;
+pub(crate) mod inherit;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
+mod locks;
+pub(crate) mod materialize;
+pub(crate) use locks::lock_for_finalization;
+pub(crate) mod locked;
+/// Hold `space` until the transaction ends, so that nobody publishes a Base in it
+/// meanwhile. `false` when somebody else holds it; the transaction stays usable.
+pub(crate) async fn try_lock_space(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+) -> Result<bool> {
+	Locked::try_slot_in(tx, tenant, space).await
+}
+
+pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
+mod publication;
 mod snapshot;
 pub(crate) mod stint;
+mod unchanged;
+pub(crate) use unchanged::{Unchanged, unchanged};
 pub(crate) mod unsaved;
 pub(crate) mod view;
 pub(crate) mod wait_release;
@@ -1051,7 +1309,8 @@ pub(crate) async fn expand(
 	bytes: u64,
 	limit: u64,
 ) -> Result<()> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.all_with_executor(&mut **tx)
@@ -1139,354 +1398,70 @@ pub(crate) async fn bound_runner(
 	Ok(runner)
 }
 
-async fn place_for_wipe(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	prior: &TaskPlacement,
-	settings: &mut ExecutionPodSettings,
-	policy: &aidash_domain::scratch::execution_pod::PodCapacityPolicy,
-) -> Result<Option<TaskPlacement>> {
-	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-		&mut **tx, tenant, policy,
-	)
-	.await?;
-	settings.task_capacity = Some(effective.capacity);
-	settings.task_reservation = effective.reservation;
-	place(
-		store,
-		tx,
-		tenant,
-		prior.scratch_space_id,
-		prior.fence.task_id,
-		settings,
-	)
-	.await
-}
+mod wipe;
+pub(crate) use wipe::{ThreadWipe, wipe_thread};
+#[cfg(test)]
+use wipe::{WipeNeed, place_for_wipe, wipe_need};
 
-/// What a Thread wipe still needs on one Task Layer.
-#[derive(Debug, PartialEq, Eq)]
-enum WipeNeed {
-	Done,
-	/// The volume exists without this wipe's receipt.
-	Wipe,
-	/// The volume is absent, but a stored copy may still hold the Thread's
-	/// files.
-	StoredCopy,
-}
-
-/// Decide from the Runner's answer and the Layer's stored copies. The Runner
-/// does not count an absent volume as wiped; the server knows whether a copy
-/// of the Layer exists that a restore would bring back.
-fn wipe_need(
-	status: aidash_integrations::runner::ThreadWipeStatus,
-	slot: &aidash_domain::scratch::lifecycle::Slot,
-) -> WipeNeed {
-	use aidash_integrations::runner::VolumePresence;
-	if status.wiped {
-		return WipeNeed::Done;
-	}
-	match status.volume {
-		VolumePresence::Present => WipeNeed::Wipe,
-		VolumePresence::Absent if slot.layer.restore.is_some() || slot.newest_saved().is_some() => {
-			WipeNeed::StoredCopy
-		}
-		VolumePresence::Absent => WipeNeed::Done,
-	}
-}
-
-/// Resume each retained layer through ordinary placement. Receipts let a wipe
-/// progress across more stopped layers than the Space can run at once.
-pub(crate) async fn wipe_thread(
-	store: &Store,
-	tenant: &str,
-	space: Uuid,
-	thread: Uuid,
-	ticket: &str,
-	deleted: bool,
-	budget: &ExecutionPodSettings,
-) -> Result<()> {
-	use aidash_application::tenancy::TenancyScope;
-	if deleted {
-		use reinhardt::query::{
-			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-		};
-		let mut tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		let tasks = Query::select()
-			.column("id")
-			.from("tasks")
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.to_owned();
-		let owned = crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("id")
-				.from("execution_task_layers")
-				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.and_where(Expr::col("thread_deleted").eq(false))
-				.and_where(Expr::col("task_id").in_subquery(tasks))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut *tx)
-		.await?;
-		// The Layer machine discards each Layer, deletes its volume once no
-		// sandbox can write and then forgets it (ADR 0217).
-		for layer in owned {
-			lifecycle::apply(&mut tx, layer, &Event::ThreadDeleted, Utc::now()).await?;
-		}
-		tx.commit().await?;
-		outbox::wake();
-	}
-	bases::remove_thread(store, tenant, space, thread).await?;
-	let reader = crate::bootstrap::operation_runner(store)?;
-	let external =
-		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
-			Error::from(error)
-		};
-	// Every Layer that holds a volume or a copy is checked, whatever its
-	// state; one that cannot be cleared now keeps the wipe from completing.
-	let mut blocked = None;
-	for candidate in wipe_candidates(store, tenant, space).await? {
-		let status = match &candidate.placement {
-			Some(placement) => reader
-				.thread_wipe_confirmed(placement, thread, ticket)
-				.await
-				.map_err(external)?,
-			// Nothing to ask: a volume without a Pod row counts as present
-			// and unwiped, and a Layer without one answers like an absent claim.
-			None => aidash_integrations::runner::ThreadWipeStatus {
-				wiped: false,
-				volume: if candidate.volume {
-					aidash_integrations::runner::VolumePresence::Present
-				} else {
-					aidash_integrations::runner::VolumePresence::Absent
-				},
-			},
-		};
-		let mut tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		let Some(rows) = lifecycle::load(&mut tx, candidate.layer).await? else {
-			// The Layer is gone, and its copies with it.
-			tx.commit().await?;
-			continue;
-		};
-		let slot = lifecycle::slot_of(&rows)?;
-		let need = wipe_need(status, &slot);
-		let prior = match (need, &candidate.placement) {
-			(WipeNeed::Done, _) => {
-				tx.commit().await?;
-				continue;
-			}
-			(WipeNeed::StoredCopy, _) => {
-				tx.commit().await?;
-				// Fail closed: no path clears the Thread's files from a stored
-				// copy, and restoring the copy would bring them back.
-				blocked.get_or_insert(Error::Conflict(format!(
-					"Task Layer {} has no volume, but a stored copy of it may still hold the Thread's files; the wipe waits.",
-					candidate.layer
-				)));
-				continue;
-			}
-			(WipeNeed::Wipe, Some(placement)) if slot.layer.state == LayerState::Active => {
-				placement.clone()
-			}
-			(WipeNeed::Wipe, _) => {
-				tx.commit().await?;
-				// Only an Active Layer has a sandbox to clear its volume; this
-				// one is being saved, released or recovered (#1731).
-				blocked.get_or_insert(Error::Conflict(format!(
-					"Task Layer {} is {} with its volume; the wipe waits until it is active again or released.",
-					candidate.layer,
-					slot.layer.state.as_str()
-				)));
-				continue;
-			}
-		};
-		let policy = &store
-			.in_process
-			.get()
-			.ok_or_else(|| Error::Conflict("no execution policy".into()))?
-			.config
-			.scratch_policy
-			.task_pods;
-		let mut settings = budget.clone();
-		let Some(binding) =
-			place_for_wipe(store, &mut tx, tenant, &prior, &mut settings, policy).await?
-		else {
-			// Clearing a deleted Thread is not a tool call: it waits as long as
-			// it takes, and says why (#1384 decision 10).
-			let wait = waits::record(
-				&mut tx,
-				tenant,
-				space,
-				prior.fence.task_id,
-				&settings,
-				None,
-				waits::WaitKind::Budget,
-			)
-			.await?;
-			tx.commit().await?;
-			return Err(Error::TaskPodCapacityPending(
-				aidash_application::CapacityPending {
-					reason: wait.reason,
-					waited_seconds: (Utc::now() - wait.since).num_seconds().max(0) as u64,
-				},
-			));
-		};
-		settings.task_capacity = None;
-		settings.use_task_placement(&binding);
-		tx.commit().await?;
-		await_running(store, &binding).await?;
-		let writer = bound_runner(store, tenant, binding).await?;
-		aidash_application::capabilities::pod::try_ensure_staged(&writer, &settings)
-			.await
-			.map_err(external)?;
-		writer
-			.wipe_thread_layer(&settings, thread, ticket)
-			.await
-			.map_err(external)?;
-	}
-	blocked.map_or(Ok(()), Err)
-}
-
-/// A Task Layer a Thread wipe must check, and the placement to ask the
-/// Runner about when the Layer still has its volume.
-struct WipeCandidate {
-	layer: Uuid,
-	volume: bool,
-	placement: Option<TaskPlacement>,
-}
-
-/// Every Task Layer of the Space that holds a volume or a stored copy (a
-/// restore copy or a saved checkpoint), in any state.
-async fn wipe_candidates(store: &Store, tenant: &str, space: Uuid) -> Result<Vec<WipeCandidate>> {
-	use aidash_application::tenancy::TenancyScope;
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
-	let layers = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	let mut candidates = Vec::new();
-	for layer in layers {
-		let Some(rows) = lifecycle::load(&mut tx, layer.id).await? else {
-			continue;
-		};
-		let slot = lifecycle::slot_of(&rows)?;
-		let copy = slot.layer.restore.is_some() || slot.newest_saved().is_some();
-		if !rows.layer.has_volume && !copy {
-			continue;
-		}
-		let placement = match (&rows.pod, rows.layer.has_volume) {
-			(Some(pod), true) => Some(pinned_placement(&mut *tx, pod).await?),
-			_ => None,
-		};
-		candidates.push(WipeCandidate {
-			layer: layer.id,
-			volume: rows.layer.has_volume,
-			placement,
-		});
-	}
-	tx.commit().await?;
-	Ok(candidates)
-}
-
-/// Called under the Scratch Space wipe transaction. A lost external reply leaves
-/// ownership intact, so the next attempt repeats the same generation and PVC.
+/// Record a Scratch Space wipe under the Space lock: feed discard events to
+/// every Task Layer and retire every Warm Pod so the outbox deletes their
+/// Runner state after commit, and unpin Space Base versions.
 pub(crate) async fn purge_space(
-	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	space: Uuid,
 ) -> Result<()> {
-	use aidash_application::ports::capabilities::{
-		execution_pod::ExecutionPodRuntime, runner::RunnerTransport,
-	};
-	lock_space(&mut **tx, tenant, space).await?;
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.select_for_update()
+	locks::space(tx, tenant, space).await?;
+	locks::deletion_set(tx, space).await?;
+	locks::versions(tx, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
+	let now = Utc::now();
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.order_by(&["id"])
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	let transport = crate::bootstrap::operation_runner(store)?;
-	for pod in pods {
-		if let Some(layer) = pod.layer_id {
-			let layer = TaskLayer::objects()
-				.filter(TaskLayer::field_id().eq(layer))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			let version = SpaceBaseVersion::objects()
-				.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			let binding = to_binding(&pod, &layer, version)?;
-			bound_runner(store, tenant, binding)
-				.await?
-				.delete(&space.to_string())
-				.await
-				.map_err(Error::from)?;
-		} else {
-			let request = serde_json::json!({
-				"action": "retire", "pod_id": pod.id,
-				"generation": pod.generation, "scratch_space_id": space,
-			});
-			let reply = transport
-				.request("POST", "/v3/task-pool/reconcile", Some(&request))
-				.await?;
-			if reply["retired"] != true {
-				return Err(Error::Conflict("pool retirement unconfirmed".into()));
-			}
-		}
-		TaskPod::objects()
-			.delete_with_executor(&mut **tx, pod.id)
-			.await
-			.map_err(DbError::from)?;
+	let purge_layer_ids: Vec<Uuid> = layers
+		.into_iter()
+		.filter(|layer| {
+			!layer.thread_deleted
+				|| !layer.discarded
+				|| !layer.task_ended
+				|| layer.state == LayerState::Released.as_str()
+		})
+		.map(|layer| layer.id)
+		.collect();
+	let (layer_rows, warm_pods) =
+		lifecycle::load_for_purge(&mut **tx, tenant, space, &purge_layer_ids).await?;
+	for rows in layer_rows {
+		lifecycle::apply_rows(&mut **tx, rows, &Event::ThreadDeleted, now).await?;
 	}
-	// This authenticated cleanup is the only migration operation on #1176 volumes.
-	let reply = transport
-		.request(
-			"POST",
-			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id":space})),
-		)
-		.await?;
-	if reply["deleted"] != true {
-		return Err(Error::Conflict(
-			"legacy Scratch Space retirement unconfirmed".into(),
-		));
+	for pod in warm_pods {
+		let state = PodState::parse(&pod.state);
+		if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
+			lifecycle::retire_warm_row(&mut **tx, pod, now).await?;
+		} else if state.is_some_and(|s| !s.live()) && !retiring(&pod) {
+			lifecycle::apply_warm_row(&mut **tx, pod, None, now).await?;
+		}
 	}
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	for table in [
-		"execution_task_layer_commands",
-		"execution_task_layers",
-		"execution_space_base_versions",
-	] {
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(table)
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-	}
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_space_base_versions")
+			.value("is_current", false)
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("is_current").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	bases::collect_versions(&mut **tx, space).await?;
 	Ok(())
 }
 
@@ -1549,13 +1524,44 @@ async fn current_deadline(store: &Store, placement: &TaskPlacement, cleanup: boo
 	Ok(deadline.timestamp())
 }
 
+/// The Space Base that a Task Layer lies over. A layer that starts from the tree of
+/// another one lies over the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaceAncestor {
+	id: Uuid,
+	/// See [`TaskLayer::space_ancestor_seq`].
+	seq: Option<i64>,
+}
+
+impl SpaceAncestor {
+	/// `base` is the current version, and the caller holds its Space: no Fold comes
+	/// between the version and the log.
+	async fn current(
+		tx: &mut crate::database::native::Transaction,
+		base: &SpaceBaseVersion,
+	) -> Result<Self> {
+		use crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in;
+		Ok(Self {
+			id: base.id,
+			seq: last_space_file_in(&mut **tx, &base.tenant, base.scratch_space_id).await?,
+		})
+	}
+
+	fn of(layer: &TaskLayer) -> Self {
+		Self {
+			id: layer.space_ancestor_id.unwrap_or(layer.base_version_id),
+			seq: layer.space_ancestor_seq,
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 fn new_layer(
 	id: Uuid,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
-	space_ancestor_id: Uuid,
+	space_ancestor: SpaceAncestor,
 	version: &SpaceBaseVersion,
 	inherited: Option<&SpaceBaseVersion>,
 	storage_bytes: i64,
@@ -1573,7 +1579,8 @@ fn new_layer(
 				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
 			)
 		}))
-		.space_ancestor_id(Some(space_ancestor_id))
+		.space_ancestor_id(Some(space_ancestor.id))
+		.space_ancestor_seq(space_ancestor.seq)
 		.result_version_id(None)
 		.result_parked(None)
 		.completion_sequence(None)
@@ -1615,5 +1622,6 @@ fn new_layer(
 		.storage_target(None)
 		.storage_held(false)
 		.storage_clear_since(None)
+		.fold_pending(false)
 		.finish()
 }

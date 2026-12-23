@@ -12,16 +12,31 @@
 //! - a Task that ends stops its Pod at its stop time;
 //! - growth is withdrawn when the Layer leaves `Active`;
 //! - the reservation follows the volume and is returned when it is gone.
+//!
+//! A saved checkpoint also carries the materialization of its Checkpoint
+//! Tree (ADR 0255). It is orthogonal to every machine above: no Pod stop,
+//! Stow, Release, hand-over or newer checkpoint aborts it, and its failure
+//! never makes the checkpoint unsaved. Only losing the checkpoint (Missing),
+//! discarding the Layer or forgetting its rows ends it.
 pub mod layer;
+pub mod materialization;
 pub mod observation;
 pub mod pod;
+pub mod resolver;
 
 pub use layer::{
 	Checkpoint, CheckpointState, Layer, LayerState, Outcome, Purpose, SAVE_ATTEMPTS, Storage,
 	StorageState,
 };
+pub use materialization::{
+	CheckpointTree, DERIVATION_FORMAT, MATERIALIZE_ATTEMPTS, Materialization, MaterializationError,
+	MaterializationErrorKind, MaterializationState, materialize_backoff,
+};
 pub use observation::{CheckpointKey, Observation, ObservationKind, PodEndReason};
 pub use pod::{Incarnation, Pod, PodState};
+pub use resolver::{
+	LayerWaitResolver, PodActivity, PodWaitResolver, SlotActivity, SlotWaitResolver,
+};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -87,9 +102,18 @@ pub enum Event {
 	StintEnded {
 		stint_id: Uuid,
 	},
+	/// A copy of the Layer is needed (child placement or Stint rebase) without
+	/// blocking under a Space lock (#1735).
+	CopyNeeded {
+		id: Uuid,
+	},
+	/// Ask the Runner to stop an idle Pod (`quiesce_layer`) before capturing a
+	/// copy for Stint rebase (#1735).
+	IdleStop,
 	/// A snapshot request failed. `counted` is false when the Runner was
 	/// unreachable.
 	SaveFailed {
+		task_generation: NonZeroU64,
 		checkpoint: CheckpointKey,
 		counted: bool,
 	},
@@ -119,7 +143,37 @@ pub enum Event {
 	},
 	/// Server clock.
 	Tick,
+	/// A base-image update window or immediate replacement decision (ADR 0235).
+	BaseUpdate {
+		stop_at: DateTime<Utc>,
+	},
 	Observed(Observation),
+	/// A consumer needs the Checkpoint Tree of the checkpoint stored as
+	/// `checkpoint`. A request for a checkpoint still being captured starts
+	/// once it is saved; concurrent requests coalesce into one derivation.
+	MaterializationRequested {
+		checkpoint: Uuid,
+	},
+	/// Maintenance found a pending materialization without its command.
+	MaterializationRequeued {
+		checkpoint: Uuid,
+	},
+	/// The Materializer published the tree.
+	Materialized {
+		checkpoint: Uuid,
+		tree: CheckpointTree,
+	},
+	/// The Tenant's storage cannot hold the tree now.
+	MaterializationBlocked {
+		checkpoint: Uuid,
+		detail: String,
+	},
+	/// The archive could not be derived.
+	MaterializationFailed {
+		checkpoint: Uuid,
+		kind: MaterializationErrorKind,
+		detail: String,
+	},
 }
 
 impl Event {
@@ -130,6 +184,8 @@ impl Event {
 			Self::TaskEnded { .. } => "task_ended",
 			Self::HandedOver { .. } => "handed_over",
 			Self::StintEnded { .. } => "stint_ended",
+			Self::CopyNeeded { .. } => "copy_needed",
+			Self::IdleStop => "idle_stop",
 			Self::SaveFailed { .. } => "save_failed",
 			Self::CopyChecked { .. } => "copy_checked",
 			Self::SaveAgain => "save_again",
@@ -139,7 +195,13 @@ impl Event {
 			Self::GrowthRefused => "growth_refused",
 			Self::Sample { .. } => "sample",
 			Self::Tick => "tick",
+			Self::BaseUpdate { .. } => "base_update",
 			Self::Observed(_) => "observed",
+			Self::MaterializationRequested { .. } => "materialization_requested",
+			Self::MaterializationRequeued { .. } => "materialization_requeued",
+			Self::Materialized { .. } => "materialized",
+			Self::MaterializationBlocked { .. } => "materialization_blocked",
+			Self::MaterializationFailed { .. } => "materialization_failed",
 		}
 	}
 }
@@ -159,6 +221,10 @@ pub enum Command {
 		fresh: bool,
 	},
 	StopPod {
+		pod_generation: NonZeroU64,
+	},
+	/// Ask the Runner to stop the Pod only if no process is live (`quiesce_layer`).
+	IdleStop {
 		pod_generation: NonZeroU64,
 	},
 	/// Delete an incarnation that ended without proof it stopped.
@@ -195,6 +261,18 @@ pub enum Command {
 	},
 	/// Delete the Layer row; the Thread is gone.
 	ForgetLayer,
+	/// Derive the Checkpoint Tree of the stored checkpoint `checkpoint_id`.
+	/// Run only by the dedicated Materializer, never by the Layer outbox.
+	MaterializeCheckpoint {
+		checkpoint_id: Uuid,
+	},
+}
+
+impl Command {
+	/// The command runs on the dedicated Materializer loop.
+	pub fn materializes(&self) -> bool {
+		matches!(self, Self::MaterializeCheckpoint { .. })
+	}
 }
 
 /// A report the reducer dropped. Counted, not warned about.
@@ -258,12 +336,43 @@ impl Slot {
 		self.checkpoints.iter_mut().find(|c| c.key == key)
 	}
 
+	/// The checkpoint stored as `id`.
+	pub fn checkpoint_by_id(&self, id: Uuid) -> Option<&Checkpoint> {
+		self.checkpoints.iter().find(|c| c.id == Some(id))
+	}
+
+	fn checkpoint_by_id_mut(&mut self, id: Uuid) -> Option<&mut Checkpoint> {
+		self.checkpoints.iter_mut().find(|c| c.id == Some(id))
+	}
+
 	/// The newest copy in the blob store.
 	pub fn newest_saved(&self) -> Option<&Checkpoint> {
 		self.checkpoints
 			.iter()
 			.rev()
 			.find(|c| c.state == CheckpointState::Saved)
+	}
+
+	/// A delayed idle stop must never quiesce a replacement Pod.
+	pub fn can_stop_idle(&self, generation: NonZeroU64) -> bool {
+		self.layer.state == LayerState::Active
+			&& self.layer.has_volume
+			&& self.layer.claim_uid.is_some()
+			&& self.pod.as_ref().is_some_and(|p| {
+				p.generation == generation
+					&& matches!(p.state, PodState::Provisioning | PodState::Running)
+			})
+	}
+
+	/// Only the request for the current Task generation can still produce
+	/// a usable answer. An outbox row may predate an idle stop.
+	pub fn can_snapshot(&self, key: CheckpointKey, generation: NonZeroU64) -> bool {
+		self.layer.has_volume
+			&& self.layer.task_generation == generation
+			&& self
+				.checkpoints
+				.iter()
+				.any(|c| c.key == key && c.state == CheckpointState::Pending && c.requested)
 	}
 
 	fn final_key(&self) -> CheckpointKey {
@@ -280,7 +389,24 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 		now,
 	};
 	run.apply(event)?;
+	// A Pod stop advances both fences. Replace outstanding snapshot
+	// requests now instead of waiting for their 30-minute timeout.
+	if run.slot.layer.task_generation != slot.layer.task_generation
+		&& run.slot.layer.state == LayerState::Active
+		&& run.slot.layer.has_volume
+	{
+		for copy in &mut run.slot.checkpoints {
+			if copy.requested && !matches!(copy.key, CheckpointKey::Final(_)) {
+				copy.request(now, run.slot.layer.task_generation);
+				run.commands.push(Command::TakeSnapshot {
+					checkpoint: copy.key,
+					task_generation: run.slot.layer.task_generation,
+				});
+			}
+		}
+	}
 	run.settle();
+	run.settle_materializations();
 	run.track_phase(matches!(event, Event::Tick));
 	Ok(Step {
 		slot: run.slot,
@@ -330,30 +456,28 @@ impl Run {
 			},
 			Event::TaskEnded { stop_at } => self.task_ended(*stop_at),
 			Event::HandedOver { task_id } => self.hand_over(*task_id),
-			Event::StintEnded { stint_id } => {
-				// A Stint ran in a Pod that reported its volume.
-				let layer = &self.slot.layer;
-				if !(layer.has_volume && layer.claim_uid.is_some() && state == LayerState::Active) {
-					self.ignore(Ignored::Unexpected);
+			Event::StintEnded { stint_id } => self.request_copy(CheckpointKey::Stint(*stint_id)),
+			Event::CopyNeeded { id } => self.request_copy(CheckpointKey::Copy(*id)),
+			Event::IdleStop => {
+				if let Some(pod_generation) = self.slot.pod.as_ref().map(|p| p.generation)
+					&& self.slot.can_stop_idle(pod_generation)
+				{
+					self.commands.push(Command::IdleStop { pod_generation });
 				} else {
-					let key = CheckpointKey::Stint(*stint_id);
-					if self.slot.checkpoints.iter().any(|c| c.key == key) {
-						self.ignore(Ignored::Duplicate);
-					} else {
-						let mut checkpoint = Checkpoint::pending(key);
-						checkpoint.request(self.now);
-						self.slot.checkpoints.push(checkpoint);
-						self.commands.push(Command::TakeSnapshot {
-							checkpoint: key,
-							task_generation: self.slot.layer.task_generation,
-						});
-					}
+					self.ignore(Ignored::Unexpected);
 				}
 			}
 			Event::SaveFailed {
+				task_generation,
 				checkpoint,
 				counted,
-			} => self.save_failed(*checkpoint, *counted),
+			} => {
+				if *task_generation != self.slot.layer.task_generation {
+					self.ignore(Ignored::Stale);
+				} else {
+					self.save_failed(*checkpoint, *counted);
+				}
+			}
 			Event::CopyChecked {
 				checkpoint,
 				present,
@@ -431,9 +555,146 @@ impl Run {
 				}
 			}
 			Event::Tick => self.tick(),
+			Event::BaseUpdate { stop_at } => {
+				let now = self.now;
+				self.with_pod(|pod, effects| pod.schedule_stop(*stop_at, now, effects));
+			}
 			Event::Observed(observation) => self.observe(observation),
+			Event::MaterializationRequested { checkpoint } => {
+				self.request_materialization(*checkpoint);
+			}
+			Event::MaterializationRequeued { checkpoint } => {
+				let pending = self.slot.checkpoint_by_id(*checkpoint).is_some_and(|c| {
+					c.state == CheckpointState::Saved
+						&& c.materialization.state == MaterializationState::Pending
+				});
+				if pending {
+					self.commands.push(Command::MaterializeCheckpoint {
+						checkpoint_id: *checkpoint,
+					});
+				} else {
+					self.ignore(Ignored::Stale);
+				}
+			}
+			Event::Materialized { checkpoint, tree } => {
+				let now = self.now;
+				match self.publishable(*checkpoint) {
+					Some(entry) => {
+						let m = &mut entry.materialization;
+						m.state = MaterializationState::Ready;
+						m.tree = Some(*tree);
+						m.error = None;
+						m.updated_at = Some(now);
+					}
+					None => self.ignore(Ignored::Stale),
+				}
+			}
+			Event::MaterializationBlocked { checkpoint, detail } => {
+				let now = self.now;
+				match self.publishable(*checkpoint) {
+					Some(entry) => {
+						let m = &mut entry.materialization;
+						m.state = MaterializationState::QuotaBlocked;
+						m.error = Some(MaterializationError {
+							kind: MaterializationErrorKind::Quota,
+							detail: detail.clone(),
+						});
+						m.updated_at = Some(now);
+					}
+					None => self.ignore(Ignored::Stale),
+				}
+			}
+			Event::MaterializationFailed {
+				checkpoint,
+				kind,
+				detail,
+			} => self.materialization_failed(*checkpoint, *kind, detail),
 		}
 		Ok(())
+	}
+
+	/// A saved checkpoint whose materialization the current worker may
+	/// still settle. Anything else is a late answer.
+	fn publishable(&mut self, id: Uuid) -> Option<&mut Checkpoint> {
+		self.slot.checkpoint_by_id_mut(id).filter(|c| {
+			c.state == CheckpointState::Saved
+				&& c.digest.is_some()
+				&& c.materialization.state == MaterializationState::Pending
+		})
+	}
+
+	fn request_materialization(&mut self, id: Uuid) {
+		let now = self.now;
+		if self.slot.layer.discarded {
+			self.ignore(Ignored::Unexpected);
+			return;
+		}
+		let Some(entry) = self.slot.checkpoint_by_id_mut(id) else {
+			self.ignore(Ignored::Stale);
+			return;
+		};
+		match entry.state {
+			CheckpointState::Saved => {
+				if Self::start_materialization(entry, now) {
+					self.commands
+						.push(Command::MaterializeCheckpoint { checkpoint_id: id });
+				} else {
+					self.ignore(Ignored::Duplicate);
+				}
+			}
+			// Still being captured: the request starts once it is saved.
+			CheckpointState::Pending | CheckpointState::Lost => {
+				let m = &mut entry.materialization;
+				if m.requested_at.is_some() {
+					self.ignore(Ignored::Duplicate);
+				} else {
+					m.requested_at = Some(now);
+					m.updated_at = Some(now);
+				}
+			}
+			CheckpointState::Missing => self.ignore(Ignored::Stale),
+		}
+	}
+
+	/// Move a saved checkpoint's materialization to `Pending`. False when it
+	/// is already pending (requests coalesce) or settled for good.
+	fn start_materialization(entry: &mut Checkpoint, now: DateTime<Utc>) -> bool {
+		let m = &mut entry.materialization;
+		match m.state {
+			MaterializationState::NotRequested | MaterializationState::QuotaBlocked => {
+				m.state = MaterializationState::Pending;
+				m.error = None;
+				m.requested_at.get_or_insert(now);
+				m.updated_at = Some(now);
+				true
+			}
+			MaterializationState::Pending
+			| MaterializationState::Ready
+			| MaterializationState::Failed => false,
+		}
+	}
+
+	fn materialization_failed(&mut self, id: Uuid, kind: MaterializationErrorKind, detail: &str) {
+		let now = self.now;
+		let Some(entry) = self.publishable(id) else {
+			self.ignore(Ignored::Stale);
+			return;
+		};
+		let m = &mut entry.materialization;
+		m.attempts = m.attempts.saturating_add(1);
+		m.error = Some(MaterializationError {
+			kind,
+			detail: detail.to_owned(),
+		});
+		m.updated_at = Some(now);
+		if kind.permanent() || m.attempts >= MATERIALIZE_ATTEMPTS {
+			m.state = MaterializationState::Failed;
+		} else {
+			// Stays pending; the seam delays the repeated command by
+			// `materialize_backoff(attempts)`.
+			self.commands
+				.push(Command::MaterializeCheckpoint { checkpoint_id: id });
+		}
 	}
 
 	fn with_pod(&mut self, change: impl FnOnce(&mut Pod, &mut pod::PodEffects)) {
@@ -524,6 +785,12 @@ impl Run {
 			pod.task_id = Some(task_id);
 			pod.stop_at = None;
 		});
+		// A final copy belongs to exactly one Task generation. Preserve saved
+		// history, but retire pending requests and their retry timers.
+		self.slot.checkpoints.retain(|copy| {
+			!matches!(copy.key, CheckpointKey::Final(_))
+				|| !matches!(copy.state, CheckpointState::Pending | CheckpointState::Lost)
+		});
 		let newest = self.slot.newest_saved().and_then(|c| c.digest.clone());
 		let layer = &mut self.slot.layer;
 		layer.task_id = task_id;
@@ -556,6 +823,31 @@ impl Run {
 				self.commands.push(Command::NoticeFreshStart);
 			}
 		}
+		// Discard was the previous owner's decision. The notice above still
+		// needs that fact, but it must never release the successor's Layer.
+		self.slot.layer.discarded = false;
+	}
+
+	fn request_copy(&mut self, key: CheckpointKey) {
+		let layer = &self.slot.layer;
+		if !(layer.has_volume && layer.claim_uid.is_some() && layer.state == LayerState::Active) {
+			self.ignore(Ignored::Unexpected);
+			return;
+		}
+		if self.slot.checkpoints.iter().any(|c| {
+			c.key == key
+				|| (matches!(key, CheckpointKey::Copy(_)) && c.state == CheckpointState::Pending)
+		}) {
+			self.ignore(Ignored::Duplicate);
+			return;
+		}
+		let mut checkpoint = Checkpoint::pending(key);
+		checkpoint.request(self.now, self.slot.layer.task_generation);
+		self.slot.checkpoints.push(checkpoint);
+		self.commands.push(Command::TakeSnapshot {
+			checkpoint: key,
+			task_generation: self.slot.layer.task_generation,
+		});
 	}
 
 	fn save_failed(&mut self, key: CheckpointKey, counted: bool) {
@@ -644,7 +936,6 @@ impl Run {
 		self.with_pod(|pod, effects| pod.tick(now, effects));
 		let has_volume = self.slot.layer.has_volume;
 		let task_generation = self.slot.layer.task_generation;
-		let final_key = self.slot.final_key();
 		let mut requests = Vec::new();
 		for checkpoint in &mut self.slot.checkpoints {
 			checkpoint.expire_request(now);
@@ -654,11 +945,11 @@ impl Run {
 					CheckpointState::Pending | CheckpointState::Lost
 				) && checkpoint.retry_at.is_some_and(|at| at <= now);
 			// A final copy waits for the Pod to be quiet; `settle` asks.
-			if !due || checkpoint.key == final_key {
+			if !due || matches!(checkpoint.key, CheckpointKey::Final(_)) {
 				continue;
 			}
 			if has_volume {
-				checkpoint.request(now);
+				checkpoint.request(now, task_generation);
 				requests.push(Command::TakeSnapshot {
 					checkpoint: checkpoint.key,
 					task_generation,
@@ -709,12 +1000,15 @@ impl Run {
 			ObservationKind::SnapshotUploaded {
 				checkpoint, digest, ..
 			} => {
-				if let CheckpointKey::Final(generation) = checkpoint
-					&& *generation != self.slot.layer.task_generation
+				if observation
+					.task_generation
+					.is_some_and(|g| g != self.slot.layer.task_generation)
+					|| matches!(checkpoint, CheckpointKey::Final(g) if *g != self.slot.layer.task_generation)
 				{
 					self.ignore(Ignored::Stale);
 					return;
 				}
+				let discarded = self.slot.layer.discarded;
 				let Some(entry) = self.slot.checkpoint_mut(*checkpoint) else {
 					self.ignore(Ignored::Stale);
 					return;
@@ -727,8 +1021,23 @@ impl Run {
 				entry.digest = Some(digest.clone());
 				entry.requested = false;
 				entry.retry_at = None;
+				// A tree asked for while the copy was being taken starts now.
+				let now = self.now;
+				if entry.materialization.requested_at.is_some()
+					&& let Some(id) = entry.id
+					&& !discarded && Self::start_materialization(entry, now)
+				{
+					self.commands
+						.push(Command::MaterializeCheckpoint { checkpoint_id: id });
+				}
 			}
 			ObservationKind::VolumeResized { bytes } => {
+				if observation.task_generation != Some(self.slot.layer.task_generation)
+					|| !self.slot.layer.has_volume
+				{
+					self.ignore(Ignored::Stale);
+					return;
+				}
 				let storage = &self.slot.storage;
 				if storage.state == StorageState::Growing
 					&& storage.target.is_some_and(|target| *bytes >= target)
@@ -749,12 +1058,15 @@ impl Run {
 			self.ignore(Ignored::Duplicate);
 			return;
 		}
-		// A report naming a claim counts only for the claim this Layer knows;
-		// one the server never saw may be an earlier volume. A report with no
-		// claim answers the server's own request, made in this Task
-		// generation; an older one may be about a volume a hand-over left.
+		// Hand-over can keep the same volume. A reply about the old
+		// Task cannot release its successor's reservation even when the
+		// UID matches. A claim-only inventory report still identifies
+		// the volume. Without a UID the current generation is mandatory.
 		let stale = match claim {
-			Some(_) => layer.claim_uid.as_deref() != claim,
+			Some(_) => {
+				layer.claim_uid.as_deref() != claim
+					|| task_generation.is_some_and(|generation| generation != layer.task_generation)
+			}
 			None => task_generation != Some(layer.task_generation),
 		};
 		if stale {
@@ -768,6 +1080,9 @@ impl Run {
 			LayerState::Releasing => {
 				let saved = self.slot.newest_saved().and_then(|c| c.digest.clone());
 				let layer = &mut self.slot.layer;
+				// A saved copy covers this volume, so one that vanished
+				// before it is no longer what the Layer is missing.
+				layer.lost &= saved.is_none();
 				if layer.purpose == Some(Purpose::Stow) && !layer.task_ended {
 					layer.state = LayerState::Stowed;
 					if saved.is_none() && layer.lost {
@@ -833,7 +1148,7 @@ impl Run {
 				CheckpointState::Pending | CheckpointState::Lost
 					if !checkpoint.requested && due =>
 				{
-					checkpoint.request(now);
+					checkpoint.request(now, task_generation);
 					self.commands.push(Command::TakeSnapshot {
 						checkpoint: key,
 						task_generation,
@@ -847,6 +1162,9 @@ impl Run {
 				}
 				_ => {}
 			}
+		}
+		if quiet && self.slot.layer.discarded && layer_state == LayerState::Recovering {
+			self.resolve_recovery(None);
 		}
 		let layer = &self.slot.layer;
 		if layer.discarded
@@ -872,6 +1190,50 @@ impl Run {
 		}
 		if self.slot.layer.state == LayerState::Released && self.slot.layer.thread_deleted {
 			self.commands.push(Command::ForgetLayer);
+		}
+	}
+
+	/// The materialization guard, applied after every event: a checkpoint
+	/// that is not saved has no pending, paused or published tree, and a
+	/// discarded Layer's in-flight requests end (ADR 0255 §3c). A command
+	/// already queued for an invalidated request finds it no longer pending
+	/// and is dropped; a late worker's publication is refused the same way.
+	fn settle_materializations(&mut self) {
+		let now = self.now;
+		let discarded = self.slot.layer.discarded;
+		for checkpoint in &mut self.slot.checkpoints {
+			let m = &mut checkpoint.materialization;
+			match checkpoint.state {
+				// A published tree stays: it is immutable and its blobs are
+				// owned by its versions. Only in-flight work ends.
+				CheckpointState::Saved => {
+					if discarded
+						&& m.state != MaterializationState::Ready
+						&& (m.in_flight() || m.requested_at.is_some())
+					{
+						m.invalidate(now);
+					}
+				}
+				CheckpointState::Missing => m.invalidate(now),
+				// Still being captured: only a deferred request may wait here.
+				CheckpointState::Pending | CheckpointState::Lost => {
+					if !matches!(
+						m.state,
+						MaterializationState::NotRequested | MaterializationState::Failed
+					) || (discarded && m.requested_at.is_some())
+					{
+						let requested = m.requested_at;
+						m.invalidate(now);
+						if !discarded {
+							m.requested_at = requested;
+						}
+					}
+				}
+			}
+			debug_assert!(
+				checkpoint.consistent(),
+				"inconsistent materialization {checkpoint:?}"
+			);
 		}
 	}
 

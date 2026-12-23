@@ -1,20 +1,20 @@
-//! A Stint Rebase (#1426) on the Task Layer machines (#1731): a live Pod is
-//! quiesced, which ends its incarnation like any `pod_gone`, and the Layer is
-//! then read from its volume. A Runner refusal pins the Task to its previous
-//! Space Base, and the next Stint retries. The Runner never adopts a
-//! placement, so nothing here depends on a lapsed lease. A Stowed Layer has
-//! no volume: its Rebase and its Fold read the saved copy.
+//! Stint start pins a live Layer until the outbox has stopped the idle Pod
+//! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+	collections::BTreeMap,
+	sync::{Arc, Mutex},
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How the stub Runner answers.
 #[derive(Clone, Copy)]
 enum Behavior {
-	/// Quiesces an idle Pod and streams an empty Layer as the checkpoint.
+	/// Quiesce an idle Pod and stream a file in its checkpoint.
 	Answers,
 	/// Refuses every layer route as `stale_generation`.
 	Refuses,
@@ -85,9 +85,9 @@ async fn runner(behavior: Arc<Mutex<Behavior>>) -> (String, Calls) {
 						"application/json",
 						json!({"quiescent":true}).to_string().into_bytes(),
 					),
-					// An empty tar archive: the Layer changed nothing.
+
 					(Behavior::Answers, "layer/checkpoint") => {
-						(200, "application/x-tar", vec![0_u8; 1024])
+						(200, "application/x-tar", tar(&[("work/shared/saved.txt", b"saved")]))
 					}
 					(_, other) => panic!("unexpected Runner route {other}"),
 				};
@@ -174,39 +174,34 @@ impl Rig {
 		}
 	}
 
+	async fn dispatch(&self) {
+		// The first pass may claim the snapshot while the stop is still in flight.
+		outbox::run_layer_now(&self.store, self.layer().await.id)
+			.await
+			.unwrap();
+		outbox::run_layer_now(&self.store, self.layer().await.id)
+			.await
+			.unwrap();
+	}
+
 	async fn place(&self) -> TaskPlacement {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placement = place(
+		super::place_inheriting(
 			&self.store,
-			&mut tx,
-			"acme",
+			&self.scope,
 			self.space,
 			self.task,
 			&self.settings,
 		)
 		.await
 		.unwrap()
-		.unwrap();
-		tx.commit().await.unwrap();
-		placement
+		.unwrap()
 	}
 
 	/// Another Task's Fold: the Space Base gains a file.
 	async fn advance_base(&self, expected: &str) {
-		let content = b"folded by another Task";
-		let digest = Digest::from_bytes(sha2::Sha256::digest(content).into());
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		bases::store_content(
-			&self.store,
-			&mut tx,
-			"acme",
-			digest,
-			content.len() as u64,
-			Box::pin(std::io::Cursor::new(content.as_slice())),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
+		let digest =
+			fixtures::store_blobs(&self.store, "acme", [b"folded by another Task".to_vec()]).await
+				[0];
 		let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
 		self.store
 			.publish("acme", self.space, Some(expected.parse().unwrap()), &next)
@@ -332,9 +327,40 @@ impl Rig {
 			.unwrap();
 	}
 
-	async fn current_files(&self) -> fold::Files {
+	/// `task` runs once and Folds `content` to `shared/notes.txt`.
+	async fn fold(&mut self, task: Uuid, content: &[u8]) {
+		self.task = task;
+		let placed = self.place().await;
+		self.run(&placed).await;
+		self.stow(&[("work/shared/notes.txt", content)]).await;
+		self.complete().await;
+		super::settle_trees(&self.store).await;
+	}
+
+	/// More root Tasks of the Thread. A completed one may close it, so they start
+	/// before.
+	async fn more<const N: usize>(&self) -> [Uuid; N] {
+		let task = self.store.task(&self.scope, self.task).await.unwrap();
+		let mut more = [Uuid::nil(); N];
+		for id in &mut more {
+			*id = running(&self.store, &self.scope, task.thread_id, None)
+				.await
+				.id;
+		}
+		more
+	}
+
+	async fn published(&self) -> Option<i64> {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let row = base(&self.store, &mut tx, "acme", self.space)
+		crate::apps::workspaces::repositories::lineage::outputs::last_space_file_in(
+			&mut *tx, "acme", self.space,
+		)
+		.await
+		.unwrap()
+	}
+
+	async fn current_files(&self) -> fold::Files {
+		let row = bases::ensure(&self.store, "acme", self.space)
 			.await
 			.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
@@ -345,7 +371,7 @@ impl Rig {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_rebase_quiesces_a_live_pod_and_reads_the_stopped_volume(
+async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -356,8 +382,17 @@ async fn a_rebase_quiesces_a_live_pod_and_reads_the_stopped_volume(
 	let before = rig.layer().await;
 	rig.advance_base(&first.base_manifest).await;
 
+	let first_stint = Uuid::new_v4();
+	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	// The copy is saved, but its Checkpoint Tree is still being built.
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
-
 	assert!(notices.is_empty(), "{notices:?}");
 	let layer = rig.layer().await;
 	assert_ne!(layer.base_version_id, before.base_version_id);
@@ -391,41 +426,134 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	rig.advance_base(&first.base_manifest).await;
 	let stint = Uuid::new_v4();
 
-	// Quiesce is refused on the live Pod; it keeps running.
-	let notices = rig.start(stint).await;
-	assert_eq!(notices, [stint::RUNNER_PIN_NOTICE]);
-	let layer = rig.layer().await;
-	assert_eq!(layer.base_version_id, before.base_version_id);
-	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
-	assert_eq!(layer.last_stint_id, Some(stint));
-	let pod = rig.pod().await;
-	assert_eq!(
-		(pod.generation, pod.state.as_str()),
-		(first.fence.pod_generation.get() as i64, "running")
-	);
-	assert_eq!(calls.lock().unwrap().len(), 1);
-	// The same Stint answers from its record and does not call the Runner again.
 	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
-	assert_eq!(calls.lock().unwrap().len(), 1);
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	assert_eq!(rig.pod().await.state, "running");
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	let attempted = calls.lock().unwrap().len();
+	assert!(attempted > 0);
+	assert_eq!(rig.start(stint).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(calls.lock().unwrap().len(), attempted);
 
-	// A lost Pod skips quiesce, and the snapshot is refused.
 	rig.lose(&first).await;
-	let second = Uuid::new_v4();
-	assert_eq!(rig.start(second).await, [stint::RUNNER_PIN_NOTICE]);
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::RUNNER_PIN_NOTICE]);
 	assert_eq!(
-		calls.lock().unwrap().last().map(|c| c.0.clone()),
-		Some("layer/checkpoint".to_owned())
+		rig.layer().await.space_ancestor_id,
+		before.space_ancestor_id
 	);
-	let layer = rig.layer().await;
-	assert_eq!(layer.base_version_id, before.base_version_id);
-	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
-
-	// The Runner answers again; the pinned Task Layer takes in the Space Base
-	// at the next Stint.
 	*behavior.lock().unwrap() = Behavior::Answers;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::apply(
+		&mut tx,
+		first.layer_id,
+		&Event::Tick,
+		Utc::now() + chrono::Duration::minutes(1),
+	)
+	.await
+	.unwrap();
+	// Make the command queued by the advanced clock due to the outbox.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_layer_commands")
+			.value_expr("next_attempt_at", Expr::value(Utc::now()))
+			.and_where(Expr::col("layer_id").eq(Expr::value(first.layer_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	rig.dispatch().await;
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_resumes_fold_after_outbox_saves_the_live_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let rig = Rig::new(&db, &url).await;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	rig.complete().await;
+	assert!(rig.layer().await.fold_pending);
+	assert!(calls.lock().unwrap().is_empty());
+	assert!(rig.current_files().await.is_empty());
+	rig.dispatch().await;
+	// The saved copy is folded once its Checkpoint Tree is built.
+	assert!(rig.layer().await.fold_pending);
+	super::settle_trees(&rig.store).await;
+	assert!(!rig.layer().await.fold_pending);
+	assert_eq!(
+		rig.current_files().await.get("shared/saved.txt"),
+		Some(&Digest::from_bytes(sha2::Sha256::digest(b"saved").into()))
+	);
+	assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	rig.settings.cpu = 4;
+	rig.settings.memory_bytes = 8 << 30;
+	rig.settings.capacity_bytes = 128 << 30;
+	let first = rig.place().await;
+	rig.run(&first).await;
+	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	let child = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id)).await;
+	for _ in 0..2 {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let result = try_place(
+			&rig.store,
+			&mut tx,
+			"acme",
+			rig.space,
+			child.id,
+			&rig.settings,
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(result, Err(PlacementWait::Checkpoint(_))));
+		tx.commit().await.unwrap();
+	}
+	assert!(calls.lock().unwrap().is_empty());
+	rig.dispatch().await;
+	// The saved copy's tree is built off the placement path (ADR 0255 §3c);
+	// the child waits on it once more, then adopts it.
+	let waited =
+		super::place_inheriting(&rig.store, &rig.scope, rig.space, child.id, &rig.settings)
+			.await
+			.unwrap();
+	assert!(matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))));
+	super::settle_trees(&rig.store).await;
+	let placed =
+		super::place_inheriting(&rig.store, &rig.scope, rig.space, child.id, &rig.settings)
+			.await
+			.unwrap()
+			.unwrap();
+	let files = fold::load_base(
+		&rig.store,
+		"acme",
+		&placed.base_manifest,
+		placed.manifest_bytes,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		files.get("shared/saved.txt"),
+		Some(&Digest::from_bytes(sha2::Sha256::digest(b"saved").into()))
+	);
+	assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 #[rstest::rstest]
@@ -441,6 +569,8 @@ async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: Datab
 	let before = rig.layer().await;
 	rig.advance_base(&first.base_manifest).await;
 
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 
 	// Only the saved copy holds the Task's `dir/file`, which another Task's
@@ -472,6 +602,8 @@ async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: Databa
 	rig.stow(&[("work/shared/notes.txt", content)]).await;
 
 	rig.complete().await;
+	assert!(rig.layer().await.fold_pending);
+	super::settle_trees(&rig.store).await;
 
 	// The root Task's Fold read the saved copy: its file is in the Space Base.
 	let expected = Digest::from_bytes(sha2::Sha256::digest(content).into());
@@ -480,6 +612,148 @@ async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: Databa
 		Some(&expected)
 	);
 	assert!(calls.lock().unwrap().is_empty());
+}
+
+/// Three Tasks Fold X, then Y, then X again at one path. Every Layer knows on which
+/// of them its Space Base rests, although the last one brings the first version of
+/// the Space Base back. Only a file it still has from there is unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_layer_knows_the_fold_behind_the_file_it_left_alone(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let thread = rig
+		.store
+		.task(&rig.scope, rig.task)
+		.await
+		.unwrap()
+		.thread_id;
+	let mut later = Vec::new();
+	for _ in 0..3 {
+		later.push(running(&rig.store, &rig.scope, thread, None).await.id);
+	}
+	let digest = |content: &[u8]| -> String {
+		Digest::from_bytes(sha2::Sha256::digest(content).into()).to_string()
+	};
+	let mut rests_on = Vec::new();
+	for (content, next) in [b"x", b"y", b"x"].into_iter().zip(later) {
+		let placed = rig.place().await;
+		rig.run(&placed).await;
+		rests_on.push(rig.layer().await.space_ancestor_seq);
+		rig.stow(&[("work/shared/notes.txt", content.as_slice())])
+			.await;
+		rig.complete().await;
+		super::settle_trees(&rig.store).await;
+		rig.task = next;
+	}
+	rig.place().await;
+	rests_on.push(rig.layer().await.space_ancestor_seq);
+	assert_eq!(rests_on[0], None);
+	assert!(
+		rests_on.is_sorted_by(|before, after| before < after),
+		"{rests_on:?}"
+	);
+
+	let (x, y) = (digest(b"x"), digest(b"y"));
+	for (path, content, kept) in [
+		("shared/notes.txt", &x, true),
+		("shared/notes.txt", &y, false),
+		("shared/copy.txt", &x, false),
+	] {
+		let found = unchanged(
+			&rig.store,
+			"acme",
+			rig.task,
+			BTreeMap::from([(path, content.as_str())]),
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			found.base_of(path).map(|base| (base.space_id, base.seq)),
+			rests_on[3].filter(|_| kept).map(|seq| (rig.space, seq)),
+			"{path} {content}"
+		);
+	}
+}
+
+/// One Layer stays while others Fold Y and then X again. The Space Base has the same
+/// version as before, but the file the Layer left alone is the one of the last Fold.
+/// The Pod keeps running, because its files are right.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_kept_layer_follows_a_space_base_that_returned(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [kept, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = kept;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	assert!(rig.start(Uuid::new_v4()).await.is_empty());
+	let before = rig.layer().await;
+	assert_eq!(before.space_ancestor_seq, rig.published().await);
+
+	rig.fold(second, b"y").await;
+	rig.fold(third, b"x").await;
+	rig.task = kept;
+	let notices = rig.start(Uuid::new_v4()).await;
+
+	assert!(notices.is_empty(), "{notices:?}");
+	let layer = rig.layer().await;
+	assert_eq!(layer.id, before.id);
+	assert_eq!(layer.space_ancestor_id, before.space_ancestor_id);
+	assert_eq!(layer.base_version_id, before.base_version_id);
+	assert!(layer.space_ancestor_seq > before.space_ancestor_seq);
+	assert_eq!(layer.space_ancestor_seq, rig.published().await);
+	assert_eq!(rig.pod().await.state, "running");
+	assert!(calls.lock().unwrap().is_empty());
+	let x = Digest::from_bytes(sha2::Sha256::digest(b"x").into()).to_string();
+	let found = unchanged(
+		&rig.store,
+		"acme",
+		kept,
+		BTreeMap::from([("shared/notes.txt", x.as_str())]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		found.base_of("shared/notes.txt").map(|base| base.seq),
+		layer.space_ancestor_seq
+	);
+}
+
+/// A Task writes the content back that its Space Base had. That is the file it
+/// started from, unless others published the path since, also with that content.
+#[rstest::rstest]
+#[case::untouched(false)]
+#[case::published_since(true)]
+#[tokio::test]
+async fn a_fold_of_old_content_is_a_new_file_after_others_published_the_path(
+	#[future] database: DatabaseFixture,
+	#[case] others: bool,
+) {
+	let db = database.await;
+	let (url, _calls) = runner(Arc::new(Mutex::new(Behavior::Gone))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let first = rig.task;
+	let [writer, second, third] = rig.more().await;
+	rig.fold(first, b"x").await;
+	rig.task = writer;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	if others {
+		rig.fold(second, b"y").await;
+		rig.fold(third, b"x").await;
+	}
+	let before = rig.published().await;
+	rig.task = writer;
+	rig.stow(&[("work/shared/notes.txt", b"x")]).await;
+	rig.complete().await;
+	super::settle_trees(&rig.store).await;
+	assert_eq!(rig.published().await > before, others);
 }
 
 /// A Layer whose Pod never started is Stowed without a copy: no Stint wrote
@@ -519,4 +793,58 @@ async fn a_layer_stowed_without_a_copy_rebases_and_folds_from_its_lowers(
 	rig.complete().await;
 	assert_eq!(rig.layer().await.id, before.id);
 	assert!(calls.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::legacy(false)]
+#[case::staged(true)]
+#[tokio::test]
+async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
+	#[future] database: DatabaseFixture,
+	#[case] staged: bool,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	rig.task = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id))
+		.await
+		.id;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	if !staged {
+		rig.store.pool = rig.store.pool.clone().with_legacy_events();
+	}
+	rig.complete().await;
+	let pending = rig.layer().await;
+	assert!(pending.fold_pending);
+	assert!(pending.result_version_id.is_none());
+	assert!(calls.lock().unwrap().is_empty());
+	let events = rig
+		.store
+		.events(&rig.scope, 0, Some(parent.thread_id), 1000)
+		.await
+		.unwrap();
+	let completions: Vec<_> = events
+		.iter()
+		.filter(|e| e.kind == "task.completed" && e.data["task"]["id"] == json!(rig.task))
+		.collect();
+	assert_eq!(completions.len(), 1);
+	assert_eq!(pending.completion_sequence, Some(completions[0].sequence));
+	rig.dispatch().await;
+	super::settle_trees(&rig.store).await;
+	let saved = rig.layer().await;
+	assert!(!saved.fold_pending);
+	assert!(saved.result_version_id.is_some());
+	assert_eq!(saved.completion_sequence, pending.completion_sequence);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let waiting = stint::pending(&mut tx, rig.space, parent.id).await.unwrap();
+	assert_eq!(waiting.len(), 1);
+	assert_eq!(waiting[0].id, pending.id);
+	assert_eq!(
+		waiting[0].completion_sequence,
+		Some(completions[0].sequence)
+	);
+	tx.commit().await.unwrap();
+	assert_eq!(calls.lock().unwrap().len(), 1);
 }

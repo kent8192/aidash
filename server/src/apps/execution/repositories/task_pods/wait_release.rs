@@ -14,11 +14,13 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::task_pods::{TaskLayer, TaskPod};
 use crate::apps::execution::services::execution_pod_command::pod_settings;
 use crate::apps::execution::services::input_ledger::closing;
-use crate::apps::workspaces::models::Message;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::scratch;
 use crate::database::native::{Transaction, query, query_scalar};
+use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES;
 use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as DbError;
@@ -32,9 +34,11 @@ use std::sync::LazyLock;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+mod placement;
+
 static RELEASE_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// Wake the maintenance loop when K8s Pod admission stalls.
+/// Wake the maintenance loop after recording pressure or stalled K8s admission.
 pub(crate) fn notify() {
 	RELEASE_NOTIFY.notify_one();
 }
@@ -45,8 +49,9 @@ pub(crate) fn notified() -> tokio::sync::futures::Notified<'static> {
 
 #[derive(Default)]
 pub(crate) struct ReleaseOutcome {
-	/// A Stow began, so room is being freed.
+	/// A Stow or Warm Pod retirement is in progress. Capacity is still charged.
 	pub released_any: bool,
+	pub contended: bool,
 	/// Tasks whose live process keeps their Pod: an idle holder with a Live
 	/// preview or Background process, or an ended Task whose Pod waits for
 	/// its stop time (ADR 0181).
@@ -68,8 +73,19 @@ impl CandidateTier {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdleHolder {
+	tier: IdleHolderTier,
+	task_revision: i64,
+	run: Uuid,
+	run_revision: i64,
+}
+
 struct HolderCandidate {
+	idle: IdleHolder,
+	task_generation: i64,
 	pod_id: Uuid,
+	pod_generation: i64,
 	layer_id: Uuid,
 	task_id: Uuid,
 	tenant: String,
@@ -82,9 +98,6 @@ enum ReleaseStep {
 	LiveBlocked,
 	Skipped,
 }
-
-/// Background processes that still run.
-const ACTIVE_OPERATIONS: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
 
 /// Whether `task` runs a Live preview or a Background process in its Pod.
 /// Stowing would stop it.
@@ -118,7 +131,7 @@ async fn live_process(tx: &mut Transaction, task: Uuid) -> Result<bool> {
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATIONS))
+			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATION_STATES))
 			.and_where(Expr::cust("(o.input->>'background')::boolean IS TRUE"))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -148,22 +161,40 @@ fn is_dependency_or_reply_wait(pending: Option<&serde_json::Value>) -> bool {
 	)
 }
 
-/// Inspect `task` and lock its latest Run (`FOR UPDATE SKIP LOCKED`) when it is
+/// Discover without acquiring a page of locks. During an attempt, require
+/// the exact latest Run, even if an earlier one is also idle. It must be
 /// non-terminal and idle in dependency/reply `WAITING` or `PAUSED` with no worker
 /// lease or other active Run.
-async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<IdleHolderTier>> {
-	let Some(status) = query_scalar::<String>(
-		&Query::select()
-			.column("status")
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
-	else {
+async fn idle_holder_tier(
+	tx: &mut Transaction,
+	task: Uuid,
+	claim: bool,
+) -> Result<Option<IdleHolder>> {
+	let mut task_row = Query::select();
+	task_row
+		.columns(["status", "revision"])
+		.from("tasks")
+		.and_where(Expr::col("id").eq(Expr::value(task)));
+	let Some(task_row) = (if claim {
+		crate::database::lock_order::query_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			task_row,
+			None,
+		)
+		.await?
+	} else {
+		query(&task_row.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	}) else {
 		return Ok(None);
 	};
+	let status: String = task_row.try_get("status")?;
+	let task_revision = task_row.try_get("revision")?;
 	if matches!(
 		status.as_str(),
 		"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
@@ -172,28 +203,45 @@ async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<Idl
 	}
 	// Pick the latest Run before attempting the lock. SKIP LOCKED on the
 	// ordered history itself would fall through to an older Run.
-	let row = query(
-		&Query::select()
-			.columns(["phase", "control", "lease_owner", "pending"])
-			.from("task_executions")
-			.and_where(
-				Expr::col("id").in_subquery(
-					Query::select()
-						.column("id")
-						.from("task_executions")
-						.and_where(Expr::col("task_id").eq(Expr::value(task)))
-						.order_by("created_at", Order::Desc)
-						.order_by("id", Order::Desc)
-						.limit(1)
-						.to_owned(),
-				),
-			)
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **tx)
-	.await?;
+	let mut latest = Query::select();
+	latest
+		.columns([
+			"id",
+			"revision",
+			"phase",
+			"control",
+			"lease_owner",
+			"pending",
+		])
+		.from("task_executions")
+		.and_where(
+			Expr::col("id").in_subquery(
+				Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.order_by("created_at", Order::Desc)
+					.order_by("id", Order::Desc)
+					.limit(1)
+					.to_owned(),
+			),
+		);
+	let row = if claim {
+		crate::database::lock_order::query_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			latest,
+			None,
+		)
+		.await?
+	} else {
+		query(&latest.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	};
 	let Some(row) = row else {
 		return Ok(None);
 	};
@@ -233,12 +281,17 @@ async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<Idl
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
-	Ok(other_active.is_none().then_some(tier))
+	Ok(other_active.is_none().then_some(IdleHolder {
+		tier,
+		task_revision,
+		run: row.try_get("id")?,
+		run_revision: row.try_get("revision")?,
+	}))
 }
 
 /// Idle holders in `space` (or in every Space), largest first: Active Layers
 /// with a live Pod whose Task waits on a dependency or reply, then paused
-/// ones. Ended Tasks with a live Pod are named in `live_blocked`.
+/// ones. Only confirmed live work on an ended Task counts as a blocker.
 async fn find_candidates(
 	store: &Store,
 	tenant: &str,
@@ -256,12 +309,14 @@ async fn find_candidates(
 	let mut stmt = Query::select();
 	stmt.columns([
 		("execution_task_pods", "id"),
+		("execution_task_pods", "generation"),
 		("execution_task_pods", "layer_id"),
 		("execution_task_pods", "task_id"),
 		("execution_task_pods", "tenant"),
 		("execution_task_pods", "scratch_space_id"),
 	])
 	.column(("tasks", "status"))
+	.column(("execution_task_layers", "task_generation"))
 	.from("execution_task_pods")
 	.join(
 		JoinType::InnerJoin,
@@ -311,17 +366,24 @@ async fn find_candidates(
 			status.as_str(),
 			"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
 		) {
-			// Its Pod drains at the Task's stop time; a live process keeps it.
-			live_blocked.insert(task_id);
+			// A pending TaskEnded event alone does not prove a live process.
+			if live_process(&mut tx, task_id).await? {
+				live_blocked.insert(task_id);
+			}
 			continue;
 		}
-		let tier = match idle_holder_tier(&mut tx, task_id).await? {
-			Some(IdleHolderTier::Waiting) => CandidateTier::Waiting,
-			Some(IdleHolderTier::Paused) => CandidateTier::Paused,
-			None => continue,
+		let Some(idle) = idle_holder_tier(&mut tx, task_id, false).await? else {
+			continue;
+		};
+		let tier = match idle.tier {
+			IdleHolderTier::Waiting => CandidateTier::Waiting,
+			IdleHolderTier::Paused => CandidateTier::Paused,
 		};
 		let holder = HolderCandidate {
+			idle,
+			task_generation: row.try_get("task_generation")?,
 			pod_id,
+			pod_generation: row.try_get("generation")?,
 			layer_id,
 			task_id,
 			tenant: row.try_get("tenant")?,
@@ -349,28 +411,50 @@ async fn can_fit_in_space(
 	waiting_task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<bool> {
-	let mut tx = store
+	let tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	let leaving: HashSet<Uuid> = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(
-			TaskLayer::field_state()
-				.is_in([LayerState::Saving.as_str(), LayerState::Releasing.as_str()]),
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
+	let leaving: HashSet<Uuid> =
+		crate::database::lock_order::queries::query_all_models::<TaskLayer>(
+			&mut **locked.tx(),
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.and_where(
+					reinhardt::query::Expr::col("state")
+						.is_in([LayerState::Saving.as_str(), LayerState::Releasing.as_str()]),
+				)
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
 		)
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
+		.await?
 		.into_iter()
 		.map(|layer| layer.id)
 		.collect();
-	tx.commit().await?;
+	locked.commit().await?;
 	let existing = pods.iter().find(|p| p.task_id == Some(waiting_task));
 	let size = settings.task_capacity.unwrap_or_default();
 	let start = settings
@@ -403,21 +487,32 @@ async fn can_fit_in_space(
 
 /// Stow an idle holder's Layer (`Wait`). The Layer machine drains its Pod
 /// and the outbox saves and frees the volume, outside this transaction.
-async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseStep> {
+async fn stow_holder(
+	store: &Store,
+	holder: &HolderCandidate,
+	request: Option<&placement::Request<'_>>,
+) -> Result<ReleaseStep> {
 	let tier_label = holder.tier.label();
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(&holder.tenant)?)
-		.await?;
-	lock_space(&mut *tx, &holder.tenant, holder.space).await?;
-	let expected = match holder.tier {
-		CandidateTier::Waiting => IdleHolderTier::Waiting,
-		CandidateTier::Paused => IdleHolderTier::Paused,
+	// Cluster-wide maintenance can select a holder outside the requester's
+	// Tenant. Only that case needs both Tenants in the same physical owner.
+	let scope = if request.is_some_and(|req| req.tenant != holder.tenant) {
+		TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
+	} else {
+		TenancyScope::tenant(&holder.tenant)?
 	};
-	if idle_holder_tier(&mut tx, holder.task_id).await? != Some(expected) {
+	let mut tx = store.control_pool.begin(&scope).await?;
+	if let Some(request) = request
+		&& !request.current(&mut tx).await?
+	{
 		return Ok(ReleaseStep::Skipped);
 	}
-	if live_process(&mut tx, holder.task_id).await? {
+	// A wake and a second wait can have the same tier. Recheck both revisions
+	// before taking the Space and committing the outbox command.
+	if idle_holder_tier(&mut tx, holder.task_id, true).await? != Some(holder.idle) {
+		return Ok(ReleaseStep::Skipped);
+	}
+	let mut locked = Locked::space(tx, &holder.tenant, holder.space).await?;
+	if live_process(locked.tx(), holder.task_id).await? {
 		metrics::counter!(
 			"aidash_task_layer_offloads_total",
 			"tier" => tier_label,
@@ -426,13 +521,22 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 		.increment(1);
 		return Ok(ReleaseStep::LiveBlocked);
 	}
-	let Some(rows) = lifecycle::load(&mut tx, holder.layer_id).await? else {
+	let Some(rows) = lifecycle::load(locked.tx(), holder.layer_id).await? else {
 		return Ok(ReleaseStep::Skipped);
 	};
 	let Some(pod) = rows.pod.as_ref() else {
 		return Ok(ReleaseStep::Skipped);
 	};
-	if pod.id != holder.pod_id
+	if rows.layer.tenant != holder.tenant
+		|| rows.layer.scratch_space_id != holder.space
+		|| pod.tenant != holder.tenant
+		|| pod.scratch_space_id != holder.space
+		|| pod.id != holder.pod_id
+		|| pod.generation != holder.pod_generation
+		|| !live(pod)
+		|| rows.layer.task_generation != holder.task_generation
+		|| rows.layer.task_id != holder.task_id
+		|| rows.layer.task_ended
 		|| pod.task_id != Some(holder.task_id)
 		|| rows.layer.state != LayerState::Active.as_str()
 		|| rows.layer.discarded
@@ -442,16 +546,16 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 	// WAITING/PAUSED may mean that the first command is queued: a Pod still
 	// starting for it is about to be used.
 	if pod.state == PodState::Provisioning.as_str()
-		&& has_prepared_command(&mut *tx, holder.task_id).await?
+		&& has_prepared_command(&mut **locked.tx(), holder.task_id).await?
 	{
 		return Ok(ReleaseStep::Skipped);
 	}
 	let freed_bytes = pod.storage_bytes.max(0) as u64;
-	let applied = lifecycle::apply_rows(&mut tx, rows, &Event::Wait, Utc::now()).await?;
+	let applied = lifecycle::apply_rows(locked.tx(), rows, &Event::Wait, Utc::now()).await?;
 	if applied.step.slot.layer.state != LayerState::Saving {
 		return Ok(ReleaseStep::Skipped);
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	outbox::wake();
 	metrics::counter!(
 		"aidash_task_layer_offloads_total",
@@ -485,11 +589,22 @@ pub(crate) async fn reclaim_storage(
 	space: Uuid,
 	waiting_task: Uuid,
 ) -> Result<bool> {
+	let _pass = sweep::Pass::start("storage_release");
 	let mut live_blocked = HashSet::new();
 	let candidates =
 		find_candidates(store, tenant, space, waiting_task, false, &mut live_blocked).await?;
+	let mut blocked = None;
 	for holder in candidates {
-		match stow_holder(store, &holder).await {
+		match sweep::attempt(
+			"storage_release",
+			holder.layer_id,
+			stow_holder(store, &holder, None),
+		)
+		.await
+		{
+			Err(error) if sweep::busy(&error) => {
+				blocked.get_or_insert(error);
+			}
 			Ok(ReleaseStep::Released) => return Ok(true),
 			Ok(ReleaseStep::LiveBlocked | ReleaseStep::Skipped) => {}
 			Err(error) => {
@@ -500,10 +615,13 @@ pub(crate) async fn reclaim_storage(
 					error = %error,
 					"Pressure storage reclamation step failed; trying next candidate"
 				);
+				blocked = Some(error);
 			}
 		}
 	}
-	Ok(false)
+	// Do not let the pressure reconciler diagnose an unresolvable wait
+	// when a candidate could not be inspected.
+	blocked.map_or(Ok(false), Err)
 }
 
 pub(crate) async fn release_for_capacity(
@@ -514,11 +632,51 @@ pub(crate) async fn release_for_capacity(
 	cluster_wide: bool,
 	need: Option<&ExecutionPodSettings>,
 ) -> Result<ReleaseOutcome> {
-	// Do not evict a saved Task while an idle Warm Pod can still free room.
-	if pool::drain_unused(store, tenant, space).await? {
-		return Ok(ReleaseOutcome::default());
-	}
+	release_for_request(store, tenant, space, waiting_task, cluster_wide, need, None).await
+}
+
+/// Discovery and CSI sampling are unlocked. If pressure came from an
+/// unsent Tool, each independent writer must still own that wait episode.
+async fn release_for_request(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	waiting_task: Uuid,
+	cluster_wide: bool,
+	need: Option<&ExecutionPodSettings>,
+	request: Option<&placement::Request<'_>>,
+) -> Result<ReleaseOutcome> {
+	let _pass = sweep::Pass::start("capacity_release");
 	let mut outcome = ReleaseOutcome::default();
+	// Do not evict a saved Task while an idle Warm Pod can still free room.
+	match sweep::attempt("drain_warm", space, async {
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		if let Some(request) = request
+			&& !request.current(&mut tx).await?
+		{
+			return Ok(None);
+		}
+		pool::drain_unused(tx, tenant, space).await.map(Some)
+	})
+	.await
+	{
+		Ok(None) => return Ok(outcome),
+		Ok(Some(true)) => {
+			// The reservation remains charged until the termination report.
+			// A retire command is already in progress, just like a stow.
+			outcome.released_any = true;
+			return Ok(outcome);
+		}
+		Ok(Some(false)) => {}
+		Err(error) if sweep::busy(&error) => {
+			outcome.contended = true;
+			return Ok(outcome);
+		}
+		Err(error) => return Err(error),
+	}
 	let candidates = find_candidates(
 		store,
 		tenant,
@@ -529,18 +687,39 @@ pub(crate) async fn release_for_capacity(
 	)
 	.await?;
 	for holder in candidates {
-		if !cluster_wide
-			&& let Some(settings) = need
-			&& can_fit_in_space(store, tenant, space, waiting_task, settings).await?
-		{
-			break;
+		if !cluster_wide && let Some(settings) = need {
+			match sweep::attempt(
+				"capacity_check",
+				space,
+				can_fit_in_space(store, tenant, space, waiting_task, settings),
+			)
+			.await
+			{
+				Ok(true) => break,
+				Ok(false) => {}
+				Err(error) if sweep::busy(&error) => {
+					outcome.contended = true;
+					break;
+				}
+				Err(error) => return Err(error),
+			}
 		}
 		// The next attempt samples CSI again. A single failed placement
 		// should not offload every eligible Task in the Deployment.
 		if cluster_wide && outcome.released_any {
 			break;
 		}
-		match stow_holder(store, &holder).await? {
+		let step = sweep::attempt(
+			"capacity_release",
+			holder.layer_id,
+			stow_holder(store, &holder, request),
+		)
+		.await;
+		if step.as_ref().is_err_and(sweep::busy) {
+			outcome.contended = true;
+			continue;
+		}
+		match step? {
 			ReleaseStep::Released => {
 				outcome.released_any = true;
 			}
@@ -738,7 +917,7 @@ pub(crate) async fn notify_unresolvable(
 	if existing {
 		return Ok(());
 	}
-	let receiver = match RunInput::locked_run(&mut *tx, run_id).await {
+	let receiver = match RunInput::read_run(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(error) => return Err(error),
@@ -750,13 +929,17 @@ pub(crate) async fn notify_unresolvable(
 		"Task Pod capacity wait for Task {waiting_task} cannot resolve automatically: {reason}"
 	);
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
-	let (message, _) = Message::append_keyed(
+	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut *tx,
-		conductor_thread_id,
-		"system",
-		&content,
-		&key,
-		None,
+		crate::apps::workspaces::models::NewMessage {
+			thread: conductor_thread_id,
+			sender: "system",
+			content: &content,
+			key: Some(&key),
+			publisher: Publisher::System,
+			cause: None,
+		},
+		aidash_domain::provenance::Audience::Run(run_id),
 	)
 	.await?;
 	match RunInput::team_message(
@@ -812,7 +995,7 @@ pub(crate) async fn release_for_task_outage(
 	};
 	tx.commit().await?;
 	let outcome = release_for_capacity(store, tenant, space, waiting_task, true, None).await?;
-	if !outcome.released_any {
+	if !outcome.released_any && !outcome.contended {
 		notify_unresolvable(
 			store,
 			tenant,
@@ -832,6 +1015,7 @@ const ENDED_TASKS: [&str; 4] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED"]
 /// Periodic background pass checking K8s Pod admission stalls (`pod_admission_pending`)
 /// and waiting capacity waits across Spaces.
 pub(crate) async fn maintain(store: &Store) -> Result<()> {
+	let _pass = sweep::Pass::start("wait_release");
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
 	let pending_ops = query(
@@ -869,6 +1053,8 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			.column(("execution_task_capacity_waits", "task_id"))
 			.column(("execution_task_capacity_waits", "tenant"))
 			.column(("threads", "scratch_space_id"))
+			.column(("execution_task_capacity_waits", "kind"))
+			.column(("execution_task_capacity_waits", "since"))
 			.from("execution_task_capacity_waits")
 			.join(
 				JoinType::InnerJoin,
@@ -896,60 +1082,112 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	tx.commit().await?;
 
 	let mut seen = HashSet::new();
+	let mut outcome = Ok(());
 	for (row, cluster_wide) in pending_ops
 		.into_iter()
 		.map(|r| (r, true))
 		.chain(waits.into_iter().map(|r| (r, false)))
 	{
 		let task_id: Uuid = row.try_get("task_id")?;
-		if !seen.insert((task_id, cluster_wide)) {
+		if !seen.insert(task_id) {
 			continue;
 		}
 		let tenant: String = row.try_get("tenant")?;
 		let space: Uuid = row.try_get("scratch_space_id")?;
-		let outcome =
-			release_for_capacity(store, &tenant, space, task_id, cluster_wide, None).await?;
-		if cluster_wide
-			&& !outcome.released_any
-			&& let (Some(bound), Some(runner)) =
-				(store.in_process.get(), store.capabilities.0.runner.as_ref())
-		{
-			let policy = &bound.config.scratch_policy;
-			let mut wtx = store
-				.control_pool
-				.begin(&TenancyScope::tenant(&tenant)?)
-				.await?;
-			if let Some(space_row) = scratch::hold_for_use(&mut *wtx, &tenant, space).await?
-				&& let Ok(settings) = pod_settings(&space_row, &tenant, policy, &runner.image)
-			{
-				let _ = waits::record_with_live(
-					&mut wtx,
-					&tenant,
-					space,
-					task_id,
-					&settings,
-					Some(
-						"Pod admission pending in cluster (waiting for node or volume capacity)."
-							.into(),
-					),
-					waits::WaitKind::Cluster,
-					&outcome.live_blocked,
-				)
-				.await;
-				wtx.commit().await?;
+		// A submitted operation owns scheduler admission. A pre-placement
+		// wait has no command, and must recheck the requested size first.
+		let placement_kind = if cluster_wide {
+			None
+		} else {
+			match row.try_get::<String>("kind")?.as_str() {
+				"cluster" => Some(waits::WaitKind::Cluster),
+				"budget" if store.in_process.get().is_some() => Some(waits::WaitKind::Budget),
+				_ => None,
 			}
+		};
+		let result = sweep::attempt(
+			if cluster_wide {
+				"cluster_wait"
+			} else {
+				"space_wait"
+			},
+			task_id,
+			async {
+				if let Some(kind) = placement_kind {
+					placement::Request {
+						tenant: &tenant,
+						space,
+						task: task_id,
+						since: row.try_get("since")?,
+						kind,
+					}
+					.maintain(store)
+					.await
+				} else {
+					maintain_wait(store, &tenant, space, task_id, cluster_wide).await
+				}
+			},
+		)
+		.await;
+		if let Err(error) = result
+			&& !sweep::busy(&error)
+			&& outcome.is_ok()
+		{
+			outcome = Err(error);
 		}
-		if !outcome.released_any {
-			notify_unresolvable(
-				store,
-				&tenant,
+	}
+	outcome
+}
+
+async fn maintain_wait(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	task_id: Uuid,
+	cluster_wide: bool,
+) -> Result<()> {
+	let outcome = release_for_capacity(store, tenant, space, task_id, cluster_wide, None).await?;
+	if !outcome.contended
+		&& cluster_wide
+		&& !outcome.released_any
+		&& let (Some(bound), Some(runner)) =
+			(store.in_process.get(), store.capabilities.0.runner.as_ref())
+	{
+		let policy = &bound.config.scratch_policy;
+		let mut wtx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		if let Some(space_row) = scratch::hold_for_use(&mut *wtx, tenant, space).await?
+			&& let Ok(settings) = pod_settings(&space_row, tenant, policy, &runner.image)
+		{
+			waits::record_with_live(
+				&mut wtx,
+				tenant,
 				space,
 				task_id,
+				&settings,
+				Some(
+					"Pod admission pending in cluster (waiting for node or volume capacity)."
+						.into(),
+				),
+				waits::WaitKind::Cluster,
 				&outcome.live_blocked,
-				cluster_wide,
 			)
 			.await?;
+			wtx.commit().await?;
 		}
+	}
+	if !outcome.released_any && !outcome.contended {
+		notify_unresolvable(
+			store,
+			tenant,
+			space,
+			task_id,
+			&outcome.live_blocked,
+			cluster_wide,
+		)
+		.await?;
 	}
 	Ok(())
 }

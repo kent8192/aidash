@@ -3,6 +3,7 @@
 //! `VolumeResized`); the outbox sends the growth request and turns a
 //! definitive refusal into `GrowthRefused` (#1731).
 use super::*;
+use crate::database::sweep;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, StorageState};
 use std::collections::{HashMap, HashSet};
 
@@ -131,37 +132,55 @@ pub(crate) async fn tick(store: &Store) -> Result<()> {
 		.in_process
 		.get()
 		.ok_or_else(|| Error::Conflict("No execution policy".into()))?;
-	poll(store, &runner, &runtime.config.scratch_policy).await
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| poll(outside, store, &runner, &runtime.config.scratch_policy).await,
+	))
+	.await
 }
 
 pub(in crate::apps::execution::repositories::task_pods) async fn poll(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	runner: &impl RunnerTransport,
 	config: &crate::config::ScratchOperatorPolicy,
 ) -> Result<()> {
-	let reply = runner.request("GET", "/v2/storage-capacity", None).await;
+	let _pass = sweep::Pass::start("storage_pressure");
+	let started = std::time::Instant::now();
+	let reply = runner
+		.request(outside, "GET", "/v2/storage-capacity", None)
+		.await;
 	let response = reply.as_ref().ok().cloned().unwrap_or_default();
-	cluster::observe(store, &response);
+	// Layer samples have their own timestamps. Even if another capacity
+	// request won the cache race, interpret these with their own profile.
+	let profile = cluster::observe(store, started, &response)
+		.map(|reading| reading.profile)
+		.unwrap_or_else(|| serde_json::from_value(response.clone()).unwrap_or_default());
 	let now = Utc::now().timestamp();
-	let profile = cluster::profile(store).unwrap_or_default();
-	let mut tx = store.pool.begin(&scope()).await?;
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_task_id().is_not_null())
-		.filter(TaskPod::field_lease_expires_at().is_not_null())
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	let ids = pods.iter().filter_map(|p| p.layer_id).collect::<Vec<_>>();
-	if ids.is_empty() {
-		tx.commit().await?;
+	let maintenance = scope();
+	let (pods, layers) = store
+		.pool
+		.scoped_with(outside, &maintenance, async |tx| {
+			let pods = TaskPod::objects()
+				.filter(TaskPod::field_task_id().is_not_null())
+				.filter(TaskPod::field_lease_expires_at().is_not_null())
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?;
+			let ids = pods.iter().filter_map(|p| p.layer_id).collect::<Vec<_>>();
+			if ids.is_empty() {
+				return Ok((pods, Vec::new()));
+			}
+			let layers = TaskLayer::objects()
+				.filter(TaskLayer::field_id().is_in(ids))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?;
+			Ok((pods, layers))
+		})
+		.await?;
+	if layers.is_empty() {
 		return Ok(());
 	}
-	let layers = TaskLayer::objects()
-		.filter(TaskLayer::field_id().is_in(ids))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	tx.commit().await?;
 	let mut states = HashMap::new();
 	for layer in layers {
 		states.insert(layer.id, State::read(&layer)?);
@@ -207,20 +226,28 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 		work.push((priority, pod, reading));
 	}
 	work.sort_by_key(|(priority, pod, _)| (*priority, pod.id));
-	let mut reclaimed = HashSet::new();
+	let mut reclaimed = HashMap::new();
 	for (_, pod, reading) in work {
-		if let Err(error) = reconcile(
-			store,
-			&pod,
-			reading.as_ref(),
-			profile,
-			now,
-			&mut reclaimed,
-			config,
+		let result = sweep::attempt(
+			"storage_pressure",
+			pod.id,
+			reconcile(
+				outside,
+				store,
+				&pod,
+				reading.as_ref(),
+				profile,
+				now,
+				&mut reclaimed,
+				config,
+			),
 		)
-		.await
-		{
-			tracing::warn!(%error,pod=%pod.id,"Task Layer storage deferred");
+		.await;
+		if let Err(error) = result {
+			if !sweep::busy(&error) {
+				tracing::warn!(%error,pod=%pod.id,"Task Layer storage deferred");
+			}
+			outside.continue_after(error)?;
 		}
 	}
 	reply?;
@@ -234,14 +261,34 @@ async fn pool_room(
 	pool: &str,
 	free: u64,
 ) -> Result<(usize, u64)> {
-	lock_space(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await?;
-	let reservations = TaskLayer::objects()
+	Locked::storage_pool(tx, pool).await?;
+	let ledger = TaskLayer::objects()
 		.filter(TaskLayer::field_storage_pool().eq(Some(pool.to_owned())))
 		.filter(TaskLayer::field_pending_bytes().is_not_null())
-		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?;
+		.filter(TaskLayer::field_has_volume().eq(true));
+	// A reservation in another Space still spends this physical pool.
+	// Retain the foreground operator's existing pool-lock contract.
+	let reservations: Vec<TaskLayer> = if sweep::active() {
+		crate::database::lock_order::queries::query_all_models(
+			tx,
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("storage_pool").eq(pool.to_owned()))
+				.and_where(reinhardt::query::Expr::col("pending_bytes").is_not_null())
+				.and_where(reinhardt::query::Expr::col("has_volume").eq(true))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
+	} else {
+		ledger.all_with_executor(tx).await.map_err(DbError::from)?
+	};
 	let room = reservations.iter().fold(free, |n, row| {
 		n.saturating_sub(row.pending_bytes.unwrap_or(0) as u64)
 	});
@@ -281,14 +328,20 @@ async fn learn(
 	Ok(())
 }
 
+enum Relief {
+	Pending,
+	Exhausted,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	found: &TaskPod,
 	reading: Option<&Reading>,
 	profile: Profile,
 	now: i64,
-	reclaimed: &mut HashSet<Uuid>,
+	reclaimed: &mut HashMap<Uuid, Relief>,
 	config: &crate::config::ScratchOperatorPolicy,
 ) -> Result<()> {
 	let tenant = &found.tenant;
@@ -296,34 +349,48 @@ async fn reconcile(
 	let (Some(task), Some(layer_id)) = (found.task_id, found.layer_id) else {
 		return Ok(());
 	};
-	let mut tx = store.pool.begin(&scope()).await?;
-	let Some(object) =
-		crate::apps::workspaces::repositories::scratch::hold_for_use(&mut *tx, tenant, space)
+	let maintenance = scope();
+	let Some((woke, reclaim, overdue, held)) = store
+		.pool
+		.scoped_with(outside, &maintenance, async |tx| {
+			let Some(object) = crate::apps::workspaces::repositories::scratch::hold_for_use(
+				&mut **tx, tenant, space,
+			)
 			.await?
-	else {
-		return Ok(());
-	};
-	let Some(mut rows) = lifecycle::load(&mut tx, layer_id).await? else {
-		return Ok(());
-	};
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
-	let current = rows.pod.as_ref().is_some_and(|p| {
-		p.id == found.id
-			&& p.task_id == Some(task)
-			&& p.generation == found.generation
-			&& p.lease_expires_at.is_some_and(|d| d > Utc::now())
-	});
-	if !current
-		|| rows.layer.task_id != task
-		|| rows.layer.tenant != *tenant
-		|| rows.layer.state != LayerState::Active.as_str()
-	{
-		return Ok(());
-	}
+			else {
+				return Ok(None);
+			};
+			let Some(mut rows) = lifecycle::load(tx, layer_id).await? else {
+				return Ok(None);
+			};
+			let pods : Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+				.await
+				?;
+			let current = rows.pod.as_ref().is_some_and(|p| {
+				p.id == found.id
+					&& p.task_id == Some(task)
+					&& p.generation == found.generation
+					&& p.lease_expires_at.is_some_and(|d| d > Utc::now())
+			});
+			if !current
+				|| rows.layer.task_id != task
+				|| rows.layer.tenant != *tenant
+				|| rows.layer.state != LayerState::Active.as_str()
+			{
+				return Ok(None);
+			}
 	let mut state = State::read(&rows.layer)?;
 	let growing = rows.layer.storage_phase == StorageState::Growing.as_str();
 	if !growing {
@@ -334,27 +401,27 @@ async fn reconcile(
 	if rows.layer.storage_bytes != pod_bytes {
 		return Err(Error::Conflict("Task Layer allocation mismatch".into()));
 	}
-	let settings = effective(store, &mut *tx, tenant).await?;
-	let ceiling = rows
-		.layer
-		.storage_ceiling_bytes
-		.unwrap_or(rows.layer.storage_bytes) as u64;
-	let policy = profile.policy(&settings, ceiling);
-	let deadline = config.task_pods.capacity_wait().as_secs() as i64;
-	let mut events = Vec::new();
-	let mut reclaim = false;
-	let mut notice = None;
-	let mut used = None;
-	if let Some(r) = reading {
-		if r.requested_bytes > ceiling
-			|| r.requested_bytes > pod_bytes as u64
-			|| (growing && rows.layer.storage_pool.as_deref() != Some(&r.pool_id))
-		{
-			return Ok(());
-		}
-		let Some(sample) = state.record(r) else {
-			return Ok(());
-		};
+			let settings = effective(store, &mut **tx, tenant).await?;
+			let ceiling = rows
+				.layer
+				.storage_ceiling_bytes
+				.unwrap_or(rows.layer.storage_bytes) as u64;
+			let policy = profile.policy(&settings, ceiling);
+			let deadline = config.task_pods.capacity_wait().as_secs() as i64;
+			let mut events = Vec::new();
+			let mut reclaim = false;
+			let mut notice = None;
+			let mut used = None;
+			if let Some(r) = reading {
+				if r.requested_bytes > ceiling
+					|| r.requested_bytes > pod_bytes as u64
+					|| (growing && rows.layer.storage_pool.as_deref() != Some(&r.pool_id))
+				{
+					return Ok(None);
+				}
+				let Some(sample) = state.record(r) else {
+					return Ok(None);
+				};
 		events.push(Event::Sample {
 			urgent: sample.urgent(),
 			recovered: sample.recovered(),
@@ -406,7 +473,7 @@ async fn reconcile(
 				&& r.free_bytes.is_some()
 			{
 				let (count, room) =
-					pool_room(&mut *tx, &r.pool_id, r.free_bytes.unwrap_or_default()).await?;
+					pool_room(&mut **tx, &r.pool_id, r.free_bytes.unwrap_or_default()).await?;
 				let image = &store
 					.capabilities
 					.0
@@ -472,7 +539,7 @@ async fn reconcile(
 		}
 	} else {
 		if !settings.adaptive_storage && !growing && !rows.layer.storage_held {
-			return Ok(());
+			return Ok(None);
 		}
 		state.readings.clear();
 		state.short_since = None;
@@ -480,7 +547,7 @@ async fn reconcile(
 	}
 	let mut woke = false;
 	for event in &events {
-		let applied = lifecycle::apply_rows(&mut tx, rows, event, Utc::now()).await?;
+		let applied = lifecycle::apply_rows(tx, rows, event, Utc::now()).await?;
 		woke |= !applied.step.commands.is_empty();
 		rows = applied.rows;
 	}
@@ -500,14 +567,14 @@ async fn reconcile(
 	}
 	if held {
 		let reason=notice.get_or_insert_with(||"Task Layer low on writable space. New writes are waiting. Reads, deletion and result collection remain available.".into());
-		waits::record_storage(&mut tx, tenant, task, reason).await?;
+		waits::record_storage(tx, tenant, task, reason).await?;
 	} else {
-		waits::clear_storage(&mut tx, task).await?;
+		waits::clear_storage(tx, task).await?;
 	}
 	let mut layer = rows.layer;
 	if let Some(policy) = policy {
 		learn(
-			&mut *tx,
+			&mut **tx,
 			&mut layer,
 			policy,
 			reading.map_or(now, |r| r.observed_at),
@@ -518,26 +585,28 @@ async fn reconcile(
 	state.notice(&mut layer, notice)?;
 	state.save(&mut layer)?;
 	TaskLayer::objects()
-		.save_with_executor(&mut *tx, &layer)
+		.save_with_executor(&mut **tx, &layer)
 		.await
 		.map_err(DbError::from)?;
-	tx.commit().await?;
+	Ok(Some((woke, reclaim, overdue, held)))
+	})
+	.await? else {
+		return Ok(());
+	};
 	if woke {
 		outbox::wake();
 	}
-	if reclaim && reclaimed.insert(space) {
-		wait_release::reclaim_storage(store, tenant, space, task).await?;
+	if reclaim && let std::collections::hash_map::Entry::Vacant(entry) = reclaimed.entry(space) {
+		// A stow is asynchronous. Neither a queued stow nor a refused
+		// attempt proves a shortage to the next Task in this Space.
+		let state = entry.insert(Relief::Pending);
+		if !wait_release::reclaim_storage(store, tenant, space, task).await? {
+			*state = Relief::Exhausted;
+		}
 	}
-	if overdue && held {
-		wait_release::notify_unresolvable(
-			store,
-			tenant,
-			space,
-			task,
-			&HashSet::from([task]),
-			false,
-		)
-		.await?;
+	if overdue && held && !matches!(reclaimed.get(&space), Some(Relief::Pending)) {
+		wait_release::notify_unresolvable(store, tenant, space, task, &HashSet::new(), false)
+			.await?;
 	}
 	Ok(())
 }

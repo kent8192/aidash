@@ -2,43 +2,54 @@
 //! machine alone (`Pod::next_warm`): the seam records it and the outbox asks
 //! the Runner to prepare or retire it, repeating until the Runner answers.
 use super::*;
+use crate::database::sweep;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::scratch::execution_pod::ACTIVE_SPACE_WINDOW;
 use std::collections::BTreeSet;
 
-pub(crate) async fn reconcile(store: &Store) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
+	let _pass = sweep::Pass::start("warm_pool");
 	let Some(size) = observations::warm_pool_size() else {
 		return Ok(());
 	};
 	if size > 0 {
-		cluster::largest_free_bytes(store).await;
+		cluster::largest_free_bytes(outside, store).await;
 	}
 	let cutoff = Utc::now() - ACTIVE_SPACE_WINDOW;
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let spaces = store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let mut spaces = BTreeSet::new();
-	for row in TaskPod::objects()
-		.filter(TaskPod::field_last_active_at().gt(cutoff))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.into_iter()
-		.chain(
-			TaskPod::objects()
-				.filter(TaskPod::field_task_id().is_null())
-				.all_with_executor(&mut *tx)
+		.scoped_with(outside, &scope, async |tx| {
+			let mut spaces = BTreeSet::new();
+			for row in TaskPod::objects()
+				.filter(TaskPod::field_last_active_at().gt(cutoff))
+				.all_with_executor(&mut **tx)
 				.await
-				.map_err(DbError::from)?,
-		) {
-		spaces.insert((row.tenant, row.scratch_space_id));
-	}
-	tx.commit().await?;
+				.map_err(DbError::from)?
+				.into_iter()
+				.chain(
+					TaskPod::objects()
+						.filter(TaskPod::field_task_id().is_null())
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(DbError::from)?,
+				) {
+				spaces.insert((row.tenant, row.scratch_space_id));
+			}
+			Ok(spaces)
+		})
+		.await?;
 	for (tenant, space) in spaces {
-		if let Err(error) = reconcile_space(store, &tenant, space, size.min(16)).await {
+		if let Err(error) = sweep::attempt(
+			"warm_pool",
+			space,
+			reconcile_space(store, &tenant, space, size.min(16)),
+		)
+		.await && !sweep::busy(&error)
+		{
 			tracing::warn!(%space,%error,"warm Task Pod reconciliation failed");
 		}
 	}
@@ -119,21 +130,32 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 	else {
 		return Ok(());
 	};
-	lock_space(&mut *tx, tenant, space).await?;
-	let settings = warm_from(store, &mut tx, tenant, &object).await?;
-	let mut pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let settings = warm_from(store, locked.tx(), tenant, &object).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut pods: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let now = Utc::now();
 	let active = pods
 		.iter()
 		.any(|p| p.task_id.is_some() && live(p) && p.last_active_at > now - ACTIVE_SPACE_WINDOW);
 	let mut remaining = if active
 		&& target > 0
-		&& !storage::under_pressure(&mut *tx, space).await?
-		&& !has_waiter(&mut *tx, space).await?
+		&& !storage::under_pressure(&mut **locked.tx(), space).await?
+		&& !has_waiter(&mut **locked.tx(), space).await?
 	{
 		target
 	} else {
@@ -151,7 +173,7 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 		{
 			remaining -= 1;
 		} else if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
-			lifecycle::retire_warm(&mut tx, pod.id, now).await?;
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
 			changed = true;
 		}
 	}
@@ -174,11 +196,11 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 				settings.task_reservation,
 				now,
 			);
-			pods.push(lifecycle::insert_warm(&mut tx, row, now).await?);
+			pods.push(lifecycle::insert_warm(locked.tx(), row, now).await?);
 			changed = true;
 		}
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	if changed {
 		outbox::wake();
 	}
@@ -187,26 +209,37 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 
 /// Drain unassigned Pods before choosing a Task for offload. The Pod machine
 /// retires them and returns their charges only after the Runner confirms.
-pub(super) async fn drain_unused(store: &Store, tenant: &str, space: Uuid) -> Result<bool> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
-	lock_space(&mut *tx, tenant, space).await?;
-	let spares = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().is_null())
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?;
+pub(super) async fn drain_unused(
+	tx: crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<bool> {
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let spares: Vec<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **locked.tx(),
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(reinhardt::query::Expr::col("task_id").is_null())
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let draining = !spares.is_empty();
 	let now = Utc::now();
 	for pod in spares {
 		if pod.state != PodState::Draining.as_str() {
-			lifecycle::retire_warm(&mut tx, pod.id, now).await?;
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
 		}
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	if draining {
 		outbox::wake();
 	}

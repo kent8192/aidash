@@ -1,9 +1,9 @@
 //! A retry of the same logical Node Task continues the failed attempt's tree (#1374).
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{NewTask, Task, Thread};
 use serde_json::json;
-use std::collections::BTreeMap;
 
 struct RetryFixture {
 	store: Store,
@@ -41,6 +41,13 @@ impl RetryFixture {
 		}
 	}
 
+	async fn lock<'t>(&self, tx: &'t mut crate::database::native::Transaction) -> Locked<'t> {
+		Locked::borrow(tx, "acme", self.thread.scratch_space_id)
+			.await
+			.unwrap()
+			.with_deployment(self.store.deployment.clone())
+	}
+
 	async fn task(
 		&self,
 		parent_id: Option<Uuid>,
@@ -64,27 +71,73 @@ impl RetryFixture {
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		// A CLAIMED or RUNNING Task needs an owner; an OPEN one must not have one.
 		let owner = matches!(status, "RUNNING" | "CLAIMED").then(|| "alice".to_owned());
-		let sql = match handoff {
-			Some(handoff) => Query::update()
-				.table("tasks")
-				.value("status", status.to_owned())
-				.value("owner", owner)
-				.value("node_handoff", handoff)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
-			None => Query::update()
-				.table("tasks")
-				.value("status", status.to_owned())
-				.value("owner", owner)
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
-		};
-		crate::database::native::query(&sql)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", status.to_owned())
+					.value("owner", owner)
+					.and_where(Expr::col("id").eq(Expr::value(task.id)));
+				if let Some(handoff) = handoff {
+					update.value("node_handoff", handoff);
+				}
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		self.store.task(&self.scope, task.id).await.unwrap()
+	}
+
+	/// The Run that works on `task`, which its completion is published by.
+	async fn run(&self, task: &Task) -> Uuid {
+		let id = Uuid::new_v4();
+		let pending = aidash_domain::run_state::encode(
+			&aidash_domain::run_state::RunState::ToolCall(Box::default()),
+			&Default::default(),
+		)
+		.unwrap();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table("task_executions")
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.values_panic([
+					Expr::value(id),
+					Expr::value("acme"),
+					Expr::value(task.id),
+					Expr::value(self.thread.id),
+					Expr::value(self.thread.node.as_str()),
+					Expr::value(format!("{}/{}", self.store.deployment, self.thread.node)),
+					Expr::value("agent"),
+					Expr::value("1"),
+					Expr::value("TOOL_CALL"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		id
 	}
 
 	async fn complete(&self, task: &Task) -> String {
@@ -92,7 +145,7 @@ impl RetryFixture {
 		let mut verdict = None;
 		let mut publication = crate::apps::execution::repositories::store::Publication::default();
 		if let Some(goal) = &task.goal {
-			let run_id = Uuid::new_v4();
+			let run_id = self.run(task).await;
 			let judgment = aidash_domain::goal::Judgment {
 				verdict: aidash_domain::goal::Verdict::Met,
 				reason: "Goal met".into(),
@@ -105,6 +158,8 @@ impl RetryFixture {
 				model: None,
 				cost_nanocredits: None,
 				judged_at: Utc::now(),
+				input_digest: None,
+				identity: None,
 			};
 			let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 			crate::apps::workspaces::repositories::goals::record(&mut *tx, task.id, &record)
@@ -149,40 +204,19 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	let retry = f.task(Some(root.id), Some(handoff), "OPEN").await;
 
 	// The failed attempt wrote a tree before it stopped.
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let digest = store_blob(&f.store, b"fn main() {}").await;
+	let seeded = store_files(&f.store, space, [("backend/src/main.rs", digest)]).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let bytes = b"fn main() {}";
-	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-	bases::store_content(
-		&f.store,
-		&mut tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes)),
-	)
-	.await
-	.unwrap();
-	let seeded = bases::version(
-		&f.store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new(BTreeMap::from([(
-			"backend/src/main.rs".to_string(),
-			digest,
-		)]))
-		.unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
 	let mut layer = new_layer(
 		Uuid::new_v4(),
 		"acme",
 		space,
 		failed.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&seeded,
 		None,
 		0,
@@ -208,6 +242,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.lease_expires_at(None)
@@ -226,11 +261,12 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	tx.commit().await.unwrap();
 
 	// The Topology re-apply creates `retry`; its Layer must carry the tree.
+	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
 	let (space_ancestor, version, inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, retry.id, current)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
 			.await
+			.unwrap()
 			.unwrap();
 	assert!(
 		notice.is_some_and(|notice| notice.contains("previous attempt")),
@@ -260,6 +296,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	let lower = stint::version(&mut tx, layer.base_version_id)
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
 	let files = fold::load_base(&f.store, "acme", &lower.digest, lower.manifest_bytes as u64)
 		.await
 		.unwrap();
@@ -281,16 +318,18 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	let failed = f.task(Some(root.id), Some(handoff.clone()), "FAILED").await;
 	let retry = f.task(Some(root.id), Some(handoff), "OPEN").await;
 
+	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
 	let (_, version, inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, retry.id, current)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
 			.await
+			.unwrap()
 			.unwrap();
 	let notice = notice.expect("the retry states that its tree is gone");
 	assert!(notice.contains(&failed.id.to_string()), "{notice}");
 	assert!(notice.contains("starts from an empty base"), "{notice}");
 	assert!(inherited.is_none());
+	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",
@@ -300,7 +339,6 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	.await
 	.unwrap();
 	assert!(files.is_empty());
-	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]
@@ -315,25 +353,19 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	let item = f.task(None, None, "RUNNING").await;
 	let reader = f.task(Some(item.id), None, "RUNNING").await;
 	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let initial_digest = store_blob(&f.store, b"initial input").await;
+	let initial = store_files(&f.store, space, [("input.txt", initial_digest)]).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let initial_digest = store_blob(&f.store, &mut tx, b"initial input").await;
-	let initial = bases::version(
-		&f.store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), initial_digest)])).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
 	let mut source = new_layer(
 		Uuid::new_v4(),
 		"acme",
 		space,
 		feeder.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		None,
 		0,
@@ -343,62 +375,57 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
-	let (first_ancestor, first, _, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
-			.await
-			.unwrap();
-	assert_eq!(first.id, initial.id);
-	assert_eq!(first_ancestor, lower.id);
-	let newer_digest = store_blob(&f.store, &mut tx, b"updated input").await;
-	let newer = bases::version(
-		&f.store,
-		&mut tx,
+	let (first_ancestor, first, _, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
 		"acme",
 		space,
-		&SpaceBaseManifest::new(BTreeMap::from([("input.txt".into(), newer_digest)])).unwrap(),
-		false,
+		reader.id,
+		lower.clone(),
 	)
 	.await
+	.unwrap()
 	.unwrap();
+	assert_eq!(first.id, initial.id);
+	assert_eq!(first_ancestor.id, lower.id);
+	tx.commit().await.unwrap();
+	let newer_digest = store_blob(&f.store, b"updated input").await;
+	let newer = store_files(&f.store, space, [("input.txt", newer_digest)]).await;
+	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	assert_ne!(newer.id, first.id);
 	source.retained_version_id = Some(newer.id);
 	TaskLayer::objects()
 		.save_with_executor(&mut *tx, &source)
 		.await
 		.unwrap();
-	let (second_ancestor, second, _, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
-			.await
-			.unwrap();
+	let (second_ancestor, second, _, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reviewer.id,
+		newer,
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(first.id, second.id);
 	assert_eq!(first_ancestor, second_ancestor);
 	tx.commit().await.unwrap();
 }
 
-async fn store_blob(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	bytes: &[u8],
-) -> Digest {
-	let digest = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-	bases::store_content(
-		store,
-		tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes.to_vec())),
-	)
-	.await
-	.unwrap();
-	digest
+async fn store_blob(store: &Store, bytes: &[u8]) -> Digest {
+	fixtures::store_blobs(store, "acme", [bytes.to_vec()]).await[0]
 }
 
-async fn store_inherited_layout(
+async fn store_files<const N: usize>(
 	store: &Store,
-	tx: &mut crate::database::native::Transaction,
 	space: Uuid,
+	files: [(&str, Digest); N],
 ) -> SpaceBaseVersion {
+	let files = files.map(|(path, digest)| (path.to_owned(), digest)).into();
+	fixtures::store_version(store, "acme", space, files, false).await
+}
+
+async fn store_inherited_layout(store: &Store, space: Uuid) -> SpaceBaseVersion {
 	let layout = serde_json::to_vec(&json!({
 		"work/link": {
 			"kind": "symlink",
@@ -409,17 +436,8 @@ async fn store_inherited_layout(
 		}
 	}))
 	.unwrap();
-	let layout_digest = store_blob(store, tx, &layout).await;
-	bases::version(
-		store,
-		tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new(BTreeMap::from([("layout.json".into(), layout_digest)])).unwrap(),
-		false,
-	)
-	.await
-	.unwrap()
+	let layout = store_blob(store, &layout).await;
+	store_files(store, space, [("layout.json", layout)]).await
 }
 
 #[rstest::rstest]
@@ -434,26 +452,20 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 	let first = f.task(Some(item.id), None, "COMPLETED").await;
 	let second = f.task(Some(item.id), None, "RUNNING").await;
 
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let notes_digest = store_blob(&f.store, b"attempt one notes").await;
+	let saved_tree = store_files(&f.store, space, [("notes.txt", notes_digest)]).await;
+	let inherited = store_inherited_layout(&f.store, space).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let notes_digest = store_blob(&f.store, &mut tx, b"attempt one notes").await;
-	let saved_tree = bases::version(
-		&f.store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new(BTreeMap::from([("notes.txt".into(), notes_digest)])).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
-	let inherited = store_inherited_layout(&f.store, &mut tx, space).await;
 	let mut first_layer = new_layer(
 		Uuid::new_v4(),
 		"acme",
 		space,
 		first.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		Some(&inherited),
 		0,
@@ -464,15 +476,17 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 
 	let ancestor_id = lower.id;
 	let (ancestor, version, restored_inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, second.id, lower)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, second.id, lower)
 			.await
+			.unwrap()
 			.unwrap();
-	assert_eq!(ancestor, ancestor_id);
+	assert_eq!(ancestor.id, ancestor_id);
 	assert_eq!(
 		restored_inherited.as_ref().map(|v| v.id),
 		Some(inherited.id)
 	);
 	assert!(notice.is_some_and(|n| n.contains("saved tree")));
+	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",
@@ -482,7 +496,6 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 	.await
 	.unwrap();
 	assert_eq!(files.get("notes.txt"), Some(&notes_digest));
-	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]
@@ -498,26 +511,20 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 	let reader = f.task(Some(item.id), None, "RUNNING").await;
 	let reviewer = f.task(Some(item.id), None, "RUNNING").await;
 
+	let lower = bases::ensure(&f.store, "acme", space).await.unwrap();
+	let page_digest = store_blob(&f.store, b"page 1").await;
+	let feeder_tree = store_files(&f.store, space, [("page1.txt", page_digest)]).await;
+	let inherited = store_inherited_layout(&f.store, space).await;
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let lower = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let page_digest = store_blob(&f.store, &mut tx, b"page 1").await;
-	let feeder_tree = bases::version(
-		&f.store,
-		&mut tx,
-		"acme",
-		space,
-		&SpaceBaseManifest::new(BTreeMap::from([("page1.txt".into(), page_digest)])).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
-	let inherited = store_inherited_layout(&f.store, &mut tx, space).await;
 	let mut feeder_layer = new_layer(
 		Uuid::new_v4(),
 		"acme",
 		space,
 		feeder.id,
-		lower.id,
+		SpaceAncestor {
+			id: lower.id,
+			seq: None,
+		},
 		&lower,
 		Some(&inherited),
 		0,
@@ -528,17 +535,29 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 		.await
 		.unwrap();
 
-	let (_, reader_base, reader_inherited, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
-			.await
-			.unwrap();
+	let (_, reader_base, reader_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reader.id,
+		lower.clone(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(reader_base.id, feeder_tree.id);
 	assert_eq!(reader_inherited.as_ref().map(|v| v.id), Some(inherited.id));
 
-	let (_, reviewer_base, reviewer_inherited, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, lower)
-			.await
-			.unwrap();
+	let (_, reviewer_base, reviewer_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reviewer.id,
+		lower,
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(reviewer_base.id, feeder_tree.id);
 	assert_eq!(
 		reviewer_inherited.as_ref().map(|v| v.id),
@@ -560,55 +579,46 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	let added_path = format!("{dir}/added.txt");
 	let removed_path = format!("{dir}/removed.txt");
 
-	let s0 = {
-		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-		let initial = base(&f.store, &mut tx, "acme", space).await.unwrap();
-		let orig_digest = store_blob(&f.store, &mut tx, b"line 1\nline 2\n").await;
-		let s0 = bases::replace(
-			&f.store,
-			&mut tx,
-			"acme",
-			space,
-			Some(initial),
-			&SpaceBaseManifest::new(BTreeMap::from([(shared_path.clone(), orig_digest)])).unwrap(),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
-		s0
-	};
+	bases::ensure(&f.store, "acme", space).await.unwrap();
+	let original = store_blob(&f.store, b"line 1\nline 2\n").await;
+	let s0 = fixtures::store_version(
+		&f.store,
+		"acme",
+		space,
+		[(shared_path.clone(), original)].into(),
+		true,
+	)
+	.await;
 
 	let feeder = f.task(None, None, "RUNNING").await;
 	let item = f.task(None, None, "RUNNING").await;
 	let reader = f.task(Some(item.id), None, "RUNNING").await;
 
 	let (feeder_tree, reader_result) = {
-		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-		let feeder_shared = store_blob(&f.store, &mut tx, b"line 1\nfeeder edit\n").await;
-		let feeder_added = store_blob(&f.store, &mut tx, b"created by feeder\n").await;
-		let feeder_removed = store_blob(&f.store, &mut tx, b"temporary feeder file\n").await;
-		let feeder_tree = bases::version(
+		let feeder_shared = store_blob(&f.store, b"line 1\nfeeder edit\n").await;
+		let feeder_added = store_blob(&f.store, b"created by feeder\n").await;
+		let feeder_removed = store_blob(&f.store, b"temporary feeder file\n").await;
+		let feeder_tree = store_files(
 			&f.store,
-			&mut tx,
-			"acme",
 			space,
-			&SpaceBaseManifest::new(BTreeMap::from([
-				(shared_path.clone(), feeder_shared),
-				(added_path.clone(), feeder_added),
-				(removed_path.clone(), feeder_removed),
-			]))
-			.unwrap(),
-			false,
+			[
+				(&shared_path, feeder_shared),
+				(&added_path, feeder_added),
+				(&removed_path, feeder_removed),
+			],
 		)
-		.await
-		.unwrap();
+		.await;
 
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 		let mut feeder_layer = new_layer(
 			Uuid::new_v4(),
 			"acme",
 			space,
 			feeder.id,
-			s0.id,
+			SpaceAncestor {
+				id: s0.id,
+				seq: None,
+			},
 			&s0,
 			None,
 			0,
@@ -619,34 +629,37 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			.await
 			.unwrap();
 
-		let (_, pinned_base, _, _) =
-			fold::child_base(&f.store, &mut tx, "acme", space, reader.id, s0.clone())
-				.await
-				.unwrap();
-		assert_eq!(pinned_base.id, feeder_tree.id);
-
-		let reader_shared = store_blob(&f.store, &mut tx, b"line 1\nreader edit\n").await;
-		let reader_added = store_blob(&f.store, &mut tx, b"edited by reader\n").await;
-		let reader_result = bases::version(
-			&f.store,
-			&mut tx,
+		let (_, pinned_base, _, _) = fold::child_base(
+			&mut f.lock(&mut tx).await,
 			"acme",
 			space,
-			&SpaceBaseManifest::new(BTreeMap::from([
-				(shared_path.clone(), reader_shared),
-				(added_path.clone(), reader_added),
-			]))
-			.unwrap(),
-			false,
+			reader.id,
+			s0.clone(),
 		)
 		.await
+		.unwrap()
 		.unwrap();
+		assert_eq!(pinned_base.id, feeder_tree.id);
+
+		tx.commit().await.unwrap();
+		let reader_shared = store_blob(&f.store, b"line 1\nreader edit\n").await;
+		let reader_added = store_blob(&f.store, b"edited by reader\n").await;
+		let reader_result = store_files(
+			&f.store,
+			space,
+			[(&shared_path, reader_shared), (&added_path, reader_added)],
+		)
+		.await;
+		let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 		let mut reader_layer = new_layer(
 			Uuid::new_v4(),
 			"acme",
 			space,
 			reader.id,
-			s0.id,
+			SpaceAncestor {
+				id: s0.id,
+				seq: None,
+			},
 			&pinned_base,
 			None,
 			0,
@@ -665,8 +678,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 	let item_text = f.complete(&item).await;
 	assert!(!item_text.contains("Fold conflict"), "{item_text}");
 
-	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
+	let current = bases::ensure(&f.store, "acme", space).await.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",

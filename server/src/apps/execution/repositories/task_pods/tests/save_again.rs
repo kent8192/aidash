@@ -111,10 +111,12 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 	)
 	.await;
 	for attempt in 1..=SAVE_ATTEMPTS {
-		let key = CheckpointKey::Final(rig.slot(layer).await.layer.task_generation);
+		let task_generation = rig.slot(layer).await.layer.task_generation;
+		let key = CheckpointKey::Final(task_generation);
 		rig.step(
 			layer,
 			Event::SaveFailed {
+				task_generation,
 				checkpoint: key,
 				counted: true,
 			},
@@ -133,7 +135,7 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		let mut access = Access::begin(&rig.store, &bob).await.unwrap();
 		let refused = unsaved::save_again(&mut access, rig.space, layer, false).await;
 		assert!(
-			matches!(refused, Err(Error::Forbidden)),
+			matches!(&refused, Err(error) if error.is_forbidden()),
 			"person without thread permission must be refused: {refused:?}"
 		);
 		let _ = access.finish(refused).await;

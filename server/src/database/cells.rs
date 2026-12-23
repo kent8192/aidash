@@ -3,19 +3,21 @@
 use super::{native, native::Pool, runtime::ProcessPools};
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use std::collections::BTreeMap;
-use tokio::sync::OnceCell;
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Cells {
 	// Only the server constructs a Directory. Workers use Cells::default().
 	directory: bool,
-	groups: BTreeMap<String, (String, OnceCell<ProcessPools>)>,
+	groups: BTreeMap<String, (String, Arc<OnceCell<ProcessPools>>)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Placement {
 	pub cell: String,
 	pub home: Option<String>,
@@ -24,11 +26,359 @@ pub(crate) struct Placement {
 
 /// Credentials carry a Tenant but no Node. Take a single Directory snapshot
 /// for the search, then verify the owner's receipt in the selected Cell.
+#[derive(Clone)]
 pub(crate) struct TenantPlacements {
 	pub home: String,
 	/// Only exceptions to the original home placement. A Node that returned
 	/// home still has a move receipt and must prove it is active.
 	pub nodes: BTreeMap<String, Placement>,
+}
+
+/// Semantic role of a participating Cell in a Cross-Cell operation (ADR 0234).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CellRole {
+	Directory,
+	NodeOwner,
+}
+
+/// Every Cell one operation works in, named before the first of them is
+/// opened (ADR 0234).
+///
+/// A Cell takes part once, whatever its roles, so a Directory that also owns
+/// Nodes uses one transaction for both. Locks follow one order: home, then the
+/// Directory, then the owners by name. [`Self::open`] reserves a connection
+/// for all of them first, so an operation never waits for a connection while
+/// it holds a lock, and two operations never each hold a part of what the
+/// other needs.
+#[derive(Clone)]
+pub(crate) struct CrossCellPlan {
+	home: (String, Pool),
+	others: BTreeMap<String, (CellRole, Pool)>,
+}
+
+impl CrossCellPlan {
+	pub(crate) fn at_home(cell: &str, pool: &Pool) -> Self {
+		Self {
+			home: (cell.to_owned(), pool.clone()),
+			others: BTreeMap::new(),
+		}
+	}
+
+	pub(crate) fn with(mut self, cell: &str, role: CellRole, pool: &Pool) -> Self {
+		if cell != self.home.0 {
+			self.others
+				.entry(cell.to_owned())
+				.and_modify(|(existing, _)| *existing = role.min(*existing))
+				.or_insert_with(|| (role, pool.clone()));
+		}
+		self
+	}
+
+	/// Open a transaction in every Cell but home. The caller opens home itself
+	/// before it takes any lock; its connection is already reserved.
+	pub(crate) async fn open(self, scope: &TenancyScope) -> Result<CrossCellPrepared> {
+		if self.others.is_empty() {
+			return Ok(CrossCellPrepared::empty());
+		}
+		let mut prepared = CrossCellPrepared::empty();
+		prepared._reservation = {
+			let (home, pool) = &self.home;
+			let others = self
+				.others
+				.iter()
+				.map(|(cell, (_, pool))| (cell.as_str(), pool));
+			let participants: Vec<_> = std::iter::once((home.as_str(), pool))
+				.chain(others)
+				.collect();
+			reserve(&participants).await?
+		};
+		for (cell, (role, pool)) in self.others {
+			match pool.begin(scope).await {
+				Ok(tx) => prepared.guards.push(CellGuard {
+					cell,
+					role,
+					tx: Some(tx),
+				}),
+				Err(error) => {
+					if let Err(rollback) = prepared.rollback_all().await {
+						tracing::warn!(error = %rollback, "Cross-Cell rollback failed");
+					}
+					return Err(error);
+				}
+			}
+		}
+		Ok(prepared)
+	}
+
+	/// [`Self::open`] for an operation that owns its home transaction.
+	pub(crate) async fn open_with_home(
+		self,
+		scope: &TenancyScope,
+	) -> Result<(native::Transaction, CrossCellPrepared)> {
+		let pool = self.home.1.clone();
+		let prepared = self.open(scope).await?;
+		match pool.begin(scope).await {
+			Ok(tx) => Ok((tx, prepared)),
+			Err(error) => {
+				if let Err(rollback) = prepared.rollback_all().await {
+					tracing::warn!(error = %rollback, "Cross-Cell rollback failed");
+				}
+				Err(error)
+			}
+		}
+	}
+}
+
+/// Reserve one connection for each participant, together for all that share a
+/// backend, before any of them is opened. Every operation takes the backends
+/// in the same order.
+async fn reserve(participants: &[(&str, &Pool)]) -> Result<Vec<OwnedSemaphorePermit>> {
+	let mut backends: Vec<(&Pool, Vec<&str>)> = Vec::new();
+	for &(cell, pool) in participants {
+		match backends
+			.iter_mut()
+			.find(|(known, _)| Arc::ptr_eq(known.cross_cell_permits(), pool.cross_cell_permits()))
+		{
+			Some((_, cells)) => cells.push(cell),
+			None => backends.push((pool, vec![cell])),
+		}
+	}
+	for (pool, cells) in &backends {
+		let (required, max) = (cells.len(), pool.usage().max as usize);
+		if required > max {
+			return Err(Error::Unavailable(format!(
+				"Cross-Cell connection budget exceeded for {} (required {required}, max {max})",
+				cells.join(",")
+			)));
+		}
+	}
+	backends.sort_by_key(|(pool, _)| Arc::as_ptr(pool.cross_cell_permits()).addr());
+	let mut permits = Vec::with_capacity(backends.len());
+	for (pool, cells) in backends {
+		let wait = pool
+			.cross_cell_permits()
+			.clone()
+			.acquire_many_owned(cells.len() as u32);
+		match tokio::time::timeout(super::fair_share::ACQUIRE_TIMEOUT, wait).await {
+			Ok(permit) => permits.push(
+				permit.map_err(|_| Error::Unavailable("Cross-Cell operations ended".into()))?,
+			),
+			Err(_) => {
+				let size = pool.usage().max as usize;
+				return Err(super::fair_share::pool_busy("cross_cell", size).into());
+			}
+		}
+	}
+	Ok(permits)
+}
+
+/// One acquired Cell transaction owned by [`CrossCellPrepared`].
+pub(crate) struct CellGuard {
+	cell: String,
+	role: CellRole,
+	tx: Option<native::Transaction>,
+}
+
+impl std::ops::Deref for CellGuard {
+	type Target = native::Transaction;
+	fn deref(&self) -> &Self::Target {
+		self.tx
+			.as_ref()
+			.expect("CellGuard holds an active transaction")
+	}
+}
+
+impl std::ops::DerefMut for CellGuard {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		self.tx
+			.as_mut()
+			.expect("CellGuard holds an active transaction")
+	}
+}
+
+impl CellGuard {
+	#[cfg(test)]
+	pub(crate) fn cell(&self) -> &str {
+		&self.cell
+	}
+
+	pub(crate) fn role(&self) -> CellRole {
+		self.role
+	}
+
+	pub(crate) async fn commit(mut self) -> Result<()> {
+		if let Some(tx) = self.tx.take() {
+			tx.commit().await?;
+		}
+		Ok(())
+	}
+
+	pub(crate) async fn rollback(mut self) -> Result<()> {
+		if let Some(tx) = self.tx.take() {
+			tx.rollback().await?;
+		}
+		Ok(())
+	}
+
+	fn into_transaction(mut self) -> native::Transaction {
+		self.tx
+			.take()
+			.expect("CellGuard holds an active transaction")
+	}
+}
+
+/// Partial failure details from [`CrossCellPrepared::commit_all`], naming
+/// already-committed Cells so idempotent retry or recovery can finish the rest.
+#[derive(Debug)]
+pub(crate) struct CrossCellCommitFailure {
+	pub committed: Vec<String>,
+	pub failed_cell: String,
+	pub error: Error,
+}
+
+/// All acquired transactions of a Cross-Cell operation together with the
+/// connections it reserved and the enclosing
+/// [`aidash_application::task_group::DisposalHold`], released in reverse
+/// acquisition order on rollback or cancellation.
+pub(crate) struct CrossCellPrepared {
+	guards: Vec<CellGuard>,
+	_reservation: Vec<OwnedSemaphorePermit>,
+	_disposal_hold: Option<aidash_application::task_group::DisposalHold>,
+}
+
+impl CrossCellPrepared {
+	/// An operation that works at home alone.
+	pub(crate) fn empty() -> Self {
+		Self {
+			guards: Vec::new(),
+			_reservation: Vec::new(),
+			_disposal_hold: aidash_application::task_group::current_disposal_hold(),
+		}
+	}
+
+	/// The open transaction in `cell`. A Cell the plan did not name means that
+	/// the placement moved after the plan was made.
+	pub(crate) fn tx(&mut self, cell: &str) -> Result<&mut dyn TransactionExecutor> {
+		match self.guards.iter_mut().find(|guard| guard.cell == cell) {
+			Some(guard) => Ok(&mut ***guard),
+			None => Err(placement_changed()),
+		}
+	}
+
+	/// Take over the transaction in `cell`. Its connection stays reserved.
+	pub(crate) fn take(&mut self, cell: &str) -> Result<native::Transaction> {
+		let index = self
+			.guards
+			.iter()
+			.position(|guard| guard.cell == cell)
+			.ok_or_else(placement_changed)?;
+		Ok(self.guards.remove(index).into_transaction())
+	}
+
+	/// End the transaction in `cell` as `result` says, before home ends. Without
+	/// one, `result` stands.
+	pub(crate) async fn finish<T>(&mut self, cell: &str, result: Result<T>) -> Result<T> {
+		let Ok(tx) = self.take(cell) else {
+			return result;
+		};
+		match result {
+			Ok(value) => {
+				tx.commit().await?;
+				Ok(value)
+			}
+			Err(error) => Err(tx.abandon(error).await),
+		}
+	}
+
+	/// Commit the owners by name and the Directory last, so that no placement
+	/// can move while an owner still has to commit.
+	pub(crate) async fn commit_all(
+		mut self,
+	) -> std::result::Result<Vec<String>, CrossCellCommitFailure> {
+		let mut committed = Vec::with_capacity(self.guards.len());
+		let mut guards = std::mem::take(&mut self.guards);
+		guards.sort_by_key(|guard| guard.role == CellRole::Directory);
+		let mut iter = guards.into_iter();
+		while let Some(guard) = iter.next() {
+			let cell = guard.cell.clone();
+			let role = guard.role();
+			if let Err(error) = guard.commit().await {
+				tracing::warn!(%cell, ?role, %error, "Cross-Cell participant commit failed");
+				for remaining in iter.rev() {
+					let _ = remaining.rollback().await;
+				}
+				return Err(CrossCellCommitFailure {
+					committed,
+					failed_cell: cell,
+					error,
+				});
+			}
+			committed.push(cell);
+		}
+		Ok(committed)
+	}
+
+	pub(crate) async fn rollback_all(mut self) -> Result<()> {
+		let mut first_error = None;
+		while let Some(guard) = self.guards.pop() {
+			if let Err(error) = guard.rollback().await
+				&& first_error.is_none()
+			{
+				first_error = Some(error);
+			}
+		}
+		match first_error {
+			Some(error) => Err(error),
+			None => Ok(()),
+		}
+	}
+}
+
+pub(crate) fn placement_changed() -> Error {
+	Error::Conflict("Credential placement changed".into())
+}
+
+#[cfg(test)]
+impl CrossCellPrepared {
+	pub(crate) fn guards(&self) -> &[CellGuard] {
+		&self.guards
+	}
+}
+
+impl Drop for CrossCellPrepared {
+	fn drop(&mut self) {
+		while self.guards.pop().is_some() {}
+	}
+}
+
+/// Isolated search across Cells for an operation that holds no transaction yet
+/// (ADR 0234).
+pub(crate) struct CrossCellCoordinator;
+
+impl CrossCellCoordinator {
+	/// Search independent Cell pools in parallel inside one isolated
+	/// `TaskGroup`, cancelling and joining remaining children as soon as
+	/// `on_item` returns [`std::ops::ControlFlow::Break`].
+	pub(crate) async fn search_cells<S, T, R, F>(
+		tasks: Vec<F>,
+		state: S,
+		on_item: impl FnMut(&mut S, T) -> std::ops::ControlFlow<R> + Send + 'static,
+	) -> Result<std::result::Result<R, S>>
+	where
+		S: Send + 'static,
+		F: std::future::Future<Output = T> + Send + 'static,
+		T: Send + 'static,
+		R: Send + 'static,
+	{
+		let output = super::provider_io::search_isolated_tasks(tasks, state, on_item)
+			.await
+			.map_err(|_| Error::Unavailable("Cross-Cell search interrupted".into()))?;
+		// Neither a hit nor "found nowhere" stands once the epoch moved.
+		if output.visibility_stale {
+			return Err(Error::StaleInference);
+		}
+		Ok(output.value)
+	}
 }
 
 impl Cells {
@@ -121,7 +471,7 @@ impl Cells {
 			directory: true,
 			groups: groups
 				.into_iter()
-				.map(|(name, url)| (name, (url, OnceCell::new())))
+				.map(|(name, url)| (name, (url, Arc::new(OnceCell::new()))))
 				.collect(),
 		}
 	}
@@ -173,7 +523,6 @@ impl Cells {
 		tenant: &str,
 		thread: uuid::Uuid,
 	) -> Result<ThreadLocation> {
-		use futures_util::StreamExt;
 		let scope = TenancyScope::tenant(tenant)?;
 		let claims = Query::select()
 			.columns(["name", "cell"].map(Alias::new))
@@ -190,44 +539,52 @@ impl Cells {
 				.or_default()
 				.push(row.try_get("name")?);
 		}
-		let mut searches = futures_util::stream::FuturesUnordered::new();
-		for (cell, nodes) in candidates {
-			let scope = &scope;
-			searches.push(async move {
-				let pool = self.pool(directory, &cell).await?;
-				let sql = Query::select()
-					.column(Alias::new("node"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("tenant").eq(tenant))
-					.and_where(Expr::col("id").eq(Expr::value(thread)))
-					.and_where(Expr::col("node").is_in(nodes))
-					.to_string(PostgresQueryBuilder);
-				let found: Option<String> = native::query_scalar(&sql)
-					.scalar_optional(pool.in_scope(scope))
-					.await?;
-				Ok::<_, Error>((cell, found))
-			});
-		}
-		let mut unavailable = false;
-		while let Some(result) = searches.next().await {
-			match result {
-				Ok((cell, Some(node))) => {
-					let placement = resolve(directory, tenant, Data::Node(&node)).await?;
-					if placement.cell != cell {
-						return Err(Error::Unavailable("Thread placement changed".into()));
-					}
-					return Ok(ThreadLocation { node, placement });
+		let tasks = candidates
+			.into_iter()
+			.map(|(cell, nodes)| {
+				let cells = self.clone();
+				let directory = directory.clone();
+				let scope = scope.clone();
+				let tenant = tenant.to_owned();
+				async move {
+					let pool = cells.pool(&directory, &cell).await?;
+					let sql = Query::select()
+						.column(Alias::new("node"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("tenant").eq(tenant))
+						.and_where(Expr::col("id").eq(Expr::value(thread)))
+						.and_where(Expr::col("node").is_in(nodes))
+						.to_string(PostgresQueryBuilder);
+					let found: Option<String> = native::query_scalar(&sql)
+						.scalar_optional(pool.in_scope(&scope))
+						.await?;
+					Ok::<_, Error>((cell, found))
 				}
-				Ok((_, None)) => {}
-				Err(_) => unavailable = true,
+			})
+			.collect();
+		let outcome =
+			CrossCellCoordinator::search_cells(tasks, false, |unavailable, result| match result {
+				Ok((cell, Some(node))) => std::ops::ControlFlow::Break((cell, node)),
+				Ok((_, None)) => std::ops::ControlFlow::Continue(()),
+				Err(_) => {
+					*unavailable = true;
+					std::ops::ControlFlow::Continue(())
+				}
+			})
+			.await?;
+		match outcome {
+			Ok((cell, node)) => {
+				let placement = resolve(directory, tenant, Data::Node(&node)).await?;
+				if placement.cell != cell {
+					return Err(Error::Unavailable("Thread placement changed".into()));
+				}
+				Ok(ThreadLocation { node, placement })
 			}
-		}
-		if unavailable {
-			return Err(Error::Unavailable(
+			Err(true) => Err(Error::Unavailable(
 				"Thread placement could not be confirmed".into(),
-			));
+			)),
+			Err(false) => Err(Error::NotFound("channel unavailable".into())),
 		}
-		Err(Error::NotFound("channel unavailable".into()))
 	}
 
 	pub(crate) fn multiple(&self) -> bool {
@@ -252,14 +609,16 @@ impl Cells {
 			.fetch_all(directory.in_scope(&scope))
 			.await?;
 		// One unavailable Cell must not consume every other Node's five-second
-		// lease. Poll the independent renewals together and bound each attempt.
-		let mut renewals = futures_util::stream::FuturesUnordered::new();
+		// lease. Run the independent renewals in isolated tasks and bound each.
+		let mut tasks = Vec::with_capacity(rows.len());
 		for row in rows {
 			let tenant: String = row.try_get("tenant")?;
 			let node: String = row.try_get("name")?;
 			let home: String = row.try_get("home_cell")?;
 			let cell: String = row.try_get("cell")?;
-			renewals.push(async move {
+			let cells = self.clone();
+			let directory = directory.clone();
+			tasks.push(async move {
 				let update = async {
 					// Named sources use recovery capacity. Opposite moves
 					// must never hold both sides' last work connections
@@ -267,9 +626,9 @@ impl Cells {
 					let from = if home == "default" {
 						directory.clone()
 					} else {
-						self.named(&home).await?.recovery.clone()
+						cells.named(&home).await?.recovery.clone()
 					};
-					let to = self.pool(directory, &cell).await?;
+					let to = cells.pool(&directory, &cell).await?;
 					crate::apps::identity::services::node_purge::copy::shared::refresh(
 						&from, &to, &tenant, &node,
 					)
@@ -282,19 +641,24 @@ impl Cells {
 				}
 			});
 		}
-		use futures_util::StreamExt;
-		while renewals.next().await.is_some() {}
+		let limit = tasks.len().max(1);
+		let _ = super::provider_io::join_isolated_tasks_ordered(tasks, limit)
+			.await
+			.map_err(|_| Error::Unavailable("Cell refresh interrupted".into()))?;
 		Ok(())
 	}
 	pub(crate) async fn named(&self, cell: &str) -> Result<&ProcessPools> {
 		let (url, pools) = self.groups.get(cell).ok_or_else(|| {
 			Error::Unavailable("Cell has no configured PostgreSQL endpoint".into())
 		})?;
-		pools.get_or_try_init(|| ProcessPools::connect(url)).await
+		pools
+			.get_or_try_init(|| super::native::in_other_cell(ProcessPools::connect(url)))
+			.await
 	}
 }
 
-pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
+/// Renew the verified policy leases of Nodes served outside their Tenant home.
+pub async fn follow(store: crate::store::Store) -> Result<()> {
 	loop {
 		if let Err(error) = store.cells.refresh(&store.pool).await {
 			tracing::warn!(%error,"Cell Directory refresh unavailable");
@@ -312,14 +676,23 @@ impl Placement {
 		tenant: &str,
 		node: &str,
 	) -> Result<()> {
-		let sql = Query::select()
+		let query = Query::select()
 			.columns(["phase", "shared_revision"].map(Alias::new))
 			.from(Alias::new("cell_node_copies"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("node").eq(node))
-			.lock(reinhardt::query::LockType::Share)
-			.to_string(PostgresQueryBuilder);
-		let active = match native::query(&sql).fetch_optional(tx).await? {
+			.to_owned();
+		let active = match super::lock_order::query_optional(
+			tx,
+			super::lock_order::LockResource::CellNodeCopies,
+			vec![super::lock_order::LockKey::Text(format!("{tenant}:{node}"))],
+			super::lock_order::LockMode::Share,
+			None,
+			query,
+			None,
+		)
+		.await?
+		{
 			Some(row) => {
 				row.try_get::<String>("phase")? == "active"
 					&& (self.home.is_none()
@@ -523,6 +896,23 @@ mod tests {
 		let scope = home.tenant("healthy").await;
 		home.tenant("blocked").await;
 		second.tenant("healthy").await;
+		// The matching receipt represents a policy already mirrored to the
+		// destination before Cell refresh began retaining audit revisions.
+		let policy = serde_json::json!({"tenant":"healthy","subjects":{},"policies":[]});
+		let bundle = Query::insert()
+			.into_table("authorization_bundles")
+			.columns(["tenant", "revision", "document"])
+			.values_panic([
+				Expr::value("healthy"),
+				Expr::value(1_i64),
+				Expr::value(policy.clone()),
+			])
+			.to_string(PostgresQueryBuilder);
+		for cell in [&home, &second] {
+			let mut tx = cell.begin_in(&scope).await;
+			native::query(&bundle).execute(&mut *tx).await.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let node = NodeName::derived("healthy");
 		let directory = home.pool().await;
 		let revision = uuid::Uuid::new_v4();
@@ -595,5 +985,206 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert!(can_write().await);
+		let history = Query::select()
+			.column("document")
+			.from("authorization_revisions")
+			.and_where(Expr::col("tenant").eq("healthy"))
+			.and_where(Expr::col("revision").eq(1_i64))
+			.to_string(PostgresQueryBuilder);
+		let retained: serde_json::Value = native::query_scalar(&history)
+			.scalar_one(local.in_scope(&scope))
+			.await
+			.unwrap();
+		assert_eq!(retained, policy);
+	}
+
+	#[tokio::test]
+	async fn cross_cell_prepared_empty_commits_cleanly() {
+		let committed = CrossCellPrepared::empty().commit_all().await.unwrap();
+		assert!(committed.is_empty());
+	}
+
+	async fn sized(db: &DatabaseFixture, connections: u32) -> Pool {
+		let options = db.pool().await.connect_options();
+		Pool::from(
+			sqlx::postgres::PgPoolOptions::new()
+				.max_connections(connections)
+				.acquire_timeout(std::time::Duration::from_secs(10))
+				.connect_with(options.as_ref().clone())
+				.await
+				.unwrap(),
+		)
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cross_cell_budget_rejects_undersized_pool_before_opening_any_cell(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let scope = db.tenant("budget-exceeded").await;
+		// Home and the owner are two names for one backend of one connection.
+		let pool = sized(&db, 1).await;
+		let error = CrossCellPlan::at_home("home", &pool)
+			.with("owner", CellRole::NodeOwner, &pool)
+			.open(&scope)
+			.await
+			.err()
+			.expect("oversized Cross-Cell plan must be refused");
+		assert!(
+			matches!(error, Error::Unavailable(ref message) if message.contains("connection budget")),
+			"unexpected error: {error}"
+		);
+		assert_eq!(pool.cross_cell_permits().available_permits(), 1);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cross_cell_plan_opens_each_cell_once_and_commits_the_directory_last(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		third: DatabaseFixture,
+	) {
+		let (home, directory, owner) = (database.await, second.await, third.await);
+		let scope = home.tenant("cross-cell-order").await;
+		directory.tenant("cross-cell-order").await;
+		owner.tenant("cross-cell-order").await;
+		let (home, directory, owner) = (
+			home.pool().await,
+			directory.pool().await,
+			owner.pool().await,
+		);
+		let plan = CrossCellPlan::at_home("cell-h", &home)
+			.with("cell-h", CellRole::NodeOwner, &home)
+			.with("cell-z", CellRole::NodeOwner, &owner)
+			.with("default", CellRole::NodeOwner, &directory)
+			.with("default", CellRole::Directory, &directory);
+		let max = |pool: &Pool| pool.usage().max as usize;
+		let (home_tx, prepared) = plan.clone().open_with_home(&scope).await.unwrap();
+		assert_eq!(
+			prepared
+				.guards()
+				.iter()
+				.map(|guard| (guard.cell(), guard.role()))
+				.collect::<Vec<_>>(),
+			vec![
+				("cell-z", CellRole::NodeOwner),
+				("default", CellRole::Directory),
+			]
+		);
+		for pool in [&home, &directory, &owner] {
+			assert_eq!(pool.cross_cell_permits().available_permits(), max(pool) - 1);
+		}
+		assert_eq!(
+			prepared.commit_all().await.unwrap(),
+			vec!["cell-z".to_owned(), "default".to_owned()]
+		);
+		home_tx.commit().await.unwrap();
+
+		let ordered = CrossCellPlan::at_home("cell-h", &home)
+			.with("cell-a", CellRole::Directory, &directory)
+			.with("cell-z", CellRole::NodeOwner, &owner);
+		assert_eq!(
+			ordered
+				.open(&scope)
+				.await
+				.unwrap()
+				.commit_all()
+				.await
+				.unwrap(),
+			vec!["cell-z".to_owned(), "cell-a".to_owned()],
+			"the Directory commits last even when its name sorts first"
+		);
+
+		let (home_tx, prepared) = plan.open_with_home(&scope).await.unwrap();
+		prepared.rollback_all().await.unwrap();
+		home_tx.rollback().await.unwrap();
+		for pool in [&home, &directory, &owner] {
+			assert_eq!(pool.cross_cell_permits().available_permits(), max(pool));
+		}
+	}
+
+	/// Each operation has the other's home as its owner. Without a common
+	/// reservation both would open one Cell and wait for the second.
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn opposite_cross_cell_operations_never_hold_half_of_each_others_connections(
+		#[future] database: DatabaseFixture,
+		#[future]
+		#[from(database)]
+		second: DatabaseFixture,
+	) {
+		let (first, second) = (database.await, second.await);
+		let scope = first.tenant("opposite-cells").await;
+		second.tenant("opposite-cells").await;
+		let left = sized(&first, 1).await;
+		let right = sized(&second, 1).await;
+		let operation = async |home: (&'static str, Pool), owner: (&'static str, Pool)| {
+			for _ in 0..20 {
+				let (home_tx, prepared) = CrossCellPlan::at_home(home.0, &home.1)
+					.with(owner.0, CellRole::NodeOwner, &owner.1)
+					.open_with_home(&scope)
+					.await?;
+				tokio::task::yield_now().await;
+				prepared
+					.commit_all()
+					.await
+					.map_err(|failure| failure.error)?;
+				home_tx.commit().await?;
+			}
+			Ok::<_, Error>(())
+		};
+		tokio::time::timeout(std::time::Duration::from_secs(8), async {
+			tokio::try_join!(
+				operation(("left", left.clone()), ("right", right.clone())),
+				operation(("right", right.clone()), ("left", left.clone())),
+			)
+		})
+		.await
+		.expect("neither operation may wait for a connection the other one holds")
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn cross_cell_search_cancels_remaining_tasks_on_first_match() {
+		let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+		let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+		struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+		impl Drop for NotifyOnDrop {
+			fn drop(&mut self) {
+				if let Some(tx) = self.0.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+
+		type Search =
+			std::pin::Pin<Box<dyn std::future::Future<Output = Option<&'static str>> + Send>>;
+		let slow: Search = Box::pin(async move {
+			let _guard = NotifyOnDrop(Some(dropped_tx));
+			let _ = started_tx.send(());
+			std::future::pending::<Option<&'static str>>().await
+		});
+		let fast: Search = Box::pin(async move {
+			let _ = started_rx.await;
+			Some("found")
+		});
+		let outcome =
+			CrossCellCoordinator::search_cells(vec![slow, fast], (), |_, item| match item {
+				Some(found) => std::ops::ControlFlow::Break(found),
+				None => std::ops::ControlFlow::Continue(()),
+			})
+			.await
+			.unwrap();
+		assert_eq!(outcome, Ok("found"));
+		tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+			.await
+			.expect("losing Cross-Cell search task must be cancelled and dropped")
+			.unwrap();
 	}
 }

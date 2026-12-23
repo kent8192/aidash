@@ -26,6 +26,11 @@ BEGIN
   IF to_regclass('public.node_names') IS NOT NULL THEN
     GRANT SELECT (name, tenant, created_at) ON public.node_names TO aidash_worker;
   END IF;
+  -- The table grants below exclude views. Worker session lookups use
+  -- this invoker-rights view over the Run and its execution scope.
+  IF to_regclass('public.core_run_scopes') IS NOT NULL THEN
+    GRANT SELECT (run_id, tenant, area_id) ON public.core_run_scopes TO aidash_worker;
+  END IF;
   -- Share only the owner's application relations and only the DML actually
   -- held by the server. This also upgrades retained server-only ACLs.
   FOR g IN
@@ -47,15 +52,17 @@ BEGIN
     RETURN;
   END IF;
   FOR g IN SELECT * FROM (VALUES
-    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
-    ('aidash_egress', 'SELECT (id, tenant, duty_id)', ARRAY['tasks']),
+    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_heartbeats','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
+    ('aidash_egress', 'SELECT (id, tenant, duty_id, parent_id, thread_id, node_handoff_card_id)', ARRAY['tasks']),
+    ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['run_interventions']),
+    ('aidash_egress', 'INSERT', ARRAY['card_intervention_requests']),
     ('aidash_egress', 'SELECT, UPDATE (pinned_version, scopes, access_expires_at, state, updated_at, revision)', ARRAY['oauth_connections']),
     ('aidash_egress', 'SELECT, INSERT', ARRAY['egress_scope_refusals','egress_scope_events','events']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['egress_requests','egress_scope_state','egress_scope_daily']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE, DELETE', ARRAY['egress_scope_connections']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE (sent_bytes, received_bytes, cost_nanocredits)', ARRAY['egress_usage_daily']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE (spent_nanocredits, unpriced_calls)', ARRAY['budget_spend']),
-    ('aidash_egress', 'SELECT, UPDATE (pending, control, error, revision, control_revision, control_source, updated_at)', ARRAY['task_executions']),
+    ('aidash_egress', 'SELECT, UPDATE (pending, control, causes, revision, control_revision, control_source, updated_at)', ARRAY['task_executions']),
     ('aidash_egress', 'SELECT, UPDATE (state)', ARRAY['dependency_outages']),
     ('aidash_preview', 'SELECT', ARRAY['reinhardt_migrations','core_previews','human_requests','authorization_execution','node_registrations','authorization_peer_mappings','authorization_remote_admissions','deployment_key_rollovers','dashboard_mappings']),
     ('aidash_preview', 'SELECT (name, tenant)', ARRAY['node_names']),
@@ -72,13 +79,29 @@ BEGIN
     ('aidash_preview', 'SELECT, UPDATE', ARRAY['core_live_previews']),
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
-    ('aidash_preview', 'SELECT, UPDATE (error)', ARRAY['task_executions']),
+    ('aidash_preview', 'SELECT, UPDATE (causes)', ARRAY['task_executions']),
     ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
   CROSS JOIN LATERAL unnest(relations) AS t(rel)
   WHERE to_regclass(format('public.%I', rel)) IS NOT NULL
   LOOP
+    -- A migration test may stop the history before a granted column exists
+    -- (`causes` arrives in execution 0310). Skip that grant loudly; a
+    -- migration that reaches head grants it.
+    IF EXISTS (
+      SELECT 1
+      FROM regexp_matches(g.privileges, '\(([^)]*)\)', 'g') AS list(cols)
+      CROSS JOIN LATERAL unnest(string_to_array(list.cols[1], ',')) AS col(name)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = format('public.%I', g.rel)::regclass
+          AND attname = btrim(col.name) AND NOT attisdropped
+      )
+    ) THEN
+      RAISE WARNING 'gateway grant to % on % skipped: a column in (%) does not exist', g.role_name, g.rel, g.privileges;
+      CONTINUE;
+    END IF;
     IF g.privileges LIKE '%UPDATE (%' THEN
       EXECUTE format('REVOKE UPDATE ON TABLE public.%I FROM %I', g.rel, g.role_name);
     END IF;

@@ -84,9 +84,24 @@ pub(super) async fn transfer(
 			.expr(Expr::value(1_i32))
 			.from(Alias::new(table))
 			.limit(0)
-			.lock_exclusive()
-			.to_string(PostgresQueryBuilder);
-		target.fetch_all(&lock, vec![]).await?;
+			.to_owned();
+		let resource = crate::database::lock_order::LockResource::from_table(table)
+			.unwrap_or(crate::database::lock_order::LockResource::Nodes);
+		// The tables come in descriptor order. This reads no row, so a late one
+		// is never refused for a row lock.
+		let keys = vec![crate::database::lock_order::LockKey::All];
+		let behavior = crate::database::lock_order::late_in(target, resource, &keys).await?;
+		crate::database::lock_order::query_all(
+			target,
+			resource,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			lock,
+			None,
+			None,
+		)
+		.await?;
 		let relation =
 			|| Expr::cust_with_values("?::regclass", [Expr::value(format!("public.{table}"))]);
 		let catalog = Query::select()
@@ -168,17 +183,7 @@ pub(super) async fn transfer(
 	}
 	let order = restore_order(target, &inserts).await?;
 	if let Some(previous) = previous {
-		for &table in order.tables.iter().rev() {
-			if table == "nodes" {
-				continue;
-			}
-			let predicate = selection(table, previous)?.expect("same table selection");
-			let (sql, values) = Query::delete()
-				.from_table(Alias::new(table))
-				.and_where(predicate)
-				.build(PostgresQueryBuilder);
-			target.execute(&sql, convert_values(values)).await?;
-		}
+		clear_previous(target, &order.tables, previous).await?;
 	}
 	for table in order.tables {
 		target.execute(&inserts[table], vec![]).await?;
@@ -220,6 +225,77 @@ pub(super) async fn transfer(
 			.restart(Some(next))
 			.to_string(PostgresQueryBuilder);
 		target.execute(&restart, vec![]).await?;
+	}
+	Ok(())
+}
+
+/// Ownership may follow a logical link without a database FK. For instance,
+/// deleting task_executions first hides its run_activations from the selector.
+/// Capture the locked rows before deleting any parent, within this transaction.
+async fn clear_previous(
+	target: &mut dyn TransactionExecutor,
+	tables: &[&'static str],
+	previous: &Owners<'_>,
+) -> Result<()> {
+	// Reinhardt has no CREATE TEMP TABLE ... ON COMMIT DROP for PostgreSQL tids.
+	target.execute(
+		"CREATE TEMP TABLE prior_node_rows (relation text, location tid, PRIMARY KEY (relation, location)) ON COMMIT DROP",
+		vec![],
+	).await?;
+	let mut lock_tables: Vec<&'static str> =
+		tables.iter().copied().filter(|t| *t != "nodes").collect();
+	lock_tables.sort_by_key(|table| {
+		(
+			crate::database::lock_order::LockResource::from_table(table)
+				.map_or(u16::MAX, |resource| resource.rank().0),
+			*table,
+		)
+	});
+	for table in lock_tables {
+		let mut prior = Query::select();
+		prior
+			.expr(Expr::value(table))
+			.column("ctid")
+			.from(Alias::new(table))
+			.and_where(selection(table, previous)?.expect("same table selection"));
+		let resource = crate::database::lock_order::LockResource::from_table(table)
+			.unwrap_or(crate::database::lock_order::LockResource::Nodes);
+		crate::database::lock_order::queries::lock_cte(
+			&mut prior,
+			crate::database::lock_order::LockMode::Update,
+		);
+		let (sql, values) = Query::insert()
+			.into_table(("pg_temp", "prior_node_rows"))
+			.columns(["relation", "location"])
+			.from_subquery(prior)
+			.build(PostgresQueryBuilder);
+		crate::database::lock_order::queries::query_cte_all(
+			target,
+			vec![(
+				resource,
+				crate::database::lock_order::LockKey::All,
+				crate::database::lock_order::LockMode::Update,
+			)],
+			&sql,
+			values,
+		)
+		.await?;
+	}
+	for &table in tables.iter().rev() {
+		if table == "nodes" {
+			continue;
+		}
+		let mut prior = Query::select();
+		prior
+			.column("location")
+			.from(("pg_temp", "prior_node_rows"))
+			.and_where(Expr::col("relation").eq(table));
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new(table))
+			.and_where(Expr::col("tenant").eq(previous.tenant))
+			.and_where(Expr::col("ctid").in_subquery(prior))
+			.build(PostgresQueryBuilder);
+		target.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }

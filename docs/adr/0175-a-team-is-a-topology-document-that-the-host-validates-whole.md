@@ -4,6 +4,8 @@ Amended by ADR 0207 (2026-12-11): the document names no shape. The host neither 
 
 [ADR 0216](0216-return-held-work-before-failing-a-team.md) amends how the host handles a Participant that ends while holding work.
 
+[ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md) amends Topology Requests to give them a Card-scoped open/resolved lifecycle with mandatory ADR 0218 resolution effects for Participant senders, explicit `resolves` linkage separate from human approval evidence (`request`), a dedicated `request_reply` decline/answer path, and a separate Conductor Question (`conductor_ask`) for non-structural clarifications.
+
 Decided on 2026-12-01 and 2026-12-02 in the topology grilling (#1271, decisions 20 to 33 and 44 to 58). ADR 0110 gave a Subnode a leader, members and an allowance, and one way for work to move: the leader's Run takes every Task, and members may write to the creator. Agents could work side by side but not with each other. A chain, a critique or a shared board could be imitated only by a coordinating model that relayed everything. Building a team took several calls, and each refusal named one fault: seven attempts on 2026-11-06 and nine in a rehearsal on 2026-11-21 before a team stood.
 
 ## Decisions

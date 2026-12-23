@@ -2,7 +2,7 @@
 //! what each flow made, and one action stops a flow (#1012, ADR 0143).
 use super::*;
 use aidash_server::apps::identity::services::nodes::agent_tool as node_tool;
-use aidash_server::apps::workspaces::services::duties::agent_tool as duty_tool;
+use common::duty_tools::agent_tool as duty_tool;
 use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
 
 /// The fixture's policy with `deny` added: actions refused to `subjects`.
@@ -331,7 +331,8 @@ async fn stopping_a_flow_cancels_a_tick_that_commits_while_the_stop_waits(
 	super::duty_tests::make_due(&c, id).await;
 	let browser = common::BrowserMapping::new(&c.f, "acme", "alice").await;
 	let pool = c.f.store.pool.fixture_driver();
-	let (thread_lock, blocker) = super::lifecycle_tests::hold_thread_lock(pool, thread).await;
+	let (thread_lock, blocker) =
+		super::lifecycle_tests::hold_thread_lock(&c.f.store.pool, thread).await;
 	let scheduler =
 		aidash_server::apps::workspaces::services::duties::pass(&c.f, chrono::Utc::now());
 	let stop = async {

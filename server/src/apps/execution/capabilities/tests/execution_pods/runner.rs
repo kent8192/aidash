@@ -24,6 +24,7 @@ pub struct Command {
 
 #[derive(Default)]
 pub struct State {
+	pub uploads: BTreeMap<String, Vec<u8>>,
 	/// The Scratch Space as the Pod sees it.
 	pub files: BTreeMap<String, Vec<u8>>,
 	pub applied_patches: usize,
@@ -34,6 +35,8 @@ pub struct State {
 	/// Task Pods accepted by ensure, keyed by Pod id. The observation poll
 	/// lists each one as started (#1731 contract).
 	pub pods: BTreeMap<String, Value>,
+	/// Accept ensure but withhold Running until the test releases startup.
+	pub delay_pod_start: bool,
 	/// The volume claim of each Task Layer, keyed by Layer id. The poll lists
 	/// them; `/v2/layer/release` deletes one.
 	pub claims: BTreeMap<String, String>,
@@ -50,6 +53,11 @@ pub struct State {
 	/// The submit reply is lost: the request never reaches the journal and
 	/// the caller sees a broken response.
 	pub submit_lost: bool,
+	/// The next submit reaches the journal, but its reply is lost (#1822).
+	pub submit_reply_lost: bool,
+	/// The journal holds the submit under this Run credential instead of the
+	/// one sent, as a Runner holding an earlier request for the id does.
+	pub journaled_credential: Option<String>,
 	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
@@ -74,8 +82,6 @@ pub struct State {
 	pub page_instance: Option<uuid::Uuid>,
 	/// Deployment probe fields `/v1/health` reports beside the identity.
 	pub probe: Value,
-	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
-	pub check: Option<Value>,
 	/// Pod-time allocation receipts the Runner has not had acknowledged.
 	pub allocations: Vec<Value>,
 	/// Model replies, oldest first. An empty script answers "Done.".
@@ -141,6 +147,7 @@ impl State {
 }
 
 pub struct FakeRunner {
+	staging: Option<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 	pub worker: MockServiceWorker,
 	pub state: Arc<Mutex<State>>,
 }
@@ -163,7 +170,7 @@ fn broken() -> MockResponse {
 }
 
 /// A ustar archive of `entries`, as a Runner snapshot streams it.
-fn tar(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+pub(super) fn tar(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
 	let mut out = Vec::new();
 	for (path, data) in entries {
 		let mut header = [0u8; 512];
@@ -197,6 +204,7 @@ fn task_route(path: &str) -> String {
 impl FakeRunner {
 	pub fn new() -> Self {
 		let runner = Self {
+			staging: None,
 			worker: MockServiceWorker::new(),
 			state: Arc::default(),
 		};
@@ -204,9 +212,21 @@ impl FakeRunner {
 		runner
 	}
 
+	pub fn with_staging() -> Arc<Self> {
+		super::runner_profile();
+		let mut runner = Self::new();
+		runner.staging = Some(Mutex::new(None));
+		Arc::new(runner)
+	}
+
 	pub async fn start(&self) -> String {
 		self.worker.start().await;
-		self.worker.url()
+		let Some(staging) = &self.staging else {
+			return self.worker.url();
+		};
+		let (endpoint, task) = staging_endpoint(self.worker.url(), self.state.clone()).await;
+		*staging.lock().unwrap() = Some(task);
+		endpoint
 	}
 
 	pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -327,37 +347,6 @@ impl FakeRunner {
 			}
 			None => error(refusal(503, "runner_unavailable")),
 		});
-		// The per-command `/v1` path, which only Completion Checks still use.
-		self.route("/v1/operations", |state, _| {
-			state
-				.check
-				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
-			reply(json!({"status":"accepted","stdout":""}))
-		});
-		for (pattern, answer) in [
-			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
-			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
-			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
-		] {
-			let state = self.state.clone();
-			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
-			let handler = if answer == "observe" {
-				rest::get(matcher)
-			} else {
-				rest::post(matcher)
-			};
-			self.worker
-				.handle(handler.respond_with(move |_: &InterceptedRequest| {
-					let state = state.lock().unwrap();
-					match (answer, &state.check) {
-						(_, None) => error(refusal(404, "absent")),
-						("observe", Some(check)) => reply(check.clone()),
-						("ack", Some(_)) => reply(json!({"acknowledged": true})),
-						(_, Some(_)) => reply(json!({"status":"cancelled",
-							"termination_confirmed":true,"executed":false})),
-					}
-				}));
-		}
 		self.get_route("/v1/allocations/receipts", |state| {
 			let Some(instance) = state.page_instance.or(state.instance) else {
 				return error(refusal(503, "runner_unavailable"));
@@ -435,7 +424,8 @@ impl FakeRunner {
 						"pod_id": row["pod_id"], "task_layer_id": row["task_layer_id"],
 						"pod_generation": row["generation"], "task_generation": row["task_generation"],
 						"uid": format!("uid-{}", row["pod_id"].as_str().unwrap_or_default()),
-						"node": "node-1", "ready": row["ready"], "claim_uid": row["claim_uid"],
+						"node": "node-1", "ready": !state.delay_pod_start && row["ready"] == true,
+						"claim_uid": row["claim_uid"],
 						"reservation": null, "capacity": null,
 					})
 				})
@@ -450,7 +440,8 @@ impl FakeRunner {
 				.collect();
 			reply(json!({
 				"boot": uuid::Uuid::from_u128(1), "next": 0,
-				"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+				"observed_at": chrono::Utc::now().timestamp(),
+				"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 				"snapshot": {"pods": pods, "volumes": volumes,
 					"nodes": [{"name": "node-1", "uid": "node-uid", "boot_id": "boot-1"}]},
 				"observations": [],
@@ -566,7 +557,8 @@ impl FakeRunner {
 				return broken();
 			}
 			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
-			// The Runner compares the whole body of a repeated submit.
+			// Stricter than the Runner, which leaves the Run credential out of a
+			// command's identity (#1822): a resend must repeat the whole body.
 			if let Some(existing) = state.commands.get(&id) {
 				if existing.request != *body {
 					return error(refusal(409, "command_conflict"));
@@ -574,13 +566,20 @@ impl FakeRunner {
 				return reply(existing.result.clone());
 			}
 			let result = state.command_result(body);
+			let mut request = body.clone();
+			if let Some(credential) = &state.journaled_credential {
+				request["proxy_credential"] = json!(credential);
+			}
 			state.commands.insert(
 				id,
 				Command {
-					request: body.clone(),
+					request,
 					result: result.clone(),
 				},
 			);
+			if std::mem::take(&mut state.submit_reply_lost) {
+				return broken();
+			}
 			reply(result)
 		});
 		self.route("/v2/commands/result", |state, body| {
@@ -791,4 +790,87 @@ impl FakeRunner {
 			reply(json!({"changed": changed}))
 		});
 	}
+}
+
+impl Drop for FakeRunner {
+	fn drop(&mut self) {
+		if let Some(staging) = &self.staging
+			&& let Some(task) = staging.lock().unwrap().take()
+		{
+			task.abort();
+		}
+	}
+}
+
+/// MSW has no HEAD handler. Serve the small, single-segment Space Base
+/// uploads here and forward the rest of this fixture's traffic to MSW.
+async fn staging_endpoint(
+	upstream: String,
+	state: Arc<Mutex<State>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+	use http_body_util::{BodyExt as _, Full};
+	use hyper::{
+		Method, Request, Response,
+		body::{Bytes, Incoming},
+		server::conn::http1,
+		service::service_fn,
+	};
+	use hyper_util::rt::TokioIo;
+	use sha2::{Digest as _, Sha256};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let client = reqwest::Client::new();
+	let task = tokio::spawn(async move {
+		while let Ok((stream, _)) = listener.accept().await {
+			let client = client.clone();
+			let upstream = upstream.clone();
+			let state = state.clone();
+			let service = service_fn(move |request: Request<Incoming>| {
+				let client = client.clone();
+				let upstream = upstream.clone();
+				let state = state.clone();
+				async move {
+					let (parts, body) = request.into_parts();
+					let bytes = body.collect().await.unwrap().to_bytes();
+					if let Some((_, digest)) = parts.uri.path().split_once("/base/blobs/") {
+						let mut state = state.lock().unwrap();
+						let mut response = Response::builder();
+						match parts.method {
+							Method::HEAD => {
+								let size = state.uploads.get(digest).map(Vec::len);
+								response = response.header("Upload-Offset", size.unwrap_or(0));
+								if let Some(size) = size {
+									response = response.header("Upload-Length", size);
+								}
+							}
+							Method::PATCH => {
+								assert_eq!(parts.headers["Upload-Offset"], "0");
+								assert_eq!(parts.headers["Upload-Length"], bytes.len().to_string());
+								assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+								state.uploads.insert(digest.to_owned(), bytes.to_vec());
+								response =
+									response.status(204).header("Upload-Offset", bytes.len());
+							}
+							method => panic!("unexpected staging method {method}"),
+						}
+						return Ok::<_, reqwest::Error>(
+							response.body(Full::new(Bytes::new())).unwrap(),
+						);
+					}
+					let reply = client
+						.request(parts.method, format!("{upstream}{}", parts.uri))
+						.headers(parts.headers)
+						.body(bytes)
+						.send()
+						.await?;
+					let mut response = Response::builder().status(reply.status());
+					*response.headers_mut().unwrap() = reply.headers().clone();
+					Ok(response.body(Full::new(reply.bytes().await?)).unwrap())
+				}
+			});
+			tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+		}
+	});
+	(url, task)
 }

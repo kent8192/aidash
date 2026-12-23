@@ -7,9 +7,125 @@
 use super::{final_completion::running, *};
 use crate::apps::execution::models::RunInput;
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::deliverable::Completion;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::task::JoinSet;
+
+mod contention;
+mod finalization;
+mod placement;
+
+#[derive(Default)]
+struct StubState {
+	largest_free_bytes: Option<u64>,
+	calls: Vec<String>,
+	refresh: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<u64>>>,
+	checkpoint_gate: Option<Arc<super::machines::Gate>>,
+}
+
+// A0 uses the normal TLS client, including detached CSI observations.
+async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let mut server = JoinSet::new();
+	server.spawn(async move {
+		let mut connections = JoinSet::new();
+		while let Ok((mut stream, _)) = listener.accept().await {
+			while let Some(result) = connections.try_join_next() {
+				result.unwrap();
+			}
+			let state = state.clone();
+			connections.spawn(async move {
+				let mut header = Vec::new();
+				while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+					let mut chunk = [0; 4096];
+					let read = stream.read(&mut chunk).await.unwrap_or(0);
+					if read == 0 {
+						return;
+					}
+					header.extend_from_slice(&chunk[..read]);
+				}
+				let path = String::from_utf8_lossy(&header)
+					.split_whitespace()
+					.nth(1)
+					.unwrap()
+					.to_owned();
+				let split = header.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+				let length = String::from_utf8_lossy(&header[..split])
+					.lines()
+					.filter_map(|line| line.split_once(':'))
+					.find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+					.map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+				if header.len() < split + length {
+					let mut rest = vec![0; split + length - header.len()];
+					stream.read_exact(&mut rest).await.unwrap();
+				}
+				let (free, refresh, gate) = {
+					let mut stub = state.lock().unwrap();
+					stub.calls.push(path.clone());
+					(
+						stub.largest_free_bytes,
+						if path == "/v2/storage-capacity" {
+							stub.refresh.take()
+						} else {
+							None
+						},
+						stub.checkpoint_gate.clone(),
+					)
+				};
+				let (status, kind, body) = if path == "/v2/storage-capacity" {
+					let free = if let Some(sender) = refresh {
+						let (tx, rx) = tokio::sync::oneshot::channel();
+						sender.send(tx).unwrap();
+						let free = rx.await.unwrap();
+						state.lock().unwrap().largest_free_bytes = Some(free);
+						Some(free)
+					} else {
+						free
+					};
+					(
+						"200 OK",
+						"application/json",
+						json!({"largest_free_bytes":free}).to_string().into_bytes(),
+					)
+				} else if path.ends_with("/layer/checkpoint") {
+					if let Some(gate) = gate {
+						gate.entered.notify_one();
+						gate.release.notified().await;
+					}
+					(
+						"200 OK",
+						"application/x-tar",
+						tar(&[("work/shared/source.txt", b"preserved")]),
+					)
+				} else if path.ends_with("/layer/release") {
+					(
+						"200 OK",
+						"application/json",
+						json!({"released":true}).to_string().into_bytes(),
+					)
+				} else {
+					(
+						"404 Not Found",
+						"application/json",
+						json!({"code":"not_found"}).to_string().into_bytes(),
+					)
+				};
+				let mut response = format!(
+					"HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+					body.len()
+				)
+				.into_bytes();
+				response.extend(body);
+				let _ = stream.write_all(&response).await;
+			});
+		}
+	});
+	(url, server)
+}
 
 fn pending_for_phase(phase: &str) -> Value {
 	use aidash_domain::run_state::{
@@ -30,39 +146,56 @@ fn pending_for_phase(phase: &str) -> Value {
 }
 
 struct Rig {
+	_server: JoinSet<()>,
 	store: Store,
 	scope: TenancyScope,
 	thread_id: Uuid,
 	node: aidash_domain::nodes::NodeName,
 	space: Uuid,
 	settings: ExecutionPodSettings,
+	runner: Arc<Mutex<StubState>>,
 	_blobs: tempfile::TempDir,
+	_transport: aidash_integrations::runner::fixture::Fixture,
 }
 
 impl Rig {
-	/// Nothing here calls the Runner: a Stow is a Layer transition, and the
-	/// outbox that would carry it out does not run.
 	async fn new(db: &DatabaseFixture) -> Self {
+		Self::with_connection(db, StubState::default(), db.connection.clone()).await
+	}
+
+	async fn with_connection(
+		db: &DatabaseFixture,
+		runner_state: StubState,
+		connection: reinhardt::db::backends::DatabaseConnection,
+	) -> Self {
+		let runner = Arc::new(Mutex::new(runner_state));
+		let (endpoint, server) = capacity_runner(runner.clone()).await;
+		let transport = aidash_integrations::runner::fixture::Fixture::new(&endpoint).await;
 		db.tenant("acme").await;
 		let mut store = Store::from_pool(
-			db.connection.clone().into_postgres().unwrap(),
+			connection.into_postgres().unwrap(),
 			DeploymentId::parse("aidash://wait-release").unwrap(),
 		)
 		.await
 		.unwrap();
 		let blobs = tempfile::tempdir().unwrap();
-		store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
-			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
-		));
-		Arc::make_mut(&mut store.capabilities.0).runner = Some(
+		let mut profile = (*store.capabilities.0).clone();
+		profile.runner = Some(
 			serde_json::from_value(json!({
+				"endpoint": transport.endpoint,
 				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
-				"endpoint": "https://wait-release.invalid",
-				"namespace": "fixture",
-				"runtime_class": "fixture"
+				"runtime_class": "fixture",
+				"namespace": "fixture"
 			}))
 			.unwrap(),
 		);
+		profile.storage = blobs.path().join("storage");
+		store.capabilities = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_blob_store(Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			))
+			.with_runner_tls(transport.tls());
 		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
 		let thread = store
 			.create_thread(&scope, "alice", "Wait Release")
@@ -85,13 +218,16 @@ impl Rig {
 			tenant_id: Some("acme".into()),
 		};
 		Self {
+			_server: server,
 			store,
 			scope,
 			thread_id: thread.id,
 			node: thread.node,
 			space,
 			settings,
+			runner,
 			_blobs: blobs,
+			_transport: transport,
 		}
 	}
 
@@ -114,47 +250,84 @@ impl Rig {
 		phase: &str,
 		lease_owner: Option<Uuid>,
 	) -> Uuid {
-		let run_id = Uuid::new_v4();
-		let home_node = format!("{}/{}", self.store.deployment, self.node);
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns([
-					Alias::new("id"),
-					Alias::new("tenant"),
-					Alias::new("task_id"),
-					Alias::new("thread_id"),
-					Alias::new("node"),
-					Alias::new("home_node"),
-					Alias::new("agent_id"),
-					Alias::new("agent_version"),
-					Alias::new("phase"),
-					Alias::new("control"),
-					Alias::new("pending"),
-					Alias::new("lease_owner"),
-					Alias::new("lease_until"),
-				])
-				.values_panic([
-					Expr::value(run_id),
-					Expr::value("acme"),
-					Expr::value(task_id),
-					Expr::value(thread_id),
-					Expr::value(self.node.as_str()),
-					Expr::value(home_node),
-					Expr::value(agent_id),
-					Expr::value("1"),
-					Expr::value(phase),
-					Expr::value("ACTIVE"),
-					Expr::value(pending_for_phase(phase)),
-					Expr::value(lease_owner),
-					Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(5))),
-				])
-				.to_string(PostgresQueryBuilder),
+		self.insert_at_home(
+			thread_id,
+			task_id,
+			agent_id,
+			phase,
+			lease_owner,
+			format!("{}/{}", self.store.deployment, self.node),
 		)
-		.execute(&mut *tx)
+		.await
+	}
+
+	async fn insert_at_home(
+		&self,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+		home_node: String,
+	) -> Uuid {
+		let run_id = Uuid::new_v4();
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						Alias::new("id"),
+						Alias::new("tenant"),
+						Alias::new("task_id"),
+						Alias::new("thread_id"),
+						Alias::new("node"),
+						Alias::new("home_node"),
+						Alias::new("agent_id"),
+						Alias::new("agent_version"),
+						Alias::new("phase"),
+						Alias::new("control"),
+						Alias::new("pending"),
+						Alias::new("lease_owner"),
+					])
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value("acme"),
+						Expr::value(task_id),
+						Expr::value(thread_id),
+						Expr::value(self.node.as_str()),
+						Expr::value(home_node),
+						Expr::value(agent_id),
+						Expr::value("1"),
+						Expr::value(phase),
+						Expr::value("ACTIVE"),
+						Expr::value(pending_for_phase(phase)),
+						Expr::value(lease_owner),
+					]);
+			},
+		)
 		.await
 		.unwrap();
+		if let Some(owner) = lease_owner {
+			crate::database::native::query(
+				&Query::insert()
+					.into_table(Alias::new("run_leases"))
+					.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value("acme"),
+						Expr::value(owner),
+						Expr::value(Utc::now() + chrono::Duration::minutes(5)),
+					])
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
 		tx.commit().await.unwrap();
 		run_id
 	}
@@ -168,12 +341,10 @@ impl Rig {
 		task_id: Uuid,
 		settings: &ExecutionPodSettings,
 	) -> Option<TaskPlacement> {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = place(&self.store, &mut tx, "acme", self.space, task_id, settings)
+		super::place_inheriting(&self.store, &self.scope, self.space, task_id, settings)
 			.await
-			.unwrap();
-		tx.commit().await.unwrap();
-		placed
+			.unwrap()
+			.ok()
 	}
 
 	/// The Runner reported the Pod started with its volume: it is Running.
@@ -250,6 +421,47 @@ impl Rig {
 	}
 }
 
+/// Drive a stow through the real Pod observation and checkpoint request.
+/// The snapshot and volume release are still pending in the durable outbox.
+async fn pending_checkpoint(
+	rig: &Rig,
+	placed: &TaskPlacement,
+) -> crate::apps::execution::models::task_pods::LayerCheckpoint {
+	rig.start_pod(placed).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::apply(&mut tx, placed.layer_id, &Event::Wait, Utc::now())
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	stopped(rig, placed).await
+}
+
+async fn stopped(
+	rig: &Rig,
+	placed: &TaskPlacement,
+) -> crate::apps::execution::models::task_pods::LayerCheckpoint {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let report = pod_report(
+		placed,
+		placed.fence.pod_generation.get(),
+		ObservationKind::PodGone {
+			uid: format!("uid-{}", placed.fence.pod_id),
+			reason: PodEndReason::Stopped,
+		},
+	);
+	ingest(&mut tx, placed, &report).await;
+	let rows = lifecycle::load(&mut tx, placed.layer_id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rows.layer.state, "saving");
+	let checkpoint = rows.checkpoints.last().unwrap().clone();
+	assert_eq!(checkpoint.state, "pending");
+	tx.commit().await.unwrap();
+	checkpoint
+}
+
 async fn release(
 	rig: &Rig,
 	waiting: Uuid,
@@ -321,31 +533,47 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 	let rig = Rig::new(&db).await;
 	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	// A different Home can have an older eligible Run for the same Task.
+	// Skipping inside the ordered history would wrongly quiesce the Pod.
+	rig.insert_at_home(
+		rig.thread_id,
+		reader.id,
+		"old-reader",
+		"WAITING",
+		None,
+		format!("aidash://previous/{}", rig.node),
+	)
+	.await;
 	let run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reviewer = rig
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
 		.await;
 	rig.place_task(reader.id).await.expect("reader placed");
 	let mut worker = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::select()
+	crate::database::lock_order::query_one(
+		&mut *worker,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *worker)
 	.await
-	.unwrap()
-	.expect("the worker holds the reader Run");
+	.unwrap();
 	let skipped = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		release(&rig, reviewer.id, &rig.settings),
 	)
 	.await
 	.expect("release must not wait for the worker lock");
+	assert!(skipped.contended);
 	assert!(!skipped.released_any);
+	assert!(skipped.live_blocked.is_empty());
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
 	assert!(active(&rig, reader.id).await);
 	worker.commit().await.unwrap();
 	assert!(release(&rig, reviewer.id, &rig.settings).await.released_any);
@@ -504,14 +732,18 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 
 	let (plan_thread, subnode_thread) = {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("threads")
-				.value("conducted", true)
-				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.thread_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let plan = rig
@@ -534,14 +766,18 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 			.record_thread_tenant_in(&mut tx, plan.id, "acme", "alice")
 			.await
 			.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("threads")
-				.value("conducted", true)
-				.and_where(Expr::col("id").eq(Expr::value(plan.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(plan.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(plan.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let subnode = rig
@@ -720,6 +956,7 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 			Some(Uuid::new_v4()),
 		)
 		.await;
+	ensure_base(&rig.store, "acme", other_space).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		let other_settings = ExecutionPodSettings {
@@ -771,14 +1008,18 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 	// cluster-wide wait has no progressing holder and notifies the Conductor.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(Expr::col("id").eq(Expr::value(other_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(other_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(other_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -907,14 +1148,18 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 		)
 		.await
 		.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "CANCELLED")
-				.and_where(Expr::col("id").eq(Expr::value(ended_waiter.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(ended_waiter.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "CANCELLED")
+					.and_where(Expr::col("id").eq(Expr::value(ended_waiter.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1083,26 +1328,34 @@ async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_a
 	}
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(Expr::col("id").eq(Expr::value(paused_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(paused_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(paused_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		// An ended Task's Layer is released by its own machine at the
 		// Task's stop time, never stowed for room.
-		crate::database::native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "COMPLETED")
-				.and_where(Expr::col("id").eq(Expr::value(ended.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(ended.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "COMPLETED")
+					.and_where(Expr::col("id").eq(Expr::value(ended.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1164,27 +1417,38 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 	rig.live_preview(live_paused_run).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("pending", pending_operation_state())
-				.and_where(Expr::col("id").eq(Expr::value(op_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(op_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("pending", pending_operation_state())
+					.and_where(Expr::col("id").eq(Expr::value(op_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(
-					Expr::col("id")
-						.is_in([Expr::value(leased_paused_run), Expr::value(live_paused_run)]),
-				)
-				.to_string(PostgresQueryBuilder),
+		let paused_runs =
+			crate::database::lock_order::SortedIds::new([leased_paused_run, live_paused_run]);
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			paused_runs
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").is_in(paused_runs.iter().copied().map(Expr::value)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1194,4 +1458,67 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 	for task in [op_waiter.id, leased_paused.id, live_paused.id] {
 		assert!(active(&rig, task).await);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut rig = Rig::new(&db).await;
+	rig.settings.cpu = 2;
+	rig.settings.memory_bytes = 4 << 30;
+	rig.settings.capacity_bytes = 200 << 30;
+	let requester = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	let busy = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	let free = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	for task in [busy, free] {
+		rig.insert_run(task, "reader", "WAITING", None).await;
+		rig.start_pod(&rig.place_task(task).await.unwrap()).await;
+	}
+	let before = rig.layer(busy).await;
+	assert!(before.storage_bytes > 0);
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		crate::database::lock_order::queries::query_all_models::<TaskPod>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(busy)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
+		1
+	);
+	let attempt = || {
+		tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester),
+		)
+	};
+	assert!(attempt().await.unwrap().unwrap());
+	rig.assert_stowing(free).await;
+	let refusal = attempt().await.unwrap().unwrap_err();
+	assert!(crate::database::sweep::busy(&refusal));
+	assert_eq!(rig.layer(busy).await, before);
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
+	holder.rollback().await.unwrap();
+	assert!(attempt().await.unwrap().unwrap());
+	rig.assert_stowing(busy).await;
 }

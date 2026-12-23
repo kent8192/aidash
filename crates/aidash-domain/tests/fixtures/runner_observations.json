@@ -89,7 +89,9 @@
     "task_generation": null,
     "observed_at": "2026-12-14T09:07:00Z",
     "kind": "node_gone",
-    "node": "gke-aidash-sandbox-7f3a"
+    "node": "gke-aidash-sandbox-7f3a",
+    "uid": "3f9b2c1d-5e6a-4b7c-8d9e-0a1b2c3d4e5f",
+    "boot_id": "7d1c9e2a-6b3f-4a8e-9c0d-1e2f3a4b5c6d"
   },
   {
     "pod_id": null,

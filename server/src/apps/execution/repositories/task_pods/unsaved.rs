@@ -52,9 +52,20 @@ async fn decide(
 		access.require_thread(thread, "thread.read").await?;
 		access.require_thread(thread, "message.create").await?;
 	}
-	let rows = lifecycle::load(&mut access.tx, layer_id)
+	locks::space(&mut **access.tx, &access.identity.tenant, space).await?;
+	locks::before_delete(&mut **access.tx, space, layer.task_id).await?;
+	let rows = lifecycle::load(&mut *access.tx, layer_id)
 		.await?
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
+	// Hand-over can change the Task while we obtain the Space. Never use
+	// the previous Thread's authorization for a new owner.
+	if rows.layer.task_id != layer.task_id
+		|| rows.layer.task_generation != layer.task_generation
+		|| rows.layer.scratch_space_id != space
+		|| rows.layer.tenant != access.identity.tenant
+	{
+		return Err(Error::Conflict("Task Layer changed during decision".into()));
+	}
 	Ok((rows, status.is_terminal()))
 }
 
@@ -76,7 +87,7 @@ pub(crate) async fn discard(
 	}
 	rows.layer.discarded_at = Some(Utc::now());
 	rows.layer.discarded_by = Some(access.identity.subject.clone());
-	lifecycle::apply_rows(&mut access.tx, rows, &Event::Discard, Utc::now()).await?;
+	lifecycle::apply_rows(&mut *access.tx, rows, &Event::Discard, Utc::now()).await?;
 	// The release runs from the outbox once this transaction commits.
 	outbox::wake();
 	Ok(())
@@ -92,7 +103,7 @@ pub(crate) async fn save_again(
 	administrator: bool,
 ) -> Result<()> {
 	let (rows, _ended) = decide(access, space, layer_id, administrator).await?;
-	lifecycle::apply_rows(&mut access.tx, rows, &Event::SaveAgain, Utc::now()).await?;
+	lifecycle::apply_rows(&mut *access.tx, rows, &Event::SaveAgain, Utc::now()).await?;
 	// The snapshot runs from the outbox once this transaction commits.
 	outbox::wake();
 	Ok(())
