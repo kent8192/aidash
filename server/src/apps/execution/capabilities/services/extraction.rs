@@ -3,8 +3,13 @@
 //! Documents are all stored there by digest, so one adapter serves them all.
 //! The caller authorizes the document before handing it here.
 use crate::{
-	Error, Result, apps::execution::repositories::core_records as records,
-	authorization::access::Access, store::Store,
+	Error, Result,
+	apps::execution::repositories::{
+		capability_objects::{NewObject, SealedObject},
+		core_records as records,
+	},
+	authorization::access::Access,
+	store::Store,
 };
 use aidash_application::{
 	capabilities::extraction::{
@@ -362,7 +367,8 @@ pub(crate) struct DrawnPage {
 	digest: String,
 	key: String,
 	summary: use_cases::rules::RenderSummary,
-	sink: Collected,
+	/// The image and its size; none for a list of sheets or text.
+	image: Option<(SealedObject, u64)>,
 }
 
 impl DrawPage {
@@ -374,12 +380,38 @@ impl DrawPage {
 		let tenant = self.source.tenant.clone();
 		let (summary, sink) =
 			draw_page(store, outside, &tenant, &mut self.source, &self.target).await?;
+		let image = if self.target.visual.list_sheets || self.target.text_only {
+			None
+		} else {
+			let digest = sink
+				.digest
+				.as_deref()
+				.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+			let size = sink.bytes.len() as u64;
+			let object = store
+				.capabilities
+				.stage_bytes(
+					outside,
+					&store.pool,
+					&tenant,
+					NewObject {
+						area: None,
+						kind: "page_image",
+						size,
+						grandfather_existing: false,
+					},
+					&sink.bytes,
+					Some(digest),
+				)
+				.await?;
+			Some((object, size))
+		};
 		Ok(Box::new(DrawnPage {
 			tenant,
 			digest: self.source.original.digest,
 			key: self.key,
 			summary,
-			sink,
+			image,
 		}))
 	}
 }
@@ -464,7 +496,7 @@ pub(crate) async fn render_page(
 			key,
 		})));
 	};
-	let DrawnPage { summary, sink, .. } = *answer;
+	let DrawnPage { summary, image, .. } = *answer;
 	if target.visual.list_sheets {
 		return Ok(Page::Ready(
 			aidash_domain::capabilities::extraction::PageView::Sheets(summary.sheets),
@@ -479,17 +511,8 @@ pub(crate) async fn render_page(
 			},
 		));
 	}
-	let digest = sink
-		.digest
-		.clone()
-		.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
-	let size = sink.bytes.len() as u64;
-	let mut object = store
-		.capabilities
-		.begin_object(access, None, "page_image", size)
-		.await?;
-	object.write_block(&sink.bytes).await?;
-	let (file_id, digest) = object.finish(access, Some(&digest)).await?;
+	let (object, size) = image.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+	let (file_id, digest) = object.publish(access).await?;
 	let image = MountedFile {
 		file_id,
 		path: format!("page-{page}.png"),

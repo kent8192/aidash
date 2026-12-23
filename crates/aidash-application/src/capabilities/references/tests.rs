@@ -385,9 +385,6 @@ impl ReferenceScope for One {
 		self.updated = Some(record.clone());
 		Ok(())
 	}
-	async fn put(&mut self, _: &str, _: &[u8]) -> Result<(Uuid, String)> {
-		unreachable!()
-	}
 	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
 		unreachable!()
 	}
@@ -397,15 +394,6 @@ impl ReferenceScope for One {
 			b' ';
 			file.size.saturating_sub(offset).min(4 << 20) as usize
 		])
-	}
-	async fn begin_object(&mut self, _: &str, _: u64) -> Result<()> {
-		unreachable!()
-	}
-	async fn write_original(&mut self, _: &[u8]) -> Result<()> {
-		unreachable!()
-	}
-	async fn finish_original(&mut self, _: &str) -> Result<(Uuid, String)> {
-		unreachable!()
 	}
 	async fn finish(self: Box<Self>, _: Result<()>) -> Result<()> {
 		unreachable!()

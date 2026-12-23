@@ -29,8 +29,6 @@ pub struct HistoryRow {
 /// exactly once. Failures roll back writes while retaining the existing denial audit.
 #[async_trait]
 pub trait AttachmentObjects: Send {
-	/// Store bytes as a Tenant-owned immutable object within the current transaction.
-	async fn put_object(&mut self, bytes: &[u8], sha256: &str) -> Result<Uuid>;
 	/// Read immutable bytes under the caller's existing authorization transaction.
 	async fn read_object(&mut self, id: Uuid, sha256: &str, size: i64) -> Result<Vec<u8>>;
 }
@@ -82,7 +80,7 @@ pub trait ChannelScope:
 		principal: &str,
 		input: &AttachmentUpload<'_>,
 		digest: &str,
-		content: AttachmentContent<'_>,
+		content: AttachmentContent,
 	) -> Result<Option<AttachmentState>>;
 	/// Replay lookup must hold a row update lock until the scope finishes.
 	async fn existing_attachment(

@@ -11,7 +11,7 @@ use crate::{
 	apps::execution::{
 		capabilities::services::core::Runtime,
 		repositories::capability_objects::{
-			digest as hash_of,
+			NewObject, SealedObject, digest as hash_of,
 			transfer::{Reservation, Stored},
 		},
 		test_database::{DatabaseFixture, database},
@@ -397,26 +397,38 @@ impl Rig {
 			.expect("a staged publication is catalogued")
 	}
 
+	/// Store an object's bytes that no row names yet.
+	async fn object_seal(&self, tenant: &str, bytes: &[u8]) -> crate::Result<SealedObject> {
+		let store = self.store.clone();
+		let (tenant, bytes) = (tenant.to_owned(), bytes.to_vec());
+		blob_io(move |outside| {
+			Box::pin(async move {
+				store
+					.capabilities
+					.stage_bytes(
+						outside,
+						&store.pool,
+						&tenant,
+						NewObject {
+							area: None,
+							kind: "thread_attachment",
+							size: bytes.len() as u64,
+							grandfather_existing: false,
+						},
+						&bytes,
+						Some(&hash_of(&bytes)),
+					)
+					.await
+			})
+		})
+		.await
+	}
+
 	/// Publish through the object path; returns the object's id.
 	async fn object_publish(&self, tenant: &str, bytes: &[u8]) -> crate::Result<Uuid> {
+		let sealed = self.object_seal(tenant, bytes).await?;
 		let mut tx = self.store.control_pool.begin(&scope(tenant)).await.unwrap();
-		let mut pending = self
-			.store
-			.capabilities
-			.begin_object_for(
-				&mut tx,
-				tenant,
-				None,
-				"thread_attachment",
-				bytes.len() as u64,
-				false,
-			)
-			.await?;
-		pending.write_block(bytes).await?;
-		let (id, _) = match pending
-			.finish_for(&mut tx, tenant, Some(&hash_of(bytes)))
-			.await
-		{
+		let (id, _) = match sealed.publish_in(tx.as_mut(), tenant).await {
 			Ok(published) => published,
 			Err(error) => {
 				tx.rollback().await.unwrap();
@@ -1204,6 +1216,100 @@ async fn expired_reservations_release_only_generations_no_writer_shares(
 	assert_eq!(rig.markers("acme").await, 0);
 	assert_eq!(rig.catalogued("acme", digest(lone)).await, None);
 	assert_eq!(rig.used("acme").await, size);
+}
+
+/// The committed lease alone keeps a staged object's bytes from every sweep
+/// until a transaction names them.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_staged_object_outlives_every_sweep_until_it_is_published(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"written with no transaction open";
+	let d = digest(bytes);
+	let store = rig.store.clone();
+	let sealed = blob_io(move |outside| {
+		Box::pin(async move {
+			let object = NewObject {
+				area: None,
+				kind: "thread_attachment",
+				size: bytes.len() as u64,
+				grandfather_existing: false,
+			};
+			let (runtime, pool) = (&store.capabilities, &store.pool);
+			let mut pending = runtime.stage_object(outside, pool, "acme", object).await?;
+			pending.write_block(&bytes[..8]).await?;
+			// Its spool and its intent look like a stopped writer's here.
+			runtime
+				.reconcile_orphan_batch(outside, pool, &mut None)
+				.await?;
+			pending.write_block(&bytes[8..]).await?;
+			let sealed = pending.seal(outside, Some(&hash_of(bytes))).await?;
+			runtime
+				.reconcile_orphan_batch(outside, pool, &mut None)
+				.await?;
+			crate::Result::Ok(sealed)
+		})
+	})
+	.await
+	.unwrap();
+	rig.reap().await;
+	assert_eq!(rig.reservations("acme").await.len(), 1);
+	assert_eq!(rig.blobs.inner.generations("acme", d).len(), 1);
+
+	let mut tx = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	let (_, hash) = sealed.publish_in(tx.as_mut(), "acme").await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(hash, hash_of(bytes));
+	rig.object_reservations_settle("acme").await;
+	rig.reap().await;
+	assert_eq!(rig.blobs.inner.generations("acme", d).len(), 1);
+	assert_eq!(rig.used("acme").await, bytes.len() as i64);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_staged_object_whose_lease_lapsed_is_never_published(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"its writer stopped renewing";
+	let sealed = rig.object_seal("acme", bytes).await.unwrap();
+	native::query(
+		&Query::update()
+			.table("core_blob_uploads")
+			.value_expr("lease_until", staging::lease_until(Duration::ZERO))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(rig.store.pool.in_scope(&scope("acme")))
+	.await
+	.unwrap();
+
+	let mut tx = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	let refused = sealed.publish_in(tx.as_mut(), "acme").await;
+	assert!(
+		matches!(refused, Err(crate::Error::Conflict(ref reason)) if reason == "UPLOAD_RESERVATION_CHANGED"),
+		"{refused:?}"
+	);
+	tx.rollback().await.unwrap();
+	rig.object_reservations_settle("acme").await;
+	timeout(WAIT, async {
+		while rig.used("acme").await != 0 {
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("the unpublished bytes must be collected");
+	assert!(
+		rig.blobs
+			.inner
+			.generations("acme", digest(bytes))
+			.is_empty()
+	);
 }
 
 /// A slow object store holds back neither the page's other releases nor their

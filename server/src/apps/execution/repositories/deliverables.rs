@@ -1,6 +1,6 @@
 //! Outside Versions belong to the executing Task and survive worker restarts.
 
-use super::store::Store;
+use super::{capability_objects::NewObject, store::Store};
 use crate::{Error, Result, database::native};
 use aidash_application::{capabilities::pod::files as pod_files, tenancy::TenancyScope};
 use aidash_domain::{Run, deliverable::OutsideVersion};
@@ -148,17 +148,18 @@ pub(crate) async fn stage_attachments(
 	task: Uuid,
 	message: Uuid,
 	paths: &[String],
-) -> Result<(Vec<Attachment>, native::Transaction)> {
+) -> Result<Vec<Attachment>> {
 	let _slot = store
 		.scratch_upload_slots
 		.acquire()
 		.await
 		.map_err(|error| Error::Internal(error.to_string()))?;
-	let mut tx = store
-		.scratch_upload_pool
-		.begin(&TenancyScope::tenant(tenant)?)
+	let limits = store
+		.pool
+		.scoped_with(outside, &TenancyScope::tenant(tenant)?, async |tx| {
+			super::capacity_limits::effective(&mut **tx, tenant, &store.capacity).await
+		})
 		.await?;
-	let limits = super::capacity_limits::effective(&mut *tx, tenant, &store.capacity).await?;
 	limits.check_completion_attachments(paths.len(), 0)?;
 	let mut staged = Vec::with_capacity(paths.len());
 	let mut total = 0_u64;
@@ -170,7 +171,17 @@ pub(crate) async fn stage_attachments(
 		let id = Uuid::new_v5(&message, path.as_bytes());
 		let mut upload = store
 			.capabilities
-			.begin_object_for(&mut tx, tenant, None, "thread_attachment", file.size, false)
+			.stage_object(
+				outside,
+				&store.pool,
+				tenant,
+				NewObject {
+					area: None,
+					kind: "thread_attachment",
+					size: file.size,
+					grandfather_existing: false,
+				},
+			)
 			.await?;
 		let mut offset = 0;
 		let mut media_type = "application/octet-stream";
@@ -191,7 +202,7 @@ pub(crate) async fn stage_attachments(
 			size: file.size,
 			digest: file.sha256.clone(),
 			unchanged_in: None,
-			object: upload.seal(Some(&file.sha256)).await?,
+			object: upload.seal(outside, Some(&file.sha256)).await?,
 		});
 	}
 	let unchanged = super::task_pods::unchanged(
@@ -207,7 +218,7 @@ pub(crate) async fn stage_attachments(
 	for file in &mut staged {
 		file.unchanged_in = unchanged.base_of(&file.path);
 	}
-	Ok((staged, tx))
+	Ok(staged)
 }
 
 pub(crate) use pod_files::snapshot_file as attachment_file;

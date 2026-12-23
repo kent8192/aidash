@@ -1,11 +1,11 @@
 //! Two logical writers can finish the same immutable digest in either order.
-use super::{Runtime, digest};
+use super::{NewObject, Runtime, SealedObject, digest};
 use crate::{
 	apps::execution::{
 		repositories::blob_fencing::deletion::{self, Collection},
 		test_database::{DatabaseFixture, database},
 	},
-	database::native,
+	database::{native, provider_io::blob_io},
 	store::Store,
 };
 use aidash_application::ports::blob_store::{
@@ -136,6 +136,35 @@ impl BlobStore for DelayedReceipt {
 	}
 }
 
+/// Store an object's bytes with no transaction open.
+async fn stage(
+	store: Store,
+	bytes: &'static [u8],
+	expected: Option<String>,
+) -> crate::Result<SealedObject> {
+	blob_io(move |outside| {
+		Box::pin(async move {
+			store
+				.capabilities
+				.stage_bytes(
+					outside,
+					&store.pool,
+					"acme",
+					NewObject {
+						area: None,
+						kind: "thread_attachment",
+						size: bytes.len() as u64,
+						grandfather_existing: false,
+					},
+					bytes,
+					expected.as_deref(),
+				)
+				.await
+		})
+	})
+	.await
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
@@ -158,25 +187,7 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.with_blob_store(blobs.clone());
 	let bytes = b"one physical object";
 	let hash = digest(bytes);
-	let prepare = async || {
-		let mut tx = store.control_pool.begin(&scope).await.unwrap();
-		let mut pending = store
-			.capabilities
-			.begin_object_for(
-				&mut tx,
-				"acme",
-				None,
-				"thread_attachment",
-				bytes.len() as u64,
-				false,
-			)
-			.await
-			.unwrap();
-		pending.write_block(bytes).await.unwrap();
-		(tx, pending)
-	};
-	let (first, pending) = prepare().await;
-	let slow = tokio::spawn(async move { pending.seal(None).await });
+	let slow = tokio::spawn(stage(store.clone(), bytes, None));
 	tokio::time::timeout(Duration::from_secs(10), blobs.written.notified())
 		.await
 		.unwrap();
@@ -184,8 +195,8 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 	// The first digest is protected only by its committed reservation.
 	// The next seal must reuse and verify those bytes before the first
 	// receipt returns. Replacing them would block on a second insertion.
-	let (mut second, pending) = prepare().await;
-	let sealed = tokio::time::timeout(Duration::from_secs(5), pending.seal(Some(&hash)))
+	let sealed = stage(store.clone(), bytes, Some(hash.clone()));
+	let sealed = tokio::time::timeout(Duration::from_secs(5), sealed)
 		.await
 		.expect("a put held the digest lock or replaced the first writer's bytes")
 		.unwrap();
@@ -197,6 +208,7 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		Collection::Retained,
 	);
 	sweep.commit().await.unwrap();
+	let mut second = store.control_pool.begin(&scope).await.unwrap();
 	let (id, published) = sealed.publish_in(&mut *second, "acme").await.unwrap();
 	second.commit().await.unwrap();
 	assert_eq!(published, hash);
@@ -208,7 +220,6 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.unwrap();
 	assert_eq!(abandoned.hash, hash);
 	drop(abandoned);
-	first.rollback().await.unwrap();
 
 	let settled = async |what: &str| {
 		// The reservation goes first, whatever the store does, and the marker last.
@@ -281,25 +292,10 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 
 	// Bytes no catalogue row owns are deleted once, however long the store takes.
 	let unowned = b"bytes of an abandoned upload";
-	let mut tx = store.control_pool.begin(&scope).await.unwrap();
-	let mut pending = store
-		.capabilities
-		.begin_object_for(
-			&mut tx,
-			"acme",
-			None,
-			"thread_attachment",
-			unowned.len() as u64,
-			false,
-		)
-		.await
-		.unwrap();
-	pending.write_block(unowned).await.unwrap();
 	blobs.resume.notify_one();
-	let sealed = pending.seal(None).await.unwrap();
+	let sealed = stage(store.clone(), unowned, None).await.unwrap();
 	let abandoned = sealed.hash.clone();
 	drop(sealed);
-	tx.rollback().await.unwrap();
 	settled("the abandoned upload").await;
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
 	assert!(

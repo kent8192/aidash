@@ -9,7 +9,9 @@ use super::{
 	catalog,
 	identity::SubjectIdentity,
 };
-use crate::apps::execution::repositories::operations::pods::OutsideDone;
+use crate::apps::execution::repositories::{
+	capability_objects::NewObject, operations::pods::OutsideDone,
+};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
 	Error, Result,
@@ -2166,6 +2168,29 @@ impl WorkerAuthority {
 			.await?;
 		let text = preview_utf8_prefix(preview, bytes > preview_bytes as u64);
 		body.rewind().await?;
+		let mut pending = store
+			.capabilities
+			.stage_object(
+				outside,
+				&store.pool,
+				&tenant,
+				NewObject {
+					area: Some(area.id),
+					kind: "network_output",
+					size: bytes,
+					grandfather_existing: false,
+				},
+			)
+			.await?;
+		let mut buffer = vec![0; 64 * 1024];
+		loop {
+			let read = body.read(&mut buffer).await?;
+			if read == 0 {
+				break;
+			}
+			pending.write_block(&buffer[..read]).await?;
+		}
+		let stored = pending.seal(outside, None).await?;
 		let mut outer = self.access.write().await;
 		self.refresh_pod_file_authority(&mut outer, store, run)
 			.await?;
@@ -2176,19 +2201,7 @@ impl WorkerAuthority {
 			if current.id != area.id {
 				return Err(Error::Conflict("Web request output area changed".into()));
 			}
-			let mut pending = store
-				.capabilities
-				.begin_object(&mut access, Some(area.id), "network_output", bytes)
-				.await?;
-			let mut buffer = vec![0; 64 * 1024];
-			loop {
-				let read = body.read(&mut buffer).await?;
-				if read == 0 {
-					break;
-				}
-				pending.write_block(&buffer[..read]).await?;
-			}
-			let (file_id, digest) = pending.finish(&mut access, None).await?;
+			let (file_id, digest) = stored.publish(&mut access).await?;
 			Ok(
 				json!({"http_status":status,"origin":final_origin,"content_type":media_type,
 				"text":text,"body_in_file":bytes > preview_bytes as u64 || text.is_none(),
@@ -6375,7 +6388,7 @@ impl WorkerAuthority {
 			.task_pod(outside, store, &mut outer, run)
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
-		let ((staged, uploads), _visibility) = self
+		let (staged, _visibility) = self
 			.without_pod_file_authority(
 				&mut outer,
 				store,
@@ -6405,7 +6418,6 @@ impl WorkerAuthority {
 			let ids = home
 				.deliver_completion_attachments(&tenant, message, &staged)
 				.await?;
-			uploads.commit().await?;
 			return Ok(ids);
 		}
 		let mut access = Access::under_lease(outer.active_ref()?).await?;
@@ -6461,9 +6473,7 @@ impl WorkerAuthority {
 			Ok(ids)
 		}
 		.await;
-		let ids = access.finish(result).await?;
-		uploads.commit().await?;
-		Ok(ids)
+		access.finish(result).await
 	}
 }
 

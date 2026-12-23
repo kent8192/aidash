@@ -82,10 +82,6 @@ impl Fixture {
 }
 #[async_trait]
 impl crate::ports::channels::AttachmentObjects for Fixture {
-	async fn put_object(&mut self, _: &[u8], _: &str) -> Result<Uuid> {
-		self.record("object.put")?;
-		Ok(Uuid::from_u128(10))
-	}
 	async fn read_object(&mut self, _: Uuid, _: &str, _: i64) -> Result<Vec<u8>> {
 		self.record("object.read")?;
 		Ok(b"x".to_vec())
@@ -164,7 +160,7 @@ impl ChannelScope for Fixture {
 		_: &str,
 		_: &AttachmentUpload<'_>,
 		_: &str,
-		_: AttachmentContent<'_>,
+		_: AttachmentContent,
 	) -> Result<Option<AttachmentState>> {
 		self.record("attachment.insert")?;
 		Ok(None)
@@ -319,7 +315,7 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 		stored: Some(attachment(key)),
 		..Default::default()
 	};
-	let result = upload(
+	let result = upload_stored(
 		&mut scope,
 		thread(),
 		AttachmentUpload {
@@ -329,7 +325,9 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 			measurements: MediaMeasurements::default(),
 			description: None,
 		},
-		b"changed",
+		"another digest",
+		Uuid::from_u128(11),
+		7,
 	)
 	.await;
 	assert!(

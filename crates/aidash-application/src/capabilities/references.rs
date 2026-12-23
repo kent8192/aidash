@@ -320,28 +320,30 @@ pub async fn check_current(scope: &mut dyn ReferenceScope, expected: &Record) ->
 	Ok(())
 }
 
-pub async fn write_extraction(
+/// The object that holds an extracted text.
+pub struct StoredText {
+	pub file_id: Uuid,
+	pub size: u64,
+	pub digest: String,
+}
+
+/// Record the outcome of an extraction, naming the text its caller stored.
+pub async fn record_extraction(
 	scope: &mut dyn ReferenceScope,
 	record: &mut Record,
-	output: Option<(Box<dyn StagedText>, u64, String)>,
+	text: Option<StoredText>,
 ) -> Result<()> {
-	if let Some((mut text, size, digest)) = output {
-		scope.begin_object("reference_extraction", size).await?;
-		let mut offset = 0;
-		while offset < size {
-			let part = text.read_part(offset).await?;
-			if part.is_empty() {
-				return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));
-			}
-			scope.write_original(&part).await?;
-			offset += part.len() as u64;
-		}
-		let (file_id, stored) = scope.finish_original(&digest).await?;
+	if let Some(StoredText {
+		file_id,
+		size,
+		digest,
+	}) = text
+	{
 		record.data["extraction"] = json!(FileEntry {
 			file_id,
 			path: "extracted.txt".into(),
 			size,
-			digest: stored,
+			digest,
 			media_type: "text/plain; charset=utf-8".into(),
 			scope: FileScope::References,
 			provenance: json!({"kind":"reference","id":record.id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),

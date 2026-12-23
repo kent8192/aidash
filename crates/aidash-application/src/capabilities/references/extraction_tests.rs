@@ -30,7 +30,7 @@ struct State {
 	dispatched: Option<Value>,
 	commands: std::collections::BTreeMap<String, Value>,
 	staged: Vec<u8>,
-	object: Option<(String, u64, Vec<u8>)>,
+	text: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -71,7 +71,7 @@ fn shared(runner: Runner) -> Shared {
 		dispatched: None,
 		commands: Default::default(),
 		staged: Vec::new(),
-		object: None,
+		text: None,
 	})))
 }
 
@@ -111,7 +111,23 @@ impl ReferenceRepository for Shared {
 	) -> Result<()> {
 		let mut scope = self.clone();
 		check_current(&mut scope, expected).await?;
-		write_extraction(&mut scope, record, output).await
+		let text = match output {
+			Some((mut text, size, expected)) => {
+				let mut bytes = Vec::new();
+				while (bytes.len() as u64) < size {
+					bytes.extend(text.read_part(bytes.len() as u64).await?);
+				}
+				assert_eq!(digest(&bytes), expected);
+				self.0.lock().unwrap().text = Some(bytes);
+				Some(StoredText {
+					file_id: Uuid::from_u128(12),
+					size,
+					digest: expected,
+				})
+			}
+			None => None,
+		};
+		record_extraction(&mut scope, record, text).await
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
@@ -310,31 +326,12 @@ impl ReferenceScope for Shared {
 		self.0.lock().unwrap().record = record.clone();
 		Ok(())
 	}
-	async fn put(&mut self, _: &str, _: &[u8]) -> Result<(Uuid, String)> {
-		unreachable!("the text is written in parts")
-	}
 	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
 		unreachable!("the original is read in parts")
 	}
 	async fn read_chunk(&mut self, _: &FileEntry, offset: u64) -> Result<Vec<u8>> {
 		let offset = offset as usize;
 		Ok(ORIGINAL[offset..(offset + 8).min(ORIGINAL.len())].to_vec())
-	}
-	async fn begin_object(&mut self, kind: &str, size: u64) -> Result<()> {
-		self.0.lock().unwrap().object = Some((kind.into(), size, Vec::new()));
-		Ok(())
-	}
-	async fn write_original(&mut self, bytes: &[u8]) -> Result<()> {
-		let mut state = self.0.lock().unwrap();
-		state.object.as_mut().unwrap().2.extend_from_slice(bytes);
-		Ok(())
-	}
-	async fn finish_original(&mut self, expected: &str) -> Result<(Uuid, String)> {
-		let state = self.0.lock().unwrap();
-		let (_, size, bytes) = state.object.as_ref().unwrap();
-		assert_eq!(*size, bytes.len() as u64);
-		assert_eq!(digest(bytes), expected);
-		Ok((Uuid::from_u128(12), expected.to_owned()))
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
 		result
@@ -375,11 +372,7 @@ async fn a_book_is_dispatched_with_its_output_staged_in_parts_and_its_text_store
 	assert_eq!(dispatched["seconds"], 180);
 	assert_eq!(record.data["result_digest"], "proof");
 	assert_eq!(state.staged, [ORIGINAL, ORIGINAL].concat());
-	let (kind, size, bytes) = state.object.clone().unwrap();
-	assert_eq!(
-		(kind.as_str(), size, bytes.as_slice()),
-		("reference_extraction", TEXT.len() as u64, TEXT)
-	);
+	assert_eq!(state.text.as_deref(), Some(TEXT));
 	assert_eq!(record.data["extraction_state"], "ready");
 	assert_eq!(record.data["extraction"]["size"], TEXT.len());
 	assert_eq!(record.data["skipped_pages"], json!([2]));

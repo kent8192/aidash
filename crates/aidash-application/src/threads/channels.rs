@@ -6,7 +6,6 @@ use aidash_domain::{
 	unconfirmed::{Kind, Tally},
 };
 use chrono::{DateTime, Utc};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub struct MessageSubmission<'a> {
@@ -26,13 +25,12 @@ pub struct MediaMeasurements {
 	pub duration_ms: Option<i64>,
 }
 
-/// The bytes of a new attachment.
+/// The bytes of a new attachment, stored and verified before the transaction
+/// that names them (ADR 0168, ADR 0234).
 #[derive(Clone, Copy)]
-pub enum AttachmentContent<'a> {
-	/// Given whole, as an Agent attaches a file it made.
-	Bytes(&'a [u8]),
-	/// Already stored and verified, as a finished upload is (ADR 0168).
-	Stored { object_id: Uuid, size: u64 },
+pub struct AttachmentContent {
+	pub object_id: Uuid,
+	pub size: u64,
 }
 
 pub struct AttachmentUpload<'a> {
@@ -155,23 +153,6 @@ async fn attach(
 		})
 		.collect())
 }
-pub async fn upload(
-	scope: &mut dyn ChannelScope,
-	thread: Uuid,
-	input: AttachmentUpload<'_>,
-	content: &[u8],
-) -> Result<ChannelAttachment> {
-	validate_attachment(input.filename, input.media_type, content)?;
-	let digest = format!("{:x}", Sha256::digest(content));
-	store(
-		scope,
-		thread,
-		input,
-		&digest,
-		AttachmentContent::Bytes(content),
-	)
-	.await
-}
 /// Attach a finished upload (ADR 0168), whose bytes are already stored and
 /// verified against `digest`. Its id is the idempotency key, so taking the
 /// same upload again answers with the same attachment.
@@ -192,7 +173,7 @@ pub async fn upload_stored(
 		thread,
 		input,
 		digest,
-		AttachmentContent::Stored { object_id, size },
+		AttachmentContent { object_id, size },
 	)
 	.await
 }
@@ -216,7 +197,7 @@ async fn store(
 	thread: Uuid,
 	input: AttachmentUpload<'_>,
 	digest: &str,
-	content: AttachmentContent<'_>,
+	content: AttachmentContent,
 ) -> Result<ChannelAttachment> {
 	if let Some(description) = input.description {
 		validate_attachment_description(input.media_type, description)?;
@@ -231,22 +212,15 @@ async fn store(
 			let existing = scope
 				.existing_attachment(thread, &uploader, input.idempotency_key)
 				.await?;
-			let same_bytes = match content {
-				AttachmentContent::Bytes(bytes) => {
-					attachment_bytes(scope, &existing).await? == bytes
-				}
-				// A verified digest names the bytes.
-				AttachmentContent::Stored { size, .. } => {
-					u64::try_from(existing.size_bytes).ok() == Some(size)
-				}
-			};
+			// A verified digest names the bytes.
+			let same_size = u64::try_from(existing.size_bytes).ok() == Some(content.size);
 			if existing.sha256 != digest
 				|| existing.filename != input.filename
 				|| existing.media_type != input.media_type
 				|| input
 					.description
 					.is_some_and(|text| existing.description.as_deref() != Some(text))
-				|| !same_bytes
+				|| !same_size
 			{
 				return Err(Error::Conflict(
 					"attachment idempotency key was reused with different content or metadata"

@@ -258,7 +258,7 @@ impl PartPlan {
 		let started = Instant::now();
 		let stored = self
 			.hold
-			.put(Box::pin(std::io::Cursor::new(self.body.clone())))
+			.put_held(Box::pin(std::io::Cursor::new(self.body.clone())))
 			.await?;
 		Ok((stored, started.elapsed()))
 	}
@@ -623,7 +623,7 @@ async fn assemble_once(
 			.during(async {
 				file.sync_all().await?;
 				file.rewind().await?;
-				hold.put(Box::pin(file)).await
+				hold.put(outside, Box::pin(file)).await
 			})
 			.await?;
 		(Some(stored), started.elapsed())
