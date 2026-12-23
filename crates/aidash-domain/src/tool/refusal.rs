@@ -141,6 +141,8 @@ pub enum ReceiptRefusal {
 	Team(Refusal),
 	/// A Drive read this Node's authority refused.
 	DriveAccess,
+	/// A Topology, queue, Task or configuration tool, or a core tool that was stopped.
+	Coordination(crate::coordination::Refusal),
 }
 
 impl Explain for ReceiptRefusal {
@@ -148,6 +150,7 @@ impl Explain for ReceiptRefusal {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
 			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Coordination(refusal) => refusal.explain(),
 		}
 	}
 }

@@ -12,6 +12,7 @@ pub mod collections;
 pub mod conductor_request;
 pub mod conductor_wait;
 pub mod context;
+pub mod coordination;
 pub mod data_protection;
 pub mod decision;
 pub mod deliverable;
