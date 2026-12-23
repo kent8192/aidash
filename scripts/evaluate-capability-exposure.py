@@ -28,9 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
 EVENT_WINDOW = 100  # GET /api/threads/{id} returns at most this many recent events.
 NO_HUMAN = "No human is available during this evaluation; continue without further input."
-DISPATCH_REJECTIONS = ("unavailable tool ", "capability ")
-# Harness refusals of an alias outside the Exposure set of the call's request.
-UNEXPOSED_SUFFIXES = ("use capability_load", "call it after the next model request")
 LIMITATIONS = [
     "context.usage holds only the latest provider response; per-request token counts come from "
     "model.completed events in the Run's Thread, which GET /api/threads/{id} caps at 100.",
@@ -177,12 +174,10 @@ def evaluate(call, node, model, profile, fixture=None, report=None, endpoint=Non
             if event.get("kind") != "tool":
                 continue
             result = event.get("result")
-            error = result.get("error") if isinstance(result, dict) and isinstance(result.get("error"), str) else None
+            _, error, refusal = tool_call_approvals.outcome(result)
+            # Harness refusals of an alias outside the Exposure set of the call's request.
             calls.append({"name": event["call"]["name"], "arguments": event["call"].get("arguments"),
-                          "error": error,
-                          "dispatch_rejected": error is not None and (
-                              error.startswith(DISPATCH_REJECTIONS[0])
-                              or (error.startswith(DISPATCH_REJECTIONS[1]) and error.endswith(UNEXPOSED_SUFFIXES)))})
+                          "error": error, "dispatch_rejected": refusal in tool_call_approvals.UNOFFERED})
         expected = [index for index, item in enumerate(calls) if item["name"] == case["expected_tool"]]
         selected = [index for index in expected if not calls[index]["dispatch_rejected"]]
         final_exposure = usage.get("exposure")

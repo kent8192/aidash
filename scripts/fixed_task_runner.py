@@ -256,10 +256,11 @@ def agent_id(prefix, planned):
 
 def loaded_identity(call_name, result):
     """The Registry id a successful `capability_load` loaded (crates/aidash-domain/src/exposure.rs), else None."""
-    if call_name != "capability_load" or not isinstance(result, dict) or result.get("error") is not None or \
-            result.get("status") not in ("loaded", "already_loaded"):
+    data = tool_call_approvals.outcome(result)[0]
+    if call_name != "capability_load" or not isinstance(data, dict) or \
+            data.get("status") not in ("loaded", "already_loaded"):
         return None
-    identity = result.get("identity")
+    identity = data.get("identity")
     registry = identity.get("registry") if isinstance(identity, dict) else None
     return registry.get("id") if isinstance(registry, dict) and isinstance(registry.get("id"), str) else None
 
@@ -274,13 +275,11 @@ def tool_calls_from(context):
         if event.get("kind") != "tool":
             continue
         result = event.get("result")
-        error = result.get("error") if isinstance(result, dict) and isinstance(result.get("error"), str) else None
+        _, error, refusal = tool_call_approvals.outcome(result)
         # Rejected before dispatch: the tool never ran. Any other error may follow a partial effect.
         calls.append({"id": event["call"].get("id"), "model_turn": turns.get(event["call"].get("id")),
                       "name": event["call"]["name"], "arguments": event["call"].get("arguments"), "error": error,
-                      "dispatch_rejected": bool(error) and (error in tool_call_approvals.REFUSALS or error.startswith(
-                          "unavailable tool ") or (error.startswith("capability ") and error.endswith(
-                              ("use capability_load", "call it after the next model request")))),
+                      "dispatch_rejected": refusal in tool_call_approvals.UNOFFERED + tool_call_approvals.UNAPPROVED,
                       "loaded": loaded_identity(event["call"]["name"], result)})
     return calls
 

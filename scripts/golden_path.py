@@ -410,7 +410,11 @@ def native_run_context(body):
             elif source == "tool":
                 invocation = envelope["provenance"]["invocation"]
                 if invocation in calls:
-                    results.append({"kind": "tool", "call": calls[invocation], "result": envelope["content"]})
+                    # A success is read by its tool's own fields; an error keeps its status.
+                    result = envelope["content"]
+                    if isinstance(result, dict) and result.get("status") in ("done", "waiting"):
+                        result = result.get("data", result)
+                    results.append({"kind": "tool", "call": calls[invocation], "result": result})
     for field in ("tasks", "messages"):
         records = snapshot["thread"][field]
         snapshot["thread"][field] = list({record["id"]: record for record in records}.values())

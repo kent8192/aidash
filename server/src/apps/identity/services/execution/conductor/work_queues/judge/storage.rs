@@ -700,14 +700,16 @@ fn verify_participant_read_back(
 			continue;
 		};
 		let op = resolve_operation(snapshot, &call.name);
-		// A rejected call changed nothing. A patch still says so when the files it was read
-		// from are gone or may differ (#2188). A copy whose last chunk may have taken its name
-		// is an error with no `data`, which `invalidates_read` reads as no change.
-		let status = Recorded::read(result).map(|recorded| recorded.status());
-		let rejected = status == Some(AgentStatus::Rejected);
+		// A rejected call changed nothing. A write still says so when the files it was read
+		// from are gone or may differ (#2188). One that failed or whose outcome is unknown is
+		// an error with no `data`, which `invalidates_read` reads as no change, so its status
+		// decides first.
+		let rejected = Recorded::read(result)
+			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
 		let files_differ = match op.as_str() {
-			"apply_patch" => files_may_differ(result),
-			"attachment_copy" => status == Some(AgentStatus::Uncertain),
+			"apply_patch" | "attachment_copy" | "drive_copy" | "document_create" => {
+				files_may_differ(result)
+			}
 			_ => false,
 		};
 		let result = payload(result);
@@ -1457,19 +1459,26 @@ mod tests {
 		}
 
 		// A write the Runner stopped midway may have taken the file's name.
-		let mut copied = entries.clone();
-		copied.push(tool_record(
-			3,
-			"attachment_copy",
-			json!({"path": "out.txt"}),
-			json!(AgentResult::uncertain(&PodEnd::WriteHelperFailed {
-				words: "exec dropped".into()
-			})),
-		));
-		assert!(
-			verify_participant_read_back(task_id, None, "out.txt", &file, &copied, &[]).is_none(),
-			"an unsettled copy must invalidate prior read"
-		);
+		for (op, arguments) in [
+			("attachment_copy", json!({"path": "out.txt"})),
+			("drive_copy", json!({"path": "out.txt"})),
+			("document_create", json!({"output": "out.txt"})),
+		] {
+			let mut unsettled = entries.clone();
+			unsettled.push(tool_record(
+				3,
+				op,
+				arguments,
+				json!(AgentResult::uncertain(&PodEnd::WriteHelperFailed {
+					words: "exec dropped".into()
+				})),
+			));
+			assert!(
+				verify_participant_read_back(task_id, None, "out.txt", &file, &unsettled, &[])
+					.is_none(),
+				"an unsettled {op} must invalidate prior read"
+			);
+		}
 
 		let mut shell_invalidated = entries;
 		shell_invalidated.push(tool_record(
