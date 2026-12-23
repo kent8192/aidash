@@ -1,8 +1,8 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
-use crate::ForbiddenReason;
 use crate::agent_result::{
 	AgentResult, Explain, Explanation, PART_COMMITTED, Quote, QuoteAuthor, SameCall,
 };
+use crate::drive::refusal::DataRefusal;
 use crate::topology::journal::Refusal;
 use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
@@ -139,8 +139,8 @@ impl Explain for AdmissionPause<'_> {
 pub enum ReceiptRefusal {
 	/// A team tool call the team's journal refused.
 	Team(Refusal),
-	/// A Drive read this Node's authority refused.
-	DriveAccess,
+	/// A Drive or collection call that was refused or did not succeed.
+	Data(DataRefusal),
 	/// A Topology, queue, Task or configuration tool, or a core tool that was stopped.
 	Coordination(crate::coordination::Refusal),
 	/// A file, Scratch Space, command, Python, process, browser or sandbox call.
@@ -151,7 +151,7 @@ impl Explain for ReceiptRefusal {
 	fn explain(&self) -> Explanation {
 		match self {
 			Self::Team(refusal) => refusal.explain(),
-			Self::DriveAccess => ForbiddenReason::DriveAccessDenied.explain(),
+			Self::Data(refusal) => refusal.explain(),
 			Self::Coordination(refusal) => refusal.explain(),
 			Self::Pod(cause) => cause.explain(),
 		}
@@ -389,7 +389,10 @@ mod tests {
 		#[case] status: &str,
 		#[case] may_have_run: bool,
 	) {
-		receipt["refusal"] = serde_json::to_value(ReceiptRefusal::DriveAccess).unwrap();
+		receipt["refusal"] = serde_json::to_value(ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Access,
+		)))
+		.unwrap();
 		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
 		assert_eq!(result["status"], status);
 		assert_eq!(result["error"]["may_have_run"], may_have_run);
@@ -397,7 +400,9 @@ mod tests {
 
 	#[rstest]
 	fn a_typed_refusal_shows_its_own_sentence_as_an_error() {
-		let refusal = ReceiptRefusal::DriveAccess;
+		let refusal = ReceiptRefusal::Data(DataRefusal::Drive(
+			crate::drive::refusal::DriveRefusal::Access,
+		));
 		let message = refusal.message();
 		assert_eq!(
 			crate::Error::ToolRefused(Box::new(refusal)).to_string(),
@@ -559,7 +564,7 @@ mod tests {
 
 	#[rstest]
 	fn a_refused_drive_read_says_what_it_needs() {
-		let receipt = serde_json::json!({"status":"blocked","refusal":ReceiptRefusal::DriveAccess});
+		let receipt = DataRefusal::Drive(crate::drive::refusal::DriveRefusal::Access).receipt();
 		let result = serde_json::to_value(ReceiptRefusal::result(&receipt).unwrap()).unwrap();
 		assert_eq!(result["status"], "rejected", "{result}");
 		assert_eq!(result["error"]["code"], "drive_access_refused", "{result}");
@@ -568,7 +573,7 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case::done(serde_json::json!({"status":"completed","refusal":"drive_access"}))]
+	#[case::done(serde_json::json!({"status":"completed","refusal":{"data":{"drive":"access"}}}))]
 	#[case::unnamed(serde_json::json!({"status":"refused","reason":"no"}))]
 	fn a_receipt_that_names_no_refusal_is_left_to_its_tool(#[case] receipt: serde_json::Value) {
 		assert!(ReceiptRefusal::result(&receipt).is_none());

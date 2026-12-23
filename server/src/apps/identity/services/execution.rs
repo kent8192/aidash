@@ -3373,12 +3373,7 @@ impl WorkerAuthority {
 			} else if !was_active && outer.is_active() {
 				outer.release().await?;
 			}
-			result.or_else(|error| match error {
-				Error::Forbidden | Error::ForbiddenBecause(_) => {
-					Ok(crate::apps::drives::tools::refused(key, name))
-				}
-				error => blocked(key, error),
-			})
+			result.or_else(|error| crate::apps::drives::tools::refused(key, &error).ok_or(error))
 		})
 	}
 
