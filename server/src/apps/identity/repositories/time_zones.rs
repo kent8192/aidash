@@ -21,7 +21,9 @@ pub(crate) async fn person(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))?
 		.time_zone)
 }
 

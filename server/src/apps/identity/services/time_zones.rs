@@ -7,9 +7,10 @@ use crate::apps::identity::repositories::time_zones as stored;
 use crate::apps::identity::serializers::time_zones::{
 	TenantTimeZone, TenantTimeZoneUpdate, TimeZoneChange, TimeZones,
 };
-use crate::authorization::{access::NativeAccess, identity::Actor, identity::SubjectIdentity};
+use crate::authorization::{access::Access, identity::Actor, identity::SubjectIdentity};
 use crate::federation::Federation;
 use crate::{Error, Result};
+use aidash_domain::ForbiddenReason;
 use aidash_domain::identity::tenancy::TENANT_UPDATE;
 use aidash_domain::identity::time_zones::{self, TimeZoneName};
 use aidash_domain::policy::Resource;
@@ -32,15 +33,15 @@ pub async fn provide(#[inject] runtime: Federation) -> TimeZoneSettings {
 /// Subject Credential has no person, so it has no zone of its own.
 fn browser_person(actor: Actor, tenant: &str) -> Result<(SubjectIdentity, Uuid)> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	};
 	if identity.tenant != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let person = identity
 		.http_session
 		.as_ref()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied))?
 		.identity_id;
 	Ok((identity, person))
 }
@@ -62,6 +63,7 @@ impl TimeZoneSettings {
 	/// made at their first sign-in. A later change never touches a Tenant.
 	pub(crate) async fn mine(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		tenant: String,
 		change: Option<TimeZoneChange>,
@@ -71,24 +73,23 @@ impl TimeZoneSettings {
 			.map(|change| TimeZoneName::parse(&change.time_zone))
 			.transpose()?;
 		let (identity, person) = browser_person(actor, &tenant)?;
-		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
-		let result = async {
-			let (tx, _) = access.tenant_transaction();
-			if let (Some(change), Some(zone)) = (&change, &zone) {
-				if stored::set_person(tx, person, zone, change.if_unset).await? {
-					stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
-				}
+		Access::scoped(outside, &self.runtime.store, &identity, async |access| {
+			let tx = access.tx.as_mut();
+			if let (Some(change), Some(zone)) = (&change, &zone)
+				&& stored::set_person(tx, person, zone, change.if_unset).await?
+			{
+				stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
 			}
 			view(tx, &tenant, person).await
-		}
-		.await;
-		access.finish(result).await
+		})
+		.await
 	}
 
 	/// Sets the Tenant's default zone under `tenant.update`, through a browser
 	/// Mapping, as a Tenant label is changed.
 	pub(crate) async fn set_tenant_default(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
@@ -97,23 +98,20 @@ impl TimeZoneSettings {
 		let zone = TimeZoneName::parse(&input.time_zone)?;
 		aidash_domain::policy::identifier(&tenant)?;
 		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		}
-		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
-		let resource = Resource {
-			tenant: tenant.clone(),
-			kind: "tenant".into(),
-			id: tenant.clone(),
-			attributes: json!({}),
-		};
-		if let Err(error) = access.require(&resource, TENANT_UPDATE).await {
-			return access.finish(Err(error)).await;
-		}
-		let result = async {
-			let (tx, _) = access.tenant_transaction();
+		Access::scoped(outside, &self.runtime.store, &identity, async |access| {
+			let resource = Resource {
+				tenant: tenant.clone(),
+				kind: "tenant".into(),
+				id: tenant.clone(),
+				attributes: json!({}),
+			};
+			access.require(&resource, TENANT_UPDATE).await?;
+			let tx = access.tx.as_mut();
 			stored::set_tenant(tx, &tenant, &zone).await?;
 			AdministrationActor::Identity {
 				identity: origin.identity_id,
@@ -131,11 +129,9 @@ impl TimeZoneSettings {
 					invitation: None,
 				},
 			)
-			.await?;
-			Ok::<_, Error>(())
-		}
-		.await;
-		access.finish(result).await?;
+			.await
+		})
+		.await?;
 		Ok(TenantTimeZone {
 			name: tenant,
 			time_zone: zone.into_string(),
