@@ -24,7 +24,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "crates/aidash-application/src/task_group.rs",
@@ -1288,7 +1288,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/peer_admission.rs",
@@ -1328,7 +1328,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/remote_commands/connections/journal.rs",
@@ -1376,7 +1376,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/repositories/tenant_secrets.rs",
@@ -1384,7 +1384,7 @@
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
-      "reason": "Claims and settles a change of a stored secret in one short transaction; the provider is called between two of them. Sealed with Pool::begin (#2202, ADR 0234)."
+      "reason": "Holds the owner's lock across Secret Store and provider calls, as before #2015. #2202 replaces it with durable claims, then seals it (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/access.rs",

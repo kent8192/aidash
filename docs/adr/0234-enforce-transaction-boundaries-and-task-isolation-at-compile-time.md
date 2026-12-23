@@ -183,7 +183,8 @@ row lock. For a Store outside the database, `retired_secret_names` records the
 name before the deletion. Later writes of it are refused, and a sweep deletes
 again what a write sent before the deletion left there. The record names no
 Tenant and is kept after the Tenant's purge; the pause between its sweeps
-doubles each time.
+doubles each time. A name whose deletion failed waits ten minutes, so failing
+names do not hold up the others.
 
 Limit work on a token with `OutsideTx::deadline`, never with a plain timeout.
 A deadline ends external I/O at once, but it waits for a transaction the task
