@@ -568,7 +568,10 @@ impl PluginSessions for Sessions {
 			&& checkpoint.is_some_and(|c| c.input.is_some() || c.continuation_sends > 0)
 		{
 			return Ok(ToolRound::Complete(
-				serde_json::json!({"error":"connection_remote_refused"}),
+				aidash_domain::tool::outside::OutsideRefusal::RemoteConnectionRefused.mark(
+					aidash_domain::tool::outside::Ended::Failed,
+					serde_json::json!({"error":"connection_remote_refused"}),
+				),
 			));
 		}
 		if let Some(value) = self

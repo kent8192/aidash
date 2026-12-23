@@ -10,6 +10,7 @@ use aidash_domain::{
 	identity::commands::connections::{ConnectionCall, Kind, ToolKey},
 	oauth_connections::{ConnectionState, canonical_resource},
 	registry::bindings::BindingSnapshot,
+	tool::outside::{Ended, OutsideRefusal},
 	tool::{SecretOwner, ToolConfig, providers::ToolDescriptor},
 };
 use serde_json::{Value, json};
@@ -225,9 +226,15 @@ pub(super) fn unowned(
 				..
 			}
 		) {
-			json!({"outcome":"result","result":{"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)}})
+			let receipt = json!({"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
+			let refusal = OutsideRefusal::ConnectionRequired {
+				resource: Some(call.resource.clone()),
+			};
+			json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)})
 		} else if personal_only(&target) {
-			json!({"outcome":"result","result":{"error":"secret_unavailable","resource":call.resource}})
+			let receipt = json!({"error":"secret_unavailable","resource":call.resource});
+			let refusal = OutsideRefusal::SecretUnavailable { hint: None };
+			json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)})
 		} else {
 			json!({"outcome":"not_personal"})
 		},
@@ -256,7 +263,13 @@ async fn auth(
 		)
 		.await
 		.map(Some)
-		.map_err(|_| Error::Invalid(aidash_domain::oauth_connections::reconnect(resource)));
+		.map_err(|_| {
+			OutsideRefusal::OauthConnectionUnusable {
+				resource: resource.clone(),
+			}
+			.error()
+			.into()
+		});
 	}
 	if call.kind == Kind::Connection
 		&& let Some(service) = &store.oauth_connections
@@ -300,7 +313,9 @@ async fn auth(
 			.map(Some);
 	}
 	if personal_only(target) {
-		return Err(Error::Invalid("secret_unavailable".into()));
+		return Err(OutsideRefusal::SecretUnavailable { hint: None }
+			.error()
+			.into());
 	}
 	Ok(None)
 }
@@ -328,25 +343,66 @@ fn secret_call(target: &Target, admission: Uuid) -> Result<SecretCall> {
 		max_response_bytes: Some(256_000),
 	})
 }
+/// What a failed Home-side call answers the other Node. Adapter errors may contain HTTP details,
+/// so only the cause Aidash names crosses, beside the legacy `error` code.
 fn error_value(error: &Error, resource: &str) -> Value {
-	if let Error::Invalid(message) = error
-		&& matches!(
-			message.as_str(),
-			"connection_unavailable" | "secret_unavailable"
-		) {
-		return json!({"error":message,"resource":resource});
+	let unavailable = |code: &str| json!({"error":code,"resource":resource});
+	let connection_unavailable = || {
+		OutsideRefusal::ConnectionUnavailable {
+			resource: Some(resource.to_owned()),
+		}
+		.mark(Ended::Refused, unavailable("connection_unavailable"))
+	};
+	let secret_unavailable = || {
+		OutsideRefusal::SecretUnavailable { hint: None }
+			.mark(Ended::Refused, unavailable("secret_unavailable"))
+	};
+	if let Error::ToolRefused(refusal) = error
+		&& let Some(refusal) = OutsideRefusal::named(refusal)
+	{
+		return match refusal {
+			OutsideRefusal::ConnectionUnavailable { .. } => connection_unavailable(),
+			OutsideRefusal::SecretUnavailable { .. } => secret_unavailable(),
+			other => other.clone().mark(
+				Ended::Refused,
+				json!({"error":"mcp_connection_call_failed"}),
+			),
+		};
 	}
-	if error.is_external() && error.to_string() == "connection_unavailable" {
-		return json!({"error":"connection_unavailable","resource":resource});
+	// The broker and the OAuth service answer with these port signals.
+	if let Error::Invalid(message) = error {
+		if message == aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE {
+			return connection_unavailable();
+		}
+		if message == aidash_domain::tenant_secrets::UNAVAILABLE {
+			return secret_unavailable();
+		}
+	}
+	if error.is_external()
+		&& error.to_string() == aidash_domain::oauth_connections::CONNECTION_UNAVAILABLE
+	{
+		return connection_unavailable();
 	}
 	if let Error::Port(source) = error
 		&& let Some(failure @ (ListFailure::ListingTooLarge | ListFailure::ListingTimeout)) =
 			source.downcast_ref::<ListFailure>()
 	{
-		return json!({"error":failure.code(),"message":failure.to_string()});
+		return OutsideRefusal::ListingFailed {
+			cause: failure.code().to_owned(),
+		}
+		.mark(
+			Ended::Failed,
+			json!({"error":failure.code(),"message":failure.to_string()}),
+		);
 	}
-	// Adapter errors may contain HTTP details. Do not return those over Federation.
-	json!({"error":"mcp_connection_call_failed"})
+	OutsideRefusal::RemoteConnectionFailed
+		.mark(Ended::Failed, json!({"error":"mcp_connection_call_failed"}))
+}
+
+/// A server that asks for input during a call made through this Home's connection.
+fn remote_refused() -> Value {
+	OutsideRefusal::RemoteConnectionRefused
+		.mark(Ended::Failed, json!({"error":"connection_remote_refused"}))
 }
 
 pub(super) async fn execute(
@@ -432,13 +488,11 @@ pub(super) async fn execute(
 							.await
 						{
 							Ok(ToolRound::Complete(value)) => Ok(value),
-							Ok(ToolRound::InputRequired(_)) => {
-								Ok(json!({"error":"connection_remote_refused"}))
-							}
+							Ok(ToolRound::InputRequired(_)) => Ok(remote_refused()),
 							Err(error) => Err(error),
 						};
 						if refusing.0.load(std::sync::atomic::Ordering::SeqCst) {
-							Ok(json!({"error":"connection_remote_refused"}))
+							Ok(remote_refused())
 						} else {
 							result
 						}
@@ -460,15 +514,20 @@ pub(super) async fn execute(
 			}
 			return Ok(json!({"outcome":"not_personal"}));
 		}
-		Err(Error::Invalid(message))
-			if message == aidash_domain::oauth_connections::reconnect(&call.resource) =>
+		Err(Error::ToolRefused(refusal))
+			if matches!(
+				OutsideRefusal::named(&refusal),
+				Some(OutsideRefusal::OauthConnectionUnusable { .. })
+			) =>
 		{
 			if let Some(id) = journal {
 				journal::abandon(store, owner, id).await?;
 			}
-			return Ok(
-				json!({"outcome":"result","result":{"error":"connection_required","resource":call.resource,"hint":message}}),
-			);
+			let receipt = json!({"error":"connection_required","resource":call.resource,"hint":aidash_domain::oauth_connections::reconnect(&call.resource)});
+			let refusal = OutsideRefusal::OauthConnectionUnusable {
+				resource: call.resource.clone(),
+			};
+			return Ok(json!({"outcome":"result","result":refusal.mark(Ended::Refused, receipt)}));
 		}
 		Err(Error::Connection(cause)) => {
 			if let Some(id) = journal {
