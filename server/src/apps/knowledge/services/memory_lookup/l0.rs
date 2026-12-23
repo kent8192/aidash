@@ -1,8 +1,6 @@
 //! Run-shape-aware L0 `INDEX.md` injection and live hydration
 //! with per-delivered-entry Read Recheck dependencies (ADR 0241 and ADR 0242).
-use super::{
-	Reader, db, document_lookup_disabled, node_allowed, reads_shared, scope_allowed,
-};
+use super::{Reader, db, document_lookup_disabled, node_allowed, reads_shared, scope_allowed};
 use crate::apps::identity::{models::AuthorizationThread, services::execution};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::ports::execution::StartMemory;

@@ -325,7 +325,10 @@ async fn memory_lookup_of_a_grant_without_a_shared_bank_stays_personal(
 			ere,
 		)
 		.await;
-		reader.finish(data).await.map(|data| json!(data)["entries"].clone())
+		reader
+			.finish(data)
+			.await
+			.map(|data| json!(data)["entries"].clone())
 	};
 	for scope in ["tenant", "node"] {
 		assert!(matches!(
@@ -388,7 +391,8 @@ async fn memory_lookup_and_recheck_follow_the_ledger_after_a_restored_backup(
 		f.lookup("memory_read", json!({"scope":"tenant","path":path}))
 			.await
 	};
-	f.withdraw(erased, SourceRevocationKind::Erasure, true).await;
+	f.withdraw(erased, SourceRevocationKind::Erasure, true)
+		.await;
 	f.withdraw(unshared, SourceRevocationKind::Unshare { grant_id }, true)
 		.await;
 	for path in ["erased", "unshared"] {
