@@ -478,9 +478,8 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	// Allow coverage instrumentation of all maintenance passes while retaining
 	// a finite bound that catches lock cycles across the concurrent workers.
 	tokio::time::timeout(std::time::Duration::from_secs(60), async {
-		let (first, (second, writer)) = tokio::join!(
-			semantic::worker::sweep(&fixture.f.store),
-			async {
+		let (first, (second, writer)) =
+			tokio::join!(semantic::worker::sweep(&fixture.f.store), async {
 				let blocked_query = Query::select()
 					.column(Alias::new("pid"))
 					.from(Alias::new("pg_stat_activity"))
@@ -495,7 +494,7 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 				let blocked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
 					loop {
 						if sqlx::query(&blocked_query)
-							.fetch_optional(pool)
+							.fetch_optional(fixture.f.store.pool.fixture_driver())
 							.await
 							.unwrap()
 							.is_some()
@@ -532,12 +531,11 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 				budget_barrier.rollback().await.unwrap();
 				blocked.expect("indexing must reach the independent durable reservation");
 				(semantic::worker::sweep(&fixture.f.store).await, writer)
-			}
-		);
+			});
 		first.unwrap();
 		second.unwrap();
 		assert!(
-			matches!(writer, Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("55P03")),
+			matches!(&writer, Err(error) if error.has_database_code("55P03")),
 			"maintenance must not acquire the thread writer while indexing reserves its charge"
 		);
 	})
