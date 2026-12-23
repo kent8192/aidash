@@ -28,15 +28,7 @@ pub struct HistoryRow {
 /// The outer owner admits the actor, retains policy/credential locks, and finishes
 /// exactly once. Failures roll back writes while retaining the existing denial audit.
 #[async_trait]
-pub trait AttachmentObjects: Send {
-	/// Read immutable bytes under the caller's existing authorization transaction.
-	async fn read_object(&mut self, id: Uuid, sha256: &str, size: i64) -> Result<Vec<u8>>;
-}
-
-#[async_trait]
-pub trait ChannelScope:
-	AttachmentObjects + Send + crate::ports::authorization::visibility::RowOutcome
-{
+pub trait ChannelScope: Send + crate::ports::authorization::visibility::RowOutcome {
 	fn sender(&self) -> String;
 	fn principal(&self) -> String;
 	async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<Message>;

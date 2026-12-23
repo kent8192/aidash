@@ -2,7 +2,10 @@
 //! upload endpoint (tus 1.0, ADR 0168) and are published here; downloads read
 //! the stored bytes in ranges.
 use super::repository::{self as db, Drive, Grant, Provenance, Publication};
-use crate::{Error, Result, authorization::access::Access, store::Store};
+use crate::{
+	Error, Result, apps::execution::repositories::stored_files::StoredBlob,
+	authorization::access::Access, store::Store,
+};
 use aidash_application::{drive::Change, ports::blob_store::BlobReader};
 use aidash_domain::drive::{self, BaseVersion, PublishBase};
 use schemars::JsonSchema;
@@ -93,22 +96,19 @@ pub(super) async fn publish(
 	Ok(result)
 }
 
+/// Stream a file whose read the caller authorized in a transaction that has
+/// ended.
 pub(crate) async fn open(
 	store: &Store,
-	grant: &Grant,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
 	entry: &db::Entry,
 	range: Option<std::ops::Range<u64>>,
 ) -> Result<BlobReader> {
-	let digest = entry
-		.file
-		.digest
-		.parse()
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	store
-		.capabilities
-		.blob_store()
-		.await?
-		.get(&grant.tenant, digest, range)
+	let size =
+		u64::try_from(entry.file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	StoredBlob::new(tenant, &entry.file.digest, size)
+		.reader(store, outside, range)
 		.await?
 		.ok_or_else(|| Error::NotFound("Drive file bytes not found".into()))
 }

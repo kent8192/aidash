@@ -16,6 +16,8 @@ use reinhardt::query::{
 use std::{collections::HashMap, ops::Range};
 use uuid::Uuid;
 
+mod reader;
+
 /// One immutable object of a Tenant's blob store. The caller authorized it;
 /// only where its bytes are is looked up here.
 #[derive(Clone, Debug)]
@@ -41,10 +43,11 @@ impl StoredBlob {
 		}
 	}
 
-	fn of_object(tenant: &str, file: &MountedFile) -> Self {
+	/// The bytes of the `core_objects` row `id`.
+	pub(crate) fn object(tenant: &str, id: Uuid, digest: &str, size: u64) -> Self {
 		Self {
-			object: Some(file.file_id),
-			..Self::new(tenant, &file.digest, file.size)
+			object: Some(id),
+			..Self::new(tenant, digest, size)
 		}
 	}
 
@@ -194,7 +197,9 @@ impl StoredFiles for StoredReader<'_> {
 	async fn read_range(&mut self, file: &MountedFile, offset: u64, limit: u64) -> Result<Vec<u8>> {
 		self.files
 			.entry(file.file_id)
-			.or_insert_with(|| StoredBlob::of_object(&self.tenant, file))
+			.or_insert_with(|| {
+				StoredBlob::object(&self.tenant, file.file_id, &file.digest, file.size)
+			})
 			.read_from(self.store, self.outside, offset, limit)
 			.await?
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))

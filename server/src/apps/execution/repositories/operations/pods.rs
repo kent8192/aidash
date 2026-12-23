@@ -12,7 +12,7 @@ use crate::{
 			},
 			services::execution_pod_command::pod_settings,
 		},
-		workspaces::repositories::scratch,
+		workspaces::repositories::{attachment_bytes::AttachmentBytes, scratch},
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	config::ScratchOperatorPolicy,
@@ -736,6 +736,8 @@ pub(crate) enum OutsideWork {
 	Place(Box<Admitted>),
 	/// Read a saved Task Layer or the Space Base.
 	Read(Box<task_pods::view::Read>),
+	/// Read a Thread Attachment the Run may copy.
+	Attachment(Box<AttachmentBytes>),
 }
 
 /// What [`OutsideWork`] returned, for the call made again.
@@ -743,6 +745,7 @@ pub(crate) enum OutsideWork {
 pub(crate) enum OutsideDone {
 	Placed(Box<Placed>),
 	Read(Box<task_pods::view::Drawn>),
+	Attachment { digest: String, bytes: bytes::Bytes },
 }
 
 impl OutsideWork {
@@ -756,6 +759,10 @@ impl OutsideWork {
 				Ok(OutsideDone::Placed(Box::new(admitted.place(store).await?)))
 			}
 			Self::Read(read) => Ok(OutsideDone::Read(Box::new(read.run(outside, store).await?))),
+			Self::Attachment(attachment) => Ok(OutsideDone::Attachment {
+				digest: attachment.digest().to_owned(),
+				bytes: attachment.read(store, outside).await?.into(),
+			}),
 		}
 	}
 }
@@ -765,6 +772,10 @@ impl std::fmt::Debug for OutsideWork {
 		match self {
 			Self::Place(admitted) => f.debug_tuple("Place").field(admitted).finish(),
 			Self::Read(read) => f.debug_tuple("Read").field(read).finish(),
+			Self::Attachment(attachment) => f
+				.debug_tuple("Attachment")
+				.field(attachment.digest())
+				.finish(),
 		}
 	}
 }
@@ -774,6 +785,7 @@ impl std::fmt::Display for OutsideWork {
 		f.write_str(match self {
 			Self::Place(_) => "the Task Pod must be placed outside this transaction",
 			Self::Read(_) => "the saved tree must be read outside this transaction",
+			Self::Attachment(_) => "the attachment must be read outside this transaction",
 		})
 	}
 }

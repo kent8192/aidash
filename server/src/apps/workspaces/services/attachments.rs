@@ -5,7 +5,13 @@
 //! bounds the response but cannot stop an already running blocking task; the
 //! semaphore keeps such tasks from accumulating without limit.
 use super::{ChannelAttachment, ChannelAttachmentUploadQuery, access::Lease};
-use crate::{Error, Result, apps::uploads::service as uploads, store::Store};
+use crate::{
+	Error, Result,
+	apps::{
+		uploads::service as uploads, workspaces::repositories::attachment_bytes::AttachmentBytes,
+	},
+	store::Store,
+};
 use aidash_application::ports::uploads::UploadedFile;
 use aidash_integrations::media::{Measurements, Refusal};
 use std::{
@@ -526,34 +532,50 @@ pub(crate) enum Download {
 	Blob(aidash_application::ports::blob_store::BlobReader),
 }
 
-pub(crate) async fn download(
+/// A download the reader may have. Its bytes are read after the transaction
+/// that allowed it has ended.
+pub(crate) struct AllowedDownload {
+	attachment: ChannelAttachment,
+	bytes: AttachmentBytes,
+	/// A file a completed Run delivered can be large, so it is streamed.
+	delivered: bool,
+}
+
+pub(crate) async fn allow_download(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	id: Uuid,
-) -> Result<(ChannelAttachment, Download)> {
-	use aidash_application::threads::channels::{attachment_bytes, authorize_download};
-	let mut scope = crate::bootstrap::channel_scope(store, lease);
-	let (attachment, completion) = authorize_download(&mut scope, thread, id).await?;
-	if !completion {
-		let bytes = attachment_bytes(&mut scope, &attachment).await?;
-		return Ok((attachment.metadata(), Download::Buffered(bytes)));
+) -> Result<AllowedDownload> {
+	let (attachment, delivered) = aidash_application::threads::channels::authorize_download(
+		&mut crate::bootstrap::channel_scope(store, lease),
+		thread,
+		id,
+	)
+	.await?;
+	if delivered && attachment.object_id.is_none() {
+		return Err(crate::Error::Forbidden);
 	}
-	let entry = crate::apps::execution::capabilities::contracts::FileEntry {
-		file_id: attachment.object_id.ok_or(crate::Error::Forbidden)?,
-		path: String::new(),
-		digest: attachment.sha256.clone(),
-		size: u64::try_from(attachment.size_bytes)
-			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?,
-		media_type: attachment.media_type.clone(),
-		scope: crate::apps::execution::capabilities::contracts::FileScope::Working,
-		provenance: serde_json::Value::Null,
-	};
-	let reader = store
-		.capabilities
-		.verified(lease.access_mut(), &entry)
-		.await?;
-	Ok((attachment.metadata(), Download::Blob(reader)))
+	Ok(AllowedDownload {
+		bytes: AttachmentBytes::of(&lease.access_mut().identity.tenant, &attachment)?,
+		attachment: attachment.metadata(),
+		delivered,
+	})
+}
+
+impl AllowedDownload {
+	pub(crate) async fn open(
+		self,
+		store: &Store,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<(ChannelAttachment, Download)> {
+		let download = if self.delivered {
+			Download::Blob(self.bytes.reader(store, outside).await?)
+		} else {
+			Download::Buffered(self.bytes.read(store, outside).await?)
+		};
+		Ok((self.attachment, download))
+	}
 }
 
 #[cfg(test)]

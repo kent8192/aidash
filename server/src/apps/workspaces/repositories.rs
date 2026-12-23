@@ -1,5 +1,6 @@
 //! Native collaboration adapters on caller-owned authorization transactions.
 pub(crate) mod attachment_backfill;
+pub(crate) mod attachment_bytes;
 pub(crate) mod conversations;
 
 pub(crate) mod card_work;

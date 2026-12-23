@@ -80,13 +80,6 @@ impl Fixture {
 		}
 	}
 }
-#[async_trait]
-impl crate::ports::channels::AttachmentObjects for Fixture {
-	async fn read_object(&mut self, _: Uuid, _: &str, _: i64) -> Result<Vec<u8>> {
-		self.record("object.read")?;
-		Ok(b"x".to_vec())
-	}
-}
 impl crate::ports::authorization::visibility::RowOutcome for Fixture {
 	fn begin_row(&mut self) {
 		self.silence = None;
@@ -340,13 +333,13 @@ async fn upload_replay_compares_metadata_and_content_before_returning() {
 }
 #[rstest]
 #[tokio::test]
-async fn download_checks_current_message_visibility_before_returning_content() {
+async fn a_download_is_refused_without_current_message_visibility() {
 	let mut scope = Fixture {
 		stored: Some(attachment(Uuid::from_u128(100))),
 		denied: Some("message.read"),
 		..Default::default()
 	};
-	let result = download(&mut scope, thread(), Uuid::from_u128(10)).await;
+	let result = authorize_download(&mut scope, thread(), Uuid::from_u128(10)).await;
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, vec!["attachment.read", "message.read"]);
 }

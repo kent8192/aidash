@@ -13,7 +13,10 @@ use crate::apps::execution::repositories::{
 	capability_objects::NewObject, operations::pods::OutsideDone,
 };
 use crate::apps::identity::repositories::execution::Grant;
-use crate::apps::workspaces::repositories::media::stored::CheckedMedia;
+use crate::apps::workspaces::repositories::{
+	attachment_bytes::{self, AttachmentBytes},
+	media::stored::CheckedMedia,
+};
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::RunDetails,
@@ -913,14 +916,15 @@ fn unavailable_thread_search(thread: Uuid, disabled: bool) -> Value {
 	result
 }
 
-/// The Thread image a reference search asks for, if this Run may read it now.
+/// Name the Thread image a reference search asks for, if this Run may read it
+/// now.
 async fn reference_query_image(
 	store: &Store,
 	lease: &mut crate::semantic::service::Lease<'_>,
 	run: &Run,
 	attachment: Option<&aidash_domain::semantic::retrieval::AttachmentImageQuery>,
 	max_bytes: usize,
-) -> Result<Option<aidash_application::ports::semantic::IndexImage>> {
+) -> Result<Option<aidash_application::ports::semantic::PlannedImage>> {
 	use aidash_application::ports::semantic::retrieval::SemanticRetrievalSession as _;
 
 	let Some(attachment) = attachment else {
@@ -935,6 +939,24 @@ async fn reference_query_image(
 			.query_attachment(run.thread_id, attachment, max_bytes)
 			.await?,
 	))
+}
+
+/// The image whose bytes were read must still be the one this Run may read.
+async fn require_same_query_image(
+	store: &Store,
+	lease: &mut crate::semantic::service::Lease<'_>,
+	run: &Run,
+	attachment: Option<&aidash_domain::semantic::retrieval::AttachmentImageQuery>,
+	max_bytes: usize,
+	planned: Option<&aidash_application::ports::semantic::PlannedImage>,
+) -> Result<()> {
+	let current = reference_query_image(store, lease, run, attachment, max_bytes).await?;
+	if current.as_ref() != planned {
+		return Err(Error::Conflict(
+			"image query changed during retrieval".into(),
+		));
+	}
+	Ok(())
 }
 
 fn append_reference_matches(result: &mut Value, reference: Value, max_tokens: usize) -> Result<()> {
@@ -1279,14 +1301,29 @@ impl WorkerAuthority {
 			// The same image query, read under the same rules as the Thread
 			// search, against this agent version's private Reference Documents.
 			let max_bytes = aidash_domain::semantic::indexing::default_max_image_bytes();
-			// The image is read again in the transaction that reserves its
+			let planned = saved
+				.scoped_boxed(outside, store, run.thread_id, move |lease, _| {
+					Box::pin(reference_query_image(
+						store, lease, run, attachment, max_bytes,
+					))
+				})
+				.await?;
+			let content = match &planned {
+				Some(planned) => Some(
+					planned
+						.with_bytes(attachment_bytes::read_image(store, outside, planned).await?),
+				),
+				None => None,
+			};
+			let (planned, content) = (planned.as_ref(), content.as_ref());
+			// The image is checked again in the transaction that reserves its
 			// embedding, so an image the person may no longer see is never sent.
-			let (content, prepared) = saved
+			let prepared = saved
 				.scoped_boxed(outside, store, run.thread_id, move |lease, _| {
 					Box::pin(async move {
-						let content =
-							reference_query_image(store, lease, run, attachment, max_bytes).await?;
-						let embedded = match &content {
+						require_same_query_image(store, lease, run, attachment, max_bytes, planned)
+							.await?;
+						let embedded = match content {
 							Some(content) => aidash_domain::semantic::EmbeddingInput::Image {
 								media_type: &content.media_type,
 								bytes: &content.bytes,
@@ -1303,7 +1340,7 @@ impl WorkerAuthority {
 								embedded,
 							)
 							.await?;
-						Ok((content, prepared))
+						Ok(prepared)
 					})
 				})
 				.await?;
@@ -1313,7 +1350,7 @@ impl WorkerAuthority {
 						outside, prepared,
 					)
 					.await?;
-				let (config, content) = (&config, content.as_ref());
+				let config = &config;
 				saved
 					.scoped_boxed(outside, store, run.thread_id, move |lease, _| {
 						Box::pin(async move {
@@ -1328,19 +1365,10 @@ impl WorkerAuthority {
 									limit,
 								)
 								.await?;
-							if let Some(content) = content {
-								let current =
-									reference_query_image(store, lease, run, attachment, max_bytes)
-										.await?
-										.ok_or(Error::Forbidden)?;
-								if current.media_type != content.media_type
-									|| current.bytes != content.bytes
-								{
-									return Err(Error::Conflict(
-										"image query changed during retrieval".into(),
-									));
-								}
-							}
+							require_same_query_image(
+								store, lease, run, attachment, max_bytes, planned,
+							)
+							.await?;
 							Ok(finished)
 						})
 					})
@@ -1684,8 +1712,9 @@ impl WorkerAuthority {
 			}
 			let mut visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			// Placing the Task Pod runs with the lease released; the copy is
-			// then checked again under a new fork.
+			// then checked again under a new fork. So does reading the attachment.
 			let mut placed = None;
+			let mut fetched = None;
 			let mut rounds = 0;
 			loop {
 			let access = Access::under_lease(outer.active_ref()?).await?;
@@ -1824,13 +1853,25 @@ impl WorkerAuthority {
 						content.clone(),
 					),
 					None => {
-						let (attachment, content) = aidash_application::threads::channels::download(
-							&mut crate::bootstrap::channel_scope(store, &mut lease),
-							source_thread,
-							attachment_id,
-						)
-						.await?;
-						(attachment.media_type, content)
+						let (attachment, _) =
+							aidash_application::threads::channels::authorize_download(
+								&mut crate::bootstrap::channel_scope(store, &mut lease),
+								source_thread,
+								attachment_id,
+							)
+							.await?;
+						match &fetched {
+							Some((digest, content)) if *digest == attachment.sha256 => {
+								(attachment.media_type, content.to_vec())
+							}
+							_ => {
+								return Err(Error::OutsideTransaction(crate::error::HandedBack::new(
+									pods::OutsideWork::Attachment(Box::new(
+										AttachmentBytes::of(&tenant, &attachment)?,
+									)),
+								)));
+							}
+						}
 					}
 				};
 				let size =
@@ -1853,7 +1894,10 @@ impl WorkerAuthority {
 						.outside_lease(outside, &mut outer, store, run, None, work)
 						.await?;
 					visibility = epoch;
-					placed = Some(done);
+					match done {
+						OutsideDone::Attachment { digest, bytes } => fetched = Some((digest, bytes)),
+						done => placed = Some(done),
+					}
 				}
 				result => break result,
 			}

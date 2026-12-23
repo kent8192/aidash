@@ -6,7 +6,6 @@ use aidash_domain::{
 	unconfirmed::{Kind, Tally},
 };
 use chrono::{DateTime, Utc};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub struct MessageSubmission<'a> {
@@ -241,27 +240,6 @@ async fn store(
 	}
 	Ok(attachment.metadata())
 }
-pub async fn attachment_bytes(
-	scope: &mut dyn ChannelScope,
-	attachment: &AttachmentState,
-) -> Result<Vec<u8>> {
-	let bytes = if let Some(id) = attachment.object_id {
-		scope
-			.read_object(id, &attachment.sha256, attachment.size_bytes)
-			.await?
-	} else {
-		attachment
-			.content
-			.clone()
-			.ok_or_else(|| Error::NotFound("attachment unavailable".into()))?
-	};
-	if i64::try_from(bytes.len()).ok() != Some(attachment.size_bytes)
-		|| format!("{:x}", Sha256::digest(&bytes)) != attachment.sha256
-	{
-		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-	}
-	Ok(bytes)
-}
 /// Write or replace an image's Image Description. Only the person or Agent who
 /// uploaded the image writes it (#622 decision 7), before or after posting it;
 /// an indexed image follows.
@@ -298,6 +276,8 @@ pub async fn describe(
 	metadata.description = Some(description.to_owned());
 	Ok(metadata)
 }
+/// Decide whether the caller may read an attachment. Its bytes are read after
+/// this transaction ends.
 pub async fn authorize_download(
 	scope: &mut dyn ChannelScope,
 	thread: Uuid,
@@ -312,16 +292,6 @@ pub async fn authorize_download(
 		.ok_or_else(|| Error::NotFound("attachment unavailable".into()))?;
 	let message = scope.message(thread, message).await?;
 	Ok((attachment, message.completion.is_some()))
-}
-
-pub async fn download(
-	scope: &mut dyn ChannelScope,
-	thread: Uuid,
-	id: Uuid,
-) -> Result<(ChannelAttachment, Vec<u8>)> {
-	let (attachment, _) = authorize_download(scope, thread, id).await?;
-	let content = attachment_bytes(scope, &attachment).await?;
-	Ok((attachment.metadata(), content))
 }
 
 pub async fn history(

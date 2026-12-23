@@ -2085,14 +2085,6 @@ async fn quota_refusal(
 }
 
 impl Runtime {
-	pub(crate) async fn verified(
-		&self,
-		access: &mut Access,
-		entry: &FileEntry,
-	) -> Result<aidash_application::ports::blob_store::BlobReader> {
-		self.open_object(access, entry).await
-	}
-
 	/// The bytes the Tenant's storage has left after what it keeps and has
 	/// reserved, or `None` when no limit applies (#1168 decisions 2 and 11).
 	pub(crate) async fn free_bytes(&self, access: &mut Access) -> Result<Option<u64>> {

@@ -125,14 +125,6 @@ impl crate::database::Record for HistoryRecord {
 		})
 	}
 }
-#[async_trait]
-impl AttachmentObjects for NativeChannels<'_, '_> {
-	async fn read_object(&mut self, id: Uuid, sha256: &str, size: i64) -> Result<Vec<u8>> {
-		super::media::read_attachment_object(self.store, self.lease.access_mut(), id, sha256, size)
-			.await
-			.map_err(Into::into)
-	}
-}
 impl aidash_application::ports::authorization::visibility::RowOutcome for NativeChannels<'_, '_> {
 	fn begin_row(&mut self) {
 		self.lease.access_mut().begin_row();
