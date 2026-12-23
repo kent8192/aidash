@@ -3,19 +3,24 @@ use crate::{
 	Error, Result,
 	ports::authorization::peer::{
 		PeerAdmissionRecords, PeerAdmissionRepository, PeerAdmissionScope, PeerInspectionScope,
+		PeerReceiverScope, PeerWait,
 	},
 };
 use aidash_domain::{
-	RunControl, RunMetadata, TaskStatus,
+	RunControl, RunMetadata, RunPhase, TaskStatus,
+	context::recovery::{Failure as ContextFailure, SummaryExhaustion},
 	federation::execution::{
 		Described, Description,
 		admission::{
-			Activation, Admission, InspectInput, Message, MessageReceipt, RemoteExecutionControl,
-			RemoteExecutionControlState, RemoteExecutionPhase, ToolAskTarget,
+			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
+			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			ToolAskTarget,
 		},
 	},
 	nodes::NodeName,
+	policy::SubjectKind,
 	registry::{AgentConfig, EntityRef},
+	run_state::{RecoveryState, RunInspection},
 	semantic::{Failure, remote::VERSION},
 };
 use serde_json::json;
@@ -35,15 +40,30 @@ async fn finish<S: PeerAdmissionScope, T>(scope: S, result: Result<T>) -> Result
 		}
 	}
 }
+fn summary_exhaustion(
+	control: RunControl,
+	phase: RunPhase,
+	recovery: Option<&RecoveryState>,
+) -> Option<SummaryExhaustion> {
+	if control != RunControl::Paused || phase.is_terminal() {
+		return None;
+	}
+	let recovery = recovery?;
+	if recovery.context_reason != Some(ContextFailure::SummaryAllowanceExhausted) {
+		return None;
+	}
+	recovery.summary_exhaustion
+}
 fn semantic_failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
-			Failure::Authority
-		}
+		Error::Forbidden
+		| Error::ForbiddenBecause(_)
+		| Error::Unauthorized
+		| Error::RemoteExecutionRefused(_) => Failure::Authority,
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -61,110 +81,130 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	};
 	Ok(Some(record.grant_id))
 }
-pub async fn receiver_lease<R: PeerAdmissionRepository>(
-	repository: &R,
+pub fn validate_receiver(
+	deployment: &str,
 	receiver: &NodeName,
 	source: &str,
-	description: Description,
-) -> Result<(R::Scope, Description)> {
+	description: &Description,
+) -> Result<()> {
 	aidash_domain::federation::execution::node_handoff::require_target(
 		description.node_handoff.as_ref(),
 		&description.inspection.binding_snapshot.agent.local(),
 		source,
-		&format!("{}/{receiver}", repository.node_id()),
+		&format!("{deployment}/{receiver}"),
 		description.task.goal.as_deref(),
 	)?;
 	description.inspection.binding_snapshot.validate()?;
 	if !description.inspection.binding_snapshot.remote {
 		return Err(Error::Forbidden);
 	}
+	Ok(())
+}
+
+/// What the receiver's policy may read about the Home Task it decides for.
+pub fn describe_task(context: &mut serde_json::Value, description: &Description) {
+	context["source_thread_id"] = json!(description.task.thread_id);
+	context["source_task_id"] = json!(description.task.id);
+	context["source_task_revision"] = json!(description.task.revision);
+	context["named_topology_participant"] = json!(
+		description
+			.node_handoff
+			.as_ref()
+			.is_some_and(|route| route.agent.is_some())
+	);
+}
+
+/// The resource ID a receiver's policy decides the Home Task's Thread by.
+pub fn home_thread(source: &str, description: &Description) -> String {
+	format!("{source}/threads/{}", description.task.thread_id)
+}
+
+/// Evaluate the receiver's policy and current bindings under its own mapped authority.
+pub async fn check_receiver<S: PeerReceiverScope>(
+	scope: &mut S,
+	source: &str,
+	description: &Description,
+) -> Result<()> {
+	describe_task(scope.context(), description);
+	let mut input = InspectInput {
+		task_model: description.inspection.task_model.clone(),
+		tool_request: None,
+		task_id: Some(description.task.id),
+		agent: EntityRef {
+			id: description.inspection.agent.id.clone(),
+			version: description.inspection.agent.version.clone(),
+		},
+		requirements: serde_json::from_value(description.task.requirements.clone())?,
+	};
+	let activated = match scope.existing(source, description.grant_id).await? {
+		Some(id) => scope.activation_run(id).await?,
+		None => None,
+	};
+	// Once this Node has started the Run, the Home decides whether the grant
+	// still lives (#1013): its lifetime bounds only the admission, and the
+	// Home keeps a started grant while its Task is open, Stint asleep or not.
+	let started = activated.is_some();
+	if !started || description.node_handoff.is_some() {
+		// A stale preparation or an older Home cannot bypass the receiver's lists.
+		input.tool_request = Some(
+			super::tool_request::requested_tools(description)?
+				.map(|request| request.tools)
+				.unwrap_or_default(),
+		);
+	}
+	let retained = activated.is_some_and(|run| {
+		run.context.binding_snapshot.as_deref() == Some(&description.inspection.binding_snapshot)
+	});
+	let fresh = if retained {
+		super::execution::inspect_retained(scope, source, &input, &description.inspection).await?
+	} else {
+		super::execution::inspect(scope, source, &input).await?
+	};
+	if !fresh.satisfies(&description.inspection) {
+		return Err(Error::Forbidden);
+	};
+	let thread = scope.resource("thread", &home_thread(source, description), json!({}));
+	scope.require(&thread, "thread.read").await?;
+	if !description.semantic.disabled() {
+		if fresh.semantic_memory != VERSION {
+			return Err(Error::RemoteSemantic(Failure::Configuration));
+		};
+		scope.require(&thread, "semantic.use").await?
+	};
+	if description.semantic.native().is_some() {
+		scope.require(&thread, "memory.use").await?;
+	}
+	let task = scope.resource(
+		"task",
+		&format!("{source}/tasks/{}", description.task.id),
+		json!({"created_by":description.task.created_by,"requirements":description.task.requirements}),
+	);
+	scope.require(&task, "task.read").await?;
+	scope.require(&task, "task.execute").await?;
+	if !started && !scope.receiver_live(description.expires_at).await? {
+		return Err(Error::Forbidden);
+	};
+	Ok(())
+}
+
+pub async fn receiver_lease<R: PeerAdmissionRepository>(
+	repository: &R,
+	receiver: &NodeName,
+	source: &str,
+	description: Description,
+) -> Result<(R::Scope, Description)> {
+	validate_receiver(repository.node_id(), receiver, source, &description)?;
 	let mut scope = repository
 		.mapped(receiver, source, &description.source_subject)
 		.await?;
-	let result = async {
-		scope.context()["source_thread_id"] = json!(description.task.thread_id);
-		scope.context()["source_task_id"] = json!(description.task.id);
-		scope.context()["source_task_revision"] = json!(description.task.revision);
-		scope.context()["named_topology_participant"] = json!(
-			description
-				.node_handoff
-				.as_ref()
-				.is_some_and(|route| route.agent.is_some())
-		);
-		let mut input = InspectInput {
-			task_model: description.inspection.task_model.clone(),
-			tool_request: None,
-			task_id: Some(description.task.id),
-			agent: EntityRef {
-				id: description.inspection.agent.id.clone(),
-				version: description.inspection.agent.version.clone(),
-			},
-			requirements: serde_json::from_value(description.task.requirements.clone())?,
-		};
-		let activated = match scope.existing(source, description.grant_id).await? {
-			Some(id) => scope.activation_run(id).await?,
-			None => None,
-		};
-		// Once this Node has started the Run, the Home decides whether the grant
-		// still lives (#1013): its lifetime bounds only the admission, and the
-		// Home keeps a started grant while its Task is open, Stint asleep or not.
-		let started = activated.is_some();
-		if !started || description.node_handoff.is_some() {
-			// A stale preparation or an older Home cannot bypass the receiver's lists.
-			input.tool_request = Some(
-				super::tool_request::requested_tools(&description)?
-					.map(|request| request.tools)
-					.unwrap_or_default(),
-			);
-		}
-		let retained = activated.is_some_and(|run| {
-			run.context.binding_snapshot.as_deref()
-				== Some(&description.inspection.binding_snapshot)
-		});
-		let fresh = if retained {
-			super::execution::inspect_retained(&mut scope, source, &input, &description.inspection)
-				.await?
-		} else {
-			super::execution::inspect(&mut scope, source, &input).await?
-		};
-		if !fresh.satisfies(&description.inspection) {
-			return Err(Error::Forbidden);
-		};
-		let thread = scope.resource(
-			"thread",
-			&format!("{source}/threads/{}", description.task.thread_id),
-			json!({}),
-		);
-		scope.require(&thread, "thread.read").await?;
-		if !description.semantic.disabled() {
-			if fresh.semantic_memory != VERSION {
-				return Err(Error::RemoteSemantic(Failure::Configuration));
-			};
-			scope.require(&thread, "semantic.use").await?
-		};
-		if description.semantic.native().is_some() {
-			scope.require(&thread, "memory.use").await?;
-		}
-		let task = scope.resource(
-			"task",
-			&format!("{source}/tasks/{}", description.task.id),
-			json!({"created_by":description.task.created_by,"requirements":description.task.requirements}),
-		);
-		scope.require(&task, "task.read").await?;
-		scope.require(&task, "task.execute").await?;
-		if !started && !scope.receiver_live(description.expires_at).await? {
-			return Err(Error::Forbidden);
-		};
-		Ok(())
-	}
-	.await;
+	let result = check_receiver(&mut scope, source, &description).await;
 	if let Err(error) = result {
 		return finish(scope, Err(error)).await;
 	};
 	Ok((scope, description))
 }
 /// Ask Home to describe the grant. No receiver transaction is held during this RPC.
-async fn described<R: PeerAdmissionRepository>(
+pub async fn described<R: PeerAdmissionRepository>(
 	repository: &R,
 	receiver: &NodeName,
 	source: &str,
@@ -277,6 +317,51 @@ pub async fn verify<R: PeerAdmissionRepository>(
 	};
 	finish(scope, result).await
 }
+/// Translate failures while describing or inspecting the receiver. A stale
+/// registration is distinct from a transient Home outage or retired projection.
+pub fn worker_lease_error(description: &Description, error: Error) -> Error {
+	if matches!(
+		&error,
+		Error::NodeUnreachable { .. } | Error::ProjectionRetired(_)
+	) {
+		return error;
+	}
+	if description.semantic.disabled() {
+		match error {
+			Error::RemoteExecutionRefused(
+				aidash_domain::federation::execution::Refusal::NodeUnreachable,
+			) => Error::upstream(
+				crate::upstream::Service::Federation,
+				"inspect remote execution authority",
+				"remote execution authority unavailable",
+			),
+			Error::RemoteExecutionRefused(_) => Error::Forbidden,
+			other => other,
+		}
+	} else {
+		Error::RemoteSemantic(semantic_failure(&error))
+	}
+}
+
+/// Fence the mapped principal against the locked admission before using its tools.
+pub async fn bind_receiver_worker<S: PeerReceiverScope>(
+	scope: &mut S,
+	run: &RunMetadata,
+	description: &Description,
+	corpus_digest: Option<String>,
+) -> Result<AgentConfig> {
+	let record = scope.required_record(run.id).await?;
+	if !record.matches(&scope.identity(), scope.subjects(), description)? {
+		return Err(Error::Forbidden);
+	};
+	scope.require_active(description, run.id).await?;
+	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
+	scope.worker(true);
+	scope.corpus_digest(corpus_digest);
+	scope.tool_request(super::tool_request::requested_tools(description)?);
+	Ok(agent)
+}
+
 pub async fn worker_lease<R: PeerAdmissionRepository>(
 	repository: &R,
 	run: &RunMetadata,
@@ -294,21 +379,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 			Err(error) => {
 				let description: Description =
 					serde_json::from_value(repository.description(run.id).await?)?;
-				return Err(if description.semantic.disabled() {
-					match error {
-						Error::RemoteExecutionRefused(
-							aidash_domain::federation::execution::Refusal::NodeUnreachable,
-						) => Error::upstream(
-							crate::upstream::Service::Federation,
-							"inspect remote execution authority",
-							"remote execution authority unavailable",
-						),
-						Error::RemoteExecutionRefused(_) => Error::Forbidden,
-						other => other,
-					}
-				} else {
-					Error::RemoteSemantic(semantic_failure(&error))
-				});
+				return Err(worker_lease_error(&description, error));
 			}
 		};
 	let result = async {
@@ -318,16 +389,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 		if stored.with_tool_request(&description)?.is_some() {
 			scope.save_tool_request(run.id, &description).await?;
 		}
-		let record = scope.required_record(run.id).await?;
-		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden);
-		};
-		scope.require_active(&description, run.id).await?;
-		let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
-		scope.worker(true);
-		scope.corpus_digest(corpus_digest);
-		scope.tool_request(super::tool_request::requested_tools(&description)?);
-		Ok(agent)
+		bind_receiver_worker(&mut scope, run, &description, corpus_digest).await
 	}
 	.await;
 	match result {
@@ -379,6 +441,22 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 		Err(error) => finish(scope, Err(error)).await,
 	}
 }
+fn run_activation(grant: Uuid, id: Uuid, run: RunInspection, wait: PeerWait) -> Activation {
+	Activation {
+		wait_resolver: wait.wait_resolver,
+		intervention: wait.intervention,
+		grant_id: grant,
+		admission_id: id,
+		run_id: id,
+		phase: run.phase().into(),
+		control: run.control.into(),
+		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
+		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
+		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
+		declinable_call: run.declinable_call.clone(),
+		causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
+	}
+}
 pub async fn activate<R: PeerAdmissionRepository>(
 	repository: &R,
 	receiver: &NodeName,
@@ -401,12 +479,14 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	};
 	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
 	let result = async {
+		// Take the admission/activation advisory lock before reading the admission row
+		// so activate() follows admit()'s AdvisoryPeerAdmission -> AuthorizationRemoteAdmissions order.
+		scope.lock_activation(source, &description).await?;
 		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::Forbidden);
 		};
 		scope.bind_foreign(&description, id, true).await?;
-		scope.lock_activation(source, &description).await?;
 		scope.insert_run(source, id, &description).await?;
 		let run = scope
 			.activation_run(id)
@@ -420,17 +500,9 @@ pub async fn activate<R: PeerAdmissionRepository>(
 		{
 			return Err(Error::Forbidden);
 		};
-		Ok(Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.semantic_reason,
-			context_reason: run.recovery.context_reason,
-			error: run.error,
-			declinable_call: None,
-		})
+		let run = RunInspection::from(run);
+		let wait = scope.activation_wait(&run).await?;
+		Ok(run_activation(grant, id, run, wait))
 	}
 	.await;
 	let result = finish(scope, result).await?;
@@ -445,38 +517,26 @@ pub async fn status<R: PeerAdmissionRepository>(
 	let Some(record) = repository.status_record(source, grant).await? else {
 		return Ok(None);
 	};
-	let run = repository.status_run(record.id, source).await?;
+	if let Some((run, wait)) = repository.status_run(record.id, source).await? {
+		return Ok(Some(run_activation(grant, record.id, run, wait)));
+	}
 	Ok(Some(Activation {
 		grant_id: grant,
 		admission_id: record.id,
 		run_id: record.id,
-		phase: run
-			.as_ref()
-			.map_or(RemoteExecutionPhase::Admitted, |r| r.phase().into()),
-		control: run.as_ref().map_or(
-			if record.cancelled {
-				RemoteExecutionControlState::Cancelled
-			} else {
-				RemoteExecutionControlState::Inactive
-			},
-			|r| r.control.into(),
-		),
-		semantic_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.semantic_reason),
-		context_reason: run
-			.as_ref()
-			.and_then(|r| r.recovery.as_ref())
-			.and_then(|r| r.context_reason),
-		declinable_call: run.as_ref().and_then(|r| r.declinable_call.clone()),
-		error: run.and_then(|r| {
-			r.error
-				.as_ref()
-				.map(|_| {
-					"Remote execution requires attention. Review current authority and retry controls.".into()
-				})
-		}),
+		phase: RemoteExecutionPhase::Admitted,
+		control: if record.cancelled {
+			RemoteExecutionControlState::Cancelled
+		} else {
+			RemoteExecutionControlState::Inactive
+		},
+		wait_resolver: None,
+		intervention: None,
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+		causes: Default::default(),
 	}))
 }
 pub async fn control<R: PeerAdmissionRepository>(
@@ -508,43 +568,48 @@ pub async fn control<R: PeerAdmissionRepository>(
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	if matches!(
 		action,
-		RemoteExecutionControl::Resume | RemoteExecutionControl::ResumeGoal { .. }
+		RemoteExecutionControl::Resume
+			| RemoteExecutionControl::ResumeSettlement { .. }
+			| RemoteExecutionControl::Recompact { .. }
 	) {
-		let (scope, _) = worker_lease(repository, &run.metadata)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let (scope, _) =
+			worker_lease(repository, &run.metadata)
+				.await?
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+				))?;
+		if matches!(action, RemoteExecutionControl::Recompact { .. })
+			&& scope
+				.bundle()
+				.subjects
+				.get(&scope.identity().subject)
+				.is_none_or(|s| s.kind != SubjectKind::User)
+		{
+			return finish(
+				scope,
+				Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				)),
+			)
+			.await;
+		}
 		finish(scope, Ok(())).await?
 	};
-	let run = if matches!(action, RemoteExecutionControl::Cancel)
-		&& (run.control == RunControl::Cancelled || run.phase().is_terminal())
-	{
-		run
-	} else {
-		repository.control(id, &action, tool_ask).await?
-	};
+	let (run, wait) = repository.control(id, &action, tool_ask).await?;
 	repository.notify();
-	Ok(Activation {
-		grant_id: grant,
-		admission_id: id,
-		run_id: id,
-		phase: run.phase().into(),
-		control: run.control.into(),
-		semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-		declinable_call: run.declinable_call.clone(),
-		error: run
-			.error
-			.clone()
-			.map(|_| "Remote execution requires attention.".into()),
-	})
+	Ok(run_activation(grant, id, run, wait))
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
 /// the lease as for resuming; whether the call can be declined is the store's to say (#763).
@@ -580,25 +645,13 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	finish(scope, Ok(())).await?;
-	let (run, declined) = repository
+	let (mut run, wait, declined) = repository
 		.decline_call(id, call, rest_of_run, tool_ask_key)
 		.await?;
+	run.declinable_call = None;
 	repository.notify();
 	Ok(aidash_domain::federation::execution::admission::Declined {
-		activation: Activation {
-			grant_id: grant,
-			admission_id: id,
-			run_id: id,
-			phase: run.phase().into(),
-			control: run.control.into(),
-			semantic_reason: run.recovery.as_ref().and_then(|r| r.semantic_reason),
-			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
-			declinable_call: None,
-			error: run
-				.error
-				.clone()
-				.map(|_| "Remote execution requires attention.".into()),
-		},
+		activation: run_activation(grant, id, run, wait),
 		tool: declined.tool,
 		kind: declined.kind,
 	})

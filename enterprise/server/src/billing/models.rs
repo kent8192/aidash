@@ -5,7 +5,9 @@
 //! The billing app's tables. All of them are Deployment-wide: a Billing
 //! Account, an attachment and a metering record belong to no Tenant, name any
 //! Tenant by its Tenant name, and outlive its purge.
+use aidash_server::apps::identity::models::DashboardIdentity;
 use chrono::{DateTime, NaiveDate, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,10 +19,39 @@ use uuid::Uuid;
 pub struct BillingAccount {
 	#[field(primary_key = true)]
 	pub id: Uuid,
-	pub owner_identity: Uuid,
+	#[rel(
+		foreign_key,
+		db_column = "owner_identity",
+		db_constraint = "billing_accounts_owner_identity_fkey",
+		db_index = false
+	)]
+	pub owner_identity: ForeignKeyField<DashboardIdentity>,
 	#[field(field_type = "text")]
 	pub label: String,
+	#[field]
 	pub created_at: DateTime<Utc>,
+	/// The Tier that a change in flight asked the processor for. Until the
+	/// change ends, the smaller of its limits and the current Tier's apply.
+	#[field(field_type = "text", null = true)]
+	pub pending_tier: Option<String>,
+	/// Which request asked for `pending_tier`; only it may end the change.
+	#[field(null = true)]
+	pub pending_change: Option<Uuid>,
+	/// Until when the request that made the change may still work on it. A change
+	/// that was not sent to the processor by then narrows the limits no longer.
+	#[field(null = true)]
+	pub pending_until: Option<DateTime<Utc>>,
+	/// When the change was sent to the processor. From then on it narrows the
+	/// limits until its outcome is known, however long that takes.
+	#[field(null = true)]
+	pub pending_sent_at: Option<DateTime<Utc>>,
+	/// The processor it was sent to, the only one that can tell its outcome.
+	#[field(field_type = "text", null = true)]
+	pub pending_sender: Option<String>,
+	/// Counts what changed the account's limits, so that a decision made from
+	/// an earlier read of the Subscription can tell that it is out of date.
+	#[field(default = 0)]
+	pub limits_revision: i64,
 }
 
 /// The Subscription of a Billing Account as Aidash last learned it. Admission
@@ -38,6 +69,7 @@ pub struct BillingSubscription {
 	/// When the dunning grace period ends, while the account is past due.
 	#[field(null = true)]
 	pub grace_ends_at: Option<DateTime<Utc>>,
+	#[field]
 	pub updated_at: DateTime<Utc>,
 }
 
@@ -47,12 +79,30 @@ pub struct BillingSubscription {
 pub struct BillingAttachment {
 	#[field(primary_key = true, field_type = "text")]
 	pub tenant: String,
-	pub account_id: Uuid,
+	#[rel(
+		foreign_key,
+		db_constraint = "billing_attachments_account_id_fkey",
+		db_index = false
+	)]
+	pub account: ForeignKeyField<BillingAccount>,
+	#[field]
 	pub attached_at: DateTime<Utc>,
 	/// The External Identity that consented as a Tenant Administrator.
-	pub consented_by_administrator: Uuid,
+	#[rel(
+		foreign_key,
+		db_column = "consented_by_administrator",
+		db_constraint = "billing_attachments_consented_by_administrator_fkey",
+		db_index = false
+	)]
+	pub consented_by_administrator: ForeignKeyField<DashboardIdentity>,
 	/// The External Identity that consented as the receiving account's owner.
-	pub consented_by_owner: Uuid,
+	#[rel(
+		foreign_key,
+		db_column = "consented_by_owner",
+		db_constraint = "billing_attachments_consented_by_owner_fkey",
+		db_index = false
+	)]
+	pub consented_by_owner: ForeignKeyField<DashboardIdentity>,
 }
 
 /// Durable account coverage over `[starts_at, ends_at)`. The current attachment
@@ -65,16 +115,30 @@ pub struct BillingCoveragePeriod {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub account_id: Uuid,
+	#[rel(
+		foreign_key,
+		db_constraint = "billing_coverage_periods_account_id_fkey",
+		db_index = false
+	)]
+	pub account: ForeignKeyField<BillingAccount>,
 	#[field]
 	pub starts_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub ends_at: Option<DateTime<Utc>>,
-	#[field]
-	pub consented_by_administrator: Uuid,
-	#[field]
-	pub consented_by_owner: Uuid,
+	#[rel(
+		foreign_key,
+		db_column = "consented_by_administrator",
+		db_constraint = "billing_coverage_periods_consented_by_administrator_fkey",
+		db_index = false
+	)]
+	pub consented_by_administrator: ForeignKeyField<DashboardIdentity>,
+	#[rel(
+		foreign_key,
+		db_column = "consented_by_owner",
+		db_constraint = "billing_coverage_periods_consented_by_owner_fkey",
+		db_index = false
+	)]
+	pub consented_by_owner: ForeignKeyField<DashboardIdentity>,
 }
 
 /// One party's consent to attaching a Tenant to a Billing Account. The
@@ -86,12 +150,24 @@ pub struct BillingAttachmentConsent {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	pub account_id: Uuid,
+	#[rel(
+		foreign_key,
+		db_constraint = "billing_attachment_consents_account_id_fkey",
+		db_index = false
+	)]
+	pub account: ForeignKeyField<BillingAccount>,
 	/// `tenant_administrator` or `account_owner`.
 	#[field(field_type = "text")]
 	pub party: String,
-	pub identity_id: Uuid,
+	#[rel(
+		foreign_key,
+		db_constraint = "billing_attachment_consents_identity_id_fkey",
+		db_index = false
+	)]
+	pub identity: ForeignKeyField<DashboardIdentity>,
+	#[field]
 	pub created_at: DateTime<Utc>,
+	#[field]
 	pub expires_at: DateTime<Utc>,
 }
 
@@ -106,11 +182,17 @@ pub struct BillingPodUsage {
 	pub receipt_digest: String,
 	#[field(field_type = "text")]
 	pub tenant: String,
+	#[field]
 	pub started_at: DateTime<Utc>,
+	#[field]
 	pub ended_at: DateTime<Utc>,
+	#[field]
 	pub millis: i64,
+	#[field]
 	pub started_ns: i64,
+	#[field]
 	pub ended_ns: i64,
+	#[field]
 	pub billable_ns: i64,
 }
 
@@ -120,10 +202,13 @@ pub struct BillingPodUsage {
 pub struct BillingUsageSegment {
 	#[field(primary_key = true)]
 	pub id: Uuid,
+	#[field]
 	pub allocation: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
+	#[field]
 	pub starts_ns: i64,
+	#[field]
 	pub ends_ns: i64,
 	#[field(field_type = "text")]
 	pub status: String,
@@ -140,6 +225,7 @@ pub struct BillingUsageSegment {
 pub struct BillingRetentionState {
 	#[field(primary_key = true, field_type = "text")]
 	pub id: String,
+	#[field]
 	pub floor_ns: i64,
 }
 
@@ -151,9 +237,13 @@ pub struct BillingStorageSample {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
+	#[field]
 	pub sampled_on: NaiveDate,
+	#[field]
 	pub sampled_at: DateTime<Utc>,
+	#[field]
 	pub bytes: i64,
+	#[field]
 	pub sampled_ns: i64,
 	#[field(field_type = "text")]
 	pub status: String,

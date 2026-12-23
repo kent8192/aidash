@@ -1,4 +1,4 @@
-//! Server integration tests for #1709 / ADR 0216: Runs waiting on a shared
+//! Server integration tests for #1709 / ADR 0259: Runs waiting on a shared
 //! Outage sleep until it is their turn, with bounded events/revisions, durable
 //! wake obligations on `dependency_outages` transitions, and safe recovery across
 //! worker restarts, dropped publications, and representative cancellation.

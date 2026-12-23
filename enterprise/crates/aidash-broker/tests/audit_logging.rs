@@ -74,12 +74,24 @@ struct AccessFixture {
 }
 #[async_trait::async_trait]
 impl ProviderAccess for AccessFixture {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
 		assert_eq!(endpoint, Provider::Openrouter.base_url());
 		assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
-		self.issuer.mint(context, &self.credential).await
+		self.issuer.mint(outside, context, &self.credential).await
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Context,
+		_: &str,
+		_: &Source,
+	) -> Result<()> {
 		unreachable!("inference never preflights a credential")
 	}
 }
@@ -189,40 +201,49 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			stream_stall_timeout_secs: None,
 			reasoning_effort: None,
 			context_window: 32768,
-			provider_max_output_tokens: 10,
+			compaction_threshold: None,
+			provider_max_output_tokens: Some(10),
 			max_images_per_request: None,
 			modalities: vec!["text".into()],
 			media_routes: vec![],
 			cost: json!({}),
 			cache_mode: None,
 			provider_route: None,
-			estimate_diagnostics: None,
+
 			reasoning_passback: None,
 		},
 		Arc::new(access),
 		context,
 	)
 	.unwrap();
-	let error = provider
-		.infer(
-			aidash_domain::provider::ModelRequest {
-				provider_tools: vec![],
-				instructions: CANARY.into(),
-				context: json!({}).into(),
-				tools: vec![],
-				max_output_tokens: 10,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![],
-				cache_scope: None,
-				cache_breakpoints: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(
+						outside,
+						aidash_domain::provider::ModelRequest {
+							provider_tools: vec![],
+							instructions: CANARY.into(),
+							context: json!({}).into(),
+							tools: vec![],
+							max_output_tokens: Some(10),
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							input_format: Default::default(),
+						},
+						&aidash_application::ports::NoProgress,
+					)
+					.await
 			},
-			&aidash_application::ports::NoProgress,
-		)
+		))
 		.await
 		.unwrap_err();
 	assert!(matches!(error, Error::Invalid(_)));

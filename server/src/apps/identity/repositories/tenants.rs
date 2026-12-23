@@ -67,20 +67,19 @@ pub(crate) struct Created {
 /// Serializes one External Identity's creations so concurrent requests at a
 /// limit cannot all pass the count.
 pub(crate) async fn lock_creator(tx: &mut dyn TransactionExecutor, identity: Uuid) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(identity.to_string()).into(),
-					Expr::value(23_800_238_i64).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryTenantCreation,
+		crate::database::lock_order::LockKey::Uuid(identity),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(identity.to_string()).into(),
+				Expr::value(23_800_238_i64).into(),
+			],
+		)],
+	)
+	.await
 }
 
 /// The creation times within the last hour, and the number not purged, of the
@@ -96,7 +95,7 @@ pub(crate) async fn creations(
 	let created = || {
 		Tenant::objects()
 			.filter(Tenant::field_created_by_kind().eq("identity".to_owned()))
-			.filter(Tenant::field_created_by_identity().eq(Some(identity)))
+			.filter(Tenant::field_created_by_identity_id().eq(Some(identity)))
 			.filter(Tenant::field_personal().eq(false))
 	};
 	// A Tenant still in its grace period counts; a purged one frees its slot.

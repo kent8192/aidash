@@ -11,7 +11,7 @@ use aidash_domain::{
 	topology::migration::{Mode, Plan},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -71,16 +71,18 @@ pub(crate) struct PostedRequest {
 }
 
 pub(crate) async fn post(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	actor: Actor,
 	thread: Uuid,
 	key: Uuid,
 	edit: EditRequest,
 ) -> Result<PostedRequest> {
-	let posted = crate::apps::execution::models::subnode_journal::batch::retry!(async {
-		let mut lease = Lease::begin_message_create(&f.store, actor.clone(), thread).await?;
-		let result = post_locked(f, &mut lease, thread, key, &edit).await;
-		lease.finish(result).await
+	let posted = crate::apps::execution::models::subnode_journal::batch::retry!(outside; async {
+		Lease::scoped_message_create(outside, &f.store, actor.clone(), thread, async |lease| {
+			post_locked(f, lease, thread, key, &edit).await
+		})
+		.await
 	})
 	.await?;
 	f.notify.notify_waiters();
@@ -89,7 +91,7 @@ pub(crate) async fn post(
 
 async fn post_locked(
 	f: &Federation,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	key: Uuid,
 	edit: &EditRequest,
@@ -99,6 +101,14 @@ async fn post_locked(
 	if document.len() > aidash_domain::topology::MAX_DOCUMENT_BYTES {
 		return Err(Error::Invalid("Topology document exceeds 256 KiB.".into()));
 	}
+	use crate::authorization::execution::conductor::requests;
+	// The Card's head comes before the Conductor's Run row, which
+	// `root_execution` and the admission below take, and before the Conductor
+	// or its ending state is read (ADR 0240 §6, invariants 1 & 4). A wait
+	// being saved holds the head and then wants that same Run row.
+	requests::lock(&mut **lease.tx(), thread)
+		.await?
+		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 	if conducted::closed(lease.tx(), thread).await? {
 		return Err(Error::Conflict("The Thread is closed.".into()));
 	}
@@ -107,17 +117,30 @@ async fn post_locked(
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
+	// An admitted Graph View edit opens a Conductor Request under the
+	// contract (ADR 0240 §1).
+	let admission = format!("graph-view:{key}");
+	let conductor = requests::contract(&f.store, &mut **lease.tx(), thread).await?;
+	if let Some(conductor) = &conductor {
+		requests::refuse_if_ending(&mut **lease.tx(), conductor).await?;
+	}
+	let contract = conductor.is_some();
 	if edit.task_plan {
 		use crate::authorization::execution::conductor::plan;
 		if let Some(withdraw) = edit.document.get("withdraw") {
 			let id: Uuid = serde_json::from_value(withdraw.clone())?;
-			plan::withdraw(lease.access_mut(), thread, id).await?;
+			plan::withdraw(lease.access_mut(), &f.store, thread, id).await?;
 			return Ok(PostedRequest {
 				message_id: id,
 				plan_review: Some(json!({"status":"withdrawn"})),
 			});
 		}
 		let sender = lease.access_mut().identity.subject.clone();
+		let request = contract.then(|| {
+			aidash_domain::conductor_request::ConductorRequestId::mint(thread, &admission)
+		});
+		// A conflicting edit stays an unadmitted Draft without a Message and
+		// opens no request until it is admitted for review.
 		let review = plan::propose(
 			lease.access_mut(),
 			thread,
@@ -126,6 +149,8 @@ async fn post_locked(
 			run.id,
 			edit.document.clone(),
 			&edit.reason,
+			request,
+			plan::ProposalConflict::Draft,
 		)
 		.await?;
 		if review["status"] != "reviewing" {
@@ -161,6 +186,18 @@ async fn post_locked(
 			limit,
 		)
 		.await?;
+		if review["request_id"].is_string() {
+			open_person_request(
+				f,
+				lease,
+				thread,
+				&admission,
+				message.message.id,
+				Some(key),
+				&edit.reason,
+			)
+			.await?;
+		}
 		return Ok(PostedRequest {
 			message_id: message.message.id,
 			plan_review: Some(review),
@@ -237,6 +274,19 @@ async fn post_locked(
 			limit,
 		)
 		.await?;
+		if contract {
+			open_person_request(
+				f,
+				lease,
+				thread,
+				&admission,
+				message.message.id,
+				None,
+				&edit.reason,
+			)
+			.await?;
+		}
+		// Events come last in the transaction (ADR 0240 §6, invariant 5).
 		let sender = lease.sender();
 		record_topology_request_events(
 			&f.store,
@@ -253,6 +303,43 @@ async fn post_locked(
 		message_id: message.message.id,
 		plan_review: None,
 	})
+}
+
+/// Open the Conductor Request of an admitted Graph View edit: a person's
+/// Topology Request, linked to its Task Plan proposal when it is one.
+async fn open_person_request(
+	f: &Federation,
+	lease: &mut Lease<'_>,
+	card: Uuid,
+	admission: &str,
+	message: Uuid,
+	proposal: Option<Uuid>,
+	reason: &str,
+) -> Result<()> {
+	use crate::authorization::execution::conductor::requests;
+	use aidash_domain::conductor_request::{
+		ConductorRequestKind, LedgerCommand, OpenRequest, RequestOrigin,
+	};
+	let mut ledger = requests::lock(&mut **lease.tx(), card)
+		.await?
+		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+	requests::decide(
+		&f.store,
+		&mut **lease.tx(),
+		&mut ledger,
+		LedgerCommand::Open(OpenRequest {
+			admission_key: admission.into(),
+			kind: ConductorRequestKind::TopologyRequest,
+			origin: RequestOrigin::Person { message },
+			proposal,
+			text: reason.into(),
+			journal: None,
+		}),
+		None,
+		None,
+	)
+	.await?;
+	Ok(())
 }
 
 async fn authorize_migration_controls(
@@ -345,16 +432,19 @@ pub(crate) async fn migration_mode_at(
 	thread: Uuid,
 	sequence: Option<i64>,
 ) -> Result<Mode> {
-	let mut query = Query::select();
+	let mut query =
+		crate::apps::execution::models::event_records::readable(&mut **access.tx).await?;
 	query
 		.column(Alias::new("data"))
-		.from(Alias::new("events"))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.and_where(Expr::col("kind").eq(MIGRATION_MODE_EVENT_KIND));
 	if let Some(seq) = sequence {
 		query.and_where(Expr::col("sequence").lte(seq));
 	}
-	query.order_by(Alias::new("sequence"), Order::Desc).limit(1);
+	query
+		.order_by("sequence", Order::Desc)
+		.order_by("ordinal", Order::Desc)
+		.limit(1);
 	let data: Option<Value> =
 		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut **access.tx)
@@ -393,9 +483,9 @@ async fn requested_event_data(
 	request: Uuid,
 ) -> Result<Option<Value>> {
 	crate::database::native::query_scalar(
-		&Query::select()
+		&crate::apps::execution::models::event_records::readable(&mut **access.tx)
+			.await?
 			.column(Alias::new("data"))
-			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("kind").eq("topology.requested"))
 			.and_where(Expr::cust("data ->> 'message_id'").eq(request.to_string()))
@@ -699,6 +789,60 @@ pub(crate) async fn confirmed(
 	Ok(true)
 }
 
+fn adds_authority(
+	old: &aidash_domain::topology::Topology,
+	new: &aidash_domain::topology::Topology,
+) -> bool {
+	use aidash_domain::topology::{Participant, ParticipantKind};
+	// A writer added to a Thread is a new writing right, exactly like another
+	// kind of Participant seat: the requester approves it (ADR 0193).
+	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
+		return true;
+	}
+	new.participants.iter().any(|participant| {
+		matches!(
+			participant.kind(),
+			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
+		) && !old
+			.participants
+			.iter()
+			.any(|previous| match (previous, participant) {
+				(
+					Participant::Node {
+						id, node, agent, ..
+					},
+					Participant::Node {
+						id: next,
+						node: target,
+						agent: next_agent,
+						..
+					},
+				) => id == next && node == target && agent == next_agent,
+				(
+					Participant::ExternalAgent {
+						id, external_agent, ..
+					},
+					Participant::ExternalAgent {
+						id: next,
+						external_agent: target,
+						..
+					},
+				) => id == next && external_agent == target,
+				// A seat that names another person asks someone else, which is
+				// the same widening as naming another Node.
+				(
+					Participant::Person { id, person, .. },
+					Participant::Person {
+						id: next,
+						person: target,
+						..
+					},
+				) => id == next && person == target,
+				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
+			})
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{
@@ -711,6 +855,7 @@ mod tests {
 		database::native,
 	};
 	use aidash_domain::topology::migration::{PieceRef, Record as MigrationRecord};
+	use reinhardt::query::Query;
 	use rstest::rstest;
 
 	fn sample_move_plan(id: &str, source: &str, holder: &str) -> Value {
@@ -847,15 +992,16 @@ mod tests {
 		let database = database.await;
 		let env = FixtureEnv::new(&database, "req-mode-only").await;
 
-		let mut tx = env.begin().await;
-		let (card_id, _) = env.seed_conducted_card(&mut tx, "Mode Gate Card").await;
-		tx.commit().await.unwrap();
+		let (card_id, _) = env
+			.with_tx(async |tx| Ok(env.seed_conducted_card(tx, "Mode Gate Card").await))
+			.await;
 
 		let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 		assert_eq!(
 			migration_mode(&mut alice_access, card_id).await.unwrap(),
 			Mode::Automatic
 		);
+		alice_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		let mode_edit: EditRequest = serde_json::from_value(json!({
 			"expected_revision": 0,
@@ -881,18 +1027,20 @@ mod tests {
 			.issue_credential(&env.tenant, "alice", 3600, "fixture")
 			.await
 			.unwrap();
-		let mut tx = env.begin().await;
-		native::query(
-			&Query::update()
-				.table(Alias::new("authorization_credentials"))
-				.value(Alias::new("parent_id"), env.alice.credential_id)
-				.and_where(Expr::col("id").eq(Expr::value(child_cred.credential.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
+		env.with_tx(async |tx| {
+			native::query(
+				&Query::update()
+					.table(Alias::new("authorization_credentials"))
+					.value(Alias::new("parent_id"), env.alice.credential_id)
+					.and_where(Expr::col("id").eq(Expr::value(child_cred.credential.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await
+			.unwrap();
+			Ok(())
+		})
+		.await;
 		let child_alice = SubjectIdentity {
 			http_session: None,
 			credential_id: child_cred.credential.id,
@@ -907,6 +1055,7 @@ mod tests {
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 
 		// Owner alice authorizes and persists mode; selector approval and mixed task_plan fail.
+		let mut alice_access = Access::begin(&env.store, &env.alice).await.unwrap();
 		authorize_migration_controls(&mut alice_access, card_id, &mode_edit)
 			.await
 			.unwrap();
@@ -978,80 +1127,97 @@ mod tests {
 		let doc_v2 = doc_agents(&["a", "b"], false);
 		let plan = sample_move_plan("m-approved", "piece-2-0", "b");
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env.seed_conducted_card(&mut tx, "Approval Gate Card").await;
-		env.seed_saved_topology(&mut tx, card_id, run.id, &doc_v1, Some("Init"))
-			.await;
+		let (card_id, run, approved_msg, approved_edit, unapproved_msg, participant_msg) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Approval Gate Card").await;
+				env.seed_saved_topology(tx, card_id, run.id, &doc_v1, Some("Init"))
+					.await;
 
-		let approved_msg = env
-			.append_message(&mut tx, card_id, "alice", "Approved edit", None)
-			.await;
-		let approved_edit: EditRequest = serde_json::from_value(json!({
-			"expected_revision": 1,
-			"document": doc_v2,
-			"changes": [],
-			"reason": "Move piece",
-			"summary": "Move",
-			"migration": plan,
-			"approve_migration": true
-		}))
-		.unwrap();
-		record_topology_request_events(
-			&env.store,
-			&mut tx,
-			card_id,
-			"alice",
-			approved_msg.id,
-			1,
-			&approved_edit,
-		)
-		.await
-		.unwrap();
-
-		let unapproved_msg = env
-			.append_message(&mut tx, card_id, "alice", "Proposal only", None)
-			.await;
-		let proposal_only: EditRequest = serde_json::from_value(json!({
-			"expected_revision": 1,
-			"document": doc_v2,
-			"changes": [],
-			"reason": "Proposal",
-			"summary": "Proposal",
-			"migration": approved_edit.migration,
-			"approve_migration": false
-		}))
-		.unwrap();
-		record_topology_request_events(
-			&env.store,
-			&mut tx,
-			card_id,
-			"alice",
-			unapproved_msg.id,
-			1,
-			&proposal_only,
-		)
-		.await
-		.unwrap();
-
-		let participant_msg = env
-			.append_message(&mut tx, card_id, "alice", "Participant spoof", Some(run.id))
-			.await;
-		env.store
-			.event(
-				&mut tx,
-				Some(card_id),
-				"topology.requested",
-				json!({
-					"message_id": participant_msg.id,
+				let approved_msg = env
+					.append_message(tx, card_id, "alice", "Approved edit", None)
+					.await;
+				let approved_edit: EditRequest = serde_json::from_value(json!({
 					"expected_revision": 1,
 					"document": doc_v2,
-					"migration": approved_edit.migration,
+					"changes": [],
+					"reason": "Move piece",
+					"summary": "Move",
+					"migration": plan,
 					"approve_migration": true
-				}),
-			)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
+				}))
+				.unwrap();
+				record_topology_request_events(
+					&env.store,
+					tx,
+					card_id,
+					"alice",
+					approved_msg.id,
+					1,
+					&approved_edit,
+				)
+				.await
+				.unwrap();
+
+				let unapproved_msg = env
+					.append_message(tx, card_id, "alice", "Proposal only", None)
+					.await;
+				let proposal_only: EditRequest = serde_json::from_value(json!({
+					"expected_revision": 1,
+					"document": doc_v2,
+					"changes": [],
+					"reason": "Proposal",
+					"summary": "Proposal",
+					"migration": approved_edit.migration,
+					"approve_migration": false
+				}))
+				.unwrap();
+				record_topology_request_events(
+					&env.store,
+					tx,
+					card_id,
+					"alice",
+					unapproved_msg.id,
+					1,
+					&proposal_only,
+				)
+				.await
+				.unwrap();
+
+				let participant_msg = env
+					.append_message(tx, card_id, "alice", "Participant spoof", Some(run.id))
+					.await;
+				env.store
+					.event(
+						tx,
+						Some(card_id),
+						"topology.requested",
+						json!({
+							"message_id": participant_msg.id,
+							"expected_revision": 1,
+							"document": doc_v2,
+							"migration": approved_edit.migration,
+							"approve_migration": true
+						}),
+					)
+					.await
+					.unwrap();
+				Ok((
+					card_id,
+					run,
+					approved_msg,
+					approved_edit,
+					unapproved_msg,
+					participant_msg,
+				))
+			})
+			.await;
+		let _ = (
+			card_id,
+			&run,
+			&approved_msg,
+			&unapproved_msg,
+			&participant_msg,
+		);
 
 		let valid_input = json!({
 			"request": approved_msg.id,
@@ -1114,36 +1280,40 @@ mod tests {
 		let doc_v1 = doc_agents(&["a"], false);
 		let doc_v2 = doc_agents(&["a", "b", "c"], false);
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env.seed_conducted_card(&mut tx, "Preserve Map Card").await;
-		let piece_id = env
-			.seed_saved_topology(&mut tx, card_id, run.id, &doc_v1, Some("Initial"))
-			.await;
+		let (card_id, run, piece_id, msg) = env
+			.with_tx(async |tx| {
+				let (card_id, run) = env.seed_conducted_card(tx, "Preserve Map Card").await;
+				let piece_id = env
+					.seed_saved_topology(tx, card_id, run.id, &doc_v1, Some("Initial"))
+					.await;
 
-		let msg = env
-			.append_message(&mut tx, card_id, "alice", "Move a's piece to b", None)
+				let msg = env
+					.append_message(tx, card_id, "alice", "Move a's piece to b", None)
+					.await;
+				let edit: EditRequest = serde_json::from_value(json!({
+					"expected_revision": 1,
+					"document": doc_v2,
+					"changes": [],
+					"reason": "Move a's work",
+					"summary": "Move",
+					"migration": {
+						"id": "m-select",
+						"reason": "Offload a",
+						"evidence": "Queue",
+						"mappings": [{
+							"select_holder": "a",
+							"destinations": [{"holder": "b", "instruction": "Take over"}]
+						}]
+					}
+				}))
+				.unwrap();
+				record_topology_request_events(&env.store, tx, card_id, "alice", msg.id, 1, &edit)
+					.await
+					.unwrap();
+				Ok((card_id, run, piece_id, msg))
+			})
 			.await;
-		let edit: EditRequest = serde_json::from_value(json!({
-			"expected_revision": 1,
-			"document": doc_v2,
-			"changes": [],
-			"reason": "Move a's work",
-			"summary": "Move",
-			"migration": {
-				"id": "m-select",
-				"reason": "Offload a",
-				"evidence": "Queue",
-				"mappings": [{
-					"select_holder": "a",
-					"destinations": [{"holder": "b", "instruction": "Take over"}]
-				}]
-			}
-		}))
-		.unwrap();
-		record_topology_request_events(&env.store, &mut tx, card_id, "alice", msg.id, 1, &edit)
-			.await
-			.unwrap();
-		tx.commit().await.unwrap();
+		let _ = (card_id, &piece_id);
 
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		assert!(matches!(
@@ -1211,88 +1381,115 @@ mod tests {
 		let move_plan = sample_move_plan("m-move", "piece-2-0", "b");
 		let retire_plan = sample_retire_plan("m-retire", "piece-2-0");
 
-		let mut tx = env.begin().await;
-		let (card_id, run) = env.seed_conducted_card(&mut tx, "Confirmed Card").await;
-		let piece_id = env
-			.seed_saved_topology(&mut tx, card_id, run.id, &doc_v1, Some("Initial"))
-			.await;
-
-		let human_doc_only = env
-			.append_message(&mut tx, card_id, "alice", "Add remote node", None)
-			.await;
-		let doc_only_edit: EditRequest = serde_json::from_value(json!({
-			"expected_revision": 1,
-			"document": doc_with_node,
-			"changes": [],
-			"reason": "Add node",
-			"summary": "Add node"
-		}))
-		.unwrap();
-		record_topology_request_events(
-			&env.store,
-			&mut tx,
+		let (
 			card_id,
-			"alice",
-			human_doc_only.id,
-			1,
-			&doc_only_edit,
-		)
-		.await
-		.unwrap();
+			run,
+			piece_id,
+			human_doc_only,
+			human_approved_move,
+			participant_msg,
+			retry_input,
+		) = env.with_tx(async |tx| {
+			let (card_id, run) = env.seed_conducted_card(tx, "Confirmed Card").await;
+			let piece_id = env
+				.seed_saved_topology(tx, card_id, run.id, &doc_v1, Some("Initial"))
+				.await;
 
-		let human_approved_move = env
-			.append_message(&mut tx, card_id, "alice", "Approved move", None)
+			let human_doc_only = env
+				.append_message(tx, card_id, "alice", "Add remote node", None)
+				.await;
+			let doc_only_edit: EditRequest = serde_json::from_value(json!({
+				"expected_revision": 1,
+				"document": doc_with_node,
+				"changes": [],
+				"reason": "Add node",
+				"summary": "Add node"
+			}))
+			.unwrap();
+			record_topology_request_events(
+				&env.store,
+				tx,
+				card_id,
+				"alice",
+				human_doc_only.id,
+				1,
+				&doc_only_edit,
+			)
+			.await
+			.unwrap();
+
+			let human_approved_move = env
+				.append_message(tx, card_id, "alice", "Approved move", None)
+				.await;
+			let approved_edit: EditRequest = serde_json::from_value(json!({
+				"expected_revision": 1,
+				"document": doc_v2,
+				"changes": [],
+				"reason": "Move",
+				"summary": "Move",
+				"migration": move_plan,
+				"approve_migration": true
+			}))
+			.unwrap();
+			record_topology_request_events(
+				&env.store,
+				tx,
+				card_id,
+				"alice",
+				human_approved_move.id,
+				1,
+				&approved_edit,
+			)
+			.await
+			.unwrap();
+
+			let participant_msg = env
+				.append_message(tx, card_id, "alice", "Participant edit", Some(run.id))
+				.await;
+
+			let retry_input = json!({
+				"revision": 1,
+				"document": doc_v2.to_string(),
+				"migration": sample_move_plan("m-retry", &piece_id, "b")
+			});
+			let retry_plan: Plan =
+				serde_json::from_value(retry_input["migration"].clone()).unwrap();
+			env.seed_work_migrated(
+				tx,
+				card_id,
+				2,
+				&doc_v2,
+				MigrationRecord {
+					plan: retry_plan,
+					signature: crate::registry::digest(&retry_input),
+					reorganization: "reorg-1".into(),
+					from_revision: 1,
+					sources: vec![PieceRef {
+						id: piece_id.clone(),
+						holder: "a".into(),
+					}],
+				},
+			)
 			.await;
-		let approved_edit: EditRequest = serde_json::from_value(json!({
-			"expected_revision": 1,
-			"document": doc_v2,
-			"changes": [],
-			"reason": "Move",
-			"summary": "Move",
-			"migration": move_plan,
-			"approve_migration": true
-		}))
-		.unwrap();
-		record_topology_request_events(
-			&env.store,
-			&mut tx,
-			card_id,
-			"alice",
-			human_approved_move.id,
-			1,
-			&approved_edit,
-		)
-		.await
-		.unwrap();
-
-		let participant_msg = env
-			.append_message(&mut tx, card_id, "alice", "Participant edit", Some(run.id))
-			.await;
-
-		let retry_input = json!({
-			"revision": 1,
-			"document": doc_v2.to_string(),
-			"migration": sample_move_plan("m-retry", &piece_id, "b")
-		});
-		let retry_plan: Plan = serde_json::from_value(retry_input["migration"].clone()).unwrap();
-		env.seed_work_migrated(
-			&mut tx,
-			card_id,
-			2,
-			&doc_v2,
-			MigrationRecord {
-				plan: retry_plan,
-				signature: crate::registry::digest(&retry_input),
-				reorganization: "reorg-1".into(),
-				from_revision: 1,
-				sources: vec![PieceRef {
-					id: piece_id,
-					holder: "a".into(),
-				}],
-			},
-		)
+			Ok((
+				card_id,
+				run,
+				piece_id,
+				human_doc_only,
+				human_approved_move,
+				participant_msg,
+				retry_input,
+			))
+		})
 		.await;
-		tx.commit().await.unwrap();
+		let _ = (
+			card_id,
+			&run,
+			&piece_id,
+			&human_doc_only,
+			&human_approved_move,
+			&participant_msg,
+		);
 
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 
@@ -1474,58 +1671,4 @@ mod tests {
 
 		access.finish(Ok::<_, Error>(())).await.unwrap();
 	}
-}
-
-fn adds_authority(
-	old: &aidash_domain::topology::Topology,
-	new: &aidash_domain::topology::Topology,
-) -> bool {
-	use aidash_domain::topology::{Participant, ParticipantKind};
-	// A writer added to a Thread is a new writing right, exactly like another
-	// kind of Participant seat: the requester approves it (ADR 0193).
-	if !aidash_domain::topology::team::widened_writers(old, new).is_empty() {
-		return true;
-	}
-	new.participants.iter().any(|participant| {
-		matches!(
-			participant.kind(),
-			ParticipantKind::Node | ParticipantKind::ExternalAgent | ParticipantKind::Person
-		) && !old
-			.participants
-			.iter()
-			.any(|previous| match (previous, participant) {
-				(
-					Participant::Node {
-						id, node, agent, ..
-					},
-					Participant::Node {
-						id: next,
-						node: target,
-						agent: next_agent,
-						..
-					},
-				) => id == next && node == target && agent == next_agent,
-				(
-					Participant::ExternalAgent {
-						id, external_agent, ..
-					},
-					Participant::ExternalAgent {
-						id: next,
-						external_agent: target,
-						..
-					},
-				) => id == next && external_agent == target,
-				// A seat that names another person asks someone else, which is
-				// the same widening as naming another Node.
-				(
-					Participant::Person { id, person, .. },
-					Participant::Person {
-						id: next,
-						person: target,
-						..
-					},
-				) => id == next && person == target,
-				_ => previous.id() == participant.id() && previous.kind() == participant.kind(),
-			})
-	})
 }

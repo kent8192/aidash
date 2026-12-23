@@ -11,6 +11,51 @@ use serde_json::{Map, Value, json};
 /// Every Aidash tool belongs to this Responses namespace.
 pub const TOOL_NAMESPACE: &str = "aidash";
 
+/// The Responses spelling of an explicit cache breakpoint. OpenRouter does not
+/// read `cache_control` on a block inside `input`; it takes this marker on an
+/// `input_text` part and converts it for providers that use `cache_control`.
+/// Without a `ttl` it is the same five-minute default as Chat (ADR 0019).
+pub const CACHE_BREAKPOINT_KEY: &str = "prompt_cache_breakpoint";
+
+/// The value of [`CACHE_BREAKPOINT_KEY`].
+pub fn cache_breakpoint() -> Value {
+	json!({"mode":"explicit"})
+}
+
+/// One text part, marked when it ends a cached prefix.
+pub fn input_text(text: Value, breakpoint: bool) -> Value {
+	let mut part = json!({"type":"input_text","text":text});
+	if breakpoint {
+		part[CACHE_BREAKPOINT_KEY] = cache_breakpoint();
+	}
+	part
+}
+
+/// Whether an encoded Responses body carries an explicit cache breakpoint.
+pub fn has_breakpoints(body: &Value) -> bool {
+	body["input"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.flat_map(|item| [&item["content"], &item["output"]])
+		.filter_map(Value::as_array)
+		.flatten()
+		.any(|part| part.get(CACHE_BREAKPOINT_KEY).is_some())
+}
+
+/// How a Responses transport frames the same projected conversation.
+#[derive(Clone, Copy)]
+struct Framing {
+	/// Tools and calls carry the Aidash namespace (the plan route).
+	namespaced: bool,
+	/// Replay the recorded Provider tool items (OpenRouter).
+	replay_activity: bool,
+	/// Tool media stay in the tool result (the plan route).
+	inline_tool_media: bool,
+	/// Mark the end of the Stable Prefix (OpenRouter only).
+	breakpoints: bool,
+}
+
 /// The serialized input with this request's actual encoded media. Transports
 /// use this entry point; budgets use [`input_body`] with media placeholders.
 pub fn encoded_input_body(request: &ModelRequest) -> Result<Value> {
@@ -33,49 +78,113 @@ pub fn encoded_openrouter_input_body(request: &ModelRequest) -> Result<Value> {
 /// Runtime callers supply encoded media, while budgets supply empty payload
 /// frames and reserve their provider-side media allowance separately.
 pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) -> Result<Value> {
-	build(request, parts, true, false, true)
+	build(
+		request,
+		parts,
+		Framing {
+			namespaced: true,
+			replay_activity: false,
+			inline_tool_media: true,
+			breakpoints: false,
+		},
+	)
 }
 
-/// Reserve the larger media framing. The estimate includes namespaced tools
-/// and provider activity so it can cover either Responses transport.
-pub(crate) fn estimate_input_body(
+/// Reserve the larger media framing. The estimate includes namespaced tools,
+/// provider activity and breakpoint framing, whatever the request's cache
+/// settings, so it can cover either Responses transport.
+pub(crate) fn projection_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value> {
-	let adjacent = build(request, parts.clone(), true, true, false)?;
-	if request.media_anchors.is_empty() {
-		return Ok(adjacent);
+	let framing = Framing {
+		namespaced: true,
+		replay_activity: true,
+		inline_tool_media: false,
+		breakpoints: true,
+	};
+	let mut body = build(request, parts.clone(), framing)?;
+	if !request.media_anchors.is_empty() {
+		let inline = build(
+			request,
+			parts,
+			Framing {
+				inline_tool_media: true,
+				..framing
+			},
+		)?;
+		if inline.to_string().len() > body.to_string().len() {
+			body = inline;
+		}
 	}
-	let inline = build(request, parts, true, true, true)?;
-	Ok(if inline.to_string().len() > adjacent.to_string().len() {
-		inline
-	} else {
-		adjacent
-	})
+	if request.context.caches() {
+		body["instructions"] = json!([input_text(body["instructions"].take(), true)]);
+	}
+	Ok(body)
 }
 
 /// OpenRouter's Responses API accepts flat function tools and carries no
 /// namespace field on calls. Tool media follow the tool results in a user message.
+/// A request with cache breakpoints marks the end of its Stable Prefix here;
+/// the adapter marks the instructions, which it sends as the first item.
 pub fn openrouter_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value>,
 ) -> Result<Value> {
-	build(request, parts, false, true, false)
+	build(
+		request,
+		parts,
+		Framing {
+			namespaced: false,
+			replay_activity: true,
+			inline_tool_media: false,
+			breakpoints: request.cache_breakpoints,
+		},
+	)
 }
 
 fn build(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value>,
-	namespaced: bool,
-	replay_activity: bool,
-	inline_tool_media: bool,
+	framing: Framing,
 ) -> Result<Value> {
-	let chat = request.body(parts, false, inline_tool_media);
+	let Framing {
+		namespaced,
+		replay_activity,
+		inline_tool_media,
+		..
+	} = framing;
+	let breakpoints = framing.breakpoints && request.context.caches();
+	// Breakpoint positions follow the Chat rule; only their spelling differs.
+	let chat = request.body(parts, breakpoints, inline_tool_media);
 	let messages = chat["messages"]
 		.as_array()
 		.ok_or_else(|| Error::Invalid("model request has no messages".into()))?;
 	let mut input = Vec::new();
+	// An in-history Run sends its head tools as the first `additional_tools`
+	// item, so the top-level `tools` stays empty and the Request Head never
+	// changes (ADR 0188). The adapter puts the instructions item before it.
+	if request.in_history_exposure && !request.tools.is_empty() {
+		input.push(additional_tools(&request.tools, namespaced));
+	}
 	for message in messages.iter().skip(1) {
+		if request.in_history_exposure
+			&& let Some(entry) = exposure_entry(message)?
+		{
+			if !entry.tools.is_empty() {
+				input.push(additional_tools(&entry.tools, namespaced));
+			}
+			let marked = message["content"][0].get("cache_control").is_some();
+			let notices = entry.notice_text();
+			if !notices.is_empty() {
+				input.push(
+					json!({"role":"developer","content":[input_text(json!(notices), marked)]}),
+				);
+			} else if marked {
+				mark_last_text(&mut input);
+			}
+			continue;
+		}
 		if replay_activity {
 			for item in message["_provider_activity"]
 				.as_array()
@@ -120,8 +229,12 @@ fn build(
 				}
 			}
 			Some("tool") => {
+				// A marker needs a content array. Every result of a marked
+				// request uses one, so moving the marker to a later step
+				// never changes the shape of an earlier result.
 				let output = match &message["content"] {
 					parts @ Value::Array(_) => json!(content(parts)?),
+					text if breakpoints => json!([input_text(text.clone(), false)]),
 					text => text.clone(),
 				};
 				input.push(json!({
@@ -134,51 +247,11 @@ fn build(
 		}
 	}
 	let mut body = json!({"instructions":request.instructions,"input":input});
-	if !request.tools.is_empty() {
-		let tools = request.tools.iter().map(|tool| {
-			let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
-			// A migration can omit untouched mappings and choose between
-			// explicit sources and a selector. Requiring every schema field
-			// would make an ordinary replacement impossible.
-			if namespaced
-				&& matches!(tool.name.as_str(), "topology_apply" | "topology_check")
-				&& tool.parameters["properties"].get("migration").is_some()
-			{
-				definition["strict"] = json!(false);
-				return definition;
-			}
-			let optional = match tool.name.as_str() {
-				"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
-				"goal_propose" => "saved_topology",
-				"task_plan_apply" | "topology_apply"
-					if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
-				"work_handoff" => "question",
-				_ => return definition,
-			};
-			if namespaced {
-				let nullable = tool.parameters["properties"][optional]["anyOf"]
-					.as_array()
-					.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
-				if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
-					required.push(json!(optional));
-					definition["strict"] = json!(true);
-				} else {
-					// The deployed 1.0.0 schemas did not accept explicit null.
-					definition["strict"] = json!(false);
-				}
-			}
-			definition
-		}).collect::<Vec<_>>();
-		body["tools"] = if namespaced {
-			json!([{
-				"type":"namespace",
-				"name":TOOL_NAMESPACE,
-				"description":"Tools of this Aidash agent.",
-				"tools":tools,
-			}])
-		} else {
-			json!(tools)
-		};
+	if !request.tools.is_empty() && !request.in_history_exposure {
+		body["tools"] = tool_list(&request.tools, namespaced);
+	}
+	if request.tool_choice_none && (!request.tools.is_empty()) {
+		body["tool_choice"] = json!("none");
 	}
 	crate::tool::provider_tools::append(&mut body, &request.provider_tools);
 	if let Some(format) = &request.response_format {
@@ -187,13 +260,121 @@ fn build(
 	Ok(body)
 }
 
+pub(crate) fn tool_list_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	tool_list(specs, namespaced)
+}
+
+pub(crate) fn additional_tools_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	additional_tools(specs, namespaced)
+}
+
+pub(crate) fn text_format_value(format: &Value) -> Result<Value> {
+	text_format(format)
+}
+
+/// Function tools in the Responses shape, in the Aidash namespace for the
+/// plan route and flat for OpenRouter.
+fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	let tools = specs.iter().map(|tool| {
+		let mut definition = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters});
+		// A migration can omit untouched mappings and choose between
+		// explicit sources and a selector. Requiring every schema field
+		// would make an ordinary replacement impossible.
+		if namespaced
+			&& matches!(tool.name.as_str(), "topology_apply" | "topology_check")
+			&& tool.parameters["properties"].get("migration").is_some()
+		{
+			definition["strict"] = json!(false);
+			return definition;
+		}
+		let optional = match tool.name.as_str() {
+			"goal_propose" if tool.parameters["properties"].get("playbooks").is_some() => "playbooks",
+			"goal_propose" => "saved_topology",
+			"task_plan_apply" | "topology_apply"
+				if tool.parameters["properties"].get("departure_reasons").is_some() => "departure_reasons",
+			"work_handoff" => "question",
+			_ => return definition,
+		};
+		if namespaced {
+			let nullable = tool.parameters["properties"][optional]["anyOf"]
+				.as_array()
+				.is_some_and(|alternatives| alternatives.iter().any(|schema| schema["type"] == "null"));
+			if nullable && let Some(required) = definition["parameters"]["required"].as_array_mut() {
+				required.push(json!(optional));
+				definition["strict"] = json!(true);
+			} else {
+				// The deployed 1.0.0 schemas did not accept explicit null.
+				definition["strict"] = json!(false);
+			}
+		}
+		definition
+	}).collect::<Vec<_>>();
+	if namespaced {
+		json!([{
+			"type":"namespace",
+			"name":TOOL_NAMESPACE,
+			"description":"Tools of this Aidash agent.",
+			"tools":tools,
+		}])
+	} else {
+		json!(tools)
+	}
+}
+
+/// An `additional_tools` input item, the shape pi-ai's
+/// `openai-codex-responses` sends. A later item adds or redefines tools and
+/// removes none.
+fn additional_tools(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	json!({"type":"additional_tools","tools":tool_list(specs, namespaced)})
+}
+
+/// The Exposure Entry a rendered chat message carries, if it is one.
+fn exposure_entry(message: &Value) -> Result<Option<crate::exposure::ExposureEntry>> {
+	message
+		.get(crate::projection::native::EXPOSURE_KEY)
+		.map(|entry| {
+			serde_json::from_value(entry.clone())
+				.map_err(|error| Error::Invalid(format!("invalid Exposure Entry: {error}")))
+		})
+		.transpose()
+}
+
+/// Move a breakpoint to the last text already in `input`: an Exposure Entry
+/// that only adds tools has no text of its own to mark.
+fn mark_last_text(input: &mut [Value]) {
+	for item in input.iter_mut().rev() {
+		let field = if item["type"] == "function_call_output" {
+			"output"
+		} else {
+			"content"
+		};
+		if let Some(part) = item
+			.get_mut(field)
+			.and_then(Value::as_array_mut)
+			.into_iter()
+			.flatten()
+			.rev()
+			.find(|part| part["type"] == "input_text")
+		{
+			part[CACHE_BREAKPOINT_KEY] = cache_breakpoint();
+			return;
+		}
+	}
+}
+
 fn content(value: &Value) -> Result<Vec<Value>> {
 	match value {
-		Value::String(text) => Ok(vec![json!({"type":"input_text","text":text})]),
+		Value::String(text) => Ok(vec![input_text(json!(text), false)]),
 		Value::Array(parts) => parts
 			.iter()
 			.map(|part| match part["type"].as_str() {
-				Some("text") => Ok(json!({"type":"input_text","text":part["text"]})),
+				Some("text") => Ok(input_text(
+					part["text"].clone(),
+					part.get("cache_control").is_some(),
+				)),
+				// Both APIs take the same nested audio part. The plan route
+				// accepts no audio; its adapter refuses the request.
+				Some("input_audio") => Ok(part.clone()),
 				Some("image_url") => {
 					Ok(json!({"type":"input_image","image_url":part["image_url"]["url"]}))
 				}
@@ -241,6 +422,8 @@ mod tests {
 				parameters: json!({"type":"object"}),
 			}],
 			context: crate::provider::ModelContext::Native(NativeContext {
+				revision: Default::default(),
+				run_message_summary: None,
 				standalone: false,
 				attachments: vec![],
 				history: vec![NativeMessage::Assistant {

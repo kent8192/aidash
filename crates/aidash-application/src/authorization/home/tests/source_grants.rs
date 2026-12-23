@@ -21,6 +21,10 @@ struct SourceRepository {
 	saved_unauthorized: bool,
 	hidden_reads: bool,
 	subnode_thread: bool,
+	/// The Home holds no admission for the grant.
+	unadmitted: bool,
+	/// What the receiver answers when the Home inspects; unreachable without one.
+	inspected: Option<Inspection>,
 }
 struct SourceSession {
 	repository: Repository,
@@ -32,6 +36,7 @@ struct SourceSession {
 	races: Arc<AtomicUsize>,
 	hidden_reads: bool,
 	subnode_thread: bool,
+	unadmitted: bool,
 }
 impl Drop for SourceSession {
 	fn drop(&mut self) {
@@ -59,6 +64,8 @@ impl SourceRepository {
 			saved_unauthorized: false,
 			hidden_reads: false,
 			subnode_thread: false,
+			unadmitted: false,
+			inspected: None,
 		}
 	}
 	fn scope(&self) -> SourceSession {
@@ -73,6 +80,7 @@ impl SourceRepository {
 			races: self.races.clone(),
 			hidden_reads: self.hidden_reads,
 			subnode_thread: self.subnode_thread,
+			unadmitted: self.unadmitted,
 		}
 	}
 }
@@ -97,7 +105,11 @@ impl GrantRepository for SourceRepository {
 		HomeRepository::identity(&self.repository)
 	}
 	fn validation(&self) -> crate::registry::DefinitionValidation {
-		panic!("early authority regressions must not reach inspection validation")
+		assert!(
+			self.inspected.is_some(),
+			"early authority regressions must not reach inspection validation"
+		);
+		crate::marketplace::installations::tests::validation()
 	}
 	async fn source_begin(&self) -> Result<SourceSession> {
 		self.repository.call("source_begin");
@@ -124,6 +136,9 @@ impl GrantRepository for SourceRepository {
 		_: &ExecutionPrincipal,
 	) -> Result<T> {
 		self.repository.call("source_rpc");
+		if let Some(inspected) = &self.inspected {
+			return Ok(serde_json::from_value(json!(inspected))?);
+		}
 		Err(Error::upstream(
 			crate::upstream::Service::Federation,
 			"call receiver",
@@ -155,6 +170,9 @@ impl HomeScope for SourceSession {
 
 	fn identity(&self) -> ExecutionPrincipal {
 		principal()
+	}
+	fn is_human(&self) -> bool {
+		true
 	}
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource {
 		Resource {
@@ -208,6 +226,9 @@ impl HomeScope for SourceSession {
 		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
 	}
 	async fn binding(&mut self, _: Uuid) -> Result<Option<HomeBinding>> {
+		if self.unadmitted {
+			return Ok(None);
+		}
 		let changed = self.repository.state.lock().unwrap().binding_changed;
 		Ok(Some(HomeBinding {
 			grant_id: Uuid::from_u128(4),
@@ -660,6 +681,117 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 			.contains(&"grant_reads_visible".into())
 	);
 	assert!(!repository.repository.calls().contains(&"source_rpc".into()));
+}
+
+/// What the receiver answers for the fixture's Agent, with its built-in Memory changed.
+fn inspection_with_memory(change: impl Fn(&mut Value)) -> Inspection {
+	use aidash_domain::registry::{bindings::memory_defaults::MEMORY_ID, rules::digest};
+	let mut snapshot = crate::test_support::snapshot("aidash://receiver", "agent");
+	for saved in &mut snapshot.definitions {
+		if saved.identity.id == MEMORY_ID {
+			change(&mut saved.definition.config);
+			saved.digest = digest(&json!(saved.definition));
+		}
+	}
+	for saved in &mut snapshot.bindings {
+		if saved.identity.id == MEMORY_ID {
+			change(&mut saved.definition.config);
+			saved.digest = digest(&json!(saved.definition));
+		}
+	}
+	let agent = snapshot
+		.definitions
+		.iter()
+		.find(|saved| saved.identity == snapshot.agent)
+		.unwrap()
+		.definition
+		.clone();
+	let definitions = snapshot
+		.definitions
+		.iter()
+		.map(|saved| aidash_domain::federation::execution::Definition {
+			entry: saved.identity.local(),
+			kind: saved.definition.kind.clone(),
+			digest: saved.digest.clone(),
+			metadata: saved.definition.clone(),
+		})
+		.collect();
+	Inspection {
+		task_model: None,
+		binding_snapshot: snapshot,
+		generation: None,
+		lineage: vec![],
+		node_id: receiver(),
+		authority_digest: format!("sha256:{}", "a".repeat(64)),
+		agent,
+		definitions,
+		semantic_memory: 0,
+	}
+}
+fn retired_query(config: &mut Value) {
+	config["context_source"]["query"] = json!("task-inputs@1");
+}
+fn inspections(repository: &SourceRepository) -> usize {
+	let calls = repository.repository.calls();
+	calls.iter().filter(|call| *call == "source_rpc").count()
+}
+/// The Home's evidence expires while an earlier release's Remote Run continues, and the
+/// receiver now serves this release's built-in Memory (#2135, ADR 0202).
+#[rstest]
+#[case::retired_query(false)]
+#[case::with_per_call_caps(true)]
+#[tokio::test(start_paused = true)]
+async fn a_continuing_grant_keeps_its_builtin_memory_after_the_inspection_expires(
+	#[case] per_call_caps: bool,
+) {
+	let served = inspection_with_memory(|_| {});
+	let saved = inspection_with_memory(|config| {
+		retired_query(config);
+		if per_call_caps {
+			config["policy"]["bounds"]["max_model_tokens"] = json!(65_536);
+			config["policy"]["bounds"]["max_cost_micros"] = json!(1_000_000);
+		}
+	});
+	assert!(!served.satisfies(&saved));
+	let mut repository = SourceRepository::new();
+	repository.current.as_mut().unwrap().inspection = json!(saved);
+	repository.inspected = Some(saved.clone());
+	use_case::description(&repository, &receiver(), Uuid::from_u128(4))
+		.await
+		.unwrap();
+	repository.inspected = Some(served);
+	tokio::time::advance(std::time::Duration::from_secs(31)).await;
+	let (_scope, description) = use_case::description(&repository, &receiver(), Uuid::from_u128(4))
+		.await
+		.unwrap();
+	assert_eq!(inspections(&repository), 2);
+	// The receiver matches these bytes with the ones its Run pinned.
+	assert_eq!(json!(description.inspection), json!(saved));
+}
+#[rstest]
+#[case::altered_memory(true, false)]
+#[case::never_admitted(false, true)]
+#[tokio::test]
+async fn a_fresh_inspection_refuses_other_builtin_memory_pins(
+	#[case] altered: bool,
+	#[case] unadmitted: bool,
+) {
+	let saved = inspection_with_memory(|config| {
+		retired_query(config);
+		if altered {
+			config["policy"]["bounds"]["max_units"] = json!(63);
+		}
+	});
+	let mut repository = SourceRepository::new();
+	repository.task.status = TaskStatus::Open;
+	repository.current.as_mut().unwrap().inspection = json!(saved);
+	repository.unadmitted = unadmitted;
+	repository.inspected = Some(inspection_with_memory(|_| {}));
+	assert!(matches!(
+		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(inspections(&repository), 1);
 }
 
 #[rstest]

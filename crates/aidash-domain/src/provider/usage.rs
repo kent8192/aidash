@@ -1,5 +1,4 @@
-//! Per-attempt inference usage. Reported counts, provider cost and Aidash's
-//! request estimate stay separate; an absent value is unknown, never zero.
+//! Per-attempt provider usage. Absent values remain unknown.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -7,7 +6,7 @@ use uuid::Uuid;
 /// omitted or invalid. An empty tool-use map means no counts were reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReportedUsage {
-	/// Provider-owned tool counts; never added to token usage or Request Estimates.
+	/// Provider-owned tool counts; never added to token usage.
 	pub server_tool_use: std::collections::BTreeMap<String, u64>,
 	pub input_tokens: Option<u64>,
 	pub output_tokens: Option<u64>,
@@ -141,56 +140,6 @@ fn parse_exponent(text: &str) -> Option<i64> {
 	Some(if negative { -magnitude } else { magnitude })
 }
 
-/// How far Aidash trusts its own request estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EstimateConfidence {
-	/// Counted with a Token Encoding: still an upper bound, never the
-	/// provider's count, since templates add tokens no encoding sees.
-	Tokenized,
-	Calibrated,
-	Conservative,
-}
-
-impl EstimateConfidence {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Tokenized => "tokenized",
-			Self::Calibrated => "calibrated",
-			Self::Conservative => "conservative",
-		}
-	}
-}
-
-/// Aidash's estimate of the request size. It is labeled as an estimate and is
-/// never merged into reported counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestEstimate {
-	/// The whole Request Estimate, output reservation included.
-	pub tokens: u64,
-	pub estimator: String,
-	pub version: u32,
-	pub confidence: EstimateConfidence,
-	/// Serialized request body plus the cache-salt reserve, in bytes. Every
-	/// attempt records it, whichever estimator it used, so it can calibrate.
-	pub byte_basis: u64,
-	/// The output reservation inside `tokens`; `tokens - output_reservation`
-	/// is the input-side estimate compared with reported prompt tokens.
-	pub output_reservation: u64,
-	/// The Estimate Snapshot's 99th-percentile ratio in parts per million;
-	/// `None` for the byte estimator.
-	pub ratio_ppm: Option<u32>,
-}
-
-/// A prompt-free measurement using a separately pinned estimator snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShadowEstimate {
-	pub snapshot: super::estimate::EstimateSnapshot,
-	pub estimate: RequestEstimate,
-}
-
 /// Why an attempt was dispatched; auxiliary work remains in task accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePurpose {
@@ -226,15 +175,10 @@ pub struct UsageDispatch {
 	pub projection_version: u8,
 	/// The Run's pinned Harness Contract, as [`crate::harness_contract::HarnessContract::number`].
 	pub harness_contract: u8,
-	/// The upstream model slug (`ModelConfig::model_id`), the calibration key.
+	/// The upstream model slug (`ModelConfig::model_id`).
 	pub upstream_model: String,
-	pub estimate: RequestEstimate,
 	/// Requested exact upstream tag, distinct from provider-reported identity.
 	pub requested_route: Option<String>,
-	pub shadow_estimates: Vec<ShadowEstimate>,
-	/// A complete outcome becomes a calibration sample: a media-free Inference
-	/// Attempt of a Run step (ADR 0017).
-	pub calibration_sample: bool,
 	/// The request's Stable Prefix cache identity
 	/// ([`crate::provider::ModelRequest::cache_identity`]); `None` for an
 	/// unsalted request, which has no Cache Scope.
@@ -251,6 +195,13 @@ pub enum UsageOutcome {
 }
 
 impl UsageOutcome {
+	/// The attempt was recorded locally but could not reach the provider.
+	pub fn not_dispatched() -> Self {
+		Self::Rejected {
+			class: "not_dispatched".into(),
+		}
+	}
+
 	pub fn as_str(&self) -> &'static str {
 		match self {
 			Self::Completed(_) => "completed",

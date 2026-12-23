@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  discardKeys,
+  preservationBlockedText,
   readableVersionText,
   showUnsavedNotice,
   volumeStatusNotice,
@@ -60,6 +62,24 @@ for (const [localeName, dict] of Object.entries(locales)) {
     });
   });
 
+  test(`a discarded missing volume without a readable copy shows only the discard status (${localeName})`, () => {
+    const layer = {
+      volume_status: "missing",
+      volume_reason: "Discarded before preservation finished",
+      discarded_at: "2026-01-01T00:00:00Z",
+      readable_version: false,
+    };
+    assert.equal(volumeStatusNotice(t, layer), null);
+    assert.equal(
+      t(discardKeys(layer).discarded),
+      dict.scratchLayerDiscardedPreserved,
+    );
+    assert.equal(
+      readableVersionText(t, layer),
+      dict.scratchLayerReadableUnavailable,
+    );
+  });
+
   test(`volumeStatusNotice handles fallback, blank reason, and absent status (${localeName})`, () => {
     assert.deepEqual(
       volumeStatusNotice(t, {
@@ -104,6 +124,10 @@ for (const [localeName, dict] of Object.entries(locales)) {
     assert.equal(readableVersionText(t, { readable_version: null }), null);
     assert.equal(readableVersionText(t, {}), null);
   });
+
+  test(`scratchLayerSaveAgain is localized (${localeName})`, () => {
+    assert.ok(t("scratchLayerSaveAgain").length > 0);
+  });
 }
 
 test("showUnsavedNotice suppresses generic unsaved notice when volume_status or discarded_at is present", () => {
@@ -138,5 +162,41 @@ test("showUnsavedNotice suppresses generic unsaved notice when volume_status or 
       volume_status: "preserving",
     }),
     false,
+  );
+});
+
+test("preservationBlockedText shows a blocked preservation reason only while preserving (#1710)", () => {
+  for (const name of Object.keys(locales)) {
+    const t = makeTranslator(name);
+    const text = preservationBlockedText(t, {
+      volume_status: "preserving",
+      preservation_blocked: "A prior Runner archive location is unconfirmed",
+    });
+    assert.ok(
+      text.includes("A prior Runner archive location is unconfirmed"),
+      text,
+    );
+    assert.equal(
+      preservationBlockedText(t, {
+        volume_status: "missing",
+        preservation_blocked: "stale",
+      }),
+      null,
+    );
+    assert.equal(
+      preservationBlockedText(t, {
+        volume_status: "preserving",
+        preservation_blocked: " ",
+      }),
+      null,
+    );
+  }
+  assert.equal(
+    discardKeys({ volume_status: "preserving" }).confirm,
+    "scratchLayerDiscardPreservingConfirm",
+  );
+  assert.equal(
+    discardKeys({ volume_status: null }).discarded,
+    "scratchLayerDiscarded",
   );
 });

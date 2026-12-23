@@ -55,7 +55,7 @@ const Configuration = lazy(() =>
 );
 
 import type { TenantState, HumanRequest, Thread } from "./types";
-import { mergeWindow } from "./window-pages";
+import { mergeThreadTasks, mergeWindow } from "./window-pages";
 import { useWindowPages } from "./use-window-pages";
 
 const noThreads: Thread[] = [];
@@ -189,6 +189,8 @@ type Search = {
   tenant?: string;
   node?: string;
   request?: string;
+  approval?: string;
+  duty?: string;
 };
 type BrowserSession = {
   id: string;
@@ -547,50 +549,48 @@ function Dashboard({
       },
     };
   }, [state.isError, state.data, olderThreads, threadCursor, humanCursor]);
+  const outsideWindow = Boolean(
+    projected &&
+      route.channel &&
+      !projected.threads.some((row) => row.id === route.channel),
+  );
   const selectedThread = useQuery({
     queryKey: ["thread", route.channel],
-    queryFn: () => threadGet(route.channel),
-    enabled: Boolean(
-      projected &&
-        route.channel &&
-        !projected.threads.some((row) => row.id === route.channel),
-    ),
+    queryFn: ({ signal }) => threadGet(route.channel, undefined, { signal }),
+    enabled: outsideWindow,
   });
   // React Query keeps the last snapshot after a failed re-read (for example
   // 403 once access is withdrawn), so a failed snapshot counts as none: it
   // must not move the Node or bring the Thread, its Tasks and Artifacts
   // back into State.
-  const selectedSnapshot = selectedThread.isError
-    ? undefined
-    : selectedThread.data;
+  const selectedSnapshot =
+    outsideWindow &&
+    !selectedThread.isError &&
+    selectedThread.data?.thread?.id === route.channel
+      ? selectedThread.data
+      : undefined;
   useEffect(() => {
     const thread = selectedSnapshot?.thread;
     if (
       thread &&
-      thread.id === route.channel &&
       thread.node !== remembered.selected?.name &&
       remembered.nodes.some((node) => node.name === thread.node)
     ) {
       remembered.select(thread.node);
     }
-  }, [selectedSnapshot, route.channel, remembered]);
+  }, [selectedSnapshot, remembered]);
   const everything = useMemo(() => {
     const snapshot = selectedSnapshot;
     if (
       !projected ||
       !snapshot ||
-      snapshot.thread.node !== remembered.selected?.name ||
-      projected.threads.some((row) => row.id === snapshot.thread.id)
+      snapshot.thread.node !== remembered.selected?.name
     )
       return projected;
     return {
       ...projected,
       threads: [...projected.threads, snapshot.thread],
-      tasks: [
-        ...new Map(
-          [...projected.tasks, ...snapshot.tasks].map((row) => [row.id, row]),
-        ).values(),
-      ],
+      tasks: mergeThreadTasks(projected.tasks, snapshot),
     };
   }, [projected, selectedSnapshot, remembered.selected?.name]);
   const channelNode = route.channel
@@ -624,6 +624,13 @@ function Dashboard({
     enabled: connected && subjectTenant !== null,
   });
   const [queueOpen, setQueueOpen] = useState(false);
+  const [dismissedApproval, setDismissedApproval] = useState<string>();
+  const approval =
+    route.section === "trust" ? location.search.approval : undefined;
+  const linkedApproval =
+    approval && approval !== dismissedApproval
+      ? inbox.pending?.find((item) => item.id === approval)
+      : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
     enabled: connected && !nodes.pending,
@@ -1160,6 +1167,24 @@ function Dashboard({
     if (target.kind === "approval") return setQueueOpen(true);
     if (target.kind === "administration")
       return window.location.assign("/trust?view=authorization");
+    // An App API notice opens its validated relative link inside the dashboard (#1866 d13).
+    if (target.kind === "app") {
+      const link = target.link;
+      if (
+        link &&
+        link.startsWith("/") &&
+        !link.startsWith("//") &&
+        !link.includes("\\") &&
+        !/%5c/i.test(link) &&
+        ![...link].some((char) => {
+          const code = char.charCodeAt(0);
+          return code <= 0x1f || code === 0x7f;
+        })
+      ) {
+        return window.location.assign(link);
+      }
+      return;
+    }
     // A stopped Schedule is resumed or handed over among the person's Schedules.
     if (target.kind === "duty")
       return go("settings", { settings: "schedules" });
@@ -1262,9 +1287,25 @@ function Dashboard({
             error: humanPages.error,
             load: humanPages.loadMore,
           }}
-          inbox={inbox}
-          queueOpen={queueOpen}
-          setQueueOpen={setQueueOpen}
+          inbox={
+            linkedApproval
+              ? {
+                  ...inbox,
+                  pending: [
+                    linkedApproval,
+                    ...(inbox.pending ?? []).filter(
+                      (item) => item.id !== linkedApproval.id,
+                    ),
+                  ],
+                }
+              : inbox
+          }
+          queueOpen={queueOpen || !!linkedApproval}
+          setQueueOpen={(open) => {
+            if (!open && linkedApproval)
+              setDismissedApproval(linkedApproval.id);
+            setQueueOpen(open);
+          }}
           selectDecision={({ request, node }) =>
             visit({
               kind: "human",
@@ -1550,6 +1591,8 @@ const rootRoute = createRootRoute({
     tenant: typeof search.tenant === "string" ? search.tenant : undefined,
     node: typeof search.node === "string" ? search.node : undefined,
     request: typeof search.request === "string" ? search.request : undefined,
+    approval: typeof search.approval === "string" ? search.approval : undefined,
+    duty: typeof search.duty === "string" ? search.duty : undefined,
   }),
 });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });

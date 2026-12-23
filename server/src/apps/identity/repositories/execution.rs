@@ -16,8 +16,8 @@ use aidash_domain::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -62,6 +62,24 @@ crate::native_record!(Grant {
 });
 
 impl Grant {
+	fn select(run: Uuid) -> reinhardt::query::SelectStatement {
+		Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_owned()
+	}
+
+	/// Discover the principal without taking the grant lock ahead of its credential.
+	pub(crate) async fn lookup(
+		db: impl crate::database::native::Executor,
+		run: Uuid,
+	) -> NativeResult<Option<Self>> {
+		crate::database::native::query_as(&Self::select(run).to_string(PostgresQueryBuilder))
+			.fetch_optional(db)
+			.await
+	}
+
 	pub(crate) fn identity(&self) -> SubjectIdentity {
 		SubjectIdentity {
 			http_session: None,
@@ -101,7 +119,10 @@ impl From<ExecutionGrant> for Grant {
 pub(crate) struct Grants<'a> {
 	pub store: &'a Store,
 }
-pub(crate) struct GrantScope<'a> {
+pub(crate) type GrantScope<'a> = GrantSession<'a, false>;
+pub(crate) type QueueGrantScope<'a> = GrantSession<'a, true>;
+
+pub(crate) struct GrantSession<'a, const NOWAIT: bool> {
 	pub access: &'a mut Access,
 }
 
@@ -111,40 +132,29 @@ impl ExecutionGrantRepository for Grants<'_> {
 		self.store.deployment.as_str()
 	}
 	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			let grant: Option<Grant> = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				// A worker learns a Run's Tenant from its grant (#265).
-				.fetch_optional(self.store.pool.in_scope(&TenancyScope::Deployment(
-					DeploymentScopeReason::RunTenant,
-				)))
-				.await?
-			};
-			Ok(grant)
-		}
-		.await;
-		result
-			.map(|grant| grant.map(Into::into))
-			.map_err(Into::into)
+		// A worker learns a Run's Tenant from its grant (#265).
+		Grant::lookup(
+			self.store
+				.pool
+				.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::RunTenant)),
+			run,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
+	}
+	async fn is_external_agent_seat(&self, run: Uuid) -> Result<bool> {
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		let mut tx = self.store.pool.begin(&scope).await?;
+		let is_ext =
+			crate::apps::execution::models::Run::is_external_agent_seat_in(&mut *tx, run).await?;
+		tx.commit().await?;
+		Ok(is_ext)
 	}
 }
 
 #[async_trait]
-impl ExecutionGrantSession for GrantScope<'_> {
+impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 	fn identity(&self) -> ExecutionPrincipal {
 		ExecutionPrincipal {
 			tenant: self.access.identity.tenant.clone(),
@@ -185,58 +195,37 @@ impl ExecutionGrantSession for GrantScope<'_> {
 				aidash_application::ports::accounts::Recheck::Online,
 			)
 			.await?;
-			let current: Grant = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **self.access.tx)
-				.await?
-			};
-			Ok(current)
+			let select = Grant::select(run);
+			crate::database::lock_order::queries::query_one_as(
+				&mut **self.access.tx,
+				crate::database::lock_order::LockResource::AuthorizationExecution,
+				vec![crate::database::lock_order::LockKey::Uuid(run)],
+				crate::database::lock_order::LockMode::Share,
+				NOWAIT.then_some(crate::database::lock_order::NonBlocking::Nowait),
+				select,
+			)
+			.await
 		}
 		.await;
 		result.map(Into::into).map_err(Into::into)
 	}
 	async fn optional_grant(&mut self, run: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			let grant: Option<Grant> = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			};
-			Ok(grant)
-		}
-		.await;
-		result
-			.map(|grant| grant.map(Into::into))
+		let select = Grant::select(run);
+		crate::database::lock_order::queries::query_optional_as::<Grant>(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			select,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
+	}
+	async fn is_external_agent_seat(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::execution::models::Run::is_external_agent_seat_in(&mut **self.access.tx, run)
+			.await
 			.map_err(Into::into)
 	}
 	async fn local_origin(&mut self, task: Uuid) -> Result<Option<TaskOrigin>> {

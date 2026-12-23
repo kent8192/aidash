@@ -39,13 +39,12 @@ pub async fn finalize(
 			"reported token usage must be nonnegative".into(),
 		));
 	}
-	let mut scope = repository.begin().await?;
-	finalize_in(scope.as_mut(), usage, result, &digest, &decision).await?;
-	scope.commit().await?;
-	Ok(())
+	repository
+		.finalize_all(usage, result, &digest, &decision)
+		.await
 }
 
-async fn finalize_in(
+pub async fn finalize_in(
 	scope: &mut dyn GenerationSettlementScope,
 	usage: &Usage,
 	result: &Finalization,

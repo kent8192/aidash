@@ -1,5 +1,6 @@
 //! Independent Shadow observations retain immutable references and their own leases.
 use chrono::{DateTime, Utc};
+use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,8 +30,16 @@ pub struct ApprovalObservation {
 	pub approval: Uuid,
 	#[field(field_type = "text")]
 	pub approval_type: String,
-	#[field(null = true)]
-	pub run_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "approval_observations_run",
+		db_index = false,
+		null = true,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field]
 	pub thread_id: Uuid,
 	#[field]
@@ -60,8 +69,16 @@ pub struct ObservationAttempt {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field]
-	pub observation: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_column = "observation",
+		db_constraint = "approval_observation_attempt_owner",
+		db_index = false,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub observation: ForeignKeyField<ApprovalObservation>,
 	#[field]
 	pub decision: Uuid,
 	#[field]
@@ -95,8 +112,16 @@ pub struct ApprovalPopulation {
 	#[field(null = true)]
 	pub observer_unavailable: Option<Json<Value>>,
 
-	#[field(null = true)]
-	pub run_id: Option<Uuid>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "approval_observation_population_run",
+		db_index = false,
+		null = true,
+		on_delete = Cascade,
+		on_update = Restrict
+	)]
+	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field(field_type = "text")]
 	pub settlement: String,
 	#[field]

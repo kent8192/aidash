@@ -13,5 +13,6 @@ pub struct MarketplacePluginRecall {
 	pub digest: String,
 	#[field(field_type = "text")]
 	pub reason: String,
+	#[field]
 	pub recalled_at: DateTime<Utc>,
 }

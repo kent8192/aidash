@@ -157,7 +157,11 @@ impl Dispatch {
 			)
 			.await
 			.unwrap();
-		tool.invoke(&self.context, input, key).await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool.invoke(outside, &self.context, input, key).await,
+		))
+		.await
 	}
 
 	/// The invocation row of `key`, as JSON.
@@ -508,8 +512,8 @@ async fn http_outcomes_split_failed_not_delivered_and_uncertain_calls(
 	);
 	assert_eq!(
 		not_delivered(call("/patient", "read_only", "patient").await),
-		Some(Duration::from_secs(32)),
-		"Retry-After is honoured up to 32 seconds"
+		Some(Duration::from_secs(3600)),
+		"Retry-After is honoured as the tool sends it; the Run pauses past 24 hours"
 	);
 	let value = failed_status(call("/broken", "unsafe", "broken-unsafe").await, 500);
 	assert_eq!(

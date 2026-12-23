@@ -373,9 +373,8 @@ pub(crate) fn run_of(snapshot: BindingSnapshot) -> aidash_domain::Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: "2026-10-02T00:00:00Z".parse().unwrap(),
 	}
 }
@@ -484,6 +483,7 @@ impl FakeSessions {
 impl crate::ports::tools::PluginSessions for FakeSessions {
 	async fn list(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		_: &aidash_domain::agent_plugin::RemoteServer,
@@ -533,6 +533,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 	}
 	async fn call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		config: &aidash_domain::agent_plugin::RemoteServer,
@@ -558,7 +559,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.pop_front()
 			.unwrap_or_else(|| Ok(json!({"content": []})))
 	}
-	async fn close(&self, run: uuid::Uuid) {
+	async fn close(&self, _outside: &mut crate::OutsideTx, run: uuid::Uuid) {
 		self.closed.lock().unwrap().push(run);
 	}
 	fn stdio(&self) -> Option<std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>> {

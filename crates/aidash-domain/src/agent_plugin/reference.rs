@@ -1,6 +1,7 @@
 //! What an Agent definition records about the plugin copies it takes in, and the Skills a Run pins
 //! from them.
 use super::{Finding, LoadedPlugin, McpServer, PluginName, PluginSkill, ServerName};
+pub(super) use crate::registry::rules::valid_digest;
 use crate::{
 	Error, Result,
 	capabilities::{SkillAttachment, skills},
@@ -97,15 +98,6 @@ impl MarketplaceSource {
 			version: version.to_owned(),
 		})
 	}
-}
-
-pub(super) fn valid_digest(digest: &str) -> bool {
-	digest.strip_prefix("sha256:").is_some_and(|hex| {
-		hex.len() == 64
-			&& hex
-				.bytes()
-				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-	})
 }
 
 fn invalid(reason: &str) -> Error {

@@ -1,6 +1,6 @@
 //! Read-only query documents consumed by deployment acceptance runners.
 mod acceptance;
-mod calibration;
+mod cache;
 mod egress;
 mod evaluation;
 mod remote_memory;
@@ -17,10 +17,27 @@ impl CapabilityCommand for Diagnostics {
 		clap::Command::new("diagnostics")
 			.about("Export read-only Reinhardt Query diagnostics without connecting to services")
 			.arg(
+				clap::Arg::new("filter")
+					.long("filter")
+					.value_name("JSON")
+					.conflicts_with("reduce")
+					.help(
+						"Cache filters: model, version, agent, run, purpose, from and through (UTC dates)",
+					),
+			)
+			.arg(
+				clap::Arg::new("reduce")
+					.long("reduce")
+					.action(clap::ArgAction::SetTrue)
+					.help(
+						"Read authorized cache observations from standard input and print their report",
+					),
+			)
+			.arg(
 				clap::Arg::new("profile")
 					.value_parser([
 						"acceptance",
-						"calibration",
+						"cache",
 						"egress",
 						"evaluation",
 						"remote-memory",
@@ -38,7 +55,7 @@ impl CapabilityCommand for Diagnostics {
 	) -> CommandResult<()> {
 		let document = match matches.get_one::<String>("profile").map(String::as_str) {
 			Some("acceptance") => acceptance::document(),
-			Some("calibration") => calibration::document(),
+			Some("cache") => cache::document(matches)?,
 			Some("egress") => egress::document(),
 			Some("evaluation") => evaluation::document(),
 			Some("remote-memory") => remote_memory::document(),
@@ -69,30 +86,6 @@ mod tests {
 	}
 
 	#[test]
-	fn calibration_pools_select_only_aggregates() {
-		// Act
-		let query = super::calibration::pools();
-		// Assert
-		assert!(query.starts_with("SELECT row_to_json(\"e\")"), "{query}");
-		assert!(
-			query.contains("FROM \"estimate_calibration_samples\""),
-			"{query}"
-		);
-		assert!(query.contains("PERCENTILE_DISC(0.99)"), "{query}");
-		assert!(
-			query.contains("GROUP BY \"upstream_model\", \"projection_version\""),
-			"{query}"
-		);
-		for identifier in ["run_id", "tenant", "attempt_id", "\"id\""] {
-			assert!(!query.contains(identifier), "{identifier} in {query}");
-		}
-		assert_eq!(
-			super::calibration::document()["calibration_pools"],
-			serde_json::json!(query)
-		);
-	}
-
-	#[test]
 	fn evaluation_usage_query_is_parameterless_and_excludes_lease_tokens() {
 		// Act
 		let query = super::evaluation::inference_usage();
@@ -102,7 +95,11 @@ mod tests {
 		assert!(!query.contains("WHERE"), "{query}");
 		assert!(!query.contains(":'"), "{query}");
 		assert!(
-			query.contains("ORDER BY \"created_at\" ASC, \"attempt_id\" ASC"),
+			query.contains("ORDER BY \"u\".\"created_at\" ASC, \"u\".\"attempt_id\" ASC"),
+			"{query}"
+		);
+		assert!(
+			query.contains("cache_diagnostic") && query.contains("LEFT JOIN"),
 			"{query}"
 		);
 		assert!(!query.contains("lease_token"), "{query}");

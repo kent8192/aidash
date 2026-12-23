@@ -1,6 +1,6 @@
 //! The production model adapters reload policy and pin a currently ZDR-capable route.
 use super::*;
-use aidash_application::{ports::NoProgress, provider_access::Access};
+use aidash_application::{OutsideTx, ports::NoProgress, provider_access::Access};
 use aidash_domain::{
 	data_protection::{DataProtection, Level},
 	model::ModelConfig,
@@ -23,10 +23,16 @@ struct Current {
 }
 #[async_trait::async_trait]
 impl ProviderAccess for Current {
-	async fn data_protection(&self, _: &Context) -> Result<DataProtection> {
+	async fn data_protection(&self, _: &mut OutsideTx, _: &Context) -> Result<DataProtection> {
 		Ok(*self.policy.lock().unwrap())
 	}
-	async fn resolve(&self, context: &Context, _: &str, _: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		_: &mut OutsideTx,
+		context: &Context,
+		_: &str,
+		_: &Source,
+	) -> Result<Access> {
 		if context
 			.inference
 			.as_ref()
@@ -43,7 +49,7 @@ impl ProviderAccess for Current {
 			keyless: None,
 		})
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+	async fn check(&self, _: &mut OutsideTx, _: &Context, _: &str, _: &Source) -> Result<()> {
 		Ok(())
 	}
 }
@@ -95,16 +101,16 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		instructions: "Answer".into(),
 		context: json!({"history":[]}).into(),
 		tools: vec![],
-		max_output_tokens: 32,
+		max_output_tokens: Some(32),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	for level in [
 		Level::NoTraining,
@@ -116,9 +122,21 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 			level,
 			..Default::default()
 		};
-		provider.infer(request.clone(), &NoProgress).await.unwrap();
+		let req = request.clone();
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, req, &NoProgress).await,
+		))
+		.await
+		.unwrap();
 	}
-	provider.infer(request.clone(), &NoProgress).await.unwrap();
+	let req = request.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| provider.infer(outside, req, &NoProgress).await,
+	))
+	.await
+	.unwrap();
 	use aidash_domain::data_protection::Requirement;
 	assert_eq!(
 		&access.signed.lock().unwrap()[..],
@@ -162,10 +180,13 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 		},
 	)
 	.unwrap();
-	let error = provider
-		.infer(request.clone(), &NoProgress)
-		.await
-		.unwrap_err();
+	let req = request.clone();
+	let error = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| provider.infer(outside, req, &NoProgress).await,
+	))
+	.await
+	.unwrap_err();
 	assert!(
 		matches!(
 			error,
@@ -190,12 +211,14 @@ async fn existing_provider_reloads_each_send_and_refuses_a_model_absent_from_the
 	)
 	.unwrap();
 	assert!(
-		provider
-			.infer(request, &NoProgress)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("no current zero data retention route")
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| { provider.infer(outside, request, &NoProgress).await }
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("no current zero data retention route")
 	);
 	assert_eq!(
 		bodies.lock().unwrap().len(),
@@ -262,18 +285,24 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 		instructions: "Answer".into(),
 		context: json!({"history":[]}).into(),
 		tools: vec![],
-		max_output_tokens: 32,
+		max_output_tokens: Some(32),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
-	provider.infer(request.clone(), &NoProgress).await.unwrap();
+	let req = request.clone();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| provider.infer(outside, req, &NoProgress).await,
+	))
+	.await
+	.unwrap();
 	for level in [
 		Level::NoTraining,
 		Level::SafetyRetention,
@@ -283,10 +312,13 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 			level,
 			..Default::default()
 		};
-		let error = provider
-			.infer(request.clone(), &NoProgress)
-			.await
-			.unwrap_err();
+		let req = request.clone();
+		let error = OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, req, &NoProgress).await,
+		))
+		.await
+		.unwrap_err();
 		assert!(
 			error
 				.to_string()
@@ -306,6 +338,11 @@ async fn provider_tools_reload_current_policy_and_refuse_every_level_above_no_re
 	);
 	// Loosening policy also takes effect without rebuilding an admitted provider.
 	*access.policy.lock().unwrap() = open;
-	provider.infer(request, &NoProgress).await.unwrap();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| provider.infer(outside, request, &NoProgress).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(sends.load(Ordering::SeqCst), 2);
 }

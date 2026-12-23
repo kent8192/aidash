@@ -1,5 +1,5 @@
 //! Resuming a Run borrows one transaction through grant locking, mutation, audit and commit.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RawRun, RunInspection,
 	identity::execution::{ExecutionGrant, ExecutionPrincipal},
@@ -7,6 +7,7 @@ use aidash_domain::{
 	run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
@@ -14,6 +15,8 @@ pub trait RunControlScope: Send {
 	/// The Node this scope runs on, which decides whether a Run is local.
 	fn node_id(&self) -> &str;
 	fn identity(&self) -> ExecutionPrincipal;
+	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
+	fn is_human(&self) -> bool;
 	fn set_context(&mut self, context: Value);
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>>;
@@ -34,6 +37,7 @@ pub trait RunControlScope: Send {
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>>;
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()>;
 	async fn resume_run(&mut self, id: Uuid) -> Result<RunInspection>;
+	async fn recompact_run(&mut self, id: Uuid, pause_id: Uuid) -> Result<RunInspection>;
 	/// Answer the call `id` is paused on as declined and let the Run go on, in this transaction.
 	/// `Conflict` when the Run is no longer paused on that call.
 	async fn decline_call(
@@ -42,10 +46,20 @@ pub trait RunControlScope: Send {
 		call: &str,
 		rest_of_run: bool,
 	) -> Result<RunInspection>;
-	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection>;
 }
-#[async_trait]
+/// Work that borrows one [`RunControlScope`] and leaves the transaction with its scope.
+pub type RunControlScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn RunControlScope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>>
+		+ Send
+		+ 'o,
+>;
+
 pub trait RunControlRepository: Send + Sync {
-	async fn begin(&self) -> Result<Box<dyn RunControlScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: RunControlScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>>;
+	fn committed(&self, _run: &RunInspection) {}
 	fn notify(&self);
 }

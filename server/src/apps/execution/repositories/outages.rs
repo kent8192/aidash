@@ -1,8 +1,15 @@
 //! Tenant-scoped coordination of real dependency retries. The database lock
 //! covers only election or settlement. External I/O occurs between the two.
 use super::super::models::dependency_outages::DependencyOutage;
-use crate::{Result, store::Store};
-use aidash_application::{recovery::DependencyWait, tenancy::TenancyScope};
+use crate::{
+	Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	store::Store,
+};
+use aidash_application::{
+	ports::activation::OutageTurn, recovery::DependencyWait, tenancy::TenancyScope,
+};
+use aidash_domain::run_state::OutageCadence;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
@@ -15,6 +22,49 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 type Time = DateTime<Utc>;
+
+/// How long a due representative may take to start its probe. A representative
+/// parked on another dependency never starts it, so the next member takes over.
+const HANDOFF_GRACE: Duration = Duration::seconds(30);
+/// The shared Outage of an External Agent account. Its subscriptions wake the
+/// Runs, and nobody probes it.
+const ALLOWANCE_KIND: &str = "external_agent_allowance";
+
+/// Runs whose turn an Outage change brought, by the change that did.
+#[derive(Default)]
+struct Wakes(Vec<(&'static str, Vec<Uuid>)>);
+
+impl Wakes {
+	fn push(&mut self, transition: &'static str, runs: Vec<Uuid>) {
+		if !runs.is_empty() {
+			self.0.push((transition, runs));
+		}
+	}
+
+	/// Ask for the named Runs in the transaction that changed the Outage.
+	async fn publish(
+		self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		kind: &str,
+	) -> Result<()> {
+		if kind == ALLOWANCE_KIND {
+			return Ok(());
+		}
+		for (transition, runs) in self.0 {
+			let woken = crate::apps::execution::activation::repositories::durable::request_many_in(
+				tx, &runs, "outage",
+			)
+			.await?;
+			metrics::counter!(
+				"aidash_outage_wakes_total",
+				"kind" => kind.to_owned(),
+				"transition" => transition
+			)
+			.increment(woken);
+		}
+		Ok(())
+	}
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Open {
@@ -29,6 +79,66 @@ struct Open {
 	joined: BTreeMap<Uuid, Time>,
 	#[serde(default)]
 	asked: Option<String>,
+	/// Members that were representative and could not probe. They come last when
+	/// the next one is chosen, until every member had its chance.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	passed: BTreeSet<Uuid>,
+}
+
+impl Open {
+	/// When the representative may probe: after the running probe's lease, if any.
+	fn ready(&self) -> Time {
+		self.lease.map_or(self.due, |(_, expiry)| expiry)
+	}
+
+	/// Whether the representative left its probe unstarted for too long.
+	fn overdue(&self, now: Time) -> bool {
+		self.ready() + HANDOFF_GRACE <= now
+	}
+
+	/// When `run` joined. A member of a row that predates the join times counts
+	/// from the start of the Outage.
+	fn join(&mut self, run: Uuid, now: Time) -> Time {
+		let since = if self.members.insert(run) {
+			now
+		} else {
+			self.started
+		};
+		*self.joined.entry(run).or_insert(since)
+	}
+
+	fn leave(&mut self, run: Uuid) {
+		self.members.remove(&run);
+		self.joined.remove(&run);
+		self.passed.remove(&run);
+	}
+
+	/// Name the member that joined earliest as the representative, among those
+	/// that did not yet fail to probe. `None` leaves the Outage unchanged.
+	fn hand_over(&mut self, due: Time) -> Option<Uuid> {
+		let current = self.representative;
+		let earliest = |open: &Self, all: bool| {
+			open.members
+				.iter()
+				.copied()
+				.filter(|id| *id != current && (all || !open.passed.contains(id)))
+				.min_by_key(|id| (open.joined.get(id).copied().unwrap_or(open.started), *id))
+		};
+		let next = earliest(self, false).or_else(|| {
+			let next = earliest(self, true);
+			if next.is_some() {
+				self.passed.clear();
+			}
+			next
+		})?;
+		if self.members.contains(&current) {
+			self.passed.insert(current);
+		}
+		self.representative = next;
+		self.lease = None;
+		self.due = due;
+		Some(next)
+	}
 }
 
 /// Members stay parked until their first resumed call ends, or their slot
@@ -44,7 +154,7 @@ struct ProviderRelease {
 	/// When a cohort slot was granted but its member has not called yet.
 	#[serde(default)]
 	idle: BTreeMap<Uuid, Time>,
-	/// Reason of the outage that opened this release (for safety-net cadence).
+	/// Reason of the Outage that opened this release, for the safety net's cadence.
 	#[serde(default)]
 	reason: Option<String>,
 }
@@ -63,16 +173,17 @@ impl ProviderRelease {
 		release
 	}
 
+	/// Fill an empty group and name the Runs that got a place.
 	fn select_cohort(&mut self, now: Time) -> Vec<Uuid> {
-		if self.cohort.is_empty() {
-			let selected: Vec<Uuid> = self.members.iter().take(5).copied().collect();
-			for &id in &selected {
-				self.cohort.insert(id, None);
-				self.idle.insert(id, now);
-			}
-			return selected;
+		if !self.cohort.is_empty() {
+			return Vec::new();
 		}
-		Vec::new()
+		let selected: Vec<Uuid> = self.members.iter().take(5).copied().collect();
+		for id in &selected {
+			self.cohort.insert(*id, None);
+			self.idle.insert(*id, now);
+		}
+		selected
 	}
 
 	fn remove(&mut self, run: Uuid, now: Time) -> Vec<Uuid> {
@@ -124,83 +235,6 @@ fn read_release<'de, D: serde::Deserializer<'de>>(
 	)
 }
 
-fn next_representative(open: &Open, excluding: Option<Uuid>) -> Option<Uuid> {
-	open.members
-		.iter()
-		.copied()
-		.filter(|id| Some(*id) != excluding)
-		.min_by_key(|id| (open.joined.get(id).copied().unwrap_or(open.started), *id))
-}
-
-async fn wake_runs(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
-	kind: &str,
-	transition: &'static str,
-	runs: &[Uuid],
-) -> Result<()> {
-	if runs.is_empty() {
-		return Ok(());
-	}
-	crate::apps::execution::activation::repositories::durable::request_many_in(tx, runs, "outage")
-		.await?;
-	metrics::counter!(
-		"aidash_outage_wakes_total",
-		"kind" => kind.to_owned(),
-		"transition" => transition
-	)
-	.increment(runs.len() as u64);
-	Ok(())
-}
-
-struct Wake {
-	runs: Vec<Uuid>,
-	transition: &'static str,
-}
-
-pub(crate) fn turn_for_state(
-	value: &serde_json::Value,
-	kind: &str,
-	run: Uuid,
-	now: Time,
-) -> Result<aidash_application::ports::activation::OutageTurn> {
-	use aidash_application::ports::activation::OutageTurn;
-	let state: State = serde_json::from_value(value.clone())?;
-	if let Some(open) = &state.open {
-		if open.members.contains(&run) {
-			return Ok(if open.representative == run {
-				let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
-				if due <= now {
-					OutageTurn::Now
-				} else {
-					OutageTurn::At {
-						due,
-						kind: kind.to_owned(),
-					}
-				}
-			} else {
-				OutageTurn::Wait {
-					kind: kind.to_owned(),
-				}
-			});
-		}
-		if state.release.is_none() {
-			return Ok(OutageTurn::Now);
-		}
-	}
-	if let Some(release) = &state.release {
-		if release.confirmed.contains(&run) || !release.members.contains(&run) {
-			return Ok(OutageTurn::Now);
-		}
-		return Ok(match release.cohort.get(&run) {
-			Some(_) => OutageTurn::Now,
-			None => OutageTurn::Wait {
-				kind: kind.to_owned(),
-			},
-		});
-	}
-	Ok(OutageTurn::Now)
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct State {
 	generation: u64,
@@ -209,12 +243,74 @@ struct State {
 	release: Option<ProviderRelease>,
 }
 
+/// What [`turn`] needs to answer for one Outage.
+pub(crate) fn turn_query(outage_id: &str) -> reinhardt::query::SelectStatement {
+	use reinhardt::query::{Expr, ExprTrait as _};
+	Query::select()
+		.columns(["kind", "state"].map(Alias::new))
+		.from(Alias::new(DependencyOutage::table_name()))
+		.and_where(Expr::col("id").eq(Expr::value(outage_id)))
+		.to_owned()
+}
+
+/// Whether it is `run`'s turn in the Outage of the read row. [`Gate::admit`] decides
+/// again under the row lock, by the same rules.
+pub(crate) fn turn(
+	row: Option<reinhardt::db::backends::Row>,
+	run: Uuid,
+	now: Time,
+) -> Result<OutageTurn> {
+	let Some(row) = row else {
+		return Ok(OutageTurn::Now);
+	};
+	let mut data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
+	let kind: String = serde_json::from_value(data["kind"].take())?;
+	let state: State = serde_json::from_value(data["state"].take())?;
+	Ok(state.turn(kind, run, now))
+}
+
+impl State {
+	fn turn(&self, kind: String, run: Uuid, now: Time) -> OutageTurn {
+		if let Some(open) = &self.open {
+			return if !open.members.contains(&run) || open.overdue(now) {
+				OutageTurn::Now
+			} else if open.representative != run {
+				OutageTurn::Wait { kind }
+			} else if open.ready() <= now {
+				OutageTurn::Now
+			} else {
+				OutageTurn::At {
+					due: open.ready(),
+					kind,
+				}
+			};
+		}
+		match &self.release {
+			Some(release)
+				if release.members.contains(&run)
+					&& !release.confirmed.contains(&run)
+					&& !release.cohort.contains_key(&run) =>
+			{
+				OutageTurn::Wait { kind }
+			}
+			_ => OutageTurn::Now,
+		}
+	}
+}
+
+/// `seconds` with ±20% jitter.
+fn jittered(seconds: i64) -> Duration {
+	let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+	Duration::milliseconds(seconds * permille)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Ticket {
 	generation: u64,
 	lease: Option<Uuid>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Gate {
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -224,6 +320,15 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
+	pub(crate) fn scope_id(tenant: &str, kind: &str, parts: &[&str]) -> String {
+		let mut hash = Sha256::new();
+		for part in [tenant, kind].into_iter().chain(parts.iter().copied()) {
+			hash.update((part.len() as u64).to_be_bytes());
+			hash.update(part.as_bytes());
+		}
+		format!("{:x}", hash.finalize())
+	}
+
 	pub(crate) fn new(
 		pool: &crate::database::native::Pool,
 		tenant: &str,
@@ -231,78 +336,89 @@ impl Gate {
 		parts: &[&str],
 		run: Uuid,
 	) -> Self {
-		let mut hash = Sha256::new();
-		for part in [tenant, kind].into_iter().chain(parts.iter().copied()) {
-			hash.update((part.len() as u64).to_be_bytes());
-			hash.update(part.as_bytes());
-		}
+		let id = Self::scope_id(tenant, kind, parts);
 		Self {
 			pool: pool.clone(),
 			tenant: tenant.to_owned(),
 			kind,
-			id: format!("{:x}", hash.finalize()),
+			id,
 			run,
 		}
 	}
 
-	async fn change<T: Send>(&self, change: impl FnOnce(&mut State) -> T + Send) -> Result<T> {
-		self.change_with_wakes(|state| (change(state), Vec::new()))
+	async fn change<T: Send>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		change: impl FnOnce(&mut State) -> T + Send,
+	) -> Result<T> {
+		self.change_with_wakes(outside, |state, _| change(state))
 			.await
 	}
 
+	/// Change the Outage and wake the Runs whose turn that brings, in one transaction.
 	async fn change_with_wakes<T: Send>(
 		&self,
-		change: impl FnOnce(&mut State) -> (T, Vec<Wake>) + Send,
+		outside: &mut aidash_application::OutsideTx,
+		change: impl FnOnce(&mut State, &mut Wakes) -> T + Send,
 	) -> Result<T> {
 		let scope = TenancyScope::tenant(&self.tenant)?;
-		let mut tx = self.pool.begin(&scope).await?;
-		let load = || {
-			DependencyOutage::objects()
-				.filter(DependencyOutage::field_id().eq(self.id.clone()))
-				.filter(DependencyOutage::field_tenant().eq(self.tenant.clone()))
-				.select_for_update()
-		};
-		let mut row = load()
-			.all_with_executor(&mut *tx)
+		self.pool
+			.scoped_with(outside, &scope, async |tx| {
+				async fn load_row(
+					tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+					id: &str,
+					tenant: &str,
+				) -> Result<Option<DependencyOutage>> {
+					use reinhardt::query::ExprTrait as _;
+					lock_order::queries::query_optional_model::<DependencyOutage>(
+						tx,
+						LockResource::DependencyOutages,
+						vec![LockKey::Text(id.to_owned())],
+						LockMode::Update,
+						None,
+						reinhardt::query::Query::select()
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(Alias::new(DependencyOutage::table_name()))
+							.and_where(reinhardt::query::Expr::col("id").eq(id))
+							.and_where(reinhardt::query::Expr::col("tenant").eq(tenant))
+							.to_owned(),
+					)
+					.await
+				}
+				let mut row = load_row(&mut **tx, &self.id, &self.tenant).await?;
+				if row.is_none() {
+					let (sql, values) = Query::insert()
+						.into_table(Alias::new(DependencyOutage::table_name()))
+						.columns(["id", "tenant", "kind", "state"].map(Alias::new))
+						.values_panic([
+							IntoValue::into_value(self.id.as_str()),
+							IntoValue::into_value(self.tenant.as_str()),
+							IntoValue::into_value(self.kind),
+							IntoValue::into_value(serde_json::to_value(State::default())?),
+						])
+						.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+						.build(PostgresQueryBuilder);
+					reinhardt::db::backends::TransactionExecutor::execute(
+						&mut **tx,
+						&sql,
+						convert_values(values),
+					)
+					.await?;
+					row = load_row(&mut **tx, &self.id, &self.tenant).await?;
+				}
+				let row =
+					row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
+				let mut state: State = serde_json::from_value(row.state.0.clone())?;
+				let mut wakes = Wakes::default();
+				let result = change(&mut state, &mut wakes);
+				let updated = serde_json::to_value(state)?;
+				if updated != row.state.0 {
+					save_state(&mut **tx, &self.id, updated).await?;
+				}
+				wakes.publish(&mut **tx, self.kind).await?;
+				Ok(result)
+			})
 			.await
-			.map_err(FrameworkError::from)?
-			.pop();
-		if row.is_none() {
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new(DependencyOutage::table_name()))
-				.columns(["id", "tenant", "kind", "state"].map(Alias::new))
-				.values_panic([
-					IntoValue::into_value(self.id.as_str()),
-					IntoValue::into_value(self.tenant.as_str()),
-					IntoValue::into_value(self.kind),
-					IntoValue::into_value(serde_json::to_value(State::default())?),
-				])
-				.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
-				.build(PostgresQueryBuilder);
-			reinhardt::db::backends::TransactionExecutor::execute(
-				&mut *tx,
-				&sql,
-				convert_values(values),
-			)
-			.await?;
-			row = load()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-		}
-		let row = row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
-		let mut state: State = serde_json::from_value(row.state.0.clone())?;
-		let (result, wakes) = change(&mut state);
-		let updated = serde_json::to_value(state)?;
-		if updated != row.state.0 {
-			save_state(&mut *tx, &self.id, updated).await?;
-		}
-		for wake in wakes {
-			wake_runs(&mut *tx, self.kind, wake.transition, &wake.runs).await?;
-		}
-		tx.commit().await?;
-		Ok(result)
 	}
 
 	fn wait(
@@ -317,11 +433,34 @@ impl Gate {
 			reason: reason.to_owned(),
 			asked: asked.map(str::to_owned),
 			outage_id: Some(self.id.clone()),
+			probes: false,
 			started_at,
 			next_try,
 		}
 	}
 
+	/// The wait of a member: the representative wakes for its probe, everyone else
+	/// sleeps until an Outage change names it.
+	fn member_wait(&self, open: &Open, since: Time, now: Time) -> DependencyWait {
+		let probes = open.representative == self.run;
+		let next_try = if probes {
+			open.ready()
+		} else {
+			self.safety_net(now, &open.reason)
+		};
+		DependencyWait {
+			probes,
+			..self.wait(&open.reason, since, next_try, open.asked.as_deref())
+		}
+	}
+
+	/// When a member looks again although nothing woke it (ADR 0184's intervals).
+	fn safety_net(&self, now: Time, reason: &str) -> Time {
+		let cadence = OutageCadence::for_dependency(self.kind, reason);
+		now + jittered(cadence.safety_net_seconds(self.kind))
+	}
+
+	/// When the representative probes after `attempt` failed probes.
 	fn probe_at(&self, now: Time, reason: &str, attempt: u32, minimum: Duration) -> Time {
 		let seconds = if reason == "plan_allowance" {
 			3600
@@ -332,15 +471,7 @@ impl Gate {
 		} else {
 			300
 		};
-		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
-		now + minimum.max(Duration::milliseconds(seconds * permille))
-	}
-
-	fn safety_net_wake(&self, now: Time, reason: &str) -> Time {
-		let cadence = aidash_domain::run_state::OutageCadence::for_dependency(self.kind, reason);
-		let seconds = cadence.safety_net_seconds(self.kind);
-		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
-		now + Duration::milliseconds(seconds * permille)
+		now + minimum.max(jittered(seconds))
 	}
 
 	/// How long a representative lease survives without a renewal. The probe
@@ -354,36 +485,35 @@ impl Gate {
 		}
 	}
 
-	pub(super) async fn admit(&self, timeout: Duration) -> aidash_application::Result<Ticket> {
+	pub(super) async fn admit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		timeout: Duration,
+	) -> aidash_application::Result<Ticket> {
+		self.admit_with(outside, timeout, |wait| {
+			aidash_application::Error::Port(Box::new(wait))
+		})
+		.await
+	}
+
+	async fn admit_with(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		timeout: Duration,
+		on_wait: fn(DependencyWait) -> aidash_application::Error,
+	) -> aidash_application::Result<Ticket> {
 		let decision = self
-			.change_with_wakes(|state| {
+			.change_with_wakes(outside, |state, wakes| {
 				let now = Utc::now();
 				if let Some(open) = &mut state.open {
-					let since = *open.joined.entry(self.run).or_insert(
-						if open.members.contains(&self.run) {
-							open.started
-						} else {
-							now
-						},
-					);
-					open.members.insert(self.run);
-					let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
-					if open.representative != self.run {
-						return (
-							Err(self.wait(
-								&open.reason,
-								since,
-								self.safety_net_wake(now, &open.reason),
-								open.asked.as_deref(),
-							)),
-							Vec::new(),
-						);
-					}
-					if now < due {
-						return (
-							Err(self.wait(&open.reason, since, due, open.asked.as_deref())),
-							Vec::new(),
-						);
+					let since = open.join(self.run, now);
+					let probes = if open.representative == self.run {
+						open.ready() <= now
+					} else {
+						open.overdue(now)
+					};
+					if !probes {
+						return Err(self.member_wait(open, since, now));
 					}
 					let lease = Uuid::new_v4();
 					let span = if self.kind == "Provider" {
@@ -393,116 +523,87 @@ impl Gate {
 						self.lease_span()
 					};
 					open.lease = Some((lease, now + span));
-					open.representative = self.run;
-					return (
-						Ok(Ticket {
-							generation: state.generation,
-							lease: Some(lease),
-						}),
-						Vec::new(),
-					);
+					open.passed.remove(&self.run);
+					if open.representative != self.run {
+						open.passed.insert(open.representative);
+						open.representative = self.run;
+					}
+					return Ok(Ticket {
+						generation: state.generation,
+						lease: Some(lease),
+					});
 				}
 				if let Some(release) = &mut state.release {
-					let mut newly_selected = release.expire(now);
+					let mut selected = release.expire(now);
 					if release.members.is_empty() {
 						state.release = None;
-						return (
-							Ok(Ticket {
-								generation: state.generation,
-								lease: None,
-							}),
-							Vec::new(),
-						);
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: None,
+						});
 					}
 					if release.confirmed.contains(&self.run) {
-						let wakes = if newly_selected.is_empty() {
-							Vec::new()
-						} else {
-							vec![Wake {
-								runs: newly_selected,
-								transition: "cohort",
-							}]
-						};
-						return (
-							Ok(Ticket {
-								generation: state.generation,
-								lease: None,
-							}),
-							wakes,
-						);
+						wakes.push("cohort", selected);
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: None,
+						});
 					}
 					release.members.insert(self.run);
-					newly_selected.extend(release.select_cohort(now));
+					selected.extend(release.select_cohort(now));
+					// This Run is awake already.
+					selected.retain(|run| *run != self.run);
+					wakes.push("cohort", selected);
+					// A Run whose worker stopped during its call takes its own place again.
 					if let Some(slot) = release.cohort.get_mut(&self.run) {
 						let lease = Uuid::new_v4();
 						*slot = Some((lease, now + timeout + Duration::seconds(5)));
 						release.idle.remove(&self.run);
-						newly_selected.retain(|id| *id != self.run);
-						let wakes = if newly_selected.is_empty() {
-							Vec::new()
-						} else {
-							vec![Wake {
-								runs: newly_selected,
-								transition: "cohort",
-							}]
-						};
-						return (
-							Ok(Ticket {
-								generation: state.generation,
-								lease: Some(lease),
-							}),
-							wakes,
-						);
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: Some(lease),
+						});
 					}
-					let next_try = match release.cohort.get(&self.run) {
-						Some(Some((_, until))) => *until,
-						_ => self
-							.safety_net_wake(now, release.reason.as_deref().unwrap_or("resuming")),
+					let reason = match release.reason.as_deref() {
+						Some("plan_allowance") => "plan_allowance",
+						_ => "resuming",
 					};
-					let reason = if release.reason.as_deref() == Some("plan_allowance") {
-						"plan_allowance"
-					} else {
-						"resuming"
-					};
-					let wakes = if newly_selected.is_empty() {
-						Vec::new()
-					} else {
-						vec![Wake {
-							runs: newly_selected,
-							transition: "cohort",
-						}]
-					};
-					return (Err(self.wait(reason, release.since, next_try, None)), wakes);
+					return Err(self.wait(
+						reason,
+						release.since,
+						self.safety_net(now, reason),
+						None,
+					));
 				}
-				(
-					Ok(Ticket {
-						generation: state.generation,
-						lease: None,
-					}),
-					Vec::new(),
-				)
+				Ok(Ticket {
+					generation: state.generation,
+					lease: None,
+				})
 			})
 			.await?;
-		decision.map_err(|wait| aidash_application::Error::Port(Box::new(wait)))
+		decision.map_err(on_wait)
 	}
 
 	pub(super) async fn failed(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		ticket: Ticket,
 		reason: &str,
 		minimum: Duration,
 	) -> Result<Option<DependencyWait>> {
-		self.failed_with_owner(ticket, reason, minimum, None).await
+		self.failed_with_owner(outside, ticket, reason, minimum, None)
+			.await
 	}
 
 	async fn failed_with_owner(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		ticket: Ticket,
 		reason: &str,
 		minimum: Duration,
 		asked: Option<&str>,
 	) -> Result<Option<DependencyWait>> {
-		self.change(|state| {
+		self.change(outside, |state| {
 			let now = Utc::now();
 			if state.open.is_none() {
 				if ticket.generation != state.generation {
@@ -532,6 +633,7 @@ impl Gate {
 					members,
 					joined: BTreeMap::new(),
 					asked: None,
+					passed: BTreeSet::new(),
 				});
 			}
 			let open = state.open.as_mut().expect("outage opened");
@@ -546,16 +648,7 @@ impl Gate {
 			{
 				return None;
 			}
-			let since =
-				*open
-					.joined
-					.entry(self.run)
-					.or_insert(if open.members.contains(&self.run) {
-						open.started
-					} else {
-						now
-					});
-			open.members.insert(self.run);
+			let since = open.join(self.run, now);
 			if open.attempt == 0 || elected {
 				open.attempt = open.attempt.saturating_add(1);
 				open.lease = None;
@@ -578,29 +671,23 @@ impl Gate {
 			} else if minimum > Duration::zero() {
 				open.due = open.due.max(now + minimum);
 			}
-			Some(
-				self.wait(
-					&open.reason,
-					since,
-					if open.representative == self.run {
-						open.due
-					} else {
-						self.safety_net_wake(now, &open.reason)
-					}
-					.max(now + Duration::milliseconds(100)),
-					open.asked.as_deref(),
-				),
-			)
+			let mut wait = self.member_wait(open, since, now);
+			wait.next_try = wait.next_try.max(now + Duration::milliseconds(100));
+			Some(wait)
 		})
 		.await
 	}
 
-	pub(super) async fn answered(&self, ticket: Ticket) {
+	pub(super) async fn answered(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ticket: Ticket,
+	) {
 		let Some(lease) = ticket.lease else { return };
 		let result = self
-			.change_with_wakes(|state| {
+			.change_with_wakes(outside, |state, wakes| {
 				if state.generation != ticket.generation {
-					return ((), Vec::new());
+					return;
 				}
 				let now = Utc::now();
 				if let Some(release) = &mut state.release {
@@ -608,53 +695,30 @@ impl Gate {
 						// The first resumed call answered: this member leaves the
 						// confirmation group whether or not it succeeded.
 						release.confirmed.insert(self.run);
-						let newly_selected = release.remove(self.run, now);
+						wakes.push("cohort", release.remove(self.run, now));
 						if release.members.is_empty() {
 							state.release = None;
 						}
-						let wakes = if newly_selected.is_empty() {
-							Vec::new()
-						} else {
-							vec![Wake {
-								runs: newly_selected,
-								transition: "cohort",
-							}]
-						};
-						return ((), wakes);
 					}
-					return ((), Vec::new());
+					return;
 				}
 				if state.open.as_ref().and_then(|o| o.lease).map(|v| v.0) != Some(lease) {
-					return ((), Vec::new());
+					return;
 				}
 				let mut open = state.open.take().expect("lease matched");
 				state.generation += 1;
-				open.members.remove(&self.run);
-				open.joined.remove(&self.run);
-				if self.kind == "Provider" && !open.members.is_empty() {
+				open.leave(self.run);
+				if open.members.is_empty() {
+					return;
+				}
+				if self.kind == "Provider" {
 					let mut release = ProviderRelease::new(now, open.members, Some(open.reason));
 					release.confirmed.insert(self.run);
-					let cohort: Vec<Uuid> = release.cohort.keys().copied().collect();
+					wakes.push("recovery", release.cohort.keys().copied().collect());
 					state.release = Some(release);
-					return (
-						(),
-						vec![Wake {
-							runs: cohort,
-							transition: "recovery",
-						}],
-					);
+				} else {
+					wakes.push("recovery", open.members.into_iter().collect());
 				}
-				if !open.members.is_empty() {
-					let members: Vec<Uuid> = open.members.into_iter().collect();
-					return (
-						(),
-						vec![Wake {
-							runs: members,
-							transition: "recovery",
-						}],
-					);
-				}
-				((), Vec::new())
 			})
 			.await;
 		if let Err(error) = result {
@@ -679,30 +743,40 @@ pub(super) struct PodGates {
 
 #[async_trait::async_trait]
 impl PodAdmission for PodGates {
-	async fn ensure(&self, pod: &PodContext) -> execution_pod::Result<PodReceipt> {
+	async fn ensure(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pod: &PodContext,
+	) -> execution_pod::Result<PodReceipt> {
 		// Ensure is idempotent. Command submission and receipt reconciliation
 		// stay outside the gate and retain their own delivery evidence.
 		let timeout = Duration::seconds(1900);
-		let runner_ticket = self.runner.admit(timeout).await?;
-		let pod_ticket = match self.pod.admit(timeout).await {
+		let runner_ticket = self.runner.admit(outside, timeout).await?;
+		let pod_ticket = match self.pod.admit(outside, timeout).await {
 			Ok(ticket) => ticket,
 			Err(error) => {
-				self.runner.yield_retry(runner_ticket).await;
+				self.runner.yield_retry(outside, runner_ticket).await;
 				return Err(error.into());
 			}
 		};
 		let response = {
-			let renewal = async {
+			let runner_gate = self.runner.clone();
+			let pod_gate = self.pod.clone();
+			let _renewal = aidash_application::task_group::spawn_isolated(outside, async move {
 				loop {
 					tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-					self.runner.renew(runner_ticket).await;
-					self.pod.renew(pod_ticket).await;
+					let runner_gate = runner_gate.clone();
+					let pod_gate = pod_gate.clone();
+					let _ = crate::database::provider_io::try_isolated_root_scoped(move |child| {
+						Box::pin(async move {
+							runner_gate.renew(child, runner_ticket).await;
+							pod_gate.renew(child, pod_ticket).await;
+						})
+					})
+					.await;
 				}
-			};
-			tokio::select! {
-				response = pod.runtime.ensure(&pod.settings) => response,
-				_ = renewal => unreachable!("the lease renewal loop never finishes"),
-			}
+			});
+			pod.runtime.ensure(outside, &pod.settings).await
 		};
 		let runner_failure = match &response {
 			Err(ExecutionPodError::Transport(aidash_application::Error::Port(error)))
@@ -730,10 +804,10 @@ impl PodAdmission for PodGates {
 			_ => None,
 		};
 		if let Some(reason) = runner_failure {
-			self.pod.yield_retry(pod_ticket).await;
+			self.pod.yield_retry(outside, pod_ticket).await;
 			if let Some(wait) = self
 				.runner
-				.failed(runner_ticket, reason, Duration::zero())
+				.failed(outside, runner_ticket, reason, Duration::zero())
 				.await
 				.map_err(aidash_application::Error::from)?
 			{
@@ -741,9 +815,9 @@ impl PodAdmission for PodGates {
 			}
 		} else {
 			if matches!(response, Ok(_) | Err(ExecutionPodError::Remote { .. })) {
-				self.runner.answered(runner_ticket).await;
+				self.runner.answered(outside, runner_ticket).await;
 			} else {
-				self.runner.yield_retry(runner_ticket).await;
+				self.runner.yield_retry(outside, runner_ticket).await;
 			}
 			match &response {
 				Err(ExecutionPodError::Remote {
@@ -777,15 +851,21 @@ impl PodAdmission for PodGates {
 					};
 					if let Some(wait) = self
 						.pod
-						.failed_with_owner(pod_ticket, &code.to_string(), Duration::zero(), asked)
+						.failed_with_owner(
+							outside,
+							pod_ticket,
+							&code.to_string(),
+							Duration::zero(),
+							asked,
+						)
 						.await
 						.map_err(aidash_application::Error::from)?
 					{
 						return Err(aidash_application::Error::Port(Box::new(wait)).into());
 					}
 				}
-				Ok(_) => self.pod.answered(pod_ticket).await,
-				_ => self.pod.yield_retry(pod_ticket).await,
+				Ok(_) => self.pod.answered(outside, pod_ticket).await,
+				_ => self.pod.yield_retry(outside, pod_ticket).await,
 			}
 		}
 		response
@@ -813,51 +893,40 @@ impl PodAdmission for PodGates {
 impl Gate {
 	// A different dependency or a personal refusal prevented the real retry.
 	// Leave the circuit open, allowing a different Run to take over.
-	pub(super) async fn yield_retry(&self, ticket: Ticket) {
+	pub(super) async fn yield_retry(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ticket: Ticket,
+	) {
 		if let Some(lease) = ticket.lease {
 			let result = self
-				.change_with_wakes(|state| {
+				.change_with_wakes(outside, |state, wakes| {
+					if state.generation != ticket.generation {
+						return;
+					}
 					let now = Utc::now();
-					if state.generation == ticket.generation
-						&& let Some(release) = &mut state.release
+					if let Some(release) = &mut state.release
 						&& release.holds(self.run, lease)
 					{
 						// No provider call happened, so this member does not confirm
 						// the stage and does not hold its slot for the next group.
-						let newly_selected = release.remove(self.run, now);
+						wakes.push("cohort", release.remove(self.run, now));
 						if release.members.is_empty() {
 							state.release = None;
 						}
-						let wakes = if newly_selected.is_empty() {
-							Vec::new()
-						} else {
-							vec![Wake {
-								runs: newly_selected,
-								transition: "cohort",
-							}]
-						};
-						return ((), wakes);
+						return;
 					}
 					if let Some(open) = &mut state.open
-						&& state.generation == ticket.generation
 						&& open.lease.map(|(id, _)| id) == Some(lease)
 					{
 						open.lease = None;
 						open.due = now + Duration::seconds(2);
-						if open.representative == self.run
-							&& let Some(next) = next_representative(open, Some(self.run))
-						{
-							open.representative = next;
-							return (
-								(),
-								vec![Wake {
-									runs: vec![next],
-									transition: "representative",
-								}],
-							);
-						}
+						// This Run has to deal with something else first.
+						wakes.push(
+							"representative",
+							open.hand_over(open.due).into_iter().collect(),
+						);
 					}
-					((), Vec::new())
 				})
 				.await;
 			if let Err(error) = result {
@@ -867,10 +936,10 @@ impl Gate {
 	}
 
 	/// Keep the representative lease alive while its probe still runs.
-	pub(super) async fn renew(&self, ticket: Ticket) {
+	pub(super) async fn renew(&self, outside: &mut aidash_application::OutsideTx, ticket: Ticket) {
 		let Some(lease) = ticket.lease else { return };
 		let result = self
-			.change(|state| {
+			.change(outside, |state| {
 				if state.generation == ticket.generation
 					&& let Some(open) = &mut state.open
 					&& open.lease.map(|(id, _)| id) == Some(lease)
@@ -886,46 +955,44 @@ impl Gate {
 
 	/// Open or join the shared Outage for a refusal raised before a probe.
 	pub(super) async fn refused(&self, reason: &str) -> Result<DependencyWait> {
-		self.change(|state| {
-			let now = Utc::now();
-			if state.open.is_none() {
-				let members = state
-					.release
-					.take()
-					.map(|release| release.members)
-					.unwrap_or_default();
-				state.generation += 1;
-				state.open = Some(Open {
-					started: now,
-					reason: reason.to_owned(),
-					attempt: 1,
-					due: self.probe_at(now, reason, 1, Duration::zero()),
-					representative: self.run,
-					lease: None,
-					members,
-					joined: BTreeMap::new(),
-					asked: None,
-				});
-			}
-			let open = state.open.as_mut().expect("outage opened");
-			let since =
-				*open
-					.joined
-					.entry(self.run)
-					.or_insert(if open.members.contains(&self.run) {
-						open.started
-					} else {
-						now
-					});
-			open.members.insert(self.run);
-			let next_try = if open.representative == self.run {
-				open.due
-			} else {
-				self.safety_net_wake(now, &open.reason)
-			};
-			self.wait(&open.reason, since, next_try, open.asked.as_deref())
+		let gate = self.clone();
+		let reason = reason.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				gate.change(outside, |state| {
+					let now = Utc::now();
+					if state.open.is_none() {
+						let members = state
+							.release
+							.take()
+							.map(|release| release.members)
+							.unwrap_or_default();
+						state.generation += 1;
+						state.open = Some(Open {
+							started: now,
+							reason: reason.clone(),
+							attempt: 1,
+							due: gate.probe_at(now, &reason, 1, Duration::zero()),
+							representative: gate.run,
+							lease: None,
+							members,
+							joined: BTreeMap::new(),
+							asked: None,
+							passed: BTreeSet::new(),
+						});
+					}
+					let open = state.open.as_mut().expect("outage opened");
+					let since = open.join(gate.run, now);
+					let mut wait = gate.member_wait(open, since, now);
+					wait.next_try = wait.next_try.max(now + Duration::milliseconds(100));
+					wait
+				})
+				.await
+			})
 		})
 		.await
+		.map_err(|error| crate::Error::Internal(error.to_string()))?
+		.value
 	}
 }
 
@@ -944,37 +1011,100 @@ pub(crate) struct RunProvider {
 	pub inner: Arc<dyn ModelProvider>,
 }
 
+/// A gate ticket until its call has settled it. Dropping it, on cancellation or
+/// an error before the call, gives the lease back from a task that outlives the
+/// caller, so no later probe waits for the lease to expire (#1707).
+struct HeldTicket {
+	gate: Gate,
+	ticket: Option<Ticket>,
+	releases: std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+}
+
+impl HeldTicket {
+	fn ticket(&self) -> Ticket {
+		self.ticket.expect("an unsettled gate ticket")
+	}
+
+	/// The gate has recorded how the call ended.
+	fn settled(mut self) {
+		self.ticket = None;
+	}
+}
+
+impl Drop for HeldTicket {
+	fn drop(&mut self) {
+		let Some(ticket) = self.ticket.take() else {
+			return;
+		};
+		if ticket.lease.is_none() || tokio::runtime::Handle::try_current().is_err() {
+			return;
+		}
+		let gate = self.gate.clone();
+		// A refusal means the node is stopping; the lease then expires by itself.
+		let _ = crate::database::provider_io::spawn_detached_root_under(
+			self.releases.clone(),
+			move |outside| Box::pin(async move { gate.yield_retry(outside, ticket).await }),
+		);
+	}
+}
+
 impl RunProvider {
+	/// Pass the shared gate, or report the wait it asks for.
+	async fn enter(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<HeldTicket> {
+		let gate = self.gate(outside).await?;
+		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
+		// The gate can report the very same wait after a physical request.
+		// Only a denial here proves there was no dispatch to count.
+		let ticket = gate
+			.admit_with(outside, deadline, |wait| {
+				aidash_application::Error::Port(Box::new(
+					aidash_application::recovery::ProviderAdmissionWait(wait),
+				))
+			})
+			.await?;
+		Ok(HeldTicket {
+			gate,
+			ticket: Some(ticket),
+			releases: self.store.run_drains.service_slot("outage_gate_release"),
+		})
+	}
+
 	/// Record the Throttle on the Run's pending Inference Attempt and say whether
 	/// the Run belongs to a Work Queue item's Task tree.
 	async fn note_throttle(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		throttle: &aidash_application::recovery::ProviderThrottle,
 	) -> Result<bool> {
-		let mut tx = self
-			.store
+		let scope = TenancyScope::tenant(&self.tenant)?;
+		self.store
 			.pool
-			.begin(&TenancyScope::tenant(&self.tenant)?)
-			.await?;
-		super::work_queue_signals::record_throttle(
-			tx.as_mut(),
-			self.run,
-			throttle.status,
-			throttle.retry_after,
-		)
-		.await?;
-		let queue_item =
-			super::work_queue_signals::run_is_queue_item(tx.as_mut(), self.run).await?;
-		tx.commit().await?;
-		Ok(queue_item)
+			.scoped_with(outside, &scope, async |tx| {
+				super::work_queue_signals::record_throttle(
+					tx.as_mut(),
+					self.run,
+					throttle.status,
+					throttle.retry_after,
+				)
+				.await?;
+				super::work_queue_signals::run_is_queue_item(tx.as_mut(), self.run).await
+			})
+			.await
 	}
 
-	async fn gate(&self) -> aidash_application::Result<Gate> {
+	async fn gate(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Gate> {
 		// Catalog names alone do not identify a quota domain. Admission pins
 		// the actual credential or connection separately for each Run.
 		let pin = if let Some(name) = self.config.plan_connection.as_deref() {
 			let provider = aidash_domain::provider_credentials::Provider::plan(name)?;
 			crate::apps::identity::repositories::plan_connections::pinned(
+				outside,
 				&self.store.control_pool,
 				&self.tenant,
 				self.run,
@@ -985,24 +1115,29 @@ impl RunProvider {
 			.to_string()
 		} else if let Some(name) = self.config.provider_credential.as_deref() {
 			use crate::apps::identity::models::provider_credentials::RunProviderCredential as Pin;
-			let mut tx = self
+			let scope = TenancyScope::tenant(&self.tenant)?;
+			let pin = self
 				.store
 				.control_pool
-				.begin(&TenancyScope::tenant(&self.tenant)?)
-				.await?;
-			let pin = Pin::objects()
-				.filter(Pin::field_run_id().eq(self.run))
-				.filter(Pin::field_provider().eq(name))
-				.filter(Pin::field_tenant().eq(self.tenant.as_str()))
-				.all_with_executor(&mut *tx)
+				.scoped_with(outside, &scope, async |tx| {
+					Pin::objects()
+						.filter(Pin::field_run_id().eq(self.run))
+						.filter(Pin::field_provider().eq(name))
+						.filter(Pin::field_tenant().eq(self.tenant.as_str()))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(FrameworkError::from)
+						.map_err(crate::Error::from)?
+						.pop()
+						.ok_or_else(|| crate::Error::NotFound(name.to_string()))
+				})
 				.await
-				.map_err(FrameworkError::from)
-				.map_err(crate::Error::from)?
-				.pop()
-				.ok_or_else(|| aidash_application::Error::ProviderUnbound {
-					provider: name.to_string(),
+				.map_err(|error| match error {
+					crate::Error::NotFound(provider) => {
+						aidash_application::Error::ProviderUnbound { provider }
+					}
+					other => other.into(),
 				})?;
-			tx.commit().await?;
 			pin.provider_credential_id.to_string()
 		} else {
 			String::from("keyless")
@@ -1021,14 +1156,40 @@ impl RunProvider {
 impl ModelProvider for RunProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> aidash_application::Result<ModelResponse> {
+		aidash_application::model_calls::PlanRetry::unmetered(outside, self, request, progress)
+			.await
+	}
+
+	async fn admit(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> aidash_application::Result<()> {
+		retry.hold_permit(self.enter(outside).await?);
+		Ok(())
+	}
+
+	async fn infer_attempt(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> aidash_application::Result<ModelResponse> {
 		use aidash_application::Error;
-		let gate = self.gate().await?;
-		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
-		let ticket = gate.admit(deadline).await?;
-		let result = self.inner.infer(request, progress).await;
+		let held = match retry.take_permit::<HeldTicket>() {
+			Some(held) => held,
+			None => self.enter(outside).await?,
+		};
+		let (gate, ticket) = (&held.gate, held.ticket());
+		let result = self
+			.inner
+			.infer_attempt(outside, request, progress, retry)
+			.await;
 		// A Throttle of a Work Queue item's Run is no outage: the Run waits for its
 		// own `Retry-After` and the other Runs go on (#1403 decisions 7 and 10).
 		let throttle = match &result {
@@ -1038,7 +1199,7 @@ impl ModelProvider for RunProvider {
 		// Bookkeeping must not strand the gate ticket: a failed write only means
 		// the Run is treated as an ordinary one.
 		let skip_gate = match &throttle {
-			Some(throttle) => match self.note_throttle(throttle).await {
+			Some(throttle) => match self.note_throttle(outside, throttle).await {
 				Ok(queue_item) => queue_item,
 				Err(error) => {
 					tracing::warn!(run_id = %self.run, %error, "could not record the Throttle");
@@ -1087,14 +1248,19 @@ impl ModelProvider for RunProvider {
 			_ => None,
 		};
 		if let Some((reason, minimum)) = failure {
-			if let Some(wait) = gate.failed(ticket, reason, minimum).await? {
+			let wait = gate.failed(outside, ticket, reason, minimum).await?;
+			held.settled();
+			if let Some(wait) = wait {
 				return Err(Error::Port(Box::new(wait)));
 			}
-		} else if result.is_ok() {
-			gate.answered(ticket).await;
-		} else {
-			gate.yield_retry(ticket).await;
+			return result;
 		}
+		if result.is_ok() {
+			gate.answered(outside, ticket).await;
+		} else {
+			gate.yield_retry(outside, ticket).await;
+		}
+		held.settled();
 		result
 	}
 }
@@ -1105,22 +1271,25 @@ use aidash_application::tenancy::DeploymentScopeReason;
 // Select open incidents only. The API never returns quota-domain identifiers,
 // endpoint addresses, credential material or the whole membership journal.
 pub(crate) async fn list(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	scope: DeploymentScopeReason,
 ) -> Result<Vec<OutageRow>> {
 	use reinhardt::query::{Expr, ExprTrait as _};
-	let mut tx = pool.begin(&TenancyScope::Deployment(scope)).await?;
-	let sql = Query::select()
-		.columns(["id", "tenant", "kind", "state"].map(Alias::new))
-		.from(Alias::new("dependency_outages"))
-		.and_where(Expr::cust("state->>'open'").is_not_null())
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<(String, String, String, serde_json::Value)> =
-		crate::database::native::query_as(&sql)
-			.columns(&["id", "tenant", "kind", "state"])
-			.fetch_all(&mut *tx)
-			.await?;
-	tx.commit().await?;
+	let tenancy = TenancyScope::Deployment(scope);
+	let rows: Vec<(String, String, String, serde_json::Value)> = pool
+		.scoped_with(outside, &tenancy, async |tx| {
+			let sql = Query::select()
+				.columns(["id", "tenant", "kind", "state"].map(Alias::new))
+				.from(Alias::new("dependency_outages"))
+				.and_where(Expr::cust("state->>'open'").is_not_null())
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query_as(&sql)
+				.columns(&["id", "tenant", "kind", "state"])
+				.fetch_all(&mut **tx)
+				.await
+		})
+		.await?;
 	let mut outages = Vec::with_capacity(rows.len());
 	for (id, tenant, kind, state) in rows {
 		if let Some(open) = serde_json::from_value::<State>(state)?.open {
@@ -1145,24 +1314,30 @@ pub(crate) async fn list(
 impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	async fn judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		gate: &aidash_application::decision::DecisionGate<'_>,
 		judgement: &aidash_application::decision::Judgement<'_>,
 	) -> aidash_application::Result<aidash_application::decision::Ruling> {
 		let routes = judgement.decider.config.routes.len().max(1) as i64;
-		let ticket = self.admit(Duration::seconds(60 * routes)).await?;
-		let result = gate.judge_approval(judgement).await;
+		let ticket = self.admit(outside, Duration::seconds(60 * routes)).await?;
+		// The worker step suspends its authority transaction around this
+		// judgement, as around inference (ADR 0224).
+		let result = gate.judge_approval(outside, judgement).await;
 		match &result {
 			Err(aidash_application::Error::DeciderOutage) => {
-				if let Some(wait) = self.failed(ticket, "unavailable", Duration::zero()).await? {
+				if let Some(wait) = self
+					.failed(outside, ticket, "unavailable", Duration::zero())
+					.await?
+				{
 					return Err(aidash_application::Error::Port(Box::new(wait)));
 				}
 			}
 			Ok(aidash_application::decision::Ruling::Decided(evidence))
 				if evidence.route.is_some() =>
 			{
-				self.answered(ticket).await
+				self.answered(outside, ticket).await
 			}
-			_ => self.yield_retry(ticket).await,
+			_ => self.yield_retry(outside, ticket).await,
 		}
 		result
 	}
@@ -1183,77 +1358,126 @@ async fn save_state(
 	Ok(())
 }
 
-/// Count parked Runs in open or releasing dependency outages per kind.
-pub(crate) async fn parked_counts(
-	pool: &crate::database::native::Pool,
-	scope: DeploymentScopeReason,
-) -> Result<BTreeMap<String, usize>> {
-	use reinhardt::query::{Condition, Expr, ExprTrait as _};
-	let mut tx = pool.begin(&TenancyScope::Deployment(scope)).await?;
-	let sql = Query::select()
-		.columns(["kind", "state"].map(Alias::new))
-		.from(Alias::new("dependency_outages"))
-		.cond_where(
-			Condition::any()
-				.add(Expr::cust("state->>'open'").is_not_null())
-				.add(Expr::cust("state->>'release'").is_not_null()),
-		)
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<(String, serde_json::Value)> = crate::database::native::query_as(&sql)
-		.columns(&["kind", "state"])
-		.fetch_all(&mut *tx)
-		.await?;
-	tx.commit().await?;
-	let mut counts = BTreeMap::new();
-	for (kind, value) in rows {
-		let state: State = serde_json::from_value(value)?;
-		let parked = state.open.as_ref().map_or(0, |open| open.members.len())
-			+ state
-				.release
-				.as_ref()
-				.map_or(0, |release| release.members.len());
-		*counts.entry(kind).or_insert(0) += parked;
-	}
-	Ok(counts)
+/// Lock the outage of one scope inside the caller's transaction, which may hold
+/// later locks already (ADR 0256 §1.8).
+async fn locked_scope(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: &str,
+) -> Result<Option<DependencyOutage>> {
+	use reinhardt::query::{ColumnRef, Expr, ExprTrait as _};
+	Ok(lock_order::late::query_all_models(
+		tx,
+		LockResource::DependencyOutages,
+		vec![LockKey::Text(id.to_owned())],
+		LockMode::Update,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(DependencyOutage::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id.to_owned())))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.to_owned(),
+		None,
+	)
+	.await?
+	.pop())
 }
 
-/// Expire idle (60 s) or expired cohort slots in `ProviderRelease` and wake the
-/// newly selected cohort Runs inside the same transaction.
-pub(crate) async fn expire_releases(pool: &crate::database::native::Pool) -> Result<()> {
-	use reinhardt::query::{Expr, ExprTrait as _, LockBehavior, LockType};
-	let mut tx = pool
-		.begin(&TenancyScope::Deployment(
-			aidash_application::tenancy::DeploymentScopeReason::ActivationClaim,
-		))
-		.await?;
-	let sql = Query::select()
-		.columns(["id", "kind", "state"].map(Alias::new))
-		.from(Alias::new(DependencyOutage::table_name()))
-		.and_where(Expr::cust("state->>'release'").is_not_null())
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<(String, String, serde_json::Value)> = crate::database::native::query_as(&sql)
-		.columns(&["id", "kind", "state"])
-		.fetch_all(&mut *tx)
-		.await?;
-	let now = Utc::now();
-	for (id, kind, value) in rows {
-		let mut state: State = serde_json::from_value(value.clone())?;
-		let mut newly_selected = Vec::new();
-		if let Some(release) = &mut state.release {
-			newly_selected = release.expire(now);
-			if release.members.is_empty() {
-				state.release = None;
-			}
-		}
-		let updated = serde_json::to_value(state)?;
-		if updated != value {
-			save_state(&mut *tx, &id, updated).await?;
-			wake_runs(&mut *tx, &kind, "cohort", &newly_selected).await?;
-		}
+/// Open or join a shared `external_agent_allowance` outage inside the caller's
+/// transaction (never opening an isolated untracked checkout; ADR 0252).
+pub(crate) async fn refused_allowance_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	scope_key: &str,
+	run: Uuid,
+	reason: &str,
+	resets_at: Option<Time>,
+) -> Result<(String, DependencyWait)> {
+	const KIND: &str = ALLOWANCE_KIND;
+	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
+	let mut row = locked_scope(&mut *tx, tenant, &id).await?;
+	if row.is_none() {
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new(DependencyOutage::table_name()))
+			.columns(["id", "tenant", "kind", "state"].map(Alias::new))
+			.values_panic([
+				IntoValue::into_value(id.as_str()),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(KIND),
+				IntoValue::into_value(serde_json::to_value(State::default())?),
+			])
+			.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		row = locked_scope(&mut *tx, tenant, &id).await?;
 	}
-	tx.commit().await?;
+	let row = row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
+	let mut state: State = serde_json::from_value(row.state.0.clone())?;
+	let now = Utc::now();
+	if state.open.is_none() {
+		let members = state
+			.release
+			.take()
+			.map(|release| release.members)
+			.unwrap_or_default();
+		state.generation += 1;
+		state.open = Some(Open {
+			started: now,
+			reason: reason.to_owned(),
+			attempt: 1,
+			due: resets_at.unwrap_or(now + Duration::seconds(30)),
+			representative: run,
+			lease: None,
+			members,
+			joined: BTreeMap::new(),
+			asked: resets_at.is_none().then(|| "operator".to_owned()),
+			passed: BTreeSet::new(),
+		});
+	}
+	let open = state.open.as_mut().expect("outage opened");
+	open.members.insert(run);
+	let since = *open.joined.entry(run).or_insert(now);
+	open.reason = reason.to_owned();
+	if let Some(at) = resets_at {
+		open.due = open.due.max(at);
+		open.asked = None;
+	} else if open.asked.is_none() {
+		open.asked = Some("operator".to_owned());
+	}
+	let wait = DependencyWait {
+		service: KIND.into(),
+		reason: open.reason.clone(),
+		asked: open.asked.clone(),
+		// The account's own subscriptions wake these Runs.
+		outage_id: None,
+		probes: true,
+		started_at: since,
+		next_try: open.due,
+	};
+	let updated = serde_json::to_value(state)?;
+	if updated != row.state.0 {
+		save_state(tx, &id, updated).await?;
+	}
+	Ok((id, wait))
+}
+
+/// Close an open `external_agent_allowance` outage inside the caller's transaction.
+pub(crate) async fn resolve_allowance_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	scope_key: &str,
+) -> Result<()> {
+	const KIND: &str = ALLOWANCE_KIND;
+	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
+	let Some(row) = locked_scope(&mut *tx, tenant, &id).await? else {
+		return Ok(());
+	};
+	let mut state: State = serde_json::from_value(row.state.0.clone())?;
+	if state.open.take().is_some() {
+		state.generation += 1;
+		state.release = None;
+		save_state(tx, &id, serde_json::to_value(state)?).await?;
+	}
 	Ok(())
 }
 
@@ -1263,9 +1487,17 @@ pub(super) async fn detach(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
 ) -> Result<()> {
-	use reinhardt::query::{Expr, LockType, Order, SimpleExpr};
+	use reinhardt::query::{Expr, Order, SimpleExpr};
 	let member = serde_json::json!([run]);
-	let sql = Query::select()
+	// detach runs after run_inbox_heads (3500) in save_run_fenced, settle::step,
+	// and control_in_executor; keep this acquire non-blocking.
+	let raw_rows = lock_order::query_all(
+		tx,
+		LockResource::DependencyOutages,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(lock_order::NonBlocking::Nowait),
+		Query::select()
 		.columns(["id", "kind", "state"].map(Alias::new))
 		.from(Alias::new(DependencyOutage::table_name()))
 		.and_where(SimpleExpr::CustomWithExpr(
@@ -1276,49 +1508,143 @@ pub(super) async fn detach(
 			],
 		))
 		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let rows: Vec<(String, String, serde_json::Value)> = crate::database::native::query_as(&sql)
-		.columns(&["id", "kind", "state"])
-		.fetch_all(&mut *tx)
+		.to_owned(),
+		None,
+		None,
+	)
 		.await?;
+	let rows: Vec<(String, String, serde_json::Value)> = raw_rows
+		.iter()
+		.map(|row| {
+			Ok((
+				row.try_get("id")?,
+				row.try_get("kind")?,
+				row.try_get("state")?,
+			))
+		})
+		.collect::<Result<_>>()?;
 	let now = Utc::now();
 	for (id, kind, value) in rows {
 		let mut state: State = serde_json::from_value(value)?;
-		let mut wakes = Vec::new();
+		let mut wakes = Wakes::default();
 		if let Some(open) = &mut state.open {
-			open.members.remove(&run);
-			open.joined.remove(&run);
-			if let Some(next) = next_representative(open, None) {
-				if open.representative == run {
-					open.representative = next;
-					open.lease = None;
-					wakes.push(Wake {
-						runs: vec![next],
-						transition: "representative",
-					});
-				}
-			} else {
+			open.leave(run);
+			if open.members.is_empty() {
 				state.open = None;
 				state.generation += 1;
+			} else if open.representative == run {
+				wakes.push(
+					"representative",
+					open.hand_over(open.due).into_iter().collect(),
+				);
 			}
 		}
 		if let Some(release) = &mut state.release {
-			let newly_selected = release.remove(run, now);
+			wakes.push("cohort", release.remove(run, now));
 			if release.members.is_empty() {
 				state.release = None;
 			}
-			if !newly_selected.is_empty() {
-				wakes.push(Wake {
-					runs: newly_selected,
-					transition: "cohort",
-				});
-			}
 		}
 		save_state(tx, &id, serde_json::to_value(state)?).await?;
-		for wake in wakes {
-			wake_runs(tx, &kind, wake.transition, &wake.runs).await?;
+		wakes.publish(tx, &kind).await?;
+	}
+	Ok(())
+}
+
+/// Count parked Runs in open or releasing Outages per kind.
+pub(crate) async fn parked_counts(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+	scope: DeploymentScopeReason,
+) -> Result<BTreeMap<String, usize>> {
+	let mut counts = BTreeMap::new();
+	for (_, _, kind, state) in active(outside, pool, scope).await? {
+		let open = state.open.as_ref().map_or(0, |open| open.members.len());
+		let release = state.release.as_ref().map_or(0, |r| r.members.len());
+		*counts.entry(kind).or_insert(0) += open + release;
+	}
+	Ok(counts)
+}
+
+/// Every Outage that is open or releases its members, as (id, tenant, kind, state).
+async fn active(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+	scope: DeploymentScopeReason,
+) -> Result<Vec<(String, String, String, State)>> {
+	use reinhardt::query::{Condition, Expr, ExprTrait as _};
+	let rows: Vec<(String, String, String, serde_json::Value)> = pool
+		.scoped_with(outside, &TenancyScope::Deployment(scope), async |tx| {
+			let sql = Query::select()
+				.columns(["id", "tenant", "kind", "state"].map(Alias::new))
+				.from(Alias::new(DependencyOutage::table_name()))
+				.cond_where(
+					Condition::any()
+						.add(Expr::cust("state->>'open'").is_not_null())
+						.add(Expr::cust("state->>'release'").is_not_null()),
+				)
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query_as(&sql)
+				.columns(&["id", "tenant", "kind", "state"])
+				.fetch_all(&mut **tx)
+				.await
+		})
+		.await?;
+	rows.into_iter()
+		.map(|(id, tenant, kind, state)| Ok((id, tenant, kind, serde_json::from_value(state)?)))
+		.collect()
+}
+
+impl State {
+	/// Take back turns that nobody used: a release place held without a call, and a
+	/// representative that did not start its due probe.
+	fn sweep(&mut self, kind: &str, now: Time) -> Wakes {
+		let mut wakes = Wakes::default();
+		if kind == ALLOWANCE_KIND {
+			return wakes;
 		}
+		if let Some(release) = &mut self.release {
+			wakes.push("cohort", release.expire(now));
+			if release.members.is_empty() {
+				self.release = None;
+			}
+		}
+		if let Some(open) = &mut self.open
+			&& open.overdue(now)
+		{
+			wakes.push("representative", open.hand_over(now).into_iter().collect());
+		}
+		wakes
+	}
+}
+
+/// Give unused turns of every shared Outage to the next Runs and wake those.
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &crate::database::native::Pool,
+) -> Result<()> {
+	for (id, tenant, kind, mut state) in
+		active(outside, pool, DeploymentScopeReason::ActivationClaim).await?
+	{
+		let before = state.clone();
+		state.sweep(&kind, Utc::now());
+		if state == before {
+			continue;
+		}
+		// Decide again under the row lock; another node may have swept it.
+		pool.scoped_with(outside, &TenancyScope::tenant(&tenant)?, async |tx| {
+			let Some(row) = locked_scope(&mut **tx, &tenant, &id).await? else {
+				return Ok(());
+			};
+			let mut state: State = serde_json::from_value(row.state.0.clone())?;
+			let wakes = state.sweep(&kind, Utc::now());
+			let updated = serde_json::to_value(state)?;
+			if updated != row.state.0 {
+				save_state(&mut **tx, &id, updated).await?;
+			}
+			wakes.publish(&mut **tx, &kind).await
+		})
+		.await?;
 	}
 	Ok(())
 }

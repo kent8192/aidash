@@ -3,6 +3,7 @@ use crate::authorization::refusal_note::Note;
 use aidash_domain::{
 	context::recovery::Failure as ContextFailure,
 	semantic::Failure as SemanticFailure,
+	settlement::BoundaryFailure,
 	tool::{AuthorityRefusal, RefusalCheck},
 };
 
@@ -19,7 +20,55 @@ pub enum AuthorityFailure {
 	Denied(Option<AuthorityRefusal>),
 }
 
+/// Pause intent stays typed across the worker port. Only the event log uses names.
+#[derive(Debug, Clone, Copy)]
+pub enum Pause {
+	Authority,
+	IdentityUnavailable,
+	AccountSuspended(u64),
+	Budget,
+	MediaRoute,
+	Service,
+	PlanAllowance,
+	Node,
+}
+
+impl Pause {
+	pub fn kind(self) -> aidash_domain::intervention::Kind {
+		use aidash_domain::intervention::Kind;
+		match self {
+			Self::Authority => Kind::AuthorityPause,
+			Self::IdentityUnavailable => Kind::IdentityStatusUnavailable,
+			Self::AccountSuspended(_) => Kind::AccountSuspended,
+			Self::Budget => Kind::BudgetStop,
+			Self::MediaRoute => Kind::MediaRoute,
+			Self::Service | Self::PlanAllowance | Self::Node => Kind::OutageExhausted,
+		}
+	}
+	pub fn event(self) -> aidash_domain::run_state::RunEventKind {
+		use aidash_domain::run_state::RunEventKind;
+		match self {
+			Self::Authority | Self::IdentityUnavailable | Self::AccountSuspended(_) => {
+				RunEventKind::AuthorizationBlocked
+			}
+			Self::Budget => RunEventKind::BudgetExhausted,
+			Self::MediaRoute => RunEventKind::MediaRouteBlocked,
+			Self::Service => RunEventKind::ServiceUnavailable,
+			Self::PlanAllowance => RunEventKind::PlanAllowanceExhausted,
+			Self::Node => RunEventKind::NodeUnreachable,
+		}
+	}
+}
+
 impl AuthorityFailure {
+	pub fn pause(&self) -> Pause {
+		match self {
+			Self::IdentityUnavailable => Pause::IdentityUnavailable,
+			Self::AccountSuspended { epoch } => Pause::AccountSuspended(*epoch),
+			Self::Denied(_) => Pause::Authority,
+		}
+	}
+
 	/// The sentence a paused Run shows as its `error`.
 	pub fn reason(&self) -> String {
 		match self {
@@ -85,9 +134,18 @@ pub struct DependencyWait {
 	pub asked: Option<String>,
 	/// The shared dependency outage row (`dependency_outages.id`) when coordinated.
 	pub outage_id: Option<String>,
+	/// `next_try` is this Run's own probe of the shared Outage, so it must wake then.
+	/// Otherwise `next_try` is only a safety net and a wake may already be saved.
+	pub probes: bool,
 	pub started_at: chrono::DateTime<chrono::Utc>,
 	pub next_try: chrono::DateTime<chrono::Utc>,
 }
+
+/// The shared provider gate parked this attempt before entering the adapter.
+/// A wait returned after an HTTP failure has no such guarantee.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ProviderAdmissionWait(pub DependencyWait);
 
 /// Adapter classification retains transport details outside the use case.
 #[derive(Debug)]
@@ -95,6 +153,7 @@ pub enum ExecutionFailure {
 	Semantic(SemanticFailure),
 	/// A typed context-recovery outcome. It pauses the Run; never a transport retry.
 	Context(ContextFailure),
+	SummaryExhausted(aidash_domain::context::recovery::SummaryBlock),
 	/// Every Decider Route was unavailable. The step is retried a bounded
 	/// number of times, then waits out the outage (ADR 0066, ADR 0129).
 	DeciderOutage,
@@ -148,9 +207,83 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	ProjectionRetired(String),
+	/// A database failure that waiting cannot fix. The Run ends with it as
+	/// its Terminal Cause (#1848).
+	Database(String),
+	/// A failure whose boundary the adapter knows but that has no recovery of
+	/// its own. It ends the Run like [`Self::Other`], and its settlement keeps
+	/// the boundary (ADR 0253).
+	Boundary {
+		failure: BoundaryFailure,
+		message: String,
+	},
 	Other(String),
 }
+
+/// A step failure with the boundary it came from. The classification decides
+/// what the Run does next; the boundary is what its settlement records if the
+/// failure ends it (ADR 0253).
+#[derive(Debug)]
+pub struct StepFailure {
+	pub failure: ExecutionFailure,
+	pub boundary: BoundaryFailure,
+}
+
+impl From<ExecutionFailure> for StepFailure {
+	fn from(failure: ExecutionFailure) -> Self {
+		Self {
+			boundary: crate::settlement_mappers::map_execution_failure(&failure),
+			failure,
+		}
+	}
+}
+
 impl ExecutionFailure {
+	/// The fixed code a retry after this failure records as the Run's Last
+	/// Transient Error (#1848). None for a failure the Run does not retry.
+	pub fn transient_error(&self) -> Option<aidash_domain::run_state::TransientError> {
+		use aidash_domain::run_state::TransientError;
+		Some(match self {
+			Self::DatabaseUnavailable => TransientError::Database,
+			Self::Deferred => TransientError::ExecutionState,
+			Self::TaskPodCapacityPending(_) => TransientError::PodCapacity,
+			Self::Throttle { .. } => TransientError::ProviderThrottle,
+			Self::Inference { .. } => TransientError::Provider,
+			Self::ToolRetry { .. } => TransientError::ToolEndpoint,
+			Self::DeciderOutage => TransientError::Decider,
+			Self::NodeUnreachable { .. } => TransientError::Node,
+			Self::ServiceOutage(_) | Self::DependencyWait(_) => TransientError::Service,
+			Self::Semantic(_) => TransientError::Semantic,
+			_ => return None,
+		})
+	}
+	/// What a Run that waits after this failure waits for (#1848).
+	pub fn wait_kind(&self) -> aidash_domain::run_state::WaitKind {
+		use aidash_domain::run_state::WaitKind;
+		match self {
+			Self::DatabaseUnavailable | Self::Database(_) => WaitKind::Database,
+			Self::Deferred => WaitKind::ExecutionState,
+			Self::TaskPodCapacityPending(_) | Self::TaskPodCapacityExhausted(_) => {
+				WaitKind::PodCapacity
+			}
+			Self::Throttle { .. } | Self::Inference { .. } => WaitKind::Provider,
+			Self::ToolRetry { .. } => WaitKind::ToolEndpoint,
+			Self::DeciderOutage => WaitKind::Decider,
+			Self::NodeUnreachable { .. } => WaitKind::Node,
+			Self::ServiceOutage(_) | Self::DependencyWait(_) => WaitKind::Service,
+			Self::Semantic(_) => WaitKind::Semantic,
+			Self::PlanAllowance(_) => WaitKind::PlanAllowance,
+			Self::Budget { .. } => WaitKind::Budget,
+			Self::Context(_)
+			| Self::SummaryExhausted(_)
+			| Self::Authority(_)
+			| Self::MediaRoute(_)
+			| Self::QueueLimit
+			| Self::ProjectionRetired(_)
+			| Self::Boundary { .. }
+			| Self::Other(_) => WaitKind::Person,
+		}
+	}
 	pub fn retryable(&self) -> bool {
 		matches!(self, Self::Throttle { .. })
 			|| matches!(
@@ -171,6 +304,7 @@ impl ExecutionFailure {
 		match self {
 			Self::Semantic(reason) => reason.to_string(),
 			Self::Context(reason) => reason.to_string(),
+			Self::SummaryExhausted(_) => ContextFailure::SummaryAllowanceExhausted.to_string(),
 			Self::Authority(failure) => failure.reason(),
 			Self::MediaRoute(message)
 			| Self::PlanAllowance(message)
@@ -178,6 +312,8 @@ impl ExecutionFailure {
 			| Self::Inference { message, .. }
 			| Self::Throttle { message, .. }
 			| Self::TaskPodCapacityExhausted(message)
+			| Self::Database(message)
+			| Self::Boundary { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {

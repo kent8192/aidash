@@ -193,16 +193,16 @@ fn request(with_tools: bool) -> ModelRequest {
 		} else {
 			vec![]
 		},
-		max_output_tokens: 512,
+		max_output_tokens: None,
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	}
 }
 
@@ -226,7 +226,11 @@ async fn infer_stream(
 	let mut config = config;
 	config.endpoint = server.url.clone();
 	let model = fixture_provider(client, config).unwrap();
-	model.infer(request(false), &NoProgress).await
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| model.infer(outside, request(false), &NoProgress).await,
+	))
+	.await
 }
 
 #[fixture]
@@ -305,7 +309,11 @@ async fn streamed_progress_precedes_a_response_equal_to_the_non_streamed_one(
 	let sink = Progress(sender);
 
 	// Act: progress must be observable while the response is still incomplete.
-	let inference = streamed.infer(request(with_tools), &sink);
+	let inference =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| streamed.infer(outside, request(with_tools), &sink).await,
+		));
 	tokio::pin!(inference);
 	let first = tokio::select! {
 		result = &mut inference => panic!("inference returned before progress: {result:?}"),
@@ -316,8 +324,15 @@ async fn streamed_progress_precedes_a_response_equal_to_the_non_streamed_one(
 		.await
 		.unwrap()
 		.unwrap();
-	let whole = model(&streaming_client, &server.url, false)
-		.infer(request(with_tools), &NoProgress)
+	let whole =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model(&streaming_client, &server.url, false)
+					.infer(outside, request(with_tools), &NoProgress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 
@@ -471,12 +486,26 @@ async fn streamed_requests_accept_a_whole_json_completion_without_progress(
 	let (sender, mut offered) = mpsc::unbounded_channel();
 
 	// Act
-	let streamed = model(&streaming_client, &server.url, true)
-		.infer(request(with_tools), &Progress(sender))
+	let streamed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model(&streaming_client, &server.url, true)
+					.infer(outside, request(with_tools), &Progress(sender))
+					.await
+			},
+		))
 		.await
 		.unwrap();
-	let non_streamed = model(&streaming_client, &server.url, false)
-		.infer(request(with_tools), &NoProgress)
+	let non_streamed =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model(&streaming_client, &server.url, false)
+					.infer(outside, request(with_tools), &NoProgress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 
@@ -506,8 +535,15 @@ async fn streamed_requests_reject_other_content_types(
 	streaming_client: reqwest::Client,
 ) {
 	// Act
-	let result = model(&streaming_client, &server.url, true)
-		.infer(request(false), &NoProgress)
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model(&streaming_client, &server.url, true)
+					.infer(outside, request(false), &NoProgress)
+					.await
+			},
+		))
 		.await;
 
 	// Assert
@@ -619,6 +655,7 @@ struct PlanAccess(String);
 impl aidash_application::provider_access::ProviderAccess for PlanAccess {
 	async fn resolve(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::provider_access::Context,
 		_: &str,
 		_: &aidash_application::provider_access::Source,
@@ -632,6 +669,7 @@ impl aidash_application::provider_access::ProviderAccess for PlanAccess {
 
 	async fn check(
 		&self,
+		_: &mut aidash_application::OutsideTx,
 		_: &aidash_application::provider_access::Context,
 		_: &str,
 		_: &aidash_application::provider_access::Source,
@@ -705,8 +743,14 @@ async fn responses_stream_liveness_phases(
 		access: Arc::new(PlanAccess(server.url.clone())),
 		context: Default::default(),
 		cache_salt: None,
+		media_opener: None,
 	};
-	let result = provider.infer(request(false), &NoProgress).await;
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request(false), &NoProgress).await,
+		))
+		.await;
 	if completes {
 		assert_eq!(result.unwrap().text, "Done");
 	} else {

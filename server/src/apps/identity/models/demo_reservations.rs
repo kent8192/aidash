@@ -11,6 +11,7 @@ use super::{
 use crate::apps::identity::repositories::plan_connections::refused_shared_holder;
 use crate::apps::identity::services::dashboard_rules;
 use crate::apps::identity::services::oidc::{digest, random_secret};
+use crate::database::lock_order::LockMode;
 use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::ports::authorization::dashboard::AccountPolicy;
@@ -21,7 +22,7 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
 use uuid::Uuid;
@@ -136,7 +137,6 @@ impl DemoReservation {
 			.subject(subject.to_owned())
 			.created_at(now)
 			.spent_at(None)
-			.spent_by(None)
 			.finish();
 		Ok(Self::objects().create_with_conn(tx, &reservation).await?)
 	}
@@ -176,7 +176,7 @@ impl DemoReservation {
 	) -> Result<Fulfilment> {
 		// Authority, here the policy, precedes the identity lock, then the
 		// Reservation, as approval takes them.
-		let snapshot = match lock_policy(tx, tenant, LockType::Share).await {
+		let snapshot = match lock_policy(tx, tenant, LockMode::Share).await {
 			Ok(snapshot) => snapshot,
 			Err(Error::NotFound(_)) => return Ok(Fulfilment::Skipped(Skip::TenantDeleted)),
 			Err(error) => return Err(error),
@@ -184,26 +184,38 @@ impl DemoReservation {
 		if crate::apps::identity::repositories::tenant_deletions::is_deleted(tx, tenant).await? {
 			return Ok(Fulfilment::Skipped(Skip::TenantDeleted));
 		}
-		let Some(identity) = DashboardIdentity::objects()
-			.filter(DashboardIdentity::field_id().eq(identity))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
+		let Some(identity) =
+			crate::database::lock_order::queries::query_optional_model::<DashboardIdentity>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+			)
+			.await?
 			.filter(|identity| identity.disabled_at.is_none())
 		else {
 			return Ok(Fulfilment::Skipped(Skip::IdentityUnavailable));
 		};
-		let Some(reservation) = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.filter(|reservation| reservation.spent_at.is_none())
-		else {
+		let Some(reservation) = crate::database::lock_order::queries::query_optional_model::<Self>(
+			tx,
+			crate::database::lock_order::LockResource::DemoReservations,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await?
+		.filter(|reservation| reservation.spent_at.is_none()) else {
 			return Ok(Fulfilment::Skipped(Skip::Spent));
 		};
 		// Demo data never maps a bound issuer; Host Access may reserve for a
@@ -253,7 +265,7 @@ impl DemoReservation {
 		};
 		let spent: Vec<FieldAssignment> = vec![
 			(Self::field_spent_at(), Some(now)).into(),
-			(Self::field_spent_by(), Some(identity.id)).into(),
+			(Self::field_spent_by_id(), Some(identity.id)).into(),
 		];
 		Self::objects()
 			.filter(Self::field_id().eq(reservation.id))

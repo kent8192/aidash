@@ -107,12 +107,9 @@ async fn a_legacy_conductor_refuses_a_playbook_draft_without_a_notice(
 	let scenario = planned(&fixture).await;
 	// The fixture starts the current built-in. Pin the recorded Root Run to
 	// the earlier declaration to exercise admission before any further turn.
-	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-		.bind(aidash_domain::tool::conductor::INTAKE_VERSION)
-		.bind(scenario.run)
-		.execute(scenario.runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	scenario
+		.pin_conductor(aidash_domain::tool::conductor::INTAKE_VERSION)
+		.await;
 	let (status, body) = request(&scenario, "Review from a legacy Conductor").await;
 	assert_eq!(status, 409, "{body}");
 	assert_eq!(
@@ -205,8 +202,21 @@ async fn playbook_draft_saves_the_plan_as_an_unapproved_definition(
 		task.as_object_mut().unwrap().remove("completion_criteria");
 		task["topology"]["participants"][0]["why"] = json!("");
 	}
+	let mut plan = scenario.card().await["task_plan"]["plan"].take();
+	// The owner's Card adds member outcomes to each entry (#1521).
+	// The draft is derived from the underlying plan.
+	for entry in plan["entries"].as_object_mut().unwrap().values_mut() {
+		assert!(
+			entry
+				.as_object_mut()
+				.unwrap()
+				.remove("members")
+				.unwrap()
+				.is_array()
+		);
+	}
 	let plan: aidash_domain::topology::task_plan::ActivePlan =
-		serde_json::from_value(scenario.card().await["task_plan"]["plan"].clone()).unwrap();
+		serde_json::from_value(plan).unwrap();
 	assert_eq!(
 		json!({"tasks":structural}),
 		json!(aidash_domain::playbook::draft_structure(&plan).unwrap())

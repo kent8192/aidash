@@ -124,7 +124,7 @@ use reinhardt::query::QueryStatementBuilder as _;
 
 mod effects;
 
-mod search;
+pub(crate) mod search;
 
 pub(crate) mod humans;
 

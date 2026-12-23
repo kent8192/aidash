@@ -1,8 +1,8 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
-use super::operations::pods::context_for_tool;
+use super::operations::pods::{OutsideDone, context_under_lease, settle_file_context};
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
-	services::{approvals, operations, sessions, skills},
+	services::{approvals, extraction, operations, sessions, skills},
 };
 use crate::{
 	Error as NativeError, Result as NativeResult,
@@ -13,12 +13,13 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
-	capabilities::files::scratch_access_denied,
-	ports::capabilities::files::{Action, FileScopePort, Limits, VerifiedFile},
+	capabilities::{extraction::OriginalSource as _, files::scratch_access_denied},
+	ports::capabilities::files::{Action, FileScopePort, Limits, SeatFile, VerifiedFile},
 };
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{operations::MountedFile, sessions::Area},
+	external_agent::Material,
 	policy::Resource,
 };
 use async_trait::async_trait;
@@ -33,6 +34,61 @@ pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
 	pub(crate) access: &'a mut Access,
 	pub(crate) run: Option<&'a Run>,
+	pub(crate) drawn: Option<Box<extraction::DrawnPage>>,
+	pub(crate) draw: Option<Box<extraction::DrawPage>>,
+	/// What the owner of `access`'s transaction ran outside it for this call
+	/// before (ADR 0255 §4): the Task Pod it placed or the saved tree it read.
+	pub(crate) outside: Option<OutsideDone>,
+}
+fn file_size(size: i64) -> Result<u64> {
+	u64::try_from(size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))
+}
+impl Scope<'_> {
+	/// An attachment of a message the Run received, after the Read Recheck of that
+	/// message (ADR 0221).
+	async fn seat_attachment(
+		&mut self,
+		run: &RunMetadata,
+		message: Uuid,
+		attachment: Uuid,
+	) -> Result<aidash_domain::threads::channels::AttachmentState> {
+		let thread = crate::authorization::execution::conductor::teams::recheck_input_message(
+			self.access,
+			run.id,
+			run.thread_id,
+			message,
+		)
+		.await?;
+		crate::apps::workspaces::models::channel_attachments::ChannelAttachment::state_in(
+			&mut **self.access.tx,
+			thread,
+			attachment,
+		)
+		.await?
+		.filter(|row| row.message_id == Some(message))
+		.ok_or(Error::Forbidden)
+	}
+	async fn page(
+		&mut self,
+		source: extraction::BlobSource,
+		target: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
+		match extraction::render_page(
+			self.store.ok_or_else(missing)?,
+			self.access,
+			source,
+			self.drawn.take(),
+			target,
+		)
+		.await?
+		{
+			extraction::Page::Ready(view) => Ok(Some(view)),
+			extraction::Page::Draw(request) => {
+				self.draw = Some(request);
+				Ok(None)
+			}
+		}
+	}
 }
 struct Reader {
 	inner: Option<tokio::io::BufReader<aidash_application::ports::blob_store::BlobReader>>,
@@ -210,22 +266,38 @@ impl FileScopePort for Scope<'_> {
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		context_for_tool(store, self.access, run, true, scratch_access_denied).await
+		context_under_lease(
+			store,
+			self.access,
+			run,
+			self.outside.as_ref(),
+			scratch_access_denied,
+		)
+		.await
 	}
 	async fn scratch_source(
 		&mut self,
 		run: &RunMetadata,
 		task: Option<&str>,
+		query: &aidash_application::capabilities::files::ScratchQuery,
 	) -> Result<aidash_application::ports::capabilities::files::ScratchSource> {
 		let store = self.store.ok_or_else(missing)?;
-		super::task_pods::view::scratch_source(store, self.access, run, task).await
+		super::task_pods::view::scratch_source(
+			store,
+			self.access,
+			run,
+			task,
+			query,
+			self.outside.as_ref(),
+		)
+		.await
 	}
 	async fn recheck_pod(
 		&mut self,
 		run: &RunMetadata,
 	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
 		let store = self.store.ok_or_else(missing)?;
-		context_for_tool(store, self.access, run, false, scratch_access_denied).await
+		settle_file_context(store, self.access, run, scratch_access_denied).await
 	}
 	async fn storage_write_hold(
 		&mut self,
@@ -234,6 +306,86 @@ impl FileScopePort for Scope<'_> {
 		let store = self.store.ok_or_else(missing)?;
 		let tenant = self.access.identity.tenant.clone();
 		super::operations::pods::run_storage_write_hold(store, &tenant, run).await
+	}
+	async fn seat_file(&mut self, run: &RunMetadata, source: &Material) -> Result<SeatFile> {
+		match source {
+			Material::Attachment {
+				attachment_id,
+				message_id,
+				..
+			} => {
+				let row = self
+					.seat_attachment(run, *message_id, *attachment_id)
+					.await?;
+				Ok(SeatFile {
+					id: row.id,
+					path: row.filename,
+					digest: row.sha256,
+					size: file_size(row.size_bytes)?,
+				})
+			}
+			Material::Drive { node, path, .. } => {
+				let store = self.store.ok_or_else(missing)?;
+				let own = self.run.ok_or_else(missing)?;
+				let (_, entry) =
+					crate::apps::drives::tools::seat_file(store, self.access, own, node, path)
+						.await?;
+				Ok(SeatFile {
+					id: entry.id,
+					path: entry.file.path,
+					digest: entry.file.digest,
+					size: file_size(entry.file.size)?,
+				})
+			}
+			Material::File { .. } | Material::Scratch { .. } => Err(missing()),
+		}
+	}
+	async fn seat_file_part(
+		&mut self,
+		run: &RunMetadata,
+		source: &Material,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		let store = self.store.ok_or_else(missing)?;
+		match source {
+			Material::Attachment {
+				attachment_id,
+				message_id,
+				..
+			} => {
+				let row = self
+					.seat_attachment(run, *message_id, *attachment_id)
+					.await?;
+				let size = file_size(row.size_bytes)?;
+				let tenant = self.access.identity.tenant.clone();
+				let mut source =
+					extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
+				if row.object_id.is_none() {
+					source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+				}
+				let mut bytes = source.read_part(offset).await?;
+				bytes.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+				Ok(bytes)
+			}
+			Material::Drive { node, path, .. } => {
+				let own = self.run.ok_or_else(missing)?;
+				let (grant, entry) =
+					crate::apps::drives::tools::seat_file(store, self.access, own, node, path)
+						.await?;
+				let end = offset
+					.saturating_add(limit)
+					.min(file_size(entry.file.size)?);
+				let mut bytes = Vec::new();
+				crate::apps::drives::transfer::open(store, &grant, &entry, Some(offset..end))
+					.await?
+					.read_to_end(&mut bytes)
+					.await
+					.map_err(NativeError::from)?;
+				Ok(bytes)
+			}
+			Material::File { .. } | Material::Scratch { .. } => Err(missing()),
+		}
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(
@@ -455,7 +607,7 @@ impl FileScopePort for Scope<'_> {
 		id: Uuid,
 		expected: Option<&str>,
 		target: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<Value> {
+	) -> Result<Option<Value>> {
 		use crate::apps::execution::capabilities::services::extraction;
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
@@ -485,33 +637,36 @@ impl FileScopePort for Scope<'_> {
 		if row.object_id.is_none() {
 			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
 		}
-		let view = extraction::render_page(store, self.access, &mut source, target).await?;
+		let Some(view) = self.page(source, target).await? else {
+			return Ok(None);
+		};
 		let mut result =
 			aidash_application::capabilities::files::document_view(target, view, |page_image| {
 				PageImageSelection {
 					page_image,
 					page: target.page,
-					source_path: row.filename.clone(),
+
 					visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 					source_digest: row.sha256.clone(),
-					drive_entry: None,
-					reference_document: None,
-					thread_attachment: Some(ThreadAttachmentSelection {
-						attachment_id: id,
-						message_id,
-						expected_digest: row.sha256,
-						wav: false,
-					}),
+					origin: aidash_domain::media::PageImageOrigin::ThreadAttachment {
+						filename: row.filename.clone(),
+						attachment: ThreadAttachmentSelection {
+							attachment_id: id,
+							message_id,
+							expected_digest: row.sha256,
+							wav: false,
+						},
+					},
 				}
 			});
 		result["metadata"] = record["attachment"].clone();
-		Ok(result)
+		Ok(Some(result))
 	}
 	async fn render_page(
 		&mut self,
 		file: &MountedFile,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<aidash_domain::capabilities::extraction::PageView> {
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
 		let row: FileEntry = file.clone().into();
@@ -520,28 +675,30 @@ impl FileScopePort for Scope<'_> {
 			.validate_object(self.access, &row)
 			.await?;
 		let tenant = self.access.identity.tenant.clone();
-		let mut source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
-		extraction::render_page(store, self.access, &mut source, page)
-			.await
-			.map_err(Into::into)
+		let source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
+		self.page(source, page).await
 	}
 	async fn render_reference_document_page(
 		&mut self,
 		file: &MountedFile,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
 		let snapshot = self.binding_snapshot()?.clone();
 		let original = reference_documents::original(self.access, &snapshot, file).await?;
 		let tenant = self.access.identity.tenant.clone();
-		let mut source =
+		let source =
 			extraction::BlobSource::new(store, &tenant, &original.digest, original.size).await?;
-		let rendered = extraction::render_page(store, self.access, &mut source, page).await?;
-		Ok((original, rendered))
+		Ok(self
+			.page(source, page)
+			.await?
+			.map(|rendered| (original, rendered)))
 	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		sessions::cached(self.access, key, digest)

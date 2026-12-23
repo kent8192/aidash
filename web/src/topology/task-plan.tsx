@@ -7,6 +7,12 @@ import { PlaybookPlanPanel } from "./playbook-plan-panel";
 import { SaveDraft } from "./saved";
 
 import {
+  isPlanUnconfirmed,
+  planControlPermissions,
+  planDisplayState,
+} from "./task-plan-model";
+
+import {
   DEPENDENCY_LABEL_WIDTH,
   dependencyEdges,
   routeDependencies,
@@ -19,11 +25,13 @@ export function TaskPlanGraph({
   snapshot,
   canWrite,
   canSave = false,
+  unconfirmed = false,
 }: {
   id: string;
   snapshot: TaskPlanSnapshot;
   canWrite: boolean;
   canSave?: boolean;
+  unconfirmed?: boolean;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
@@ -43,9 +51,17 @@ export function TaskPlanGraph({
   const headers = useRef(new Map<string, HTMLElement>());
   const marker = useId().replace(/:/g, "");
   const { entries, revision } = snapshot.plan;
+  const partial = isPlanUnconfirmed({ unconfirmed }, snapshot);
+  const controls = planControlPermissions({
+    canWrite,
+    canSave,
+    unconfirmed: partial,
+  });
   const edges = useMemo(() => dependencyEdges(entries, open), [entries, open]);
   const visible = Object.values(entries).filter((entry) => !entry.retired);
   const retired = Object.values(entries).filter((entry) => entry.retired);
+  const tainted = new Set(snapshot.tainted_tasks);
+  const taints = snapshot.confirmed_taints ?? [];
   const register =
     (task: string): RefCallback<HTMLElement> =>
     (element) => {
@@ -102,6 +118,7 @@ export function TaskPlanGraph({
   };
   const addDependency = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!controls.canEditDependencies) return;
     const fields = new FormData(event.currentTarget);
     const from = String(fields.get("from"));
     const to = String(fields.get("to"));
@@ -147,6 +164,7 @@ export function TaskPlanGraph({
   };
   const appendTask = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!controls.canEditStructure) return;
     const fields = new FormData(event.currentTarget);
     const task = {
       id: String(fields.get("task")).trim(),
@@ -167,6 +185,7 @@ export function TaskPlanGraph({
     setProposal(JSON.stringify([{ operation: "append", task }], null, 2));
   };
   const removeDependency = (receiver: string, dependency: Dependency) => {
+    if (!controls.canEditDependencies) return;
     const task = entries[receiver]?.task;
     if (!task) return;
     const dependencies = task.dependencies.filter(
@@ -185,6 +204,7 @@ export function TaskPlanGraph({
   };
   const send = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!controls.canSubmitProposals) return;
     setBusy(true);
     setResponse("");
     try {
@@ -284,12 +304,18 @@ export function TaskPlanGraph({
                 <p className="text-sm text-muted-foreground">
                   {task.id} · {t("planState_" + execution)}
                 </p>
+                {tainted.has(task.id) && (
+                  <p className="mt-1 w-fit rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs">
+                    {t("planTaintedTask")}
+                  </p>
+                )}
               </div>
               {canWrite && visible.length > 1 && (
                 <button
                   type="button"
                   className="ml-auto rounded border px-2 text-sm"
                   aria-pressed={task.id === linkStart}
+                  disabled={!controls.canEditDependencies}
                   onClick={() => connect(task.id)}
                 >
                   {t(
@@ -318,11 +344,45 @@ export function TaskPlanGraph({
         );
       });
   }
+  const displayState = planDisplayState(visible.length, partial);
   return (
     <section className="space-y-3" aria-label={t("planTitle")}>
       <h3 className="font-semibold">{t("planTitle")}</h3>
+      {partial && (
+        <p
+          role="status"
+          data-testid="task-plan-unconfirmed"
+          className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
+        >
+          {t("planUnconfirmedWarning")}
+        </p>
+      )}
+      {displayState === "empty" && (
+        <p
+          data-testid="task-plan-empty"
+          className="text-sm text-muted-foreground"
+        >
+          {t("planEmpty")}
+        </p>
+      )}
+      {taints.length > 0 && (
+        <details className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm">
+          <summary>
+            {t("planTaints")} · {taints.length}
+          </summary>
+          <ul className="mt-2 space-y-1">
+            {taints.map((taint) => (
+              <li key={taint.taint_id} className="break-words">
+                {taint.reason ?? t("planTaintHidden")}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {snapshot.playbooks && <PlaybookPlanPanel plan={snapshot.playbooks} />}
-      {canSave && <SaveDraft id={id} revision={revision} fromPlan />}
+      {controls.canSaveDraft && (
+        <SaveDraft id={id} revision={revision} fromPlan />
+      )}
       {visible.length > 0 && (
         <div className="overflow-x-auto">
           <div
@@ -413,6 +473,7 @@ export function TaskPlanGraph({
                 <button
                   type="button"
                   className="mt-1 rounded border px-2"
+                  disabled={!controls.canEditDependencies}
                   onClick={() => removeDependency(receiver, dependency)}
                 >
                   {t("planRemoveDependency")}
@@ -534,7 +595,10 @@ export function TaskPlanGraph({
                 className="block w-full rounded border bg-background"
               />
             </label>
-            <button className="justify-self-start rounded border px-2">
+            <button
+              className="justify-self-start rounded border px-2"
+              disabled={!controls.canEditStructure}
+            >
               {t("planDraftTask")}
             </button>
           </form>
@@ -584,7 +648,10 @@ export function TaskPlanGraph({
                   className="block rounded border bg-background"
                 />
               </label>
-              <button className="rounded border px-2">
+              <button
+                className="rounded border px-2"
+                disabled={!controls.canEditDependencies}
+              >
                 {t("planDraftDependency")}
               </button>
             </form>
@@ -611,7 +678,7 @@ export function TaskPlanGraph({
             </label>
             <button
               className="justify-self-start rounded border px-2"
-              disabled={busy}
+              disabled={busy || !controls.canSubmitProposals}
             >
               {t("planSend")}
             </button>

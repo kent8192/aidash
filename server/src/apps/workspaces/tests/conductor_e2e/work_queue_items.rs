@@ -18,15 +18,16 @@ use reinhardt::query::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const PAGES_QUEUE: &str = "pages";
-const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
+pub(super) const PAGES_QUEUE: &str = "pages";
+pub(super) const MET_JSON: &str =
+	r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
 
 // ---------------------------------------------------------------------------
 // Topologies and deterministic provider routing
 // ---------------------------------------------------------------------------
 
 /// Feeder -> Queue `pages` (`reader` asks `reviewer`) -> Collector.
-fn ocr_topology() -> Value {
+pub(super) fn ocr_topology() -> Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits waves of pages to the queue"},
@@ -78,31 +79,31 @@ fn consult_topology() -> Value {
 }
 
 #[derive(Default)]
-struct RouterPlan {
-	conductor: VecDeque<Value>,
-	requested_revision: Option<String>,
-	conductor_judge: VecDeque<Value>,
-	conductor_calls: u32,
-	conductor_prompts: Vec<String>,
-	conductor_judge_calls: u32,
-	members: BTreeMap<String, VecDeque<Value>>,
-	item_seats: BTreeMap<(String, String), VecDeque<Value>>,
+pub(super) struct RouterPlan {
+	pub(super) conductor: VecDeque<Value>,
+	pub(super) requested_revision: Option<String>,
+	pub(super) conductor_judge: VecDeque<Value>,
+	pub(super) conductor_calls: u32,
+	pub(super) conductor_prompts: Vec<String>,
+	pub(super) conductor_judge_calls: u32,
+	pub(super) members: BTreeMap<String, VecDeque<Value>>,
+	pub(super) item_seats: BTreeMap<(String, String), VecDeque<Value>>,
 	/// Turn-indexed fallback scripts for queue seats whose `item_id` is host-generated (e.g. `pass-<uuid>`).
-	dynamic_item_seats: BTreeMap<String, Vec<Value>>,
-	item_judges: BTreeMap<String, VecDeque<Value>>,
-	item_judge_calls: BTreeMap<String, u32>,
-	item_judge_inputs: BTreeMap<String, Value>,
-	queue_members: BTreeSet<String>,
-	known_participants: Vec<String>,
-	calls: BTreeMap<(String, Option<String>), u32>,
-	seen_prompts: BTreeMap<(String, Option<String>), Vec<String>>,
-	seen_tools: BTreeMap<(String, Option<String>), Vec<Vec<String>>>,
+	pub(super) dynamic_item_seats: BTreeMap<String, Vec<Value>>,
+	pub(super) item_judges: BTreeMap<String, VecDeque<Value>>,
+	pub(super) item_judge_calls: BTreeMap<String, u32>,
+	pub(super) item_judge_inputs: BTreeMap<String, Value>,
+	pub(super) queue_members: BTreeSet<String>,
+	pub(super) known_participants: Vec<String>,
+	pub(super) calls: BTreeMap<(String, Option<String>), u32>,
+	pub(super) seen_prompts: BTreeMap<(String, Option<String>), Vec<String>>,
+	pub(super) seen_tools: BTreeMap<(String, Option<String>), Vec<Vec<String>>>,
 }
 
-type SharedPlan = Arc<Mutex<RouterPlan>>;
+pub(super) type SharedPlan = Arc<Mutex<RouterPlan>>;
 
 impl RouterPlan {
-	fn new(queue_members: &[&str], participants: &[&str]) -> Self {
+	pub(super) fn new(queue_members: &[&str], participants: &[&str]) -> Self {
 		Self {
 			queue_members: queue_members.iter().map(|s| (*s).to_owned()).collect(),
 			known_participants: participants.iter().map(|s| (*s).to_owned()).collect(),
@@ -124,7 +125,7 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
-fn extract_messages(body: &Value) -> (String, String) {
+pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
 	for msg in body["messages"].as_array().into_iter().flatten() {
@@ -154,7 +155,7 @@ fn prompt_id<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
 	(!id.is_empty()).then_some(id)
 }
 
-fn item_id_from_text(text: &str) -> Option<String> {
+pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
@@ -165,7 +166,7 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 	(!queue.is_empty() && !item_id.is_empty()).then(|| item_id.to_owned())
 }
 
-fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
@@ -197,7 +198,7 @@ fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
 	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
 }
 
-fn tool_names(body: &Value) -> Vec<String> {
+pub(super) fn tool_names(body: &Value) -> Vec<String> {
 	body["tools"]
 		.as_array()
 		.into_iter()
@@ -206,8 +207,21 @@ fn tool_names(body: &Value) -> Vec<String> {
 		.collect()
 }
 
-fn install_router(scenario: &Scenario, plan: SharedPlan) {
+pub(super) fn install_router(scenario: &Scenario, plan: SharedPlan) {
 	scenario.respond_with(move |body| {
+		if let Some(reply) = catch_up_reply(
+			body,
+			"Collect the reviewed pages and check outstanding judgments.",
+		) {
+			return Some(reply);
+		}
+		// A long Run is summarized; that must not use up a scripted reply.
+		if body["response_format"]["json_schema"]["name"] == "execution_summary" {
+			return execution_summary_reply(
+				body,
+				"Collect the reviewed pages and check outstanding judgments.",
+			);
+		}
 		let tools = tool_names(body);
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
@@ -293,7 +307,7 @@ fn harness(s: &Scenario) -> Harness {
 	}
 }
 
-async fn tick_until_card(
+pub(super) async fn tick_until_card(
 	s: &Scenario,
 	what: &str,
 	max_ticks: usize,
@@ -323,7 +337,7 @@ async fn tick_until_card(
 	panic!("card never reached {what}: {}", s.card().await);
 }
 
-async fn tick_until_pred<F, Fut>(s: &Scenario, what: &str, max_ticks: usize, mut done: F)
+pub(super) async fn tick_until_pred<F, Fut>(s: &Scenario, what: &str, max_ticks: usize, mut done: F)
 where
 	F: FnMut() -> Fut,
 	Fut: std::future::Future<Output = bool>,
@@ -338,14 +352,14 @@ where
 	panic!("never reached: {what}; card={}", s.card().await);
 }
 
-fn queue_summary<'a>(card: &'a Value, queue: &str) -> &'a Value {
+pub(super) fn queue_summary<'a>(card: &'a Value, queue: &str) -> &'a Value {
 	card["work_queues"]
 		.as_array()
 		.and_then(|qs| qs.iter().find(|q| q["queue"] == queue))
 		.unwrap_or_else(|| panic!("missing queue {queue} in {card}"))
 }
 
-fn item_record<'a>(card: &'a Value, queue: &str, item_id: &str) -> &'a Value {
+pub(super) fn item_record<'a>(card: &'a Value, queue: &str, item_id: &str) -> &'a Value {
 	queue_summary(card, queue)["items"]
 		.as_array()
 		.and_then(|items| items.iter().find(|it| it["item_id"] == item_id))
@@ -362,7 +376,10 @@ fn ask_request_id(item: &Value) -> Option<String> {
 	})
 }
 
-async fn pending_human_request_matching(s: &Scenario, prompt_needle: &str) -> Option<Uuid> {
+pub(super) async fn pending_human_request_matching(
+	s: &Scenario,
+	prompt_needle: &str,
+) -> Option<Uuid> {
 	let thread_scope = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("threads"))
@@ -393,7 +410,7 @@ async fn pending_human_request_matching(s: &Scenario, prompt_needle: &str) -> Op
 		.unwrap()
 }
 
-async fn answer_human(s: &Scenario, request_id: Uuid, text: &str) {
+pub(super) async fn answer_human(s: &Scenario, request_id: Uuid, text: &str) {
 	let (status, body) = common::post(
 		&s.app,
 		&s.token,
@@ -473,15 +490,22 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 }
 
 async fn set_card_node_readable(s: &Scenario, readable: bool) {
-	let sql = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("node_readable"), readable)
-		.and_where(Expr::col("id").eq(Expr::value(s.thread)))
-		.to_string(PostgresQueryBuilder);
-	query(&sql)
-		.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(s.thread)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("node_readable"), readable)
+				.and_where(Expr::col("id").eq(Expr::value(s.thread)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 async fn record_capacity_wait(s: &Scenario, task_id: Uuid, reason: &str) {
@@ -518,7 +542,11 @@ async fn clear_capacity_waits(s: &Scenario) {
 		.unwrap();
 }
 
-async fn item_runs_and_tasks(s: &Scenario, queue: &str, item_id: &str) -> (Vec<Task>, Vec<Run>) {
+pub(super) async fn item_runs_and_tasks(
+	s: &Scenario,
+	queue: &str,
+	item_id: &str,
+) -> (Vec<Task>, Vec<Run>) {
 	let card = s.card().await;
 	let item_task_id: Uuid =
 		serde_json::from_value(item_record(&card, queue, item_id)["child_task_id"].clone())
@@ -804,7 +832,11 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 			.expect("Conductor hold request");
 	answer_human(&scenario, hold_id, "Both pages are now ready.").await;
 	let finished = scenario.until(RunPhase::Completed).await;
-	assert!(finished.error.is_none(), "{:?}", finished.error);
+	assert!(
+		finished.causes.current_wait.is_none(),
+		"{:?}",
+		finished.causes
+	);
 
 	// Verify isolation, wave IDs, participants/history projection, and no cross-delivery.
 	let final_card = scenario.card().await;
@@ -965,11 +997,21 @@ async fn final_enqueue_two_readers_ask_reviewers_reverse_returns_pass_to_collect
 	// Page 2 has already reached the Collector by the time page 1 resumes.
 	// Its host-authored notice must stay out of shared Thread evidence too.
 	for role in ["reader", "reviewer"] {
-		for prompt in &guard.seen_prompts[&(role.into(), Some("page-1".into()))] {
-			assert!(!prompt.contains(UPDATE), "{role}");
-			assert!(!prompt.contains("Read page 2 total 200."), "{role}");
-			assert!(!prompt.contains("Page 2 reviewed output."), "{role}");
-			assert!(!prompt.contains("Page-2 review approved (200)."), "{role}");
+		for (turn, prompt) in guard.seen_prompts[&(role.into(), Some("page-1".into()))]
+			.iter()
+			.enumerate()
+		{
+			for leaked in [
+				UPDATE,
+				"Read page 2 total 200.",
+				"Page 2 reviewed output.",
+				"Page-2 review approved (200).",
+			] {
+				assert!(
+					!prompt.contains(leaked),
+					"page-1 {role} prompt {turn} shows {leaked:?}: {prompt}"
+				);
+			}
 		}
 	}
 
@@ -1062,6 +1104,11 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 			json!({"document": two_queues.to_string()}),
 		),
 		call("work_handoff", json!({"instruction": "Run the pipeline."})),
+		// The first wave can wake the Conductor before q2 returns.
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Has the downstream queue returned?"}),
+		),
 		say("Valid pipeline completed."),
 	]);
 	plan.members.insert(
@@ -1150,8 +1197,20 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 		queue_summary(card, "q2")["completed"] == 1
 	})
 	.await;
+	wait_collector_and_feeder(
+		&scenario,
+		&shared,
+		"q2 reached the collector",
+		&["Downstream processed."],
+	)
+	.await;
+	wait_and_answer_human(&scenario, "Has the downstream queue returned?", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let checks = conductor_tool_results(&completed, "topology_check");
 	let applies = conductor_tool_results(&completed, "topology_apply");
@@ -1175,42 +1234,44 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 		"apply refusal should explain inbound ask refusal: {apply_text}"
 	);
 
-	let guard = shared.lock().unwrap();
-	assert!(
-		guard
-			.conductor_prompts
-			.iter()
-			.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
-		"cross-queue passes must not wake the Conductor with a second manifest",
-	);
-	let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
-	assert!(
-		feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
-		"feeder must see invalid item_id refusal and keep work: {feeder_prompts:?}"
-	);
-	let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
-	assert!(
-		reader_prompts.len() >= 5
-			&& reader_prompts[3].contains("Thread ID declared in the Topology"),
-		"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
-	);
-	let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
-	assert!(
-		!reader_tools.contains(&"queue_enqueue".to_owned()),
-		"queue member must not be allowed to call queue_enqueue: {reader_tools:?}"
-	);
-	let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
-	assert!(
-		reviewer_prompts.len() >= 2
-			&& reviewer_prompts[0].contains("Declared ask")
-			&& !reviewer_prompts[0].contains("Misaddressed request"),
-		"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
-	);
-	let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
-	assert!(
-		collector_prompts[0].contains("Downstream processed."),
-		"collector must receive q2 output: {collector_prompts:?}"
-	);
+	{
+		let guard = shared.lock().unwrap();
+		assert!(
+			guard
+				.conductor_prompts
+				.iter()
+				.all(|prompt| !prompt.contains(r#"Work Queue \"q2\" wave"#)),
+			"cross-queue passes must not wake the Conductor with a second manifest",
+		);
+		let feeder_prompts = &guard.seen_prompts[&("feeder".into(), None)];
+		assert!(
+			feeder_prompts.len() >= 2 && feeder_prompts[1].contains("Invalid Work Queue item_id"),
+			"feeder must see invalid item_id refusal and keep work: {feeder_prompts:?}"
+		);
+		let reader_prompts = &guard.seen_prompts[&("reader".into(), Some("ok-1".into()))];
+		assert!(
+			reader_prompts.len() >= 5
+				&& reader_prompts[3].contains("Thread ID declared in the Topology"),
+			"reader saw refusal messages and retried valid ask: {reader_prompts:?}"
+		);
+		let reader_tools = &guard.seen_tools[&("reader".into(), Some("ok-1".into()))][0];
+		assert!(
+			!reader_tools.contains(&"queue_enqueue".to_owned()),
+			"queue member must not be allowed to call queue_enqueue: {reader_tools:?}"
+		);
+		let reviewer_prompts = &guard.seen_prompts[&("reviewer".into(), Some("ok-1".into()))];
+		assert!(
+			reviewer_prompts.len() >= 2
+				&& reviewer_prompts[0].contains("Declared ask")
+				&& !reviewer_prompts[0].contains("Misaddressed request"),
+			"reviewer saw reverse ask refusal before returning: {reviewer_prompts:?}"
+		);
+		let collector_prompts = &guard.seen_prompts[&("collector".into(), None)];
+		assert!(
+			collector_prompts[0].contains("Downstream processed."),
+			"collector must receive q2 output: {collector_prompts:?}"
+		);
+	}
 
 	let card = scenario.card().await;
 	let q1 = queue_summary(&card, "q1");
@@ -1233,9 +1294,14 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 // 3. Outside expert holding multiple concurrent item asks + explicit request_id
 // ---------------------------------------------------------------------------
 
+// With Conductor Requests on (ADR 0240) a `work_return` that leaves another
+// held ask (`more == true`) still continues the expert instead of waiting.
 #[rstest::rstest]
+#[case::before_conductor_requests(false)]
+#[case::with_conductor_requests(true)]
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
+	#[case] conductor_requests: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1305,6 +1371,10 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	scenario
+		.runtime
+		.store
+		.set_conductor_requests(conductor_requests);
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {
@@ -1369,7 +1439,11 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 		.unwrap();
 	answer_human(&scenario, hold_id, "Done").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let p1_prompts = &guard.seen_prompts[&("reader".into(), Some("p1".into()))];
@@ -1558,7 +1632,11 @@ async fn current_auth_checks_gate_card_and_replay_after_revision(
 	}
 
 	let completed_a = scenario.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 }
 
 #[rstest::rstest]
@@ -1690,7 +1768,11 @@ async fn mid_item_revocation_prevents_review_and_delivery(
 		);
 	}
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1814,7 +1896,11 @@ async fn recoverable_run_retry_retains_reader_work_after_reviewer_503(
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let retry_ok_rec = item_record(&done, PAGES_QUEUE, "retry-ok");
 	assert_eq!(retry_ok_rec["attempts"], 1, "{retry_ok_rec}");
@@ -1910,7 +1996,11 @@ async fn participant_retry_retains_reader_work_after_reviewer_failure(
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let retry_part_rec = item_record(&done, PAGES_QUEUE, "retry-part");
 	assert_eq!(retry_part_rec["attempts"], 2, "{retry_part_rec}");
@@ -2047,7 +2137,11 @@ async fn repeated_participant_failures_stop_at_three_attempts_without_blocking_s
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -2164,7 +2258,11 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let collector_text = guard.seen_prompts[&("collector".into(), None)].join("\n");
@@ -2186,12 +2284,136 @@ async fn unrecoverable_participant_failure_isolates_item_cancels_siblings_inside
 // 7. Delayed reply, concurrency limit = 1, and single available Pod
 // ---------------------------------------------------------------------------
 
+async fn first_page_receipts(s: &Scenario) -> Vec<Uuid> {
+	let key = format!(
+		"{}queue:pages:c1:%",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX
+	);
+	let sql = Query::select()
+		.column(Alias::new("message_id"))
+		.from("run_inputs")
+		.and_where(Expr::col("idempotency_key").like(key))
+		.to_string(PostgresQueryBuilder);
+	query_scalar(&sql)
+		.scalar_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+}
+
+/// A real provider has already answered. Fail Apply first, then fail the
+/// following start at a different lock. Neither retry may re-infer c1.
+async fn recover_after_missed_wake(
+	s: &Scenario,
+	router: &SharedPlan,
+	locked: tokio::sync::oneshot::Receiver<aidash_server::database::native::Transaction>,
+) {
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	let worker = harness(s);
+	let card_lock = timeout(Duration::from_secs(30), async {
+		for _ in 0..200 {
+			if !Box::pin(worker.worker_once()).await.unwrap() {
+				Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+					.await
+					.unwrap();
+				tokio::time::sleep(Duration::from_millis(100)).await;
+			}
+			if router.lock().unwrap().item_judge_calls.contains_key("c1") {
+				return locked
+					.await
+					.expect("provider did not install the Card lock");
+			}
+		}
+		panic!("the first verdict never reached the provider");
+	})
+	.await
+	.expect("settlement waited on the Card");
+	drop(worker);
+	card_lock.rollback().await.unwrap();
+	let pending = s.card().await;
+	assert_eq!(
+		item_record(&pending, PAGES_QUEUE, "c1")["status"],
+		"running"
+	);
+	assert!(first_page_receipts(s).await.is_empty());
+
+	// Only admission requires the writable Subnode. NO KEY UPDATE permits
+	// concurrent FK checks by the committing completion transaction.
+	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from("subnodes")
+			.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
+			.and_where(Expr::col("state").eq("active"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(nodes.len(), 1);
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let error = timeout(
+		Duration::from_secs(10),
+		Box::pin(work_queue_settle_ready_items(
+			&s.runtime, &scope, s.thread, false,
+		)),
+	)
+	.await
+	.expect("next start waited on the Subnode")
+	.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let committed = s.card().await;
+	let first = item_record(&committed, PAGES_QUEUE, "c1");
+	assert_eq!(first["status"], "completed", "{first}");
+	assert_eq!(
+		first["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|entry| entry["operation"] == "deliver")
+			.count(),
+		1
+	);
+	let second = item_record(&committed, PAGES_QUEUE, "c2");
+	assert_eq!(second["status"], "pending", "{second}");
+	assert!(second["child_task_id"].is_null(), "{second}");
+	let delivered = first_page_receipts(s).await;
+	assert_eq!(delivered.len(), 1);
+	assert_eq!(router.lock().unwrap().item_judge_calls["c1"], 1);
+	holder.rollback().await.unwrap();
+
+	// Drop the activation completely. A new evaluator has only the
+	// database, no completion callback or remembered Card ID. Scan twice.
+	for _ in 0..2 {
+		Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+			.await
+			.unwrap();
+		let after = s.card().await;
+		assert_eq!(
+			item_record(&after, PAGES_QUEUE, "c2")["status"],
+			"running",
+			"{after}"
+		);
+		assert_eq!(first_page_receipts(s).await, delivered);
+		assert_eq!(router.lock().unwrap().item_judge_calls["c1"], 1);
+	}
+}
+
 #[rstest::rstest]
-#[case::normal(false)]
-#[case::read_revoked_during_first_judgment(true)]
+#[case::normal(false, false)]
+#[case::read_revoked_during_first_judgment(true, false)]
+#[case::busy_apply_and_missed_wake(false, true)]
 #[tokio::test]
 async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	#[case] revoke: bool,
+	#[case] interrupt: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -2274,13 +2496,38 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	install_router(&scenario_a, shared_a.clone());
 	let runtime = scenario_a.runtime.clone();
 	let mut revoke_once = revoke;
+	let card = scenario_a.thread;
+	let (lock_sender, locked) = tokio::sync::oneshot::channel();
+	let mut lock_once = interrupt.then_some(lock_sender);
 	scenario_a.before_reply(move |body| {
-		if !revoke_once || !tool_names(body).is_empty() {
+		if (!revoke_once && lock_once.is_none()) || !tool_names(body).is_empty() {
 			return None;
 		}
 		let (_, text) = extract_messages(body);
 		if judge_item_id(&text).as_deref() != Some("c1") {
 			return None;
+		}
+		if let Some(sender) = lock_once.take() {
+			let runtime = runtime.clone();
+			return Some(Box::pin(async move {
+				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+					&mut *holder,
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(card)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
+						.column(Alias::new("id"))
+						.from("threads")
+						.and_where(Expr::col("id").eq(Expr::value(card)))
+						.to_owned(),
+				)
+				.await
+				.unwrap();
+				assert_eq!(rows, [card]);
+				assert!(sender.send(holder).is_ok());
+			}));
 		}
 		revoke_once = false;
 		let request: Value = serde_json::from_str(&text).unwrap();
@@ -2350,6 +2597,9 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 		"pending"
 	);
 
+	if interrupt {
+		Box::pin(recover_after_missed_wake(&scenario_a, &shared_a, locked)).await;
+	}
 	if revoke {
 		let card = tick_until_card(
 			&scenario_a,
@@ -2404,6 +2654,39 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	if !revoke {
+		// Observe the immutable Journal rows flushed by the transaction
+		// owner. Two correctly ordered events alone could share a commit.
+		let task = |item| {
+			serde_json::from_value::<Uuid>(
+				item_record(&done_a, PAGES_QUEUE, item)["child_task_id"].clone(),
+			)
+			.unwrap()
+		};
+		let mut writers = Vec::new();
+		for key in [
+			format!("settled:{}", task("c1")),
+			format!("dispatch:pages:c2:{}:%", task("c2")),
+		] {
+			let sql = Query::select()
+				.expr(Expr::col("xmin").cast_as(Alias::new("text")))
+				.from("subnode_journal_events")
+				.and_where(Expr::col("card").eq(Expr::value(scenario_a.thread)))
+				.and_where(Expr::col("dedup_key").like(key))
+				.to_string(PostgresQueryBuilder);
+			let ids: Vec<String> = query_scalar(&sql)
+				.scalar_all(scenario_a.runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+			assert_eq!(ids.len(), 1, "each transition must commit exactly once");
+			writers.push(ids);
+		}
+		assert_ne!(
+			writers[0], writers[1],
+			"the next dispatch shared the settlement transaction"
+		);
+	}
+
 	if revoke {
 		let guard = shared_a.lock().unwrap();
 		assert_eq!(guard.item_judge_calls["c1"], 2);
@@ -2438,7 +2721,11 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	.await;
 	wait_and_answer_human(&scenario_a, "Keep the Card open for c2.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		if revoke {
@@ -2731,7 +3018,11 @@ async fn delayed_reply_with_single_pod_allows_unaffected_progress(
 		.unwrap();
 	answer_human(&scenario_b, c_req, "Finish").await;
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -2956,7 +3247,11 @@ async fn cancelling_item_or_participant_cancels_item_discards_late_reply_and_pre
 	.await;
 	assert_eq!(queue_summary(&settled, PAGES_QUEUE)["total"], 2);
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	let expert_prompts = &guard.seen_prompts[&("expert".into(), None)];
@@ -3092,7 +3387,11 @@ async fn same_name_waves_keep_distinct_wave_ids(
 	.await;
 	wait_and_answer_human(&scenario_a, "Wait for wave 2 before closing.", "Finish").await;
 	let completed_a = scenario_a.until(RunPhase::Completed).await;
-	assert!(completed_a.error.is_none(), "{:?}", completed_a.error);
+	assert!(
+		completed_a.causes.current_wait.is_none(),
+		"{:?}",
+		completed_a.causes
+	);
 	{
 		let guard_a = shared_a.lock().unwrap();
 		let feeder_text = guard_a.seen_prompts[&("feeder".into(), None)].join("\n");
@@ -3178,7 +3477,11 @@ async fn direct_upstream_pass_enters_queue_and_reaches_collector(
 	);
 	assert_eq!(pass_item["attempts"], 1, "{pass_item}");
 	let completed_b = scenario_b.until(RunPhase::Completed).await;
-	assert!(completed_b.error.is_none(), "{:?}", completed_b.error);
+	assert!(
+		completed_b.causes.current_wait.is_none(),
+		"{:?}",
+		completed_b.causes
+	);
 	let guard_b = shared_b.lock().unwrap();
 	assert!(
 		guard_b
@@ -3281,7 +3584,11 @@ async fn host_return_resumes_a_saved_ask_once_after_worker_replacement(
 	}
 	wait_and_answer_human(&scenario, "Wait for the reviewed transcription.", "Finish").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -3483,7 +3790,11 @@ async fn queue_file_evidence_survives_item_prose_override_and_fails_without_mode
 	)
 	.await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let guard = shared.lock().unwrap();
 	assert_eq!(
@@ -3681,7 +3992,11 @@ async fn handoff_evidence_requirements_succeed_on_reverse_return_and_reach_judge
 			.expect("Conductor hold request");
 	answer_human(&scenario, hold_id, "Both handoff items are ready.").await;
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let final_card = scenario.card().await;
 	for id in ["handoff-1", "handoff-2"] {
@@ -3919,14 +4234,37 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		.await
 		.unwrap();
 
-	let err = Box::pin(work_queue_settle_ready_items(
+	Box::pin(work_queue_settle_ready_items(
 		&scenario.runtime,
 		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 		scenario.thread,
 		false,
 	))
 	.await
-	.expect_err("Goal judge failure must surface");
+	.expect("Goal judge error must be recorded per item without failing the pass");
+
+	let events_sql = Query::select()
+		.expr(Expr::col("event").cast_as(Alias::new("text")))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("card").eq(Expr::value(scenario.thread)))
+		.order_by(Alias::new("sequence"), Order::Desc)
+		.to_string(PostgresQueryBuilder);
+	let raw_events: Vec<String> = query_scalar(&events_sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let judge_error = raw_events
+		.iter()
+		.filter_map(|raw| serde_json::from_str::<aidash_domain::topology::journal::Event>(raw).ok())
+		.find_map(|event| match event.change {
+			aidash_domain::topology::journal::Change::JudgeFailed { item, error, .. }
+				if item == "judge-err-1" =>
+			{
+				Some(error)
+			}
+			_ => None,
+		})
+		.expect("JudgeFailed event must record the provider/parse error");
 
 	let calls_sql = Query::select()
 		.column(Alias::new("id"))
@@ -3976,8 +4314,8 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 	match case {
 		JudgeOutcomeCase::ProviderThrottle => {
 			assert!(
-				matches!(err, aidash_server::Error::ProviderThrottle(_)),
-				"expected ProviderThrottle, got {err:?}"
+				judge_error.starts_with("Provider throttled the request (HTTP 429):"),
+				"expected ProviderThrottle in JudgeFailed error, got {judge_error}"
 			);
 			assert_eq!(
 				provider_calls, 1,
@@ -3991,11 +4329,8 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 		}
 		JudgeOutcomeCase::ProviderRejected503 => {
 			assert!(
-				matches!(
-					err,
-					aidash_server::Error::ProviderRejected { status: 503, .. }
-				),
-				"expected ProviderRejected(503), got {err:?}"
+				judge_error.starts_with("OpenRouter returned 503:"),
+				"expected ProviderRejected(503) in JudgeFailed error, got {judge_error}"
 			);
 			assert_eq!(provider_calls, 1, "must not run index=1 retry on 503");
 			assert_eq!(
@@ -4005,13 +4340,9 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 		JudgeOutcomeCase::InvalidJsonTwice => {
-			assert!(
-				matches!(
-					err,
-					aidash_server::Error::Invalid(ref msg)
-						if msg == "The Goal judge returned invalid JSON after retry."
-				),
-				"expected invalid JSON after retry, got {err:?}"
+			assert_eq!(
+				judge_error, "The Goal judge returned invalid JSON after retry.",
+				"expected invalid JSON after retry in JudgeFailed error"
 			);
 			assert_eq!(provider_calls, 2, "must retry invalid JSON once");
 			assert_eq!(

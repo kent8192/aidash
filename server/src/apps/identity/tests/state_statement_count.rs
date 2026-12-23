@@ -6,11 +6,13 @@ mod common;
 #[path = "../../execution/tests/support/statements.rs"]
 mod statements;
 
+// The SQL recorder follows the request future. Dispatch through the
+// production router directly so its queries run under that subscriber.
 #[rstest::rstest]
 #[tokio::test]
 async fn state_statement_count_does_not_grow_with_runs(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -56,7 +58,10 @@ async fn state_statement_count_does_not_grow_with_runs(
 			))
 			.await;
 			assert_eq!(status, 200, "{body}");
-			assert!(!statements.is_empty());
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
+			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			assert_eq!(body["runs"].as_array().unwrap().len(), index + 1);
 			println!(
@@ -65,8 +70,26 @@ async fn state_statement_count_does_not_grow_with_runs(
 				statements.len()
 			);
 			if index == 2 {
+				assert!(body["next_cursors"]["events"].is_null());
 				few = statements.len();
 			} else {
+				// The extra row used for lookahead must stay on the next page.
+				let events = body["events"].as_array().unwrap();
+				assert_eq!(
+					events.len(),
+					aidash_application::authorization::projection::EVENT_PROJECTION_PAGE
+				);
+				let cursor = body["next_cursors"]["events"].as_str().unwrap();
+				assert_eq!(cursor, events[0]["sequence"].to_string());
+				let (status, older) =
+					common::get(&app, &token, &format!("/api/state?events_before={cursor}")).await;
+				assert_eq!(status, 200, "{older}");
+				let previous = older["events"].as_array().unwrap().last().unwrap();
+				assert!(
+					previous["sequence"].as_i64().unwrap()
+						< events[0]["sequence"].as_i64().unwrap()
+				);
+				assert!(older["next_cursors"]["events"].is_null());
 				assert_eq!(
 					few,
 					statements.len(),
@@ -83,7 +106,7 @@ async fn state_statement_count_does_not_grow_with_runs(
 #[tokio::test]
 async fn state_statement_count_is_bounded_with_denied_provenance_and_human_request(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -157,6 +180,10 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 		}
 		sqlx::query("INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'message', $3)")
 			.bind(run).bind(thread).bind(messages[usize::from(is_hidden)]).execute(db).await.unwrap();
+		// A Run reads only what reached it (ADR 0221). The hidden Runs received
+		// the policy-denied message, so policy alone hides them.
+		sqlx::query("INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) VALUES ($1, 'acme', $2, 'message', $3, 'producer', now())")
+			.bind(run).bind(thread).bind(messages[usize::from(is_hidden)]).execute(db).await.unwrap();
 		if index == 0 {
 			let request = Uuid::new_v4();
 			sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Still waiting?', 'measure-mixed', now())")
@@ -168,12 +195,31 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 					resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 				}));
 			let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-			sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1 WHERE id = $2")
-				.bind(pending)
-				.bind(run)
-				.execute(db)
+			let mut tx = f
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
 				.await
 				.unwrap();
+			{
+				use reinhardt::query::{Alias, Expr, ExprTrait as _};
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value(Alias::new("phase"), "WAITING")
+							.value(Alias::new("pending"), pending)
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+					},
+				)
+				.await
+				.unwrap();
+			}
+			tx.commit().await.unwrap();
 		}
 		if index == 2 || index == 29 {
 			let (status, body) =
@@ -211,6 +257,10 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 					println!("MIXED_SQL {statement}");
 				}
 			}
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
+			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			println!(
 				"MIXED_STATE_STATEMENTS runs={} count={}",
@@ -229,6 +279,44 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 			}
 		}
 	}
+
+	// Two readers of each source share a page. Only one received the notice,
+	// and only one actually wrote the policy-denied message (ADR 0221).
+	// `publish` writes an output only for the recorded producer, and CI's
+	// `run-input-writes` check rejects any other write to the output table, so
+	// an output row without its publication cannot occur and is not set up.
+	let undelivered = "DELETE FROM authorization_run_inputs WHERE run_id = $1 AND resource_id = $2";
+	sqlx::query(undelivered)
+		.bind(visible[1])
+		.bind(messages[0])
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_publications (resource_kind, resource_id, tenant, thread_id, producer_run_id, audience_scope, audience_id, subnode_handoff, created_at) VALUES ('message', $1, 'acme', $2, $3, 'thread', $2, false, now())")
+		.bind(messages[1])
+		.bind(thread)
+		.bind(hidden[0])
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'message', $3)")
+		.bind(hidden[0])
+		.bind(thread)
+		.bind(messages[1])
+		.execute(db)
+		.await
+		.unwrap();
+	let (status, body) = common::get(&app, &token, "/api/state").await;
+	assert_eq!(status, 200, "{body}");
+	let shown = body["runs"].as_array().unwrap();
+	let contains = |id: Uuid| shown.iter().any(|row| row["id"] == id.to_string());
+	assert!(contains(visible[0]), "the recipient can read its notice");
+	assert!(!contains(visible[1]), "the other Run had no Run Input");
+	assert!(contains(hidden[0]), "the writer skips its own output");
+	assert!(
+		!contains(hidden[1]),
+		"another reader of the denied message stays hidden"
+	);
 	common::cleanup(f, &url, &schema).await;
 }
 
@@ -236,7 +324,7 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 #[tokio::test]
 async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -293,12 +381,31 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 			}));
 		let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-		sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1 WHERE id = $2")
-			.bind(pending)
-			.bind(run)
-			.execute(db)
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		{
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("phase"), "WAITING")
+						.value(Alias::new("pending"), pending)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+				},
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
 		if index == 2 || index == 29 {
 			let (status, body) =
 				common::request(&app, &token, "GET", "/api/state", Value::Null).await;
@@ -316,6 +423,10 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				body["human_requests"].as_array().unwrap().len(),
 				index + 1,
 				"{body}"
+			);
+			assert!(
+				!statements.is_empty(),
+				"the recorder must observe the state read"
 			);
 			assert!(statements.len() <= 100, "{} statements", statements.len());
 			println!(

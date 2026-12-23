@@ -65,13 +65,19 @@ pub(crate) async fn claim_one(
 	tx: &mut dyn TransactionExecutor,
 	candidate: &NodeDeletion,
 ) -> Result<Option<NodeDeletion>> {
-	let Some(mut row) = NodeDeletion::objects()
-		.filter(NodeDeletion::field_id().eq(candidate.id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
+	let Some(mut row) = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
+		tx,
+		crate::database::lock_order::LockResource::NodeDeletions,
+		vec![crate::database::lock_order::LockKey::Uuid(candidate.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(NodeDeletion::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(candidate.id)))
+			.to_owned(),
+	)
+	.await?
 	else {
 		return Ok(None);
 	};
@@ -124,13 +130,19 @@ pub(crate) async fn hold(
 	tx: &mut dyn TransactionExecutor,
 	deletion: &NodeDeletion,
 ) -> Result<Option<String>> {
-	let row = NodeDeletion::objects()
-		.filter(NodeDeletion::field_id().eq(deletion.id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
+	let row = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
+		tx,
+		crate::database::lock_order::LockResource::NodeDeletions,
+		vec![crate::database::lock_order::LockKey::Uuid(deletion.id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new(NodeDeletion::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(deletion.id)))
+			.to_owned(),
+	)
+	.await?;
 	let now = database_time(tx).await?;
 	if row.as_ref().is_none_or(|row| {
 		row.tenant != deletion.tenant

@@ -324,6 +324,10 @@ async fn an_edit_by_someone_other_than_the_requester_is_not_a_confirmation(
 	.await;
 	assert_eq!(status, 200, "a reader may propose an edit: {posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -387,19 +391,28 @@ async fn a_person_who_lost_read_access_is_not_asked(
 		.runtime
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET node_readable = false WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("node_readable"), false)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	scenario.responses.lock().unwrap().extend([
 		call(
@@ -592,7 +605,7 @@ async fn an_event_a_team_member_booked_wakes_the_conductor(
 	assert_ne!(member.id, conductor.id);
 
 	// A member books the next event, then the event arrives.
-	aidash_server::apps::workspaces::services::duty_events::book(
+	common::duty_tools::book(
 		&team.runtime.store,
 		&member,
 		serde_json::from_value(trigger["id"].clone()).unwrap(),

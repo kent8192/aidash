@@ -1,0 +1,102 @@
+[
+  {
+    "scenario": "document_job_unknown",
+    "method": "GET",
+    "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0",
+    "status": 404,
+    "body": {
+      "code": "operation_not_found",
+      "message": "unknown Document job"
+    }
+  },
+  {
+    "scenario": "document_job_cancel_unknown",
+    "method": "POST",
+    "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0/cancel",
+    "status": 404,
+    "body": {
+      "code": "operation_not_found",
+      "message": "unknown Document job"
+    }
+  },
+  {
+    "scenario": "document_job_ack_unknown",
+    "method": "POST",
+    "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0/ack",
+    "status": 404,
+    "body": {
+      "code": "operation_not_found",
+      "message": "unknown Document job"
+    }
+  },
+  {
+    "scenario": "document_disk_full",
+    "method": "POST",
+    "path": "/v2/document-jobs",
+    "status": 507,
+    "body": {
+      "code": "runner_disk_full",
+      "message": "the Runner state volume /state would hold 10500 staged bytes (limit 10000)"
+    }
+  },
+  {
+    "scenario": "journal_session_unknown",
+    "method": "POST",
+    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-0000000000e0/stop",
+    "status": 404,
+    "body": {
+      "code": "operation_not_found",
+      "message": "unknown Journal session"
+    }
+  },
+  {
+    "scenario": "external_agent_job_unknown",
+    "method": "GET",
+    "path": "/v3/external-agent-jobs/00000000-0000-0000-0000-0000000000a0",
+    "status": 404,
+    "body": {
+      "code": "operation_not_found",
+      "message": "unknown External Agent job"
+    }
+  },
+  {
+    "scenario": "external_agent_input_changed",
+    "method": "POST",
+    "path": "/v3/external-agent-jobs/00000000-0000-0000-0000-0000000000a0/inputs/00000000-0000-0000-0000-0000000000f0",
+    "status": 409,
+    "body": {
+      "code": "input_changed",
+      "message": "The input differs from the bytes already stored"
+    }
+  },
+  {
+    "scenario": "external_agent_input_gap",
+    "method": "POST",
+    "path": "/v3/external-agent-jobs/00000000-0000-0000-0000-0000000000a0/inputs/00000000-0000-0000-0000-0000000000f0",
+    "status": 409,
+    "body": {
+      "code": "operation_conflict",
+      "message": "missing preceding External Agent chunk"
+    }
+  },
+  {
+    "scenario": "external_agent_job_too_large",
+    "method": "POST",
+    "path": "/v3/external-agent-jobs",
+    "status": 413,
+    "body": {
+      "code": "request_too_large",
+      "message": "The External Agent job exceeds 1 MiB"
+    }
+  },
+  {
+    "scenario": "route_unknown",
+    "method": "GET",
+    "path": "/v2/document-jobs/00000000-0000-0000-0000-0000000000d0/no-such-route",
+    "status": 404,
+    "body": {
+      "code": "route_not_found",
+      "message": "The Runner does not serve this route"
+    }
+  }
+]

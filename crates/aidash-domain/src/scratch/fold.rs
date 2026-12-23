@@ -6,6 +6,45 @@ use crate::agent_plugin::{PluginName, stdio_session::saved_data_directory};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// What became of the files a completed Task left to its Fold: the current
+/// Space Base for a root Task, its parent for a child. A Work Queue releases
+/// an item from this and never from the words of the Completion Message.
+#[derive(
+	Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(tag = "result", content = "detail", rename_all = "snake_case")]
+pub enum FoldResult {
+	/// Every change in the Fold Scope was taken.
+	Published,
+	/// The named paths were left out; the others were taken.
+	Conflict(String),
+	/// None of the Task's own changes were taken.
+	Refused(String),
+	/// The Task's own changes were taken, but not all those of its children.
+	ParticipantFailed(String),
+}
+
+impl FoldResult {
+	/// Why some of the work did not arrive; `None` when all of it did.
+	pub fn withheld(&self) -> Option<&str> {
+		match self {
+			Self::Published => None,
+			Self::Conflict(detail) | Self::Refused(detail) | Self::ParticipantFailed(detail) => {
+				Some(detail)
+			}
+		}
+	}
+
+	/// This result once the children in `failed` are counted, each named with
+	/// its reason.
+	pub fn with_children(self, failed: &[String]) -> Self {
+		match self {
+			Self::Published if !failed.is_empty() => Self::ParticipantFailed(failed.join("; ")),
+			own => own,
+		}
+	}
+}
+
 pub const MAX_BYTES: u64 = 2 << 30;
 pub const MAX_FILES: usize = 50_000;
 
@@ -34,7 +73,29 @@ impl FoldScope {
 		})
 	}
 
+	/// Where a Work Queue item's results go: `queues/<queue>/<item>/` in the
+	/// Thread folder of the item's Task, so they Fold with that Task (#1846).
+	pub fn item_output_folder(thread: Uuid, queue: &str, item: &str) -> String {
+		format!("/work/threads/{thread}/queues/{queue}/{item}/")
+	}
+
+	/// A file in one of this Thread's Item Output Folders. Such a folder
+	/// Folds whole: regenerable-tree and `.gitignore` rules do not apply.
+	pub fn item_output(&self, path: &str) -> bool {
+		path.strip_prefix(&self.thread_directory)
+			.and_then(|rest| rest.strip_prefix("queues/"))
+			.is_some_and(|rest| {
+				let mut parts = rest.splitn(3, '/');
+				parts.next().is_some_and(|queue| !queue.is_empty())
+					&& parts.next().is_some_and(|item| !item.is_empty())
+					&& parts.next().is_some_and(|file| !file.is_empty())
+			})
+	}
+
 	pub fn includes(&self, path: &str) -> bool {
+		if self.item_output(path) {
+			return true;
+		}
 		!regenerable(path)
 			&& (path.starts_with(&self.thread_directory)
 				|| self
@@ -245,6 +306,33 @@ mod tests {
 		assert!(!exceeds_limit(MAX_BYTES, MAX_FILES));
 		assert!(exceeds_limit(MAX_BYTES + 1, 0));
 		assert!(exceeds_limit(0, MAX_FILES + 1));
+	}
+
+	#[test]
+	fn an_item_output_folder_folds_whole_inside_its_own_thread_only() {
+		let thread = Uuid::new_v4();
+		let other = Uuid::new_v4();
+		let scope = FoldScope::new(thread, None, std::iter::empty());
+		let folder = FoldScope::item_output_folder(thread, "ocr", "book-1");
+		assert_eq!(folder, format!("/work/threads/{thread}/queues/ocr/book-1/"));
+		let inside = folder.trim_start_matches("/work/");
+		let mut rules = FoldIgnores::default();
+		rules.add(&format!("threads/{thread}"), b"*.md\n").unwrap();
+		for file in ["ocr.md", "build/page-1.txt", "node_modules/x/y.json"] {
+			let path = format!("{inside}{file}");
+			assert!(scope.includes(&path), "{path}");
+			assert!(scope.item_output(&path), "{path}");
+		}
+		assert!(rules.ignored(&format!("{inside}ocr.md")));
+		for path in [
+			format!("threads/{other}/queues/ocr/book-1/ocr.md"),
+			format!("threads/{thread}/queues/ocr/book-1"),
+			format!("threads/{thread}/queues/ocr/"),
+			"queues/ocr/book-1/ocr.md".into(),
+		] {
+			assert!(!scope.item_output(&path), "{path}");
+		}
+		assert!(!scope.includes(&format!("threads/{thread}/build/out.txt")));
 	}
 
 	#[test]

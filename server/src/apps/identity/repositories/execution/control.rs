@@ -8,7 +8,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::authorization::runs::{RunControlRepository, RunControlScope},
 };
 use aidash_domain::{
@@ -18,11 +19,13 @@ use aidash_domain::{
 	run_state::RunReadsBlock,
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Controls<'a> {
 	pub(crate) federation: &'a Federation,
@@ -30,30 +33,51 @@ pub(crate) struct Controls<'a> {
 }
 struct Scope<'a> {
 	federation: &'a Federation,
-	access: Access,
+	access: &'a mut Access,
 }
 /// The local permissions a manual resume checks, under `access`, for the automatic resume that
-/// an Authentication Administrator's choice stands in for (#876 decision 16). The access comes
-/// back for the resume itself.
+/// an Authentication Administrator's choice stands in for (#876 decision 16).
 pub(crate) async fn recheck_resume(
 	federation: &Federation,
-	access: Access,
+	access: &mut Access,
 	id: Uuid,
-) -> (Access, Result<()>) {
+) -> Result<()> {
 	let mut scope = Scope { federation, access };
-	let result = aidash_application::authorization::runs::authorize_resume(&mut scope, id)
+	aidash_application::authorization::runs::authorize_resume(&mut scope, id)
 		.await
-		.map(|_| ());
-	(scope.access, result)
+		.map(|_| ())
 }
-#[async_trait]
 impl RunControlRepository for Controls<'_> {
-	async fn begin(&self) -> Result<Box<dyn RunControlScope + '_>> {
-		let access = Access::begin(&self.federation.store, self.identity).await?;
-		Ok(Box::new(Scope {
-			federation: self.federation,
-			access,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RunControlScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let federation = self.federation;
+		let store = &federation.store;
+		let identity = self.identity;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, identity, false, move |access, _within| {
+				Box::pin(async move {
+					let mut scope = Scope { federation, access };
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			});
+		Box::pin(async move { fut.await.map_err(Into::into) })
+	}
+	fn committed(&self, run: &RunInspection) {
+		self.federation
+			.store
+			.run_control_committed(run.id, run.control);
 	}
 	fn notify(&self) {
 		self.federation.notify.notify_waiters();
@@ -70,6 +94,16 @@ impl RunControlScope for Scope<'_> {
 			subject: self.access.identity.subject.clone(),
 			credential_id: self.access.identity.credential_id,
 		}
+	}
+	fn is_human(&self) -> bool {
+		self.access.subjects.as_slice() == [self.access.identity.subject.as_str()]
+			&& self
+				.access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&self.access.identity.subject)
+				.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
 	}
 	fn set_context(&mut self, context: Value) {
 		self.access.context = context;
@@ -131,7 +165,7 @@ impl RunControlScope for Scope<'_> {
 			.await?
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let person = std::mem::replace(&mut self.access.subjects, grant.subject_chain);
-		let blocked = super::guard::use_block(&mut self.access, &metadata, true).await;
+		let blocked = super::guard::use_block(self.access, &metadata, true).await;
 		// Who may be told its name is decided as the person, so restore their subjects first.
 		self.access.subjects = person;
 		let Some(reference) = blocked? else {
@@ -149,7 +183,7 @@ impl RunControlScope for Scope<'_> {
 			Err(error) => return Err(error.into()),
 		};
 		aidash_application::authorization::catalog::use_block(
-			&mut crate::bootstrap::catalog_scope(&mut self.access),
+			&mut crate::bootstrap::catalog_scope(self.access),
 			&reference,
 			entry.as_ref(),
 		)
@@ -157,32 +191,22 @@ impl RunControlScope for Scope<'_> {
 		.map(Some)
 	}
 	async fn lock_execution_grant(&mut self, id: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			Ok({
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			})
-		}
-		.await;
-		result
-			.map(|grant| grant.map(Into::into))
-			.map_err(Into::into)
+		let query = Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
+			.to_owned();
+		crate::database::lock_order::queries::query_optional_as::<Grant>(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
 	}
 	async fn update_credential(&mut self, id: Uuid, credential: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
@@ -230,6 +254,13 @@ impl RunControlScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn recompact_run(&mut self, id: Uuid, pause_id: Uuid) -> Result<RunInspection> {
+		self.federation
+			.store
+			.recompact_in(&mut self.access.tx, id, pause_id)
+			.await
+			.map_err(Into::into)
+	}
 	async fn decline_call(
 		&mut self,
 		id: Uuid,
@@ -243,12 +274,5 @@ impl RunControlScope for Scope<'_> {
 			.await
 			.map(|declined| declined.run)
 			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection> {
-		let run = self.access.finish(result.map_err(Into::into)).await?;
-		self.federation
-			.store
-			.run_control_committed(run.id, run.control);
-		Ok(run)
 	}
 }

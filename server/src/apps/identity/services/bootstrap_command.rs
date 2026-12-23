@@ -11,12 +11,8 @@ use crate::{Error, Result};
 use aidash_application::ports::authorization::dashboard::AccountPolicy;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::identity::tenancy;
-use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, query::FieldAssignment};
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::Expr;
 use uuid::Uuid;
 
 /// The issuer, source and actor name of everything Host Access does here.
@@ -119,13 +115,13 @@ async fn recover_tenant(
 	let (tenant, created) = pool
 		.atomic(&scope, async |tx| {
 			// Serialize all bootstrap selectors, including a name and its label.
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_advisory_xact_lock".into_iden(),
-					vec![Expr::value(892_895_i64).into()],
-				))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			crate::database::lock_order::advisory_xact(
+				tx,
+				crate::database::lock_order::LockResource::AdvisoryBootstrap,
+				crate::database::lock_order::LockKey::Int(892_895),
+				vec![Expr::value(892_895_i64).into()],
+			)
+			.await?;
 			let named = Tenant::objects()
 				.filter(Tenant::field_name().eq(selector.to_owned()))
 				.all_with_db(tx)
@@ -206,7 +202,7 @@ async fn recover_tenant(
 						None::<chrono::DateTime<chrono::Utc>>,
 					)
 						.into(),
-					(DemoReservation::field_spent_by(), None::<uuid::Uuid>).into(),
+					(DemoReservation::field_spent_by_id(), None::<uuid::Uuid>).into(),
 				];
 				DemoReservation::objects()
 					.filter(DemoReservation::field_id().eq(earlier.id))
@@ -221,9 +217,9 @@ async fn recover_tenant(
 			// for the first eligible identity to sign in again.
 			let id = match &holders[..] {
 				[(id, true)] => Some(*id),
-				_ => reservation.spent_by.filter(|id| holders.contains(&(*id, true))),
+				_ => reservation.spent_by_id.filter(|id| holders.contains(&(*id, true))),
 			};
-			if id.is_none() && reservation.spent_by.is_some() {
+			if id.is_none() && reservation.spent_by_id.is_some() {
 				return Err(Error::Conflict("the reservation was already spent and its identity cannot be identified uniquely by email".into()));
 			}
 			if id.is_some() && policy.is_none() {
@@ -242,7 +238,7 @@ async fn recover_tenant(
 			} else {
 				false
 			};
-			let already_mapped = id.is_some() && reservation.spent_by == id && has_mapping;
+			let already_mapped = id.is_some() && reservation.spent_by_id == id && has_mapping;
 			if reservation.spent_at.is_some() && !already_mapped {
 				let fields: Vec<FieldAssignment> = vec![
 					(
@@ -250,7 +246,7 @@ async fn recover_tenant(
 						None::<chrono::DateTime<chrono::Utc>>,
 					)
 						.into(),
-					(DemoReservation::field_spent_by(), None::<uuid::Uuid>).into(),
+					(DemoReservation::field_spent_by_id(), None::<uuid::Uuid>).into(),
 				];
 				DemoReservation::objects()
 					.filter(DemoReservation::field_id().eq(reservation.id))

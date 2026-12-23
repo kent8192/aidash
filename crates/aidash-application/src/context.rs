@@ -35,9 +35,7 @@ pub struct Fitting<'a> {
 
 impl Fitting<'_> {
 	pub fn size(&self, context: &Context) -> usize {
-		self.budget
-			.request(context, self.pinned)
-			.estimated_total_tokens()
+		self.budget.request(context, self.pinned).projection_bytes()
 	}
 	pub fn fits(&self, context: &Context) -> bool {
 		self.size(context) <= self.budget.window
@@ -54,7 +52,7 @@ pub struct SummaryPlan {
 	/// People's words copied from the Journal while their original events stay
 	/// in the projection for authority and replay.
 	pub people: Vec<HistoryEntry>,
-	pub before_tokens: usize,
+	pub before_bytes: usize,
 }
 
 pub enum Compaction {
@@ -84,7 +82,7 @@ pub fn compact(
 	let mut batch = offload::intake(&mut candidate, intake_window, 1, step);
 	if fitting.fits(&candidate) {
 		if !batch.ranges.is_empty() {
-			candidate.compactions = candidate.compactions.saturating_add(1);
+			batch.record_compaction(&mut candidate, false);
 		}
 		if candidate.offload_reads.summary_pending {
 			// Repeated retrieval asks to summarize older material even when the
@@ -115,7 +113,19 @@ pub fn compact(
 	// Compaction rewrites history the provider already cached, so this is the
 	// one step that also drops the reasoning of older Model Turns (#942).
 	let reasoning_dropped = drop_old_reasoning(&mut candidate, fitting);
-	let older = offload::batch(
+	// Pinned Runs append model observations without evicting old ones, so this
+	// step bounds them. The Context Journal keeps the originals.
+	let observed_through = candidate.journal.inferred_through;
+	let observations_trimmed = candidate.cache_features().rendering
+		&& crate::execution::trim_media_observations(
+			&mut candidate,
+			crate::execution::observation_budget(intake_window),
+			observed_through,
+		);
+	if observations_trimmed {
+		candidate.offloaded.get_or_insert_default();
+	}
+	let (older, older_changed) = offload::batch_with_changes(
 		&mut candidate,
 		fitting.budget.window,
 		fitting.policy.offload_target_permille,
@@ -124,15 +134,20 @@ pub fn compact(
 		step,
 		|value| fitting.size(value),
 	);
+	let older_changed = older_changed || observations_trimmed;
 	batch.ranges.extend(older.ranges);
-	// Keeping a larger arrival window can leave the newest turn too large
-	// even after older results have been offloaded.
-	if intake_window > fitting.budget.window && !fitting.fits(&candidate) {
+	// Offloading older material can still leave the newest turn's results
+	// over the fitting window even when intake and fitting windows are equal (#1661).
+	if !context.recovery.is_initial() && !fitting.fits(&candidate) {
 		let newest = offload::newest_results(&mut candidate, step, |value| fitting.fits(value));
 		batch.ranges.extend(newest.ranges);
 	}
-	if !batch.ranges.is_empty() || reasoning_dropped {
-		candidate.compactions = candidate.compactions.saturating_add(1);
+	batch
+		.ranges
+		.sort_by_key(|range| (range.from_seq, range.through_seq));
+	batch.ranges.dedup();
+	if !batch.ranges.is_empty() || reasoning_dropped || older_changed {
+		batch.record_compaction(&mut candidate, reasoning_dropped || older_changed);
 	}
 	if fitting.fits(&candidate) {
 		return Ok(Compaction::Offloaded {
@@ -142,6 +157,16 @@ pub fn compact(
 	}
 	match summary_plan(candidate.clone(), fitting) {
 		Ok(plan) => Ok(Compaction::NeedsSummary(plan, batch)),
+		Err(Error::Context(Failure::ContextUnreducible)) if context.recovery.is_initial() => {
+			if !batch.ranges.is_empty() || older_changed || reasoning_dropped {
+				Ok(Compaction::Offloaded {
+					context: Box::new(candidate),
+					batch,
+				})
+			} else {
+				Ok(Compaction::Fits)
+			}
+		}
 		Err(Error::Context(Failure::ContextUnreducible)) => {
 			// If the ordinary tail leaves no eligible history, keep only the
 			// newest turn before declaring the context unreducible.
@@ -153,7 +178,19 @@ pub fn compact(
 				policy: &policy,
 			};
 			drop_old_reasoning(&mut candidate, &fallback);
-			summary_plan(candidate, &fallback).map(|plan| Compaction::NeedsSummary(plan, batch))
+			match summary_plan(candidate.clone(), &fallback) {
+				Ok(plan) => Ok(Compaction::NeedsSummary(plan, batch)),
+				Err(Error::Context(Failure::ContextUnreducible))
+					if !batch.ranges.is_empty() || older_changed || reasoning_dropped =>
+				{
+					Ok(Compaction::Offloaded {
+						context: Box::new(candidate),
+						batch,
+					})
+				}
+				Err(Error::Context(Failure::ContextUnreducible)) => Ok(Compaction::Fits),
+				Err(error) => Err(error),
+			}
 		}
 		Err(error) => Err(error),
 	}
@@ -190,12 +227,12 @@ fn summary_plan(candidate: Context, fitting: &Fitting<'_>) -> Result<Box<Summary
 		})
 		.cloned()
 		.collect();
-	let before_tokens = fitting.size(&candidate);
+	let before_bytes = fitting.size(&candidate);
 	Ok(Box::new(SummaryPlan {
 		pruned: candidate,
 		absorbed,
 		people,
-		before_tokens,
+		before_bytes,
 	}))
 }
 
@@ -239,7 +276,7 @@ fn bounded_native_tail(context: &Context, requested: usize, limit: usize) -> usi
 	for (entry, turn) in context.history.iter().zip(turns) {
 		if let Some(turn) = turn {
 			let bytes = serde_json::to_string(&entry.event).expect("history is JSON");
-			let size = context.estimate.current().tokens_for_bytes(bytes.len());
+			let size = bytes.len();
 			let current = sizes.entry(turn).or_default();
 			*current = current.saturating_add(size);
 		}
@@ -349,7 +386,7 @@ pub fn offload_largest_absorbed(absorbed: &mut [HistoryEntry], min_bytes: usize)
 
 /// Bounded structured-output request for one merge. Only the task, the
 /// previous summary and the absorbed events are disclosed to the summarizer.
-pub fn summary_request(plan: &SummaryPlan, pinned: &Value, max_tokens: u32) -> ModelRequest {
+pub fn summary_request(plan: &SummaryPlan, pinned: &Value) -> ModelRequest {
 	let previous = plan
 		.pruned
 		.execution_summary
@@ -375,17 +412,16 @@ pub fn summary_request(plan: &SummaryPlan, pinned: &Value, max_tokens: u32) -> M
 			"people": plan.people.iter().map(|entry| &entry.event).collect::<Vec<_>>(),
 		})),
 		tools: vec![],
-		max_output_tokens: max_tokens,
+		max_output_tokens: None,
 		response_format: Some(SummaryContent::response_format()),
 		media_anchors: Default::default(),
 		content_parts: vec![],
 		cache_scope: None,
 		cache_breakpoints: false,
+		tool_choice_none: false,
+		in_history_exposure: false,
 		routing_run: None,
-		// Recovery owns context reduction for every projection.
-		disable_provider_transforms: true,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	}
 }
 
@@ -397,16 +433,11 @@ const CONTINUATION_INSTRUCTIONS: &str = "Stop working on the task for this reque
 /// the provider reads the shared prefix from its cache. The summarizer is
 /// the Agent's own model. If the main request offers provider tools, the
 /// summary uses [`summary_request`] instead.
-pub fn summary_continuation(
-	plan: &SummaryPlan,
-	fitting: &Fitting<'_>,
-	max_output_tokens: u32,
-) -> Option<ModelRequest> {
+pub fn summary_continuation(plan: &SummaryPlan, fitting: &Fitting<'_>) -> Option<ModelRequest> {
 	continue_request(
 		fitting.budget.request(&plan.pruned, fitting.pinned),
 		plan,
 		fitting.pinned,
-		max_output_tokens,
 	)
 }
 
@@ -418,7 +449,6 @@ fn continue_request(
 	mut request: ModelRequest,
 	plan: &SummaryPlan,
 	pinned: &Value,
-	max_output_tokens: u32,
 ) -> Option<ModelRequest> {
 	if !request.provider_tools.is_empty() {
 		return None;
@@ -444,11 +474,9 @@ fn continue_request(
 			fold,
 			CONTINUATION_INSTRUCTIONS,
 		));
-	request.max_output_tokens = max_output_tokens;
+
 	request.response_format = Some(SummaryContent::response_format());
 	request.content_parts = vec![];
-	// Recovery owns context reduction for every projection.
-	request.disable_provider_transforms = true;
 	Some(request)
 }
 
@@ -457,7 +485,7 @@ fn continue_request(
 pub struct Unadopted {
 	pub outcome: Outcome,
 	pub rejection: Option<Rejection>,
-	pub after_tokens: Option<usize>,
+	pub after_bytes: Option<usize>,
 }
 
 /// Validate a summary candidate and build the projection to adopt. Anything
@@ -469,13 +497,12 @@ pub fn summary_candidate(
 	text: &str,
 	dependencies: SummaryDependencies,
 	provider: SummaryProvider,
-	max_tokens: u32,
 	fitting: &Fitting<'_>,
 ) -> std::result::Result<(Context, usize), Unadopted> {
-	let invalid = |rejection: Rejection, after_tokens| Unadopted {
+	let invalid = |rejection: Rejection, after_bytes| Unadopted {
 		outcome: Outcome::Invalid,
 		rejection: Some(rejection),
-		after_tokens,
+		after_bytes,
 	};
 	let previous = plan.pruned.execution_summary.as_deref();
 	let goal = fitting
@@ -496,10 +523,13 @@ pub fn summary_candidate(
 	let mut sources = plan.absorbed.clone();
 	sources.extend(plan.people.iter().cloned());
 	sources.sort_by_key(|entry| entry.seq);
-	let mut content = SummaryContent::from_draft(text, goal, previous, &sources, max_tokens)
-		.map_err(|r| invalid(r, None))?;
+	let mut content =
+		SummaryContent::from_draft(text, goal, previous, &sources).map_err(|r| invalid(r, None))?;
 	content
-		.trim_history(fitting.budget.window / 8)
+		.trim_history(match fitting.budget.window {
+			0 => plan.before_bytes / 8,
+			window => window.min(plan.before_bytes) / 8,
+		})
 		.map_err(|r| invalid(r, None))?;
 	let summary = ExecutionSummary::merge(
 		content,
@@ -524,9 +554,7 @@ pub fn summary_candidate(
 	candidate.execution_summary = Some(Box::new(summary));
 	candidate.offload_reads.summary_pending = false;
 	let after = fitting.size(&candidate);
-	if after >= plan.before_tokens
-		&& !(plan.pruned.offload_reads.summary_pending && after <= fitting.budget.window)
-	{
+	if after >= plan.before_bytes {
 		return Err(invalid(Rejection::NotReduced, Some(after)));
 	}
 	candidate.compactions = candidate.compactions.saturating_add(1);

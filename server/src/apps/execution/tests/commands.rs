@@ -7,42 +7,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::process::Command;
 
-#[rstest::fixture]
-async fn management_process(
-	#[from(reinhardt::test::fixtures::temp_dir)] temp_dir: tempfile::TempDir,
-) -> tokio::sync::SemaphorePermit<'static> {
-	// Newly linked macOS executables can spend tens of seconds in first-launch
-	// validation. Warm both binaries once, then retain strict dispatch deadlines.
-	if cfg!(target_os = "macos") {
-		static WARMED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-		WARMED
-			.get_or_init(|| async {
-				let settings = temp_dir;
-				std::fs::write(settings.path().join("base.toml"), "invalid TOML!").unwrap();
-				for binary in [env!("CARGO_BIN_EXE_aidash"), env!("CARGO_BIN_EXE_manage")] {
-					let mut command = Command::new(binary);
-					command
-						.arg("--help")
-						.env_clear()
-						.env("TOKIO_WORKER_THREADS", "2")
-						.env("REINHARDT_SETTINGS_DIR", settings.path())
-						.current_dir(settings.path())
-						.kill_on_drop(true);
-					let output =
-						tokio::time::timeout(std::time::Duration::from_secs(90), command.output())
-							.await
-							.expect("macOS must finish first-launch validation within its deadline")
-							.unwrap();
-					assert!(output.status.success());
-				}
-			})
-			.await;
-	}
-	// Bound concurrent cold starts of the same large, freshly linked binary.
-	// The permit survives through output collection and releases on timeout.
-	static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-	SLOTS.acquire().await.unwrap()
-}
+#[path = "support/management.rs"]
+mod management;
+use management::management_process;
 
 #[rstest]
 #[tokio::test]
@@ -287,6 +254,7 @@ nats_url = "${{REINHARDT_ACTIVATION_TEST_NATS}}"
 #[case::acceptance("acceptance")]
 #[case::evaluation("evaluation")]
 #[case::memory("remote-memory")]
+#[case::cache("cache")]
 #[tokio::test]
 async fn diagnostics_are_registered_static_commands_instead_of_example_binaries(
 	#[future(awt)]
@@ -337,44 +305,7 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 	// Arrange: command selection must not deserialize unrelated invalid settings.
 	std::fs::write(temp_dir.path().join("base.toml"), "invalid TOML!").unwrap();
 	let root = temp_dir.path().join("migrations");
-	let mut paths = ["federation", "marketplace"]
-		.into_iter()
-		.flat_map(|app| {
-			["forward", "backward"]
-				.into_iter()
-				.map(move |direction| format!("{app}/sql/{direction}/0005_seed.sql"))
-		})
-		.collect::<Vec<_>>();
-	for migration in [
-		"0021_conversation_scratch_space",
-		"0024_workspace_scratch_space",
-	] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("workspaces/sql/{direction}/{migration}.sql")),
-		);
-	}
-	for migration in ["0067_scratch_member_policy", "0080_schedule_member_policy"] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("identity/sql/{direction}/{migration}.sql")),
-		);
-	}
-	paths.extend([
-		"execution/sql/forward/0090_run_created_at.sql".to_owned(),
-		"execution/sql/backward/0090_run_created_at.sql".to_owned(),
-		"identity/sql/forward/0110_reply_thread_modes.sql".to_owned(),
-		"execution/sql/forward/0148_duplicate_areas.sql".to_owned(),
-	]);
-	for (app, migration) in [
-		("registry", "0083_keyless_openai_compatible"),
-		("knowledge", "0061_keyless_openai_compatible"),
-	] {
-		paths.extend(
-			["forward", "backward"]
-				.map(|direction| format!("{app}/sql/{direction}/{migration}.sql")),
-		);
-	}
+	let paths = aidash_server::apps::operations::services::migration_seeds::asset_paths();
 	for path in &paths {
 		let path = root.join(path);
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -409,9 +340,10 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 			"unrelated history"
 		);
 		if !success {
+			let stderr = String::from_utf8_lossy(&output.stderr);
 			assert!(
-				String::from_utf8_lossy(&output.stderr)
-					.contains("differs from its Reinhardt Query builder")
+				stderr.contains("differs from its Reinhardt Query builder"),
+				"{stderr}"
 			);
 			for path in &paths {
 				assert_eq!(

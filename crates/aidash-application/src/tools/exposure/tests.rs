@@ -103,6 +103,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_recall(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &str,
 		_: &aidash_domain::memory::RecallQuery,
 		_: bool,
@@ -156,16 +157,17 @@ struct Fixture {
 }
 impl Fixture {
 	async fn call(&self, name: &str, input: Value) -> Result<Value> {
-		builtins()[name]
-			.invoke(
-				&ToolContext {
-					operations: &self.operations,
-					run: &self.run,
-				},
-				input,
-				"key",
-			)
-			.await
+		let operations = &self.operations;
+		let run = &self.run;
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				builtins()[name]
+					.invoke(outside, &ToolContext { operations, run }, input, "key")
+					.await
+			},
+		))
+		.await
 	}
 	async fn capability(&self, alias_prefix: &str) -> Value {
 		let found = self.call("capability_search", json!({})).await.unwrap();
@@ -209,9 +211,8 @@ fn run(snapshot: BindingSnapshot) -> Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: now,
 	}
 }
@@ -673,15 +674,23 @@ async fn the_capability_tools_describe_and_load_a_tool_the_run_pinned_from_a_plu
 			);
 		},
 	);
-	let sessions = FakeSessions::default();
-	sessions.script("docs", Listed::Tools(vec![listed_tool("search")]));
+	let sessions_typed = std::sync::Arc::new(FakeSessions::default());
+	sessions_typed.script("docs", Listed::Tools(vec![listed_tool("search")]));
+	let dyn_sessions: std::sync::Arc<dyn crate::ports::tools::PluginSessions> = sessions_typed;
 	let mut run = run(snapshot);
 	run.context.plugin_tools = Some(
-		pin_for_run(
-			&sessions,
-			run.id,
-			run.context.binding_snapshot.as_deref().unwrap(),
-		)
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				pin_for_run(
+					outside,
+					&dyn_sessions,
+					run.id,
+					run.context.binding_snapshot.as_deref().unwrap(),
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap(),
 	);

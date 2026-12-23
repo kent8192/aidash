@@ -1,17 +1,21 @@
 //! ORM conversion and original native statements preserve receiver locks and idempotent writes.
 use crate::{
-	Result as NativeResult, authorization::access::Access, federation::Federation, store::Store,
+	Result as NativeResult,
+	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	federation::Federation,
+	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
 	ports::authorization::peer::{
 		AdmissionMessages, PeerAdmissionRecords, PeerAdmissionRepository, PeerAdmissionScope,
-		PeerInspectionScope,
+		PeerInspectionScope, PeerReceiverScope, PeerWait,
 	},
 };
 use aidash_domain::{
-	Run,
+	ForbiddenReason, Run,
 	federation::{
 		execution::{
 			Description,
@@ -28,13 +32,62 @@ use aidash_domain::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use std::{borrow::Borrow, ops::DerefMut};
 use uuid::Uuid;
 pub(crate) mod terminal;
+/// Project only typed evidence. Older or unreadable continuations stay
+/// opaque when there is no independently persisted pause owner.
+async fn project_wait(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &RunInspection,
+	refresh_enabled: bool,
+) -> NativeResult<PeerWait> {
+	use crate::apps::execution::repositories::interventions;
+	use aidash_domain::{
+		RunControl,
+		run_state::{RunActivity, RunControlState, WaitResolver},
+	};
+	if run.phase().is_terminal() {
+		return Ok(PeerWait::default());
+	}
+	let intervention = interventions::summaries(tx, &[run.id])
+		.await?
+		.remove(&run.id);
+	let kind = run.causes.current_wait.as_ref().map(|w| w.kind);
+	let owner = if run.control == RunControl::Paused {
+		interventions::pause_owner(tx, run.id, kind, intervention.as_ref(), refresh_enabled).await?
+	} else {
+		None
+	};
+	// Settle Wait is decided by `WaitingState::Settle`, never by the
+	// diagnostic wait cause (ADR 0227 §1).
+	let settle_request = run
+		.state
+		.as_ref()
+		.and_then(|state| state.settle_wait())
+		.map(|(request_id, _)| request_id);
+	let wait_resolver = match (&run.state, &run.recovery) {
+		(Some(state), Some(recovery)) if run.control != RunControl::Paused || owner.is_some() => {
+			let control = RunControlState::from_parts(run.control, owner)?;
+			RunActivity::derive(state, recovery, control, settle_request.map(Some))
+				.resolver()
+				.map(WaitResolver::summary)
+		}
+		_ if settle_request.is_some() => {
+			Some(aidash_domain::run_state::WaitResolverSummary::CardSettle)
+		}
+		_ => owner.map(|owner| WaitResolver::from_pause_owner(owner).summary()),
+	};
+	Ok(PeerWait {
+		wait_resolver,
+		intervention,
+	})
+}
+
 struct Record {
 	cancelled: bool,
 	id: Uuid,
@@ -66,6 +119,94 @@ fn stored_node(node: &str) -> aidash_domain::nodes::NodeName {
 	aidash_domain::nodes::NodeName::parse(node).expect("a stored Node name is valid")
 }
 
+/// The admission `id`, shared until the transaction of `access` ends.
+async fn locked_record(access: &mut Access, id: Uuid) -> NativeResult<State> {
+	crate::apps::execution::repositories::node_cancellations::require_admission_open(
+		&mut **access.tx,
+		id,
+	)
+	.await?;
+	let admissions = LockResource::AuthorizationRemoteAdmissions;
+	let key = LockKey::Uuid(id);
+	let behavior =
+		lock_order::late_in(&mut **access.tx, admissions, std::slice::from_ref(&key)).await?;
+	let row: Record = lock_order::queries::query_one_as(
+		&mut **access.tx,
+		admissions,
+		vec![key],
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_remote_admissions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await?;
+	Ok(row.into())
+}
+
+/// Check the admission of `run`, which another Home owns, in a transaction
+/// that already holds the mapped policy and credential: the Home's subject is
+/// still mapped to the authority of `access`, or belongs to a Node of its
+/// Tenant that may still use this one, the admission still binds that
+/// authority, and its whole chain may read the Home's Thread. The policy
+/// decides with what the Run's own lease tells it about the source. All of it
+/// holds until that transaction ends. The Home is not asked: its own grant is
+/// checked whenever the Run's lease comes back.
+pub(crate) async fn hold_admitted(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> NativeResult<()> {
+	use aidash_application::authorization::peer::admission::{describe_task, home_thread};
+	let refused = || crate::Error::ForbiddenBecause(ForbiddenReason::CrossNodeGrantRevoked);
+	// Read without a lock: the mapping and the registration are locked before
+	// the admission, in the order of the Run's own lease.
+	let stored = record_in(&mut **access.tx, run.id)
+		.await?
+		.ok_or_else(refused)?;
+	let description: Description = serde_json::from_value(stored.description)?;
+	let deployment = aidash_domain::nodes::DeploymentId::parse(&access.node_id)?;
+	let source = crate::authorization::peer::Source::resolve(
+		access.tx.native_mut(),
+		&deployment,
+		&access.identity.tenant,
+		&run.node,
+		&run.home_node,
+		&description.source_subject,
+	)
+	.await?;
+	let mapped = source.identity();
+	if mapped.credential_id != access.identity.credential_id
+		|| mapped.subject != access.identity.subject
+	{
+		return Err(refused());
+	}
+	source.hold(access).await?;
+	let record = locked_record(access, run.id).await?;
+	let identity = ExecutionPrincipal {
+		tenant: access.identity.tenant.clone(),
+		subject: access.identity.subject.clone(),
+		credential_id: access.identity.credential_id,
+	};
+	if record.node != run.node
+		|| !record.matches_run(run, &description)
+		|| !record.matches(&identity, &access.subjects, &description)?
+	{
+		return Err(refused());
+	}
+	describe_task(&mut access.context, &description);
+	let thread = access.resource(
+		"thread",
+		home_thread(&run.home_node, &description),
+		serde_json::json!({}),
+	);
+	access.require(&thread, "thread.read").await?;
+	crate::generation::foreign::require_active(access, &description, run.id).await?;
+	access.worker();
+	Ok(())
+}
+
 /// Save the Home's Federation Tool Request of `description`, as it has just been described, on
 /// the admission `id`, when that admission still binds `identity` and `subjects` to it and stores
 /// another Request (ADR 0139, decision 12). Answers whether it wrote.
@@ -80,16 +221,18 @@ pub(crate) async fn save_tool_request(
 	subjects: &[String],
 	description: &Description,
 ) -> NativeResult<bool> {
-	let row: Option<Record> = crate::database::native::query_as(
-		&Query::select()
+	let row: Option<Record> = crate::database::lock_order::queries::query_optional_as(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column(Asterisk)
 			.from(Alias::new("authorization_remote_admissions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
 	.await?;
 	let Some(record) = row.map(State::from) else {
 		return Ok(false);
@@ -302,7 +445,7 @@ where
 			.require(r, action)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden => {
+				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => {
 					aidash_application::Error::RemoteExecutionRefused(if denied {
 						aidash_domain::federation::execution::Refusal::Policy
 					} else {
@@ -322,7 +465,10 @@ where
 			crate::authorization::catalog::tool_entry(&mut self.access, r, action, "task_delegate")
 				.await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			record_missing_catalog(&mut self.access, r, action).await?;
 		}
 		result.map_err(|error| match error {
@@ -346,7 +492,10 @@ where
 		let result = hide_missing_definition(
 			crate::authorization::catalog::closure_entry(&mut self.access, r, action, users).await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			if self.access.decision_serial != serial {
 				return Err(aidash_application::Error::RemoteExecutionRefused(
 					if self.access.last_policy_explicit_deny {
@@ -397,8 +546,10 @@ where
 			&mut failure,
 		)
 		.await;
-		if matches!(result, Err(crate::Error::Forbidden))
-			&& let Some((reference, serial)) = failure
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) && let Some((reference, serial)) = failure
 		{
 			let reason = if self.access.decision_serial != serial {
 				if self.access.last_policy_explicit_deny {
@@ -423,41 +574,11 @@ where
 	}
 }
 #[async_trait]
-impl PeerAdmissionScope for Owned {
-	async fn lock_admission(&mut self, source: &str, description: &Description) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let access = &mut *self.access;
-			{
-				let query_bind_1 = format!("{}:{source}:{}", self.receiver, description.task.id);
-				crate::database::native::query(
-					&reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(PG_ADVISORY_XACT_LOCK(HASHTEXTEXTENDED(?, 71003209)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
-	}
-	async fn legacy_conflict(
-		&mut self,
-		source: &str,
-		description: &Description,
-		grant: Uuid,
-	) -> Result<bool> {
-		let result:NativeResult<bool>=async {let access=&mut *self.access;let input=crate::apps::identity::serializers::peer_admission::Input {grant_id:grant};Ok({ let query_bind_1 = source; let query_bind_2 = description.task.id; let query_bind_3 = input.grant_id; crate::database::native::query_scalar(&reinhardt::query::Query::select()
-				.expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM task_executions r WHERE home_node = ? AND task_id = ? AND NOT EXISTS(SELECT 1 FROM authorization_remote_admissions a WHERE a.id = r.id AND a.source_node = r.home_node AND a.grant_id = ?)))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into()]))
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.scalar_one(&mut **access.tx)
-		.await? })}.await;
-		result.map_err(Into::into)
-	}
+impl<A, F> PeerReceiverScope for Scope<A, F>
+where
+	A: DerefMut<Target = Access> + Send,
+	F: Borrow<Federation> + Send + Sync,
+{
 	async fn existing(&mut self, source: &str, grant: Uuid) -> Result<Option<Uuid>> {
 		let result: NativeResult<Option<Uuid>> = async {
 			let access = &mut *self.access;
@@ -486,6 +607,121 @@ impl PeerAdmissionScope for Owned {
 			})
 		}
 		.await;
+		result.map_err(Into::into)
+	}
+	async fn receiver_live(&mut self, expires: DateTime<Utc>) -> Result<bool> {
+		let result: NativeResult<bool> = async {
+			let access = &mut *self.access;
+			let description_expires_at = expires;
+			Ok({
+				let query_bind_1 = description_expires_at;
+				crate::database::native::query_scalar(
+					&reinhardt::query::Query::select()
+						.expr(SimpleExpr::CustomWithExpr(
+							"(CAST(? AS TIMESTAMPTZ) > CLOCK_TIMESTAMP())".to_owned(),
+							vec![Expr::value(query_bind_1.to_owned()).into()],
+						))
+						.to_string(reinhardt::query::PostgresQueryBuilder),
+				)
+				.scalar_one(&mut **access.tx)
+				.await?
+			})
+		}
+		.await;
+		result.map_err(Into::into)
+	}
+	async fn required_record(&mut self, id: Uuid) -> Result<State> {
+		locked_record(&mut self.access, id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn require_active(&mut self, d: &Description, id: Uuid) -> Result<()> {
+		crate::generation::foreign::require_active(&mut self.access, d, id)
+			.await
+			.map_err(Into::into)
+	}
+	fn worker(&mut self, durable: bool) {
+		if durable {
+			self.access.durable_audit = true
+		};
+		self.access.worker()
+	}
+	fn corpus_digest(&mut self, digest: Option<String>) {
+		self.access.home_corpus_digest = digest
+	}
+	fn tool_request(
+		&mut self,
+		request: Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
+	) {
+		self.access.home_tool_request = request
+	}
+	async fn activation_wait(&mut self, run: &RunInspection) -> Result<PeerWait> {
+		let refresh_enabled = self
+			.runtime
+			.borrow()
+			.store
+			.pool
+			.dashboard_policy()
+			.is_some();
+		project_wait(&mut **self.access.tx, run, refresh_enabled)
+			.await
+			.map_err(Into::into)
+	}
+	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>> {
+		let result: NativeResult<Option<Run>> = async {
+			let access = &mut *self.access;
+			Ok({
+				let query_bind_1 = id;
+				aidash_server::database::query_as(
+					&Query::select()
+						.column(Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(
+							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
+								SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_1.to_owned()).into()],
+								),
+							),
+						)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **access.tx)
+				.await?
+			})
+		}
+		.await;
+		result.map_err(Into::into)
+	}
+}
+#[async_trait]
+impl PeerAdmissionScope for Owned {
+	async fn lock_admission(&mut self, source: &str, description: &Description) -> Result<()> {
+		use reinhardt::query::IntoIden;
+		let key = format!("{}:{source}:{}", self.receiver, description.task.id);
+		crate::database::lock_order::advisory_xact(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AdvisoryPeerAdmission,
+			crate::database::lock_order::LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(71_003_209_i64).into()],
+			)],
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn legacy_conflict(
+		&mut self,
+		source: &str,
+		description: &Description,
+		grant: Uuid,
+	) -> Result<bool> {
+		let result:NativeResult<bool>=async {let access=&mut *self.access;let input=crate::apps::identity::serializers::peer_admission::Input {grant_id:grant};Ok({ let query_bind_1 = source; let query_bind_2 = description.task.id; let query_bind_3 = input.grant_id; crate::database::native::query_scalar(&reinhardt::query::Query::select()
+				.expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM task_executions r WHERE home_node = ? AND task_id = ? AND NOT EXISTS(SELECT 1 FROM authorization_remote_admissions a WHERE a.id = r.id AND a.source_node = r.home_node AND a.grant_id = ?)))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into()]))
+				.to_string(reinhardt::query::PostgresQueryBuilder))
+		.scalar_one(&mut **access.tx)
+		.await? })}.await;
 		result.map_err(Into::into)
 	}
 	async fn insert(
@@ -582,32 +818,24 @@ impl PeerAdmissionScope for Owned {
 			let access = &mut *self.access;
 			let input =
 				crate::apps::identity::serializers::peer_admission::Input { grant_id: grant };
-			let row: Option<Record> = {
-				let query_bind_1 = source;
-				let query_bind_2 = input.grant_id;
-				let query_bind_3 = self.receiver.as_str();
-				crate::database::native::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new(
-							"authorization_remote_admissions",
-						))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(source_node = ? AND grant_id = ? AND node = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-								Expr::value(query_bind_3.to_owned()).into(),
-							],
-						))
-						.lock(reinhardt::query::LockType::Share)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **access.tx)
-				.await?
-			};
+			let query_bind_1 = source;
+			let query_bind_2 = input.grant_id;
+			let query_bind_3 = self.receiver.as_str();
+			let row: Option<Record> = crate::database::lock_order::queries::query_optional_as(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+				vec![crate::database::lock_order::LockKey::Uuid(query_bind_2)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.expr(SimpleExpr::from(Expr::col(Asterisk)))
+					.from(Alias::new("authorization_remote_admissions"))
+					.and_where(Expr::col("source_node").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("grant_id").eq(Expr::value(query_bind_2)))
+					.and_where(Expr::col("node").eq(Expr::value(query_bind_3)))
+					.to_owned(),
+			)
+			.await?;
 			Ok(row.map(Into::into))
 		}
 		.await;
@@ -634,85 +862,10 @@ impl PeerAdmissionScope for Owned {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn receiver_live(&mut self, expires: DateTime<Utc>) -> Result<bool> {
-		let result: NativeResult<bool> = async {
-			let access = &mut *self.access;
-			let description_expires_at = expires;
-			Ok({
-				let query_bind_1 = description_expires_at;
-				crate::database::native::query_scalar(
-					&reinhardt::query::Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(CAST(? AS TIMESTAMPTZ) > CLOCK_TIMESTAMP())".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
-	}
 	async fn bind_foreign(&mut self, d: &Description, id: Uuid, activate: bool) -> Result<()> {
 		crate::generation::foreign::bind(&self.runtime, &mut self.access, d, id, activate)
 			.await
 			.map_err(Into::into)
-	}
-	async fn required_record(&mut self, id: Uuid) -> Result<State> {
-		crate::apps::execution::repositories::node_cancellations::require_admission_open(
-			&mut **self.access.tx,
-			id,
-		)
-		.await?;
-		let result: NativeResult<State> = async {
-			let access = &mut *self.access;
-			let run_id = id;
-			let row: Record = {
-				let query_bind_1 = run_id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **access.tx)
-				.await?
-			};
-			Ok(row.into())
-		}
-		.await;
-		result.map_err(Into::into)
-	}
-	async fn require_active(&mut self, d: &Description, id: Uuid) -> Result<()> {
-		crate::generation::foreign::require_active(&mut self.access, d, id)
-			.await
-			.map_err(Into::into)
-	}
-	fn worker(&mut self, durable: bool) {
-		if durable {
-			self.access.durable_audit = true
-		};
-		self.access.worker()
-	}
-	fn corpus_digest(&mut self, digest: Option<String>) {
-		self.access.home_corpus_digest = digest
-	}
-	fn tool_request(
-		&mut self,
-		request: Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
-	) {
-		self.access.home_tool_request = request
 	}
 	async fn save_tool_request(&mut self, id: Uuid, description: &Description) -> Result<()> {
 		let identity = self.identity();
@@ -736,52 +889,38 @@ impl PeerAdmissionScope for Owned {
 		.await?;
 		let result: NativeResult<Option<State>> = async {
 			let access = &mut *self.access;
-			let row: Option<Record> = {
-				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **access.tx)
-				.await?
-			};
+			let row: Option<Record> = crate::database::lock_order::queries::query_optional_as(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.column(Asterisk)
+					.from(Alias::new("authorization_remote_admissions"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?;
 			Ok(row.map(Into::into))
 		}
 		.await;
 		result.map_err(Into::into)
 	}
 	async fn lock_activation(&mut self, source: &str, description: &Description) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let access = &mut *self.access;
-			let d = description;
-			{
-				let query_bind_1 = format!("{}:{source}:{}", self.receiver, d.task.id);
-				crate::database::native::query(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(PG_ADVISORY_XACT_LOCK(HASHTEXTEXTENDED(?, 71003209)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
+		use reinhardt::query::IntoIden;
+		let key = format!("{}:{source}:{}", self.receiver, description.task.id);
+		crate::database::lock_order::advisory_xact(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AdvisoryPeerAdmission,
+			crate::database::lock_order::LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(71_003_209_i64).into()],
+			)],
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn insert_run(
 		&mut self,
@@ -824,66 +963,70 @@ impl PeerAdmissionScope for Owned {
 			)
 			.await?;
 			use aidash_domain::role_prompts::{Pinned, Position, Requester};
-			let context = crate::context::Context {
-				role_prompt: self
-					.runtime
-					.store
-					.role_prompts
-					.load(std::sync::atomic::Ordering::Relaxed)
-					.then(|| {
-						Pinned::new(
-							Requester::AnotherNode,
-							Position::for_agent(&snapshot.agent.id),
+			let role_prompt = self
+				.runtime
+				.store
+				.role_prompts
+				.load(std::sync::atomic::Ordering::Relaxed)
+				.then(|| {
+					Pinned::new(
+						Requester::AnotherNode,
+						Position::for_agent(&snapshot.agent.id),
+					)
+				});
+			let mut context = crate::context::Context::admitted(snapshot, standing);
+			self.runtime.store.pin_native_cache(&mut context);
+			context.role_prompt = role_prompt;
+			let context_value = serde_json::to_value(context)?;
+			let tenant_value = access.identity.tenant.clone();
+			let receiver_value = self.receiver.as_str().to_owned();
+			let agent_id = d.inspection.agent.id.clone();
+			let agent_version = d.inspection.agent.version.clone();
+			let source_value = source.to_owned();
+			crate::database::lock_order::execute_checked_insert_for(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(id),
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"task_id",
+								"thread_id",
+								"home_node",
+								"node",
+								"agent_id",
+								"agent_version",
+								"context",
+								"tenant",
+							]
+							.map(Alias::new),
 						)
-					}),
-				binding_snapshot: Some(Box::new(snapshot)),
-				standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
-				..Default::default()
-			};
-			crate::database::native::query(&format!(
-				"{} ON CONFLICT DO NOTHING",
-				Query::insert()
-					.into_table(Alias::new("task_executions"))
-					.columns(
-						[
-							"id",
-							"task_id",
-							"thread_id",
-							"home_node",
-							"node",
-							"agent_id",
-							"agent_version",
-							"context",
-							"tenant",
-						]
-						.map(Alias::new),
-					)
-					.from_subquery(
-						Query::select()
-							.expr(Expr::cust("$1"))
-							.expr(Expr::cust("$2"))
-							.expr(Expr::cust("$3"))
-							.expr(Expr::cust("$4"))
-							.expr(Expr::cust("$9"))
-							.expr(Expr::cust("$5"))
-							.expr(Expr::cust("$6"))
-							.expr(Expr::cust("$7"))
-							.expr(Expr::cust("$8"))
-							.to_owned()
-					)
-					.to_owned()
-					.to_string(PostgresQueryBuilder)
-			))
-			.bind(id)
-			.bind(d.task.id)
-			.bind(d.task.thread_id)
-			.bind(source)
-			.bind(&d.inspection.agent.id)
-			.bind(&d.inspection.agent.version)
-			.bind(serde_json::to_value(context)?)
-			.bind(&access.identity.tenant)
-			.bind(self.receiver.as_str())
-			.execute(&mut **access.tx)
+						.from_subquery(
+							Query::select()
+								.expr(Expr::value(id))
+								.expr(Expr::value(d.task.id))
+								.expr(Expr::value(d.task.thread_id))
+								.expr(Expr::value(source_value))
+								.expr(Expr::value(receiver_value))
+								.expr(Expr::value(agent_id))
+								.expr(Expr::value(agent_version))
+								.expr(Expr::value(context_value))
+								.expr(Expr::value(tenant_value))
+								.to_owned(),
+						)
+						.on_conflict(reinhardt::query::OnConflict::new().do_nothing().to_owned());
+				},
+			)
+			.await?;
+			crate::apps::identity::services::run_inputs::publish_peer_task(
+				&mut **access.tx,
+				&access.identity.tenant,
+				id,
+				d.task.thread_id,
+				d.task.id,
+			)
 			.await?;
 			super::provider_credentials::admit(
 				&mut **access.tx,
@@ -896,32 +1039,6 @@ impl PeerAdmissionScope for Owned {
 			)
 			.await?;
 			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
-	}
-	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>> {
-		let result: NativeResult<Option<Run>> = async {
-			let access = &mut *self.access;
-			Ok({
-				let query_bind_1 = id;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **access.tx)
-				.await?
-			})
 		}
 		.await;
 		result.map_err(Into::into)
@@ -955,35 +1072,28 @@ fn inbound() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::FederationInbound)
 }
 
+pub(crate) async fn record_in(
+	db: impl crate::database::native::Executor,
+	id: Uuid,
+) -> NativeResult<Option<State>> {
+	let row: Option<Record> = crate::database::native::query_as(
+		&Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_remote_admissions"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(db)
+	.await?;
+	Ok(row.map(Into::into))
+}
+
 #[async_trait]
 impl PeerAdmissionRecords for Records<'_> {
 	async fn record(&self, id: Uuid) -> Result<Option<State>> {
-		let result: NativeResult<Option<State>> = async {
-			let store = self.store;
-			let run_id = id;
-			let row: Option<Record> = {
-				let query_bind_1 = run_id;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(store.pool.in_scope(&inbound()))
-				.await?
-			};
-			Ok(row.map(Into::into))
-		}
-		.await;
-		result.map_err(Into::into)
+		record_in(self.store.pool.in_scope(&inbound()), id)
+			.await
+			.map_err(Into::into)
 	}
 	async fn description(&self, id: Uuid) -> Result<Value> {
 		let result: NativeResult<Value> = async {
@@ -1110,9 +1220,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn status_run(&self, id: Uuid, source: &str) -> Result<Option<RunInspection>> {
-		let result: NativeResult<Option<RunInspection>> = async {
+	async fn status_run(
+		&self,
+		id: Uuid,
+		source: &str,
+	) -> Result<Option<(RunInspection, PeerWait)>> {
+		let result: NativeResult<Option<(RunInspection, PeerWait)>> = async {
 			let f = self.runtime;
+			// Read the Run and its Intervention from one MVCC snapshot, even
+			// when a concurrent control decision replaces the pause.
+			let mut tx = f.store.pool.begin_serializable(&inbound()).await?;
 			let record_id = id;
 			let raw: Option<crate::domain::run_state::RawRun> = {
 				let query_bind_1 = record_id;
@@ -1130,10 +1247,19 @@ impl PeerAdmissionRepository for Repository<'_> {
 						))
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(f.store.pool.in_scope(&inbound()))
+				.fetch_optional(&mut *tx)
 				.await?
 			};
-			Ok(raw.map(crate::domain::run_state::RawRun::inspect))
+			let projection = if let Some(raw) = raw {
+				let run = raw.inspect();
+				let wait =
+					project_wait(&mut *tx, &run, f.store.pool.dashboard_policy().is_some()).await?;
+				Some((run, wait))
+			} else {
+				None
+			};
+			tx.commit().await?;
+			Ok(projection)
 		}
 		.await;
 		result.map_err(Into::into)
@@ -1191,86 +1317,100 @@ impl PeerAdmissionRepository for Repository<'_> {
 		let source = source.as_str();
 		let subject = admitted.subject().unwrap_or("");
 		let store = &self.runtime.store;
-		let activation = crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&store.pool,
-			&TenancyScope::tenant(tenant)?,
-			async |tx| {
-				// A stop waits for no Authority Change (ADR 0121). The admission's own row
-				// lock below is enough: its Run's step holds that row shared for as long as
-				// it runs, and the Home Node learns the admission's id only once it has
-				// committed, so a cancel cannot overtake its admission.
-				crate::authorization::Authorization::load_with_mode(tx, tenant, false).await?;
-				super::nodes::lock_tenant(&mut **tx, tenant).await?;
-				crate::transactions::gate::read_in(tx).await?;
-				let owner = store.deployment.node(receiver.clone());
-				let sender = aidash_domain::nodes::NodeAddress::parse(source)?;
-				let record: Option<Record> = crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_remote_admissions"))
-						.and_where(Expr::col("id").eq(Expr::value(id)))
-						.and_where(Expr::col("tenant").eq(tenant))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?;
-				let mut record = if let Some(record) = record {
-					record
-				} else {
-					if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
-						return Err(crate::Error::Forbidden);
-					}
-					if crate::apps::identity::serializers::peer_admission::cancel_request(request)
-						== Some((id, grant))
-						&& let Some(saved) = terminal::replay_in(
-							&mut **tx, tenant, &owner, &sender, subject, request,
-						)
-						.await?
-					{
-						return Ok(saved);
-					}
-					return Err(crate::Error::Forbidden);
-				};
-				if record.node != receiver.as_str()
-					|| record.source_node != source
-					|| record.grant_id != grant
-				{
-					return Err(crate::Error::Forbidden);
-				}
-				cancel_in(tx.as_mut(), tenant, id).await?;
-				record.cancelled = true;
-				let run: Option<aidash_domain::run_state::RawRun> = crate::database::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(id)))
-						.and_where(Expr::col("tenant").eq(tenant))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?;
-				if let Some(raw) = run {
-					if raw.metadata.node != *receiver
-						|| raw.metadata.home_node != source
-						|| raw.metadata.task_id != record.task_id
-					{
-						return Err(crate::Error::Forbidden);
-					}
-					if !raw.metadata.phase.is_terminal()
-						&& raw.metadata.control != aidash_domain::RunControl::Cancelled
-					{
-						store
-							.control_in(tx, id, aidash_domain::RunControlAction::Cancel)
+		let activation = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&TenancyScope::tenant(tenant)?,
+					async |tx| {
+						// A stop waits for no Authority Change (ADR 0121). The admission's own row
+						// lock below is enough: its Run's step holds that row shared for as long as
+						// it runs, and the Home Node learns the admission's id only once it has
+						// committed, so a cancel cannot overtake its admission.
+						crate::authorization::Authorization::load_with_mode(tx, tenant, false)
 							.await?;
-					}
-				}
-				let activation =
-					terminal::response_in(&mut **tx, &store.deployment, &record).await?;
+						super::nodes::lock_tenant(&mut **tx, tenant).await?;
+						crate::transactions::gate::read_in(tx).await?;
+						let owner = store.deployment.node(receiver.clone());
+						let sender = aidash_domain::nodes::NodeAddress::parse(source)?;
+						let record: Option<Record> = crate::database::lock_order::queries::query_optional_as(
+							&mut **tx,
+						crate::database::lock_order::LockResource::AuthorizationRemoteAdmissions,
+						vec![crate::database::lock_order::LockKey::Uuid(id)],
+						crate::database::lock_order::LockMode::Update,
+						None,
+						Query::select()
+								.column(Asterisk)
+								.from(Alias::new("authorization_remote_admissions"))
+								.and_where(Expr::col("id").eq(Expr::value(id)))
+								.and_where(Expr::col("tenant").eq(tenant))
+								.to_owned(),
+						)
+						.await?;
+						let mut record = if let Some(record) = record {
+							record
+						} else {
+							if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
+								return Err(crate::Error::Forbidden);
+							}
+							if crate::apps::identity::serializers::peer_admission::cancel_request(
+								request,
+							) == Some((id, grant)) && let Some(saved) = terminal::replay_in(
+								&mut **tx, tenant, &owner, &sender, subject, request,
+							)
+							.await?
+							{
+								return Ok(saved);
+							}
+							return Err(crate::Error::Forbidden);
+						};
+						if record.node != receiver.as_str()
+							|| record.source_node != source
+							|| record.grant_id != grant
+						{
+							return Err(crate::Error::Forbidden);
+						}
+						cancel_in(tx.as_mut(), tenant, id).await?;
+						record.cancelled = true;
+						let run: Option<aidash_domain::run_state::RawRun> =
+							crate::database::lock_order::queries::query_optional_record(
+								&mut **tx,
+								crate::database::lock_order::LockResource::TaskExecutions,
+								vec![crate::database::lock_order::LockKey::Uuid(id)],
+								crate::database::lock_order::LockMode::Update,
+								None,
+								Query::select()
+									.column(Asterisk)
+									.from(Alias::new("task_executions"))
+									.and_where(Expr::col("id").eq(Expr::value(id)))
+									.and_where(Expr::col("tenant").eq(tenant))
+									.to_owned(),
+							)
+							.await?;
+						if let Some(raw) = run {
+							if raw.metadata.node != *receiver
+								|| raw.metadata.home_node != source
+								|| raw.metadata.task_id != record.task_id
+							{
+								return Err(crate::Error::Forbidden);
+							}
+							if !raw.metadata.phase.is_terminal()
+								&& raw.metadata.control != aidash_domain::RunControl::Cancelled
+							{
+								store
+									.control_in(tx, id, aidash_domain::RunControlAction::Cancel)
+									.await?;
+							}
+						}
+						let activation =
+							terminal::response_in(&mut **tx, &store.deployment, &record).await?;
 
-				Ok(activation)
-			},
+						Ok(activation)
+					},
+				)
+				.await
+			}),
 		)
 		.await?;
 		self.runtime.notify.notify_waiters();
@@ -1282,39 +1422,96 @@ impl PeerAdmissionRepository for Repository<'_> {
 		id: Uuid,
 		action: &RemoteExecutionControl,
 		tool_ask: Option<&ToolAskTarget>,
-	) -> Result<RunInspection> {
+	) -> Result<(RunInspection, PeerWait)> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(id).await?;
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&store.pool,
-			&scope,
-			async |tx| {
-				crate::transactions::gate::read_in(tx).await?;
-				if let Some(ask) = tool_ask {
-					require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
-				} else if matches!(
-					action,
-					RemoteExecutionControl::Pause
-						| RemoteExecutionControl::Resume
-						| RemoteExecutionControl::ResumeGoal { .. }
-				) {
-					// A Home pause would overwrite the control source that protects the Safety Stop.
-					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
-				}
-				let run = match action {
-					RemoteExecutionControl::ResumeGoal { message_id } => {
-						use crate::apps::workspaces::repositories::goals;
-						let raw = goals::locked_execution(&mut **tx, id)
-							.await?
-							.ok_or(crate::Error::Forbidden)?;
-						goals::resume(&mut **tx, raw.decode()?, *message_id).await?
-					}
-					_ => store.control_in(tx, id, action.action()).await?,
-				};
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&scope,
+					async |tx| {
+						crate::transactions::gate::read_in(tx).await?;
+						if let Some(ask) = tool_ask {
+							require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
+						} else if matches!(
+							action,
+							RemoteExecutionControl::Pause
+								| RemoteExecutionControl::Resume
+								| RemoteExecutionControl::Recompact { .. }
+						) {
+							// A repeated ResumeSettlement is answered under a Safety Stop too, so
+							// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
+							require_no_safety_stop(
+								&mut **tx,
+								id,
+								crate::database::lock_order::LockMode::NoKeyUpdate,
+							)
+							.await?;
+						}
+						let run = match action {
+							RemoteExecutionControl::ResumeSettlement {
+								settlement_id,
+								operation_id,
+								acknowledged,
+								goal_rewritten,
+							} => {
+								use crate::apps::execution::repositories::settlement as settlement_repo;
+								use crate::apps::workspaces::repositories::goals;
+								let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
+									crate::Error::ForbiddenBecause(
+										aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+									),
+								)?;
+								let tenant: String = crate::database::native::query_scalar(
+									&Query::select()
+										.column(Alias::new("tenant"))
+										.from(Alias::new("task_executions"))
+										.and_where(Expr::col("id").eq(Expr::value(id)))
+										.to_string(PostgresQueryBuilder),
+								)
+								.scalar_one(&mut **tx)
+								.await?;
+								let record = settlement_repo::by_id_in(
+									&mut **tx,
+									&tenant,
+									aidash_domain::settlement::SettlementId::from_uuid(
+										*settlement_id,
+									),
+								)
+								.await?
+								.ok_or_else(|| {
+									crate::Error::Conflict("Settlement record unavailable".into())
+								})?;
+								goals::resume::resume_received_in(
+									&mut **tx,
+									raw.decode()?,
+									&record,
+									&goals::RemoteResume {
+										settlement_id: *settlement_id,
+										operation_id: *operation_id,
+										acknowledged: acknowledged.clone(),
+										goal_rewritten: *goal_rewritten,
+									},
+								)
+								.await?
+							}
+							RemoteExecutionControl::Recompact { pause_id } => {
+								store.recompact_in(tx, id, *pause_id).await?
+							}
+							_ => store.control_in(tx, id, action.action()).await?,
+						};
 
-				Ok(run)
+						let wait =
+							project_wait(&mut **tx, &run, store.pool.dashboard_policy().is_some())
+								.await?;
+						Ok((run, wait))
+					},
+				)
+				.await
 			},
-		)
+		))
 		.await
 		.map_err(Into::into)
 	}
@@ -1324,23 +1521,57 @@ impl PeerAdmissionRepository for Repository<'_> {
 		call: &str,
 		rest_of_run: bool,
 		tool_ask_key: Option<&str>,
-	) -> Result<(RunInspection, aidash_domain::run_state::PausedCall)> {
-		let store = &self.runtime.store;
+	) -> Result<(
+		RunInspection,
+		PeerWait,
+		aidash_domain::run_state::PausedCall,
+	)> {
+		let store = self.runtime.store.clone();
+		let call = call.to_owned();
+		let tool_ask_key = tool_ask_key.map(str::to_owned);
 		let scope = store.run_tenancy(id).await?;
-		let mut tx = store.pool.begin(&scope).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		if let Some(key) = tool_ask_key {
-			require_home_ask(&mut *tx, id, call, key).await?;
-		} else {
-			require_no_safety_stop(&mut *tx, id, LockType::Update).await?;
-		}
-		// The receiver's event says the Home declined it, and never names the Home's person.
-		let declined = store
-			.decline_call_in(&mut tx, id, call, "home", rest_of_run)
-			.await?;
-		tx.commit().await?;
-		store.run_control_committed(id, declined.run.control);
-		Ok((declined.run, declined.call))
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::transactions::gate::read_in(tx).await?;
+						if let Some(key) = tool_ask_key.as_deref() {
+							require_home_ask(&mut **tx, id, &call, key)
+								.await
+								.map_err(crate::Error::from)?;
+						} else {
+							require_no_safety_stop(
+								&mut **tx,
+								id,
+								crate::database::lock_order::LockMode::Update,
+							)
+							.await
+							.map_err(crate::Error::from)?;
+						}
+						// The receiver's event says the Home declined it, and never names the Home's person.
+						let declined = store
+							.decline_call_in(tx, id, &call, "home", rest_of_run)
+							.await?;
+						let wait = project_wait(
+							&mut **tx,
+							&declined.run,
+							store.pool.dashboard_policy().is_some(),
+						)
+						.await?;
+						Ok((declined, wait))
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?;
+		output.apply_refusal_note();
+		let (declined, wait) = output.value?;
+		self.runtime
+			.store
+			.run_control_committed(id, declined.run.control);
+		Ok((declined.run, wait, declined.call))
 	}
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_> {
 		Box::new(crate::federation::Home::new(
@@ -1378,9 +1609,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 async fn require_no_safety_stop(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
-	lock: LockType,
+	mode: crate::database::lock_order::LockMode,
 ) -> Result<()> {
-	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, lock).await? {
+	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, mode).await? {
 		return Err(aidash_application::Error::Conflict(
 			"the receiving Node's Safety Stop holds the remote Run".into(),
 		));

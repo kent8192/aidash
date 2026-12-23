@@ -295,20 +295,24 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.register(&tenant, serde_json::from_value(entry).unwrap())
 			.await
 			.unwrap();
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: id.into(),
-					version: "1.0.0".into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			authorization
+				.set_catalog(
+					outside,
+					"acme",
+					&aidash_domain::nodes::NodeName::derived("acme"),
+					&EntityRef {
+						id: id.into(),
+						version: "1.0.0".into(),
+					},
+					0,
+					true,
+					"deployment_administrator",
+				)
+				.await
+		}))
+		.await
+		.unwrap();
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
@@ -389,7 +393,7 @@ async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run)
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }
@@ -460,7 +464,11 @@ async fn wait_for_run(world: &World, mut done: impl FnMut(&Run) -> bool) -> Run 
 				.run(&TEST_FIXTURE, world.run.id)
 				.await
 				.unwrap();
-			assert!(run.error.is_none(), "worker failed: {:?}", run.error);
+			assert!(
+				run.causes.current_wait.is_none(),
+				"worker failed: {:?}",
+				run.causes
+			);
 			if done(&run) {
 				return run;
 			}
@@ -518,13 +526,18 @@ async fn expire_worker_lease_and_admitted_approval(world: &World, approval: uuid
 		.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {
-			let mut record = Run::objects().get(world.run.id).get_with_db(tx).await?;
+			let record = Run::objects().get(world.run.id).get_with_db(tx).await?;
 			assert!(
 				record.lease_owner.is_some(),
 				"live callbacks retain their worker lease"
 			);
-			record.lease_until = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
-			Run::objects().update_with_conn(tx, &record).await?;
+			use aidash_server::apps::execution::models::RunLease;
+			let mut lease = RunLease::objects()
+				.get(world.run.id)
+				.get_with_db(tx)
+				.await?;
+			lease.until = chrono::Utc::now() - chrono::Duration::seconds(1);
+			RunLease::objects().update_with_conn(tx, &lease).await?;
 			let mut admitted = CoreRecords::objects().get(approval).get_with_db(tx).await?;
 			assert_eq!(admitted.kind, "tool_call");
 			assert_eq!(admitted.state, "consumed");
@@ -745,7 +758,7 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert!(
 			!matches!(current.phase().as_str(), "FAILED" | "CANCELLED"),
 			"error={:?} state={:?}",
-			current.error,
+			current.causes,
 			current.state
 		);
 		if let Some(retry) = &current.recovery.retry
@@ -796,14 +809,18 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert_eq!(recorded[0].0, alias("lookup"));
 		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
 		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
-		assert!(finished.error.is_none(), "{:?}", finished.error);
+		assert!(
+			finished.causes.current_wait.is_none(),
+			"{:?}",
+			finished.causes
+		);
 	} else {
 		assert_eq!(finished.control.as_str(), "PAUSED");
 		assert!(recorded.is_empty(), "{recorded:?}");
 		assert!(
 			finished
-				.error
-				.as_deref()
+				.causes
+				.wait_detail()
 				.is_some_and(|error| error.contains("HTTP 429"))
 		);
 	}
@@ -1401,8 +1418,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(world.mcp.sessions_issued(), 0);
 
 	// A real Native worker stores the current structured contract in the
-	// database for the Run step and both of its samples.
-	let versions: Vec<(i32, i32)> = sqlx::query_as(
+	// database for the Run step and both of its samples. The step records the
+	// Native revision pinned at admission (4); a sample renders no Native
+	// history, so it keeps the original Native number (3, #1627).
+	let mut versions: Vec<(i32, i32)> = sqlx::query_as(
 		&Query::select()
 			.columns(["projection_version", "harness_contract"])
 			.from("inference_usage")
@@ -1412,7 +1431,8 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	.fetch_all(world.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(versions, [(3, 5); 3]);
+	versions.sort_unstable();
+	assert_eq!(versions, [(3, 5), (3, 5), (4, 5)]);
 
 	let provenance: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> =
 		sqlx::query_as(
@@ -1469,12 +1489,40 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 				.get_with_db(tx)
 				.await?;
 			record.phase = serde_json::from_value(json!(waiting.phase()))?;
-			record.pending = waiting.stored_pending().unwrap().into();
-			record.context = serde_json::to_value(&waiting.context)?.into();
-			record.lease_owner = None;
-			record.lease_until = None;
-			record.ledger_worker_ready = true;
-			RunRecord::objects().update_with_conn(tx, &record).await?;
+			let pending = waiting.stored_pending().unwrap();
+			let context = serde_json::to_value(&waiting.context)?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					record.id,
+				)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("phase", waiting.phase().as_str())
+						.value("pending", pending)
+						.value("context", context)
+						.value_expr(
+							reinhardt::query::Alias::new("lease_owner"),
+							reinhardt::query::Expr::null(),
+						)
+						.value("ledger_worker_ready", true)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(record.id)),
+						);
+				},
+			)
+			.await?;
+			{
+				use aidash_server::apps::execution::models::RunLease;
+				RunLease::objects()
+					.filter(RunLease::field_run_id().eq(world.run.id))
+					.delete_with_conn(tx)
+					.await?;
+			}
 			Ok(())
 		})
 		.await
@@ -1961,7 +2009,15 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	});
 	assert_eq!(original_send.input, expected_input);
 	worker.stop().await;
-	world.f.store.plugin_sessions.close(world.run.id).await;
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		world
+			.f
+			.store
+			.plugin_sessions
+			.close(outside, world.run.id)
+			.await;
+	}))
+	.await;
 	let consumed_at = expire_worker_lease_and_admitted_approval(&world, tool_approval).await;
 
 	if modern_sampling {

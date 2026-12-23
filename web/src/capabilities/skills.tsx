@@ -9,7 +9,6 @@ type Skill = {
   skill_id: string;
   name: string;
   description: string;
-  digest: string;
   origin: string;
 };
 type Read = {
@@ -45,8 +44,8 @@ export function SkillFiles({ run }: { run: string }) {
       const result = await post<Read>(
         `/executions/${run}/skills/${path ? "read" : "load"}`,
         path
-          ? { skill_id: skill.skill_id, digest: skill.digest, path, offset }
-          : { skill_id: skill.skill_id, expected_digest: skill.digest },
+          ? { skill_id: skill.skill_id, path, offset }
+          : { skill_id: skill.skill_id },
       );
       setSelected(skill);
       setRead(result);
@@ -74,9 +73,7 @@ export function SkillFiles({ run }: { run: string }) {
           <article key={skill.skill_id}>
             <strong>{skill.name}</strong>
             <p>{skill.description}</p>
-            <Hint>
-              {skill.origin} · {skill.digest}
-            </Hint>
+            <Hint>{skill.origin}</Hint>
             <Button
               variant="outline"
               type="button"

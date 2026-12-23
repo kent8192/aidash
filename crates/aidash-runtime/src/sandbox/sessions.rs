@@ -102,6 +102,7 @@ impl Sessions {
 			if stopping && self.drained() {
 				return Ok(());
 			}
+			// allow-same-task-mux: pure in-memory sandbox session supervisor waits on stop watch, Notify, and JoinSet completion; no DB tx, provider, or Runner work
 			tokio::select! {
 			 _=stop.changed(),if !stopping=>{self.close();stopping=true;},
 			 result=self.next()=>observe(result),

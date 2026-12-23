@@ -26,11 +26,10 @@ pub(crate) fn context_size(input: &RunInput) -> usize {
 }
 
 pub(crate) fn closing(run: &crate::domain::Run) -> bool {
-	use crate::domain::{RunControl, RunState};
-	run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| matches!(&run.state, RunState::ToolCall(state) if state.finalizing)
-		|| run.state.failure_delivery()
+	matches!(
+		run.input_admission(false, true, false),
+		aidash_domain::run_state::InputAdmission::Refuse(_)
+	)
 }
 
 pub(crate) fn require_admission(
@@ -39,17 +38,17 @@ pub(crate) fn require_admission(
 	ledger_ready: bool,
 	leased: bool,
 ) -> Result<()> {
-	if task_terminal || closing(run) {
-		return Err(Error::Conflict(
+	match run.input_admission(task_terminal, ledger_ready, leased) {
+		aidash_domain::run_state::InputAdmission::Accept => Ok(()),
+		aidash_domain::run_state::InputAdmission::Refuse(_) => Err(Error::Conflict(
 			"run message was not accepted because the run is completing or terminal".into(),
-		));
-	}
-	if !ledger_ready && leased {
-		return Err(Error::Conflict(
+		)),
+		aidash_domain::run_state::InputAdmission::Defer(
+			aidash_domain::run_state::InputDeferral::UnfencedWorkerLease,
+		) => Err(Error::Conflict(
 			"run is leased by a worker without input ledger fencing".into(),
-		));
+		)),
 	}
-	Ok(())
 }
 
 /// Highest input sequence covered by both a committed run-message summary and
@@ -77,9 +76,11 @@ mod tests {
 		summary_seq: i64,
 		observed_seq: i64,
 	) -> crate::domain::Run {
-		let mut context = crate::context::Context::default();
-		context.run_message_summary = summary.to_owned();
-		context.run_message_summary_seq = summary_seq;
+		let context = crate::context::Context {
+			run_message_summary: summary.to_owned(),
+			run_message_summary_seq: summary_seq,
+			..Default::default()
+		};
 		crate::domain::Run {
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
@@ -99,9 +100,8 @@ mod tests {
 			revision: 0,
 			observed_input_seq: observed_seq,
 			ledger_worker_ready: true,
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}

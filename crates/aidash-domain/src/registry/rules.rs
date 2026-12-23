@@ -58,6 +58,16 @@ pub fn digest(value: &Value) -> String {
 	format!("sha256:{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
+/// Syntax of a Registry digest. Content equality still requires checking the pin.
+pub fn valid_digest(digest: &str) -> bool {
+	digest.strip_prefix("sha256:").is_some_and(|hex| {
+		hex.len() == 64
+			&& hex
+				.bytes()
+				.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+	})
+}
+
 pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 	let object = overrides
 		.as_object()
@@ -78,47 +88,6 @@ pub fn overlay_config(target: &mut Value, overrides: &Value) -> Result<()> {
 		.ok_or_else(|| Error::Invalid("entity config must be an object".into()))?;
 	for (key, value) in object {
 		target.insert(key.clone(), value.clone());
-	}
-	Ok(())
-}
-
-pub fn validate_override_keys(kind: &str, overrides: &Value) -> Result<()> {
-	let object = overrides
-		.as_object()
-		.ok_or_else(|| Error::Invalid("installation config must be an object".into()))?;
-	let allowed: &[&str] = match kind {
-		"agent" => &[
-			"model",
-			"instructions",
-			"bindings",
-			"remove_default",
-			"exposure",
-		],
-		"external_agent" => &["harness", "model", "guidance"],
-		"model" => &[
-			"provider",
-			"model_id",
-			"endpoint",
-			"provider_credential",
-			"reasoning_effort",
-			"context_window",
-			"modalities",
-			"cost",
-			"request_timeout_secs",
-			"streaming",
-			"stream_stall_timeout_secs",
-		],
-		"bundle" | "source" | "external_service" | "playbook" => &[],
-		"skill" => &["instructions"],
-		// ToolConfig uses a tagged, deny_unknown_fields contract. The merged
-		// effective configuration is validated by Registry before any write.
-		"tool" => &["transport", "narrow"],
-		_ => return Err(Error::Invalid("unsupported installation kind".into())),
-	};
-	if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-		return Err(Error::Invalid(format!(
-			"{kind} installation cannot override {key}"
-		)));
 	}
 	Ok(())
 }

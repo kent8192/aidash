@@ -6,7 +6,9 @@
 mod common;
 use aidash_application::{
 	Error, Result,
-	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+	plan_connections::{
+		Authorization, ExchangeRequest, Issued, RefreshFailure, Repository, Service,
+	},
 	provider_access::{Context, KeyMaterialReader, ProviderAccess, Source},
 	provider_credentials::Store,
 	tenancy::TenancyScope,
@@ -49,13 +51,20 @@ struct Consent {
 }
 #[derive(Default)]
 struct Calls {
+	exchange_requests: usize,
 	exchanges: usize,
 	refreshes: usize,
 	spent: Vec<String>,
 	revoked: Vec<String>,
 }
+#[derive(Default)]
+struct ExchangeGate {
+	entered: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+}
 #[derive(Clone, Default)]
 struct FakeOpenAi {
+	delay: Arc<Mutex<Option<Arc<ExchangeGate>>>>,
 	codes: Arc<Mutex<BTreeMap<String, Consent>>>,
 	/// The nonce each issued ID token carries.
 	id_tokens: Arc<Mutex<BTreeMap<String, String>>>,
@@ -97,6 +106,12 @@ fn tokens(n: usize, id_token: Option<String>) -> Issued {
 #[async_trait]
 impl Authorization for FakeOpenAi {
 	async fn exchange(&self, request: ExchangeRequest<'_>) -> Result<Issued> {
+		self.calls.lock().unwrap().exchange_requests += 1;
+		let gate = self.delay.lock().unwrap().take();
+		if let Some(gate) = gate {
+			gate.entered.notify_one();
+			gate.resume.notified().await;
+		}
 		let rejected = || Error::Invalid("Sign in with ChatGPT rejected the authorization".into());
 		// Codes are single-use whether or not the exchange succeeds.
 		let consent = self
@@ -177,6 +192,7 @@ impl Authorization for FakeOpenAi {
 			slug: "gpt-5.5".into(),
 			display_name: "GPT-5.5".into(),
 			context_window: 400_000,
+			max_context_window: None,
 			max_output_tokens: 128_000,
 			defaulted: false,
 		}])
@@ -547,9 +563,12 @@ async fn map(fixture: &Fixture, session: &str, subject: &str) -> (u16, String) {
 		.unwrap_or_default();
 	(status, context)
 }
-/// Starts a pasted-URL authorization and consents at the fake OpenAI; returns
-/// the address the browser fails to load.
-async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
+struct Attempt {
+	id: String,
+	callback: String,
+}
+
+async fn start(fixture: &Fixture, session: &str, context: &str) -> Attempt {
 	let response = send(
 		fixture,
 		session,
@@ -562,10 +581,15 @@ async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
 	let started = json_body(&response);
 	assert_eq!(response.status(), 200, "{started}");
 	assert_eq!(response.headers()["cache-control"], "no-store");
-	assert_eq!(
-		started["redirect_uri"],
-		"http://127.0.0.1:1457/auth/callback"
-	);
+	let redirect = started["redirect_uri"].as_str().unwrap();
+	let parsed = reqwest::Url::parse(redirect).unwrap();
+	assert_eq!(parsed.scheme(), "http");
+	assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+	assert_eq!(parsed.path(), "/auth/callback");
+	assert!(parsed.port().is_some());
+	if started["listening"] == false {
+		assert_eq!(parsed.port(), Some(1457));
+	}
 	let url = started["authorization_url"].as_str().unwrap();
 	let query: BTreeMap<_, _> = reqwest::Url::parse(url)
 		.unwrap()
@@ -575,7 +599,69 @@ async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
 	assert!(query["ext_agent_host_id"].starts_with("urn:uuid:"));
 	assert_eq!(query["redirect_uri"], started["redirect_uri"]);
 	let (code, state, client) = fixture.openai.consent(url);
-	format!("http://127.0.0.1:1457/auth/callback?code={code}&state={state}&client_id={client}")
+	Attempt {
+		id: started["attempt_id"].as_str().unwrap().to_owned(),
+		callback: format!("{redirect}?code={code}&state={state}&client_id={client}"),
+	}
+}
+async fn consent(fixture: &Fixture, session: &str, context: &str) -> String {
+	start(fixture, session, context).await.callback
+}
+async fn receive(
+	fixture: &Fixture,
+	session: &str,
+	context: &str,
+	attempt: &Attempt,
+	receipt: Option<&str>,
+) -> TestResponse {
+	send(
+		fixture,
+		session,
+		context,
+		"POST",
+		&format!("{PLAN}/authorizations/received"),
+		json!({"attempt_id":attempt.id, "receipt":receipt}),
+	)
+	.await
+}
+async fn visit_callback(attempt: &Attempt) -> String {
+	let response = reqwest::Client::builder()
+		.no_proxy()
+		.build()
+		.unwrap()
+		.get(&attempt.callback)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), 200);
+	assert_eq!(response.headers()["cache-control"], "no-store");
+	let page = response.text().await.unwrap();
+	assert!(!page.contains("code-"));
+	assert!(page.contains(&format!(r#","{ORIGIN}");"#)));
+	let message = page
+		.split_once("postMessage(")
+		.unwrap()
+		.1
+		.split_once("},")
+		.unwrap()
+		.0;
+	let message: Value = serde_json::from_str(&format!("{message}}}")).unwrap();
+	assert_eq!(message["attempt_id"], attempt.id);
+	assert_eq!(message["type"], "aidash.plan");
+	message["receipt"].as_str().unwrap().to_owned()
+}
+async fn assert_closed(callback: &str) {
+	let uri = reqwest::Url::parse(callback).unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		while tokio::net::TcpStream::connect(("127.0.0.1", uri.port().unwrap()))
+			.await
+			.is_ok()
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("the retired listener was still accepting callbacks");
 }
 async fn complete(fixture: &Fixture, session: &str, context: &str, callback: &str) -> TestResponse {
 	send(
@@ -609,6 +695,164 @@ async fn table_text(f: &Federation, table: &str) -> String {
 		.unwrap()
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn loopback_requires_both_the_callback_receipt_and_the_starting_session(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let attempt = start(&fixture, "browser-a", &context).await;
+	// Browser B follows the shared consent link. Only B sees this response.
+	let proof = visit_callback(&attempt).await;
+	assert_closed(&attempt.callback).await;
+	for candidate in [None, Some(attempt.id.as_str()), Some("invalid")] {
+		let poll = receive(&fixture, "browser-a", &context, &attempt, candidate).await;
+		assert_eq!(poll.status(), 200);
+		assert_eq!(json_body(&poll), json!({"completed": null}));
+	}
+	assert_eq!(
+		receive(&fixture, "browser-b", &context, &attempt, Some(&proof))
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 0);
+	assert!(fixture.store.plaintexts().is_empty());
+	assert_eq!(table_text(&fixture.f, "plan_connections").await, "");
+
+	// A new attempt in the original browser can redeem its own receipt once.
+	let own = start(&fixture, "browser-a", &context).await;
+	assert_ne!(attempt.id, own.id);
+	let receipt = visit_callback(&own).await;
+	assert_ne!(receipt, proof);
+	let stale = receive(&fixture, "browser-a", &context, &attempt, Some(&proof)).await;
+	assert_eq!(stale.status(), 409);
+	let wrong = receive(&fixture, "browser-a", &context, &own, Some(&proof)).await;
+	assert_eq!(json_body(&wrong), json!({"completed": null}));
+	let malformed = complete(&fixture, "browser-a", &context, "invalid").await;
+	assert_eq!(malformed.status(), 400);
+	let result = receive(&fixture, "browser-a", &context, &own, Some(&receipt)).await;
+	assert_eq!(result.status(), 200);
+	assert_eq!(json_body(&result)["completed"]["outcome"], "connected");
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	assert_eq!(
+		receive(&fixture, "browser-a", &context, &own, Some(&receipt))
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(
+		complete(&fixture, "browser-a", &context, &own.callback)
+			.await
+			.status(),
+		409
+	);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 1);
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn loopback_survives_an_earlier_exchange_completing_after_replacement(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	// Both reconnects must use the same issued client.
+	connect(&fixture, "browser-a", &context).await;
+	let first = start(&fixture, "browser-a", &context).await;
+	let gate = Arc::new(ExchangeGate::default());
+	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
+	let (earlier, next) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		tokio::join!(
+			complete(&fixture, "browser-a", &context, &first.callback),
+			async {
+				gate.entered.notified().await;
+				let next = start(&fixture, "browser-a", &context).await;
+				gate.resume.notify_one();
+				next
+			}
+		)
+	})
+	.await
+	.unwrap();
+	assert_eq!(earlier.status(), 200);
+	let wrong = send(
+		&fixture,
+		"browser-a",
+		&context,
+		"POST",
+		&format!("{PLAN}/authorizations/complete"),
+		json!({"callback_url": next.callback, "attempt_id":first.id}),
+	)
+	.await;
+	assert_eq!(wrong.status(), 400);
+	let proof = visit_callback(&next).await;
+	assert_eq!(
+		receive(&fixture, "browser-a", &context, &first, Some(&proof))
+			.await
+			.status(),
+		409
+	);
+	let response = receive(&fixture, "browser-a", &context, &next, Some(&proof)).await;
+	assert_eq!(response.status(), 200, "{}", json_body(&response));
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 3);
+	fixture.cleanup().await;
+}
+
+#[rstest::rstest]
+#[case::paste_first(false)]
+#[case::receipt_first(true)]
+#[tokio::test]
+async fn loopback_competing_completion_returns_conflict_without_a_second_exchange(
+	#[case] redeem_first: bool,
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let attempt = start(&fixture, "browser-a", &context).await;
+	let proof = visit_callback(&attempt).await;
+	let gate = Arc::new(ExchangeGate::default());
+	*fixture.openai.delay.lock().unwrap() = Some(gate.clone());
+	let submit = async |redeem: bool| {
+		if redeem {
+			receive(&fixture, "browser-a", &context, &attempt, Some(&proof)).await
+		} else {
+			complete(&fixture, "browser-a", &context, &attempt.callback).await
+		}
+	};
+	let (winner, loser) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		tokio::join!(submit(redeem_first), async {
+			gate.entered.notified().await;
+			let loser = submit(!redeem_first).await;
+			gate.resume.notify_one();
+			loser
+		})
+	})
+	.await
+	.unwrap();
+	assert_eq!(winner.status(), 200);
+	assert_eq!(loser.status(), 409);
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 1);
+	assert_eq!(fixture.store.plaintexts().len(), 1);
+	let status = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
+	assert_eq!(json_body(&status)["connection"]["state"], "active");
+	fixture.cleanup().await;
+}
+
 /// A disconnect ends every pending attempt, whether it would reconnect or
 /// connect for the first time, so a callback that arrives afterwards
 /// connects nothing.
@@ -627,6 +871,7 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	// A first-time attempt is pending when the owner disconnects; there is
 	// nothing to disconnect yet, but the attempt still ends.
 	let first = consent(&fixture, "browser-a", &context).await;
+	let other = consent(&fixture, "browser-b", &context).await;
 	let none = send(
 		&fixture,
 		"browser-a",
@@ -637,15 +882,29 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	)
 	.await;
 	assert_eq!(none.status(), 404);
+	assert_closed(&first).await;
+	assert_closed(&other).await;
 	assert_eq!(
 		complete(&fixture, "browser-a", &context, &first)
 			.await
 			.status(),
-		401
+		409
 	);
 	// A reconnect attempt is pending when the owner disconnects.
 	let connected = connect(&fixture, "browser-a", &context).await;
 	let late = consent(&fixture, "browser-a", &context).await;
+	let second = start(&fixture, "browser-b", &context).await;
+	let stale = send(
+		&fixture,
+		"browser-a",
+		&context,
+		"DELETE",
+		PLAN,
+		json!({"expected_revision": -1}),
+	)
+	.await;
+	assert_eq!(stale.status(), 409);
+	let proof = visit_callback(&second).await;
 	let disconnected = send(
 		&fixture,
 		"browser-a",
@@ -656,14 +915,110 @@ async fn a_disconnect_ends_the_pending_attempts_of_its_owner(
 	)
 	.await;
 	assert_eq!(disconnected.status(), 200);
+	assert_closed(&late).await;
+	assert_eq!(
+		receive(&fixture, "browser-b", &context, &second, Some(&proof))
+			.await
+			.status(),
+		409
+	);
 	assert_eq!(
 		complete(&fixture, "browser-a", &context, &late)
 			.await
 			.status(),
-		401
+		409
 	);
 	let status = send(&fixture, "browser-a", &context, "GET", PLAN, Value::Null).await;
 	assert_eq!(json_body(&status)["connection"], Value::Null);
+	fixture.cleanup().await;
+}
+
+/// A different HTTP replica shares PostgreSQL but cannot see this process's sockets.
+#[tokio::test]
+async fn loopback_disconnect_in_another_process_retires_the_listeners() {
+	const CHILD_DB: &str = "AIDASH_TEST_PLAN_DISCONNECT_DB";
+	if let Ok(url) = std::env::var(CHILD_DB) {
+		let pool = sqlx::PgPool::connect(&url).await.unwrap();
+		let store = Arc::new(MemoryStore::default());
+		let service = Service {
+			repository: Arc::new(NativeRepository {
+				pool: pool.clone().into(),
+				node: "aidash://execution-test".into(),
+			}),
+			store: store.clone(),
+			reader: store,
+			authorization: Arc::new(FakeOpenAi::default()),
+		};
+		let owner = aidash_application::plan_connections::Owner {
+			tenant: "alpha".into(),
+			subject: "alice".into(),
+		};
+		assert!(matches!(
+			service.disconnect(&owner, 1, "fixture").await,
+			Err(Error::NotFound(_))
+		));
+		pool.close().await;
+		return;
+	}
+
+	let parts = Parts::default();
+	let application = plan_application::partial_1(parts.clone()).await;
+	let fixture = Fixture::new(application.clone(), parts);
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	let idle = start(&fixture, "browser-a", &context).await;
+	let late = start(&fixture, "browser-b", &context).await;
+	let rows = table_text(&fixture.f, "plan_authorizations").await;
+	for attempt in [&idle, &late] {
+		assert!(rows.contains(&attempt.id));
+		let port = reqwest::Url::parse(&attempt.callback)
+			.unwrap()
+			.port()
+			.unwrap();
+		drop(
+			tokio::net::TcpStream::connect(("127.0.0.1", port))
+				.await
+				.unwrap(),
+		);
+	}
+	let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+	child
+		.args([
+			"--exact",
+			"loopback_disconnect_in_another_process_retires_the_listeners",
+		])
+		.env(CHILD_DB, &fixture.url)
+		.kill_on_drop(true);
+	let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"{}",
+		String::from_utf8_lossy(&output.stdout)
+	);
+	assert_eq!(table_text(&fixture.f, "plan_authorizations").await, "");
+
+	// Race a callback against propagation, without polling either attempt.
+	let response = reqwest::Client::builder()
+		.no_proxy()
+		.timeout(std::time::Duration::from_secs(10))
+		.build()
+		.unwrap()
+		.get(&late.callback)
+		.send()
+		.await;
+	match response {
+		Ok(response) => {
+			assert_eq!(response.status(), 410);
+			assert!(!response.text().await.unwrap().contains("postMessage"));
+		}
+		Err(error) => assert!(!error.is_timeout(), "listener hung after disconnect"),
+	}
+	assert_closed(&idle.callback).await;
+	assert_closed(&late.callback).await;
+	assert_eq!(fixture.openai.calls.lock().unwrap().exchange_requests, 0);
+	fixture.cleanup().await;
 }
 
 #[rstest::rstest]
@@ -769,34 +1124,37 @@ async fn callbacks_complete_only_in_the_starting_session_and_only_once(
 	// Another session of the same person cannot complete it, and the
 	// attempt is consumed.
 	let other = complete(&fixture, "browser-b", &context, &callback).await;
-	assert_eq!(other.status(), 401);
+	assert_eq!(other.status(), 409);
 	let replay = complete(&fixture, "browser-a", &context, &callback).await;
-	assert_eq!(replay.status(), 401);
+	assert_eq!(replay.status(), 409);
 	assert_eq!(fixture.openai.calls.lock().unwrap().exchanges, 0);
 
 	// A URL for another redirect target is refused before any exchange.
 	let callback = consent(&fixture, "browser-a", &context).await;
-	let moved = callback.replace("127.0.0.1:1457", "127.0.0.1:1458");
-	let refused = complete(&fixture, "browser-a", &context, &moved).await;
+	let mut moved = reqwest::Url::parse(&callback).unwrap();
+	let port = moved.port().unwrap();
+	moved
+		.set_port(Some(if port == 1458 { 1457 } else { 1458 }))
+		.unwrap();
+	let refused = complete(&fixture, "browser-a", &context, moved.as_str()).await;
 	assert_eq!(refused.status(), 400);
 	assert_eq!(fixture.openai.calls.lock().unwrap().exchanges, 0);
 
 	// A declined consent stores nothing.
 	let callback = consent(&fixture, "browser-a", &context).await;
-	let state = reqwest::Url::parse(&callback)
-		.unwrap()
+	let mut denial = reqwest::Url::parse(&callback).unwrap();
+	let state = denial
 		.query_pairs()
 		.find(|(name, _)| name == "state")
 		.unwrap()
 		.1
 		.into_owned();
-	let declined = complete(
-		&fixture,
-		"browser-a",
-		&context,
-		&format!("http://127.0.0.1:1457/auth/callback?error=access_denied&state={state}"),
-	)
-	.await;
+	denial
+		.query_pairs_mut()
+		.clear()
+		.append_pair("error", "access_denied")
+		.append_pair("state", &state);
+	let declined = complete(&fixture, "browser-a", &context, denial.as_str()).await;
 	assert_eq!(declined.status(), 200);
 	assert_eq!(json_body(&declined)["outcome"], "denied");
 	assert!(fixture.store.plaintexts().is_empty());
@@ -1132,48 +1490,48 @@ async fn materialize_plan_run(f: &Federation, run: Uuid) {
 		.await
 		.unwrap();
 	let node = common::default_node(&f.store, "alpha").await;
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new("task_executions"))
-		.columns(
-			[
-				"id",
-				"task_id",
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"context",
-				"tenant",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(
-			Query::select()
-				.expr(Expr::value(run))
-				.expr(Expr::value(task.id))
-				.expr(Expr::value(thread.id))
-				.expr(Expr::value(node.to_string()))
-				.expr(Expr::value(node.node.as_str()))
-				.expr(Expr::value("plan-agent"))
-				.expr(Expr::value("1.0.0"))
-				.expr(Expr::value(json!(
-					aidash_server::context::Context::default()
-				)))
-				.expr(Expr::value("alpha"))
-				.to_owned(),
-		)
-		.build(PostgresQueryBuilder);
-	let mut tx = f
-		.store
-		.control_pool
-		.begin(&scope)
-		.await
-		.unwrap()
-		.into_executor()
-		.await
-		.unwrap();
-	tx.execute(&sql, convert_values(values)).await.unwrap();
+	let mut tx = f.store.control_pool.begin(&scope).await.unwrap();
+	aidash_server::database::lock_order::execute_insert_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"context",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(node.to_string()))
+						.expr(Expr::value(node.node.as_str()))
+						.expr(Expr::value("plan-agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value(json!(
+							aidash_server::context::Context::default()
+						)))
+						.expr(Expr::value("alpha"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 }
 
@@ -1263,7 +1621,12 @@ async fn connections_serve_only_the_identity_that_connected_them(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
 
 	set_disabled(&f, "plan-connection-alice", true).await;
 	assert_eq!(
@@ -1281,7 +1644,11 @@ async fn connections_serve_only_the_identity_that_connected_them(
 	));
 	// A Run admitted before is stopped at its next call as well.
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// Identity Disablement only paused it.
@@ -1333,9 +1700,21 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	connect(&fixture, "browser-a", &owners).await;
 	let admitted = Uuid::new_v4();
 	admit_alice(&f, &snapshot, admitted).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(pin.identity, identity_of(&f, "plan-connection-alice").await);
 
 	set_disabled(&f, "plan-connection-alice", true).await;
@@ -1356,36 +1735,173 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	};
 	// The same connection, now B's: A's Run is refused at every entry.
 	assert_eq!(
-		pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-			.await
-			.unwrap(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt
+			)
+			.await,
+		))
+		.await
+		.unwrap(),
 		pin
 	);
 	assert!(matches!(
-		access.check(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.check(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access.resolve(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access
-			.plan_rejected(
-				&context(admitted),
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context(admitted),
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A Run admitted for B uses B's tokens.
 	let current = Uuid::new_v4();
 	admit_alice(&f, &snapshot, current).await.unwrap();
-	let resolved = access
-		.resolve(&context(current), endpoint, &source)
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				access
+					.resolve(outside, &context(current), endpoint, &source)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-2");
+	fixture.cleanup().await;
+}
+
+/// #1823, ADR 0224: a Plan call records its disclosure without waiting for a
+/// transaction that reads the Run row, as a memory job's evidence check did,
+/// and two calls that race on one Run record it once.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	use aidash_server::apps::execution::models::Event;
+	use reinhardt::db::orm::Model;
+	let fixture = Fixture::new(application, parts);
+	let f = fixture.f.clone();
+	let snapshot = snapshot(&f).await;
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	connect(&fixture, "browser-a", &context).await;
+	let run = Uuid::new_v4();
+	admit_alice(&f, &snapshot, run).await.unwrap();
+	let mut reader = f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	let read: Option<i32> = aidash_server::database::lock_order::scalar_optional(
+		reader.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
+			.expr(Expr::value(1_i32))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert!(read.is_some(), "the reader holds the Run row");
+	let access = AdmittedAccess {
+		store: f.store.clone(),
+	};
+	let call = Context {
+		tenant: "alpha".into(),
+		run: Some(run),
+		..Context::default()
+	};
+	let source = Source::Plan {
+		provider: "chatgpt".into(),
+	};
+	let endpoint = Provider::Chatgpt.base_url();
+	let first_access = AdmittedAccess {
+		store: f.store.clone(),
+	};
+	let first_call = call.clone();
+	let first_source = source.clone();
+	let first_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				first_access
+					.resolve(outside, &first_call, endpoint, &first_source)
+					.await
+			},
+		),
+	));
+	let second_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| access.resolve(outside, &call, endpoint, &source).await,
+		),
+	));
+	let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		(first_task.await.unwrap(), second_task.await.unwrap())
+	})
+	.await
+	.expect("a Plan call does not wait for a reader of its Run");
+	assert_eq!(first.unwrap().bearer.expose_secret(), "plan-access-1");
+	assert_eq!(second.unwrap().bearer.expose_secret(), "plan-access-1");
+	reader.rollback().await.unwrap();
+	let recorded = f
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("alpha").unwrap(), async |tx| {
+			let events = Event::objects()
+				.filter(Event::field_kind().eq("execution.plan_connection_used".to_owned()))
+				.all_with_executor(tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			Ok(events
+				.iter()
+				.filter(|event| event.data.0["run_id"] == json!(run))
+				.count())
+		})
+		.await
+		.unwrap();
+	assert_eq!(recorded, 1, "one disclosure record per Run");
 	fixture.cleanup().await;
 }
 
@@ -1519,9 +2035,21 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		));
 	}
 	admit_once(run, "alice", false).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", run, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				run,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 
 	// The Run's calls use the owner's access token.
 	let access = AdmittedAccess {
@@ -1536,8 +2064,19 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-1");
 	// The same pinned Run after a restart with a different Deployment policy or Store.
 	for (has_store, reason) in [
@@ -1574,20 +2113,31 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		drop(tx);
 		let access = AdmittedAccess { store };
 		assert!(
-			matches!(access.resolve(&context, endpoint, &source).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
+			matches!(aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| access.resolve(outside, &context, endpoint, &source).await)).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
 		);
 	}
 	// A rejected access token forces one refresh.
 	assert!(
-		access
-			.plan_rejected(
-				&context,
-				aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
-			)
-			.await
-			.unwrap()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.plan_rejected(
+					outside,
+					&context,
+					aidash_domain::plan_connections::Disposition::RefreshThenReconnect,
+				)
+				.await,
+		))
+		.await
+		.unwrap()
 	);
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-101");
 	{
 		use aidash_server::apps::execution::models::Event;
@@ -1655,7 +2205,13 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				})
 				.await
 				.unwrap();
-			let result = access.resolve(&other, endpoint, &source).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| access.resolve(outside, &other, endpoint, &source).await,
+				),
+			)
+			.await;
 			if forbid {
 				assert!(
 					result
@@ -1702,14 +2258,27 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		..Context::default()
 	};
 	assert!(matches!(
-		access.resolve(&maintenance, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &maintenance, endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotAdmitted))
 	));
 	let unpinned = Context {
 		run: Some(Uuid::new_v4()),
 		..context.clone()
 	};
-	assert!(access.resolve(&unpinned, endpoint, &source).await.is_err());
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &unpinned, endpoint, &source).await
+		))
+		.await
+		.is_err()
+	);
 
 	// Disconnecting deletes the pin, so the admitted Run fails at its next call.
 	let status = json_body(
@@ -1736,7 +2305,11 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	.await;
 	assert_eq!(disconnected.status(), 200);
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A remote admission contributes the strictest policy instead of refusing the Run.
@@ -1770,14 +2343,24 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.await
 			.unwrap();
 		let strict = aidash_domain::data_protection::DataProtection::strictest();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 		assert!(
-			access
-				.check(&context, endpoint, &source)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("forbids ChatGPT subscriptions")
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.check(outside, &context, endpoint, &source).await
+			))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("forbids ChatGPT subscriptions")
 		);
 		// A task materialized as a remote output has the same unknown source
 		// policy, independently of an incoming Run admission receipt.
@@ -1828,7 +2411,15 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			})
 			.await
 			.unwrap();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 	}
 	fixture.cleanup().await;
 }
@@ -1879,6 +2470,8 @@ async fn without_a_postgres_store_plan_status_explains_the_refusal(
 
 #[path = "plan_connections/journey.rs"]
 mod journey;
+#[path = "plan_connections/offload.rs"]
+mod offload;
 
 /// Interrupts the caller at the real Store commit boundary, without returning
 /// an error to the service (which would exercise its graceful cleanup instead).
@@ -1957,6 +2550,16 @@ async fn durable_service(f: &Federation, openai: &FakeOpenAi) -> Service {
 	}
 }
 
+async fn expire_refresh_claim(pool: &aidash_server::database::native::Pool, connection: Uuid) {
+	sqlx::query(
+		"UPDATE plan_connection_refresh_claims SET lease_until = clock_timestamp() - interval '1 second' WHERE plan_connection_id = $1",
+	)
+	.bind(connection)
+	.execute(pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
 async fn connect_durable(
 	fixture: &Fixture,
 	service: &Service,
@@ -1966,13 +2569,13 @@ async fn connect_durable(
 		tenant: "alpha".into(),
 		subject: "alice".into(),
 	};
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let saved_client = scope
-		.owned(Provider::Chatgpt)
+	let saved_client = service
+		.repository
+		.read_snapshot(&owner)
 		.await
 		.unwrap()
+		.row
 		.map(|row| row.client_id);
-	scope.commit().await.unwrap();
 	let request = plans::begin(
 		"urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60",
 		1457,
@@ -2004,14 +2607,28 @@ async fn connect_durable(
 		)
 		.await
 		.unwrap();
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let mut row = scope.owned(Provider::Chatgpt).await.unwrap().unwrap();
-	row.access_expires_at = chrono::Utc::now();
-	scope
-		.save(&row, "fixture.expired", "fixture")
+	let mut row = service
+		.repository
+		.read_snapshot(&owner)
 		.await
+		.unwrap()
+		.row
 		.unwrap();
-	scope.commit().await.unwrap();
+	let expected_revision = row.revision;
+	row.access_expires_at = chrono::Utc::now();
+	assert!(
+		service
+			.repository
+			.save_state(
+				&owner,
+				expected_revision,
+				&row,
+				"fixture.expired",
+				"fixture"
+			)
+			.await
+			.unwrap()
+	);
 	row
 }
 
@@ -2069,17 +2686,17 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		tenant: row.tenant.clone(),
 		subject: row.subject.clone(),
 	};
-	let mut scope = restarted.repository.begin(&owner).await.unwrap();
 	assert_eq!(
-		scope
-			.owned(Provider::Chatgpt)
+		restarted
+			.repository
+			.read_snapshot(&owner)
 			.await
 			.unwrap()
+			.row
 			.unwrap()
 			.pinned_version,
 		row.pinned_version
 	);
-	scope.commit().await.unwrap();
 	let mut replacement_is_durable = false;
 	for version in encrypted
 		.versions(&row.tenant, &row.secret_resource)
@@ -2126,6 +2743,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		fixture.cleanup().await;
 		return;
 	}
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let recovered = restarted.bearer(pin).await;
 	if after_commit {
 		assert_eq!(recovered.unwrap().expose_secret(), "plan-access-101");
@@ -2172,5 +2790,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 
 #[path = "plan_connections/recovery.rs"]
 mod recovery;
+#[path = "plan_connections/serialization.rs"]
+mod serialization;
 #[path = "plan_connections/upstream.rs"]
 mod upstream;

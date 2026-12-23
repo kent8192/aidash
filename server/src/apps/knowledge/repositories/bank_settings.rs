@@ -27,11 +27,13 @@
 //! These bounds are for the
 //! canonical built-in version; explicit providers retain their own policies.
 use super::{access::Lease, native_memory::bank_id};
+use crate::database::lock_order::{
+	self, GatewayLock, LockKey, LockMode, LockResource, NonBlocking,
+};
 use crate::{Error, Result, database::native};
 use aidash_domain::{memory::Bank, registry::EntityRef};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Func, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,35 +46,114 @@ pub(crate) async fn get(lease: &mut Lease<'_>, bank: &Bank) -> Result<Option<Set
 	let Some(id) = bank_id(lease, bank, false).await? else {
 		return Ok(None);
 	};
+	get_by_id(lease, id).await
+}
+
+pub(crate) async fn get_by_id(lease: &mut Lease<'_>, id: uuid::Uuid) -> Result<Option<Settings>> {
 	let mut settings = Query::select();
 	settings
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_bank_settings"))
 		.and_where(Expr::col("bank_id").eq(Expr::value(id)));
-	if crate::database::gateway_locks::deployment(lease.tx()) {
-		settings.lock(LockType::Share);
-	} else if !crate::database::gateway_locks::found(
-		&mut **lease.tx(),
-		"public.aidash_lock_bank_settings(?)",
-		vec![Expr::value(id).into()],
+	lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		settings,
+		GatewayLock::BankSettings(id).late(),
 	)
 	.await?
-	{
-		return Ok(None);
-	}
-	native::query(&settings.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **lease.tx())
+	.map(settings_of)
+	.transpose()
+}
+
+/// Take a bank's settings for update, waiting for a reader. Only a caller that
+/// changes the settings, or finds the bank without any, needs this.
+pub(crate) async fn lock_for_update(
+	lease: &mut Lease<'_>,
+	bank: uuid::Uuid,
+) -> Result<Option<Settings>> {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+	let keys = vec![LockKey::Uuid(bank)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryBankSettings, &keys);
+	lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankSettings,
+		keys,
+		LockMode::Update,
+		behavior,
+		query,
+		None,
+	)
+	.await?
+	.map(settings_of)
+	.transpose()
+}
+
+fn settings_of(row: native::Row) -> Result<Settings> {
+	Ok(Settings {
+		provider: EntityRef {
+			id: row.try_get("provider_id")?,
+			version: row.try_get("provider_version")?,
+		},
+		revision: row.try_get("revision")?,
+	})
+}
+
+/// Whether the bank's first settings are still to be written. A share lock on
+/// the missing row would have to be strengthened to write them.
+pub(crate) async fn is_unset(lease: &mut Lease<'_>, bank: uuid::Uuid) -> Result<bool> {
+	Ok(native::query(
+		&Query::select()
+			.column(Alias::new("bank_id"))
+			.from(Alias::new("memory_bank_settings"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **lease.tx())
+	.await?
+	.is_none())
+}
+
+/// Take what a policy change writes before anything authorizes it, because an
+/// authorization shares the settings and the bank. A bank without settings has
+/// no row to lock here; [`prepare_set`] then adds the first one without waiting.
+pub(crate) async fn claim_for_change(lease: &mut Lease<'_>, bank: &Bank) -> Result<()> {
+	let Some(id) = bank_id(lease, bank, false).await? else {
+		return Ok(());
+	};
+	lock_for_update(lease, id).await?;
+	lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(lease.tx(), id)
 		.await?
-		.map(|row| -> Result<Settings> {
-			Ok(Settings {
-				provider: EntityRef {
-					id: row.try_get("provider_id")?,
-					version: row.try_get("provider_version")?,
-				},
-				revision: row.try_get("revision")?,
-			})
-		})
-		.transpose()
+		.ok_or(Error::Forbidden)?;
+	super::memory_decay::lock_for_update(lease, id).await
+}
+
+/// Acquire `memory_bank_settings` for `Update` without waiting (`SKIP LOCKED`),
+/// returning `None` if missing or currently held by another transaction.
+pub(crate) async fn try_lock_for_update_skip_locked(
+	lease: &mut Lease<'_>,
+	bank: uuid::Uuid,
+) -> Result<Option<Settings>> {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+	lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankSettings,
+		vec![LockKey::Uuid(bank)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		None,
+	)
+	.await?
+	.map(settings_of)
+	.transpose()
 }
 
 /// Make the bank's next maintenance due at `at`, unless another transaction holds its
@@ -84,29 +165,40 @@ pub(crate) async fn schedule_maintenance(
 	bank: uuid::Uuid,
 	at: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-	if native::query(
-		&Query::select()
-			.column(Alias::new("bank_id"))
-			.from(Alias::new("memory_bank_settings"))
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?
-	.is_none()
-	{
-		return Ok(false);
+	let key = LockKey::Uuid(bank);
+	if !lock_order::is_held(
+		lease.tx(),
+		LockResource::MemoryBankSettings,
+		&key,
+		LockMode::Update,
+	) {
+		if lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBankSettings,
+			&key,
+			LockMode::KeyShare,
+		) {
+			// Avoid upgrading a Share lock already held by this transaction.
+			return Ok(false);
+		}
+		if try_lock_for_update_skip_locked(lease, bank)
+			.await?
+			.is_none()
+		{
+			return Ok(false);
+		}
 	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_bank_settings"))
-			.value(Alias::new("next_maintenance"), at)
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_update_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankSettings,
+		vec![key],
+		false,
+		|update| {
+			update
+				.value(Alias::new("next_maintenance"), at)
+				.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	Ok(true)
 }
@@ -123,6 +215,12 @@ pub(crate) async fn ensure(
 	bank: &Bank,
 	provider: &EntityRef,
 ) -> Result<Settings> {
+	if let Some(id) = bank_id(lease, bank, false).await?
+		&& !lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id))
+		&& is_unset(lease, id).await?
+	{
+		lock_for_update(lease, id).await?;
+	}
 	if let Some(settings) = get(lease, bank).await? {
 		if settings.provider != *provider {
 			return Err(Error::Conflict(
@@ -132,31 +230,155 @@ pub(crate) async fn ensure(
 		return Ok(settings);
 	}
 	if bank.participant.is_none() {
-		super::units::authorize(lease, bank, "memory.configure").await?;
+		// The bank has no settings yet, so its provider decides whether it is
+		// Built-in Memory, which never waits on the external memory engine.
+		use aidash_domain::registry::bindings::memory_defaults;
+		if provider.id == memory_defaults::MEMORY_ID && provider.version == memory_defaults::VERSION
+		{
+			super::units::authorize_initial_builtin(lease, bank, "memory.configure").await?;
+		} else {
+			super::units::authorize(lease, bank, "memory.configure").await?;
+		}
 	}
 	set(lease, bank, provider, 0).await
 }
+pub(crate) struct PreparedSet {
+	bank: Bank,
+	id: uuid::Uuid,
+	current: Option<Settings>,
+	provider: EntityRef,
+	revision: i64,
+	policy: aidash_domain::memory::Policy,
+}
+
+/// Lock the bank's settings/decay rows before higher-rank locks such as
+/// `memory_participants`, `semantic_indexes`, or `memory_units`.
+pub(crate) async fn prepare_set(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	provider: &EntityRef,
+	expected: i64,
+) -> Result<PreparedSet> {
+	let existing_id = bank_id(lease, bank, false).await?;
+	let fresh_bank = existing_id.is_some_and(|id| {
+		lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id))
+	});
+	let current = match existing_id {
+		Some(id) if !fresh_bank => lock_for_update(lease, id).await?,
+		_ => None,
+	};
+	if expected < 0 || current.as_ref().map_or(0, |c| c.revision) != expected {
+		return Err(Error::Conflict(
+			"observed memory bank policy revision changed".into(),
+		));
+	}
+	let revision = expected
+		.checked_add(1)
+		.filter(|v| *v < i64::MAX)
+		.ok_or_else(|| Error::Invalid("memory bank policy revision exhausted".into()))?;
+	let id = match existing_id {
+		Some(id) => id,
+		None => bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?,
+	};
+	let created_bank =
+		lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id));
+	// When the bank already existed without settings, claim the PK slot at
+	// rank 2650 before touching higher-rank tables (`memory_participants` 2730,
+	// `semantic_indexes` 2740, `memory_units` 2800). Validation errors roll back.
+	// A caller that authorized the change first holds the bank already. No lock
+	// can be taken on a row that does not exist, so that caller is refused, not
+	// made to wait, when another transaction is adding the same row.
+	if current.is_none() && !created_bank {
+		let now = chrono::Utc::now();
+		let added = lock_order::queries::execute_insert_late(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankSettings,
+			LockKey::Uuid(id),
+			LockMode::Update,
+			|insert| {
+				insert
+					.columns(
+						[
+							"bank_id",
+							"provider_id",
+							"provider_version",
+							"revision",
+							"next_maintenance",
+							"recovery_eligible_at",
+							"tenant",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(id))
+							.expr(Expr::value(&provider.id))
+							.expr(Expr::value(&provider.version))
+							.expr(Expr::value(revision))
+							.expr(Expr::value(now))
+							.expr(Expr::value(now))
+							.expr(Expr::value(bank.tenant.clone()))
+							.to_owned(),
+					)
+					.on_conflict(
+						reinhardt::query::OnConflict::column(Alias::new("bank_id"))
+							.do_nothing()
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		if added == 0 {
+			return Err(Error::Conflict(
+				"observed memory bank policy revision changed".into(),
+			));
+		}
+	}
+	if !created_bank {
+		let _ = lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
+			lease.tx(),
+			id,
+		)
+		.await?;
+		super::memory_decay::lock_for_update(lease, id).await?;
+	}
+	let policy = crate::semantic::native_memory::policy(lease, &bank.tenant, provider).await?;
+	Ok(PreparedSet {
+		bank: bank.clone(),
+		id,
+		current,
+		provider: provider.clone(),
+		revision,
+		policy,
+	})
+}
+
 pub(crate) async fn set(
 	lease: &mut Lease<'_>,
 	bank: &Bank,
 	provider: &EntityRef,
 	expected: i64,
 ) -> Result<Settings> {
-	let id = bank_id(lease, bank, true).await?.ok_or(Error::Forbidden)?;
-	let current = get(lease, bank).await?;
-	if expected < 0 || current.as_ref().map_or(0, |c| c.revision) != expected {
-		return Err(Error::Conflict(
-			"observed memory bank policy revision changed".into(),
-		));
-	}
+	let prepared = prepare_set(lease, bank, provider, expected).await?;
+	apply_set(lease, prepared).await
+}
+
+pub(crate) async fn apply_set(lease: &mut Lease<'_>, prepared: PreparedSet) -> Result<Settings> {
+	let PreparedSet {
+		bank,
+		id,
+		current,
+		provider,
+		revision,
+		policy,
+	} = prepared;
 	// Thread mutation locks also cover policy replacement. Tombstones count
 	// toward record capacity; every non-deleted row counts toward live capacity.
 	// Mutation receipts and model operations remain durable after body retention.
 	// Rejection rolls back both settings and any participant update in this lease.
-	let policy = crate::semantic::native_memory::policy(lease, &bank.tenant, provider).await?;
 	if let Some(role) = &policy.embedding {
 		let index =
-			crate::semantic::models::SemanticIndexe::locked(&mut **lease.tx(), bank.thread, false)
+			crate::semantic::models::SemanticIndexe::locked_late(lease.tx(), bank.thread, false)
 				.await?
 				.ok_or_else(|| {
 					Error::Conflict("memory banks require an enabled Thread index".into())
@@ -279,35 +501,87 @@ pub(crate) async fn set(
 			&& policy.embedding.is_none()
 			&& !policy.thread_index_embedding
 		{
-			for unit in &unit_ids {
-				let revision: Option<i64> = native::query_scalar(
-					&Query::update()
-						.table(Alias::new("semantic_entries"))
-						.value_expr(Alias::new("deleted"), Expr::value(true))
-						.value_expr(Alias::new("state"), Expr::value("DELETED"))
-						.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-						.value_expr(Alias::new("updated_at"), Expr::cust("CLOCK_TIMESTAMP()"))
-						.and_where(Expr::col("id").eq(Expr::value(*unit)))
-						.and_where(Expr::col("thread_id").eq(Expr::value(bank.thread)))
-						.and_where(Expr::col("key").eq(format!("memory-unit:{unit}")))
-						.and_where(Expr::col("deleted").eq(false))
-						.returning([Alias::new("revision")])
-						.to_string(PostgresQueryBuilder),
+			let sorted_units: lock_order::SortedIds<uuid::Uuid> =
+				unit_ids.iter().copied().collect();
+			let mut retired = Vec::new();
+			if !sorted_units.is_empty() {
+				let keys: Vec<String> = sorted_units
+					.iter()
+					.map(|unit| format!("memory-unit:{unit}"))
+					.collect();
+				let mut select_entries = Query::select();
+				select_entries
+					.columns(["id", "revision"].map(Alias::new))
+					.from(Alias::new("semantic_entries"))
+					.and_where(Expr::col("id").is_in(sorted_units.iter().copied().map(Expr::value)))
+					.and_where(Expr::col("thread_id").eq(Expr::value(bank.thread)))
+					.and_where(Expr::col("key").is_in(keys))
+					.and_where(Expr::col("deleted").eq(false))
+					.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+				let entry_keys: Vec<LockKey> =
+					sorted_units.iter().copied().map(LockKey::Uuid).collect();
+				let behavior =
+					lock_order::late(lease.tx(), LockResource::SemanticEntries, &entry_keys);
+				let locked_entries = lock_order::query_all(
+					lease.tx().as_mut(),
+					LockResource::SemanticEntries,
+					entry_keys,
+					LockMode::Update,
+					behavior,
+					select_entries,
+					None,
+					Some("id"),
 				)
-				.scalar_optional(&mut **lease.tx())
 				.await?;
-				if let Some(revision) = revision {
-					super::storage::retire_points(lease.tx(), *unit).await?;
-					super::storage::history(
-						lease.tx(),
-						bank.thread,
-						Some(*unit),
-						revision,
-						"DELETED",
-						"memory bank switched to keyword search",
+				let mut retired_ids = Vec::with_capacity(locked_entries.len());
+				for row in locked_entries {
+					let unit_id: uuid::Uuid = row.try_get("id")?;
+					let revision: i64 = row.try_get("revision")?;
+					retired_ids.push(unit_id);
+					retired.push((unit_id, revision + 1));
+				}
+				if !retired_ids.is_empty() {
+					let retired_keys: Vec<LockKey> =
+						retired_ids.iter().copied().map(LockKey::Uuid).collect();
+					lock_order::execute_update_for(
+						lease.tx().as_mut(),
+						LockResource::SemanticEntries,
+						retired_keys,
+						false,
+						|update| {
+							update
+								.value_expr(Alias::new("deleted"), Expr::value(true))
+								.value_expr(Alias::new("state"), Expr::value("DELETED"))
+								.value_expr(
+									Alias::new("revision"),
+									Expr::col("revision").add(1_i64),
+								)
+								.value_expr(
+									Alias::new("updated_at"),
+									Expr::cust("CLOCK_TIMESTAMP()"),
+								)
+								.and_where(
+									Expr::col("id").is_in(retired_ids.into_iter().map(Expr::value)),
+								)
+								.and_where(Expr::col("thread_id").eq(Expr::value(bank.thread)));
+						},
 					)
 					.await?;
 				}
+			}
+			for (unit, _) in &retired {
+				super::storage::retire_points(lease.tx(), *unit).await?;
+			}
+			for (unit, revision) in retired {
+				super::storage::history(
+					lease.tx(),
+					bank.thread,
+					Some(unit),
+					revision,
+					"DELETED",
+					"memory bank switched to keyword search",
+				)
+				.await?;
 			}
 		}
 		if policy.bounds.max_graph_visits < previous.bounds.max_graph_visits {
@@ -333,7 +607,8 @@ pub(crate) async fn set(
 				)
 				.await
 				{
-					Ok(()) | Err(Error::Forbidden | Error::Conflict(_)) => {}
+					Ok(())
+					| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {}
 					Err(Error::Invalid(_)) => {
 						return Err(Error::Conflict(
 							"replacement memory policy is below existing provenance".into(),
@@ -348,32 +623,31 @@ pub(crate) async fn set(
 	for unit in unit_ids {
 		super::native_memory::validate_impact(lease, unit, policy.bounds.max_graph_visits).await?;
 	}
-	let revision = expected
-		.checked_add(1)
-		.filter(|v| *v < i64::MAX)
-		.ok_or_else(|| Error::Invalid("memory bank policy revision exhausted".into()))?;
-	let values = [
-		"bank_id",
-		"provider_id",
-		"provider_version",
-		"revision",
-		"next_maintenance",
-		"recovery_eligible_at",
-		"tenant",
-	]
-	.map(Alias::new);
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_bank_settings"))
-			.columns(values)
+	let created_bank =
+		lock_order::is_created(lease.tx(), LockResource::MemoryBanks, &LockKey::Uuid(id));
+	let now = chrono::Utc::now();
+	let build = |insert: &mut reinhardt::query::InsertStatement| {
+		insert
+			.columns(
+				[
+					"bank_id",
+					"provider_id",
+					"provider_version",
+					"revision",
+					"next_maintenance",
+					"recovery_eligible_at",
+					"tenant",
+				]
+				.map(Alias::new),
+			)
 			.from_subquery(
 				Query::select()
 					.expr(Expr::value(id))
 					.expr(Expr::value(&provider.id))
 					.expr(Expr::value(&provider.version))
 					.expr(Expr::value(revision))
-					.expr(Expr::value(chrono::Utc::now()))
-					.expr(Expr::value(chrono::Utc::now()))
+					.expr(Expr::value(now))
+					.expr(Expr::value(now))
 					.expr(Expr::value(bank.tenant.clone()))
 					.to_owned(),
 			)
@@ -390,16 +664,29 @@ pub(crate) async fn set(
 						.map(Alias::new),
 					)
 					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **lease.tx())
-	.await?;
-	super::memory_decay::configure(lease, id, provider, &policy).await?;
-	Ok(Settings {
-		provider: provider.clone(),
-		revision,
-	})
+			);
+	};
+	if created_bank {
+		lock_order::execute_fresh_row(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankSettings,
+			LockKey::Uuid(id),
+			Some((LockResource::MemoryBanks, LockKey::Uuid(id))),
+			build,
+		)
+		.await?;
+	} else {
+		lock_order::execute_insert_for(
+			lease.tx().as_mut(),
+			LockResource::MemoryBankSettings,
+			vec![LockKey::Uuid(id)],
+			false,
+			build,
+		)
+		.await?;
+	}
+	super::memory_decay::configure(lease, id, &provider, &policy).await?;
+	Ok(Settings { provider, revision })
 }
 
 /// A network retry uses the same request identity; an obsolete receipt never changes policy again.

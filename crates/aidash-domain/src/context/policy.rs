@@ -1,4 +1,5 @@
 //! Versioned Context Policy, frozen with the immutable Agent version a Run pins.
+use super::recovery::{SummaryAllowance, SummaryScope};
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,11 @@ fn deserialize_summary<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<SummaryPolicy>, D::Error> {
 	let mut summary = serde_json::Value::deserialize(decoder)?;
 	if let Some(fields) = summary.as_object_mut() {
+		// Omission establishes the default. Preserve ambiguous legacy configurations
+		// carrying the removed output setting as explicit lifetime limits.
+		if fields.is_empty() {
+			return Ok(None);
+		}
 		fields.remove("max_tokens");
 	}
 	serde_json::from_value(summary).map_err(serde::de::Error::custom)
@@ -132,32 +138,39 @@ pub struct Effective {
 	pub version: &'static str,
 	pub preserve_recent: usize,
 	pub overflow_retries: u8,
-	pub overflow_shrink_permille: u16,
 	pub offload_target_permille: u16,
 	pub protected_tail_permille: u16,
 	pub reread_immunity_steps: u32,
 	pub reread_summary_threshold: u32,
 	pub summary: Option<SummaryPolicy>,
+	pub summary_scope: SummaryScope,
 }
 
 impl Effective {
+	pub fn summary_allowance(&self) -> Option<SummaryAllowance> {
+		self.summary.as_ref().map(|summary| SummaryAllowance {
+			scope: self.summary_scope,
+			limit: summary.call_budget,
+		})
+	}
+
 	pub fn of(policy: Option<&ContextPolicy>) -> Self {
 		match policy {
 			None => Self {
 				version: RECOVERY_V1,
 				preserve_recent: MIN_PRESERVE_RECENT,
 				overflow_retries: overflow_retries(),
-				overflow_shrink_permille: (overflow_shrink() * 1000.0) as u16,
 				offload_target_permille: (offload_target() * 1000.0) as u16,
 				protected_tail_permille: (protected_tail_fraction() * 1000.0) as u16,
 				reread_immunity_steps: reread_immunity_steps(),
 				reread_summary_threshold: reread_summary_threshold(),
 				summary: Some(SummaryPolicy::default()),
+				summary_scope: SummaryScope::UntilAccepted,
 			},
 			Some(ContextPolicy::RecoveryV1 {
 				preserve_recent,
 				overflow_retries,
-				overflow_shrink,
+				overflow_shrink: _,
 				offload_target,
 				protected_tail_fraction,
 				reread_immunity_steps,
@@ -167,12 +180,16 @@ impl Effective {
 				version: RECOVERY_V1,
 				preserve_recent: *preserve_recent,
 				overflow_retries: *overflow_retries,
-				overflow_shrink_permille: (overflow_shrink * 1000.0).round() as u16,
 				offload_target_permille: (offload_target * 1000.0).round() as u16,
 				protected_tail_permille: (protected_tail_fraction * 1000.0).round() as u16,
 				reread_immunity_steps: *reread_immunity_steps,
 				reread_summary_threshold: *reread_summary_threshold,
 				summary: Some(summary.clone().unwrap_or_default()),
+				summary_scope: if summary.is_some() {
+					SummaryScope::Run
+				} else {
+					SummaryScope::UntilAccepted
+				},
 			},
 		}
 	}
@@ -194,7 +211,6 @@ mod tests {
 		let effective = Effective::of(Some(&policy));
 		assert_eq!(effective.preserve_recent, 6);
 		assert_eq!(effective.overflow_retries, 2);
-		assert_eq!(effective.overflow_shrink_permille, 750);
 		assert!(effective.summary.is_some());
 		assert_eq!(effective.offload_target_permille, 700);
 		for invalid in [
@@ -221,6 +237,25 @@ mod tests {
 		assert_eq!(
 			serde_json::to_value(&policy).unwrap()["summary"],
 			serde_json::json!({"call_budget":4})
+		);
+	}
+
+	#[test]
+	fn pinned_summary_provenance_survives_round_trip() {
+		for (summary, scope) in [
+			(serde_json::json!({}), SummaryScope::UntilAccepted),
+			(serde_json::json!({"call_budget":8}), SummaryScope::Run),
+			(serde_json::json!({"max_tokens":512}), SummaryScope::Run),
+		] {
+			let policy =
+				parse(serde_json::json!({"version":RECOVERY_V1,"summary":summary})).unwrap();
+			let pinned = parse(serde_json::to_value(policy).unwrap()).unwrap();
+			let allowance = Effective::of(Some(&pinned)).summary_allowance().unwrap();
+			assert_eq!(allowance, SummaryAllowance { scope, limit: 8 });
+		}
+		assert_eq!(
+			Effective::of(None).summary_scope,
+			SummaryScope::UntilAccepted
 		);
 	}
 

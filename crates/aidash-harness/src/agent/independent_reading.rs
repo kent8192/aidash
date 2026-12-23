@@ -2,27 +2,21 @@
 
 use super::*;
 use aidash_domain::{
-	media::ModelMedia,
+	media::{IndependentReadingReceipt, MediaSourceRef, ModelMedia},
 	provider::{ToolCall, ToolSpec},
 	tool::{ToolContract, ToolIdentity},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(super) const ISOLATION_TURN_INSTRUCTION: &str = "Independent first reading is active: inspect only the assigned page image(s) with file_read(representation=\"page_image\") and submit your reading privately with work_return including independent_reading: {source, page}. Other tools, inherited memory, other participants' messages, and normal completion are unavailable until your reading is committed.";
-pub(super) const COMPLETION_HOLD_INSTRUCTION: &str = "Independent first reading is active: inspect the required page image with file_read (representation=\"page_image\") and commit your reading with work_return including independent_reading: {source, page}. Normal completion is disabled until your reading is committed.";
+pub(super) const ISOLATION_TURN_INSTRUCTION: &str = "Independent first reading is active: inspect only the assigned page image(s) with file_read(representation=\"page_image\") and submit your reading privately with work_return including independent_reading: {source, page}. Other tools, inherited memory, other participants' messages, and normal completion are unavailable until all required readers have committed every page.";
+pub(super) const COMPLETION_HOLD_INSTRUCTION: &str = "Independent first reading is active: inspect the required page image with file_read (representation=\"page_image\") and commit your reading with work_return including independent_reading: {source, page}. Normal completion is disabled until all required readers have committed every page.";
 const MAX_COMPLETION_NUDGES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IsolatedTool {
 	FileRead,
 	WorkReturn,
-}
-
-pub(super) enum WorkReturnOutcome {
-	NotApplicable,
-	Released,
-	TeamWait(i64),
 }
 
 /// Identify whether `contract` is `file_read` or `work_return` (never a provider or tenant tool).
@@ -87,7 +81,7 @@ pub(super) fn offered_specifications(run: &Run, tools: &Tools) -> Vec<ToolSpec> 
 		.collect()
 }
 
-fn unique_sources_and_pages(pages: &[(String, u32)]) -> (Vec<String>, Vec<u32>) {
+fn unique_sources_and_pages(pages: &[(MediaSourceRef, u32)]) -> (Vec<MediaSourceRef>, Vec<u32>) {
 	let mut sources = BTreeSet::new();
 	let mut page_nums = BTreeSet::new();
 	for (source, page) in pages {
@@ -100,65 +94,26 @@ fn unique_sources_and_pages(pages: &[(String, u32)]) -> (Vec<String>, Vec<u32>) 
 	)
 }
 
-fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpec {
+fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(MediaSourceRef, u32)]) -> ToolSpec {
 	let (sources, page_nums) = unique_sources_and_pages(pages);
-	let non_drive: Vec<String> = sources
+	let drives: Vec<_> = sources
 		.iter()
-		.filter(|s| !s.starts_with("Drive "))
-		.cloned()
+		.filter_map(|s| match s {
+			MediaSourceRef::Drive { node, path } => Some(json!({"node":node,"path":path})),
+			_ => None,
+		})
 		.collect();
-	let has_drive = sources.iter().any(|s| s.starts_with("Drive "));
-	if let Some(params) = spec.parameters.as_object_mut() {
-		if let Some(props) = params.get_mut("properties").and_then(Value::as_object_mut) {
-			for forbidden in [
-				"attachment_id",
-				"file_id",
-				"scope",
-				"task",
-				"offset",
-				"max_bytes",
-				"snapshot_prefix",
-			] {
-				props.remove(forbidden);
-			}
-			if !has_drive {
-				props.remove("drive");
-				props.remove("pin_snapshot");
-			}
-			props.insert(
-				"representation".into(),
-				json!({"type": "string", "enum": ["page_image"]}),
-			);
-			props.insert(
-				"page".into(),
-				json!({"type": "integer", "minimum": 1, "enum": page_nums}),
-			);
-			if !non_drive.is_empty() {
-				if has_drive {
-					props.insert(
-						"path".into(),
-						json!({"anyOf": [{"type": "string", "enum": non_drive}, {"type": "null"}]}),
-					);
-				} else {
-					props.insert("path".into(), json!({"type": "string", "enum": non_drive}));
-				}
-			} else if has_drive {
-				props.remove("path");
-			}
-		}
-		let mut required = vec!["representation", "page"];
-		if !has_drive {
-			required.push("path");
-		}
-		params.insert("required".into(), json!(required));
-	}
+	spec.parameters = json!({"type":"object","additionalProperties":false,"required":["representation","drive","page"],"properties":{
+	"representation":{"type":"string","enum":["page_image"]},"page":{"type":"integer","enum":page_nums},
+	"drive":{"type":"object","properties":{"node":{"type":"string"},"path":{"type":"string"}},"required":["node","path"],"additionalProperties":false,"enum":drives}
+	}});
 	spec.description.push_str(
 		"\nIsolated independent reading mode: only representation=\"page_image\" for the assigned source and page is permitted.",
 	);
 	spec
 }
 
-fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpec {
+fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(MediaSourceRef, u32)]) -> ToolSpec {
 	let (sources, page_nums) = unique_sources_and_pages(pages);
 	if !spec.parameters.is_object() {
 		spec.parameters = json!({"type": "object"});
@@ -169,7 +124,7 @@ fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolS
 			.or_insert_with(|| json!({}))
 			.as_object_mut();
 		if let Some(props) = props {
-			for forbidden in ["question", "continue_work", "result", "files"] {
+			for forbidden in ["question", "request_id", "continue_work", "result", "files"] {
 				props.remove(forbidden);
 			}
 			props
@@ -181,7 +136,7 @@ fn narrow_work_return_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolS
 					"type": "object",
 					"required": ["source", "page"],
 					"properties": {
-						"source": {"type": "string", "enum": sources},
+						"source": {"type": "object", "enum": sources},
 						"page": {"type": "integer", "minimum": 1, "enum": page_nums}
 					},
 					"additionalProperties": false,
@@ -206,7 +161,10 @@ pub(super) fn validate_tool_call(
 	call: &ToolCall,
 	tool: &dyn ExecutionTool,
 ) -> std::result::Result<(), String> {
-	if run.context.independent_pages.is_empty() {
+	if !run.context.unresolved_independent_pages.is_empty() {
+		return Err("A legacy independent page needs an authorized source before reading.".into());
+	}
+	if !run.context.is_independent_reading() {
 		return Ok(());
 	}
 	let pages = &run.context.independent_pages;
@@ -227,7 +185,7 @@ fn is_absent_or_null(args: &serde_json::Map<String, Value>, key: &str) -> bool {
 }
 
 fn validate_file_read(
-	pages: &[(String, u32)],
+	pages: &[(MediaSourceRef, u32)],
 	arguments: &Value,
 ) -> std::result::Result<(), String> {
 	let Some(args) = arguments.as_object() else {
@@ -284,24 +242,14 @@ fn validate_file_read(
 		);
 	}
 
-	let matches_target = match (args.get("path"), args.get("drive")) {
-		(Some(Value::String(path)), None | Some(Value::Null)) => {
-			pages.iter().any(|(src, p)| src == path && *p == page)
-		}
-		(None | Some(Value::Null), Some(Value::Object(drive))) => {
-			match (
-				drive.get("node").and_then(Value::as_str),
-				drive.get("path").and_then(Value::as_str),
-			) {
-				(Some(node), Some(drive_path)) => {
-					let source = format!("Drive {node}:{}", drive_path.trim_matches('/'));
-					pages.iter().any(|(src, p)| src == &source && *p == page)
-				}
-				_ => false,
-			}
-		}
-		_ => false,
-	};
+	let drive = &arguments["drive"];
+	let matches_target = arguments["path"].is_null()
+		&& drive.as_object().is_some_and(|fields| fields.len() == 2)
+		&& match (drive["node"].as_str(), drive["path"].as_str()) {
+			(Some(node), Some(path)) => MediaSourceRef::drive(node, path)
+				.is_ok_and(|source| pages.contains(&(source, page))),
+			_ => false,
+		};
 	if !matches_target {
 		return Err(
 			"file_read target does not match an assigned independent reading (source, page) during isolated independent reading"
@@ -312,7 +260,7 @@ fn validate_file_read(
 }
 
 fn validate_work_return(
-	pages: &[(String, u32)],
+	pages: &[(MediaSourceRef, u32)],
 	arguments: &Value,
 ) -> std::result::Result<(), String> {
 	let Some(args) = arguments.as_object() else {
@@ -320,16 +268,16 @@ fn validate_work_return(
 			"work_return arguments must be an object during isolated independent reading".into(),
 		);
 	};
-	if !args
+	if args
 		.get("content")
 		.and_then(Value::as_str)
-		.is_some_and(|text| !text.trim().is_empty())
+		.is_none_or(|text| text.trim().is_empty())
 	{
 		return Err(
 			"work_return requires non-empty content during isolated independent reading".into(),
 		);
 	}
-	for forbidden in ["question", "result", "files"] {
+	for forbidden in ["question", "request_id", "result", "files"] {
 		if !is_absent_or_null(args, forbidden) {
 			return Err(format!(
 				"work_return parameter {forbidden} is forbidden during isolated independent reading"
@@ -356,12 +304,9 @@ fn validate_work_return(
 				.into(),
 		);
 	}
-	let Some(source) = reading.get("source").and_then(Value::as_str) else {
-		return Err(
-			"work_return independent_reading.source must be a string during isolated independent reading"
-				.into(),
-		);
-	};
+	let source: MediaSourceRef =
+		serde_json::from_value(arguments["independent_reading"]["source"].clone())
+			.map_err(|e| format!("invalid independent reading source: {e}"))?;
 	let Some(page) = reading
 		.get("page")
 		.and_then(Value::as_u64)
@@ -373,7 +318,7 @@ fn validate_work_return(
 				.into(),
 		);
 	};
-	if !pages.iter().any(|(src, p)| src == source && *p == page) {
+	if !pages.iter().any(|(src, p)| src == &source && *p == page) {
 		return Err(
 			"work_return independent_reading does not match an assigned (source, page) during isolated independent reading"
 				.into(),
@@ -383,11 +328,11 @@ fn validate_work_return(
 }
 
 /// Fail-closed check for media selected by a tool execution during isolated reading.
-pub(super) fn permits_selected_media(pages: &[(String, u32)], media: &ModelMedia) -> bool {
+pub(super) fn permits_selected_media(pages: &[(MediaSourceRef, u32)], media: &ModelMedia) -> bool {
 	match media {
 		ModelMedia::PageImage(page) => pages
 			.iter()
-			.any(|(source, num)| source == &page.source_path && *num == page.page),
+			.any(|(source, num)| source == &page.origin.source_ref() && *num == page.page),
 		_ => false,
 	}
 }
@@ -406,35 +351,18 @@ pub(super) fn permits_run_input(input: &aidash_domain::run_input::RunInput) -> b
 		|| (key.starts_with(TEAM_NOTICE_PREFIX) && key.ends_with(TEAM_FILE_EXCHANGE_SUFFIX)))
 }
 
-/// Inspect `work_return` output for `{"status":"reading_committed","released":...}`.
-pub(super) fn work_return_outcome(
+/// Only a trusted reading receipt can release isolation or park the reader:
+/// the reader's own `work_return` while it still holds assigned pages.
+pub(super) fn trusted_receipt(
 	run: &Run,
 	tool: &dyn ExecutionTool,
 	output: &Value,
 	resumed_operation: bool,
-) -> WorkReturnOutcome {
-	if resumed_operation || run.context.independent_pages.is_empty() {
-		return WorkReturnOutcome::NotApplicable;
+) -> Option<IndependentReadingReceipt> {
+	if resumed_operation || run.context.independent_pages.is_empty() || !is_work_return(run, tool) {
+		return None;
 	}
-	if !is_work_return(run, tool) {
-		return WorkReturnOutcome::NotApplicable;
-	}
-	if output.get("status").and_then(Value::as_str) != Some("reading_committed") {
-		return WorkReturnOutcome::NotApplicable;
-	}
-	if output.get("team_wait") == Some(&Value::Bool(false)) && output["released"] != true {
-		return WorkReturnOutcome::NotApplicable;
-	}
-	if output.get("released").and_then(Value::as_bool) == Some(true) {
-		WorkReturnOutcome::Released
-	} else {
-		let seconds = output
-			.get("wait_seconds")
-			.and_then(Value::as_i64)
-			.map(|seconds| seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as i64))
-			.unwrap_or(3600);
-		WorkReturnOutcome::TeamWait(seconds)
-	}
+	serde_json::from_value(output.clone()).ok()
 }
 
 impl Executor<'_> {
@@ -471,7 +399,11 @@ impl Executor<'_> {
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		store
-			.save_run(run, token, "execution.independent_reading_required")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::IndependentReadingRequired,
+			)
 			.await
 	}
 }
@@ -483,7 +415,10 @@ mod tests {
 		InferenceProgressSink, ModelProvider, bindings::BindingResolver,
 	};
 	use aidash_domain::{
-		context::sources::{RetrievalKey, RetrievalScope},
+		context::{
+			source::{MAX_SOURCE_BYTES, QueryMaterial},
+			sources::{RetrievalKey, RetrievalScope},
+		},
 		media::PageImageSelection,
 		provider::{ContentPart, ModelRequest, ModelResponse, usage::*},
 		registry::{EntityRef, Entry},
@@ -540,7 +475,13 @@ mod tests {
 		fn replay_safe(&self) -> bool {
 			self.contract.replay_safe()
 		}
-		async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+		async fn invoke(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			input: Value,
+			_: &str,
+		) -> Result<Value> {
 			self.calls.lock().unwrap().push(input);
 			if let Some(output) = self.outputs.lock().unwrap().pop_front() {
 				return Ok(output);
@@ -558,6 +499,14 @@ mod tests {
 	#[derive(Clone)]
 	struct TestBackend(Arc<TestState>);
 
+	#[derive(Clone, Debug, Eq, PartialEq)]
+	struct CapturedProbe {
+		isolated_reading: bool,
+		strict: bool,
+		fixed_instruction_bytes: usize,
+		previous_isolated: Option<bool>,
+	}
+
 	struct TestState {
 		token: Uuid,
 		task: Mutex<Task>,
@@ -567,6 +516,8 @@ mod tests {
 		complete_called: AtomicBool,
 		infer_outcomes: Mutex<VecDeque<Result<ModelResponse>>>,
 		requests: Mutex<Vec<ModelRequest>>,
+		cache_probes: Mutex<Vec<CapturedProbe>>,
+		last_diagnostic: Mutex<Option<(Uuid, aidash_domain::provider::cache::Diagnostic)>>,
 		writes: Mutex<Vec<(String, Run)>>,
 		inputs: Mutex<Vec<RunInput>>,
 	}
@@ -601,6 +552,8 @@ mod tests {
 				complete_called: AtomicBool::new(false),
 				infer_outcomes: Mutex::new(VecDeque::new()),
 				requests: Mutex::new(vec![]),
+				cache_probes: Mutex::new(vec![]),
+				last_diagnostic: Mutex::new(None),
 				writes: Mutex::new(vec![]),
 				inputs: Mutex::new(vec![]),
 			}))
@@ -680,19 +633,29 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionStore for TestBackend {
-		async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-			Ok(ThreadEvents::default())
+		async fn wait_events(
+			&self,
+			_: &Run,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<WaitEvents> {
+			Ok(WaitEvents::default())
 		}
 		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 			Ok(0)
 		}
-		async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+		async fn save_run(
+			&self,
+			run: &Run,
+			token: Uuid,
+			event: aidash_domain::run_state::RunEventKind,
+		) -> Result<()> {
 			assert_eq!(token, self.0.token);
 			self.0
 				.writes
 				.lock()
 				.unwrap()
-				.push((event.to_owned(), run.clone()));
+				.push((event.as_str().to_owned(), run.clone()));
 			Ok(())
 		}
 		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
@@ -790,6 +753,34 @@ mod tests {
 		async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
 			Ok(())
 		}
+		async fn previous_cache_request(
+			&self,
+			_: &Run,
+			_: Uuid,
+			_: UsagePurpose,
+			_: Option<aidash_domain::model_call::Purpose>,
+		) -> Result<aidash_domain::provider::cache::Previous> {
+			use aidash_domain::provider::cache::{Baseline, Previous};
+			Ok(match self.0.last_diagnostic.lock().unwrap().clone() {
+				None => Previous::First,
+				Some((attempt, diagnostic)) => Previous::Known(Box::new(Baseline {
+					attempt,
+					elapsed_ms: 10,
+					snapshot: diagnostic.snapshot,
+					input: Some(100),
+					output: Some(10),
+				})),
+			})
+		}
+		async fn record_cache_diagnostic(
+			&self,
+			_: &Run,
+			attempt: Uuid,
+			diagnostic: &aidash_domain::provider::cache::Diagnostic,
+		) -> Result<()> {
+			*self.0.last_diagnostic.lock().unwrap() = Some((attempt, diagnostic.clone()));
+			Ok(())
+		}
 		async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
 			Ok(false)
 		}
@@ -809,7 +800,7 @@ mod tests {
 			_: &Run,
 			_: Uuid,
 			_: &aidash_domain::context::recovery::Attempt,
-			_: u32,
+			_: aidash_domain::context::recovery::SummaryAllowance,
 		) -> Result<()> {
 			Ok(())
 		}
@@ -908,14 +899,25 @@ mod tests {
 		async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
 			Ok(())
 		}
-		async fn response_message(&self, _: Uuid, _: i64, _: &str, _: &str) -> Result<()> {
+		async fn response_message(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: Uuid,
+			_: i64,
+			_: &str,
+			_: &str,
+		) -> Result<()> {
 			Ok(())
 		}
 	}
 
 	#[async_trait]
 	impl InferenceReservation for TestBackend {
-		async fn settle(self: Box<Self>, _: &ModelResponse) -> Result<()> {
+		async fn settle(
+			self: Box<Self>,
+			_: &mut aidash_application::OutsideTx,
+			_: &ModelResponse,
+		) -> Result<()> {
 			Ok(())
 		}
 		async fn abort(self: Box<Self>) -> Result<()> {
@@ -925,6 +927,9 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionAuthority for TestBackend {
+		async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+			aidash_application::task_group::LentLease::unheld()
+		}
 		fn is_remote(&self) -> bool {
 			false
 		}
@@ -971,12 +976,16 @@ mod tests {
 		) -> Result<bool> {
 			Ok(true)
 		}
-		async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+		async fn model_media(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			request: MediaRequest<'_>,
+		) -> Result<Vec<ContentPart>> {
 			let mut parts = Vec::new();
 			for selection in request.selections() {
 				let label = match selection {
 					ModelMedia::PageImage(page) => {
-						format!("Page {} of {}", page.page, page.source_path)
+						format!("Page {} of {}", page.page, page.origin.source_ref())
 					}
 					_ => "Selected media".into(),
 				};
@@ -990,7 +999,7 @@ mod tests {
 		}
 		async fn human_message_media(
 			&self,
-			_: &[(i64, Uuid, usize)],
+			_: &[(i64, Uuid)],
 			_: &ModelConfig,
 		) -> Result<HumanMediaBatch> {
 			Ok(HumanMediaBatch {
@@ -1007,7 +1016,7 @@ mod tests {
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
 			Ok(Some(Box::new(self.clone())))
 		}
-		async fn suspend(&self) -> Result<()> {
+		async fn release(&self) -> Result<()> {
 			Ok(())
 		}
 		async fn recheck_inference(&self) -> Result<()> {
@@ -1022,9 +1031,34 @@ mod tests {
 	impl ModelProvider for TestBackend {
 		async fn infer(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			request: ModelRequest,
-			_: &dyn InferenceProgressSink,
+			progress: &dyn InferenceProgressSink,
 		) -> Result<ModelResponse> {
+			if let Some(probe) = progress.cache_probe() {
+				use aidash_domain::provider::cache::{Diagnostic, Evidence, Previous, Snapshot};
+				let previous_isolated = match &probe.previous {
+					Previous::Known(baseline) => Some(baseline.snapshot.isolated_reading),
+					Previous::First | Previous::Gap => None,
+				};
+				self.0.cache_probes.lock().unwrap().push(CapturedProbe {
+					isolated_reading: probe.isolated_reading,
+					strict: probe.strict,
+					fixed_instruction_bytes: probe.fixed_instruction_bytes,
+					previous_isolated,
+				});
+				probe.offer(Diagnostic {
+					snapshot: Snapshot {
+						key_version: probe.scope.key_version,
+						isolated_reading: probe.isolated_reading,
+						compactions: probe.compactions,
+						generation: probe.generation,
+						fallback: probe.fallback,
+						..Default::default()
+					},
+					evidence: Evidence::default(),
+				});
+			}
 			self.0.requests.lock().unwrap().push(request);
 			if let Some(outcome) = self.0.infer_outcomes.lock().unwrap().pop_front() {
 				return outcome;
@@ -1075,7 +1109,7 @@ mod tests {
 				conversation_memory: true,
 				context_policy: None,
 				tool_parallelism: 2,
-				harness_contract: Default::default(),
+				harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 				prompt_cache: Default::default(),
 			})
 		}
@@ -1107,15 +1141,22 @@ mod tests {
 				},
 			])
 		}
-		async fn run_start_memory(&self, _: &Run, _: &Task) -> Result<Option<StartMemory>> {
+		async fn run_start_memory(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: &Task,
+		) -> Result<Option<StartMemory>> {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
+				documents: vec![],
 				content: json!({"facts": ["peer transcription"]}),
 			}))
 		}
 		async fn context_source(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			handle: &ContextSourceHandle,
 			_: Uuid,
@@ -1163,17 +1204,24 @@ mod tests {
 		}
 		async fn source_retrieval_key(
 			&self,
-			_: &Run,
+			run: &Run,
 			_: &str,
-			_: ContextSourceFrame<'_>,
+			frame: ContextSourceFrame<'_>,
 		) -> Result<RetrievalKey> {
 			self.0.semantic_source_called.store(true, Ordering::SeqCst);
-			unreachable!("semantic retrieval must not run during independent reading")
+			if run.context.is_independent_reading() {
+				unreachable!("semantic retrieval must not run during independent reading");
+			}
+			Ok(RetrievalKey::new(
+				run.id,
+				&QueryMaterial::for_task(frame.task, frame.inputs, MAX_SOURCE_BYTES),
+				vec![],
+				frame.budget,
+				"binding".into(),
+				self.retrieval_scope(run).await?,
+			))
 		}
 		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
-			Ok(16_000)
-		}
-		async fn run_request_headroom(&self, _: &Run) -> Result<usize> {
 			Ok(16_000)
 		}
 		async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
@@ -1194,6 +1242,15 @@ mod tests {
 			_: i64,
 		) -> Result<InferenceInterruption> {
 			std::future::pending().await
+		}
+		fn watch_inference_interruption(
+			&self,
+			_: Uuid,
+			_: i64,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+		> {
+			Box::pin(std::future::pending())
 		}
 		async fn summary_dependencies_current(
 			&self,
@@ -1232,27 +1289,9 @@ mod tests {
 		);
 		let work_return = ScriptedTool::builtin(
 			"work_return",
-			json!({
-				"type": "object",
-				"properties": {
-					"content": {"type": "string"},
-					"independent_reading": {
-						"type": "object",
-						"required": ["source", "page"],
-						"properties": {
-							"source": {"type": "string"},
-							"page": {"type": "integer", "minimum": 1}
-						},
-						"additionalProperties": false
-					},
-					"question": {"type": "object"},
-					"result": {"type": "string"},
-					"continue_work": {"type": "boolean"},
-					"files": {"type": "array", "items": {"type": "string"}}
-				},
-				"required": ["content"],
-				"additionalProperties": false
-			}),
+			aidash_application::tools::builtins()["work_return"]
+				.specification()
+				.parameters,
 		);
 		let shell = ScriptedTool::builtin(
 			"shell",
@@ -1285,7 +1324,10 @@ mod tests {
 			recovery: RecoveryState::default(),
 			control: RunControl::Active,
 			context: Context {
-				independent_pages: vec![("docs/scan.pdf".into(), 2)],
+				independent_pages: vec![(
+					MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+					2,
+				)],
 				..Default::default()
 			},
 			step: 1,
@@ -1294,9 +1336,8 @@ mod tests {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(Uuid::new_v4()),
-			lease_until: Some(now),
 			updated_at: now,
 		}
 	}
@@ -1348,17 +1389,29 @@ mod tests {
 		];
 
 		let token = run.lease_owner.unwrap();
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.start_memory_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		let requests = backend.0.requests.lock().unwrap();
@@ -1374,8 +1427,8 @@ mod tests {
 			json!(["page_image"])
 		);
 		assert_eq!(
-			file_read_spec.parameters["properties"]["path"]["enum"],
-			json!(["docs/scan.pdf"])
+			file_read_spec.parameters["properties"]["drive"]["enum"],
+			json!([{"node":"able-oak-abcd1234","path":"docs/scan.pdf"}])
 		);
 		assert_eq!(
 			file_read_spec.parameters["properties"]["page"]["enum"],
@@ -1435,7 +1488,7 @@ mod tests {
 				name: "work_return".into(),
 				arguments: json!({
 					"content": "my draft",
-					"independent_reading": {"source": "docs/scan.pdf", "page": 1}
+					"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 1}
 				}),
 			},
 			ToolCall {
@@ -1443,7 +1496,7 @@ mod tests {
 				name: "work_return".into(),
 				arguments: json!({
 					"content": "my draft",
-					"independent_reading": {"source": "docs/scan.pdf", "page": 2},
+					"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2},
 					"files": ["other.txt"]
 				}),
 			},
@@ -1461,10 +1514,16 @@ mod tests {
 		let token = run.lease_owner.unwrap();
 
 		for _ in 0..7 {
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 
 		assert!(shell.calls.lock().unwrap().is_empty());
@@ -1472,7 +1531,10 @@ mod tests {
 		assert!(work_return.calls.lock().unwrap().is_empty());
 		assert_eq!(
 			run.context.independent_pages,
-			vec![("docs/scan.pdf".into(), 2)]
+			vec![(
+				MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				2
+			)]
 		);
 	}
 
@@ -1491,10 +1553,16 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(!backend.0.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
@@ -1510,8 +1578,7 @@ mod tests {
 		// Unreleased reading keeps independent_pages and enters team_wait.
 		let (tools, _, work_return_a, _) = default_tools();
 		work_return_a.push_output(json!({
-			"status": "reading_committed",
-			"released": false
+			"status":"waiting_for_peers","wait_seconds":3600
 		}));
 		let mut run_wait = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
 			response: ModelResponse {
@@ -1520,7 +1587,7 @@ mod tests {
 					name: "work_return".into(),
 					arguments: json!({
 						"content": "Page 2 text",
-						"independent_reading": {"source": "docs/scan.pdf", "page": 2}
+						"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
 					}),
 				}],
 				..Default::default()
@@ -1532,10 +1599,16 @@ mod tests {
 		let backend_wait = TestBackend::new(&run_wait, tools);
 		let token_wait = run_wait.lease_owner.unwrap();
 
-		Executor::new(&backend_wait)
-			.advance(&mut run_wait, token_wait, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_wait)
+					.advance(outside, &mut run_wait, token_wait, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(run_wait.recovery.team_wait);
 		assert!(matches!(
@@ -1544,7 +1617,10 @@ mod tests {
 		));
 		assert_eq!(
 			run_wait.context.independent_pages,
-			vec![("docs/scan.pdf".into(), 2)]
+			vec![(
+				MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				2
+			)]
 		);
 
 		// Ordinary work_return output must NOT clear independent_pages.
@@ -1557,7 +1633,7 @@ mod tests {
 					name: "work_return".into(),
 					arguments: json!({
 						"content": "Page 2 text",
-						"independent_reading": {"source": "docs/scan.pdf", "page": 2}
+						"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
 					}),
 				}],
 				..Default::default()
@@ -1569,20 +1645,28 @@ mod tests {
 		let backend_other = TestBackend::new(&run_other, tools);
 		let token_other = run_other.lease_owner.unwrap();
 
-		Executor::new(&backend_other)
-			.advance(&mut run_other, token_other, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_other)
+					.advance(outside, &mut run_other, token_other, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			run_other.context.independent_pages,
-			vec![("docs/scan.pdf".into(), 2)]
+			vec![(
+				MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				2
+			)]
 		);
 
 		// Released reading_committed clears independent_pages.
 		let (tools, _, work_return_rel, _) = default_tools();
 		work_return_rel.push_output(json!({
-			"status": "reading_committed",
-			"released": true
+			"status":"all_released"
 		}));
 		let mut run_rel = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
 			response: ModelResponse {
@@ -1591,7 +1675,7 @@ mod tests {
 					name: "work_return".into(),
 					arguments: json!({
 						"content": "Page 2 text",
-						"independent_reading": {"source": "docs/scan.pdf", "page": 2}
+						"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
 					}),
 				}],
 				..Default::default()
@@ -1603,17 +1687,76 @@ mod tests {
 		let backend_rel = TestBackend::new(&run_rel, tools);
 		let token_rel = run_rel.lease_owner.unwrap();
 
-		Executor::new(&backend_rel)
-			.advance(&mut run_rel, token_rel, &mut NoVisibility)
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_rel)
+					.advance(outside, &mut run_rel, token_rel, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(run_rel.context.independent_pages.is_empty());
+	}
+
+	/// ADR 0240 defects #7 and #8: an incomplete reading (`more_pages`) and a
+	/// `work_return` that leaves held work go on at once. Neither the typed
+	/// receipts nor the legacy contradictory ones (`wait_seconds: 0`, or
+	/// `team_wait: false` with `wait_seconds: 3600`) park the reader.
+	#[tokio::test]
+	async fn incomplete_reading_and_more_held_work_continue_without_waiting() {
+		for output in [
+			aidash_domain::ToolOutcome::IndependentReading(IndependentReadingReceipt::MorePages)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 0}),
+			aidash_domain::ToolOutcome::WorkReturn(aidash_domain::WorkReturnOutcome::MoreHeldWork)
+				.receipt(),
+			json!({"team_wait": false, "wait_seconds": 3600, "status": "returned"}),
+		] {
+			let (tools, _, work_return, _) = default_tools();
+			work_return.push_output(output.clone());
+			let mut run = isolated_run(RunState::ToolCall(Box::new(ToolCallState {
+				response: ModelResponse {
+					tool_calls: vec![ToolCall {
+						id: "wr-more".into(),
+						name: "work_return".into(),
+						arguments: json!({
+							"content": "Page 2 text",
+							"independent_reading": {"source": {"kind":"drive","node":"able-oak-abcd1234","path":"docs/scan.pdf"}, "page": 2}
+						}),
+					}],
+					..Default::default()
+				},
+				response_epoch: 1,
+				request_window: 128_000,
+				..Default::default()
+			})));
+			let backend = TestBackend::new(&run, tools);
+			let token = run.lease_owner.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
 			.await
 			.unwrap();
-		assert!(run_rel.context.independent_pages.is_empty());
+			assert_ne!(run.phase(), RunPhase::Waiting, "{output} parked the reader");
+			assert!(!run.recovery.team_wait, "{output}");
+			assert_eq!(work_return.calls.lock().unwrap().len(), 1);
+		}
 	}
 
 	#[test]
 	fn drive_file_read_and_selected_media_enforce_exact_source_and_page() {
 		let mut run = isolated_run(RunState::Ready(ReadyState {}));
-		run.context.independent_pages = vec![("Drive node-a:folder/doc.pdf".into(), 3)];
+		run.context.independent_pages = vec![(
+			MediaSourceRef::drive("able-oak-abcd1234", "folder/doc.pdf").unwrap(),
+			3,
+		)];
 		let (tools, _, _, _) = default_tools();
 		let file_read = tools.get("file_read").unwrap().as_ref();
 
@@ -1621,7 +1764,7 @@ mod tests {
 			id: "d1".into(),
 			name: "file_read".into(),
 			arguments: json!({
-				"drive": {"node": "node-a", "path": "/folder/doc.pdf"},
+				"drive": {"node": "able-oak-abcd1234", "path": "/folder/doc.pdf"},
 				"page": 3,
 				"representation": "page_image"
 			}),
@@ -1632,7 +1775,7 @@ mod tests {
 			id: "d2".into(),
 			name: "file_read".into(),
 			arguments: json!({
-				"drive": {"node": "node-b", "path": "folder/doc.pdf"},
+				"drive": {"node": "able-oak-abcd1235", "path": "folder/doc.pdf"},
 				"page": 3,
 				"representation": "page_image"
 			}),
@@ -1641,13 +1784,14 @@ mod tests {
 
 		let allowed_media = ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "img".into(),
 			page: 3,
-			source_path: "Drive node-a:folder/doc.pdf".into(),
+			origin: aidash_domain::media::PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "folder/doc.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
 			source_digest: "src".into(),
-			drive_entry: Some(Uuid::nil()),
-			reference_document: None,
 		});
 		assert!(permits_selected_media(
 			&run.context.independent_pages,
@@ -1656,17 +1800,224 @@ mod tests {
 
 		let wrong_page_media = ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "img".into(),
 			page: 4,
-			source_path: "Drive node-a:folder/doc.pdf".into(),
+			origin: aidash_domain::media::PageImageOrigin::Drive {
+				node: "able-oak-abcd1234".into(),
+				path: "folder/doc.pdf".into(),
+				entry_id: Uuid::nil(),
+			},
 			source_digest: "src".into(),
-			drive_entry: Some(Uuid::nil()),
-			reference_document: None,
 		});
 		assert!(!permits_selected_media(
 			&run.context.independent_pages,
 			&wrong_page_media
 		));
+	}
+
+	#[tokio::test]
+	async fn pinned_cache_run_releases_independent_reading_with_typed_isolation_boundary() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			rollout::{Features, Pin},
+		};
+		let (tools, _, work_return, _) = default_tools();
+		work_return.push_output(json!({
+			"status": "reading_committed",
+			"released": true
+		}));
+		let mut run = isolated_run(RunState::Thinking(ThinkingState::default()));
+		run.context.native_revision = ProjectionVersion::NativeV5;
+		run.context.cache_pin = Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			salt_version: 1,
+			task_state: true,
+		});
+		let backend = TestBackend::new(&run, tools);
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "wr-1".into(),
+					name: "work_return".into(),
+					arguments: json!({
+						"content": "Page 2 text",
+						"independent_reading": {"source": "docs/scan.pdf", "page": 2}
+					}),
+				}],
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(100),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "sh-1".into(),
+					name: "shell".into(),
+					arguments: json!({"command": "echo ok"}),
+				}],
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(120),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				text: "done".into(),
+				usage_complete: true,
+				reported: ReportedUsage {
+					input_tokens: Some(140),
+					output_tokens: Some(10),
+					..Default::default()
+				},
+				..Default::default()
+			}));
+
+		let token = run.lease_owner.unwrap();
+		// Step 1: isolated first reading inference -> work_return tool call.
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(matches!(run.state, RunState::ToolCall(_)));
+		assert!(!run.context.independent_pages.is_empty());
+		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
+
+		// Step 2: work_return releases isolation and clears independent_pages,
+		// then the following advance finishes the tool phase into Thinking.
+		while matches!(run.state, RunState::ToolCall(_)) {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		}
+		assert!(run.context.independent_pages.is_empty());
+		assert!(matches!(run.state, RunState::Thinking(_)));
+
+		// Step 3: first post-release inference runs in full mode with strict probe.
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+		assert!(matches!(run.state, RunState::ToolCall(_)));
+		assert!(backend.0.semantic_source_called.load(Ordering::SeqCst));
+
+		// Step 4: execute shell tool, return to Thinking, then run a second post-release inference.
+		while matches!(run.state, RunState::ToolCall(_)) {
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
+		}
+		assert!(matches!(run.state, RunState::Thinking(_)));
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
+
+		let probes = backend.0.cache_probes.lock().unwrap();
+		assert_eq!(probes.len(), 3);
+		assert_eq!(
+			(
+				probes[0].isolated_reading,
+				probes[0].strict,
+				probes[0].previous_isolated
+			),
+			(true, true, None)
+		);
+		assert_eq!(
+			(
+				probes[1].isolated_reading,
+				probes[1].strict,
+				probes[1].previous_isolated
+			),
+			(false, true, Some(true))
+		);
+		assert_eq!(
+			(
+				probes[2].isolated_reading,
+				probes[2].strict,
+				probes[2].previous_isolated
+			),
+			(false, true, Some(false))
+		);
+		let floor = probes[0].fixed_instruction_bytes;
+		assert!(floor > 0);
+		assert_eq!(probes[1].fixed_instruction_bytes, floor);
+		assert_eq!(probes[2].fixed_instruction_bytes, floor);
+
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 3);
+		assert_eq!(
+			requests[0]
+				.tools
+				.iter()
+				.map(|t| t.name.as_str())
+				.collect::<Vec<_>>(),
+			vec!["file_read", "work_return"]
+		);
+		assert!(requests[1].tools.iter().any(|t| t.name == "shell"));
+		assert_ne!(requests[0].instructions, requests[1].instructions);
+		assert_eq!(
+			&requests[0].instructions[..floor],
+			&requests[1].instructions[..floor]
+		);
+		assert_eq!(
+			&requests[1].instructions[..floor],
+			&requests[2].instructions[..floor]
+		);
+		assert_eq!(requests[1].instructions, requests[2].instructions);
+		assert_eq!(requests[1].tools, requests[2].tools);
 	}
 }
