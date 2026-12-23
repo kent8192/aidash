@@ -177,7 +177,7 @@ pub async fn reserve(
 				return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 			}
 			let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
-				.map_err(|_| Error::Invalid("generation boundary is not a step boundary".into()))?;
+				.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 			if let Some(operation) = boundary.reuses {
 				accept_reuse(lease.as_mut(), &input.usage, boundary, operation).await?;
 			}
@@ -212,7 +212,7 @@ pub async fn verify(
 		let record = dispatch::bound(dispatch_repository, &input).await?;
 		let run = repository.run(input.usage.admission_id).await?;
 		let boundary: StepBoundary = serde_json::from_value(input.boundary.clone())
-			.map_err(|_| Error::Invalid("generation boundary is not a step boundary".into()))?;
+			.map_err(|_| Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
 			return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 		}

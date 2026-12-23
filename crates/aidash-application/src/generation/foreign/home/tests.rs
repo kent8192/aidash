@@ -626,7 +626,7 @@ async fn revalidation_fences_changes_before_subject_registration(
 	repository.world.lock().unwrap().current_patch = Some(field);
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::ForbiddenBecause(_))
+		Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());

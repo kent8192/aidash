@@ -82,7 +82,7 @@ async fn in_live<'o, T: Send + 'static>(
 					|| current.subject_chain != record.subject_chain
 					|| current.credential_id != record.credential_id
 				{
-					return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
+					return Err(Error::ForbiddenBecause(ForbiddenReason::AuthorityChanged));
 				}
 				scope.replace_subjects(record.subject_chain.clone());
 				let task = if exclusive {

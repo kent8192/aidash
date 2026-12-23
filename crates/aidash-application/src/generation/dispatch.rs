@@ -38,7 +38,7 @@ pub async fn prepare(
 		return Err(Error::ForbiddenBecause(ForbiddenReason::WrongScope));
 	}
 	if serde_json::to_vec(&input.boundary)?.len() > 65536 {
-		return Err(Error::Invalid("generation boundary is too large".into()));
+		return Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted));
 	}
 	let digest = input.usage.digest()?;
 	repository.prepare(input, peer, &digest).await
@@ -106,9 +106,11 @@ pub async fn deliver(
 		.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotVisible))?;
 	let input = FinalizeInput {
 		usage: serde_json::from_value(record.usage)?,
-		result: serde_json::from_value(record.finalization.ok_or_else(|| {
-			Error::Internal("terminal generation record holds no finalization".into())
-		})?)?,
+		result: serde_json::from_value(
+			record
+				.finalization
+				.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?,
+		)?,
 	};
 	let local = settlement.local(&input.usage, &input.result).await;
 	drop(visibility);

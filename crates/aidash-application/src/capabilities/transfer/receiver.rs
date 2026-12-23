@@ -172,7 +172,7 @@ pub async fn chunk(
 		}
 		let reserved = record.data["reserved"]
 			.as_i64()
-			.ok_or_else(|| Error::Internal("transfer record holds no reserved size".into()))?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		if reserved < bytes.len() as i64 {
 			return Err(Error::Conflict("TRANSFER_RESERVATION_CHANGED".into()));
 		}
@@ -213,7 +213,7 @@ pub async fn settle(
 		}
 		let reserved = record.data["reserved"]
 			.as_i64()
-			.ok_or_else(|| Error::Internal("transfer record holds no reserved size".into()))?;
+			.ok_or(Error::ForbiddenBecause(ForbiddenReason::NotGranted))?;
 		scope.lock_conversion().await?;
 		record.state = "committed".into();
 		record.expires_at = None;

@@ -688,25 +688,25 @@ async fn rejected_binding_or_peer_never_charges(world: World, #[case] rejected: 
 }
 #[rstest]
 #[tokio::test]
-async fn a_boundary_that_is_not_a_step_boundary_is_invalid(world: World) {
+async fn a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
 	let mut input = world.input();
 	input.boundary = json!("not a step boundary");
 	assert!(matches!(
 		reserve(&world, "aidash://executor", input).await,
-		Err(Error::Invalid(_))
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 	assert_eq!(world.0.lock().unwrap().charges, 0);
 }
 #[rstest]
 #[tokio::test]
-async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_invalid(world: World) {
+async fn verification_of_a_boundary_that_is_not_a_step_boundary_is_refused(world: World) {
 	let boundary = json!("not a step boundary");
 	world.0.lock().unwrap().record.as_mut().unwrap().boundary = boundary.clone();
 	let mut input = world.input();
 	input.boundary = boundary;
 	assert!(matches!(
 		verify(&world, &world, &world, "aidash://home", input).await,
-		Err(Error::Invalid(_))
+		Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
 	));
 }
 #[rstest]

@@ -373,7 +373,10 @@ async fn admission_boundary_retains_encoded_byte_limit(
 	let result = prepare(&repository, &input, "aidash://home").await;
 	assert_eq!(result.is_ok(), allowed);
 	if !allowed {
-		assert!(matches!(result, Err(Error::Invalid(_))));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
 		assert_eq!(repository.calls(), Vec::<String>::new());
 	}
 }
@@ -607,7 +610,10 @@ async fn corrupt_terminal_payload_releases_lease_without_refund(
 	}
 	let result = deliver(&repository, &repository, input.usage.attempt_id).await;
 	if field == "missing_finalization" {
-		assert!(matches!(result, Err(Error::Internal(_))));
+		assert!(matches!(
+			result,
+			Err(Error::ForbiddenBecause(ForbiddenReason::NotGranted))
+		));
 	} else {
 		assert!(matches!(result, Err(Error::Json(_))));
 	}
