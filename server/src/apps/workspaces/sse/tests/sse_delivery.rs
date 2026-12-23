@@ -15,7 +15,9 @@ use common::*;
 use futures_util::FutureExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::Request;
-use reinhardt::query::{Alias, Expr, IntoIden, PostgresQueryBuilder, Query, SimpleExpr};
+use reinhardt::query::{
+	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
 use rstest::fixture;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -171,6 +173,15 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 		.unwrap();
 	// Unknown UUIDs, incorrect Thread hints and supplied data never become frames.
 	hint(&nats, &fixture.f, json!({"specversion":"1.0","id":Uuid::new_v4(),"source":fixture.f.config.deployment,"subject":ws,"sequence":i64::MAX,"data":{"secret":"forged"},"dataref":"http://127.0.0.1:1/must-not-fetch"})).await;
+	// Use a real Thread source and envelope. Only the untrusted hint claims
+	// a sequence. The writer receipt itself is just the pending event ID.
+	let mut pending_hint = fixture
+		.f
+		.store
+		.events(&TEST_FIXTURE, 0, Some(ws), 1)
+		.await
+		.unwrap()[0]
+		.cloud_event(fixture.f.config.deployment.as_str());
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let rolled_back = fixture
 		.f
@@ -183,12 +194,11 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 		)
 		.await
 		.unwrap();
-	hint(
-		&nats,
-		&fixture.f,
-		rolled_back.cloud_event(fixture.f.config.deployment.as_str()),
-	)
-	.await;
+	pending_hint["id"] = json!(rolled_back);
+	pending_hint["type"] = json!("thread.updated");
+	pending_hint["sequence"] = json!(i64::MAX);
+	pending_hint["data"] = json!({"secret":"uncommitted"});
+	hint(&nats, &fixture.f, pending_hint).await;
 	assert!(
 		tokio::time::timeout(Duration::from_millis(150), selected.next())
 			.await
@@ -263,7 +273,7 @@ async fn bounded_pages_drain_denied_history_and_preserve_cursor_contract(
 	let fixture = root;
 	let ws = fixture.threads[0];
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let mut expected = Vec::new();
+	let mut expected_ids = Vec::new();
 	for n in 0..550 {
 		let kind = if n < 325 {
 			"unrecognized.private-event"
@@ -277,17 +287,25 @@ async fn bounded_pages_drain_denied_history_and_preserve_cursor_contract(
 			.await
 			.unwrap();
 		if n >= 325 {
-			expected.push(event);
+			expected_ids.push(event);
 		}
 	}
 	tx.commit().await.unwrap();
-	let created = fixture
+	let history = fixture
 		.f
 		.store
-		.events(&TEST_FIXTURE, 0, Some(ws), 1)
+		.events(&TEST_FIXTURE, 0, Some(ws), 1000)
 		.await
-		.unwrap()[0]
-		.sequence;
+		.unwrap();
+	let created = history[0].sequence;
+	let expected: Vec<_> = history
+		.into_iter()
+		.filter(|event| expected_ids.contains(&event.id))
+		.collect();
+	assert_eq!(
+		expected.iter().map(|event| event.id).collect::<Vec<_>>(),
+		expected_ids
+	);
 	let began = Instant::now();
 	let mut stream = fixture
 		.stream(0, Some(ws), Some(&created.to_string()))
@@ -419,20 +437,16 @@ async fn closed_gate_suppresses_reads_and_resumes_without_a_new_hint(
 		.f
 		.store
 		.control_pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
 	// Hold the participant's exclusive visibility lock (ADR 0153).
-	sqlx::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![Expr::value(71_153_001_i64).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::advisory_xact(
+		gate.as_mut(),
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![Expr::value(71_153_001_i64).into()],
 	)
-	.execute(&mut *gate)
 	.await
 	.unwrap();
 	let before = fixture.service.snapshot();
@@ -564,8 +578,6 @@ async fn global_stream_filters_revoked_threads_without_rewinding_on_restore(
 	fixture.finish().await;
 }
 
-use reinhardt::query::QueryStatementBuilder as _;
-
 type SseFuture =
 	futures_util::future::Shared<futures_util::future::BoxFuture<'static, Arc<Fixture>>>;
 #[fixture]
@@ -685,4 +697,54 @@ async fn sse_subscription(#[from(sse_fixture)] root: SseFuture) -> SseSubscripti
 	let fixture = root.await;
 	let (stop, task) = fixture.subscriber().await;
 	(stop, SubscriberTask(task))
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publication_sse_resumes_after_overtaking_commit_without_a_hint(
+	#[future(awt)]
+	#[from(sse_fixture)]
+	#[with(Duration::from_secs(60), Duration::from_secs(30), 128)]
+	root: Arc<Fixture>,
+) {
+	let ws = root.threads[0];
+	let store = &root.f.store;
+	let deployment = root.f.config.deployment.as_str();
+	let start = root.emit(ws, 0).await;
+	let mut slow = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let pending = store
+		.event(
+			&mut slow,
+			Some(ws),
+			"thread.updated",
+			json!({"id":ws,"number":1}),
+		)
+		.await
+		.unwrap();
+	let fast = tokio::time::timeout(Duration::from_secs(3), root.emit(ws, 2))
+		.await
+		.expect("staging must not serialize other commits");
+	let mut stream = root.stream(start.sequence, Some(ws), None).await;
+	let (cursor, body) = frame(&mut stream).await;
+	assert_eq!(
+		(cursor, body),
+		(fast.sequence, fast.cloud_event(deployment))
+	);
+	drop(stream);
+
+	// The browser is disconnected when the earlier writer finally commits.
+	// No subscriber, wakeup, or fallback timer can repair a skipped cursor.
+	slow.commit().await.unwrap();
+	let late = store.committed_event(&TEST_FIXTURE, pending).await.unwrap();
+	assert!(late.sequence > cursor);
+	let tail = root.emit(ws, 3).await;
+	let mut resumed = root.stream(0, Some(ws), Some(&cursor.to_string())).await;
+	for expected in [late, tail] {
+		assert_eq!(
+			frame(&mut resumed).await,
+			(expected.sequence, expected.cloud_event(deployment))
+		);
+	}
+	drop(resumed);
+	root.finish().await;
 }

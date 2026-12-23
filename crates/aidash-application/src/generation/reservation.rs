@@ -132,33 +132,41 @@ pub async fn reserve(
 		approved(scope, node, job, usage).await?;
 	}
 	let digest = usage.digest()?;
-	let mut transaction = repository.begin().await?;
-	let attempt = transaction.lock_attempt(usage.attempt_id, &digest).await?;
-	if super::settlement::attempt_result(attempt, &digest)?.is_some() {
+	repository.reserve_all(&jobs, usage, &digest).await
+}
+
+pub async fn reserve_in(
+	transaction: &mut dyn crate::ports::generation::reservation::GenerationReservationScope,
+	node: &str,
+	jobs: &[Request],
+	usage: &Usage,
+	digest: &str,
+) -> Result<Vec<Reserved>> {
+	let attempt = transaction.lock_attempt(usage.attempt_id, digest).await?;
+	if super::settlement::attempt_result(attempt, digest)?.is_some() {
 		return Err(Error::Conflict("provider attempt already finalized".into()));
 	}
 	let mut reservations = vec![];
 	for job in jobs {
-		transaction.lock_budget(&job).await?;
-		if let Some(previous) = transaction.existing(&job, usage).await? {
+		transaction.lock_budget(job).await?;
+		if let Some(previous) = transaction.existing(job, usage).await? {
 			if previous.digest != digest || previous.state != "RESERVED" {
 				return Err(Error::Conflict(
 					"provider attempt already has a different or final reservation".into(),
 				));
 			}
 		} else {
-			if transaction.debit_budget(&job, usage).await? != 1 {
+			if transaction.debit_budget(job, usage).await? != 1 {
 				return Err(Error::RemoteSemantic(Failure::Allowance));
 			}
-			transaction.insert(&job, usage, &digest).await?;
+			transaction.insert(job, usage, digest).await?;
 		}
 		reservations.push(Reserved {
-			owner: ancestor(node, &job),
+			owner: ancestor(node, job),
 			attempt_id: usage.attempt_id,
-			digest: digest.clone(),
+			digest: digest.to_owned(),
 		});
 	}
-	transaction.commit().await?;
 	Ok(reservations)
 }
 #[cfg(test)]

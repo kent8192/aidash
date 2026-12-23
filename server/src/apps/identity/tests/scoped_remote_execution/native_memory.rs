@@ -693,6 +693,7 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_no_keyword_
 		grant: p.grant,
 		admission: p.admission,
 		purpose: "retrieval",
+		revoke: false,
 	});
 	let receipt = first_native_context(&p).await;
 	let banks = receipt["memory"]["banks"].as_array().unwrap();
@@ -894,19 +895,24 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 	let bank: Bank = serde_json::from_value(fixture["bank"].clone()).unwrap();
 	let provider: aidash_domain::registry::EntityRef =
 		serde_json::from_value(fixture["provider"].clone()).unwrap();
-	let last = memory::list(
-		&p.a.store,
-		&actor,
-		memory::ReadBank {
-			provider: provider.clone(),
-			bank: bank.clone(),
-		},
-	)
-	.await
-	.unwrap()
-	.into_iter()
-	.find(|unit| unit.id == Uuid::from_u128(2024))
-	.unwrap();
+	let last =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			memory::list(
+				outside,
+				&p.a.store,
+				&actor,
+				memory::ReadBank {
+					provider: provider.clone(),
+					bank: bank.clone(),
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|unit| unit.id == Uuid::from_u128(2024))
+		.unwrap();
 	// Model a grant's previous Runs through the same durable dependency schema.
 	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let mut insert = Query::insert();
@@ -950,24 +956,27 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 		.await
 		.unwrap();
 	assert_eq!(body["visible"], true, "{body}");
-
-	memory::mutate(
-		&p.a.store,
-		&actor,
-		Mutation {
-			operation_id: Uuid::now_v7(),
-			provider,
-			bank,
-			changes: vec![Change::Correct {
-				id: last.id,
-				expected_revision: last.revision,
-				content: Content {
-					text: "Corrected late-page dependency".into(),
-					..last.content.clone()
-				},
-			}],
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		memory::mutate(
+			outside,
+			&p.a.store,
+			&actor,
+			Mutation {
+				operation_id: Uuid::now_v7(),
+				provider,
+				bank,
+				changes: vec![Change::Correct {
+					id: last.id,
+					expected_revision: last.revision,
+					content: Content {
+						text: "Corrected late-page dependency".into(),
+						..last.content.clone()
+					},
+				}],
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let body: Value = verify_dependencies(&p, deadline)

@@ -16,7 +16,7 @@ declarations and catalog approvals do not grant authority over target resources.
 
 Shell, Python and document parsing require the `aidash-runner/1` controller,
 Kubernetes, the `aidash-gvisor` RuntimeClass and the trusted node lifecycle adapter
-in `runner/node_guard.py`. The controller runs on a trusted service host; submitted
+in `runner/crates/aidash-node-guard`. The controller runs on a trusted service host; submitted
 Agent code runs only as UID 10000 in gVisor. It has no service-account token,
 control socket, host mount, node credentials or unrestricted network access.
 
@@ -191,11 +191,11 @@ Python interpreters are per Run. Pass the last result's `session_id` as
 interpreter has ended or its Pod was replaced, the Runner refuses the cell with
 `SESSION_RESET`. Omit the expected ID on a new operation to rebuild state and
 use the returned ID for subsequent cells.
-The Runner streams the helper code on each exec. The Pod base has a read-only
-loader, runtime and startup code. Compatible Runner updates leave running
-supervisors in place, and new commands receive the new code. The protocol
-accepts the current and previous major versions and any minor version within
-them. Replacing the base waits for time-limited Background processes for up
+Pods use the static Rust helper in the pinned base. The Runner accepts only
+helpers of its own Pod helper protocol major, with any minor version, and
+refuses receipts that carry no version. The server saves the first pending
+deadline per Pod UID and returns it with lease confirmations. Replacing the
+base waits for time-limited Background processes for up
 to 24 hours. Set `execution.pods.baseApplyImmediately: true` in Helm or
 `base_apply_immediately: true` in the Runner's Execution Pod configuration
 for an urgent base update.
@@ -258,9 +258,37 @@ node-guard capacity validation and the Runner's deletion-finalizer check, then
 the PV disappeared after PVC deletion. In this kind node, udev is not running;
 LVM needed `activation/udev_sync = 0` and `activation/udev_rules = 0` to create
 device nodes itself. These are node-wide settings, so use this procedure only
-on a dedicated disposable node. Record the loop file, device and volume group;
-never reuse or remove another workload's devices. This kind result is not a
-substitute for the required real-cloud-disk proof before production enablement.
+on a dedicated node. This kind result is not a substitute for the required
+real-cloud-disk proof before production enablement.
+
+`scripts/setup-capability-test-pods.sh` creates the volume group with
+`scripts/kind_scratch_volumes.py`, installed in the node as
+`/opt/aidash/kind_scratch_volumes.py`. Loop devices and device-mapper tables are
+kernel state of the Docker VM: an engine or VM restart detaches them, and a loop
+device number can later belong to another node's file. The tool therefore
+records each backing file's path, size and PV UUID, and the volume group's UUID,
+in `/var/lib/aidash-scratch-volumes.json`. The `aidash-scratch-volumes` unit runs
+`restore` before kubelet on every node start. It reuses or attaches a loop device
+only for a file whose LVM label matches the record, limits LVM to those devices,
+activates the group and creates its device nodes. When a file is missing, resized
+or carries another label, it creates and detaches nothing, writes the reason to
+`/var/lib/aidash-scratch-volumes.status.json` and lets kubelet start; volumes stay
+unavailable until the cause is fixed and `systemctl restart aidash-scratch-volumes`
+verifies again. TopoLVM's `lvmd` and `node` Pods crash-loop while the group is
+inactive; after the unit verifies, delete them so they start now instead of after
+the crash-loop backoff. Until the `node` Pod registers the `topolvm.io` driver
+again, mounts fail with "driver name topolvm.io not found". Add capacity only with
+`kind_scratch_volumes.py grow FILE BYTES`; a file added by hand is not in the
+record, so the next restart refuses the whole group.
+
+When the storage driver leaves a claim unbound for 120 s after the scheduler
+selects its node, the Runner reports `volume_unprovisionable` instead of waiting
+for the 300 s startup gate. Startup admission also writes, flushes and reads back
+16 MiB on its disposable volume. Before starting rig work on a long-lived
+cluster, run `scripts/check-rig-scratch-storage.py` with a fresh `/v3/health`
+reply. It refuses unless the node verified its storage in the current VM boot,
+a new 1 GiB claim binds, takes a 16 MiB write and is released within 120 s each,
+and the Runner reports admitted Execution Pods. It repairs nothing.
 
 Known limits of this runtime, which no tool uses yet. Keep it disabled in
 production until wave 2 of #697 has verified it on a real cloud disk:
@@ -608,7 +636,11 @@ The original is staged on the Runner's state volume and mounted from a
 disk-backed volume in the sandbox, never from memory, so a document's size is
 bounded by disk. A stage that would pass 90 % of the Runner's state volume is
 refused as `runner_disk_full`, naming the volume and its usage; the Reference
-shows it in `extraction_reason` and retries. One-shot operations (counting,
+shows it in `extraction_reason` and retries. When the Runner has lost its record
+of an extraction, for example after it lost its state volume, the server sends the
+extraction again under a new operation ID. `extraction_attempt` and the screen
+show which of three attempts runs. After the third loss the Reference fails with
+`runtime_lost`; its original stays downloadable. One-shot operations (counting,
 Drive and Reference Document extraction, page images) are removed from the
 Runner once their result is collected and their sandbox is gone.
 
@@ -880,11 +912,10 @@ queue-full refusal through the first journaled admission receipt. Commands
 admitted immediately contribute zero. Runner journal times `running_at` and
 `terminal_at` measure execution separately.
 
-The Scratch Space allocation shows the recovery owner and reason. A manager
-can request a system reset for a specifically identified broken allocation.
-The next admission replaces that system tree once and preserves files under
-`/scratch`. A repeated request for the same failed Pod preserves edits made
-after that reset. If the node is lost, the Runner waits five minutes and
-requires guard confirmation that the old writer stopped. It allows normal
-Pod replacement for non-host-pinned GCE PD, EBS and Azure Disk CSI volumes.
-Other drivers wait for node recovery or operator verification.
+The Scratch Space allocation shows the recovery owner and reason. The Runner
+does not reset a Pod on request. It answers `409 settings_mismatch`, and a
+manager resets the affected Task Layer from the Scratch Space instead. If the
+node is lost, the Runner waits five minutes and requires guard confirmation
+that the old writer stopped. It allows normal Pod replacement for
+non-host-pinned GCE PD, EBS and Azure Disk CSI volumes. Other drivers wait for
+node recovery or operator verification.

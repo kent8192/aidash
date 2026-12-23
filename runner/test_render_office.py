@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import render
+from sandbox_test_binary import render
 
 
 # CI installs the renderer, so a failed install fails there instead of skipping.
@@ -33,10 +33,10 @@ class OfficePage(unittest.TestCase):
             'w:id="1" w:author="Author"><w:r><w:t xml:space="preserve"> accepted</w:t></w:r></w:ins>'))
         original = self.root / 'original'
         document.save(str(original))
-        reply = render.render(original, 2, self.output)
+        reply = render(original, 2, self.output)
         self.assertEqual((reply['state'], reply['page_count']), ('ready', 2))
         self.assertTrue(self.output.read_bytes().startswith(b'\x89PNG'))
-        text = render.render(original, 2, self.output, text_only=True)
+        text = render(original, 2, self.output, text_only=True)
         self.assertEqual(text['text'], 'Second page accepted')
 
     def test_slides_keep_edit_order_across_a_hidden_slide(self):
@@ -52,9 +52,9 @@ class OfficePage(unittest.TestCase):
         order.insert(0, order[-1])
         original = self.root / 'slides'
         deck.save(original)
-        self.assertEqual(render.render(original, 1, self.output, text_only=True)['text'], 'Three')
-        self.assertEqual(render.render(original, 3, self.output), {'state': 'hidden_slide', 'page_count': 3})
-        explicit = render.render(original, 3, self.output, {'include_hidden': True}, text_only=True)
+        self.assertEqual(render(original, 1, self.output, text_only=True)['text'], 'Three')
+        self.assertEqual(render(original, 3, self.output), {'state': 'hidden_slide', 'page_count': 3})
+        explicit = render(original, 3, self.output, {'include_hidden': True}, text_only=True)
         self.assertEqual(explicit['text'], 'Two')
 
     def test_excel_range_and_print_page_observe_sheet_visibility_and_print_area(self):
@@ -77,21 +77,21 @@ class OfficePage(unittest.TestCase):
         hidden.sheet_state = 'hidden'
         original = self.root / 'workbook'
         book.save(original)
-        listing = render.render(original, 1, self.output, {'list_sheets': True})
+        listing = render(original, 1, self.output, {'list_sheets': True})
         self.assertEqual(listing, {'state': 'sheets', 'sheets': ['Other', '売上']})
         options = {'sheet': '売上'}
-        text = render.render(original, 1, self.output, options, text_only=True)['text']
+        text = render(original, 1, self.output, options, text_only=True)['text']
         self.assertIn('Target', text)
         self.assertIn('Also printed', text)
         self.assertNotIn('Outside', text)
         self.assertNotIn('Other sheet', text)
         options['cell_range'] = 'B2'
-        self.assertEqual(render.render(original, 1, self.output, options, text_only=True)['text'], 'Target')
-        self.assertEqual(render.render(original, 1, self.output, options)['state'], 'ready')
-        chart_range = render.render(original, 1, self.output,
-                                    {'sheet': '売上', 'cell_range': 'B9:L25'}, text_only=True)
+        self.assertEqual(render(original, 1, self.output, options, text_only=True)['text'], 'Target')
+        self.assertEqual(render(original, 1, self.output, options)['state'], 'ready')
+        chart_range = render(original, 1, self.output,
+                             {'sheet': '売上', 'cell_range': 'B9:L25'}, text_only=True)
         self.assertIn('Quarterly totals', chart_range['text'])
         from PIL import Image
         with Image.open(self.output) as image:
             self.assertIn((0, 255, 0), image.convert('RGB').getdata())
-        self.assertEqual(render.render(original, 1, self.output, {'sheet': 'Hidden'})['state'], 'visible_sheet_required')
+        self.assertEqual(render(original, 1, self.output, {'sheet': 'Hidden'})['state'], 'visible_sheet_required')

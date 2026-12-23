@@ -2,11 +2,7 @@ import { Facts, Hint, type Fact } from "../components/patterns";
 import type { Run } from "../types";
 import { useI18n } from "../ui";
 
-export function OutageWait({
-  run,
-}: {
-  run: Pick<Run, "control" | "state" | "error">;
-}) {
+export function OutageWait({ run }: { run: Pick<Run, "control" | "state"> }) {
   const { t } = useI18n();
   const state = run.state;
   if (

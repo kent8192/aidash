@@ -42,7 +42,7 @@ pub struct Inference {
 	pub provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	pub model: String,
 	pub operations: Vec<Operation>,
-	pub max_output_tokens: u32,
+	pub max_output_tokens: Option<u32>,
 	/// Requests the signed authority to send explicit `cache_control` breakpoints.
 	pub cache_breakpoints: bool,
 	/// The caller's identifier for this provider call, such as a Decision
@@ -126,6 +126,7 @@ pub trait ProviderAccess: Send + Sync {
 	/// Reload current Tenant and delegation-chain policy before constructing a request.
 	async fn data_protection(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		context: &Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
 		Ok(context.data_protection)
@@ -135,22 +136,36 @@ pub trait ProviderAccess: Send + Sync {
 	/// Adapters without a durable Run repository cannot enable shell.
 	async fn provider_container(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_context: &Context,
 		_network_policy: &serde_json::Value,
 	) -> Result<String> {
 		Err(Error::Invalid("PROVIDER_CONTAINER_UNAVAILABLE".into()))
 	}
 
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access>;
+	async fn resolve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access>;
 	/// Whether `resolve` would find an active credential, without minting a
 	/// Capability Token or reading Key Material. Callers use it to fail before
 	/// they reserve allowances. There is no default: `resolve` does both.
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()>;
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()>;
 	/// Reports a rejected plan call so the Run's Plan Connection can be
 	/// refreshed or marked ineligible. Returns `true` when a forced refresh
 	/// produced a new token that the caller may retry with once.
 	async fn plan_rejected(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_context: &Context,
 		_disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
@@ -255,7 +270,14 @@ impl KeylessAccess {
 }
 #[async_trait]
 impl ProviderAccess for KeylessAccess {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
+		outside.assert_current_task("KeylessAccess::resolve");
 		match source {
 			Source::Keyless => {}
 			Source::Tenant { .. } => {
@@ -285,8 +307,16 @@ impl ProviderAccess for KeylessAccess {
 	}
 	/// Keyless access holds no Key Material and mints no token, so checking it
 	/// is resolving it.
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()> {
-		self.resolve(context, endpoint, source).await.map(|_| ())
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()> {
+		self.resolve(outside, context, endpoint, source)
+			.await
+			.map(|_| ())
 	}
 }
 
@@ -294,6 +324,19 @@ impl ProviderAccess for KeylessAccess {
 #[async_trait]
 pub trait KeyMaterialReader: Send + Sync {
 	async fn read(&self, tenant: &str, resource: &str, version: &str) -> Result<SecretString>;
+	/// Capability-bound read for ADR 0234 callers. Database-backed stores
+	/// override this to execute through `Pool::scoped_with`.
+	async fn read_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		outside
+			.exclusive(async || self.read(tenant, resource, version).await)
+			.await
+	}
 }
 
 /// Worker-local minting port. It receives validated metadata, never Key Material.
@@ -301,6 +344,7 @@ pub trait KeyMaterialReader: Send + Sync {
 pub trait TokenIssuer: Send + Sync {
 	async fn mint(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &Context,
 		credential: &aidash_domain::provider_credentials::ProviderCredential,
 	) -> Result<Access>;
@@ -318,6 +362,7 @@ impl TenantAccess {
 	/// Current metadata and pinned version of the credential a call may use.
 	async fn active(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		provider: &str,
@@ -339,59 +384,95 @@ impl TenantAccess {
 				"Provider Credential requires a local Tenant and Run or maintenance purpose".into(),
 			));
 		}
-		let mut scope = self.repository.begin(&context.tenant).await?;
-		let id = if context.run.is_some() && !context.is_decision() {
-			context.provider_credential_id.ok_or_else(|| {
-				Error::Invalid("Provider Credential access has no resolved ID".into())
-			})?
-		} else {
-			scope
-				.bindings()
-				.await?
-				.into_iter()
-				.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
-				.and_then(|binding| binding.provider_credential_id)
-				.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
-		};
-		if context.maintenance.is_some()
-			&& context
-				.provider_credential_id
-				.is_some_and(|pinned| pinned != id)
-		{
-			return Err(Error::Forbidden);
-		}
-		let row = scope.get(id).await?;
-		if row.tenant != context.tenant
-			|| row.provider != provider
-			|| row.base_url != provider.base_url()
-		{
-			return Err(Error::Invalid(
-				"Provider Credential does not match the admitted Tenant and provider".into(),
-			));
-		}
-		// Reload the current pin on every call: rotation takes effect immediately;
-		// a later binding change cannot alter the ID admitted for this Run.
-		let version = row.require_active()?.to_owned();
-		scope.commit().await?;
-		Ok((row, version))
+		let found = std::sync::Mutex::new(None);
+		let slot = &found;
+		self.repository
+			.with_scope(
+				outside,
+				&context.tenant,
+				Box::new(move |scope, _within| {
+					Box::pin(async move {
+						let active = active_in(scope, context, provider).await?;
+						*slot.lock().expect("active credential slot") = Some(active);
+						Ok(())
+					})
+				}),
+			)
+			.await?;
+		found
+			.into_inner()
+			.expect("active credential slot")
+			.ok_or_else(|| Error::Internal("the active credential was lost".into()))
 	}
+}
+/// The credential `context` may use, selected in one scope of its Tenant.
+async fn active_in(
+	scope: &mut dyn crate::provider_credentials::Scope,
+	context: &Context,
+	provider: aidash_domain::provider_credentials::Provider,
+) -> Result<(
+	aidash_domain::provider_credentials::ProviderCredential,
+	String,
+)> {
+	let id = if context.run.is_some() && !context.is_decision() {
+		context
+			.provider_credential_id
+			.ok_or_else(|| Error::Invalid("Provider Credential access has no resolved ID".into()))?
+	} else {
+		scope
+			.bindings()
+			.await?
+			.into_iter()
+			.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
+			.and_then(|binding| binding.provider_credential_id)
+			.ok_or_else(|| Error::Invalid("Provider Credential binding is missing".into()))?
+	};
+	if context.maintenance.is_some()
+		&& context
+			.provider_credential_id
+			.is_some_and(|pinned| pinned != id)
+	{
+		return Err(Error::Forbidden);
+	}
+	let row = scope.get(id).await?;
+	if row.tenant != context.tenant
+		|| row.provider != provider
+		|| row.base_url != provider.base_url()
+	{
+		return Err(Error::Invalid(
+			"Provider Credential does not match the admitted Tenant and provider".into(),
+		));
+	}
+	// Reload the current pin on every call: rotation takes effect immediately;
+	// a later binding change cannot alter the ID admitted for this Run.
+	let version = row.require_active()?.to_owned();
+	Ok((row, version))
 }
 #[async_trait]
 impl ProviderAccess for TenantAccess {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
 		let Source::Tenant { provider } = source else {
-			return self.keyless.resolve(context, endpoint, source).await;
+			return self
+				.keyless
+				.resolve(outside, context, endpoint, source)
+				.await;
 		};
-		let (row, version) = self.active(context, endpoint, provider).await?;
+		let (row, version) = self.active(outside, context, endpoint, provider).await?;
 		if let Some(issuer) = &self.issuer {
-			return issuer.mint(context, &row).await;
+			return issuer.mint(outside, context, &row).await;
 		}
 		let reader = self
 			.reader
 			.as_ref()
 			.ok_or_else(|| Error::Invalid("credential broker not configured".into()))?;
 		let bearer = reader
-			.read(&context.tenant, &row.secret_resource, &version)
+			.read_with(outside, &context.tenant, &row.secret_resource, &version)
 			.await?;
 		Ok(Access {
 			endpoint: row.provider.base_url().into(),
@@ -399,14 +480,22 @@ impl ProviderAccess for TenantAccess {
 			keyless: None,
 		})
 	}
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()> {
+	async fn check(
+		&self,
+		outside: &mut crate::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()> {
 		let Source::Tenant { provider } = source else {
-			return self.keyless.check(context, endpoint, source).await;
+			return self.keyless.check(outside, context, endpoint, source).await;
 		};
 		if self.issuer.is_none() && self.reader.is_none() {
 			return Err(Error::Invalid("credential broker not configured".into()));
 		}
-		self.active(context, endpoint, provider).await.map(|_| ())
+		self.active(outside, context, endpoint, provider)
+			.await
+			.map(|_| ())
 	}
 }
 #[cfg(test)]

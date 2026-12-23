@@ -1,11 +1,16 @@
 //! Durable per-item delta ledger and live-access Replay reconstruction for Work Queues (ADR 0209).
 use super::readable;
-use crate::{Result, authorization::access::Access, database::native};
+use crate::{
+	Result,
+	authorization::access::{Access, RowVisibility},
+	database::native,
+};
 use aidash_domain::{
 	Event, Message, RunMetadata, Task,
+	external_agent::ProfileHoldKind,
 	topology::work_queue::{
-		AcpItemMetadata, ManifestEntry, QueueEvent, QueueItemStatus, QueueParticipant,
-		SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
+		AcpItemMetadata, ManifestEntry, ProfileHoldRecord, QueueEvent, QueueItemStatus,
+		QueueParticipant, SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -191,7 +196,10 @@ impl QueueCounts {
 			match item.status {
 				QueueItemStatus::Pending => counts.pending += 1,
 				QueueItemStatus::Running => counts.running += 1,
-				QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
+				QueueItemStatus::WaitingSignIn
+				| QueueItemStatus::WaitingApiKey
+				| QueueItemStatus::WaitingOutage
+				| QueueItemStatus::NeedsReconciliation => {
 					counts.waiting_outage += 1;
 				}
 				QueueItemStatus::Completed => counts.completed += 1,
@@ -295,6 +303,10 @@ struct QueueDelta {
 	sign_in_hold: Option<FieldChange<SignInHold>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	outage_hold: Option<FieldChange<SharedOutageHold>>,
+	/// The whole list, whenever it changes. Events from before it was recorded
+	/// have none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	profile_holds: Option<FieldChange<Vec<ProfileHoldRecord>>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	counts_override: Option<FieldChange<QueueCounts>>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -312,6 +324,7 @@ impl QueueDelta {
 			&& self.circuit_broken.is_none()
 			&& self.sign_in_hold.is_none()
 			&& self.outage_hold.is_none()
+			&& self.profile_holds.is_none()
 			&& self.counts_override.is_none()
 			&& self.items.is_empty()
 			&& self.removed_items.is_empty()
@@ -433,6 +446,10 @@ impl RecordedItem {
 	}
 }
 
+fn recorded_holds(queue: &WorkQueueSummary) -> Option<&Vec<ProfileHoldRecord>> {
+	Some(&queue.profile_holds).filter(|holds| !holds.is_empty())
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordedQueue {
 	queue: String,
@@ -443,6 +460,7 @@ struct RecordedQueue {
 	circuit_broken: bool,
 	sign_in_hold: Option<SignInHold>,
 	outage_hold: Option<SharedOutageHold>,
+	profile_holds: Option<Vec<ProfileHoldRecord>>,
 	counts_override: Option<QueueCounts>,
 	items: BTreeMap<String, RecordedItem>,
 }
@@ -472,6 +490,9 @@ impl RecordedQueue {
 		}
 		if let Some(change) = &delta.outage_hold {
 			change.apply(&mut self.outage_hold);
+		}
+		if let Some(change) = &delta.profile_holds {
+			change.apply(&mut self.profile_holds);
 		}
 		if let Some(change) = &delta.counts_override {
 			change.apply(&mut self.counts_override);
@@ -869,8 +890,8 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 		let mut details = Vec::new();
 		if q.circuit_broken == Some(true) {
 			has_failure = true;
-			details.push("circuit breaker tripped".to_owned());
-			reasons.insert("Circuit breaker tripped".to_owned());
+			details.push("Breaker Hold".to_owned());
+			reasons.insert("Breaker Hold".to_owned());
 		}
 		if let Some(capacity_waiting) = q.capacity_waiting {
 			if capacity_waiting {
@@ -893,6 +914,22 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 			reasons.insert(format!("Sign-in required for {}", hold.profile.harness));
 		} else if matches!(q.sign_in_hold, Some(FieldChange::Clear)) {
 			details.push("sign-in resumed".to_owned());
+		}
+		match &q.profile_holds {
+			Some(FieldChange::Set(holds)) => {
+				for hold in holds {
+					let waits_for = match hold.kind {
+						ProfileHoldKind::SignIn => "Sign-in required",
+						ProfileHoldKind::ApiKey => "API key required",
+						ProfileHoldKind::AllowanceOutage => "Allowance used up",
+					};
+					let harness = hold.profile.harness.as_str();
+					details.push(format!("{} ({harness})", waits_for.to_lowercase()));
+					reasons.insert(format!("{waits_for} for {harness}"));
+				}
+			}
+			Some(FieldChange::Clear) => details.push("profile holds released".to_owned()),
+			None => {}
 		}
 		if q.current_concurrency.is_some() || q.max_concurrency.is_some() {
 			let cur = q
@@ -921,7 +958,12 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 				match item.status {
 					Some(QueueItemStatus::Pending) => pending += 1,
 					Some(QueueItemStatus::Running) => running += 1,
-					Some(QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation) => {
+					Some(
+						QueueItemStatus::WaitingSignIn
+						| QueueItemStatus::WaitingApiKey
+						| QueueItemStatus::WaitingOutage
+						| QueueItemStatus::NeedsReconciliation,
+					) => {
 						waiting += 1;
 					}
 					Some(QueueItemStatus::Completed) => completed += 1,
@@ -1046,21 +1088,22 @@ pub(crate) async fn record_queues(
 	card: Uuid,
 	queues: Vec<WorkQueueSummary>,
 ) -> Result<()> {
-	let prior: Vec<Event> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("events"))
+	let prior = crate::database::native::query_scalar::<Value>(
+		&crate::apps::execution::models::event_records::readable(tx)
+			.await?
+			.column("data")
 			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
 			.and_where(Expr::col("kind").eq(QUEUE_EVENT_KIND))
-			.order_by(Alias::new("sequence"), Order::Asc)
+			.order_by("sequence", Order::Asc)
+			.order_by("ordinal", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.scalar_all(&mut *tx)
 	.await?;
 
 	let mut state = LedgerState::default();
-	for event in prior {
-		let parsed: QueueLedgerEvent = serde_json::from_value(event.data)?;
+	for data in prior {
+		let parsed: QueueLedgerEvent = serde_json::from_value(data)?;
 		state.apply(&parsed, false);
 	}
 
@@ -1122,6 +1165,7 @@ pub(crate) async fn record_queues(
 				circuit_broken: next_q.circuit_broken.then_some(true),
 				sign_in_hold: FieldChange::diff(None, next_q.sign_in_hold.as_ref()),
 				outage_hold: FieldChange::diff(None, next_q.outage_hold.as_ref()),
+				profile_holds: FieldChange::diff(None, recorded_holds(next_q)),
 				counts_override: FieldChange::diff(None, next_override.as_ref()),
 				items: item_deltas,
 				removed_items,
@@ -1149,6 +1193,10 @@ pub(crate) async fn record_queues(
 				outage_hold: FieldChange::diff(
 					prev.outage_hold.as_ref(),
 					next_q.outage_hold.as_ref(),
+				),
+				profile_holds: FieldChange::diff(
+					prev.profile_holds.as_ref(),
+					recorded_holds(next_q),
 				),
 				counts_override: FieldChange::diff(
 					prev.counts_override.as_ref(),
@@ -1189,7 +1237,7 @@ pub(crate) async fn record_queues(
 pub(crate) async fn filter_current_queues(
 	access: &mut Access,
 	queues: &mut [WorkQueueSummary],
-) -> Result<()> {
+) -> Result<bool> {
 	filter_current_queues_inner(access, None, queues).await
 }
 
@@ -1199,7 +1247,7 @@ pub(crate) async fn filter_current_queues_for_card(
 	access: &mut Access,
 	card: Uuid,
 	queues: &mut [WorkQueueSummary],
-) -> Result<()> {
+) -> Result<bool> {
 	filter_current_queues_inner(access, Some(card), queues).await
 }
 
@@ -1207,7 +1255,15 @@ async fn filter_current_queues_inner(
 	access: &mut Access,
 	card: Option<Uuid>,
 	queues: &mut [WorkQueueSummary],
-) -> Result<()> {
+) -> Result<bool> {
+	// Redact placement together with other live reasons, including when
+	// task IDs remain visible but a source or cross-queue link was revoked.
+	crate::apps::execution::repositories::placement::annotate(
+		&mut **access.tx,
+		&access.identity.tenant,
+		queues,
+	)
+	.await?;
 	let mut cache = ReplayCache::default();
 	let now = Utc::now();
 	for queue in queues.iter_mut() {
@@ -1294,7 +1350,7 @@ async fn filter_current_queues_inner(
 			}
 		}
 	}
-	Ok(())
+	Ok(cache.unconfirmed)
 }
 
 #[derive(Default)]
@@ -1306,11 +1362,11 @@ struct LiveCardRecipients {
 
 #[derive(Default)]
 pub(super) struct ReplayCache {
-	threads: BTreeMap<Uuid, bool>,
+	threads: BTreeMap<Uuid, RowVisibility>,
 	runs: BTreeMap<Uuid, bool>,
 	card_runs: BTreeMap<(Uuid, Uuid), Option<RunMetadata>>,
-	card_run_visibles: BTreeMap<Uuid, bool>,
-	tasks: BTreeMap<Uuid, Option<(Task, bool)>>,
+	card_run_visibles: BTreeMap<Uuid, RowVisibility>,
+	tasks: BTreeMap<Uuid, Option<(Task, RowVisibility)>>,
 	subtasks: BTreeMap<Uuid, Vec<Uuid>>,
 	layer_sources: BTreeMap<Uuid, Option<Uuid>>,
 	thread_cards: BTreeMap<Uuid, Uuid>,
@@ -1319,19 +1375,36 @@ pub(super) struct ReplayCache {
 	task_messages: BTreeMap<Uuid, Vec<Message>>,
 	message_rows: BTreeMap<Uuid, Message>,
 	messages: BTreeMap<Uuid, bool>,
+	pub(super) unconfirmed: bool,
 	topologies_at: BTreeMap<(Uuid, i64), Option<Event>>,
 	node_handoffs_at: BTreeMap<(Uuid, String, String, i64), Option<Event>>,
 	live_cards: BTreeMap<Uuid, Option<LiveCardRecipients>>,
 }
 
 impl ReplayCache {
+	fn disclose(&mut self, status: &RowVisibility) -> bool {
+		self.unconfirmed |= matches!(status, RowVisibility::Unconfirmed(_));
+		*status == RowVisibility::Visible
+	}
+
+	async fn classify_row(&mut self, access: &mut Access, outcome: Result<bool>) -> Result<bool> {
+		Ok(self.disclose(&access.classify_row(outcome).await?))
+	}
+
 	async fn thread_readable(&mut self, access: &mut Access, thread: Uuid) -> Result<bool> {
-		if let Some(&allowed) = self.threads.get(&thread) {
-			return Ok(allowed);
+		let status = self.thread_status(access, thread).await?;
+		Ok(self.disclose(&status))
+	}
+
+	async fn thread_status(&mut self, access: &mut Access, thread: Uuid) -> Result<RowVisibility> {
+		if let Some(status) = self.threads.get(&thread) {
+			return Ok(status.clone());
 		}
-		let allowed = readable(access, thread).await?;
-		self.threads.insert(thread, allowed);
-		Ok(allowed)
+		access.begin_row();
+		let outcome = readable(access, thread).await;
+		let status = access.classify_row(outcome).await?;
+		self.threads.insert(thread, status.clone());
+		Ok(status)
 	}
 
 	async fn run_visible(&mut self, access: &mut Access, card: Uuid, run_id: Uuid) -> Result<bool> {
@@ -1359,7 +1432,18 @@ impl ReplayCache {
 		.fetch_optional(&mut **access.tx)
 		.await?;
 		let visible = match run {
-			Some(run) => access.run_visible(&run).await?,
+			Some(run) => {
+				access.begin_row();
+				let outcome = access.run_visible(&run).await;
+				match access.classify_row(outcome).await? {
+					RowVisibility::Visible => true,
+					RowVisibility::Unconfirmed(_) => {
+						self.unconfirmed = true;
+						false
+					}
+					RowVisibility::Hidden => false,
+				}
+			}
 			None => false,
 		};
 		self.runs.insert(run_id, visible);
@@ -1371,6 +1455,27 @@ impl ReplayCache {
 		access: &mut Access,
 		task_id: Uuid,
 	) -> Result<Option<(Task, bool)>> {
+		Ok(self
+			.task_status(access, task_id)
+			.await?
+			.map(|(task, status)| (task, self.disclose(&status))))
+	}
+
+	async fn check_task(&mut self, access: &mut Access, task: &Task) -> Result<RowVisibility> {
+		let thread = self.thread_status(access, task.thread_id).await?;
+		if thread == RowVisibility::Hidden {
+			return Ok(thread);
+		}
+		access.begin_row();
+		let outcome = access.task_visible(task).await;
+		Ok(thread.and(&access.classify_row(outcome).await?))
+	}
+
+	async fn task_status(
+		&mut self,
+		access: &mut Access,
+		task_id: Uuid,
+	) -> Result<Option<(Task, RowVisibility)>> {
 		if let Some(cached) = self.tasks.get(&task_id) {
 			return Ok(cached.clone());
 		}
@@ -1385,8 +1490,7 @@ impl ReplayCache {
 		.await?;
 		let entry = match task {
 			Some(task) => {
-				let visible = self.thread_readable(access, task.thread_id).await?
-					&& access.task_visible(&task).await?;
+				let visible = self.check_task(access, &task).await?;
 				Some((task, visible))
 			}
 			None => None,
@@ -1419,8 +1523,7 @@ impl ReplayCache {
 			for task in rows {
 				ids.push(task.id);
 				if !self.tasks.contains_key(&task.id) {
-					let visible = self.thread_readable(access, task.thread_id).await?
-						&& access.task_visible(&task).await?;
+					let visible = self.check_task(access, &task).await?;
 					self.tasks.insert(task.id, Some((task, visible)));
 				}
 			}
@@ -1442,8 +1545,20 @@ impl ReplayCache {
 		if let Some(&cached) = self.messages.get(&msg.id) {
 			return Ok(cached);
 		}
-		let visible = self.thread_readable(access, msg.thread_id).await?
-			&& access.message_visible(msg).await?;
+		let visible = if self.thread_readable(access, msg.thread_id).await? {
+			access.begin_row();
+			let outcome = access.message_visible(msg).await;
+			match access.classify_row(outcome).await? {
+				RowVisibility::Visible => true,
+				RowVisibility::Unconfirmed(_) => {
+					self.unconfirmed = true;
+					false
+				}
+				RowVisibility::Hidden => false,
+			}
+		} else {
+			false
+		};
 		self.messages.insert(msg.id, visible);
 		Ok(visible)
 	}
@@ -1760,17 +1875,29 @@ impl ReplayCache {
 		card: Uuid,
 		run_id: Uuid,
 	) -> Result<Option<RunMetadata>> {
+		let (run, status) = self.card_run_status(access, card, run_id).await?;
+		Ok(run.filter(|_| self.disclose(&status)))
+	}
+
+	async fn card_run_status(
+		&mut self,
+		access: &mut Access,
+		card: Uuid,
+		run_id: Uuid,
+	) -> Result<(Option<RunMetadata>, RowVisibility)> {
 		let Some(run) = self.card_run(access, card, run_id).await? else {
-			return Ok(None);
+			return Ok((None, RowVisibility::Hidden));
 		};
-		let visible = if let Some(&cached) = self.card_run_visibles.get(&run.id) {
-			cached
+		let status = if let Some(cached) = self.card_run_visibles.get(&run.id) {
+			cached.clone()
 		} else {
-			let v = access.run_visible(&run).await?;
-			self.card_run_visibles.insert(run.id, v);
-			v
+			access.begin_row();
+			let outcome = access.run_visible(&run).await;
+			let status = access.classify_row(outcome).await?;
+			self.card_run_visibles.insert(run.id, status.clone());
+			status
 		};
-		Ok(visible.then_some(run))
+		Ok((Some(run), status))
 	}
 
 	async fn topology_event_at(
@@ -1850,7 +1977,9 @@ impl ReplayCache {
 		let Some(topo) = self.topology_event_at(access, card, sequence).await? else {
 			return Ok(true);
 		};
-		if !access.event_visible(&topo).await? {
+		access.begin_row();
+		let topo_outcome = access.event_visible(&topo).await;
+		if !self.classify_row(access, topo_outcome).await? {
 			return Ok(false);
 		}
 		if let Some(run_id) = topo.data["runs"][recipient]
@@ -1875,7 +2004,9 @@ impl ReplayCache {
 				.node_handoff_at(access, card, &rev, recipient, sequence)
 				.await?
 			{
-				if !access.event_visible(&handoff).await? {
+				access.begin_row();
+				let handoff_outcome = access.event_visible(&handoff).await;
+				if !self.classify_row(access, handoff_outcome).await? {
 					return Ok(false);
 				}
 				if let Some(task_id) = handoff.data["task_id"]
@@ -1971,13 +2102,12 @@ impl ReplayCache {
 			.get(&card)
 			.and_then(Option::as_ref)
 			.and_then(|live| live.members.get(recipient).copied());
-		if let Some((task_id, run_id)) = member {
-			if !self.task_and_deps_visible(access, task_id, now).await? {
-				return Ok(false);
-			}
-			if let Some(rid) = run_id
-				&& self.card_run_visible(access, card, rid).await?.is_none()
-			{
+		// A delivery is one disclosure. Delay recording silence until all
+		// recipient Tasks and the bound Run have passed their refusal checks.
+		let mut gate = RowVisibility::Visible;
+		if let Some((_, Some(rid))) = member {
+			gate = self.card_run_status(access, card, rid).await?.1;
+			if gate == RowVisibility::Hidden {
 				return Ok(false);
 			}
 		}
@@ -1987,11 +2117,6 @@ impl ReplayCache {
 			.and_then(Option::as_ref)
 			.and_then(|live| live.node_tasks.get(recipient).cloned())
 			.unwrap_or_default();
-		for tid in node_tasks {
-			if !self.task_and_deps_visible(access, tid, now).await? {
-				return Ok(false);
-			}
-		}
 		let cross_tasks = self
 			.live_cards
 			.get(&card)
@@ -2002,12 +2127,27 @@ impl ReplayCache {
 					.cloned()
 			})
 			.unwrap_or_default();
-		for tid in cross_tasks {
-			if !self.task_and_deps_visible(access, tid, now).await? {
+		let mut roots = Vec::new();
+		for tid in member
+			.map(|(id, _)| id)
+			.into_iter()
+			.chain(node_tasks)
+			.chain(cross_tasks)
+		{
+			let Some((task, status)) = self.task_status(access, tid).await? else {
+				return Ok(false);
+			};
+			gate = gate.and(&status);
+			if gate == RowVisibility::Hidden {
 				return Ok(false);
 			}
+			roots.push(task);
 		}
-		Ok(true)
+		if !self.disclose(&gate) {
+			return Ok(false);
+		}
+		let (denied, messages_denied) = self.check_tasks_and_sources(access, &roots, now).await?;
+		Ok(!denied && !messages_denied)
 	}
 }
 
@@ -2323,8 +2463,12 @@ pub(super) async fn reconstruct_at(
 			current_concurrency: recorded_q.current_concurrency,
 			max_concurrency: recorded_q.max_concurrency,
 			circuit_broken: recorded_q.circuit_broken,
+			// Replay keeps whether a hold was on, not its live detail.
+			breaker_hold: None,
+			pilot: None,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
+			profile_holds: recorded_q.profile_holds.unwrap_or_default(),
 			items,
 		});
 	}
@@ -2336,6 +2480,21 @@ pub(super) async fn reconstruct_at(
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[test]
+	fn recipient_refusal_suppresses_silence_only_for_that_delivery() {
+		use RowVisibility::*;
+		let silent = Unconfirmed("peer".into());
+		let mut cache = ReplayCache::default();
+		for gate in [silent.and(&Hidden), Hidden.and(&silent)] {
+			assert!(!cache.disclose(&gate));
+			assert!(!cache.unconfirmed);
+		}
+		assert!(!cache.disclose(&silent.and(&Visible)));
+		assert!(cache.unconfirmed);
+		assert!(!cache.disclose(&Hidden));
+		assert!(cache.unconfirmed);
+	}
 
 	fn sample_entry(item_id: &str, status: QueueItemStatus) -> ManifestEntry {
 		ManifestEntry {
@@ -2482,6 +2641,66 @@ mod tests {
 			&mut new_topologies,
 		);
 		assert!(d2_unchanged.is_empty());
+	}
+
+	#[test]
+	fn profile_holds_replay_as_they_were_and_old_events_have_none() {
+		let hold = |kind, generation| ProfileHoldRecord {
+			hold_id: Uuid::from_u128(u128::from(generation)),
+			profile: aidash_domain::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				aidash_domain::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: generation,
+			credential_generation: 1,
+			reason: "sign in".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let both = vec![
+			hold(ProfileHoldKind::SignIn, 1),
+			hold(ProfileHoldKind::AllowanceOutage, 2),
+		];
+		let one = vec![both[1].clone()];
+		let mut state = LedgerState::default();
+		let mut step = |holds: Option<&Vec<ProfileHoldRecord>>| {
+			let before = state
+				.queues
+				.get("ocr")
+				.and_then(|queue| queue.profile_holds.clone());
+			let mut event = QueueLedgerEvent {
+				queues: vec![QueueDelta {
+					queue: "ocr".into(),
+					profile_holds: FieldChange::diff(before.as_ref(), holds),
+					..QueueDelta::default()
+				}],
+				..QueueLedgerEvent::default()
+			};
+			summarize_ledger_event(&mut event);
+			// What was stored is what replays.
+			let stored: QueueLedgerEvent =
+				serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+			state.apply(&stored, true);
+			(event.summary, state.queues["ocr"].profile_holds.clone())
+		};
+		let (summary, replayed) = step(Some(&both));
+		assert_eq!(replayed.as_ref(), Some(&both));
+		assert!(summary.contains("sign-in required"), "{summary}");
+		assert!(summary.contains("allowance used up"), "{summary}");
+		// One release leaves the other hold.
+		assert_eq!(step(Some(&one)).1, Some(one));
+		assert_eq!(step(None).1, None);
+
+		let old: QueueLedgerEvent = serde_json::from_value(
+			json!({"summary": "", "queues": [{"queue": "old", "circuit_broken": true}]}),
+		)
+		.unwrap();
+		let mut state = LedgerState::default();
+		state.apply(&old, true);
+		assert_eq!(state.queues["old"].profile_holds, None);
 	}
 
 	#[test]

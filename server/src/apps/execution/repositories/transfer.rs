@@ -127,15 +127,18 @@ impl ReceiverScope for Scope<'_> {
 	async fn record(&mut self, id: Uuid) -> Result<Record> {
 		// Serialize the first lookup even when no staging row exists yet.
 		let storage_id = incoming_record_id(id, self.node);
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(storage_id.to_string()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AdvisoryTransfer,
+			crate::database::lock_order::LockKey::Uuid(storage_id),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![
+					Expr::value(storage_id.to_string()).into(),
+					Expr::value(0_i64).into(),
+				],
+			)],
 		)
-		.execute(&mut **self.access.tx)
 		.await?;
 		records::get(&mut self.access, storage_id, "transfer_in")
 			.await
@@ -185,15 +188,15 @@ impl ReceiverScope for Scope<'_> {
 
 	async fn lock_conversion(&mut self) -> Result<()> {
 		let key = format!("core-transfer-conversion:{}", self.access.identity.tenant);
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(key).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			&mut **self.access.tx,
+			crate::database::lock_order::LockResource::AdvisoryConversion,
+			crate::database::lock_order::LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut **self.access.tx)
 		.await?;
 		Ok(())
 	}

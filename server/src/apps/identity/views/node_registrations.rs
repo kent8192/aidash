@@ -160,8 +160,13 @@ pub async fn answer_tool_ask(
 	Json(input): Json<ToolAskAnswerInput>,
 ) -> ViewResult<Response> {
 	crate::http::json(
-		service
-			.answer_tool_ask(actor, origin, tenant, node, source_node, id, input)
-			.await,
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.answer_tool_ask(outside, actor, origin, tenant, node, source_node, id, input)
+					.await
+			},
+		))
+		.await,
 	)
 }

@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub trait PodAdmission: Send + Sync {
 	async fn ensure(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &PodContext,
 	) -> super::execution_pod::Result<super::execution_pod::PodReceipt>;
 
@@ -47,10 +48,13 @@ pub struct PodContext {
 	pub browser_credential: String,
 }
 impl PodContext {
-	pub async fn ensure(&self) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
+	pub async fn ensure(
+		&self,
+		outside: &mut crate::OutsideTx,
+	) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
 		match &self.admission {
-			Some(admission) => admission.ensure(self).await,
-			None => self.runtime.ensure(&self.settings).await,
+			Some(admission) => admission.ensure(outside, self).await,
+			None => self.runtime.ensure(outside, &self.settings).await,
 		}
 	}
 
@@ -77,6 +81,7 @@ impl PodContext {
 /// A durable command or Python cell that runs in an Execution Pod.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PodOperation {
+	pub generation: i64,
 	pub id: Uuid,
 	pub tenant: String,
 	pub run_id: Uuid,
@@ -97,21 +102,56 @@ pub struct PodOperation {
 }
 
 /// The capability worker's view of Pod operations. Every call commits on its own.
+/// The calls that open a transaction borrow the worker's token: a sweep already
+/// runs under a root, and one task holds one token (ADR 0234).
 #[async_trait]
 pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
 	async fn pending(&self) -> Result<Vec<Uuid>>;
 	async fn load(&self, id: Uuid) -> Result<PodOperation>;
+	/// Admission is repeated against the original prepared operation.
+	async fn placement_ready(&self, _operation: &PodOperation) -> Result<bool> {
+		Ok(true)
+	}
+	async fn defer_placement(&self, _operation: &PodOperation, _space: Uuid) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"prepared placement journal unavailable".into(),
+		))
+	}
 	/// The Pod this operation runs in, with its Run's credential.
-	async fn context(&self, operation: &PodOperation) -> Result<PodContext>;
+	async fn context(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: &PodOperation,
+	) -> Result<PodContext>;
 	/// Recover a previously admitted Background receipt after its Space or authority ended.
 	async fn background_after_context_lost(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		Ok(None)
 	}
+	/// Resolve a placement attempt only under the exact generation and
+	/// admission seen by the caller. This includes refusals and cancellation.
+	async fn save_attempt(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: &PodOperation,
+		state: &str,
+		result: &Value,
+	) -> Result<bool> {
+		self.save(outside, operation.id, &operation.state, state, result)
+			.await
+	}
 	/// Record a new state and result, only while the row is still in `expected`.
 	/// Returns whether it was written.
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool>;
+	async fn save(
+		&self,
+		outside: &mut crate::OutsideTx,
+		id: Uuid,
+		expected: &str,
+		state: &str,
+		result: &Value,
+	) -> Result<bool>;
 }
