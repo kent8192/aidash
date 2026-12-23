@@ -1490,7 +1490,7 @@ async fn park(
 ///   event only after the Router decides to start work.
 /// - A Work Queue starts a Run per item, and its source is that later work. A
 ///   script is neither, so the source stays unread here.
-pub(in crate::apps::identity::services::execution) async fn start_script(
+pub(crate) async fn start_script(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
