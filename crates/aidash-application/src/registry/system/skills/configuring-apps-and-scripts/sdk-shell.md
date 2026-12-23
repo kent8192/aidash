@@ -29,11 +29,13 @@ Pass either `--collection NAME` or `--collection-id ID`, never both.
 - `aidash data records get [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--include-deleted]`
 - `aidash data records versions [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--limit N] [--offset N]`
 - `aidash data records aggregate [--collection NAME | --collection-id ID] --aggregates JSON [--node NODE] [--filter JSON] [--group-by JSON]`
-- `aidash data records insert [--collection NAME | --collection-id ID] --data JSON [--node NODE] [--evidence JSON]`
-- `aidash data records update [--collection NAME | --collection-id ID] --id UUID --expected-version N --patch JSON [--node NODE] [--evidence JSON]`
-- `aidash data records delete [--collection NAME | --collection-id ID] --id UUID --expected-version N [--node NODE] [--evidence JSON]`
-- `aidash data records restore [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--evidence JSON]`
-- `aidash data records batch [--collection NAME | --collection-id ID] --operations JSON [--node NODE]`
+- `aidash data records insert [--collection NAME | --collection-id ID] --data JSON [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
+- `aidash data records update [--collection NAME | --collection-id ID] --id UUID --expected-version N --patch JSON [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
+- `aidash data records delete [--collection NAME | --collection-id ID] --id UUID --expected-version N [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
+- `aidash data records restore [--collection NAME | --collection-id ID] --id UUID [--node NODE] [--evidence JSON] [--idempotency-key KEY]`
+- `aidash data records batch [--collection NAME | --collection-id ID] --operations JSON [--node NODE] [--idempotency-key KEY]`
+
+Pass `--idempotency-key` to a Record write that may be repeated. Under the same key the write happens once, and a repeat returns the first result. A key belongs to its caller, operation and Collection. Another write under the same key is refused, and so is a repeat whose result retention has pruned.
 
 ## Read-only Aidash data (`aidash data <kind>`)
 

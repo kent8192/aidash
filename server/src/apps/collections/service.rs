@@ -13,7 +13,7 @@ use super::query_builder::AggregateRowResult;
 use super::repository::{
 	self, AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
 	CollectionRuleView, CollectionView, CollectionsError, CollectionsResult, RecordPage,
-	RecordQueryParams, RecordRuleViolationView, RecordVersionView, RecordView, WriteMeta,
+	RecordQueryParams, RecordRuleViolationView, RecordVersionView, RecordView, WriteKey, WriteMeta,
 	WriteOutcome,
 };
 use crate::apps::workspaces::repositories::duty_events as duty_event_repo;
@@ -36,6 +36,8 @@ pub struct CallContext {
 	pub app_version_id: Option<Uuid>,
 	pub script_tool_version: Option<String>,
 	pub cause_event_id: Option<Uuid>,
+	/// A repeated write under this key returns the first result (ADR 0106).
+	pub write_key: Option<WriteKey>,
 }
 
 /// GraphQL can request existing Record data in the result of a mutation.
@@ -234,6 +236,7 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 			cause_event_id: ctx.cause_event_id,
 		},
 		evidence,
+		keyed: ctx.write_key.map(|key| key.operation(0)),
 	}
 }
 

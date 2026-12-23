@@ -313,7 +313,6 @@ export interface EventSendLaterOptions {
 /** Options for `events.cancel`. */
 export interface EventCancelOptions {
   node?: string;
-  idempotencyKey?: string;
 }
 
 /** Options for `tools.get`. */

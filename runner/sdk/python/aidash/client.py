@@ -134,14 +134,11 @@ class AppClient:
         self,
         *,
         extra: Mapping[str, str] | None = None,
-        idempotency_key: str | None = None,
     ) -> dict[str, str]:
         headers: dict[str, str] = {}
         token = self.token
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
         if extra:
             headers.update(extra)
         return headers
@@ -192,7 +189,6 @@ class AppClient:
         query: str,
         variables: Mapping[str, Any] | None = None,
         *,
-        idempotency_key: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """Execute a GraphQL query or mutation against `POST /api/app`.
@@ -209,7 +205,6 @@ class AppClient:
             method="POST",
             headers=self._headers(
                 extra={"Content-Type": "application/json", "Accept": "application/json"},
-                idempotency_key=idempotency_key,
             ),
         )
         with self._open(request, timeout=timeout) as response:

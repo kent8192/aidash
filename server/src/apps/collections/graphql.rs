@@ -147,6 +147,32 @@ async fn enforce_records_write<'a>(
 	}
 }
 
+fn write_context(
+	gql: &GraphqlContext,
+	operation: &str,
+	node: &str,
+	collection_id: Uuid,
+	idempotency_key: Option<&str>,
+) -> async_graphql::Result<CallContext> {
+	let write_key = idempotency_key
+		.map(|key| {
+			app_api_script::record_write_key(
+				&gql.scope,
+				&gql.identity.subject,
+				operation,
+				node,
+				collection_id,
+				key,
+			)
+		})
+		.transpose()
+		.map_err(map_app_error)?;
+	Ok(CallContext {
+		write_key,
+		..gql.call_context.clone()
+	})
+}
+
 fn parse_accept_language(header: Option<&http::HeaderValue>) -> Option<String> {
 	let raw = header?.to_str().ok()?;
 	let primary = raw.split(',').next()?.split(';').next()?.trim();
@@ -2027,12 +2053,14 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		data: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(gql, "insert", &node, col_id, idempotency_key.as_deref())?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let changed_fields = sorted_top_level_keys(&data.0);
 		let record = service::insert_record(
@@ -2043,7 +2071,7 @@ impl MutationRoot {
 			None,
 			&data.0,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2066,12 +2094,14 @@ impl MutationRoot {
 		expected_version: i64,
 		patch: Json<Value>,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(gql, "update", &node, col_id, idempotency_key.as_deref())?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 
@@ -2084,7 +2114,7 @@ impl MutationRoot {
 			expected_version,
 			&patch.0,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2119,12 +2149,14 @@ impl MutationRoot {
 		id: ID,
 		expected_version: i64,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(gql, "delete", &node, col_id, idempotency_key.as_deref())?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::delete_record(
@@ -2135,7 +2167,7 @@ impl MutationRoot {
 			record_id,
 			expected_version,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2156,12 +2188,15 @@ impl MutationRoot {
 		collection_name: Option<String>,
 		id: ID,
 		evidence: Option<Json<Value>>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context =
+			write_context(gql, "restore", &node, col_id, idempotency_key.as_deref())?;
 		let record_id = parse_uuid(&id, "id")?;
 		let parsed_evidence = parse_evidence(evidence)?;
 		let record = service::restore_record(
@@ -2171,7 +2206,7 @@ impl MutationRoot {
 			col_id,
 			record_id,
 			parsed_evidence,
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2190,12 +2225,14 @@ impl MutationRoot {
 		collection_id: Option<ID>,
 		collection_name: Option<String>,
 		operations: Json<Value>,
+		idempotency_key: Option<String>,
 	) -> async_graphql::Result<Vec<BatchOpOutcomeObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let caller = enforce_records_write(ctx, gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, caller, &node, collection_id, collection_name)
 				.await?;
+		let call_context = write_context(gql, "batch", &node, col_id, idempotency_key.as_deref())?;
 		let ops = parse_batch_ops(operations)?;
 		let outcomes = service::batch_write(
 			&gql.federation,
@@ -2204,7 +2241,7 @@ impl MutationRoot {
 			col_id,
 			&ops,
 			Vec::new(),
-			&gql.call_context,
+			&call_context,
 		)
 		.await
 		.map_err(map_error)?;
@@ -2430,6 +2467,7 @@ pub async fn graphql(
 		app_version_id: scope.app_version_id,
 		script_tool_version: scope.script_tool_version.clone(),
 		cause_event_id: None,
+		write_key: None,
 	};
 	let gql_ctx = GraphqlContext {
 		store: f.store.clone(),

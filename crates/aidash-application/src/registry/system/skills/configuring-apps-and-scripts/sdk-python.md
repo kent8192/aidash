@@ -45,7 +45,7 @@ aidash.notify("Run finished", "Summary is ready.", link="/nodes/main/apps/report
 - `restore(collection, record_id, *, node=None, collection_id=None, evidence=None, idempotency_key=None, client=None)`
 - `batch(collection, operations, *, node=None, collection_id=None, idempotency_key=None, client=None)` — Atomic multi-operation write.
 
-The App API does not act on the `idempotency_key` of a Record write or of `events.cancel` yet, so a repeated write is a second write. `update` and `delete` fail when `expected_version` is no longer current; look for the Record before you repeat an `insert`.
+Pass `idempotency_key` to a Record write that may be repeated. Under the same key the write happens once, and a repeat returns the first result. A key belongs to its caller, operation and Collection. Another write under the same key is refused, and so is a repeat whose result retention has pruned.
 
 Pass either `collection` (name) or `collection_id` (UUID), never both. Query filters, sorts, `group_by`, and aggregates (except `isnull`, `isnotnull`, and row `count`) use explicit caller types: `text`, `number`, `integer`, `boolean`, or `datetime` (RFC 3339).
 
@@ -63,7 +63,7 @@ Each kind requires its matching `aidash:<kind>` Declared Effect. None of them ca
 
 - `aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None, client=None)` — Emits an event immediately via GraphQL `emitEvent(node, topic, payload, key, idempotencyKey, deliverAt)`. `key` names what the event is about and may repeat; `idempotency_key` makes a repeated call send nothing twice. Returns `{eventId, delayed, deliverAt, receivers}`.
 - `aidash.events.send_later(topic, payload, *, delay_seconds=None, deliver_at=None, node=None, key, idempotency_key=None, client=None)` — Schedules a Delayed Event via GraphQL `emitEvent(deliverAt: ...)`. Requires a non-empty `key` and exactly one of `delay_seconds` (non-negative int converted to UTC RFC 3339) or RFC 3339 `deliver_at`. Returns `{eventId, delayed, deliverAt, receivers}`.
-- `aidash.events.cancel(topic, key, *, node=None, idempotency_key=None, client=None)` — Cancels a previously scheduled delayed event via GraphQL `cancelEvent(node, topic, key)`. Returns `{cancelled}`.
+- `aidash.events.cancel(topic, key, *, node=None, client=None)` — Cancels a previously scheduled delayed event via GraphQL `cancelEvent(node, topic, key)`. Returns `{cancelled}`.
 
 ## `aidash.tools`
 

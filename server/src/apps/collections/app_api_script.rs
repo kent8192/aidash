@@ -9,6 +9,7 @@ pub mod logs;
 pub mod model;
 pub mod tools;
 
+use super::repository::WriteKey;
 use crate::{Error, Result};
 use aidash_domain::app_api::{AppCallerKind, AppCallerScope};
 use aidash_domain::nodes::NodeName;
@@ -66,6 +67,30 @@ fn keyed_id(kind: &str, scope: &AppCallerScope, subject: &str, parts: &[&str]) -
 		name.extend(part.as_bytes());
 	}
 	Uuid::new_v5(&Uuid::NAMESPACE_OID, &name)
+}
+
+/// The key of a Record write. It belongs to one caller, operation, Node and
+/// Collection, like the keys of events and Agent requests.
+pub(super) fn record_write_key(
+	scope: &AppCallerScope,
+	subject: &str,
+	operation: &str,
+	node: &str,
+	collection: Uuid,
+	key: &str,
+) -> Result<WriteKey> {
+	if key.trim().is_empty() || key.contains('\0') || key.len() > 256 {
+		return Err(Error::Invalid(
+			"idempotencyKey must be 1..=256 bytes without NUL".into(),
+		));
+	}
+	let node = node_of(scope, node)?;
+	Ok(WriteKey::new(keyed_id(
+		"record",
+		scope,
+		subject,
+		&[operation, node.as_str(), &collection.to_string(), key],
+	)))
 }
 
 #[cfg(test)]

@@ -140,14 +140,16 @@ mutation InsertRecord(
   $collectionId: ID,
   $collectionName: String,
   $data: JSON!,
-  $evidence: JSON
+  $evidence: JSON,
+  $idempotencyKey: String
 ) {{
   insertRecord(
     node: $node,
     collectionId: $collectionId,
     collectionName: $collectionName,
     data: $data,
-    evidence: $evidence
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
   ) {{
     record {{ {_RECORD_FIELDS} }}
     version
@@ -164,7 +166,8 @@ mutation UpdateRecord(
   $id: ID!,
   $expectedVersion: Int!,
   $patch: JSON!,
-  $evidence: JSON
+  $evidence: JSON,
+  $idempotencyKey: String
 ) {{
   updateRecord(
     node: $node,
@@ -173,7 +176,8 @@ mutation UpdateRecord(
     id: $id,
     expectedVersion: $expectedVersion,
     patch: $patch,
-    evidence: $evidence
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
   ) {{
     record {{ {_RECORD_FIELDS} }}
     version
@@ -189,7 +193,8 @@ mutation DeleteRecord(
   $collectionName: String,
   $id: ID!,
   $expectedVersion: Int!,
-  $evidence: JSON
+  $evidence: JSON,
+  $idempotencyKey: String
 ) {{
   deleteRecord(
     node: $node,
@@ -197,7 +202,8 @@ mutation DeleteRecord(
     collectionName: $collectionName,
     id: $id,
     expectedVersion: $expectedVersion,
-    evidence: $evidence
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
   ) {{
     record {{ {_RECORD_FIELDS} }}
     version
@@ -212,14 +218,16 @@ mutation RestoreRecord(
   $collectionId: ID,
   $collectionName: String,
   $id: ID!,
-  $evidence: JSON
+  $evidence: JSON,
+  $idempotencyKey: String
 ) {{
   restoreRecord(
     node: $node,
     collectionId: $collectionId,
     collectionName: $collectionName,
     id: $id,
-    evidence: $evidence
+    evidence: $evidence,
+    idempotencyKey: $idempotencyKey
   ) {{
     record {{ {_RECORD_FIELDS} }}
     version
@@ -233,13 +241,15 @@ mutation BatchWriteRecords(
   $node: String!,
   $collectionId: ID,
   $collectionName: String,
-  $operations: JSON!
+  $operations: JSON!,
+  $idempotencyKey: String
 ) {{
   batchWriteRecords(
     node: $node,
     collectionId: $collectionId,
     collectionName: $collectionName,
-    operations: $operations
+    operations: $operations,
+    idempotencyKey: $idempotencyKey
   ) {{
     changeKind
     record {{ {_RECORD_FIELDS} }}
@@ -376,12 +386,9 @@ def insert(
         **_collection_vars(collection, collection_id),
         "data": data,
         "evidence": evidence,
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_INSERT_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["insertRecord"]
+    return c.graphql(_MUTATION_INSERT_RECORD, variables)["insertRecord"]
 
 
 def update(
@@ -405,12 +412,9 @@ def update(
         "expectedVersion": expected_version,
         "patch": patch,
         "evidence": evidence,
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_UPDATE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["updateRecord"]
+    return c.graphql(_MUTATION_UPDATE_RECORD, variables)["updateRecord"]
 
 
 def delete(
@@ -432,12 +436,9 @@ def delete(
         "id": record_id,
         "expectedVersion": expected_version,
         "evidence": evidence,
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_DELETE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["deleteRecord"]
+    return c.graphql(_MUTATION_DELETE_RECORD, variables)["deleteRecord"]
 
 
 def restore(
@@ -457,12 +458,9 @@ def restore(
         **_collection_vars(collection, collection_id),
         "id": record_id,
         "evidence": evidence,
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_RESTORE_RECORD,
-        variables,
-        idempotency_key=idempotency_key,
-    )["restoreRecord"]
+    return c.graphql(_MUTATION_RESTORE_RECORD, variables)["restoreRecord"]
 
 
 def batch(
@@ -480,9 +478,6 @@ def batch(
         "node": c.resolve_node(node, required=True),
         **_collection_vars(collection, collection_id),
         "operations": list(operations),
+        "idempotencyKey": idempotency_key,
     }
-    return c.graphql(
-        _MUTATION_BATCH_WRITE_RECORDS,
-        variables,
-        idempotency_key=idempotency_key,
-    )["batchWriteRecords"]
+    return c.graphql(_MUTATION_BATCH_WRITE_RECORDS, variables)["batchWriteRecords"]

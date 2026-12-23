@@ -43,13 +43,13 @@ CLI:
   aidash data records get --collection NAME --id UUID --node NODE
   aidash data records versions --collection NAME --id UUID --node NODE
   aidash data records aggregate --collection NAME --aggregates JSON --node NODE [--filter JSON] [--group-by JSON]
-  aidash data records insert --collection NAME --data JSON --node NODE
-  aidash data records update --collection NAME --id UUID --expected-version N --patch JSON --node NODE
-  aidash data records delete --collection NAME --id UUID --expected-version N --node NODE
-  aidash data records restore --collection NAME --id UUID --node NODE
-  aidash data records batch --collection NAME --operations JSON --node NODE
+  aidash data records insert --collection NAME --data JSON --node NODE [--idempotency-key KEY]
+  aidash data records update --collection NAME --id UUID --expected-version N --patch JSON --node NODE [--idempotency-key KEY]
+  aidash data records delete --collection NAME --id UUID --expected-version N --node NODE [--idempotency-key KEY]
+  aidash data records restore --collection NAME --id UUID --node NODE [--idempotency-key KEY]
+  aidash data records batch --collection NAME --operations JSON --node NODE [--idempotency-key KEY]
 
-The App API does not act on the idempotency key of a Record write yet: look for the Record before you repeat an insert.
+Repeat a write with the same idempotency key and it happens once: the answer is the first result. Another write under that key is refused.
 Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id.
 """,
     "events": """aidash events — Send, schedule, and cancel events (#1656, #1657)
@@ -57,12 +57,12 @@ Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id
 Python:
   aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None)
   aidash.events.send_later(topic, payload, *, delay_seconds=... | deliver_at=..., node=None, key=..., idempotency_key=None)
-  aidash.events.cancel(topic, key, *, node=None, idempotency_key=None)
+  aidash.events.cancel(topic, key, *, node=None)
 
 CLI:
   aidash events send --topic TOPIC --payload JSON [--node NODE] [--key KEY] [--idempotency-key KEY]
   aidash events send-later --topic TOPIC --payload JSON --key KEY (--delay-seconds N | --deliver-at RFC3339) [--node NODE] [--idempotency-key KEY]
-  aidash events cancel --topic TOPIC --key KEY [--node NODE] [--idempotency-key KEY]
+  aidash events cancel --topic TOPIC --key KEY [--node NODE]
 """,
     "tools": """aidash tools — Inspect and call pinned registered Script tools (#1657)
 

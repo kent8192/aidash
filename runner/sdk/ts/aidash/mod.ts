@@ -397,14 +397,16 @@ export const records = {
         $collectionId: ID,
         $collectionName: String,
         $data: JSON!,
-        $evidence: JSON
+        $evidence: JSON,
+        $idempotencyKey: String
       ) {
         insertRecord(
           node: $node,
           collectionId: $collectionId,
           collectionName: $collectionName,
           data: $data,
-          evidence: $evidence
+          evidence: $evidence,
+          idempotencyKey: $idempotencyKey
         ) {
           record { ${RECORD_FIELDS} }
           version
@@ -416,8 +418,8 @@ export const records = {
         ...collectionVars(collection, options),
         data: recordData,
         evidence: options.evidence,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.insertRecord;
   },
@@ -438,7 +440,8 @@ export const records = {
         $id: ID!,
         $expectedVersion: Int!,
         $patch: JSON!,
-        $evidence: JSON
+        $evidence: JSON,
+        $idempotencyKey: String
       ) {
         updateRecord(
           node: $node,
@@ -447,7 +450,8 @@ export const records = {
           id: $id,
           expectedVersion: $expectedVersion,
           patch: $patch,
-          evidence: $evidence
+          evidence: $evidence,
+          idempotencyKey: $idempotencyKey
         ) {
           record { ${RECORD_FIELDS} }
           version
@@ -461,8 +465,8 @@ export const records = {
         expectedVersion,
         patch,
         evidence: options.evidence,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.updateRecord;
   },
@@ -481,7 +485,8 @@ export const records = {
         $collectionName: String,
         $id: ID!,
         $expectedVersion: Int!,
-        $evidence: JSON
+        $evidence: JSON,
+        $idempotencyKey: String
       ) {
         deleteRecord(
           node: $node,
@@ -489,7 +494,8 @@ export const records = {
           collectionName: $collectionName,
           id: $id,
           expectedVersion: $expectedVersion,
-          evidence: $evidence
+          evidence: $evidence,
+          idempotencyKey: $idempotencyKey
         ) {
           record { ${RECORD_FIELDS} }
           version
@@ -502,8 +508,8 @@ export const records = {
         id,
         expectedVersion,
         evidence: options.evidence,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.deleteRecord;
   },
@@ -520,14 +526,16 @@ export const records = {
         $collectionId: ID,
         $collectionName: String,
         $id: ID!,
-        $evidence: JSON
+        $evidence: JSON,
+        $idempotencyKey: String
       ) {
         restoreRecord(
           node: $node,
           collectionId: $collectionId,
           collectionName: $collectionName,
           id: $id,
-          evidence: $evidence
+          evidence: $evidence,
+          idempotencyKey: $idempotencyKey
         ) {
           record { ${RECORD_FIELDS} }
           version
@@ -539,8 +547,8 @@ export const records = {
         ...collectionVars(collection, options),
         id,
         evidence: options.evidence,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.restoreRecord;
   },
@@ -556,13 +564,15 @@ export const records = {
         $node: String!,
         $collectionId: ID,
         $collectionName: String,
-        $operations: JSON!
+        $operations: JSON!,
+        $idempotencyKey: String
       ) {
         batchWriteRecords(
           node: $node,
           collectionId: $collectionId,
           collectionName: $collectionName,
-          operations: $operations
+          operations: $operations,
+          idempotencyKey: $idempotencyKey
         ) {
           changeKind
           record { ${RECORD_FIELDS} }
@@ -572,8 +582,8 @@ export const records = {
         node: client.resolveNode(options.node, true),
         ...collectionVars(collection, options),
         operations,
+        idempotencyKey: options.idempotencyKey,
       },
-      options.idempotencyKey,
     );
     return res.batchWriteRecords;
   },
@@ -774,7 +784,6 @@ export const events = {
         topic,
         key,
       },
-      options.idempotencyKey,
     );
     return res.cancelEvent;
   },

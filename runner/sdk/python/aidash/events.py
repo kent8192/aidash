@@ -112,7 +112,6 @@ def cancel(
     key: str,
     *,
     node: str | None = None,
-    idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
     """Cancel a previously scheduled delayed event by `(topic, key)` via GraphQL `cancelEvent`."""
@@ -126,8 +125,4 @@ def cancel(
         "topic": topic,
         "key": key,
     }
-    return c.graphql(
-        _MUTATION_CANCEL_EVENT,
-        variables,
-        idempotency_key=idempotency_key,
-    )["cancelEvent"]
+    return c.graphql(_MUTATION_CANCEL_EVENT, variables)["cancelEvent"]

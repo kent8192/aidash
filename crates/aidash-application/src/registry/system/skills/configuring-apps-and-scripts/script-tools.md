@@ -51,7 +51,7 @@ Declare `replay` explicitly when registering a Script tool with `tool_add`:
 - `"idempotent"` — Carries and honors an idempotency key so retries after an uncertain outcome cannot duplicate effects.
 - `"unsafe"` — Side effects are not deduplicated; an uncertain outcome stops for human reconciliation instead of silent replay.
 
-Never infer replay safety from versioned code alone. Pass `idempotency_key` / `idempotencyKey` / `--idempotency-key` to the SDK calls that honor one (`events.send`, `events.send_later`, `tools.call`, `model.generate`, `agent.run`, `agent.start`) whenever a tool may retry. The same key with other input is refused. Record writes and `events.cancel` accept a key, but the App API does not act on it yet: `update` and `delete` are guarded by `expected_version`, and before a repeated `insert` you must look for the Record yourself.
+Never infer replay safety from versioned code alone. Pass `idempotency_key` / `idempotencyKey` / `--idempotency-key` to the SDK calls that take one (`data.records.insert`, `update`, `delete`, `restore` and `batch`, `events.send`, `events.send_later`, `tools.call`, `model.generate`, `agent.run`, `agent.start`) whenever a tool may retry. The same key with other input is refused. `events.cancel` takes no key: a repeat finds nothing left to cancel, unless an event with the same topic and key was scheduled in between.
 
 A call from a script never waits for a person. If the called tool needs a person's approval, the call is refused with the reason.
 

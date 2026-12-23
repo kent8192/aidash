@@ -183,7 +183,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ec.add_argument("--topic", required=True)
     p_ec.add_argument("--key", required=True)
     p_ec.add_argument("--node")
-    p_ec.add_argument("--idempotency-key")
 
     p_tools = sub.add_parser("tools", help="Inspect or call registered Script tools")
     tools_sub = p_tools.add_subparsers(dest="op", required=True)
@@ -425,7 +424,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.topic,
                         args.key,
                         node=args.node,
-                        idempotency_key=args.idempotency_key,
                     )
                 )
             return 0

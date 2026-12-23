@@ -142,6 +142,8 @@ pub(crate) async fn execute(
 		app_version_id: None,
 		script_tool_version: None,
 		cause_event_id: None,
+		// `record_write` is `Unsafe`: an uncertain call waits for a person instead.
+		write_key: None,
 	};
 	match name {
 		"collection_create" => {

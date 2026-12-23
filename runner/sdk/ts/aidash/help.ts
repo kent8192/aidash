@@ -34,14 +34,14 @@ Effects: records:read (query/get/versions/aggregate), records:write (insert/upda
   data.records.restore(collection, id, { node, evidence, idempotencyKey })
   data.records.batch(collection, operations, { node, idempotencyKey })
 
-The App API does not act on the idempotency key of a Record write yet: look for the Record before you repeat an insert.
+Repeat a write with the same idempotency key and it happens once: the answer is the first result. Another write under that key is refused.
 Updates use RFC 7396 Merge Patch.
 `,
   events: `aidash.events — Send, schedule, and cancel events (#1656, #1657)
 
   events.send(topic, payload, { node?, key?, idempotencyKey? })
   events.sendLater(topic, payload, { key, delaySeconds | deliverAt, node?, idempotencyKey? })
-  events.cancel(topic, key, { node?, idempotencyKey? })
+  events.cancel(topic, key, { node? })
 `,
   tools: `aidash.tools — Inspect and call pinned registered Script tools (#1657)
 

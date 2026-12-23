@@ -541,7 +541,6 @@ class _MockAppApiServer:
                         "method": "POST",
                         "path": self.path,
                         "auth": self.headers.get("Authorization"),
-                        "idempotency_key": self.headers.get("Idempotency-Key"),
                         "body": body,
                     }
                 )
@@ -1067,7 +1066,6 @@ class ScriptSdkTest(unittest.TestCase):
                 aidash.data.records.insert("invoices", {"invoice_id": "INV-1"}, idempotency_key="idem-ins")["version"],
                 1,
             )
-            self.assertEqual(self.api.requests[-1]["idempotency_key"], "idem-ins")
             self.assertEqual(
                 aidash.data.records.update("invoices", "rec-1", 1, {"status": "paid"}, idempotency_key="idem-upd")["version"],
                 2,
@@ -1078,6 +1076,22 @@ class ScriptSdkTest(unittest.TestCase):
                 aidash.data.records.batch("invoices", [{"op": "insert", "data": {"invoice_id": "INV-1"}}])[0]["changeKind"],
                 "INSERTED",
             )
+
+            # A Record write carries its key as an argument, and only when given.
+            records = aidash.data.records
+            for write in (
+                lambda **key: records.insert("invoices", {"invoice_id": "INV-1"}, **key),
+                lambda **key: records.update("invoices", "rec-1", 1, {"status": "paid"}, **key),
+                lambda **key: records.delete("invoices", "rec-1", 2, **key),
+                lambda **key: records.restore("invoices", "rec-1", **key),
+                lambda **key: records.batch("invoices", [{"op": "restore", "id": "rec-1"}], **key),
+            ):
+                write(idempotency_key="once")
+                body = self.api.requests[-1]["body"]
+                self.assertEqual(body["variables"]["idempotencyKey"], "once")
+                self.assertIn("idempotencyKey: $idempotencyKey", body["query"])
+                write()
+                self.assertNotIn("idempotencyKey", self.api.requests[-1]["body"]["variables"])
 
             # All 8 read-only Aidash data kinds + drive_content streaming
             sort_spec = [{"field": "id", "valueType": "TEXT", "direction": "ASC"}]
