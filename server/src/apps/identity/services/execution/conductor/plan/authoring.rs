@@ -14,6 +14,7 @@ use crate::{
 	database::native,
 	federation::Federation,
 };
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
 use aidash_domain::{
 	Run,
 	playbook::{DraftStructure, copied_draft_text, draft_structure, merge_draft},
@@ -142,10 +143,10 @@ pub(crate) async fn request(
 	if !violations.is_empty() {
 		return Err(Error::InvalidDocument(violations));
 	}
-	let notice = format!(
-		"A person asked to save this Task Plan as a reusable Playbook. Call playbook_draft once with generalized text.\n{}",
-		json!({"name":name,"goal":task.goal,"structure":structure})
-	);
+	let notice: [NoticeText; 2] = [
+		TeamNotice::PlaybookSaveRequested.into(),
+		NoticeText::Words(json!({"name":name,"goal":task.goal,"structure":structure}).to_string()),
+	];
 	work_queues::deliver_notice_in(
 		&f.store,
 		&mut **access.tx,

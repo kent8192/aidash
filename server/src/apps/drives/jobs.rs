@@ -30,6 +30,7 @@ use aidash_application::{
 	task_group::{DrainSupervisor, TaskGroupError, current_drain_supervisor},
 	tenancy::TenancyScope,
 };
+use aidash_domain::agent_result::{Notify, TeamNotice};
 use aidash_domain::{
 	Run, RunMetadata,
 	capabilities::files::FileSelector,
@@ -822,10 +823,9 @@ async fn report_exchange_issue(
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
 			job.id
 		);
-		let text = format!(
-			"Node Drive archive {} needs attention. The original Thread Attachments remain available.",
-			job.id
-		);
+		let text = TeamNotice::DriveArchiveNeedsAttention { job: job.id }
+			.notice()
+			.render();
 		RunInput::admit(tx, deployment, run, "system", &text, &key, usize::MAX).await?;
 	}
 	Ok(())

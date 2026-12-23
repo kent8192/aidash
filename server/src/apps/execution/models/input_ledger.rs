@@ -25,6 +25,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+use aidash_domain::agent_result::{NoticeText, PodNotice, render_texts};
 use aidash_domain::run_input::BACKGROUND_EXIT_PREFIX;
 
 enum Publication {
@@ -530,13 +531,17 @@ impl RunInput {
 		}
 		// The controller bounds the notice before it reaches the ledger. Like
 		// other execution results, it uses the normal context assembly limits.
+		let content = render_texts(&[
+			PodNotice::BackgroundExit { operation }.into(),
+			NoticeText::Words(notice.to_string()),
+		]);
 		Self::admit_with_media(
 			tx,
 			node,
 			run_id,
 			(
 				"aidash:background",
-				&notice.to_string(),
+				&content,
 				&format!("{BACKGROUND_EXIT_PREFIX}{operation}"),
 			),
 			usize::MAX,

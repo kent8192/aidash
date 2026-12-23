@@ -170,12 +170,12 @@ impl Step {
 		if held && let Some(guard) = &self.guard {
 			guard.rejoin(store).await?;
 		}
-		if let Some((stint, instructions)) = started? {
-			for instruction in instructions {
+		if let Some((stint, notices)) = started? {
+			for notice in notices {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
-					.push(ContextEvent::TaskLayerNotice { stint, instruction });
+					.push(ContextEvent::TaskLayerNotice { stint, notice });
 			}
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
@@ -193,7 +193,7 @@ async fn start_stint(
 	run: &Run,
 	tenant: Option<&str>,
 	token: Uuid,
-) -> Result<Option<(Uuid, Vec<String>)>> {
+) -> Result<Option<(Uuid, Vec<aidash_domain::agent_result::PodNotice>)>> {
 	use super::task_pods::stint;
 	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{

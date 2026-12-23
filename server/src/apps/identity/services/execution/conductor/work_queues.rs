@@ -5,6 +5,9 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+use aidash_domain::agent_result::{
+	BreakerResume, NoticeText, Notify, QueueNotice, TeamNotice, render_texts,
+};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::queue::QueueRefusal;
 pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
@@ -1324,7 +1327,7 @@ pub(super) async fn enqueue_pass_notices(
 		let item_id = format!("pass-{}", Uuid::new_v4());
 		let spec = QueueItemSpec {
 			item_id: item_id.clone(),
-			instruction: messages.join("\n\n"),
+			instruction: render_texts(&messages),
 			inputs: vec![],
 			evidence_requirements: vec![],
 			completion_criteria: None,
@@ -2218,11 +2221,17 @@ async fn dispatch_queue_batch_at(
 						})?
 				} else {
 					for notice in &mut woke {
-						notice.messages.insert(
-							0,
-							format!(
-								"Work Queue: {queue_name}\nItem ID: {item_id}\nItem Output Folder: {output_dir}\nCriteria: {criteria}"
-							),
+						notice.messages.splice(
+							0..0,
+							[
+								QueueNotice::ItemStarted {
+									queue: queue_name.to_string(),
+									item: item_id.to_string(),
+									output_folder: output_dir.to_string(),
+								}
+								.into(),
+								NoticeText::Words(format!("Criteria: {criteria}")),
+							],
 						);
 					}
 					woke
@@ -2437,7 +2446,14 @@ async fn cancel_items_failing_evidence(
 				&f.store,
 				access.tx.native_mut(),
 				conductor,
-				&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+				&[
+					QueueNotice::ItemEvidenceRejected {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+					}
+					.into(),
+					NoticeText::Words(error.to_string()),
+				],
 				item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
 				state.cause(),
 			)
@@ -2594,7 +2610,7 @@ async fn deliver_pending_item_work_inner(
 					subnode.thread_id,
 					run_id,
 					&sender,
-					&part.messages.join("\n\n"),
+					&render_texts(&part.messages),
 					&seat_input_key(queue_name, item_id, &recipient, part.request.as_deref()),
 					Some(publisher),
 					state.cause(),
@@ -2706,7 +2722,7 @@ async fn deliver_pending_item_work_inner(
 				&notice.pieces,
 			)
 		} else {
-			(notice.messages.join("\n\n"), Vec::new())
+			(render_texts(&notice.messages), Vec::new())
 		};
 		let mut request_text = participant_request(
 			item_task_instruction(
@@ -2725,13 +2741,17 @@ async fn deliver_pending_item_work_inner(
 			.playbook_instructions
 			.get(&recipient)
 		{
-			use std::fmt::Write as _;
-			let _ = write!(
-				request_text,
-				"\n\nPlaybook instruction for seat {recipient}\n\n{written}"
-			);
+			let instruction = render_texts(&[
+				TeamNotice::PlaybookInstruction {
+					seat: recipient.clone(),
+				}
+				.into(),
+				NoticeText::Words(written.to_string()),
+			]);
+			request_text.push_str("\n\n");
+			request_text.push_str(&instruction);
 		}
-		request_text.push_str(pass_instruction(&pinned_doc, &recipient));
+		request_text.push_str(&pass_instruction(&pinned_doc, &recipient));
 		if !assigned.is_empty() {
 			// Only original source selectors cross the first-reading barrier, even on retry.
 			request_text = readings::instruction(&assigned);
@@ -2993,7 +3013,7 @@ struct StartingInput {
 fn seat_start(
 	work: &aidash_domain::topology::team::Work,
 	seat: &str,
-	messages: Vec<String>,
+	messages: Vec<NoticeText>,
 	pieces: &[u64],
 ) -> (String, Vec<StartingInput>) {
 	let mut incoming = messages;
@@ -3009,23 +3029,23 @@ fn seat_start(
 	for given in work.given(seat) {
 		if given.request.is_none() && given.author.is_none() {
 			if !incoming.iter().any(|message| message == given.text) {
-				incoming.push(given.text.to_owned());
+				incoming.push(given.text.clone());
 			}
 			continue;
 		}
 		let input = StartingInput {
 			request: given.request.map(str::to_owned),
 			author: given.author,
-			text: given.text.to_owned(),
+			text: render_texts(std::slice::from_ref(given.text)),
 		};
 		if !inputs.contains(&input) {
 			inputs.push(input);
 		}
 	}
 	if incoming.is_empty() {
-		incoming.push("The work for this seat arrives as inputs of its own.".into());
+		incoming.push(QueueNotice::WorkArrivesAsInputs.into());
 	}
-	(incoming.join("\n\n"), inputs)
+	(render_texts(&incoming), inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3119,12 +3139,16 @@ pub(crate) async fn retry_participant_in_item(
 			);
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(participant_name.to_owned()),
-				messages: vec![format!(
-					"Retry attempt {} for {participant_name} on Work Queue {:?} item {:?} after transient failure: {reason}. Continue cleanly from the preserved Task Layer.",
-					prev_attempts + 1,
-					queue_name,
-					item_id
-				)],
+				messages: vec![
+					QueueNotice::RetryAttempt {
+						attempt: prev_attempts + 1,
+						participant: participant_name.to_string(),
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+						reason: reason.to_string(),
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			});
 		});
@@ -3420,12 +3444,11 @@ fn record_pass_routes(
 	Ok(())
 }
 
-fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
-	if closes_choice_loop(doc, who) {
-		"\n\nThis participant closes a loop. Call pass with loop set to continue or break before finishing."
-	} else {
-		"\n\nWhen calling pass, supply only content. Omit the loop argument for this participant."
-	}
+fn pass_instruction(doc: &Topology, who: &str) -> String {
+	let choice = QueueNotice::LoopChoice {
+		closes: closes_choice_loop(doc, who),
+	};
+	format!("\n\n{}", choice.notice().render())
 }
 
 fn missing_loop_choice_for_participant(
@@ -3477,7 +3500,10 @@ async fn maybe_finish_card_in_tx(
 				store,
 				tx,
 				conductor,
-				&format!("Task {name} finished."),
+				&[TeamNotice::PlanTaskFinished {
+					name: name.to_string(),
+				}
+				.into()],
 				format!(
 					"{}plan-task:{name}:finished",
 					aidash_domain::run_input::TEAM_NOTICE_PREFIX
@@ -3722,10 +3748,17 @@ fn finalize_items<'a>(
 					.and_then(|member| member.run)
 			{
 				let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
-				let msg = format!(
-					"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
-				);
-				notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+				let notice: [NoticeText; 2] = [
+					QueueNotice::ItemWithoutResult {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+						wave: Some(wave.to_string()),
+						pilot: false,
+					}
+					.into(),
+					NoticeText::Words(reason.to_string()),
+				];
+				notify_run_caused(store, tx, run, &notice, key, state.cause()).await?;
 			}
 			missing_result(
 				store,
@@ -3804,13 +3837,22 @@ async fn missing_result(
 				.and_then(|m| m.run)
 		})
 		.collect::<BTreeSet<_>>();
-	let msg = format!("Work Queue {queue:?} item {item:?} produced no result: {reason}");
+	let notice: [NoticeText; 2] = [
+		QueueNotice::ItemWithoutResult {
+			queue: queue.to_string(),
+			item: item.to_string(),
+			wave: None,
+			pilot: false,
+		}
+		.into(),
+		NoticeText::Words(reason.to_string()),
+	];
 	for receiver in recipients {
 		notify_run_caused(
 			store,
 			tx,
 			receiver,
-			&msg,
+			&notice,
 			format!(
 				"{}missing:{queue}:{item}:{receiver}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX
@@ -4095,23 +4137,34 @@ async fn after_item_failed_in_tx(
 		if let Some(task) = item_task_id {
 			key.push_str(&format!(":{task}"));
 		}
-		let kind = if is_pilot { " pilot item" } else { " item" };
-		let msg = format!(
-			"Work Queue {:?}{kind} {:?} failed (no result produced): {}",
-			queue_name, item_id, reason
-		);
-		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
+		let notice: [NoticeText; 2] = [
+			QueueNotice::ItemWithoutResult {
+				queue: queue_name.to_string(),
+				item: item_id.to_string(),
+				wave: None,
+				pilot: is_pilot,
+			}
+			.into(),
+			NoticeText::Words(reason.to_string()),
+		];
+		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
 	if !held
 		&& let Some(waiter) = waiter_name
 		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
 	{
 		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
-		let msg = format!(
-			"Work Queue {:?} item {:?} (wave {}) failed without a result: {}",
-			queue_name, item_id, wave_id, reason
-		);
-		notify_run_caused(store, tx, run_id, &msg, key, state.cause()).await?;
+		let notice: [NoticeText; 2] = [
+			QueueNotice::ItemWithoutResult {
+				queue: queue_name.to_string(),
+				item: item_id.to_string(),
+				wave: Some(wave_id.to_string()),
+				pilot: false,
+			}
+			.into(),
+			NoticeText::Words(reason.to_string()),
+		];
+		notify_run_caused(store, tx, run_id, &notice, key, state.cause()).await?;
 	}
 
 	if let Some(decision) = &decision {
@@ -4835,7 +4888,7 @@ async fn participate_in_item_inner(
 							task,
 							&target,
 							&req_key,
-							&notice.messages.join("\n\n"),
+							&render_texts(&notice.messages),
 							to,
 							state.revision,
 							&[],
@@ -5360,7 +5413,8 @@ async fn participate_in_item_inner(
 				} else {
 					return Err(Error::Forbidden);
 				};
-				let notice = stop.message();
+				let stopped = stop.notice();
+				let notice = stopped.notice().render();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
 				Message::publish_message(
 					&mut **access.tx,
@@ -5380,7 +5434,7 @@ async fn participate_in_item_inner(
 						&f.store,
 						access.tx.native_mut(),
 						conductor,
-						&notice,
+						&[stopped.into()],
 						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 						state.cause(),
 					)
@@ -5502,9 +5556,14 @@ async fn participate_in_item_inner(
 							if item_members.contains(target) {
 								prog.pending_notices.push(PendingItemNotice {
 									recipient: Some(target.clone()),
-									messages: vec![format!(
-										"Board note from {who} on {written}: {text}"
-									)],
+									messages: vec![
+										TeamNotice::BoardNote {
+											from: who.to_string(),
+											thread: Some(written.to_string()),
+										}
+										.into(),
+										NoticeText::Words(text.to_string()),
+									],
 									pieces: Vec::new(),
 								});
 							}
@@ -5710,13 +5769,8 @@ fn participant_request(mut instruction: String, incoming: &str, replacement: boo
 	instruction.push_str("\n\nIncoming Work:\n");
 	instruction.push_str(incoming);
 	if replacement {
-		instruction.push_str(
-			"\n\nReplacement Participant: This is a new Run. Feedback may refer to a previous Run. \
-			 Its private history is unavailable and its observations do not count as your evidence. \
-			 Inherited files prove only their presence. Make any required, permitted reads yourself \
-			 within the item limits, even if feedback assumes you already did. If a limit prevents \
-			 a required read, report the conflict. Do not repeat external effects.",
-		);
+		instruction.push_str("\n\n");
+		instruction.push_str(&QueueNotice::ReplacementRun.notice().render());
 	}
 	instruction
 }
@@ -5732,8 +5786,7 @@ fn item_task_instruction(
 ) -> String {
 	let mut text = format!(
 		"Work Queue: {queue_name}\nItem ID: {item_id}\nParticipant ID: {participant_id}\n\
-		 Item Output Folder: {output_dir}\n\
-		 Write this item's results in the Item Output Folder. It Folds with the item, so whoever reads the results next finds them there.\n\n\
+		 Item Output Folder: {output_dir}\n\n\
 		 Task Instruction:\n{}",
 		spec.instruction
 	);
@@ -5758,7 +5811,8 @@ fn item_task_instruction(
 			&serde_json::to_string(&spec.evidence_requirements).expect("serializable requirements"),
 		);
 	}
-	text.push_str("\nMeet every queue and item evidence requirement. Only structured command requirements mandate running a shell command.");
+	text.push_str("\n\n");
+	text.push_str(&QueueNotice::ItemTaskTerms.notice().render());
 	text.push_str("\n\nTeam Topology: ");
 	text.push_str(topology_json);
 	text
@@ -6465,21 +6519,23 @@ pub(crate) async fn request_missing_pass(
 			return Ok(false);
 		}
 		let pinned_doc = exec.document.as_ref().unwrap_or(&state.document);
-		let Some(reason) = missing_loop_choice_for_participant(
+		if missing_loop_choice_for_participant(
 			exec,
 			pinned_doc,
 			&participant_name,
 			u64::from(max_rounds),
-		) else {
+		)
+		.is_none()
+		{
 			return Ok(false);
-		};
+		}
 		deliver_item_notice_in(
 			store,
 			tx,
 			run.thread_id,
 			run.id,
 			"system",
-			&format!("Before completing this queue item, choose a route. {reason}"),
+			&QueueNotice::LoopChoiceOwed.notice().render(),
 			&format!(
 				"{}queue-choice:{}:{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -6513,22 +6569,27 @@ pub(crate) async fn request_missing_pass(
 	if !state.runtime.work.holds_item(&item.entry, &item.item_id) {
 		return Ok(false);
 	}
-	let Err(reason) = state.runtime.work.check_queue_pass(
-		&state.document,
-		&item.entry,
-		&item.item_id,
-		None,
-		u64::from(max_rounds),
-	) else {
+	if state
+		.runtime
+		.work
+		.check_queue_pass(
+			&state.document,
+			&item.entry,
+			&item.item_id,
+			None,
+			u64::from(max_rounds),
+		)
+		.is_ok()
+	{
 		return Ok(false);
-	};
+	}
 	deliver_item_notice_in(
 		store,
 		tx,
 		run.thread_id,
 		run.id,
 		"system",
-		&format!("Before completing this queue item, choose a route. {reason}"),
+		&QueueNotice::LoopChoiceOwed.notice().render(),
 		&format!(
 			"{}queue-choice:{}:{}",
 			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -6898,11 +6959,15 @@ async fn settle_in_tx_inner(
 										store,
 										tx,
 										conductor,
-										&format!(
-											"Work Queue {queue_name}/{item_id} held on profile {}: {}",
-											hold.profile.scope_key(),
-											hold.reason
-										),
+										&[
+											QueueNotice::ProfileHold {
+												queue: queue_name.to_string(),
+												item: item_id.to_string(),
+												profile: hold.profile.scope_key().to_string(),
+											}
+											.into(),
+											NoticeText::Words(hold.reason.to_string()),
+										],
 										format!(
 											"{}profile-hold:{}:{}",
 											aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -7020,9 +7085,14 @@ async fn settle_in_tx_inner(
 								store,
 								tx,
 								conductor,
-								&format!(
-									"Work Queue {queue_name}/{item_id} needs recovery: {reason}"
-								),
+								&[
+									QueueNotice::RecoveryNeeded {
+										queue: queue_name.to_string(),
+										item: item_id.to_string(),
+									}
+									.into(),
+									NoticeText::Words(reason.to_string()),
+								],
 								format!(
 									"{}reconcile:{}",
 									aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -7657,7 +7727,8 @@ async fn settle_in_tx_inner(
 						.links
 						.get(&stop.thread)
 						.ok_or(Error::Forbidden)?;
-					let notice = stop.message();
+					let stopped = stop.notice();
+					let notice = stopped.notice().render();
 					let key =
 						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
 					Message::publish_message(
@@ -7678,7 +7749,7 @@ async fn settle_in_tx_inner(
 							store,
 							tx,
 							conductor,
-							&notice,
+							&[stopped.into()],
 							format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 							state.cause(),
 						)
@@ -8037,10 +8108,14 @@ async fn settle_in_tx_inner(
 				store,
 				tx,
 				conductor,
-				&format!(
-					"Work Queue {:?} item {:?} did not settle: {err}",
-					queue_name, item_id
-				),
+				&[
+					QueueNotice::ItemNotSettled {
+						queue: queue_name.to_string(),
+						item: item_id.to_string(),
+					}
+					.into(),
+					NoticeText::Words(err.to_string()),
+				],
 				format!(
 					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
 					task.id
@@ -8096,7 +8171,7 @@ async fn settle_in_tx_inner(
 			.iter()
 			.map(|entry| Notice {
 				recipient: Some(entry.clone()),
-				messages: vec![cross.summary.clone()],
+				messages: vec![NoticeText::Words(cross.summary.clone())],
 				pieces: Vec::new(),
 			})
 			.collect();
@@ -8223,7 +8298,8 @@ async fn settle_in_tx_inner(
 					.links
 					.get(&stop.thread)
 					.ok_or(Error::Forbidden)?;
-				let notice = stop.message();
+				let stopped = stop.notice();
+				let notice = stopped.notice().render();
 				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
 				Message::publish_message(
 					&mut **tx,
@@ -8243,7 +8319,7 @@ async fn settle_in_tx_inner(
 						store,
 						tx,
 						conductor,
-						&notice,
+						&[stopped.into()],
 						format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
 						state.cause(),
 					)
@@ -8310,13 +8386,15 @@ async fn settle_in_tx_inner(
 	Ok(())
 }
 
-fn manifest_content(manifest: &AggregatedManifest) -> Result<String> {
-	Ok(format!(
-		"Work Queue {:?} wave {:?} settled:\n{}",
-		manifest.queue,
-		manifest.wave,
-		serde_json::to_string_pretty(manifest)?
-	))
+fn manifest_content(manifest: &AggregatedManifest) -> Result<Vec<NoticeText>> {
+	Ok(vec![
+		QueueNotice::WaveSettled {
+			queue: manifest.queue.to_string(),
+			wave: manifest.wave.to_string(),
+		}
+		.into(),
+		NoticeText::Words(serde_json::to_string_pretty(manifest)?),
+	])
 }
 
 async fn deliver_manifest_in(
@@ -8370,21 +8448,21 @@ pub(crate) async fn notify_run(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 ) -> Result<()> {
-	notify_run_caused(store, tx, run_id, content, key, None).await
+	notify_run_caused(store, tx, run_id, texts, key, None).await
 }
 
 pub(super) async fn notify_run_caused(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	notify_run_if_open(store, tx, run_id, content, key, cause)
+	notify_run_if_open(store, tx, run_id, texts, key, cause)
 		.await
 		.map(|_| ())
 }
@@ -8395,7 +8473,7 @@ async fn notify_run_if_open(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<bool> {
@@ -8404,6 +8482,7 @@ async fn notify_run_if_open(
 		return Ok(false);
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
+	let content = &render_texts(texts);
 	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
 	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut **tx, run_id, thread)
@@ -8447,7 +8526,7 @@ pub(super) async fn relay_run_text(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	producer: Uuid,
 	cause: Option<(i64, &str, Uuid)>,
@@ -8456,16 +8535,7 @@ pub(super) async fn relay_run_text(
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
-	deliver_notice_in(
-		store,
-		&mut **tx,
-		run_id,
-		content,
-		key,
-		Some(producer),
-		cause,
-	)
-	.await
+	deliver_notice_in(store, &mut **tx, run_id, texts, key, Some(producer), cause).await
 }
 
 /// The Thread where a system notice for `run` must live so the Run can read
@@ -8521,7 +8591,7 @@ pub(crate) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
@@ -8532,6 +8602,7 @@ pub(crate) async fn deliver_notice_in(
 	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
 	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut *tx, run_id, thread)
 		.await?;
+	let content = &render_texts(texts);
 	let message = Message::publish_message(
 		&mut *tx,
 		NewMessage {
@@ -8626,7 +8697,7 @@ async fn prepare_node_deliveries(
 			&root,
 			&target,
 			&key,
-			&content,
+			&render_texts(&content),
 			&seat,
 			state.revision,
 			&inputs,
@@ -9616,25 +9687,23 @@ async fn notify_breaker_hold(
 		})
 		.collect::<Vec<_>>()
 		.join("\n");
-	let next = if person {
-		let why = if hold.person_required {
-			"You have used your resumes."
-		} else {
-			"You cannot resume a queue."
-		};
-		format!(
-			"{why} A person resumes or closes this queue from its Card. Tell them what you found and what you would change."
-		)
+	let resume = if !person {
+		BreakerResume::Conductor {
+			left: hold.conductor_resumes_left,
+		}
+	} else if hold.person_required {
+		BreakerResume::ResumesUsed
 	} else {
-		format!(
-			"Read what the failed items wrote in their Item Output Folders. Change the team or the plan first if the failures call for it. Then call queue_resume with this queue to retry the failed items first, from their saved work. Resumes left: {}.",
-			hold.conductor_resumes_left
-		)
+		BreakerResume::NotPermitted
 	};
-	let notice = format!(
-		"Work Queue {queue_name:?} is in a Breaker Hold. {}\nNo new item starts. Running items go on, and a success resumes the queue.\nFailed items:\n{failures}\n{next}",
-		hold.reason
-	);
+	let notice: [NoticeText; 2] = [
+		QueueNotice::BreakerHold {
+			queue: queue_name.to_owned(),
+			resume,
+		}
+		.into(),
+		NoticeText::Words(format!("{}\nFailed items:\n{failures}", hold.reason)),
+	];
 	if let Some(conductor) = state.runtime.conductor {
 		let key = format!(
 			"{}wq-breaker-hold:{root_thread_id}:{queue_name}:{trip}",
@@ -9802,6 +9871,7 @@ pub(crate) mod pass_tests;
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::HostNotice;
 	use aidash_domain::{
 		deliverable::Completion,
 		goal::Judgment,
@@ -9821,9 +9891,9 @@ mod tests {
 
 		let next = participant_request("Read once.".into(), feedback, true);
 		assert!(next.starts_with(&first));
-		assert!(next.ends_with("Do not repeat external effects."));
+		assert!(next.ends_with("External effects of the previous Run already happened."));
 		assert!(next.contains("new Run"));
-		assert!(next.contains("permitted reads"));
+		assert!(next.contains("A required read counts"));
 		assert!(next.contains("item limits"));
 	}
 
@@ -9851,13 +9921,19 @@ mod tests {
 			[StartingInput {
 				request: Some("req-1".into()),
 				author: Some(author),
-				text: "[request_id: req-1]\nq1".into(),
+				text: NoticeText::Work {
+					aidash: vec![HostNotice::Team(TeamNotice::AskRequest {
+						request_id: "req-1".into(),
+					})],
+					words: "q1".into(),
+				}
+				.render(),
 			}]
 		);
 		// A replacement Run is asked again although its notice is only the retry text.
 		let retry = "Retry attempt 2".to_owned();
 		assert_eq!(
-			seat_start(&work, "worker", vec![retry.clone()], &[]),
+			seat_start(&work, "worker", vec![NoticeText::Words(retry.clone())], &[]),
 			(retry, asks)
 		);
 		// Two Runs that passed the same text on are both named, also without an Ask.
@@ -9874,7 +9950,12 @@ mod tests {
 		let (incoming, inputs) = seat_start(&passed, "worker", messages, &pieces);
 		assert!(!incoming.contains("same"));
 		// A note with that text is no work of the seat, so it stays the host's.
-		let (noted, again) = seat_start(&passed, "worker", vec!["same".into()], &[]);
+		let (noted, again) = seat_start(
+			&passed,
+			"worker",
+			vec![NoticeText::Words("same".into())],
+			&[],
+		);
 		assert_eq!((noted.as_str(), &again), ("same", &inputs));
 		assert_eq!(
 			inputs,
@@ -9949,7 +10030,7 @@ mod tests {
 		exec.initial_work = Some(exec.work.clone());
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("reviewer".into()),
-			messages: vec!["late".into()],
+			messages: vec![NoticeText::Words("late".into())],
 			pieces: Vec::new(),
 		});
 		exec.participant_outputs
@@ -10776,7 +10857,7 @@ mod tests {
 					result.notices,
 					[Notice {
 						recipient: None,
-						messages: vec![manifest],
+						messages: manifest,
 						pieces: Vec::new(),
 					}]
 				);
@@ -11335,7 +11416,7 @@ mod tests {
 	#[test]
 	fn pass_instruction_matches_the_receiving_participants_back_pass() {
 		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
-		assert!(ordinary.contains("Omit the loop argument"));
+		assert!(ordinary.contains("the loop argument does not apply"));
 
 		let mut doc = queued_doc();
 		assert_eq!(pass_instruction(&doc, "worker"), ordinary);
@@ -11344,7 +11425,7 @@ mod tests {
 		assert_eq!(pass_instruction(&doc, "lead"), ordinary);
 		let closer = pass_instruction(&doc, "worker");
 		assert!(closer.contains("continue or break"));
-		assert!(!closer.contains("Omit the loop argument"));
+		assert!(!closer.contains("the loop argument does not apply"));
 	}
 
 	#[test]
@@ -11541,7 +11622,7 @@ mod tests {
 		let mut exec = ItemExecution::new("p1", 1, entries.clone());
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some("reader".into()),
-			messages: vec!["Revise".into()],
+			messages: vec![NoticeText::Words("Revise".into())],
 			pieces: Vec::new(),
 		});
 		cached.executions.insert("p1".into(), exec);

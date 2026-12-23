@@ -8,6 +8,7 @@ use aidash_application::{
 		Applied, Effect, RemoteCommandEffects, WriteContext,
 	},
 };
+use aidash_domain::agent_result::{NoticeText, ReplyTool, TeamNotice, render_texts};
 use aidash_domain::{Message, policy::Resource};
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -46,21 +47,23 @@ impl Scope<'_> {
 			request.id
 		);
 		let reply_tool = if sender.agent_id == aidash_domain::tool::conductor::ID {
-			"work_handoff"
+			ReplyTool::WorkHandoff
 		} else {
-			"work_return"
+			ReplyTool::WorkReturn
 		};
-		let notice = json!({"kind":"node_question","prompt":request.prompt,"question":{"task":task,"grant":grant,"request":request.id},"reply_tool":reply_tool});
+		let notice = render_texts(&[
+			TeamNotice::NodeQuestion {
+				task,
+				grant,
+				request: request.id,
+				reply_tool,
+			}
+			.into(),
+			NoticeText::Words(request.prompt.clone()),
+		]);
 		self.runtime
 			.store
-			.accept_run_message_in(
-				self.access.tx.as_mut(),
-				asking,
-				owner,
-				&notice.to_string(),
-				&key,
-				limit,
-			)
+			.accept_run_message_in(self.access.tx.as_mut(), asking, owner, &notice, &key, limit)
 			.await
 	}
 

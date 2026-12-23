@@ -7,6 +7,7 @@
 //! Conductor. Nothing notifies the Conductor around these two writers.
 use super::*;
 use crate::apps::workspaces::models::{Message, NewMessage, Publisher};
+use aidash_domain::agent_result::{NoticeText, TeamNotice};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
@@ -354,10 +355,15 @@ async fn relay_item_request(
 			&f.store,
 			access.tx.native_mut(),
 			conductor,
-			&format!(
-				"Topology Request from {who} in Work Queue {:?} item {:?}: {reason}",
-				seat.scope.queue, seat.scope.item
-			),
+			&[
+				TeamNotice::TopologyRequested {
+					message: key.to_owned(),
+					from: who.to_owned(),
+					item: Some(seat.scope.clone()),
+				}
+				.into(),
+				NoticeText::Words(reason.to_owned()),
+			],
 			format!(
 				"{}wq-topo-req:{key}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX

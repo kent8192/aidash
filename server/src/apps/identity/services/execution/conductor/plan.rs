@@ -14,6 +14,7 @@ use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{
 	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
 };
+use aidash_domain::agent_result::TeamNotice;
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::plan::PlanRefusal;
 use aidash_domain::threads::playbooks::{
@@ -3087,10 +3088,10 @@ async fn apply_next_group(
 				&f.store,
 				access.tx.native_mut(),
 				run.id,
-				&format!(
-					"Task Plan Replace raised {} confirmed Deliverable Taint(s); unstarted consumers are held and running tasks continue.",
-					replace_taints.len()
-				),
+				&[TeamNotice::PlanReplaceTainted {
+					count: replace_taints.len(),
+				}
+				.into()],
 				format!(
 					"plan-replace-taint:{}:{}:{key}",
 					run.thread_id, state.plan.revision

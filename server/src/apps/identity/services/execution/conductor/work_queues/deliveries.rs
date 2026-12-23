@@ -2,6 +2,7 @@
 //! never capabilities. Reads use the live authority, including on retry.
 use super::*;
 use crate::apps::workspaces::repositories::topology_history::filter_current_queues;
+use aidash_domain::agent_result::{NoticeText, QueueNotice};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
@@ -694,13 +695,18 @@ pub(crate) async fn apply_decision(
 		recipients.extend(state.runtime.conductor);
 	}
 	for target in recipients {
-		let notice = json!({"queue":queue,"wave":q.state.items[item].wave,"item_id":item,"recipient":who,"plan_change_required":blocked,
+		let fields = json!({"queue":queue,"wave":q.state.items[item].wave,"item_id":item,"recipient":who,
             "state":updated.state(),"version":updated.version(),"reason":updated.decisions.last().and_then(|v|v.reason)});
+		let notice: [NoticeText; 1] = [QueueNotice::Decision {
+			fields,
+			plan_change_required: blocked,
+		}
+		.into()];
 		notify_run_caused(
 			&f.store,
 			access.tx.native_mut(),
 			target,
-			&format!("Work Queue decision\n{notice}"),
+			&notice,
 			format!(
 				"{}decision:{id}:{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -999,7 +1005,10 @@ pub(super) async fn recheck(
 			&f.store,
 			access.tx.native_mut(),
 			target,
-			&content.to_string(),
+			&[QueueNotice::DeliveryUpdates {
+				updates: content["delivery_updates"].clone(),
+			}
+			.into()],
 			key,
 			state.cause(),
 		)

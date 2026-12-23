@@ -11,6 +11,7 @@ use crate::{
 	database::native,
 	store::Store,
 };
+use aidash_domain::agent_result::{NoticeText, QueueNotice};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::{
 	ForbiddenReason, Run,
@@ -184,14 +185,14 @@ pub(crate) async fn wake_root(
 	tx: &mut native::Transaction,
 	store: &Store,
 	root_task: Uuid,
-	text: &str,
+	texts: &[NoticeText],
 	key: String,
 ) -> Result<()> {
 	let Some(conductor) = conductor_of_root(&mut **tx, root_task).await? else {
 		return Ok(());
 	};
 	let key = format!("{}{key}", aidash_domain::run_input::TEAM_NOTICE_PREFIX);
-	super::work_queues::notify_run_caused(store, tx, conductor, text, key, None).await
+	super::work_queues::notify_run_caused(store, tx, conductor, texts, key, None).await
 }
 
 /// The Root whose Deliverables `run` works with.
@@ -331,14 +332,13 @@ pub(crate) async fn report_invalid_input(
 			access.tx.native_mut(),
 			store,
 			root,
-			&format!(
-				"Task {:?} reports that its input {} is invalid: {}\nDispute {}. Nothing is held \
-				 until you confirm it with taint_confirm.",
-				task.title,
-				names_of(&graph, deliverable_id).join(" = "),
-				dispute.reason.as_str(),
-				dispute.dispute_id,
-			),
+			&[QueueNotice::TaintDisputed {
+				task_title: task.title.to_string(),
+				inputs: names_of(&graph, deliverable_id).join(" = "),
+				dispute: dispute.dispute_id,
+				reason: dispute.reason.as_str().to_owned(),
+			}
+			.into()],
 			format!("taint-dispute:{}", dispute.dispute_id),
 		)
 		.await?;

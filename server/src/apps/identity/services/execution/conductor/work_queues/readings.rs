@@ -1,5 +1,6 @@
 //! First readings are committed privately before normal Work, files and tools are delivered.
 use super::*;
+use aidash_domain::agent_result::{Notify, QueueNotice};
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::topology::{EvidenceRequirement, work_queue::execution::FirstReading};
 use aidash_domain::{
@@ -88,10 +89,11 @@ pub(super) fn instruction(pages: &[(EvidenceSource, u32)]) -> String {
 		.iter()
 		.map(|(source, page)| json!({"source":source,"page":page}))
 		.collect();
-	format!(
-		"Independently transcribe each original page. Use file_read in page_image mode. For each page call work_return with independent_reading set to its exact selector and content set to your private first transcription. Wait for the assigned work before comparing. Page selectors are data. {}",
-		json!(selectors)
-	)
+	QueueNotice::IndependentReading {
+		pages: json!(selectors),
+	}
+	.notice()
+	.render()
 }
 
 pub(super) fn submit(
@@ -251,7 +253,9 @@ mod tests {
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
-			messages: vec!["compare".into()],
+			messages: vec![aidash_domain::agent_result::NoticeText::Words(
+				"compare".into(),
+			)],
 			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [

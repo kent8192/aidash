@@ -37,6 +37,7 @@ use crate::{
 	store::Publication,
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::{NoticeText, QueueNotice, TeamNotice};
 use aidash_domain::{
 	Run,
 	deliverable::Completion,
@@ -2798,9 +2799,16 @@ async fn reconcile_expired_started_judge(
 			&f.store,
 			access.tx.native_mut(),
 			conductor,
-			&format!(
-				"Judgment Hold (outcome unknown) for {queue_name}/{item_id} (generation {generation}, attempt {attempt_id}). {reason}"
-			),
+			&[
+				QueueNotice::JudgmentOutcomeUnknown {
+					queue: queue_name.to_string(),
+					item: item_id.to_string(),
+					generation,
+					attempt: attempt_id.to_string(),
+				}
+				.into(),
+				NoticeText::Words(reason.to_string()),
+			],
 			format!("wq-judge-unknown:{item_task_id}:a{attempt}:g{generation}"),
 			state.cause(),
 		)
@@ -3486,7 +3494,7 @@ async fn process_cross_queue_handoff(
 		.iter()
 		.map(|entry| super::Notice {
 			recipient: Some(entry.clone()),
-			messages: vec![cross.summary.clone()],
+			messages: vec![NoticeText::Words(cross.summary.clone())],
 			pieces: Vec::new(),
 		})
 		.collect::<Vec<_>>();
@@ -4346,7 +4354,7 @@ async fn record_judge_failure_in_tx(
 					&f.store,
 					access.tx.native_mut(),
 					conductor,
-					&notice.messages.join("\n\n"),
+					&notice.messages,
 					format!(
 						"wq-judge-hold:{}:a{attempt}:f{failures}:{idx}",
 						candidate.item_task_id
@@ -4660,10 +4668,12 @@ async fn apply_judgment_in_tx(
 						&f.store,
 						access.tx.native_mut(),
 						conductor,
-						&format!(
-							"Judgment Hold for {}/{}. {reason}",
-							candidate.queue_name, candidate.item_id
-						),
+						&[TeamNotice::JudgmentHold {
+							queue: candidate.queue_name.to_string(),
+							item: candidate.item_id.to_string(),
+							error: reason.to_string(),
+						}
+						.into()],
 						format!(
 							"wq-hold:{}:{}:r{}",
 							candidate.item_task_id,
@@ -5264,23 +5274,24 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 			.and_then(|s| s.runtime.conductor)
 			.unwrap_or(creator_run_id);
 		let cause = state.as_ref().and_then(super::super::Saved::cause);
-		let message = format!(
-			concat!(
-				"Intervention required for paid Work Queue judge settlement {queue_name}/{item_id} ",
-				"(task={item_task_id}, attempt={item_attempt_id}, generation={judge_generation}, ",
-				"logical_id={logical_judgment_id}, receipt_key={receipt}). ",
-				"Automatic re-dispatch is forbidden; explicit redelivery or intervention is required. ",
-				"Last error: {last_error}"
-			),
-			queue_name = queue_name,
-			item_id = item_id,
-			item_task_id = item_task_id,
-			item_attempt_id = item_attempt_id,
-			judge_generation = judge_generation,
-			logical_judgment_id = logical_judgment_id,
-			receipt = receipt_key.as_deref().unwrap_or("none"),
-			last_error = last_error.as_deref().unwrap_or("unknown"),
-		);
+		let message: [NoticeText; 2] = [
+			QueueNotice::JudgeIntervention {
+				fields: json!({
+					"queue": queue_name,
+					"item_id": item_id,
+					"task_id": item_task_id,
+					"attempt": item_attempt_id,
+					"generation": judge_generation,
+					"logical_id": logical_judgment_id,
+					"receipt_key": receipt_key,
+				}),
+			}
+			.into(),
+			NoticeText::Words(format!(
+				"Last error: {}",
+				last_error.as_deref().unwrap_or("unknown")
+			)),
+		];
 		let ended = state
 			.as_ref()
 			.is_none_or(|s| s.state.stopped.is_some() || s.state.finished())
@@ -6880,11 +6891,10 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let ledger = store.run_inputs(&scope, creator).await.unwrap();
-		assert!(
-			ledger
-				.iter()
-				.any(|entry| entry.content.contains("Judgment Hold for pages/p1"))
-		);
+		assert!(ledger.iter().any(
+			|entry| entry.content.contains("Aidash notice [judgment_hold]")
+				&& entry.content.contains(r#""item":"p1""#)
+		));
 	}
 
 	async fn reserve_first_judge_candidate(

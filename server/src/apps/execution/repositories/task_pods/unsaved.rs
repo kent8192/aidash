@@ -5,13 +5,15 @@
 //! decisions: save it again, or discard it. Nothing deletes it on a timer.
 use super::*;
 use crate::authorization::access::Access;
+use aidash_domain::agent_result::{Notify, PodNotice};
 
 /// What a Task Layer read answers once a person discarded the Layer.
-pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> String {
-	format!(
-		"The Task Layer of Task {task} was discarded by {by} at {}; no copy exists.",
-		at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-	)
+pub(crate) fn discarded_notice(task: Uuid, by: &str, at: DateTime<Utc>) -> PodNotice {
+	PodNotice::Discarded {
+		task,
+		by: by.to_owned(),
+		at,
+	}
 }
 
 /// Whether a person may discard the Layer: its Task ended, the Layer could
@@ -117,12 +119,9 @@ mod tests {
 	fn a_read_of_a_discarded_layer_names_who_and_when() {
 		let task = Uuid::nil();
 		let at = DateTime::<Utc>::from_timestamp(1_796_700_000, 0).unwrap();
-		assert_eq!(
-			discarded_notice(task, "alice", at),
-			format!(
-				"The Task Layer of Task {task} was discarded by alice at {}; no copy exists.",
-				at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-			)
-		);
+		let text = discarded_notice(task, "alice", at).notice().render();
+		assert!(text.contains(&format!("The Task Layer of Task {task} was discarded")));
+		assert!(text.contains("\"alice\""));
+		assert!(text.contains(&at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
 	}
 }

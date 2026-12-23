@@ -35,6 +35,7 @@ use crate::database::{
 	native::Transaction,
 	provider_io,
 };
+use aidash_domain::agent_result::{Notify, PodNotice, RetryBase};
 mod final_children;
 use aidash_application::{
 	ports::blob_store::BlobStore, scratch::space_base::LayerPatch, tenancy::TenancyScope,
@@ -634,7 +635,8 @@ async fn publish(
 		report.push_str(&format!("\nFold conflict: {conflict}"));
 	}
 	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
-		report.push_str(&notice);
+		report.push('\n');
+		report.push_str(&notice.notice().render());
 	}
 	Ok(Merged::Files {
 		published: Published {
@@ -689,7 +691,7 @@ async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> 
 			stint::merge_children(&mut draft, &inputs.children, &mut after, &special).await?;
 		for notice in merged.iter().filter_map(|fold| fold.notice.as_ref()) {
 			report.push_str("\n\n");
-			report.push_str(notice);
+			report.push_str(&notice.notice().render());
 		}
 		folds = merged;
 		left_out.extend(conflicts.iter().map(|conflict| {
@@ -848,7 +850,7 @@ pub(super) async fn unfolded_children(
 pub(super) async fn take_failed_children(
 	tx: &mut Transaction,
 	parent: Uuid,
-) -> Result<Vec<String>> {
+) -> Result<Vec<PodNotice>> {
 	let children = crate::database::native::query_as::<(Uuid, String)>(
 		&Query::select()
 			.columns(["id", "completion_key"])
@@ -871,8 +873,9 @@ pub(super) async fn take_failed_children(
 	Ok(Message::take_withheld_folds(&mut **tx, &messages)
 		.await?
 		.into_iter()
-		.map(|(task, reason)| {
-			format!("Child Task {task} did not hand over all its files: {reason}")
+		.map(|(child, reason)| PodNotice::ChildWithheld {
+			child,
+			reason: reason.to_string(),
 		})
 		.collect())
 }
@@ -1692,12 +1695,16 @@ pub(super) async fn request_copy_if_needed(
 	}))
 }
 
+fn retried(base: RetryBase) -> Option<PodNotice> {
+	Some(PodNotice::RetryBase { base })
+}
+
 type ChildBase = std::result::Result<
 	(
 		SpaceAncestor,
 		SpaceBaseVersion,
 		Option<SpaceBaseVersion>,
-		Option<String>,
+		Option<PodNotice>,
 	),
 	PlacementWait,
 >;
@@ -1777,7 +1784,7 @@ pub(super) async fn child_base(
 						SpaceAncestor::of(&layer),
 						version,
 						inherited,
-						Some("This retry continues from the previous attempt's saved tree; its Task Layer volume was released.".into()),
+						retried(RetryBase::ReleasedTree),
 					)));
 				}
 			}
@@ -1785,9 +1792,7 @@ pub(super) async fn child_base(
 				current,
 				base,
 				None,
-				Some(format!(
-					"The previous attempt's Task {predecessor} has no Task Layer left; this retry starts from an empty base."
-				)),
+				retried(RetryBase::NoLayer { predecessor }),
 			)));
 		}
 		RetrySource::Layer(found) => {
@@ -1803,7 +1808,7 @@ pub(super) async fn child_base(
 						captured_ancestor(&layer, captured),
 						work,
 						Some(inherited),
-						Some("This Task continues from the previous attempt's Task Layer.".into()),
+						retried(RetryBase::PreviousLayer),
 					)));
 				}
 				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
@@ -1818,15 +1823,10 @@ pub(super) async fn child_base(
 					SpaceAncestor::of(&layer),
 					version,
 					None,
-					Some("The previous attempt's Task Layer could not be read, so this retry continues from its last verified checkpoint.".into()),
+					retried(RetryBase::LastCheckpoint),
 				)));
 			}
-			return Ok(Ok((
-				current,
-				base,
-				None,
-				Some("The previous attempt's Task Layer could not be read and has no verified checkpoint; this retry starts from an empty base.".into()),
-			)));
+			return Ok(Ok((current, base, None, retried(RetryBase::Unreadable))));
 		}
 	}
 	// A retried/reopened child Participant whose predecessor's Pod was released
@@ -1995,11 +1995,9 @@ async fn snapshot_of(
 		SpaceAncestor::current(locked.tx(), &base).await?,
 		base,
 		None,
-		announce.then(|| {
-			format!(
-				"The Task {source} this Task starts from has no Task Layer, so it starts from the Space Base."
-			)
-		}),
+		announce
+			.then(|| retried(RetryBase::SourceWithoutLayer { from: source }))
+			.flatten(),
 	)))
 }
 

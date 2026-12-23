@@ -21,15 +21,15 @@ use crate::{
 	database::lock_order::LockMode,
 	store::Store,
 };
+use aidash_domain::agent_result::{ConductorNotice, NoticeText, Notify};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::request::RequestRefusal;
 use aidash_domain::{
 	conductor_request::{
-		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestKind,
-		ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand, LedgerRefusal,
-		OwedReply, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient,
-		RequestResolutionOutcome, RequestStage, ResumeEligibility, SeatHolder, TerminalClosure,
-		WaitCommit,
+		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestLedger,
+		ConductorSeat, DeliveryState, LedgerCommand, LedgerRefusal, OwedReply, ReaderRun,
+		RecipientSeat, RequestOrigin, RequestRecipient, RequestStage, ResumeEligibility,
+		SeatHolder, TerminalClosure, WaitCommit,
 	},
 	conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitDenial, ConductorWaitIntent},
 	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX},
@@ -739,7 +739,7 @@ async fn commit_effects(
 					store,
 					tx,
 					(*run, ledger.recipient_lock(*run)),
-					&conductor_notice(entry),
+					&[ConductorNotice::opened(entry).into()],
 					format!("{CONDUCTOR_REQUEST_PREFIX}{input}"),
 					origin_run(entry),
 				)
@@ -757,7 +757,7 @@ async fn commit_effects(
 					store,
 					tx,
 					(*run, ledger.recipient_lock(*run)),
-					&reply_notice(entry),
+					&[ConductorNotice::reply(entry).into()],
 					format!("{CONDUCTOR_REPLY_PREFIX}{input}"),
 					entry.decided_by(),
 				)
@@ -778,7 +778,7 @@ async fn commit_effects(
 						store,
 						tx,
 						(notify.run, ledger.recipient_lock(notify.run)),
-						&reply_notice(entry),
+						&[ConductorNotice::reply(entry).into()],
 						format!("{CONDUCTOR_REPLY_PREFIX}{}", notify.input),
 						entry.decided_by(),
 					)
@@ -814,12 +814,12 @@ async fn deliver(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	(run, lock): (Uuid, LockMode),
-	content: &str,
+	texts: &[NoticeText],
 	key: String,
 	producer: Option<Uuid>,
 ) -> Result<()> {
 	RunInput::reserve_recipient(&mut *tx, run, lock).await?;
-	super::work_queues::deliver_notice_in(store, tx, run, content, key, producer, None).await
+	super::work_queues::deliver_notice_in(store, tx, run, texts, key, producer, None).await
 }
 
 /// A person's Graph View request ends on the Thread the person wrote it in.
@@ -860,13 +860,6 @@ async fn publish_to_person(
 	Ok(())
 }
 
-fn kind_name(kind: ConductorRequestKind) -> &'static str {
-	match kind {
-		ConductorRequestKind::TopologyRequest => "Topology Request",
-		ConductorRequestKind::ConductorQuestion => "Conductor Question",
-	}
-}
-
 fn origin_name(request: &ConductorRequest) -> String {
 	match request.origin() {
 		RequestOrigin::TeamMember { participant, .. } => participant.clone(),
@@ -881,53 +874,10 @@ fn origin_name(request: &ConductorRequest) -> String {
 	}
 }
 
-/// The wake a Conductor reads for an open request.
-fn conductor_notice(request: &ConductorRequest) -> String {
-	let id = request.id();
-	let how = match (request.kind(), request.proposal()) {
-		(_, Some(proposal)) => format!(
-			"Adopt it with task_plan_apply(proposal=\"{proposal}\") or reject it with task_plan_reject(proposal=\"{proposal}\", reason=...)."
-		),
-		(ConductorRequestKind::ConductorQuestion, None) => format!(
-			"Answer it with request_reply(request_id=\"{id}\", message=...), or resolve it with a change that names resolves=[\"{id}\"]."
-		),
-		(ConductorRequestKind::TopologyRequest, None) => format!(
-			"Make the change with topology_apply or task_plan_apply naming resolves=[\"{id}\"], or decline it with request_reply(request_id=\"{id}\", message=<reason>)."
-		),
-	};
-	format!(
-		"{} {id} from {}:\n{}\n\nThe requester waits until you decide. {how}",
-		kind_name(request.kind()),
-		origin_name(request),
-		request.text(),
-	)
-}
-
-/// The reply a requester reads.
+/// The reply a requester reads, as text. A person reads the same text on the
+/// Thread of a Graph View request.
 pub(crate) fn reply_notice(request: &ConductorRequest) -> String {
-	let id = request.id();
-	let kind = kind_name(request.kind());
-	match request.outcome() {
-		Some(RequestResolutionOutcome::Answered { message }) => {
-			format!("The Conductor answered your {kind} {id}:\n{message}")
-		}
-		Some(RequestResolutionOutcome::Declined { reason }) => {
-			format!("The Conductor declined your {kind} {id}:\n{reason}")
-		}
-		Some(RequestResolutionOutcome::ResolvedByChange { change }) => {
-			format!("The Conductor resolved your {kind} {id} with a change: {change}")
-		}
-		Some(RequestResolutionOutcome::MigratedToSuccessor { migration, .. }) => {
-			format!("Your {kind} {id} moved to the item's successor attempt ({migration}).")
-		}
-		Some(RequestResolutionOutcome::Cancelled { reason }) => {
-			format!("Your {kind} {id} was cancelled: {reason}")
-		}
-		Some(RequestResolutionOutcome::OriginEnded { reason }) => {
-			format!("Your {kind} {id} closed: {reason}")
-		}
-		None => format!("Your {kind} {id} is still open."),
-	}
+	ConductorNotice::reply(request).notice().render()
 }
 
 /// Mirror every changed stage into the Subnode Journal that routed the

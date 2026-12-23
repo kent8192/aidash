@@ -13,6 +13,7 @@ use crate::apps::identity::services::execution::conductor::requests::{self, Card
 use aidash_domain::coordination::queue::QueueRefusal;
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
+	agent_result::{ConductorNotice, HostNotice, NoticeText, QueueNotice},
 	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
 	lost_call::ConfirmedOutcome,
 	topology::{journal::AttemptRecord, work_queue::execution::CarriedText},
@@ -401,20 +402,17 @@ fn outcome_warnings(
 			(LostOutcome::Unrecorded, _) => CarriedText {
 				id: format!("unrecorded:{key}"),
 				producer: None,
-				text: format!(
-					"An earlier Run of {seat} stopped before Aidash recorded the outcome of {tool} \
-					 (call {key}). The change may have happened, in full or in part. Do not make it \
-					 again unless you have checked that it did not happen; if you cannot check, say so \
-					 in your result."
-				),
+				text: QueueNotice::LostCallUnrecorded {
+					seat: seat.to_owned(),
+					tool: tool.to_string(),
+					key: key.to_string(),
+				}
+				.into(),
 			},
 			(LostOutcome::Uncertain, Some((asked_by, outcome))) => CarriedText {
 				id: format!("reconciled:{key}"),
 				producer: Some(*asked_by),
-				text: format!(
-					"An earlier Run of {seat} called {tool} (call {key}) and lost the answer. {}",
-					outcome.told()
-				),
+				text: QueueNotice::lost_call(seat, tool, key, outcome).into(),
 			},
 			(LostOutcome::Uncertain, None) => {
 				unsettled.push(format!("uncertain_call=\"{key}\" ({tool} of {seat})"));
@@ -480,13 +478,18 @@ fn carried_seats(
 			CarriedText {
 				id: format!("asked:{id}"),
 				producer: requests::origin_run(request),
-				text: format!("What you asked the Conductor in {id}:\n{}", request.text()),
+				text: NoticeText::Work {
+					aidash: vec![HostNotice::Queue(QueueNotice::AskedConductor {
+						request: id.to_string(),
+					})],
+					words: request.text().to_string(),
+				},
 			}
 		} else {
 			CarriedText {
 				id: format!("reply:{id}"),
 				producer: request.decided_by(),
-				text: requests::reply_notice(request),
+				text: ConductorNotice::reply(request).into(),
 			}
 		});
 	}
@@ -541,17 +544,22 @@ fn successor_notice(
 	migration: &str,
 	attempt: u32,
 	carried: &CarriedSeat,
-) -> Vec<String> {
-	let mut messages = vec![format!(
-		"The Conductor moved this item to Topology revision {revision} (Migration {migration}); \
-		 this is attempt {attempt}. The previous attempt was stopped. Its confirmed outputs, \
-		 files and open Asks carry over: continue from them under the new revision."
-	)];
+) -> Vec<NoticeText> {
+	let mut messages = vec![
+		QueueNotice::MigrationSuccessor {
+			revision,
+			migration: migration.to_owned(),
+			attempt,
+		}
+		.into(),
+	];
 	if !carried.asked.is_empty() {
-		messages.push(format!(
-			"The Migration answers what you asked the Conductor: {}",
-			carried.asked.join("; ")
-		));
+		messages.push(
+			QueueNotice::MigrationAnswered {
+				requests: carried.asked.clone(),
+			}
+			.into(),
+		);
 	}
 	messages
 }
@@ -612,7 +620,7 @@ pub(super) async fn deliver_carried_text(
 		store,
 		&mut **tx,
 		run,
-		&carried.text,
+		std::slice::from_ref(&carried.text),
 		key,
 		carried.producer,
 		cause,
@@ -623,6 +631,7 @@ pub(super) async fn deliver_carried_text(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use aidash_domain::agent_result::render_texts;
 	use aidash_domain::{
 		conductor_request::{
 			ConductorRequestId, ConductorRequestKind, ConductorSeat, JournalLink, OpenRequest,
@@ -731,18 +740,18 @@ mod tests {
 			panic!("{:?}", seats["reader"]);
 		};
 		assert_eq!(reply.producer, Some(conductor));
-		assert!(reply.text.contains("Use Markdown."));
+		assert!(reply.text.render().contains("Use Markdown."));
 		let [asked] = seats["writer"].texts.as_slice() else {
 			panic!("{:?}", seats["writer"]);
 		};
 		assert_eq!(asked.producer, Some(Uuid::from_u128(0x9a + 2)));
-		assert!(asked.text.contains("writer asks for the format."));
+		assert!(asked.text.render().contains("writer asks for the format."));
 		for (seat, quoted) in [
 			("reader", "Use Markdown."),
 			("writer", "asks for the format"),
 		] {
 			let notice = successor_notice(2, "m1", 2, &seats[seat]);
-			assert!(!notice.iter().any(|text| text.contains(quoted)));
+			assert!(!render_texts(&notice).contains(quoted));
 		}
 	}
 
@@ -791,8 +800,8 @@ mod tests {
 		let none = BTreeMap::new();
 		let unrecorded = warned(LostOutcome::Unrecorded, &none).unwrap();
 		assert_eq!(unrecorded[0].producer, None);
-		for part in ["publisher", "mcp.publish (call k1)", "Do not make it again"] {
-			assert!(unrecorded[0].text.contains(part), "{unrecorded:?}");
+		for part in ["publisher", "mcp.publish", "k1", "could repeat it"] {
+			assert!(unrecorded[0].text.render().contains(part), "{unrecorded:?}");
 		}
 		assert!(
 			outcome_warnings("page-1", &attempts, &[], &none)
@@ -819,7 +828,7 @@ mod tests {
 		let settled = warned(LostOutcome::Uncertain, &confirmed).unwrap();
 		assert_eq!(settled[0].producer, Some(quiet));
 		for part in ["the change happened", "It is online."] {
-			assert!(settled[0].text.contains(part), "{settled:?}");
+			assert!(settled[0].text.render().contains(part), "{settled:?}");
 		}
 		// One confirmed call moves nothing while another is still open.
 		let other = LostCall {
@@ -843,7 +852,7 @@ mod tests {
 		let text = |id: &str| CarriedText {
 			id: id.into(),
 			producer: None,
-			text: id.into(),
+			text: NoticeText::Words(id.into()),
 		};
 		let mut exec = ItemExecution::new("page-1", 2, BTreeSet::from(["reader".to_owned()]));
 		exec.outcome_warnings = vec![text("unrecorded:k1")];

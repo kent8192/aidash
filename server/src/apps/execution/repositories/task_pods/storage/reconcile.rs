@@ -4,6 +4,7 @@
 //! definitive refusal into `GrowthRefused` (#1731).
 use super::*;
 use crate::database::sweep;
+use aidash_domain::agent_result::PodNotice;
 use aidash_domain::scratch::lifecycle::{Observation, ObservationKind, StorageState};
 use std::collections::{HashMap, HashSet};
 
@@ -98,24 +99,17 @@ impl State {
 		}
 		if let Some(text) = &notice {
 			tracing::warn!(layer=%layer.id,task=%layer.task_id,%text,"Task Layer storage");
-			let mut notices: Vec<String> = layer
+		}
+		if self.notice.is_some() || notice.is_some() {
+			let mut notices: Vec<PodNotice> = layer
 				.stint_notices
 				.as_ref()
 				.map(|v| serde_json::from_value(v.0.clone()))
 				.transpose()?
 				.unwrap_or_default();
-			notices.retain(|v| !v.starts_with("Task Layer storage: "));
-			notices.push(format!("Task Layer storage: {text}"));
+			notices.retain(|v| !matches!(v, PodNotice::Storage { .. }));
+			notices.extend(notice.clone().map(|words| PodNotice::Storage { words }));
 			layer.stint_notices = Some(Json(serde_json::to_value(notices)?));
-		} else if let Some(notices) = layer
-			.stint_notices
-			.as_mut()
-			.and_then(|v| v.0.as_array_mut())
-		{
-			notices.retain(|v| {
-				!v.as_str()
-					.is_some_and(|s| s.starts_with("Task Layer storage: "))
-			});
 		}
 		self.notice = notice;
 		Ok(())

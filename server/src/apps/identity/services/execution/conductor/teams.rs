@@ -4,6 +4,7 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
 use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
+use aidash_domain::agent_result::{ExchangedFile, NoticeText, Notify, TeamNotice, render_texts};
 use aidash_domain::coordination::call::CallRefusal;
 use aidash_domain::coordination::team::TeamToolRefusal;
 use aidash_domain::topology::journal::{
@@ -678,16 +679,17 @@ async fn conduct_inner(
 					{
 						member.receives_node_inputs = true;
 						for result in &handoff.inputs {
-							use std::fmt::Write as _;
-							let mut text = format!("Confirmed input Message {}", result.message);
-							for file in &result.attachments {
-								let _ = write!(
-									text,
-									"\n- Attachment {} SHA-256 {}",
-									file.id, file.sha256
-								);
-							}
-							notice.messages.push(text);
+							notice.messages.push(
+								TeamNotice::ConfirmedInput {
+									message: result.message,
+									attachments: result
+										.attachments
+										.iter()
+										.map(|file| (file.id, file.sha256.clone()))
+										.collect(),
+								}
+								.into(),
+							);
 						}
 					}
 				}
@@ -1066,10 +1068,13 @@ async fn conduct_inner(
 			}
 			updates.push(Notice {
 				recipient: Some(id.clone()),
-				messages: vec![format!(
-					"The team changed to revision {}. The current Topology is {document}.",
-					revision + 1,
-				)],
+				messages: vec![
+					TeamNotice::TopologyRevised {
+						revision: (revision + 1) as u64,
+						document: document.to_string(),
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			});
 			members.insert(id, m);
@@ -1077,9 +1082,12 @@ async fn conduct_inner(
 		}
 		management.access.subjects = subjects.clone();
 		let external_snapshot = t.external_snapshot(&id, (revision + 1) as u64);
-		let instruction = format!(
-			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
-		);
+		let instruction = TeamNotice::SeatAssigned {
+			participant: id.to_string(),
+			document: document.to_string(),
+		}
+		.notice()
+		.render();
 		let (child, agent) = if let Some(snapshot) = external_snapshot.as_ref() {
 			management
 				.task_for_external(
@@ -1113,6 +1121,7 @@ async fn conduct_inner(
 			if let Some(notice) =
 				task_pods::inspection::restart_notice(&mut **management.access.tx, old).await?
 			{
+				let notice = aidash_domain::agent_result::Notify::notice(&notice).render();
 				if !fresh {
 					return Err(Error::Conflict(format!(
 						"Participant {id} cannot continue from Task {old}. {notice} Final writes cannot be verified. Choose from: \"fresh\" to start from the Space Base."
@@ -1523,7 +1532,7 @@ pub(super) async fn start_script(
 		.task;
 	let notice = Notice {
 		recipient: Some(entry.clone()),
-		messages: vec![description.to_owned()],
+		messages: vec![NoticeText::Words(description.to_owned())],
 		pieces: Vec::new(),
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
@@ -1612,9 +1621,10 @@ async fn instruct_seat(
 		&& state.runtime.work.unfinished(who)
 		&& let Some(instruction) = state.state.playbook_instructions.get(who)
 	{
-		notice.messages.push(format!(
-			"Playbook instruction for seat {who}\n\n{instruction}"
-		));
+		notice.messages.extend([
+			TeamNotice::PlaybookInstruction { seat: who.clone() }.into(),
+			NoticeText::Words(instruction.clone()),
+		]);
 		state
 			.change(
 				&mut **tx,
@@ -1697,7 +1707,7 @@ async fn deliver(
 				root,
 				&target,
 				&request,
-				&notice.messages.join("\n\n"),
+				&render_texts(&notice.messages),
 				who,
 				state.revision,
 				// A Host Return pins its Completion Message for the Node (ADR 0216).
@@ -2075,14 +2085,15 @@ async fn deliver_queue_part(
 	key: String,
 	producer: Option<Uuid>,
 ) -> Result<()> {
-	let content = notice.messages.join("\n\n");
+	let texts = notice.messages;
+	let content = render_texts(&texts);
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
 		return work_queues::deliver_notice_in(
 			store,
 			tx,
 			conductor,
-			&content,
+			&texts,
 			key,
 			producer,
 			state.cause(),
@@ -2098,7 +2109,7 @@ async fn deliver_queue_part(
 		let delivery = work_queues::PendingNode::Notice {
 			seat: who,
 			target: aidash_domain::nodes::NodeAddress::parse(node)?,
-			content,
+			content: texts,
 		};
 		// The Fold releases the Node's pieces into runtime work. Journal that
 		// change in this transaction before NodeDelivery binds them by key.
@@ -2128,7 +2139,7 @@ async fn deliver_queue_part(
 			store,
 			tx,
 			run,
-			&content,
+			&texts,
 			key.clone(),
 			producer,
 			state.cause(),
@@ -2224,17 +2235,19 @@ pub(super) fn exchange_summary(
 	files: &[ChannelAttachment],
 	id: impl Fn(&ChannelAttachment) -> Uuid,
 ) -> String {
-	use std::fmt::Write as _;
-	let mut content = String::from("\n\nThread Attachments:");
-	for file in files {
-		let attachment = id(file);
-		let _ = write!(
-			content,
-			"\n- {:?} · attachment {attachment} · SHA-256 {} ({} bytes)",
-			file.filename, file.sha256, file.size_bytes
-		);
-	}
-	content
+	let files = files
+		.iter()
+		.map(|file| ExchangedFile {
+			filename: file.filename.clone(),
+			attachment: id(file),
+			sha256: file.sha256.clone(),
+			bytes: file.size_bytes,
+		})
+		.collect();
+	format!(
+		"\n\n{}",
+		TeamNotice::ThreadAttachments { files }.notice().render()
+	)
 }
 
 #[expect(
@@ -2391,7 +2404,7 @@ async fn deliver_local_part(
 			(Some(id), source)
 		}
 	};
-	let mut content = notice.messages.join("\n\n");
+	let mut content = render_texts(&notice.messages);
 	let mut key = key;
 	if let NoticeOrigin::Exchange(_, files, link) = origin {
 		if let Some(link) = link {
@@ -3049,7 +3062,7 @@ async fn participate_external_item_reply(
 			let mut exchange_content = notices
 				.iter()
 				.find(|n| n.recipient.as_deref() == Some(target.asker.as_str()))
-				.map(|n| n.messages.join("\n\n"))
+				.map(|n| render_texts(&n.messages))
 				.unwrap_or_else(|| text.to_owned());
 			append_exchange_summary(&mut exchange_content, &files, &exchange_key);
 			let exchange_audience = aidash_domain::provenance::Audience::Run(receiver_run);
@@ -3216,7 +3229,14 @@ async fn participate_external_item_reply(
 				state,
 				Notice {
 					recipient: Some(reader),
-					messages: vec![format!("Board note from {who}: {text}")],
+					messages: vec![
+						TeamNotice::BoardNote {
+							from: who.clone(),
+							thread: None,
+						}
+						.into(),
+						NoticeText::Words(text.to_owned()),
+					],
 					pieces: Vec::new(),
 				},
 				&sender_subject,
@@ -3242,10 +3262,15 @@ async fn participate_external_item_reply(
 			state,
 			Notice {
 				recipient: None,
-				messages: vec![format!(
-					"Exit Point {who} confirmed result {name}. Thread {} Message {version}.",
-					run.thread_id
-				)],
+				messages: vec![
+					TeamNotice::ResultConfirmed {
+						participant: who.to_owned(),
+						name: name.to_owned(),
+						thread: run.thread_id,
+						message: version,
+					}
+					.into(),
+				],
 				pieces: Vec::new(),
 			},
 			&sender_subject,
@@ -3782,6 +3807,12 @@ async fn participate_inner(
 				let notice = format!(
 					"The ask from {who} to {to} on {written} would deadlock with outstanding work: {cycle}"
 				);
+				let told = TeamNotice::AskDeadlock {
+					from: who.clone(),
+					to: to.to_owned(),
+					thread: written.to_owned(),
+					cycle: Some(cycle.to_string()),
+				};
 				deliver_local(
 					access,
 					f,
@@ -3789,7 +3820,7 @@ async fn participate_inner(
 					&mut state,
 					Notice {
 						recipient: None,
-						messages: vec![notice.clone()],
+						messages: vec![told.into()],
 						pieces: Vec::new(),
 					},
 					&run.executor_subject(f.config.deployment.as_str()),
@@ -3960,10 +3991,16 @@ async fn participate_inner(
 		let mut output = send_refusal(reason);
 		if matches!(reason,topology::journal::Refusal::Invalid(detail) if detail == topology::team::CIRCULAR_WAIT)
 		{
+			let to = content(&input, "to")?;
 			let notice = format!(
-				"The ask from {who} to {to} on {written} would deadlock with outstanding work.",
-				to = content(&input, "to")?
+				"The ask from {who} to {to} on {written} would deadlock with outstanding work."
 			);
+			let told = TeamNotice::AskDeadlock {
+				from: who.clone(),
+				to: to.to_owned(),
+				thread: written.to_owned(),
+				cycle: None,
+			};
 			deliver_local(
 				access,
 				f,
@@ -3971,7 +4008,7 @@ async fn participate_inner(
 				&mut state,
 				Notice {
 					recipient: None,
-					messages: vec![notice.clone()],
+					messages: vec![told.into()],
 					pieces: Vec::new(),
 				},
 				&run.executor_subject(f.config.deployment.as_str()),
@@ -4038,7 +4075,8 @@ async fn participate_inner(
 				.links
 				.get(&stop.thread)
 				.ok_or(Error::Forbidden)?;
-			let notice = stop.message();
+			let stopped = stop.notice();
+			let notice = stopped.notice().render();
 			let audience = aidash_domain::provenance::Audience::Thread(thread);
 			let sender = run.executor_subject(f.config.deployment.as_str());
 			let stop_key = format!("team-round-ceiling:{key}:{i}");
@@ -4057,7 +4095,7 @@ async fn participate_inner(
 			.await?;
 			ceiling_notices.push(Notice {
 				recipient: None,
-				messages: vec![notice],
+				messages: vec![stopped.into()],
 				pieces: Vec::new(),
 			});
 		}
@@ -4213,19 +4251,22 @@ async fn participate_inner(
 		if let (Some(name), Some(plan_root)) = (named_result, plan_root) {
 			dispatch =
 				super::plan::confirm_exit(access, f, plan_root, root, &who, name, &message).await?;
-			let text = format!(
-				"Exit Point {who} confirmed result {name}. Thread {} Message {}.",
-				run.thread_id, message.id
-			);
+			let told: NoticeText = TeamNotice::ResultConfirmed {
+				participant: who.to_owned(),
+				name: name.to_owned(),
+				thread: run.thread_id,
+				message: message.id,
+			}
+			.into();
 			if let Some(notice) = notices.iter_mut().find(|notice| notice.recipient.is_none()) {
-				notice.messages.push(text);
+				notice.messages.push(told);
 			} else {
 				if let Some(exchange) = &mut exchange {
 					exchange.conductor = true;
 				}
 				notices.push(Notice {
 					recipient: None,
-					messages: vec![text],
+					messages: vec![told],
 					pieces: Vec::new(),
 				});
 			}
@@ -4266,7 +4307,14 @@ async fn participate_inner(
 					{
 						notices.push(Notice {
 							recipient: Some(reader),
-							messages: vec![format!("Board note from {who}: {post_body}")],
+							messages: vec![
+								TeamNotice::BoardNote {
+									from: who.clone(),
+									thread: None,
+								}
+								.into(),
+								NoticeText::Words(post_body.clone()),
+							],
 							pieces: Vec::new(),
 						});
 					}
@@ -4277,7 +4325,14 @@ async fn participate_inner(
 	for thread in posts.into_keys() {
 		let post_key = format!("team-post:{key}:{thread}");
 		if relay_threads.contains(&thread) {
-			let answer = format!("Answer relayed from {who} (Run {}):\n\n{text}", run.id);
+			let answer = render_texts(&[
+				TeamNotice::AnswerRelayed {
+					from: who.clone(),
+					run: run.id,
+				}
+				.into(),
+				NoticeText::Words(text.to_owned()),
+			]);
 			Message::publish_message(
 				&mut **access.tx,
 				crate::apps::workspaces::models::NewMessage {
@@ -4317,10 +4372,12 @@ async fn participate_inner(
 	if let Some(cycle) = state.runtime.work.wait_cycle() {
 		notices.push(Notice {
 			recipient: None,
-			messages: vec![format!(
-				"The current work waits in a cycle: {}.",
-				cycle.join(" → ")
-			)],
+			messages: vec![
+				TeamNotice::WaitCycle {
+					cycle: cycle.into_iter().map(str::to_owned).collect(),
+				}
+				.into(),
+			],
 			pieces: Vec::new(),
 		});
 	}
@@ -4940,7 +4997,7 @@ pub(crate) async fn returned(
 		{
 			notice
 				.messages
-				.push(format!("Node result version is Message {version}."));
+				.push(TeamNotice::NodeResultVersion { message: version }.into());
 		}
 		deliver_local(
 			access,
@@ -5412,7 +5469,7 @@ mod tests {
 		let file = attachment(file_id);
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);
-		assert!(content.contains("Thread Attachments:"));
+		assert!(content.contains("Aidash notice [thread_attachments]"));
 		assert!(content.contains(&format!("attachment {expected_id}")));
 		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
 	}
@@ -5510,7 +5567,7 @@ mod tests {
 		));
 		let message: aidash_domain::Message = serde_json::from_value(json!({
 			"id": Uuid::from_u128(2), "thread_id": Uuid::from_u128(3), "sender": "alice",
-			"content": text, "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
+			"content": render_texts(std::slice::from_ref(&text)), "idempotency_key": null, "created_at": "2026-12-23T00:00:00Z",
 		}))
 		.unwrap();
 		assert!(matches!(
@@ -5551,7 +5608,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: "hi".into(),
+				content: vec![NoticeText::Words("hi".into())],
 			},
 		);
 		assert!(!is_settled(&state));
@@ -5565,7 +5622,7 @@ mod tests {
 					"aidash://calm-heron/able-oak-abcd1234",
 				)
 				.unwrap(),
-				content: "hi".into(),
+				content: vec![NoticeText::Words("hi".into())],
 			},
 		);
 		assert!(!is_settled(&state));

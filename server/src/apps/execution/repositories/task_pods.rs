@@ -5,6 +5,7 @@ use aidash_application::{
 	ports::capabilities::execution_pod::ExecutionPodSettings,
 	scratch::space_base::{PodStart, TaskPlacement},
 };
+use aidash_domain::agent_result::PodNotice;
 use aidash_domain::scratch::{
 	execution_pod::{ExecutionFence, LEASE_DURATION, PodCapacity, TaskPodReservation},
 	lifecycle::{Event, LayerState, PodState},
@@ -326,14 +327,12 @@ pub(crate) async fn hand_over(
 		));
 	}
 	let layer = &mut rows.layer;
-	let mut notices: Vec<String> = layer
+	let mut notices: Vec<PodNotice> = layer
 		.stint_notices
 		.as_ref()
 		.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())
 		.unwrap_or_default();
-	notices.push(format!(
-		"This Task continues in the Task Layer of Task {from}, which the Topology restart replaced."
-	));
+	notices.push(PodNotice::TakenOver { from });
 	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
 	// Clear completion outputs from the predecessor Task so the reopened Task
 	// is not mistaken for an already-completed child during parent Fold.
@@ -823,7 +822,7 @@ async fn place_locked(
 				stint::apply_first(tx, &mut l, first, waiting).await?;
 			}
 			if let Some(notice) = retry_notice {
-				let mut notices: Vec<String> = l
+				let mut notices: Vec<PodNotice> = l
 					.stint_notices
 					.as_ref()
 					.and_then(|notices| serde_json::from_value(notices.0.clone()).ok())

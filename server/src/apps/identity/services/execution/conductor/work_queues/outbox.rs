@@ -24,6 +24,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::agent_result::{HostNotice, NoticeText, QueueNotice, TeamNotice, render_texts};
 use aidash_domain::{
 	Run, RunControl,
 	run_input::{TEAM_FILE_EXCHANGE_SUFFIX, TEAM_NOTICE_PREFIX},
@@ -915,7 +916,7 @@ fn hold_pending_notice(
 	queue_name: &str,
 	item_id: &str,
 	recipient: Option<&str>,
-	messages: &[String],
+	messages: &[NoticeText],
 	pieces: &[u64],
 	blocker: &'static str,
 ) -> bool {
@@ -977,7 +978,7 @@ fn hold_pending_notice(
 fn remove_pending_notice(
 	prog: &mut super::ItemExecutionProgress,
 	recipient: Option<&str>,
-	messages: &[String],
+	messages: &[NoticeText],
 	pieces: &[u64],
 ) {
 	prog.held_pieces
@@ -1064,15 +1065,15 @@ async fn notify_conductor_blocker(
 	if already.is_some() {
 		return Ok(());
 	}
-	let payload = json!({
-		"queue": queue_name,
-		"item_id": item_id,
-		"recipient": recipient,
-		"blocker": code,
-	});
-	let body = format!("Work Queue delivery blocked\n{payload}");
+	let notice: [NoticeText; 1] = [QueueNotice::DeliveryBlocked {
+		queue: queue_name.to_owned(),
+		item: item_id.map(str::to_owned),
+		recipient: recipient.map(str::to_owned),
+		blocker: code.to_owned(),
+	}
+	.into()];
 	tx.savepoint("wq_outbox_blocker").await?;
-	let outcome = notify_run_caused(store, tx, conductor, &body, key, state.cause()).await;
+	let outcome = notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await;
 	match outcome {
 		Ok(()) => {
 			tx.release_savepoint("wq_outbox_blocker").await?;
@@ -1113,7 +1114,7 @@ async fn deliver_member_notice_with_attachments(
 	base_key: &str,
 	member: MemberTarget,
 ) -> Result<Uuid> {
-	let content = notice.messages.join("\n\n");
+	let content = render_texts(&notice.messages);
 	let key = resolve_notice_key(
 		&mut **tx,
 		base_key,
@@ -1721,7 +1722,7 @@ async fn legacy_recovery_body(
 	attempts: u32,
 	source_task: Option<Uuid>,
 	delivery_id: Uuid,
-) -> Result<Option<String>> {
+) -> Result<Option<NoticeText>> {
 	let Some(task) = source_task else {
 		return Ok(None);
 	};
@@ -1741,7 +1742,12 @@ async fn legacy_recovery_body(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	Ok(content.map(|body| format!("delivery_ref: {delivery_id}\n{body}")))
+	Ok(content.map(|words| NoticeText::Work {
+		aidash: vec![HostNotice::Team(TeamNotice::ResultReference {
+			delivery: delivery_id,
+		})],
+		words,
+	}))
 }
 
 /// The results of an item that `recipient` did not get, each with the message that
@@ -2574,6 +2580,16 @@ pub(super) async fn legacy_recovery_cards(
 mod tests {
 	use super::super::{WorkQueueRuntime, settled};
 	use super::*;
+
+	/// A held result as Aidash labels it: the reference, then the words.
+	fn referenced(delivery: Uuid, words: &str) -> NoticeText {
+		NoticeText::Work {
+			aidash: vec![aidash_domain::agent_result::HostNotice::Team(
+				aidash_domain::agent_result::TeamNotice::ResultReference { delivery },
+			)],
+			words: words.into(),
+		}
+	}
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use aidash_domain::{
 		FailureTarget, NewTask, RunState, ToolCallState, WaitingState,
@@ -2617,7 +2633,7 @@ mod tests {
 		exec.phase = ItemPhase::Completed;
 		exec.pending_notices.push(PendingItemNotice {
 			recipient: Some(recipient.to_owned()),
-			messages: vec!["delivery_ref: test\ndone".into()],
+			messages: vec![NoticeText::Words("delivery_ref: test\ndone".into())],
 			pieces: Vec::new(),
 		});
 		let mut delivery = Delivery::new(recipient.to_owned(), None);
@@ -3273,7 +3289,7 @@ mod tests {
 		.scalar_one(&mut *tx)
 		.await
 		.unwrap();
-		assert_eq!(content, format!("delivery_ref: {result}\n{text}"));
+		assert_eq!(content, referenced(result, text).render());
 		let (_, publication) = Message::published(tx, message).await.unwrap().unwrap();
 		assert_eq!(publication.producer, Some(author));
 	}
@@ -3308,7 +3324,7 @@ mod tests {
 			"p1",
 			vec![Notice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {id}\npage 1 done")],
+				messages: vec![referenced(id, "page 1 done")],
 				pieces: Vec::new(),
 			}],
 		)
@@ -3737,7 +3753,7 @@ mod tests {
 		// A note to the seat proves nothing either.
 		let note = Notice {
 			recipient: Some("collector".into()),
-			messages: vec!["note".into()],
+			messages: vec![NoticeText::Words("note".into())],
 			pieces: Vec::new(),
 		};
 		let key = format!("{TEAM_NOTICE_PREFIX}note:0");
@@ -4262,7 +4278,7 @@ mod tests {
 			.await
 			.unwrap();
 		let key = format!("{TEAM_NOTICE_PREFIX}{passer}:pass:0{TEAM_FILE_EXCHANGE_SUFFIX}");
-		let body = format!("delivery_ref: {id}\npage 1 done\n\nThe reports are attached.");
+		let body = referenced(id, "page 1 done\n\nThe reports are attached.").render();
 		let list = teams::exchange_summary(&originals, |file| {
 			ChannelAttachment::exchanged_id(file.id, &key)
 		});
@@ -4535,7 +4551,7 @@ mod tests {
 			"c",
 			vec![Notice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {other}\ntext of c")],
+				messages: vec![referenced(other, "text of c")],
 				pieces: Vec::new(),
 			}],
 		)
@@ -5164,12 +5180,12 @@ mod tests {
 			vec![
 				Notice {
 					recipient: Some("collector".into()),
-					messages: vec!["page one".into()],
+					messages: vec![NoticeText::Words("page one".into())],
 					pieces: Vec::new(),
 				},
 				Notice {
 					recipient: None,
-					messages: vec!["wave one".into()],
+					messages: vec![NoticeText::Words("wave one".into())],
 					pieces: Vec::new(),
 				},
 			]
@@ -5329,7 +5345,7 @@ mod tests {
 			"p1",
 			vec![Notice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+				messages: vec![referenced(delivery_id, "page 1 done")],
 				pieces: Vec::new(),
 			}],
 		)
@@ -5417,7 +5433,7 @@ mod tests {
 			.pending_notices
 			.push(PendingItemNotice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+				messages: vec![referenced(p1_delivery, "page 1 done")],
 				pieces: Vec::new(),
 			});
 
@@ -5441,7 +5457,7 @@ mod tests {
 			.pending_notices
 			.push(PendingItemNotice {
 				recipient: Some("other_seat".into()),
-				messages: vec![format!("delivery_ref: {s1_delivery}\nsibling s1 done")],
+				messages: vec![referenced(s1_delivery, "sibling s1 done")],
 				pieces: Vec::new(),
 			});
 
@@ -5558,7 +5574,7 @@ mod tests {
 				.unwrap();
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {p1_delivery}\npage 1 done")],
+				messages: vec![referenced(p1_delivery, "page 1 done")],
 				pieces: Vec::new(),
 			});
 			exec.deliveries
@@ -5722,7 +5738,7 @@ mod tests {
 			exec.phase = ItemPhase::Cancelled;
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: Some("collector".into()),
-				messages: vec![format!("delivery_ref: {delivery_id}\npage 1 done")],
+				messages: vec![referenced(delivery_id, "page 1 done")],
 				pieces: Vec::new(),
 			});
 			exec.deliveries
@@ -5804,7 +5820,7 @@ mod tests {
 			exec.deliveries.clear();
 			exec.pending_notices.push(PendingItemNotice {
 				recipient: None,
-				messages: vec!["page 1 done".into()],
+				messages: vec![NoticeText::Words("page 1 done".into())],
 				pieces: Vec::new(),
 			});
 		}

@@ -27,6 +27,7 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
+use aidash_domain::agent_result::{NoticeText, Notify, QueueNotice, render_texts};
 use aidash_domain::run_input::{
 	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
 	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
@@ -149,7 +150,7 @@ struct OpenExternalAsk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingWake {
 	key: String,
-	content: String,
+	notice: QueueNotice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,8 +380,7 @@ fn apply_ended_expert_to_item(
 		} => (*run_id, *task_id, phase.clone(), control.clone()),
 		_ => (None, None, None, None),
 	};
-	let payload = json!({
-		"event": "work_queue_expert_ended",
+	let fields = json!({
 		"card": card,
 		"queue": queue,
 		"item_id": item_id,
@@ -393,11 +393,13 @@ fn apply_ended_expert_to_item(
 		"ended_task": ended_task,
 		"phase": phase,
 		"control": control,
-		"reason": wait,
 	});
 	let wake = PendingWake {
 		key: ended_wake_key(queue, item_id, &req.target, &req.request_id, &marker),
-		content: format!("Work Queue external expert ended\n{payload}"),
+		notice: QueueNotice::ExpertEnded {
+			fields,
+			state: wait,
+		},
 	};
 	(true, wait_update, Some(wake))
 }
@@ -431,23 +433,24 @@ fn apply_redelivery_refusal_to_item(
 		Some(refused_event_reason(run_id, why)),
 	);
 
-	let payload = json!({
-		   "event": "work_queue_expert_redelivery_refused",
-	"evidence":EvidenceStatus::Unverifiable,
-		   "card": card,
-		   "queue": queue,
-		   "item_id": item_id,
-		   "seat": req.target,
-		   "request_id": req.request_id,
-		   "asker": req.asker,
-		   "asker_task": req.asker_task,
-		   "thread": req.thread,
-		   "restarted_run": run_id,
-		   "reason": wait,
-	   });
+	let fields = json!({
+		"evidence": EvidenceStatus::Unverifiable,
+		"card": card,
+		"queue": queue,
+		"item_id": item_id,
+		"seat": req.target,
+		"request_id": req.request_id,
+		"asker": req.asker,
+		"asker_task": req.asker_task,
+		"thread": req.thread,
+		"restarted_run": run_id,
+	});
 	let wake = PendingWake {
 		key: refused_wake_key(queue, item_id, &req.target, &req.request_id, run_id),
-		content: format!("Work Queue expert redelivery refused\n{payload}"),
+		notice: QueueNotice::ExpertRedeliveryRefused {
+			fields,
+			why: why.to_owned(),
+		},
 	};
 	(true, wait_update, Some(wake))
 }
@@ -605,16 +608,15 @@ fn select_unreminded_requests(
 		.collect()
 }
 
-fn format_missing_reply_reminder(item: &OpenExternalAsk) -> String {
-	format!(
-		"Before completing cleanly, external expert seat `{}` still has an unanswered Work Queue item request:\n- queue: `{}`\n- item_id: `{}`\n- asker: `{}`\n- thread: `{}`\n- request_id: `{}`\nReply separately to this exact `request_id` via `work_return` (never combine or broadcast one reply across multiple requests), or finish if you cannot answer it.",
-		item.request.target,
-		item.queue,
-		item.item_id,
-		item.request.asker,
-		item.request.thread,
-		item.request.request_id
-	)
+fn missing_reply_reminder(item: &OpenExternalAsk) -> QueueNotice {
+	QueueNotice::ExternalReplyOwed {
+		queue: item.queue.clone(),
+		item: item.item_id.clone(),
+		asker: item.request.asker.clone(),
+		thread: item.request.thread.clone(),
+		request_id: item.request.request_id.clone(),
+		seat: item.request.target.clone(),
+	}
 }
 
 async fn candidate_subnodes_for_run(
@@ -763,7 +765,7 @@ async fn request_missing_replies_inner(
 	}
 	for item in &unreminded {
 		let key = reminder_key(run.id, &item.request.request_id);
-		let content = format_missing_reply_reminder(item);
+		let content: [NoticeText; 1] = [missing_reply_reminder(item).into()];
 		let cause = item
 			.cause
 			.as_ref()
@@ -1623,7 +1625,7 @@ async fn recheck_inner(
 				&f.store,
 				access.tx.native_mut(),
 				conductor_run,
-				&wake.content,
+				&[wake.notice.into()],
 				wake.key,
 				cause_ref,
 			)
@@ -2006,7 +2008,7 @@ mod tests {
 		let recorded_input = vec![DomainRunInput {
 			seq: 1,
 			sender: "host".into(),
-			content: format_missing_reply_reminder(&first_reminders[0]),
+			content: render_texts(&[missing_reply_reminder(&first_reminders[0]).into()]),
 			idempotency_key: reminder_key(expert_run, "req-2"),
 			message_id: None,
 			reference_only: false,
@@ -2028,10 +2030,25 @@ mod tests {
 			apply_ended_expert_to_exec(card, "ocr", "page-2", &mut item_open, &request, &ended);
 		assert!(changed);
 		let wake = wake.expect("Conductor wake expected for unanswered req-2");
-		assert!(wake.content.contains("\"queue\":\"ocr\""));
-		assert!(wake.content.contains("\"item_id\":\"page-2\""));
-		assert!(wake.content.contains("\"seat\":\"ocr-expert\""));
-		assert!(wake.content.contains("\"request_id\":\"req-2\""));
+		assert!(wake.notice.notice().render().contains("\"queue\":\"ocr\""));
+		assert!(
+			wake.notice
+				.notice()
+				.render()
+				.contains("\"item_id\":\"page-2\"")
+		);
+		assert!(
+			wake.notice
+				.notice()
+				.render()
+				.contains("\"seat\":\"ocr-expert\"")
+		);
+		assert!(
+			wake.notice
+				.notice()
+				.render()
+				.contains("\"request_id\":\"req-2\"")
+		);
 
 		// Item 2 preserves exact request address and does NOT fail or synthesize a reply.
 		assert_eq!(item_open.phase, ItemPhase::Running);
