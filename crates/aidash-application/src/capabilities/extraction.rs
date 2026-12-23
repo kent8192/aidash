@@ -729,7 +729,9 @@ pub async fn render_once(
             }
             let code = cause["code"].as_str().unwrap_or("UNKNOWN");
             let diagnostic = cause["message"].as_str().unwrap_or("No Runner diagnostic");
-            let detail: String = format!("{code:.64}: {diagnostic:.512}").chars()
+            // The last lines of a program's output name what stopped it.
+            let from = diagnostic.char_indices().rev().nth(511).map_or(0, |(at, _)| at);
+            let detail: String = format!("{code:.64}: {}", &diagnostic[from..]).chars()
                 .map(|c| if c.is_control() { ' ' } else { c }).collect();
             return Err(Error::Conflict(format!("PAGE_IMAGE_FAILED: {detail}")));
         }

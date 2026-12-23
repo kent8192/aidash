@@ -507,7 +507,7 @@ async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowle
 	for expired in [true, false] {
 		let mut runner = Runner::new(
 			json!({"error":{"code":if expired {"DEADLINE_EXPIRED"} else {"COMMAND_FAILED"},
-				"message":"broken font ".repeat(500)}}),
+				"message":format!("{}missing glyph", "broken font ".repeat(500))}}),
 			&[],
 		);
 		runner.status = "failed";
@@ -516,13 +516,20 @@ async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowle
 			transport: &runner,
 			tenant: "acme",
 		};
-		let error = render_once(
-			&shot,
-			&mut Bytes(document.clone()),
-			&original(&document),
-			&rules::PageTarget::new(Some(1), Default::default(), false).unwrap(),
-			&mut Collected::default(),
-		)
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				render_once(
+					outside,
+					&shot,
+					&mut Bytes(document.clone()),
+					&original(&document),
+					&rules::PageTarget::new(Some(1), Default::default(), false).unwrap(),
+					&mut Collected::default(),
+				)
+				.await
+			},
+		))
 		.await
 		.unwrap_err();
 		if expired {
@@ -532,7 +539,7 @@ async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowle
 			);
 		} else {
 			assert!(
-				matches!(error, Error::Conflict(ref message) if message.starts_with("PAGE_IMAGE_FAILED: COMMAND_FAILED: broken font") && message.len() < 600),
+				matches!(error, Error::Conflict(ref message) if message.starts_with("PAGE_IMAGE_FAILED: COMMAND_FAILED: ") && message.ends_with("missing glyph") && message.len() < 600),
 				"{error:?}"
 			);
 		}
