@@ -507,14 +507,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/execution/repositories/deliverables.rs",
-      "site": "stage_attachments",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
       "path": "server/src/apps/execution/repositories/egress/attachment.rs",
       "site": "authorize",
       "kind": "tx-owner",

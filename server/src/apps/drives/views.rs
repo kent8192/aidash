@@ -348,7 +348,7 @@ pub async fn download(
 	let result = async {
 		let opened = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				with_subject(&f, outside, actor, async |access| {
+				let opened = with_subject(&f, &mut *outside, actor, async |access| {
 					let (drive, grant) = db::drive(access, &NodeName::parse(&node)?, false).await?;
 					let entry =
 						db::file(access, &drive, &grant, &input.path, input.version).await?;
@@ -362,11 +362,16 @@ pub async fn download(
 					if range == Some(None) {
 						return Ok(Err(size));
 					}
-					let range = range.flatten();
-					let reader = transfer::open(&f.store, &grant, &entry, range.clone()).await?;
-					Ok(Ok((entry, reader, range)))
+					Ok(Ok((entry, grant.tenant, range.flatten())))
 				})
-				.await
+				.await?;
+				let (entry, tenant, range) = match opened {
+					Ok(value) => value,
+					Err(size) => return Ok::<_, Error>(Err(size)),
+				};
+				let reader =
+					transfer::open(&f.store, outside, &tenant, &entry, range.clone()).await?;
+				Ok(Ok((entry, reader, range)))
 			}),
 		)
 		.await?;

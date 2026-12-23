@@ -70,6 +70,8 @@ pub(crate) enum Purpose {
 	/// A file that a Drive publication stages (`capability_objects::drive_staging`).
 	/// Its lease is the one of the Drive job.
 	DriveJob,
+	/// The bytes of one `core_objects` row, which take over from the reservation.
+	Object,
 	/// The compressed events of a closed Context Journal (ADR 0243).
 	JournalArchive,
 }
@@ -83,6 +85,7 @@ impl Purpose {
 			Self::StintRebase => "stint_rebase",
 			Self::SpaceBase => "space_base",
 			Self::DriveJob => "drive_job",
+			Self::Object => "object",
 			Self::JournalArchive => "journal_archive",
 		}
 	}
@@ -325,7 +328,7 @@ impl Reservations {
 	}
 }
 
-fn lease_until(lease: Duration) -> SimpleExpr {
+pub(crate) fn lease_until(lease: Duration) -> SimpleExpr {
 	SimpleExpr::CustomWithExpr(
 		"(clock_timestamp() + make_interval(secs => ?))".into(),
 		vec![Expr::value(lease.as_secs_f64()).into()],
@@ -612,26 +615,53 @@ pub(crate) async fn repair(
 	Ok(repair)
 }
 
+/// The reservations one [`Renewal`] extends together.
+#[derive(Clone, Debug)]
+pub(crate) struct Leases {
+	pub(crate) tenant: String,
+	pub(crate) purpose: Purpose,
+	pub(crate) ids: Vec<Uuid>,
+}
+
+impl From<&Reservations> for Leases {
+	fn from(reservations: &Reservations) -> Self {
+		Self {
+			tenant: reservations.tenant.clone(),
+			purpose: reservations.purpose,
+			ids: reservations.ids(),
+		}
+	}
+}
+
 /// Extend every reservation's lease. Refuses when any already lapsed.
+#[cfg(test)]
 pub(crate) async fn renew(
 	pool: &Pool,
 	outside: &mut OutsideTx,
 	reservations: &Reservations,
 ) -> std::result::Result<(), StagingError> {
-	let ids = reservations.ids();
+	extend(pool, outside, &reservations.into()).await
+}
+
+async fn extend(
+	pool: &Pool,
+	outside: &mut OutsideTx,
+	leases: &Leases,
+) -> std::result::Result<(), StagingError> {
+	let ids = &leases.ids;
 	if ids.is_empty() {
 		return Ok(());
 	}
-	let scope = TenancyScope::tenant(&reservations.tenant)?;
+	let scope = TenancyScope::tenant(&leases.tenant)?;
 	pool.scoped_with(outside, &scope, async |tx| {
 		let renewed = native::query(
 			&Query::update()
 				.table(Alias::new("core_blob_uploads"))
 				.value_expr(
 					Alias::new("lease_until"),
-					lease_until(reservations.purpose.lease()),
+					lease_until(leases.purpose.lease()),
 				)
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&reservations.tenant)))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&leases.tenant)))
 				.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().map(|id| Expr::value(*id))))
 				.and_where(Expr::col(Alias::new("lease_until")).gt(now()))
 				.to_string(PostgresQueryBuilder),
@@ -674,9 +704,18 @@ impl Renewal {
 		reservations: &Reservations,
 		every: Duration,
 	) -> Self {
+		Self::keep(pool, outside, reservations.into(), every)
+	}
+
+	/// Renew `leases` until this drops, however long their writer takes.
+	pub(crate) fn hold(pool: &Pool, outside: &mut OutsideTx, leases: Leases) -> Self {
+		let every = leases.purpose.lease() / 3;
+		Self::keep(pool, outside, leases, every)
+	}
+
+	fn keep(pool: &Pool, outside: &mut OutsideTx, leases: Leases, every: Duration) -> Self {
 		let (stop, mut stopped) = watch::channel(());
 		let pool = pool.clone();
-		let reservations = reservations.clone();
 		let task = provider_io::beside_blob_io(outside, move |outside| {
 			Box::pin(async move {
 				// `changed` ends with an error once the writer drops `stop`.
@@ -684,7 +723,7 @@ impl Renewal {
 					.await
 					.is_err()
 				{
-					match renew(&pool, outside, &reservations).await {
+					match extend(&pool, outside, &leases).await {
 						Ok(()) => {}
 						// Promote refuses the batch; nothing is left to extend.
 						Err(StagingError::ReservationChanged) => return,
