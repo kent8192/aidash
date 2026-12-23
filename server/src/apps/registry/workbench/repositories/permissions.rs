@@ -5,7 +5,8 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::{
-	Result,
+	OutsideTx, Result,
+	outside_tx::Within,
 	ports::registry::workbench::permissions::{PermissionRepository, PermissionScope},
 };
 use aidash_domain::{
@@ -14,19 +15,19 @@ use aidash_domain::{
 	registry::{EntityRef, Entry},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
+use futures_util::future::BoxFuture;
+use std::marker::PhantomData;
 use uuid::Uuid;
 pub(crate) struct Repository<'a> {
 	pub(crate) runtime: &'a Federation,
 	pub(crate) actor: Actor,
 }
-struct Scope {
+struct Scope<'t> {
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	node: String,
-	tx: Box<dyn TransactionExecutor>,
+	tx: &'t mut crate::database::native::Transaction,
 	actor: Actor,
 }
-#[async_trait]
 impl PermissionRepository for Repository<'_> {
 	fn principal(&self) -> Principal {
 		super::authority::principal(&self.actor)
@@ -34,23 +35,44 @@ impl PermissionRepository for Repository<'_> {
 	fn node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
-	async fn begin(&self) -> Result<Box<dyn PermissionScope + '_>> {
-		Ok(Box::new(Scope {
-			policy: self.runtime.config.dashboard_policy(),
-			node: self.runtime.config.deployment.to_string(),
-			tx: Box::new(
-				self.runtime
-					.store
-					.pool
-					.begin(&self.actor.tenancy()?)
-					.await?,
-			),
-			actor: self.actor.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PermissionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let pool = &self.runtime.store.pool;
+		let policy = self.runtime.config.dashboard_policy();
+		let node = self.runtime.config.deployment.to_string();
+		let actor = self.actor.clone();
+		Box::pin(async move {
+			let tenancy = actor.tenancy()?;
+			pool.scoped_boxed(outside, &tenancy, move |tx, _within| {
+				Box::pin(async move {
+					let mut scope = Scope {
+						policy,
+						node,
+						tx,
+						actor,
+					};
+					work(&mut scope, PhantomData)
+						.await
+						.map_err(crate::Error::from)
+				})
+			})
+			.await
+			.map_err(Into::into)
+		})
 	}
 }
 #[async_trait]
-impl PermissionScope for Scope {
+impl PermissionScope for Scope<'_> {
 	async fn bindings(
 		&mut self,
 		entry: &aidash_domain::registry::Entry,
@@ -59,7 +81,7 @@ impl PermissionScope for Scope {
 		aidash_application::registry::bindings::resolve(
 			&mut aidash_application::registry::bindings::catalog::LookupCatalog {
 				definitions: &mut super::authority::Scope {
-					tx: &mut *self.tx,
+					tx: self.tx,
 					actor: &self.actor,
 					policy: self.policy.clone(),
 				},
@@ -78,23 +100,15 @@ impl PermissionScope for Scope {
 	}
 	async fn require_inspection(&mut self, entry: &EntityRef) -> Result<()> {
 		aidash_application::registry::workbench::inspection::require(
-			&mut crate::bootstrap::draft_authority_scope(
-				self.tx.as_mut(),
-				&self.actor,
-				self.policy.clone(),
-			),
+			&mut crate::bootstrap::draft_authority_scope(self.tx, &self.actor, self.policy.clone()),
 			entry,
 		)
 		.await
 	}
 	async fn effective(&mut self, entry: &EntityRef) -> Result<Entry> {
-		crate::apps::registry::services::admission::definition(
-			self.tx.as_mut(),
-			&entry.id,
-			&entry.version,
-		)
-		.await
-		.map_err(Into::into)
+		crate::apps::registry::services::admission::definition(self.tx, &entry.id, &entry.version)
+			.await
+			.map_err(Into::into)
 	}
 	async fn catalog_enabled(&mut self, tenant: &str, entry: &EntityRef) -> Result<Option<bool>> {
 		if let Some(expected) =
@@ -110,23 +124,21 @@ impl PermissionScope for Scope {
 		}
 		if aidash_application::registry::system::builtin_reference(entry) {
 			crate::apps::registry::repositories::bindings::system_definition(
-				&mut *self.tx,
-				&self.node,
-				entry,
+				self.tx, &self.node, entry,
 			)
 			.await?;
 			return Ok(Some(true));
 		}
 		// Workbench permissions are the Tenant's; they read the default Node's approvals.
-		let node = crate::apps::identity::repositories::nodes::default_of(self.tx.as_mut(), tenant)
+		let node = crate::apps::identity::repositories::nodes::default_of(self.tx, tenant)
 			.await?
 			.name;
-		AuthorizationCatalog::enabled_in(self.tx.as_mut(), tenant, node.as_str(), entry, true)
+		AuthorizationCatalog::enabled_in(self.tx, tenant, node.as_str(), entry, true)
 			.await
 			.map_err(Into::into)
 	}
 	async fn evaluate(&mut self, tenant: &str, input: &Evaluation) -> Result<Decision> {
-		Authorization::evaluate_native(self.tx.as_mut(), tenant, input)
+		Authorization::evaluate_native(self.tx, tenant, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -143,7 +155,7 @@ impl PermissionScope for Scope {
 			Actor::DeploymentAdministrator => None,
 		};
 		let Some(owner) =
-			AuthorizationThread::owner_in(self.tx.as_mut(), thread, tenant, true, subject).await?
+			AuthorizationThread::owner_in(self.tx, thread, tenant, true, subject).await?
 		else {
 			return Ok(None);
 		};
@@ -158,14 +170,11 @@ impl PermissionScope for Scope {
 					.and_where(Expr::col("id").eq(Expr::value(thread)))
 					.to_string(PostgresQueryBuilder);
 				let name: String = crate::database::native::query_scalar(&sql)
-					.scalar_one(self.tx.as_mut())
+					.scalar_one(&mut **self.tx)
 					.await?;
-				let node = crate::apps::identity::repositories::nodes::get_live(
-					self.tx.as_mut(),
-					tenant,
-					&name,
-				)
-				.await?;
+				let node =
+					crate::apps::identity::repositories::nodes::get_live(self.tx, tenant, &name)
+						.await?;
 				let check = Evaluation {
 					subject: subject.into(),
 					action: "node.use".into(),
@@ -180,7 +189,7 @@ impl PermissionScope for Scope {
 					},
 					environment: serde_json::json!({"node_id":self.node,"transport":"api"}),
 				};
-				if !Authorization::evaluate_native(self.tx.as_mut(), tenant, &check)
+				if !Authorization::evaluate_native(self.tx, tenant, &check)
 					.await?
 					.allowed
 				{
@@ -189,12 +198,5 @@ impl PermissionScope for Scope {
 			}
 		}
 		Ok(Some(owner))
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.tx
-			.commit()
-			.await
-			.map_err(crate::Error::from)
-			.map_err(Into::into)
 	}
 }

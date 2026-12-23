@@ -1,6 +1,7 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
+use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +36,7 @@ pub struct AppliedTopology {
 	pub bindings: BTreeMap<String, ParticipantBinding>,
 	/// Task Plan dependencies every Entry Point receives, in declared order
 	/// with one entry per Message. They never change once the Subnode started
-	/// (ADR 0249).
+	/// (ADR 0260).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub confirmed_inputs: Vec<ConfirmedPlanInput>,
 }
@@ -67,6 +68,8 @@ pub struct ParticipantBinding {
 	pub model: Option<crate::TaskModel>,
 	pub allowance: crate::subnodes::Allowance,
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,20 +100,42 @@ pub enum Route {
 		named: Vec<String>,
 		text: String,
 	},
+	/// A Task Plan proposal under review. `request_id` links the Conductor
+	/// Request that only the Proposal's own transitions close (ADR 0240 §3).
+	/// Events written before the Conductor Request contract have none.
 	PlanProposed {
 		from: String,
 		proposal: Uuid,
 		reason: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<ConductorRequestId>,
 	},
 	Progress {
 		from: String,
 		result: String,
 		text: String,
 	},
+	/// A Topology Request (ADR 0240 §1). `request_id` names the blocking
+	/// Conductor Request the host admitted; events written before that
+	/// contract have none and never open one on replay. `item` scopes a
+	/// sender inside a Work Queue item attempt.
 	TopologyRequested {
 		from: String,
 		message: Uuid,
 		reason: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<ConductorRequestId>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<ItemScope>,
+	},
+	/// A Conductor Question (`conductor_ask`, ADR 0240 §1). It exists only
+	/// under the Conductor Request contract, so it always names its request.
+	ConductorAsked {
+		from: String,
+		request_id: ConductorRequestId,
+		text: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<ItemScope>,
 	},
 	NoteRead {
 		participant: String,
@@ -197,6 +222,9 @@ pub enum Outcome {
 	},
 	Conflict(String),
 	Failed(String),
+	/// A person refused what the item needs, for example a sign-in. The item fails
+	/// like [`Self::Failed`], and the Circuit Breaker does not count it.
+	Refused(String),
 	Retry(String),
 	SignIn {
 		profile: AcpProfileKey,
@@ -365,6 +393,61 @@ pub enum Change {
 		queue: String,
 		sign_in: bool,
 	},
+	ProfileHoldOpened {
+		queue: String,
+		hold: ProfileHoldRecord,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
+	ProfileHoldResolved {
+		queue: String,
+		hold_id: Uuid,
+		hold_generation: u64,
+		profile: crate::external_agent::AcpProfileKey,
+		kind: ProfileHoldKind,
+		resolution: ProfileHoldResolution,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
+	/// A Participant's external Operation has an unknown outcome and `request`
+	/// asks a person about it. The Run stays alive, the item returns its slot, and
+	/// healthy siblings continue (ADR 0252).
+	ItemReconciliationOpened {
+		queue: String,
+		item: String,
+		attempt: u32,
+		participant: String,
+		request: Uuid,
+		reason: String,
+	},
+	/// The request was answered. The Run continues once the item has a slot.
+	ItemReconciliationClosed {
+		queue: String,
+		item: String,
+		attempt: u32,
+		request: Uuid,
+	},
+	/// What the Pilot Gate of a queue decided (ADR 0253 Section 4). The host
+	/// decides before it journals; replay only applies the events.
+	PilotGateRecorded {
+		queue: String,
+		gate: crate::settlement::QueueId,
+		events: Vec<crate::settlement::PilotGateEvent>,
+	},
+	/// The unstarted items an unresolved Deliverable Taint on an input holds from
+	/// here on, replacing the earlier set (ADR 0253 Section 3).
+	TaintHoldsRecorded {
+		queue: String,
+		items: BTreeSet<String>,
+	},
 	/// The Conductor or a person resumed a Breaker Hold (#1849).
 	BreakerResumed {
 		queue: String,
@@ -406,6 +489,19 @@ pub enum Change {
 		attempt: u32,
 		task: Uuid,
 	},
+	/// ADR 0213 `migrate_item` under the Conductor Request contract (ADR 0240
+	/// §3): the running `attempt` hands the item to a successor attempt whose
+	/// Item Task is `task`, on the revision the host pinned for it. The old
+	/// attempt's Tasks and Runs end through Journal effects and never receive
+	/// the reply. Artifacts, open Asks, outputs and the work stay with the
+	/// item; pending stop confirmations stay recorded. Host-only.
+	ItemMigrated {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		migration: String,
+	},
 	/// Fence a Goal Judge callback across the commit before provider I/O.
 	/// Only the current holder can consume a result or spend a correction.
 	JudgeLease {
@@ -432,6 +528,8 @@ pub enum Change {
 		task: Uuid,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		run: Option<Uuid>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 	},
 	/// Bind a new Run to an already-bound Item or Participant Task inside an attempt.
 	ItemRunBound {
@@ -470,6 +568,12 @@ pub enum Change {
 		kind: EndKind,
 		id: Uuid,
 	},
+	/// The Card Writer mirrors a Conductor Request's lifecycle stage into the
+	/// Subnode that routed it (ADR 0240 §1). Host-only.
+	ConductorRequestStaged {
+		request_id: ConductorRequestId,
+		stage: RequestStage,
+	},
 	Refused(Refusal),
 }
 
@@ -477,8 +581,23 @@ pub enum Change {
 #[serde(rename_all = "snake_case")]
 pub enum JudgeAction {
 	Reserve,
+	AuthorizeDispatch,
+	OutcomeUnknown,
+	HandoffCommitted,
 	Release,
 	NotYet,
+	LocalNotYet,
+}
+
+/// Durable judge dispatch state mirrored into the Journal so natural
+/// `judge_until` expiry cannot reopen or increment `judge_generation` for an
+/// authorized, dispatched, outcome-unknown, or handed-off attempt (ADR 0233 §1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeDispatchState {
+	DispatchAuthorized,
+	DispatchedOutcomeUnknown,
+	HandoffCommitted,
 }
 
 /// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).
@@ -538,6 +657,15 @@ pub struct AttemptParticipant {
 	pub status: execution::ItemParticipantStatus,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_reason: Option<String>,
+	/// The profile holds this participant waits for. It continues once the last
+	/// one is resolved. Resolving a hold reaches every participant that names it,
+	/// in every item.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub held_by_hold_ids: BTreeSet<Uuid>,
+	/// The request about an external Operation with an unknown outcome. The Run
+	/// stays alive and waits for the answer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reconciling: Option<Uuid>,
 	#[serde(default)]
 	pub ended: bool,
 	/// True when this participant's Run completed with an open Ask (#1557).
@@ -563,6 +691,8 @@ pub struct AttemptRecord {
 	pub judge_retry_at: Option<DateTime<Utc>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub last_judge_error: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_dispatch_state: Option<JudgeDispatchState>,
 }
 
 impl AttemptRecord {
@@ -576,6 +706,7 @@ impl AttemptRecord {
 			judge_failures: 0,
 			judge_retry_at: None,
 			last_judge_error: None,
+			judge_dispatch_state: None,
 		}
 	}
 
@@ -583,8 +714,30 @@ impl AttemptRecord {
 		self.runs.values().any(RunRecord::is_live)
 	}
 
+	/// The host spent every judge retry of this attempt and never judges it
+	/// again by itself (#1715).
+	pub fn judge_exhausted(&self) -> bool {
+		self.judge_failures > 0 && judge_retry_delay(self.judge_failures).is_none()
+	}
+
 	pub fn has_waiting_for_reply(&self) -> bool {
 		self.participants.values().any(|p| p.waiting_for_reply)
+	}
+
+	/// Whether a Participant that waits for neither a hold nor a reconciliation
+	/// may still work. A live Run counts even while it waits for something else,
+	/// because it continues without asking the queue again.
+	fn has_working_participant(&self) -> bool {
+		self.participants.values().any(|seat| {
+			!seat.ended
+				&& seat.held_by_hold_ids.is_empty()
+				&& seat.reconciling.is_none()
+				&& (seat.status == execution::ItemParticipantStatus::Working
+					|| seat
+						.run
+						.and_then(|run| self.runs.get(&run))
+						.is_some_and(RunRecord::is_live))
+		})
 	}
 }
 
@@ -603,6 +756,10 @@ pub enum Refusal {
 	DuplicateTask,
 	Ended,
 	UnresolvedVersion,
+	/// No Conductor Request with this ID was routed through this Subnode.
+	UnknownConductorRequest,
+	/// A blocking Conductor Request or its delivery is still owed (ADR 0240).
+	ConductorRequestsOpen,
 	Invalid(String),
 }
 
@@ -649,6 +806,10 @@ pub struct ItemExecutionProgress {
 	pub files: BTreeMap<String, Vec<execution::Exchange>>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<execution::Exchange>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_texts: BTreeMap<String, Vec<execution::CarriedText>>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub outcome_warnings: Vec<execution::CarriedText>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -685,6 +846,8 @@ pub struct ItemExecutionProgress {
 	pub next_seq: u64,
 	#[serde(default)]
 	pub pending_notices: Vec<execution::PendingItemNotice>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<execution::HeldPiece>,
 }
 
 impl ItemExecutionProgress {
@@ -697,6 +860,8 @@ impl ItemExecutionProgress {
 			links: exec.links.clone(),
 			files: exec.files.clone(),
 			delivered_files: exec.delivered_files.clone(),
+			carried_texts: exec.carried_texts.clone(),
+			outcome_warnings: exec.outcome_warnings.clone(),
 			work: exec.work.clone(),
 			held_outside: exec.held_outside.clone(),
 			initial_work: exec.initial_work.clone(),
@@ -715,6 +880,7 @@ impl ItemExecutionProgress {
 			history: exec.history.clone(),
 			next_seq: exec.next_seq,
 			pending_notices: exec.pending_notices.clone(),
+			held_pieces: exec.held_pieces.clone(),
 		}
 	}
 
@@ -725,6 +891,8 @@ impl ItemExecutionProgress {
 		exec.links.clone_from(&self.links);
 		exec.files.clone_from(&self.files);
 		exec.delivered_files.clone_from(&self.delivered_files);
+		exec.carried_texts.clone_from(&self.carried_texts);
+		exec.outcome_warnings.clone_from(&self.outcome_warnings);
 		exec.work.clone_from(&self.work);
 		exec.held_outside.clone_from(&self.held_outside);
 		exec.initial_work.clone_from(&self.initial_work);
@@ -746,6 +914,7 @@ impl ItemExecutionProgress {
 		exec.history.clone_from(&self.history);
 		exec.next_seq = self.next_seq;
 		exec.pending_notices.clone_from(&self.pending_notices);
+		exec.held_pieces.clone_from(&self.held_pieces);
 	}
 }
 
@@ -847,6 +1016,10 @@ pub struct State {
 	lifted: BTreeSet<String>,
 	#[serde(default)]
 	last_hold: u64,
+	/// Conductor Requests this Subnode routed, mirroring the Card ledger's
+	/// stage (ADR 0240 §1). Rebuilt from the Journal on replay.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub conductor_requests: BTreeMap<ConductorRequestId, ConductorRequestRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -857,11 +1030,13 @@ pub struct CostAttribution {
 	pub model: crate::registry::EntityRef,
 }
 
+mod conductor_requests;
 mod effects;
 mod lifecycle;
 mod queues;
 mod routing;
 mod send_hold;
+pub use conductor_requests::ConductorRequestRef;
 pub use effects::Effect;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
@@ -894,9 +1069,31 @@ pub enum Decision {
 	Duplicate,
 }
 
+/// Compatibility switch of a two-phase rollout. It defaults to phase 1: readers
+/// accept the new shapes while new admissions keep writing the old ones until
+/// the writer is activated.
+///
+/// `conductor_requests` (ADR 0240 §8) admits routes that carry a Conductor
+/// Request ID, Conductor Questions, Work Queue item senders and stage records.
+/// Until then a Topology Request or Proposal is admitted without an ID, exactly
+/// as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionPolicy {
+	pub conductor_requests: bool,
+}
+
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
+	decide_with(state, command, AdmissionPolicy::default())
+}
+
+/// [`decide`] under an explicit admission policy (ADR 0240 §8).
+pub fn decide_with(
+	state: &State,
+	command: Command,
+	policy: AdmissionPolicy,
+) -> Result<Decision, Refusal> {
 	state.check_identity(command.trace_id, &command.dedup_key)?;
 	if state.seen.contains_key(&command.dedup_key) {
 		return Ok(Decision::Duplicate);
@@ -920,8 +1117,15 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		request_id
 			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
+	let admitted = conductor_requests::admit(&mut event.change, policy);
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
+	} else if let Err(reason) = admitted {
+		Err(reason)
+	} else if let Change::TopologyApplied(applied) = &event.change
+		&& let Err(refusal) = routing::admit(&applied.document)
+	{
+		Err(refusal)
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
@@ -970,8 +1174,7 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		Ok((mut next, notices, effects)) => {
 			for hold in event.send_hold.iter().chain(&event.additional_send_holds) {
 				next.last_hold = hold.id;
-				next.send_holds
-					.insert(hold.participant.clone(), hold.clone());
+				next.send_holds.insert(hold.key(), hold.clone());
 			}
 			next.work.identify(event.sequence);
 			next.trace_id = Some(event.trace_id);
@@ -1014,7 +1217,49 @@ fn check_pinned_binding(
 	Ok(())
 }
 
+/// A Queue Item that ended while it waited, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnstartedEnd {
+	pub queue: String,
+	pub item: String,
+	pub reason: Option<String>,
+}
+
 impl State {
+	/// The Queue Items that wait here and have ended in `next` although no
+	/// attempt was under way. An open attempt answers for such an end through its
+	/// Item Task; nothing else answers for these. A waiting item can only be
+	/// cancelled: [`Change::Settled`] refuses one that does not run.
+	pub fn ended_unstarted(&self, next: &State) -> Vec<UnstartedEnd> {
+		let mut ended = Vec::new();
+		for (name, queue) in &self.queues {
+			let Some(after) = next.queues.get(name) else {
+				continue;
+			};
+			for (id, item) in &queue.state.items {
+				if item.status != QueueItemStatus::Pending {
+					continue;
+				}
+				let Some(now) = after.state.items.get(id) else {
+					continue;
+				};
+				let attempts = queue.attempts.get(id).filter(|all| !all.is_empty());
+				let under_way = match attempts {
+					Some(all) => all.values().any(|attempt| !attempt.item_task_ended),
+					None => item.child_task_id.is_some(),
+				};
+				if now.status == QueueItemStatus::Cancelled && !under_way {
+					ended.push(UnstartedEnd {
+						queue: name.clone(),
+						item: id.clone(),
+						reason: now.error.clone(),
+					});
+				}
+			}
+		}
+		ended
+	}
+
 	pub fn apply(&mut self, event: &Event) -> Result<(), Refusal> {
 		*self = self.clone().appended(event)?;
 		Ok(())
@@ -1054,14 +1299,14 @@ impl State {
 			if hold.id <= self.last_hold
 				|| !calculated.iter().any(|candidate| {
 					candidate.participant == hold.participant
+						&& candidate.item == hold.item
 						&& candidate.reason == hold.reason
 						&& (candidate.id == hold.id || hold.id == event.sequence)
 				}) {
 				return Err(Refusal::Invalid("Inconsistent Send Hold".into()));
 			}
 			self.last_hold = hold.id;
-			self.send_holds
-				.insert(hold.participant.clone(), hold.clone());
+			self.send_holds.insert(hold.key(), hold.clone());
 		}
 		// Replay assigns the same identities to work created before ADR 0213.
 		self.work.identify(event.sequence);
@@ -1079,6 +1324,7 @@ impl State {
 			&& self.ends_unconfirmed.is_empty()
 			&& self.deferred_stops.is_empty()
 			&& !self.has_waiting_for_reply()
+			&& !self.has_outstanding_conductor_requests()
 	}
 
 	pub fn unconfirmed_ends(&self) -> &[UnconfirmedEnd] {
@@ -1105,6 +1351,46 @@ impl State {
 		self.ends_unconfirmed
 			.iter()
 			.any(|e| e.kind == EndKind::Run && e.id == run)
+	}
+
+	/// Whether `run` still works for the External Agent seat it was admitted to.
+	///
+	/// A Run that started before a Topology change keeps its seat while the seat
+	/// drains, and an item's Run keeps the seat its attempt pinned. A stopped team,
+	/// a replaced Run and a seat that now names another entry do not.
+	pub fn seats_external_agent(
+		&self,
+		run: Uuid,
+		seat: &str,
+		entry: &crate::registry::EntityRef,
+	) -> bool {
+		if self.stopped.is_some() {
+			return false;
+		}
+		let pinned = |snapshot: Option<&crate::external_agent::ExternalAgentSnapshot>| {
+			snapshot.is_some_and(|snapshot| snapshot.entry == *entry)
+		};
+		let member = self.members.get(seat).is_some_and(|member| {
+			member.run == Some(run)
+				&& !member.stopped
+				&& self
+					.topology
+					.as_ref()
+					.and_then(|applied| applied.bindings.get(seat))
+					.is_some_and(|binding| pinned(binding.external_agent.as_ref()))
+		});
+		member
+			|| self.draining.get(seat).is_some_and(|(member, binding)| {
+				member.run == Some(run)
+					&& !member.stopped
+					&& pinned(binding.external_agent.as_ref())
+			}) || self.queues.values().any(|queue| {
+			queue.executions.values().any(|item| {
+				item.participants.get(seat).is_some_and(|participant| {
+					participant.run == Some(run) && pinned(participant.external_agent.as_ref())
+				})
+			})
+		})
 	}
 
 	pub fn has_live_item_runs(&self) -> bool {
@@ -1145,6 +1431,47 @@ impl State {
 		let q = self.queues.get(queue)?;
 		let rec = q.state.items.get(item)?;
 		q.attempts.get(item)?.get(&rec.attempts)
+	}
+
+	/// The queue and item an Item Task was dispatched for, whether or not the
+	/// item has moved on to another Task since.
+	pub fn item_of_task(&self, task: Uuid) -> Option<(&str, &str)> {
+		self.queues.iter().find_map(|(name, queue)| {
+			let attempted = queue
+				.attempts
+				.iter()
+				.find(|(_, attempts)| attempts.values().any(|a| a.item_task == task))
+				.map(|(item, _)| item);
+			let current = || {
+				queue
+					.state
+					.items
+					.iter()
+					.find(|(_, row)| row.child_task_id == Some(task) || row.retry_of == Some(task))
+					.map(|(item, _)| item)
+			};
+			attempted
+				.or_else(current)
+				.map(|item| (name.as_str(), item.as_str()))
+		})
+	}
+
+	/// Every Item Task dispatched so far, with the queue and item it works for.
+	pub fn item_tasks(&self) -> BTreeMap<Uuid, (&str, &str)> {
+		let mut tasks = BTreeMap::new();
+		for (name, queue) in &self.queues {
+			for (item, row) in &queue.state.items {
+				for task in row.child_task_id.into_iter().chain(row.retry_of) {
+					tasks.insert(task, (name.as_str(), item.as_str()));
+				}
+			}
+			for (item, attempts) in &queue.attempts {
+				for attempt in attempts.values() {
+					tasks.insert(attempt.item_task, (name.as_str(), item.as_str()));
+				}
+			}
+		}
+		tasks
 	}
 
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
@@ -1231,16 +1558,18 @@ impl State {
 				if subject.is_empty() {
 					return Err(Refusal::PersonRequired);
 				}
-				let participant = self
+				let hold = self
 					.send_holds
 					.values()
 					.find(|opened| opened.id == *hold)
 					.ok_or(Refusal::UnknownSendHold)?
-					.participant
 					.clone();
-				self.send_holds.remove(&participant);
-				self.send_counts.remove(&participant);
-				self.lifted.insert(participant);
+				self.send_holds.remove(&hold.key());
+				self.send_counts.remove(&hold.key());
+				// Only the spending rule reads this, and it knows no item seat.
+				if hold.item.is_none() {
+					self.lifted.insert(hold.participant);
+				}
 			}
 			MemberRestarted {
 				participant,
@@ -1264,6 +1593,8 @@ impl State {
 				m.receives_node_inputs = false;
 				m.waiting_for_reply = false;
 				m.pending.clear();
+				// The same seat continues the same work, so its requests follow it.
+				self.reassign_conductor_requests(participant, *previous, *task);
 				self.member_runs.insert(
 					*run,
 					RunRecord {
@@ -1344,6 +1675,7 @@ impl State {
 			}
 			RunEnded { run, task, phase } => {
 				self.apply_run_ended(*run, *task, *phase)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
 			}
 			ItemTaskEnded {
 				queue,
@@ -1396,6 +1728,10 @@ impl State {
 			}
 			// Only progress can carry metadata past a stop (ADR 0218).
 			ItemsAdvanced(progress) => self.advance_items(progress)?,
+			// A stopped Subnode still records how its requests closed.
+			ConductorRequestStaged { request_id, stage } => {
+				self.stage_conductor_request(*request_id, stage)?;
+			}
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
 				if self.topology.is_none()
@@ -1469,6 +1805,10 @@ impl State {
 			ParticipantLeft { participant } => {
 				if self.work.unfinished(participant) {
 					return Err(Refusal::Invalid("Participant has unfinished work".into()));
+				}
+				// Leaving would close a request implicitly; resolve or stop it first.
+				if self.member_awaits_conductor(participant) {
+					return Err(Refusal::ConductorRequestsOpen);
 				}
 				self.inactive_participants.insert(participant.clone());
 				self.clear_send_history(participant);
@@ -1557,7 +1897,11 @@ impl State {
 			}
 			Routed(route) => return self.route(route, now).map(|notices| (notices, vec![])),
 			Stopped { scope, reason } => return self.stop(scope, reason, now),
-			_ => return self.queue_change(change, now),
+			_ => {
+				let outcome = self.queue_change(change, now)?;
+				self.queues.values_mut().for_each(Queue::sync_slots);
+				return Ok(outcome);
+			}
 		}
 		Ok((vec![], vec![]))
 	}
@@ -1796,6 +2140,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.clear_waits();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
 				for attempt_rec in attempts.values_mut() {
@@ -1814,6 +2159,8 @@ impl State {
 							part.status = execution::ItemParticipantStatus::Cancelled;
 							part.wait_reason = None;
 						}
+						part.held_by_hold_ids.clear();
+						part.reconciling = None;
 						part.ended = true;
 						part.waiting_for_reply = false;
 					}
@@ -1830,6 +2177,7 @@ impl State {
 					exec.last_error = Some(reason.to_owned());
 					exec.open_requests.clear();
 					exec.pending_notices.clear();
+					exec.carried_texts.clear();
 				}
 				for part in exec.participants.values_mut() {
 					if !part.status.is_terminal() {
@@ -1838,6 +2186,7 @@ impl State {
 					}
 				}
 			}
+			q.state.drop_idle_holds();
 		}
 		for (run, task) in live_runs {
 			self.record_unconfirmed_end(UnconfirmedEnd {
@@ -1875,12 +2224,16 @@ impl State {
 			}
 			record.ended_phase = Some(phase);
 			self.confirm_end(EndKind::Run, run);
+			let awaiting = self.members_awaiting_conductor();
 			for (id, member) in &mut self.members {
 				if member.task == task && member.run == Some(run) {
 					member.run_ended = true;
+					// A Run that ends while its Conductor Request is outstanding
+					// is waiting for a reply, like one with an open Ask.
 					if phase == crate::RunPhase::Completed
 						&& !member.stopped && self.stopped.is_none()
-						&& !self.work.waiting_for(id).is_empty()
+						&& (!self.work.waiting_for(id).is_empty()
+							|| awaiting.contains(&(id.clone(), task)))
 					{
 						member.waiting_for_reply = true;
 					}
@@ -1944,16 +2297,29 @@ impl State {
 			.get(&item_id)
 			.map(|exec| exec.open_requests.clone())
 			.unwrap_or_default();
+		let awaiting_conductor = conductor_requests::item_seats_awaiting(
+			&self.conductor_requests,
+			&q_name,
+			&item_id,
+			attempt_num,
+		);
+		let mut abandoned = None;
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
+				// Nobody else can answer for a Run that is gone.
+				abandoned = part.reconciling.take().or(abandoned);
 				// Failure delivery can classify the seat before acknowledging its Run.
-				// The Run has ended, but the replacement is still due.
-				if part.status == execution::ItemParticipantStatus::RetryPending {
+				// The Run has ended, but the replacement is still due. A seat that
+				// waits for a profile hold gets its replacement once released.
+				if part.status == execution::ItemParticipantStatus::RetryPending
+					|| !part.held_by_hold_ids.is_empty()
+				{
 					continue;
 				}
 				let has_open_ask = open_requests
 					.iter()
-					.any(|req| req.asker == *seat && req.asker_task == task);
+					.any(|req| req.asker == *seat && req.asker_task == task)
+					|| awaiting_conductor.contains(&(seat.clone(), task));
 				if phase == crate::RunPhase::Completed && !stopped && !item_terminal && has_open_ask
 				{
 					part.waiting_for_reply = true;
@@ -1985,6 +2351,9 @@ impl State {
 					exec_part.wait_reason.clone_from(&part.wait_reason);
 				}
 			}
+		}
+		if let Some(request) = abandoned {
+			q.end_reconciliation(&item_id, request);
 		}
 		self.confirm_end(EndKind::Run, run);
 		Ok(())
@@ -2133,5 +2502,94 @@ mod migration_tests {
 			submit(&after, migration, None),
 			Decision::Refused { .. }
 		));
+	}
+
+	/// A Run may act for an External Agent seat only while the seat is its own.
+	#[test]
+	fn an_external_agent_seat_belongs_to_its_current_run_and_entry() {
+		use crate::external_agent::{
+			ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, ExternalAgentSnapshot, Harness,
+		};
+		let entry = crate::registry::EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let other = crate::registry::EntityRef {
+			id: "codex-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","external_agent":"claude-ext@1.0.0","why":"Draft the report."}],
+			"entry_points":["writer"],"exit_points":["writer"],"threads":[],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		let binding = ParticipantBinding {
+			agent: entry.clone(),
+			model: None,
+			allowance: Default::default(),
+			role_prompt: None,
+			external_agent: Some(ExternalAgentSnapshot {
+				entry: entry.clone(),
+				harness: Harness::ClaudeCode,
+				model: None,
+				guidance: None,
+				auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+				authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+					seat_id: "writer".into(),
+					topology_revision: 1,
+				},
+			}),
+		};
+		let (task, run) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let (next_task, next_run) = (Uuid::from_u128(3), Uuid::from_u128(4));
+		let mut events = Vec::new();
+		for change in [
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: Uuid::from_u128(5),
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: BTreeMap::from([("writer".to_owned(), binding)]),
+				confirmed_inputs: vec![],
+			})),
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task,
+			},
+		] {
+			push(&mut events, change);
+		}
+		// The Run exists before the team is told of it, and gets nothing until then.
+		let joined = fold(&events).unwrap();
+		assert!(!joined.seats_external_agent(run, "writer", &entry));
+		push(
+			&mut events,
+			Change::RunBound {
+				participant: "writer".into(),
+				run,
+			},
+		);
+		let bound = fold(&events).unwrap();
+		assert!(bound.seats_external_agent(run, "writer", &entry));
+		assert!(!bound.seats_external_agent(run, "writer", &other));
+		assert!(!bound.seats_external_agent(run, "reviewer", &entry));
+		assert!(!bound.seats_external_agent(next_run, "writer", &entry));
+
+		push(
+			&mut events,
+			Change::MemberRestarted {
+				participant: "writer".into(),
+				previous: task,
+				task: next_task,
+				run: next_run,
+			},
+		);
+		let mut restarted = fold(&events).unwrap();
+		assert!(restarted.seats_external_agent(next_run, "writer", &entry));
+		assert!(!restarted.seats_external_agent(run, "writer", &entry));
+
+		restarted.stopped = Some("The requester stopped the team.".into());
+		assert!(!restarted.seats_external_agent(next_run, "writer", &entry));
 	}
 }

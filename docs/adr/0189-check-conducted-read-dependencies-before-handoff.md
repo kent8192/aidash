@@ -6,7 +6,7 @@ status: accepted
 
 Amended by ADR 0221 (2026-12-15, #1733): handoff dependencies are the Conductor Run's Run Inputs and reads, checked with the same walker under each recipient's authority.
 
-Amended by [ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) (2026-12-22, #2116): queued Entry Points pass the same pre-handoff and per-dispatch checks, and deferred revocations place the Work Queue in Authority Hold.
+Amended by [ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) (2026-12-22, #2116): queued Entry Points pass the same pre-handoff and per-dispatch checks, and deferred revocations place the Work Queue in Authority Hold.
 
 For [#1331](https://github.com/kent8192/aidash/issues/1331), the Conductor starts Agent discovery on its current Node and explicitly names another Node when it needs candidates there. This keeps ordinary local selection compatible with workers that cannot discover Agents on sibling Nodes.
 

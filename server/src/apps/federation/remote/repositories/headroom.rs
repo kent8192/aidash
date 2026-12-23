@@ -114,7 +114,7 @@ impl PromptSources for Context<'_> {
 }
 
 /// The same reads on a transaction the caller keeps open. The receiving Run
-/// may exist only there, and a nested transaction is refused (ADR 0249,
+/// may exist only there, and a nested transaction is refused (ADR 0260,
 /// #2015). None of them locks a row, so they fit before the inbox lock.
 pub(crate) struct Borrowed<'a> {
 	federation: &'a Federation,

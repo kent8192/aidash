@@ -1,4 +1,4 @@
-//! What a started Subnode and a started attempt keep (ADR 0249).
+//! What a started Subnode and a started attempt keep (ADR 0260).
 use super::*;
 use aidash_domain::registry::EntityRef;
 use stateright::{Checker, Model, Property};
@@ -18,6 +18,7 @@ fn worker(version: &str) -> ParticipantBinding {
 		model: None,
 		allowance: Default::default(),
 		role_prompt: None,
+		external_agent: None,
 	}
 }
 

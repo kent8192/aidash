@@ -18,6 +18,9 @@ pub struct Reference {
 	/// Why the extraction waits or failed, such as which Runner volume is full.
 	#[serde(default)]
 	pub extraction_reason: Option<String>,
+	/// Which of three attempts this is, once the Runner lost an earlier one.
+	#[serde(default)]
+	pub extraction_attempt: Option<u32>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
 	/// Pages, counted from 1, that took longer than 30 s to extract or that the

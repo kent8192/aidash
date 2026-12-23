@@ -27,6 +27,7 @@ pub fn blocked_publication(error: &Error) -> Option<Value> {
 	storage_blockage(message)
 }
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	runner: &dyn RunnerTransport,
 	cursor: &mut ReceiptCursor,
@@ -37,31 +38,40 @@ pub async fn sweep(
 			.is_none_or(|retry_at| Instant::now() >= retry_at)
 	{
 		cursor.allocation_retry_at = None;
-		if let Err(error) = super::pod_usage::sweep(usage, &mut cursor.allocation).await {
+		if let Err(error) = super::pod_usage::sweep(outside, usage, &mut cursor.allocation).await {
 			tracing::warn!(%error, "allocation usage delivery pending");
 			cursor.allocation_retry_at = Some(Instant::now() + ALLOCATION_RETRY_INTERVAL);
+			outside.continue_after(error)?;
 		}
 	}
 	if let Some(pods) = repository.pods()
-		&& let Err(error) = super::pod::sweep(pods).await
+		&& let Err(error) = super::pod::sweep(outside, pods).await
 	{
 		tracing::warn!(%error, "pod operation sweep pending");
+		outside.continue_after(error)?;
 	}
 	let ids = repository.active_operations().await?;
 	for id in ids {
-		if let Err(error) = Box::pin(super::reconciliation::drive(repository, runner, id)).await {
+		if let Err(error) = Box::pin(super::reconciliation::drive(
+			outside, repository, runner, id,
+		))
+		.await
+		{
 			if let Some(detail) = blocked_publication(&error) {
 				repository.storage_blocked(id, detail).await?;
 			}
 			tracing::warn!(%id,%error,"capability operation reconciliation pending");
+			outside.continue_after(error)?;
 		}
 	}
-	if let Err(error) = acknowledge(repository, cursor).await {
+	if let Err(error) = acknowledge(outside, repository, cursor).await {
 		tracing::warn!(%error,"runner receipt acknowledgement pending");
+		outside.continue_after(error)?;
 	}
 	Ok(())
 }
 pub async fn acknowledge(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	cursor: &mut ReceiptCursor,
 ) -> Result<()> {
@@ -74,10 +84,14 @@ pub async fn acknowledge(
 		if !receipt.external_agent {
 			continue;
 		}
-		let health = repository.runner_request("GET", "/v1/health", None).await?;
+		let health = repository
+			.runner_request(outside, "GET", "/v1/health", None)
+			.await?;
 		if !journal_lost(receipt.runner_instance.as_deref(), &health) {
 			let path = crate::external_agent::runner_acknowledgement(receipt.id);
-			let reply = repository.runner_request("POST", &path, None).await?;
+			let reply = repository
+				.runner_request(outside, "POST", &path, None)
+				.await?;
 			if reply["acknowledged"] == true {
 				repository.mark_acknowledged(receipt.id).await?;
 			}

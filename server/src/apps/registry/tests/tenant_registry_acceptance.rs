@@ -1970,10 +1970,16 @@ async fn import_file(owner: &APIClient, file: &Value, status: u16) -> Value {
 	)
 }
 
+/// An omitted version and `latest` mean the same (ADR 0199, #1471, #1498).
 #[rstest]
+#[case::omitted("helper")]
+#[case::latest("helper@latest")]
+#[case::exact("helper@1.1.0")]
+#[case::builtin_latest("aidash.writer-translator@latest")]
 #[tokio::test]
 async fn playbook_import_registers_a_draft_with_approved_recommendations(
 	#[future] endpoint: EndpointFixture,
+	#[case] recommended: &str,
 ) {
 	let fixture = endpoint.await;
 	tenant(&fixture, "acme").await;
@@ -1996,7 +2002,7 @@ async fn playbook_import_registers_a_draft_with_approved_recommendations(
 		200
 	);
 	let file = playbook_file(one_task_playbook(
-		json!({"id":"worker","kind":"agent","ref":"helper","why":"Writes the summary."}),
+		json!({"id":"worker","kind":"agent","ref":recommended,"why":"Writes the summary."}),
 	));
 	let saved = import_file(&owner, &file, 200).await;
 	assert_eq!(saved["id"], "imported-review");
@@ -2010,6 +2016,39 @@ async fn playbook_import_registers_a_draft_with_approved_recommendations(
 		.unwrap();
 	assert_eq!(draft["needs_approval"], true);
 	assert!(draft["approval"].is_null());
+}
+
+/// `latest` never selects a pre-release; only its exact version does (ADR 0199).
+#[rstest]
+#[case::omitted("helper", 400)]
+#[case::latest("helper@latest", 400)]
+#[case::exact("helper@1.1.0-rc.1", 200)]
+#[tokio::test]
+async fn playbook_import_takes_a_pre_release_only_by_its_exact_version(
+	#[future] endpoint: EndpointFixture,
+	#[case] recommended: &str,
+	#[case] status: u16,
+) {
+	let fixture = endpoint.await;
+	tenant(&fixture, "acme").await;
+	let owner = credential(&fixture, "acme", "owner").await;
+	for (entry, approved) in [
+		(model("model"), approval("model", "1.0.0", true)),
+		(
+			agent("helper", "1.1.0-rc.1", "model"),
+			approval("helper", "1.1.0-rc.1", true),
+		),
+	] {
+		assert_eq!(register(&owner, &entry).await.0, 200);
+		assert_eq!(approve(&owner, "acme", json!([approved])).await.0, 200);
+	}
+	let file = playbook_file(one_task_playbook(
+		json!({"id":"worker","kind":"agent","ref":recommended,"why":"Writes the summary."}),
+	));
+	let result = import_file(&owner, &file, status).await;
+	if status == 400 {
+		assert_eq!(result["violations"][0]["code"], "agent_missing", "{result}");
+	}
 }
 
 #[rstest]

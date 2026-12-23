@@ -14,6 +14,7 @@ impl Change {
 			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| ItemMigrated { .. }
 			| JudgeLease { .. }
 			| JudgeFailed { .. }
 			| ItemParticipantBound { .. }
@@ -21,6 +22,10 @@ impl Change {
 			| ItemTaskEnded { .. }
 			| ItemParticipantUpdated { .. }
 			| ItemPhaseChanged { .. }
+			| ProfileHoldOpened { .. }
+			| ProfileHoldResolved { .. }
+			| ItemReconciliationOpened { .. }
+			| ItemReconciliationClosed { .. }
 			| EndWarningRecorded { .. } => true,
 			_ => false,
 		}
@@ -50,6 +55,15 @@ impl State {
 }
 
 impl Queue {
+	/// Whether `task` is still the live Item Task of this attempt. An attempt
+	/// without a record knows no end.
+	pub(super) fn item_task_live(&self, item: &str, attempt: u32, task: Uuid) -> bool {
+		self.attempts
+			.get(item)
+			.and_then(|attempts| attempts.get(&attempt))
+			.is_none_or(|record| record.item_task == task && !record.item_task_ended)
+	}
+
 	/// Record the attempt a dispatch starts for `task`.
 	pub(super) fn bind_attempt(
 		attempts: &mut BTreeMap<u32, AttemptRecord>,

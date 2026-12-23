@@ -21,21 +21,33 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 		.unwrap()
 		.id;
 	let configured =
-		aidash_server::semantic::service::get_index(&store, &administrator(&store).await, indexed)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::get_index(
+				outside,
+				&store,
+				&administrator(&store).await,
+				indexed,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	let mut spec = configured.configuration().unwrap();
 	spec.max_sources = 1;
-	aidash_server::semantic::service::configure(
-		&store,
-		&administrator(&store).await,
-		thread,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			thread,
+			aidash_server::semantic::ConfigureIndex {
+				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
+				spec,
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = memory::create_participant(
@@ -114,9 +126,17 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.unwrap();
 	assert!(deleted[0].deleted);
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::entries(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	assert_eq!(entries.iter().filter(|entry| !entry.deleted).count(), 1);
 	let tombstone = aidash_server::apps::knowledge::models::SemanticEntry::objects()
 		.get(old)
@@ -159,9 +179,17 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.await
 	.unwrap();
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::entries(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	let visible: Vec<_> = entries
 		.iter()
 		.filter(|entry| !entry.deleted)
@@ -195,16 +223,15 @@ pub(super) async fn recorded_run(
 	);
 	authorization.replace("acme", 1, serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"read","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(), "deployment_administrator").await.unwrap();
 	for id in ["m", "e", "a"] {
-		authorization
-			.set_catalog(
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| { authorization
+			.set_catalog(outside,
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
 				0,
 				true,
 				"deployment_administrator",
-			)
-			.await
+			).await })).await
 			// The fixture Subject may have approved it already.
 			.ok();
 	}
@@ -386,19 +413,24 @@ pub(super) async fn run_visible(
 		client: reqwest::Client::new(),
 		notify: Arc::new(tokio::sync::Notify::new()),
 	};
-	let state = scope
-		.state(
-			aidash_server::config::DeploymentIdentity {
-				id: store.deployment.to_string(),
-				endpoint: "http://127.0.0.1:9".into(),
-				protocol_version: "0.1".into(),
-				key_rollover: None,
-				key: None,
-			},
-			&federation,
-			None,
-			None,
-		)
+	let state =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			scope
+				.state(
+					outside,
+					aidash_server::config::DeploymentIdentity {
+						id: store.deployment.to_string(),
+						endpoint: "http://127.0.0.1:9".into(),
+						protocol_version: "0.1".into(),
+						key_rollover: None,
+						key: None,
+					},
+					&federation,
+					None,
+					None,
+				)
+				.await
+		}))
 		.await
 		.unwrap();
 	state.runs.iter().any(|inspection| inspection.id == run)

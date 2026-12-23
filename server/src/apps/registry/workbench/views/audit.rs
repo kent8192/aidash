@@ -20,5 +20,10 @@ pub async fn audit(
 	Path((id, version)): Path<(String, String)>,
 	Query(query): Query<AuditQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.audit(actor, (id, version), query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.audit(outside, actor, (id, version), query).await,
+		))
+		.await,
+	)
 }

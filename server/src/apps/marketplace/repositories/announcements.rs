@@ -5,8 +5,7 @@ use crate::{Error, Result, database::native::Transaction};
 use aidash_domain::marketplace::{definitions::key, events};
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
-	Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -110,9 +109,7 @@ pub(crate) async fn take(
 		.and_where(Expr::exists(older).not())
 		.order_by("tenant", Order::Asc)
 		.order_by("key", Order::Asc)
-		.limit(1)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked);
+		.limit(1);
 	if let Some(ticket) = ticket {
 		query
 			.and_where(Expr::col("tenant").eq(ticket.tenant.as_str()))
@@ -132,12 +129,24 @@ pub(crate) async fn take(
 					.and(Expr::col("key").gt(end.as_deref().unwrap_or(&after.key)))),
 		);
 	}
-	let (sql, args) = query.build(PostgresQueryBuilder);
-	let Some(row) = tx.fetch_optional(&sql, convert_values(args)).await? else {
+	let key = ticket.map_or(crate::database::lock_order::LockKey::All, |ticket| {
+		crate::database::lock_order::LockKey::Text(format!("{}:{}", ticket.tenant, ticket.key))
+	});
+	let Some(row) = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::MarketplaceRequests,
+		vec![key],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		query,
+		None,
+	)
+	.await?
+	else {
 		*cursor = None;
 		return Ok(None);
 	};
-	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
+	let row = reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner());
 	let ticket = Ticket {
 		tenant: serde_json::from_value(row.data["tenant"].clone())?,
 		key: serde_json::from_value(row.data["key"].clone())?,

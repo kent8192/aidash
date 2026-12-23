@@ -78,6 +78,7 @@ pub(super) fn stage(prog: &mut ItemExecutionProgress, requirements: &[EvidenceRe
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
+				pieces: Vec::new(),
 			});
 		}
 	}
@@ -181,7 +182,9 @@ fn receipt(
 		return IndependentReadingReceipt::MorePages;
 	}
 	if still_waiting(exec, &prog.readings, who) {
-		return IndependentReadingReceipt::WaitingForPeers { wait_seconds: 3600 };
+		return IndependentReadingReceipt::WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		};
 	}
 	prog.pending_notices.append(&mut prog.deferred_notices);
 	IndependentReadingReceipt::AllReleased
@@ -194,14 +197,19 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	}
 	run.context.independent_pages.clear();
 	run.context.unresolved_independent_pages.clear();
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
-			.to_string(PostgresQueryBuilder),
+	let context = serde_json::to_value(&run.context)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("context"), context)
+				.and_where(Expr::col("id").eq(Expr::value(run_id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
 }
@@ -211,6 +219,12 @@ mod tests {
 	use super::{super::fixtures, *};
 	use IndependentReadingReceipt::*;
 	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+
+	fn result_waiting() -> IndependentReadingReceipt {
+		WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		}
+	}
 	#[test]
 	fn both_readers_must_commit_both_pages_before_release() {
 		let mut exec = ItemExecution::new("item", BTreeSet::new());
@@ -243,17 +257,25 @@ mod tests {
 					attempts: 1,
 					wait_reason: None,
 					role_prompt: None,
+					external_agent: None,
 				},
 			);
 		}
 		exec.deferred_notices.push(PendingItemNotice {
 			recipient: Some("a".into()),
 			messages: vec!["compare".into()],
+			pieces: Vec::new(),
 		});
 		for (who, page, expected) in [
 			("a", 2, MorePages),
 			("b", 1, MorePages),
-			("a", 1, WaitingForPeers { wait_seconds: 3600 }),
+			(
+				"a",
+				1,
+				WaitingForPeers {
+					wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+				},
+			),
 			("b", 2, AllReleased),
 		] {
 			let image = PageImageSelection {
@@ -280,6 +302,16 @@ mod tests {
 				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
 				expected
 			);
+			// An incomplete reading goes on at once: no wait length, no wait
+			// (ADR 0240 defect #8).
+			let outcome = aidash_domain::ToolOutcome::IndependentReading(result);
+			assert_eq!(
+				outcome.continuation() == aidash_domain::ToolContinuation::Continue,
+				expected != result_waiting()
+			);
+			if expected == MorePages {
+				assert!(outcome.receipt().get("wait_seconds").is_none());
+			}
 			assert_eq!(waiting(&exec, "a"), expected != AllReleased);
 			assert_eq!(
 				exec.pending_notices.len(),

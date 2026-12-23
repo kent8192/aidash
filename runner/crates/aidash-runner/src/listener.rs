@@ -1,4 +1,4 @@
-use crate::{ControlPlane, routes};
+use crate::{RunnerApi, routes};
 use anyhow::{Context, Result, ensure};
 use axum::{
 	Extension, Router,
@@ -131,7 +131,7 @@ async fn connection(
 }
 
 /// C3 supplies the admitted controllers. Each new connection pins one credential generation.
-pub async fn serve(listener: TcpListener, auth: Auth, plane: Arc<dyn ControlPlane>) -> Result<()> {
+pub async fn serve(listener: TcpListener, auth: Auth, plane: Arc<dyn RunnerApi>) -> Result<()> {
 	crate::telemetry::initialize()?;
 	let app = routes(plane);
 	let local = match &auth {

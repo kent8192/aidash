@@ -4,7 +4,9 @@ status: accepted
 
 # Each Work Queue Item runs its own internal Topology
 
-[ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
+[ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) pins each attempt's `PinnedRevision` at `ItemDispatched`, reads immutable confirmed plan inputs from `AppliedTopology`, defers their Run Input admission past Independent Reading isolation, and places queues in Authority Hold on deferred revocation.
+
+Amended by [ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md): a Work Queue Item Participant may submit a Conductor Request (`topology_request` or `conductor_ask`) linked through the Subnode Journal to the Card-scoped ledger; preserving the item's `pinned_document` (`continue_item`) is the default, while re-running an in-flight item under an updated Topology revision requires an explicit [ADR 0213](0213-the-conductor-plans-how-work-moves-between-topologies.md) Migration (`migrate_item`).
 
 In the [OCR pilot](https://github.com/kent8192/aidash/issues/1536), two Readers read their pages. Neither could ask its Reviewer. Validation accepted the link, but the team had no delivered work for either Reader. A single shared inbox would let the first Reader consume the second page's review.
 

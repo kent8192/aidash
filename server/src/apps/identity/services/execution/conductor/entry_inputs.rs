@@ -1,4 +1,4 @@
-//! Confirmed plan inputs at the Entry Points of a Subnode (ADR 0249). One
+//! Confirmed plan inputs at the Entry Points of a Subnode (ADR 0260). One
 //! check decides whether an Entry Point may read them, both when a Topology
 //! is applied and when a Work Queue delivers an item.
 use super::*;
@@ -150,7 +150,9 @@ async fn first_refused(
 	let mut reader = match access.publisher_view(identity, chain).await {
 		Ok(reader) => reader,
 		// A disabled or removed subject reads nothing.
-		Err(Error::Forbidden) => return Ok(inputs.0.first().map(|(input, _)| *input)),
+		Err(error) if error.is_forbidden() => {
+			return Ok(inputs.0.first().map(|(input, _)| *input));
+		}
 		Err(error) => return Err(error),
 	};
 	reader.context = context;
@@ -177,7 +179,7 @@ async fn readable(reader: &mut Access, message: &Message) -> Result<bool> {
 	.await;
 	match allowed {
 		Ok(true) => Ok(true),
-		Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+		Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 			match reader.named_since(mark, Error::Forbidden) {
 				unanswered @ Error::NodeUnreachable { .. } => Err(unanswered),
 				_ => Ok(false),
@@ -228,9 +230,13 @@ async fn check_queued(
 	entry: &str,
 	inputs: &PlanInputs,
 ) -> Result<EntryAuthOutcome> {
-	let stream = state.stream.as_ref().ok_or(Error::Forbidden)?;
+	let stream = state
+		.stream
+		.as_ref()
+		.ok_or_else(|| Error::Internal("An applied Topology has no Journal stream".into()))?;
 	let agent = work_queues::resolve_participant_ref(&state.document, entry)?;
-	let node = aidash_domain::nodes::NodeName::parse(&stream.node).map_err(|_| Error::Forbidden)?;
+	let node = aidash_domain::nodes::NodeName::parse(&stream.node)
+		.map_err(|_| Error::Internal("A Journal stream names no Node".into()))?;
 	let subject =
 		aidash_domain::qualified_agent(&f.config.deployment.node(node), &agent.id, &agent.version);
 	let mut chain = access.subjects.clone();
@@ -293,8 +299,10 @@ pub(super) async fn require_entry_inputs(
 				}
 			}
 			EntryPoint::Persistent { id } => {
-				let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
-				let run = member.run.ok_or(Error::Forbidden)?;
+				let unbound =
+					|| Error::Internal(format!("Entry Point {id} has no Run to read its inputs"));
+				let member = state.runtime.members.get(id).ok_or_else(unbound)?;
+				let run = member.run.ok_or_else(unbound)?;
 				admit_to_run(access, f, id, member.task, run, &inputs)
 					.await?
 					.require()?;

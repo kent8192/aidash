@@ -6,7 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 /// What sizing one Run's prompt reads. A caller that already holds a
-/// transaction answers these from it (ADR 0249).
+/// transaction answers these from it (ADR 0260).
 #[async_trait]
 pub trait PromptSources: Send + Sync {
 	async fn snapshot(

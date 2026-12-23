@@ -299,6 +299,26 @@ impl Stream {
 		management_subnode: Option<Uuid>,
 		policy: EffectPolicy,
 	) -> Result<Append> {
+		self.append_checked_with_policy(
+			tx,
+			command,
+			management_subnode,
+			policy,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append_checked`] under an explicit admission policy, for the
+	/// changes only the Conductor Request contract admits (ADR 0240 §8).
+	pub(crate) async fn append_checked_with_policy(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		command: Command,
+		management_subnode: Option<Uuid>,
+		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
+	) -> Result<Append> {
 		let events = self.decode(self.rows(tx).await?)?;
 		let before = journal::fold(&events)
 			.map_err(|reason| Error::Internal(format!("Invalid Subnode Journal: {reason:?}")))?;
@@ -309,30 +329,31 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
-		let (event, notices, effects, after) = match journal::decide(&before, command)
-			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
-		{
-			Decision::Accepted {
-				state,
-				event,
-				notices,
-				effects,
-			} => (event, notices, effects, *state),
-			Decision::Refused { event, .. } => {
-				let mut after = before.clone();
-				after.apply(&event).map_err(|reason| {
-					Error::Internal(format!("Invalid decided event: {reason:?}"))
-				})?;
-				(event, vec![], vec![], after)
-			}
-			Decision::Duplicate => {
-				return events
-					.into_iter()
-					.find(|e| Some(&e.sequence) == prior)
-					.map(Append::Replay)
-					.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
-			}
-		};
+		let (event, notices, effects, after) =
+			match journal::decide_with(&before, command, admission)
+				.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
+			{
+				Decision::Accepted {
+					state,
+					event,
+					notices,
+					effects,
+				} => (event, notices, effects, *state),
+				Decision::Refused { event, .. } => {
+					let mut after = before.clone();
+					after.apply(&event).map_err(|reason| {
+						Error::Internal(format!("Invalid decided event: {reason:?}"))
+					})?;
+					(event, vec![], vec![], after)
+				}
+				Decision::Duplicate => {
+					return events
+						.into_iter()
+						.find(|e| Some(&e.sequence) == prior)
+						.map(Append::Replay)
+						.ok_or_else(|| Error::Internal("Missing Journal receipt".into()));
+				}
+			};
 		// A caller may handle this error and commit other work. A staged or
 		// inserted receipt would suppress the effects on a same-key retry.
 		if matches!(policy, EffectPolicy::RequireNone) && !effects.is_empty() {

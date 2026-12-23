@@ -10,12 +10,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-proof.workspace = true
 aidash-runner-protocol.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"
-tar = "0.4"
 chrono = "0.4"
 anyhow = "1"
 async-trait = "0.1"
@@ -58,5 +58,7 @@ x509-parser = "0.18"
 
 [dev-dependencies]
 rcgen = "0.14"
+tar = "0.4"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

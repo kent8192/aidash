@@ -14,6 +14,8 @@ struct Runner {
 	status: &'static str,
 	/// Whether the staging of the original is refused.
 	refuse_inputs: bool,
+	/// Whether the Runner has no record of any operation.
+	absent: bool,
 	calls: Mutex<Vec<String>>,
 	staged: Mutex<Vec<u8>>,
 	commands: Mutex<BTreeMap<String, Value>>,
@@ -28,6 +30,7 @@ impl Runner {
 			part: 3,
 			status: "completed",
 			refuse_inputs: false,
+			absent: false,
 			calls: Mutex::default(),
 			staged: Mutex::default(),
 			commands: Mutex::default(),
@@ -43,7 +46,13 @@ impl Runner {
 
 #[async_trait]
 impl RunnerTransport for Runner {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		self.calls.lock().unwrap().push(format!("{method} {path}"));
 		assert!(path.starts_with("/v2/document-jobs"));
 		if path.ends_with("/limits") {
@@ -59,11 +68,14 @@ impl RunnerTransport for Runner {
 				.unwrap()
 				.insert(body["operation_id"].as_str().unwrap().into(), body.clone());
 			if self.refuse_inputs {
-				return Err(Error::upstream(
-					crate::upstream::Service::Runner,
-					"call Runner",
-					"staging refused",
-				));
+				return Err(Error::Runner(Box::new(
+					crate::ports::capabilities::execution_pod::RunnerRefusal {
+						code: aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull,
+						message: "the Runner state volume /state would be 91.00% used (limit 90%)"
+							.into(),
+						call: None,
+					},
+				)));
 			}
 			let data = STANDARD
 				.decode(body["chunk"]["data"].as_str().unwrap())
@@ -73,6 +85,13 @@ impl RunnerTransport for Runner {
 			return Ok(
 				json!({"profile":"document","operation_id":body["operation_id"],"status":if end==body["input"]["size"].as_u64().unwrap(){"running"}else{"awaiting_files"},"writer_frozen":false,"acknowledged":false,"termination_confirmed":false}),
 			);
+		}
+		if self.absent {
+			assert!(
+				method == "GET" || path.ends_with("/cancel"),
+				"{method} {path}"
+			);
+			return Ok(json!({"status":"absent"}));
 		}
 		if path.ends_with("/ack") {
 			assert_eq!(body.unwrap()["result_digest"], "proof");
@@ -111,6 +130,7 @@ impl RunnerTransport for Runner {
 			.collect::<Vec<_>>();
 		Ok(
 			json!({"profile":"document","operation_id":operation,"writer_frozen":false,"acknowledged":false,"result_digest":"proof","status":status,"termination_confirmed":true,
+			"error":summary["error"],
 			"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}),
 		)
 	}
@@ -153,12 +173,19 @@ async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_
 	let mut sink = Collected::default();
 
 	// Act
-	let extracted = extract_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&mut sink,
-	)
+	let extracted = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&mut sink,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 
@@ -205,14 +232,34 @@ async fn a_held_extraction_keeps_its_text_on_the_runner_until_it_is_streamed() {
 		transport: &runner,
 		tenant: "acme",
 	};
-	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap();
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(held.text_bytes(), Some(text.len() as u64));
 	assert!(!runner.calls().iter().any(|call| call.contains("/files/")));
 	let mut sink = Collected::default();
-	stream_text(&shot, &held, &mut sink).await.unwrap();
-	release(&shot, &held).await;
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stream_text(outside, &shot, &held, &mut sink).await,
+	))
+	.await
+	.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| release(outside, &shot, &held).await,
+	))
+	.await;
 	assert_eq!(sink.bytes, text);
 }
 
@@ -225,9 +272,20 @@ async fn a_document_the_count_cannot_open_settles_without_an_extraction() {
 		transport: &runner,
 		tenant: "acme",
 	};
-	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap();
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(held.extracted.summary.state, "encrypted");
 	assert_eq!(runner.commands.lock().unwrap().len(), 1);
 }
@@ -250,9 +308,20 @@ async fn an_operation_the_runner_ended_is_retried_not_settled_as_unreadable(
 	};
 
 	// Act
-	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	// Assert
 	assert!(
@@ -274,16 +343,85 @@ async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
 	};
 
 	// Act
-	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	// Assert
-	assert!(matches!(&error, Error::Upstream(_)), "{error:?}");
+	assert_eq!(
+		error.runner_code(),
+		Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+	);
 	let calls = runner.calls();
 	let tail = &calls[calls.len() - 2..];
 	assert!(tail[0].ends_with("/cancel"), "{calls:?}");
 	assert!(tail[1].ends_with("/ack"), "{calls:?}");
+}
+
+#[rstest::rstest]
+#[case::refused_before_it_was_created(true)]
+#[case::lost_after_it_started(false)]
+#[tokio::test(start_paused = true)]
+async fn a_cancel_of_an_operation_the_runner_does_not_know_is_the_last_call(#[case] refused: bool) {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = refused;
+	runner.absent = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
+
+	// Assert: a lost operation is retried, not settled as an unreadable document.
+	if refused {
+		assert_eq!(
+			error.runner_code(),
+			Some(&aidash_runner_protocol::ExecutionPodErrorCode::RunnerDiskFull)
+		);
+	} else {
+		assert!(
+			matches!(&error, Error::Conflict(message) if message.starts_with("RUNTIME_UNAVAILABLE")),
+			"{error:?}"
+		);
+	}
+	let calls = runner.calls();
+	let commands = runner.commands.lock().unwrap();
+	let sent = commands.keys().next().unwrap();
+	assert_eq!(calls.last().unwrap(), &format!("POST {JOBS}/{sent}/cancel"));
+	let cancels = calls.iter().filter(|call| call.ends_with("/cancel"));
+	assert_eq!(cancels.count(), 1, "{calls:?}");
+	assert!(
+		!calls.iter().any(|call| call.ends_with("/ack")),
+		"{calls:?}"
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -294,13 +432,20 @@ async fn a_page_outside_the_document_is_refused_by_name_and_still_acknowledged()
 		transport: &runner,
 		tenant: "acme",
 	};
-	let error = render_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
-		&mut Collected::default(),
-	)
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			render_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
+				&mut Collected::default(),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap_err();
 	assert!(
@@ -323,13 +468,20 @@ async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
 		tenant: "acme",
 	};
 	let mut sink = Collected::default();
-	let summary = render_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&rules::PageTarget::new(Some(2), Default::default(), false).unwrap(),
-		&mut sink,
-	)
+	let summary = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			render_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&rules::PageTarget::new(Some(2), Default::default(), false).unwrap(),
+				&mut sink,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(summary.page_count, Some(4));
@@ -348,4 +500,49 @@ async fn a_changed_output_is_refused() {
 		sink.finish(&"0".repeat(64)).await,
 		Err(Error::Conflict(message)) if message == "EXTRACTION_OUTPUT_CHANGED"
 	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_renders_report_the_deadline_or_bounded_runner_cause_and_acknowledge() {
+	for expired in [true, false] {
+		let mut runner = Runner::new(
+			json!({"error":{"code":if expired {"DEADLINE_EXPIRED"} else {"COMMAND_FAILED"},
+				"message":format!("{}missing glyph", "broken font ".repeat(500))}}),
+			&[],
+		);
+		runner.status = "failed";
+		let document = b"%PDF-1.7".to_vec();
+		let shot = OneShot {
+			transport: &runner,
+			tenant: "acme",
+		};
+		let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				render_once(
+					outside,
+					&shot,
+					&mut Bytes(document.clone()),
+					&original(&document),
+					&rules::PageTarget::new(Some(1), Default::default(), false).unwrap(),
+					&mut Collected::default(),
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap_err();
+		if expired {
+			assert!(
+				matches!(error, Error::Invalid(ref message) if message.starts_with("PAGE_TIMEOUT:")),
+				"{error:?}"
+			);
+		} else {
+			assert!(
+				matches!(error, Error::Conflict(ref message) if message.starts_with("PAGE_IMAGE_FAILED: COMMAND_FAILED: ") && message.ends_with("missing glyph") && message.len() < 600),
+				"{error:?}"
+			);
+		}
+		assert!(runner.calls().last().unwrap().ends_with("/ack"));
+	}
 }

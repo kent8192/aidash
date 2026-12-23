@@ -1,5 +1,5 @@
 use aidash_runner_protocol::version::{NodeGuardManifest, NodeGuardProtocolVersion, SemVer};
-use anyhow::{Context, Result, bail, ensure};
+use error::{GuardError, OptionContext, Result, ResultContext, bail, ensure};
 use rustix::fs::{self as unix, Mode, OFlags};
 use serde_json::{Value as V, json};
 use std::{
@@ -14,6 +14,7 @@ use std::{
 };
 use wait_timeout::ChildExt;
 mod cache;
+mod error;
 mod evidence;
 mod guard;
 mod host;
@@ -125,7 +126,7 @@ fn lock(p: &Path, wait: bool) -> Result<File> {
 	if wait {
 		f.lock()?
 	} else {
-		f.try_lock().map_err(io::Error::from)?
+		f.try_lock()?
 	}
 	Ok(f)
 }
@@ -139,12 +140,7 @@ fn load(p: &Path) -> Result<V> {
 }
 fn optional<T>(r: Result<T>) -> Result<Option<T>> {
 	match r {
-		Err(e)
-			if e.downcast_ref::<io::Error>()
-				.is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-		{
-			Ok(None)
-		}
+		Err(e) if e.is_not_found() => Ok(None),
 		v => v.map(Some),
 	}
 }
@@ -213,11 +209,9 @@ fn dispatch(args: &[&str]) -> Result<()> {
 	}
 	Ok(())
 }
-pub(crate) fn exit_status_for_error(args: &[&str], e: &anyhow::Error) -> u8 {
+pub(crate) fn exit_status_for_error(args: &[&str], e: &GuardError) -> u8 {
 	if args.first().is_some_and(|a| *a == "node-cache")
-		&& (e.downcast_ref::<cache::CacheFull>().is_some()
-			|| e.downcast_ref::<io::Error>()
-				.is_some_and(|e| matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))))
+		&& (e.is_cache_full() || e.is_enospc_or_edquot())
 	{
 		75
 	} else {
@@ -233,10 +227,10 @@ fn main() -> ExitCode {
 			if args.is_empty() {
 				println!(
 					"{}",
-					json!({"error":format!("{e:#}").chars().take(500).collect::<String>()})
+					json!({"error": e.to_string().chars().take(500).collect::<String>()})
 				)
 			} else {
-				eprintln!("{e:#}")
+				eprintln!("{e}")
 			}
 			ExitCode::from(exit_status_for_error(&arg_refs, &e))
 		}

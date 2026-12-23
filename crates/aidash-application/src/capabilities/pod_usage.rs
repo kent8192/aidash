@@ -1,6 +1,6 @@
 //! Deliver complete provider allocations independently of execution authority.
-use crate::ports::capabilities::runner::allocation_digest;
 use crate::{Error, Result, ports::capabilities::pod_usage::*, usage::PodTime};
+use aidash_runner_proof::allocation_digest;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -68,8 +68,14 @@ fn event(receipt: &AllocationReceipt, instance: Uuid) -> Result<PodTime> {
 		ended_at,
 	})
 }
-pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> Result<()> {
-	let page = repository.pending_allocations(cursor.after).await?;
+pub async fn sweep(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn PodUsageRepository,
+	cursor: &mut Cursor,
+) -> Result<()> {
+	let page = repository
+		.pending_allocations(outside, cursor.after)
+		.await?;
 	if cursor
 		.instance
 		.is_some_and(|instance| instance != page.instance)
@@ -112,7 +118,7 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 			});
 			continue;
 		}
-		if let Err(error) = repository.acknowledge_allocation(receipt).await {
+		if let Err(error) = repository.acknowledge_allocation(outside, receipt).await {
 			failed += 1;
 			failure.get_or_insert_with(|| {
 				Error::upstream(
@@ -124,6 +130,7 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 					),
 				)
 			});
+			outside.continue_after(error)?;
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.

@@ -5,7 +5,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType, LockType,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, IntoIden, IntoValue, JoinType,
 	OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
 	types::PgBinOper,
 };
@@ -357,13 +357,24 @@ async fn load(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.and_where(Expr::col("exchange_id").eq(Expr::value(exchange)));
-	if lock {
-		query.lock(LockType::Update);
-	}
-	let payload = native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut **tx)
+	let payload = if lock {
+		crate::database::lock_order::scalar_optional::<String>(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::ExternalAgentExchanges,
+			vec![crate::database::lock_order::LockKey::Text(format!(
+				"{tenant}:{run}:{exchange}"
+			))],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
 		.await?
-		.ok_or_else(|| Error::NotFound("ACP history report".into()))?;
+	} else {
+		native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut **tx)
+			.await?
+	}
+	.ok_or_else(|| Error::NotFound("ACP history report".into()))?;
 	Ok(match serde_json::from_str(&payload)? {
 		StoredReport::Detailed(report) => report,
 		StoredReport::Original(records) => ExchangeDetail {

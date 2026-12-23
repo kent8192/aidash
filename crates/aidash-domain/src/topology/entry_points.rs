@@ -1,4 +1,4 @@
-//! How the host starts each declared Entry Point (ADR 0249).
+//! How the host starts each declared Entry Point (ADR 0260).
 use super::{Participant, Topology};
 
 /// Exactly one variant applies to each Entry Point of a valid document:

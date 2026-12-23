@@ -9,7 +9,7 @@ async fn waits_out_temporary_failures_until_the_attempt_succeeds() {
 	let attempts = AtomicU32::new(0);
 
 	// Act
-	let value = transient("probe", || async {
+	let value = until("probe", transient_error, || async {
 		match attempts.fetch_add(1, Ordering::Relaxed) {
 			0 | 1 => Err(Error::SweepBusy("probe row")),
 			_ => Ok(7),
@@ -29,7 +29,7 @@ async fn returns_an_error_that_waiting_cannot_fix_at_once() {
 	let attempts = AtomicU32::new(0);
 
 	// Act
-	let result: Result<()> = transient("probe", || async {
+	let result: Result<()> = until("probe", transient_error, || async {
 		attempts.fetch_add(1, Ordering::Relaxed);
 		Err(Error::Invalid("not temporary".into()))
 	})
@@ -48,7 +48,7 @@ async fn spreads_its_waits_below_a_doubling_ceiling() {
 	let started = tokio::time::Instant::now();
 
 	// Act: eight refusals wait at most 50 + 100 + ... + 2000 + 2000 ms.
-	transient("probe", || async {
+	until("probe", transient_error, || async {
 		if attempts.fetch_add(1, Ordering::Relaxed) < 8 {
 			Err(Error::SweepBusy("probe row"))
 		} else {

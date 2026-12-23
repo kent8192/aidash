@@ -2,19 +2,29 @@
 use super::QueueEvent;
 use crate::{
 	role_prompts::Pinned as RolePrompt,
-	topology::{EvidenceRequirement, Topology, journal::ParticipantBinding, team::Work},
+	topology::{
+		EvidenceRequirement, Topology,
+		journal::ParticipantBinding,
+		team::{PieceContent, Work},
+	},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Only references cross the Journal. Attachment reads use current access.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
 	pub source: Uuid,
 	pub thread: Uuid,
 	pub publisher: Uuid,
 	pub sender: String,
+	/// The Ask these files belong to. Its receiver must not use them for another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
+	/// How many files `source` was stored with, or 0 when this is not known.
+	#[serde(default)]
+	pub files: usize,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -35,6 +45,22 @@ pub enum ItemPhase {
 }
 
 impl ItemPhase {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::Running => "running",
+			Self::ReadyForCrossQueue => "ready_for_cross_queue",
+			Self::WaitingForCorrection => "waiting_for_correction",
+			Self::WaitingForRecovery => "waiting_for_recovery",
+			Self::ReadyToJudge => "ready_to_judge",
+			Self::JudgmentHold => "judgment_hold",
+			Self::AwaitingFold => "awaiting_fold",
+			Self::Completed => "completed",
+			Self::Failed => "failed",
+			Self::Cancelled => "cancelled",
+		}
+	}
+
 	pub fn is_terminal(self) -> bool {
 		matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
 	}
@@ -92,6 +118,9 @@ pub struct ItemParticipant {
 	pub wait_reason: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<RolePrompt>,
+	/// Pinned seat snapshot when this item participant is an External Agent (ADR 0252).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +142,10 @@ pub struct OpenRequest {
 	pub kind: OpenRequestKind,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<Uuid>,
+	/// The files sent with an Ask to a seat outside the item. A replacement Run of
+	/// that seat gets them again with the Ask, for as long as it is open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub files: Option<Exchange>,
 }
 
 /// Cross-queue pass or corrective Back Pass staged until the local Item Tasks complete cleanly.
@@ -141,7 +174,7 @@ pub struct ItemSourceLink {
 }
 
 /// A seat can be replaced without replacing the Item Task.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemSource {
 	pub task: Uuid,
 	pub run: Uuid,
@@ -176,7 +209,7 @@ pub struct RoutedReply {
 	pub text: String,
 }
 
-/// What one attempt runs with for as long as it lasts (ADR 0249). A later
+/// What one attempt runs with for as long as it lasts (ADR 0260). A later
 /// Topology revision, member replacement or Playbook edit reaches the item only
 /// when it starts a new attempt. The confirmed plan inputs are not repeated
 /// here, since `AppliedTopology` keeps them unchanged after the start.
@@ -208,6 +241,19 @@ enum ItemAttempt {
 	Started(Box<PinnedRevision>),
 }
 
+/// A text another Run wrote that a Migration carries to a seat's successor.
+/// It stays apart from the host's own notice, so the successor receives it as
+/// a message of its producer and access is rechecked along it (ADR 0221).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedText {
+	/// Names the text within the item, so no Run receives it twice.
+	pub id: String,
+	/// The Run that wrote it; `None` for a text of the host.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub producer: Option<Uuid>,
+	pub text: String,
+}
+
 /// Isolated durable runtime state for one Work Queue Item's internal Topology (ADR 0209).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemExecution {
@@ -217,7 +263,8 @@ pub struct ItemExecution {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submitter_task: Option<Uuid>,
 	pub item_id: String,
-	/// Private, so that only the Journal's `ItemDispatched` can pin a revision.
+	/// Private, so that only the Journal pins a revision: at `ItemDispatched`,
+	/// and at the `ItemMigrated` that starts a successor attempt.
 	#[serde(default)]
 	attempt: ItemAttempt,
 	#[serde(default)]
@@ -230,6 +277,15 @@ pub struct ItemExecution {
 	/// Run cannot read them, so it receives them again under its own key.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
+	/// Texts a Migration owes each seat. Every Run the seat gets during the
+	/// attempt receives them: one that ended may never have read them.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_texts: BTreeMap<String, Vec<CarriedText>>,
+	/// What a Migration found out about external changes of earlier Runs whose
+	/// outcome was lost. Any Run of the item could repeat one, so each gets
+	/// them, in later attempts too (ADR 0213).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -239,6 +295,10 @@ pub struct ItemExecution {
 	pub initial_work: Option<Work>,
 	#[serde(default)]
 	pub participants: BTreeMap<String, ItemParticipant>,
+	/// Attempts a seat used before a Migration released it. The seat's next
+	/// Task counts on from here, so a Migration never adds retries.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_attempts: BTreeMap<String, u32>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
@@ -278,6 +338,20 @@ pub struct ItemExecution {
 	pub last_error: Option<String>,
 	#[serde(default)]
 	pub pending_notices: Vec<PendingItemNotice>,
+	/// What the pieces named in `pending_notices` are. The recipient can end its turn while
+	/// a notice is held back, and its work, which has this record until then, goes with
+	/// that turn.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held_pieces: Vec<HeldPiece>,
+}
+
+/// One piece of a held notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPiece {
+	/// The seat whose work numbered the piece.
+	pub seat: String,
+	pub piece: u64,
+	pub content: PieceContent,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -285,6 +359,9 @@ pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub pieces: Vec<u64>,
 }
 
 impl ItemExecution {
@@ -306,6 +383,20 @@ impl ItemExecution {
 		} else {
 			ItemPhase::ReadyToJudge
 		})
+	}
+
+	/// Whether `name` still keeps the item from settling: unfinished work, an
+	/// open Ask, or a Run under way or due. A seat that handed its work on and
+	/// came back idle keeps nothing, as in [`Self::ready_phase`].
+	pub fn held_by(&self, name: &str) -> bool {
+		self.work.unfinished(name)
+			|| self.open_requests.iter().any(|ask| ask.asker == name)
+			|| self.participants.get(name).is_some_and(|seat| {
+				matches!(
+					seat.status,
+					ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+				)
+			})
 	}
 
 	/// Whether the Conductor's transition pass selects this running item:
@@ -399,6 +490,8 @@ impl ItemExecution {
 			links: BTreeMap::new(),
 			files: BTreeMap::new(),
 			delivered_files: BTreeMap::new(),
+			carried_texts: BTreeMap::new(),
+			outcome_warnings: Vec::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),
@@ -411,6 +504,7 @@ impl ItemExecution {
 			participant_start: Default::default(),
 			correction_links: Default::default(),
 			readings: Default::default(),
+			carried_attempts: BTreeMap::new(),
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
@@ -425,6 +519,7 @@ impl ItemExecution {
 			next_seq: 0,
 			last_error: None,
 			pending_notices: Vec::new(),
+			held_pieces: Vec::new(),
 		}
 	}
 
@@ -472,9 +567,19 @@ impl ItemExecution {
 		}
 	}
 
+	/// Release every seat so a Migration can bind it on the successor
+	/// attempt's Tasks (ADR 0213). Outputs, open Asks and work stay, and
+	/// each seat keeps the attempts it already used.
+	pub fn release_seats_for_migration(&mut self) {
+		for (name, seat) in std::mem::take(&mut self.participants) {
+			self.carried_attempts.insert(name, seat.attempts);
+		}
+	}
+
 	/// Start a Breaker Hold retry of this failed item (#1849). The attempt
 	/// starts over, but the previous Participants stay recorded, so each
-	/// replacement Task continues from its predecessor's Task Layer.
+	/// replacement Task continues from its predecessor's Task Layer. So does
+	/// what a Migration learned about lost outcomes (ADR 0213).
 	pub fn retry(&mut self) {
 		let previous =
 			std::mem::replace(self, Self::new(self.item_id.clone(), self.entries.clone()));
@@ -483,6 +588,7 @@ impl ItemExecution {
 		self.source_link = previous.source_link;
 		self.history = previous.history;
 		self.next_seq = previous.next_seq;
+		self.outcome_warnings = previous.outcome_warnings;
 		self.push_event("retry", None, None, None, None, None, None);
 	}
 
@@ -551,6 +657,8 @@ mod tests {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
+			request_id: None,
+			files: 0,
 		}
 	}
 

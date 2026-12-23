@@ -6,7 +6,9 @@ status: accepted
 
 [ADR 0215](0215-work-queues-can-start-items-in-smaller-groups.md) defines single-item Work Queue dispatch, replay of earlier full batches and retries when the Card or a receiving Run is busy.
 
-[ADR 0249](0249-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) adds immutable `confirmed_inputs` to `AppliedTopology`, pins each attempt's `PinnedRevision` at `ItemDispatched`, and adds `AuthorityHold` queue transitions.
+[ADR 0260](0260-applied-topology-carries-confirmed-plan-inputs-and-queued-revocations-hold.md) adds immutable `confirmed_inputs` to `AppliedTopology`, pins each attempt's `PinnedRevision` at `ItemDispatched`, and adds `AuthorityHold` queue transitions.
+
+[ADR 0240](0240-conductor-requests-typed-continuations-and-wait-permits.md) amends the Subnode Journal to link Participant-originated Conductor Requests (Topology Requests, Task Plan proposals, and Conductor Questions) to the Card-scoped request lifecycle with ADR 0218 resolution effects while keeping `Send Hold` orthogonal to already-succeeded sends.
 
 ## Decision
 

@@ -376,6 +376,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				from: "lead".into(),
 				proposal: Uuid::new_v4(),
 				reason: "Review the same proposal".into(),
+				request_id: None,
 			})
 		};
 		let repeated_hold = script.len() as u64 + 3;
@@ -437,6 +438,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					from: "lead".into(),
 					proposal: Uuid::new_v4(),
 					reason: "Review the plan".into(),
+					request_id: None,
 				}),
 			),
 			(None, handoff()),
@@ -737,16 +739,22 @@ async fn stopping_a_queue_increments_revisions_of_active_item_tasks(
 		);
 		let mut tx = pool.begin(&scope).await.unwrap();
 		// Seed each active state without starting an unrelated worker Run.
+		// Take Update upfront because change_in runs finalization::task (FOR UPDATE)
+		// in this same transaction, avoiding a NoKeyUpdate -> Update upgrade.
 		if status != TaskStatus::Open {
-			crate::database::native::query(
-				&Query::update()
-					.table("tasks")
-					.value("status", status.as_str())
-					.value("owner", "alice")
-					.and_where(Expr::col("id").eq(Expr::value(item.id)))
-					.to_string(PostgresQueryBuilder),
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(item.id)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value("status", status.as_str())
+						.value("owner", "alice")
+						.and_where(Expr::col("id").eq(Expr::value(item.id)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
@@ -866,6 +874,7 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 				participant: "worker".into(),
 				task: worker,
 				run: Some(run),
+				external_agent: None,
 			},
 		),
 	] {
@@ -898,6 +907,7 @@ async fn conductor_replays_a_corrected_item_and_its_stop_read_only(
 	item.pending_notices = vec![PendingItemNotice {
 		recipient: Some("worker".into()),
 		messages: vec!["Correct p1".into()],
+		pieces: vec![],
 	}];
 	for (key, change) in [
 		(
@@ -1138,6 +1148,7 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 			vec![PendingItemNotice {
 				recipient: Some("collector".into()),
 				messages: vec!["Unreadable".into()],
+				pieces: Vec::new(),
 			}]
 		} else {
 			Vec::new()

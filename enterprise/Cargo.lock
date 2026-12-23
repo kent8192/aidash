@@ -78,10 +78,12 @@ version = "0.1.0"
 dependencies = [
  "aidash-capability",
  "aidash-domain",
+ "aidash-runner-proof",
  "aidash-runner-protocol",
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "fancy-regex",
  "futures-util",
  "hmac 0.12.1",
  "jsonschema",
@@ -415,6 +417,16 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aidash-runner-proof"
+version = "0.1.0"
+dependencies = [
+ "aidash-runner-protocol",
+ "hmac 0.12.1",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

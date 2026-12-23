@@ -27,6 +27,15 @@ pub const ALL_PARTICIPANTS: Support<'static> = Support {
 	],
 };
 
+/// Whether Topology validation is admitting a new document or replaying a
+/// historical `TopologyApplied` Journal event (ADR 0252).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValidationMode {
+	#[default]
+	Admission,
+	Replay,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
@@ -121,7 +130,7 @@ fn person_limit(input: &str) -> Option<Vec<Violation>> {
 
 pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>> {
 	let doc = decode(input)?;
-	let mut check = form(&doc, host);
+	let mut check = form(&doc, host, ValidationMode::Admission);
 	if check.errors.iter().all(|v| v.rule != Rule::Form) {
 		structure(&doc, &mut check);
 	}
@@ -134,6 +143,7 @@ pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>
 
 #[derive(Default)]
 pub(super) struct Check<'a> {
+	pub mode: ValidationMode,
 	pub kinds: BTreeMap<&'a str, ParticipantKind>,
 	pub errors: Vec<Violation>,
 }
@@ -224,13 +234,30 @@ impl<'a> Check<'a> {
 }
 
 pub fn validate(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
-	let mut c = form(doc, host);
+	validate_with_mode(doc, host, ValidationMode::Admission)
+}
+
+/// Validate a historical `TopologyApplied` Journal event without enforcing
+/// admission-only External Agent restrictions introduced after it was recorded (ADR 0252).
+pub fn validate_for_replay(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
+	validate_with_mode(doc, host, ValidationMode::Replay)
+}
+
+pub fn validate_with_mode(
+	doc: &Topology,
+	host: &Support<'_>,
+	mode: ValidationMode,
+) -> Vec<Violation> {
+	let mut c = form(doc, host, mode);
 	structure(doc, &mut c);
 	c.errors
 }
 
-fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
-	let mut c = Check::default();
+fn form<'a>(doc: &'a Topology, host: &Support<'_>, mode: ValidationMode) -> Check<'a> {
+	let mut c = Check {
+		mode,
+		..Check::default()
+	};
 	let mut ids = BTreeSet::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let path = format!("/participants/{i}");
@@ -287,7 +314,7 @@ fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
 				);
 			}
 			// Every member needs a local Participant Task per item, which a Node
-			// cannot have (ADR 0249).
+			// cannot have (ADR 0260).
 			if c.kinds.get(member.as_str()) == Some(&ParticipantKind::Node) {
 				c.error(
 					Rule::WorkQueues,
@@ -533,5 +560,5 @@ fn structure(doc: &Topology, c: &mut Check<'_>) {
 		}
 	}
 	relations::check(doc, c);
-	super::evidence::check_topology(doc, &c.kinds, &mut c.errors);
+	super::evidence::check_topology(doc, &c.kinds, c.mode, &mut c.errors);
 }

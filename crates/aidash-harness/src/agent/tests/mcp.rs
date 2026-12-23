@@ -8,6 +8,7 @@ use aidash_domain::tool::{AgentPluginTool, ToolContract};
 
 const KEY: &str = "plugin-call";
 
+#[derive(Clone, Copy)]
 enum Reply {
 	Sample,
 	LiveThenModern,
@@ -16,6 +17,7 @@ enum Reply {
 	Outage,
 }
 
+#[derive(Clone)]
 struct Remote(Reply);
 
 fn form(message: &str) -> InputRequest {
@@ -51,11 +53,18 @@ impl ExecutionTool for Remote {
 	fn mcp_rounds(&self) -> bool {
 		true
 	}
-	async fn invoke(&self, _run: &Run, _input: Value, _key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		_input: Value,
+		_key: &str,
+	) -> Result<Value> {
 		unexpected("remote tools use MCP rounds")
 	}
 	async fn mcp_round(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_run: &Run,
 		_input: Value,
 		_key: &str,
@@ -69,6 +78,8 @@ impl ExecutionTool for Remote {
 					service: "MCP endpoint".into(),
 					reason: "the endpoint did not answer".into(),
 					asked: None,
+					outage_id: None,
+					probes: true,
 					started_at: chrono::Utc::now(),
 					next_try: chrono::Utc::now(),
 				},
@@ -130,20 +141,28 @@ async fn execute(fixture: &mut Fixture, remote: &Remote) -> Result<Option<Value>
 	let backend = fixture.backend.clone();
 	let agent = backend.agent(&backend.entry("agent")).unwrap();
 	let call = call("remote", "plugin__remote__ask", json!({}));
-	Executor::new(&backend)
-		.mcp_call(
-			&mut fixture.run,
-			backend.0.token,
-			super::super::mcp::Call {
-				tool: remote,
-				call: &call,
-				key: KEY,
-				agent: &agent,
-				guard: &backend,
-				visibility: &mut backend.clone(),
-			},
-		)
-		.await
+	let tool: Arc<dyn ExecutionTool> = Arc::new(remote.clone());
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.mcp_call(
+					outside,
+					&mut fixture.run,
+					backend.0.token,
+					super::super::mcp::Call {
+						tool,
+						call: &call,
+						key: KEY,
+						agent: &agent,
+						guard: &backend,
+						visibility: &mut backend.clone(),
+					},
+				)
+				.await
+		},
+	))
+	.await
 }
 
 #[rstest]

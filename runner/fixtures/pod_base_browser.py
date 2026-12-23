@@ -6,21 +6,20 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
-import sys
 import time
 
-browser = Path('/opt/aidash/browser')
+TOOLS = ('/opt/aidash/aidash-sandbox-tools', 'browser')
 token = secrets.token_urlsafe(32)
 
 
 def ctl(action, *args, request=None):
     return json.loads(subprocess.check_output(
-        [sys.executable, '-I', browser / 'ctl.py', action, 'a4', *args],
+        [*TOOLS, 'ctl', action, 'a4', *args],
         input=json.dumps(request).encode(), timeout=35))
 
 
 ctl('prepare', request=dict(token=token, handover_port=6080))
-with subprocess.Popen([sys.executable, '-I', browser / 'session.py', 'a4']) as child:
+with subprocess.Popen([*TOOLS, 'session', 'a4']) as child:
     try:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline and child.poll() is None:
