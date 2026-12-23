@@ -5707,7 +5707,7 @@ impl Store {
 			crate::database::lock_order::LockMode::NoKeyUpdate,
 			None,
 			held,
-			vec![],
+			None,
 		)
 		.await?;
 		if let Some(held) = held {

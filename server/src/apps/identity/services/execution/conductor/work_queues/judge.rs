@@ -795,7 +795,7 @@ async fn enqueue_judge_request_in_tx(
 			.and_where(Expr::col("judge_generation").eq(Expr::value(judge_generation)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(tx)
+	.fetch_optional(&mut *tx)
 	.await?;
 	if let Some(row) = existing {
 		if row.try_get::<bool>("given_up")? {

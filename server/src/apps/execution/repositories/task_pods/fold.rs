@@ -1347,7 +1347,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 	}
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let tx = locked.tx();
-	let Some(task) = lock_order::queries::query_optional_as::<Task>(
+	let Some(task) = lock_order::queries::query_optional_record::<Task>(
 		&mut **tx,
 		LockResource::Tasks,
 		vec![LockKey::Uuid(initial.task_id)],
