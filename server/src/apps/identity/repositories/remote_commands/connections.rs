@@ -60,7 +60,7 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 				None => serde_json::from_value::<ToolDescriptor>(entry.config.clone())?
 					.transport
 					.ok_or_else(|| {
-						Error::Internal("an admitted tool entry declares no transport".into())
+						Error::ForbiddenBecause(aidash_domain::ForbiddenReason::NotGranted)
 					})?,
 			};
 			jsonschema::validator_for(&entry.schema)

@@ -226,7 +226,9 @@ impl StreamAuthorityStore for Authority<'_> {
 				crate::authorization::identity::require_dashboard_mapping(
 					self.threads.store.pool.dashboard_policy().as_ref(),
 					current.issuer.as_deref().ok_or_else(|| {
-						crate::Error::Internal("a mapped authority has no issuer".into())
+						crate::Error::ForbiddenBecause(
+							aidash_domain::ForbiddenReason::AuthorityChanged,
+						)
 					})?,
 					tenant,
 				)?;

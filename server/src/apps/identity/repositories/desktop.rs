@@ -518,8 +518,8 @@ pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode
 		&["issuer", "last_valid_at", "disabled_at"],
 	)
 	.await?;
-	let (issuer, valid, disabled) =
-		validity.ok_or_else(|| Error::Internal("the signed-in identity row is missing".into()))?;
+	let (issuer, valid, disabled) = validity
+		.ok_or_else(|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged))?;
 	if let Some(policy) = tx.pool().dashboard_policy() {
 		policy.require_identity(&issuer)?;
 	}

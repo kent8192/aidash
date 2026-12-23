@@ -273,7 +273,9 @@ impl DashboardIdentity {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let mut row = Self::lock_sign_in_row(tx, Expr::col("id").eq(Expr::value(id)))
 				.await?
-				.ok_or_else(|| Error::Internal("the signed-in identity row is missing".into()))?;
+				.ok_or_else(|| {
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+				})?;
 			if row.disabled_at.is_some() {
 				return Err(Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::ActorNotAllowed,
@@ -479,7 +481,9 @@ impl DashboardSession {
 				None,
 			)
 			.await?
-			.ok_or_else(|| Error::Internal("the signed-in identity row is missing".into()))?
+			.ok_or_else(|| {
+				Error::ForbiddenBecause(aidash_domain::ForbiddenReason::AuthorityChanged)
+			})?
 			.into_inner();
 			tracing::debug!(
 				wait_ms = lock_started.elapsed().as_millis() as u64,
