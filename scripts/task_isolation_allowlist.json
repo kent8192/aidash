@@ -2369,6 +2369,22 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Checks the caller's current authority beside the completing transaction, admitted by native::beside (ADR 0220, #1657)."
+    },
+    {
+      "path": "crates/aidash-runtime/src/app_pods.rs",
+      "site": "output",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call (ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/tenant_apps/pod_runtime.rs",
+      "site": "run",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Idle wait between two App Pod sweeps racing the stop watch and a wake-up; no DB tx, provider, or Runner work (ADR 0234)."
     }
   ]
 }

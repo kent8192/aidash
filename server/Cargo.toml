@@ -79,6 +79,7 @@ reinhardt = { workspace = true, features = [
 clap = { version = "4", features = ["derive"] }
 http = "1"
 mime_guess = "2"
+tar = { version = "0.4", default-features = false }
 bytes = "1"
 ctor = "0.6"
 linkme = "0.3"

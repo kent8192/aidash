@@ -3,8 +3,8 @@ pub mod kube_transport;
 mod listener;
 pub mod telemetry;
 pub use api::{
-	BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl, GuestControl,
-	IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
+	AppPodControl, BaseBlobControl, CapacityControl, ExecutionPodControl, ExternalAgentControl,
+	GuestControl, IsolatedControl, RunnerApi, ScriptControl, TaskLayerControl, TaskPodControl,
 };
 pub use listener::{Auth, serve};
 
@@ -94,6 +94,7 @@ fn routes(p: Arc<dyn RunnerApi>) -> Router {
 		.merge(api::base_blobs(p.clone()))
 		.merge(api::isolated(p.clone()))
 		.merge(api::scripts(p.clone()))
+		.merge(api::app_pods(p.clone()))
 		.merge(api::capacity(p))
 		.layer(DefaultBodyLimit::max(2 << 20))
 		.fallback(|| async { missing_route() })
@@ -145,6 +146,7 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 mod admission;
 mod allocation;
 mod api;
+mod app_pod;
 mod base_transfer;
 mod controller;
 mod execution_pod;
