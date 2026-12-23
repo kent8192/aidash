@@ -239,12 +239,7 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.unwrap_or_else(|_| panic!("a row stayed in {table}"));
 	}
 	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
-	assert!(
-		!blobs
-			.exists("acme", abandoned.parse().unwrap())
-			.await
-			.unwrap()
-	);
+	assert!(!blobs.exists("acme", hash.parse().unwrap()).await.unwrap());
 }
 
 fn db_error(

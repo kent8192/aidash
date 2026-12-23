@@ -34,7 +34,7 @@ impl Queue {
 		watch
 	}
 
-	async fn fence(&self, task: Uuid) -> Option<ExecutionFence> {
+	pub(super) async fn fence(&self, task: Uuid) -> Option<ExecutionFence> {
 		let mut tx = self.observer.begin(&self.rig.scope).await.unwrap();
 		let placement = task_pods::existing(&mut *tx, self.rig.space, task).await;
 		tx.rollback().await.unwrap();
