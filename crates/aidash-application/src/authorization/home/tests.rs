@@ -11,6 +11,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -162,34 +163,67 @@ impl Repository {
 }
 #[async_trait]
 impl HomeRepository for Repository {
-	type Scope = Scope;
 	async fn node_address(&self, _: Uuid) -> Result<String> {
 		Ok("aidash://home/airy-hawk-2lu4as22".into())
 	}
 	fn identity(&self) -> Option<ExecutionPrincipal> {
 		(!self.deployment_administrator).then(principal)
 	}
-	async fn begin(&self) -> Result<Scope> {
-		self.call("begin");
-		let slow = {
-			let state = self.state.lock().unwrap();
-			state.delay_recheck
-				&& state
-					.calls
-					.iter()
-					.any(|c| c == "rpc:/scoped/execution/status")
-		};
-		if slow {
-			tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-		}
-		Ok(self.scope())
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("begin");
+			let slow = {
+				let state = self.state.lock().unwrap();
+				state.delay_recheck
+					&& state
+						.calls
+						.iter()
+						.any(|c| c == "rpc:/scoped/execution/status")
+			};
+			if slow {
+				tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
-	async fn description(&self, _: &str, _: Uuid) -> Result<(Scope, Description)> {
-		self.call("description");
-		if self.state.lock().unwrap().description_denied {
-			return Err(Error::Forbidden);
-		}
-		Ok((self.scope(), description()))
+	fn with_description<'o>(
+		&'o self,
+		_: String,
+		_: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.call("description");
+			if self.state.lock().unwrap().description_denied {
+				return Err(Error::Forbidden);
+			}
+			let mut scope = self.scope();
+			let result = work(&mut scope, description()).await;
+			drop(scope);
+			self.call(if result.is_ok() {
+				"commit"
+			} else {
+				"rollback_with_denial_audit"
+			});
+			result
+		})
 	}
 	async fn request<T: DeserializeOwned + Send>(
 		&self,
@@ -493,14 +527,6 @@ impl HomeScope for Scope {
 		self.repository.state.lock().unwrap().created =
 			Some((input.clone(), subject.into(), key.into()));
 		Ok(task())
-	}
-	async fn finish(self, result: Result<()>) -> Result<()> {
-		self.repository.call(if result.is_ok() {
-			"commit"
-		} else {
-			"rollback_with_denial_audit"
-		});
-		result
 	}
 }
 #[rstest]
@@ -969,7 +995,14 @@ async fn status_fanout_is_bounded_and_preserves_grant_order() {
 		state.grants = GRANTS;
 		state.delay_status = true;
 	}
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		statuses.iter().map(|s| s.grant.id).collect::<Vec<_>>(),
 		(4..4 + GRANTS as u128)
@@ -1001,7 +1034,14 @@ async fn slow_peer_status_preserves_home_owned_human_continuations() {
 		state.human_requests = vec![request.clone()];
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].human_requests.len(), 1);
@@ -1029,7 +1069,14 @@ async fn authority_recheck_uses_the_same_status_deadline() {
 		state.delay_recheck = true;
 	}
 	let start = tokio::time::Instant::now();
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
 	assert!(statuses[0].unavailable);
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1061,7 +1108,14 @@ async fn ended_grant_cleanup_failure_is_isolated(
 		state.replies = vec![activation(), ended];
 	}
 
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let repo = Arc::clone(&repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repo, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(statuses.len(), 2);
 	assert!(!statuses[0].unavailable);
@@ -1118,7 +1172,13 @@ async fn terminal_remote_run_reports_its_cause_without_recovery(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
@@ -1151,7 +1211,13 @@ async fn paused_remote_run_never_waits_on_a_scheduled_semantic_retry(
 	}
 
 	// Act
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 
 	// Assert
 	assert_eq!(
@@ -1361,7 +1427,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 			state.replies = vec![paused.clone()];
 			state.denied = denied;
 		}
-		let statuses = list(&repository, task().id).await.unwrap();
+		let repository = Arc::new(repository);
+		let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async move |outside| list(outside, repository, task().id).await,
+		))
+		.await
+		.unwrap();
 		let call = statuses[0]
 			.execution
 			.as_ref()
@@ -1374,7 +1446,13 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 async fn requester_list_survives_unreachable_holder_task_read() {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().task_read_unreachable = true;
-	let statuses = list(&repository, task().id).await.unwrap();
+	let repository = Arc::new(repository);
+	let statuses = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| list(outside, repository, task().id).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(statuses.len(), 1);
 	assert!(statuses[0].requester);
 }
@@ -1527,6 +1605,9 @@ async fn recompact_rejects_agents_administrators_and_non_requesters_before_peer_
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(
+		matches!(result, Err(Error::Forbidden | Error::ForbiddenBecause(_))),
+		"{result:?}"
+	);
 	assert!(repository.state.lock().unwrap().requests.is_empty());
 }

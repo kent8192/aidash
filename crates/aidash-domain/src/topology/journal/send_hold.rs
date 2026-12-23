@@ -4,7 +4,23 @@ use super::*;
 pub struct SendHold {
 	pub id: u64,
 	pub participant: String,
+	/// The item attempt of an item-internal sender. The same name in another
+	/// item or attempt is another sender (ADR 0209, ADR 0240 §5).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub item: Option<ItemScope>,
 	pub reason: HoldReason,
+}
+
+/// Who a send is counted under: a team member by its name, an item-internal
+/// Participant by its item attempt as well. A Participant ID never starts
+/// with `[`, so the two forms cannot meet.
+fn sender_key(participant: &str, item: Option<&ItemScope>) -> String {
+	match item {
+		None => participant.to_owned(),
+		Some(scope) => {
+			serde_json::json!([scope.queue, scope.item, scope.attempt, participant]).to_string()
+		}
+	}
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,14 +87,35 @@ impl std::fmt::Display for HoldReason {
 }
 
 impl SendHold {
+	pub(super) fn key(&self) -> String {
+		sender_key(&self.participant, self.item.as_ref())
+	}
+
 	pub fn notice(&self) -> Notice {
+		let item = self.item.as_ref().map_or_else(String::new, |scope| {
+			format!(
+				" (item {}/{}, attempt {})",
+				scope.queue, scope.item, scope.attempt
+			)
+		});
 		Notice {
 			recipient: None,
 			messages: vec![format!(
-				"Send Hold {} for {}: {}. You can replace the Participant or stop the Task.",
+				"Send Hold {} for {}{item}: {}. You can replace the Participant or stop the Task.",
 				self.id, self.participant, self.reason
 			)],
+			pieces: Vec::new(),
 		}
+	}
+}
+
+/// The item attempt an item-internal send was made under.
+fn send_scope(change: &Change) -> Option<&ItemScope> {
+	match change {
+		Change::Routed(
+			Route::TopologyRequested { item, .. } | Route::ConductorAsked { item, .. },
+		) => item.as_ref(),
+		_ => None,
 	}
 }
 
@@ -110,6 +147,9 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 		Change::Routed(Route::TopologyRequested { from, reason, .. }) => {
 			(from, "topology_request", reason, None)
 		}
+		Change::Routed(Route::ConductorAsked { from, text, .. }) => {
+			(from, "conductor_question", text, None)
+		}
 		Change::NodeQuestionAnswered {
 			from,
 			question,
@@ -119,7 +159,21 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 	})
 }
 
+pub(super) type TransitionOutcome = (Vec<Notice>, Vec<SendHold>, Vec<Effect>);
+
 impl State {
+	/// Whether a Send Hold blocks the next send of `participant`, or of its
+	/// seat in the item attempt `item`. Identical sends are counted per
+	/// sender; spending is recorded per name, so that hold covers every seat.
+	pub fn send_held(&self, participant: &str, item: Option<&ItemScope>) -> bool {
+		self.send_holds.contains_key(&sender_key(participant, item))
+			|| (item.is_some()
+				&& self
+					.send_holds
+					.get(participant)
+					.is_some_and(|hold| matches!(hold.reason, HoldReason::BudgetBurn { .. })))
+	}
+
 	pub(super) fn clear_send_history(&mut self, participant: &str) {
 		self.send_holds.remove(participant);
 		self.send_counts.remove(participant);
@@ -127,14 +181,15 @@ impl State {
 		self.lifted.remove(participant);
 	}
 
-	pub(super) fn apply_transition(
-		&mut self,
-		event: &Event,
-	) -> Result<(Vec<Notice>, Vec<SendHold>), Refusal> {
+	pub(super) fn apply_transition(&mut self, event: &Event) -> Result<TransitionOutcome, Refusal> {
 		self.authorize_sender(event)?;
 		if matches!(
 			event.change,
-			Change::WorkMigrated { .. } | Change::MemberRestarted { .. } | Change::NodeMigration(_)
+			Change::WorkMigrated { .. }
+				| Change::MemberRestarted { .. }
+				| Change::NodeMigration(_)
+				| Change::ConductorRequestStaged { .. }
+				| Change::ItemMigrated { .. }
 		) && event.sender_task.is_some()
 		{
 			return Err(Refusal::StaleHolder);
@@ -150,10 +205,14 @@ impl State {
 			}
 			_ => send.as_ref().map(|(participant, ..)| *participant),
 		};
-		if from.is_some_and(|id| self.send_holds.contains_key(id)) {
+		let scope = send_scope(&event.change);
+		if from.is_some_and(|id| self.send_held(id, scope)) {
 			return Err(Refusal::SendHeld);
 		}
-		let notices = self.transition(&event.change, event.at)?;
+		let (notices, effects) = self.transition(&event.change, event.at)?;
+		// A held send was refused above, so it never opens a request.
+		self.open_conductor_request(event)?;
+		self.close_ended_conductor_requests();
 		// A queued pass reaches its recipients only after a successful verdict.
 		// Compare the submitted text, excluding the generated manifest.
 		let delivered = if let Change::QueueDelivered { queue, item, .. } = &event.change {
@@ -183,22 +242,30 @@ impl State {
 					})
 					.collect()
 			};
-			self.count_send(participant, kind, text.trim(), recipients)
-				.map(|reason| (participant.to_owned(), reason))
-				.into_iter()
-				.collect()
+			self.count_send(
+				sender_key(participant, scope),
+				kind,
+				text.trim(),
+				recipients,
+			)
+			.map(|reason| (participant.to_owned(), scope.cloned(), reason))
+			.into_iter()
+			.collect()
 		} else if let Change::CostRecorded {
 			participant,
 			nanocredits,
 		} = &event.change
 		{
 			self.record_spend(participant, *nanocredits)?
+				.into_iter()
+				.map(|(participant, reason)| (participant, None, reason))
+				.collect()
 		} else {
 			Vec::new()
 		};
 		let mut holds = Vec::with_capacity(reasons.len());
 		let mut id = self.last_hold;
-		for (participant, reason) in reasons {
+		for (participant, item, reason) in reasons {
 			id = id
 				.checked_add(1)
 				.ok_or_else(|| Refusal::Invalid("Send Hold identifiers exhausted".into()))?
@@ -206,20 +273,21 @@ impl State {
 			holds.push(SendHold {
 				id,
 				participant,
+				item,
 				reason,
 			});
 		}
-		Ok((notices, holds))
+		Ok((notices, holds, effects))
 	}
 
 	fn count_send(
 		&mut self,
-		participant: &str,
+		sender: String,
 		kind: &str,
 		content: &str,
 		recipients: BTreeSet<String>,
 	) -> Option<HoldReason> {
-		let counts = self.send_counts.entry(participant.into()).or_default();
+		let counts = self.send_counts.entry(sender).or_default();
 		let mut reason = None;
 		for recipient in recipients {
 			if let Some(send) = counts.iter_mut().find(|send| {

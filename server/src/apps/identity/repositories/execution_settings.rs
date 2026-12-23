@@ -1,6 +1,12 @@
 //! A Tenant's execution settings (#1009). A Tenant that never stored them uses
 //! the defaults at revision 0.
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+};
 use aidash_domain::run_state::{LEASE_RECOVERY_LIMIT, LEASE_RECOVERY_LIMITS};
 use aidash_domain::scratch::execution_pod::{
 	EffectivePodCapacity, PodCapacityOverride, PodCapacityPolicy,
@@ -8,8 +14,7 @@ use aidash_domain::scratch::execution_pod::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 
 const TABLE: &str = "tenant_execution_settings";
@@ -45,17 +50,30 @@ impl Default for Stored {
 	}
 }
 
-async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str, lock: LockType) -> Result<()> {
+async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str, lock: LockMode) -> Result<()> {
 	let query = Query::select()
 		.column(Alias::new("name"))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant))
-		.lock(lock)
-		.to_string(PostgresQueryBuilder);
-	if native::query(&query)
-		.fetch_optional(&mut *tx)
-		.await?
-		.is_none()
+		.to_owned();
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	// A reader's key share conflicts only with a settings change, so it may
+	// come late. A change takes the row before it needs anything later.
+	let behavior = match lock {
+		LockMode::KeyShare => lock_order::late_in(tx, LockResource::Tenants, &keys).await?,
+		_ => None,
+	};
+	if lock_order::query_optional(
+		&mut *tx,
+		LockResource::Tenants,
+		keys,
+		lock,
+		behavior,
+		query,
+		None,
+	)
+	.await?
+	.is_none()
 	{
 		return Err(Error::NotFound("tenant not found".into()));
 	}
@@ -63,6 +81,7 @@ async fn lock_tenant(tx: &mut dyn TransactionExecutor, tenant: &str, lock: LockT
 }
 
 async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> {
+	// orm-query-exception: `Stored` decodes the columns, defaults included, itself
 	let query = Query::select()
 		.columns(
 			[
@@ -114,7 +133,7 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 }
 
 pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> {
-	lock_tenant(tx, tenant, LockType::KeyShare).await?;
+	lock_tenant(tx, tenant, LockMode::KeyShare).await?;
 	read(tx, tenant).await
 }
 
@@ -128,10 +147,9 @@ pub(crate) async fn tool_disabled(
 	if !aidash_application::registry::system::switchable(entry) {
 		return Ok(false);
 	}
-	let settings = get(tx, tenant).await?;
+	let disabled = disabled_preinstalled_tools(tx, tenant).await?;
 	Ok(aidash_domain::tool::preinstalled::disabled(
-		&entry.id,
-		&settings.disabled_preinstalled_tools,
+		&entry.id, &disabled,
 	))
 }
 
@@ -142,6 +160,16 @@ pub(crate) async fn topology_max_rounds(
 	tenant: &str,
 ) -> Result<u32> {
 	Ok(read(tx, tenant).await?.topology_max_rounds)
+}
+
+/// Disabled preinstalled tool IDs read from the transaction snapshot without
+/// locking `Tenants` (160), so catalog reads after `AuthorizationCredentials`
+/// (520), `AuthorizationCatalog` (920), or `Registry` (1300) stay ordered.
+pub(crate) async fn disabled_preinstalled_tools(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<Vec<String>> {
+	Ok(read(tx, tenant).await?.disabled_preinstalled_tools)
 }
 
 fn decode_task_pod(value: Option<serde_json::Value>) -> Result<PodCapacityOverride> {
@@ -208,7 +236,7 @@ pub(crate) async fn set(
 			LEASE_RECOVERY_LIMITS.end()
 		)));
 	}
-	lock_tenant(tx, tenant, LockType::Update).await?;
+	lock_tenant(tx, tenant, LockMode::Update).await?;
 	let stored = read(tx, tenant).await?;
 	let current = stored.revision;
 	let archive = update.journal_archive.unwrap_or(stored.journal_archive);

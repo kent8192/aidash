@@ -10,7 +10,9 @@ use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
 	recovery::{Attempt, Outcome, Settlement, Stage, SummaryAllowance, SummaryScope},
 };
-use aidash_server::{domain::Run, federation::Federation, store::Store};
+use aidash_server::{
+	database::lock_order::LockResource, domain::Run, federation::Federation, store::Store,
+};
 use common::{
 	ApplicationFixture, TestApplication, bootstrap_subject, cleanup, native_application, request,
 };
@@ -167,7 +169,12 @@ async fn saves_journal_original_events_with_their_origin(
 	project(&mut run, 3, 2);
 	// Act
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	// Assert
@@ -187,7 +194,12 @@ async fn saves_journal_original_events_with_their_origin(
 	run.context.push(event(4));
 	// Act
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	// Assert: the journal keeps the originals; the projection is lossy.
@@ -334,12 +346,24 @@ async fn a_remote_run_reads_only_its_own_journal(
 	let (_policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (remote, remote_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
-	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")
-		.bind("aidash://elsewhere")
-		.bind(remote.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			remote.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("home_node", "aidash://elsewhere").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(remote.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	f.store
 		.export(&TEST_FIXTURE, remote.id, remote.id, None)
 		.await
@@ -384,7 +408,12 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let first = attempt(&run, 1, 2);
@@ -465,7 +494,12 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let mut compacted = run.clone();
@@ -623,13 +657,10 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 }
 
 /// Source checkpoints adopt their stored revision and retain the lease so
-/// the same step can continue after a pinned estimate or thread recovery.
+/// the same step can continue after thread recovery.
 #[rstest::rstest]
-#[case::estimate(false)]
-#[case::thread_recovered(true)]
 #[tokio::test]
 async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
-	#[case] recovered: bool,
 	#[future(awt)]
 	#[from(native_application)]
 	fixture: ApplicationFixture,
@@ -642,41 +673,41 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	run.recovery.degraded.outage = true;
 	run = f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
-	let snapshot =
-		aidash_domain::provider::estimate::EstimateSnapshot::calibrated(run.step, 250_000, 20);
-	run.context.estimate.snapshot = Some(snapshot);
 	let revision = run.revision;
 	// Act
-	if recovered {
-		run.recovery.degraded.recovered();
-		ExecutionStore::recover_sources(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
-			.await
-			.unwrap();
-	} else {
-		ExecutionStore::pin_estimate(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
-			.await
-			.unwrap();
-	}
-	// Assert: the saved revision is adopted, the lease still admits the step's
-	// next save, and a reload reads the snapshot.
-	assert_eq!(run.revision, revision + 1);
-	assert_eq!(run.recovery.degraded.outage, !recovered);
-	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+	run.recovery.degraded.recovered();
+	ExecutionStore::recover_sources(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
 		.await
 		.unwrap();
-	assert_eq!(
-		f.store
+	// Assert: the saved revision is adopted, the lease still admits the step's
+	// next save, and a reload sees recovery.
+	assert_eq!(run.revision, revision + 1);
+	assert!(!run.recovery.degraded.outage);
+	f.store
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
+		.unwrap();
+	assert!(
+		!f.store
 			.run(&TEST_FIXTURE, run.id)
 			.await
 			.unwrap()
-			.context
-			.estimate
-			.snapshot,
-		Some(snapshot)
+			.recovery
+			.degraded
+			.outage
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
@@ -707,12 +738,22 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 	});
 	run.context.push(event(2));
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	run.context.history.clear();
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let (status, details) = request(
@@ -810,33 +851,44 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 		..Default::default()
 	};
 	let policy = json!({"type":"disabled"});
-	let first = AdmittedAccess {
-		store: f.store.clone(),
-	}
-	.provider_container(&context, &policy)
-	.await
-	.unwrap();
+	let first =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			AdmittedAccess {
+				store: f.store.clone(),
+			}
+			.provider_container(outside, &context, &policy)
+			.await
+		}))
+		.await
+		.unwrap();
 	assert_eq!(first, format!("aidash_{}", run.id.simple()));
 	let recovered = AdmittedAccess {
 		store: f.store.clone(),
 	};
 	assert_eq!(
-		recovered
-			.provider_container(&context, &policy)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			recovered
+				.provider_container(outside, &context, &policy)
+				.await
+		}))
+		.await
+		.unwrap(),
 		first
 	);
 	assert!(
-		recovered
-			.provider_container(
-				&context,
-				&json!({"type":"allowlist","allowed_domains":["example.com"]})
-			)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("NETWORK_CHANGED")
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			recovered
+				.provider_container(
+					outside,
+					&context,
+					&json!({"type":"allowlist","allowed_domains":["example.com"]}),
+				)
+				.await
+		}))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("NETWORK_CHANGED")
 	);
 	let scope = TenancyScope::tenant("acme").unwrap();
 	for (phase, control) in [
@@ -859,12 +911,17 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 			.await
 			.unwrap();
 		assert!(
-			recovered
-				.provider_container(&context, &policy)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("RUN_ENDED")
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					recovered
+						.provider_container(outside, &context, &policy)
+						.await
+				}
+			))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("RUN_ENDED")
 		);
 		let pin = f
 			.store
@@ -958,7 +1015,12 @@ async fn default_summary_allowance_releases_proven_pre_dispatch_failures(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let store = f.store.for_run(TEST_FIXTURE);
@@ -1025,7 +1087,12 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 	let pool = f.store.pool.fixture_driver();
 	project(&mut run, 3, 1);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
 		.await
 		.unwrap();
 	let clear = "DELETE FROM run_context_events WHERE run_id = $1";
@@ -1056,7 +1123,12 @@ async fn journal_lifecycle_preserves_sequence_and_refuses_late_saves(
 			.unwrap();
 		assert!(matches!(
 			f.store
-				.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+				.save_run(
+					&TEST_FIXTURE,
+					&run,
+					worker,
+					aidash_domain::run_state::RunEventKind::SourcesObserved
+				)
 				.await,
 			Err(aidash_server::Error::JournalExpired)
 		));
@@ -1113,7 +1185,7 @@ async fn journal_lifecycle_terminal_save(
 	#[from(native_application)]
 	fixture: ApplicationFixture,
 ) {
-	use aidash_domain::run_state::{RunState, TerminalState};
+	use aidash_domain::run_state::{RunEventKind, RunState, TerminalState};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
@@ -1127,13 +1199,20 @@ async fn journal_lifecycle_terminal_save(
 		tx.commit().await.unwrap();
 	}
 	project(&mut run, 3, 0);
-	run.state = match phase {
-		"COMPLETED" => RunState::Completed(TerminalState {}),
-		"FAILED" => RunState::Failed(TerminalState {}),
-		_ => RunState::Cancelled(TerminalState {}),
+	let kind;
+	(run.state, kind) = match phase {
+		"COMPLETED" => (
+			RunState::Completed(TerminalState {}),
+			RunEventKind::Completed,
+		),
+		"FAILED" => (RunState::Failed(TerminalState {}), RunEventKind::Failed),
+		_ => (
+			RunState::Cancelled(TerminalState {}),
+			RunEventKind::Cancelled,
+		),
 	};
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.finished")
+		.save_run(&TEST_FIXTURE, &run, worker, kind)
 		.await
 		.unwrap();
 	let metadata: (String, String, i64, bool) = sqlx::query_as(
@@ -1144,27 +1223,30 @@ async fn journal_lifecycle_terminal_save(
 	cleanup(f, &url, &schema).await;
 }
 
-async fn seed_or_reuse_subnode(f: &Federation, run: &Run) -> Uuid {
-	let pool = f.store.pool.fixture_driver();
-	let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM subnodes WHERE thread_id=$1")
-		.bind(run.thread_id)
-		.fetch_optional(pool)
-		.await
-		.unwrap();
-	match existing {
-		Some(id) => {
-			sqlx::query(
-				"UPDATE subnodes SET creator_run_id=$2, state='active', ended_reason=NULL, ended_at=NULL WHERE id=$1",
-			)
-			.bind(id)
-			.bind(run.id)
-			.execute(pool)
-			.await
-			.unwrap();
-			id
-		}
-		None => late_subnode::seed_subnode(f, run.id, &[]).await,
-	}
+/// Change one row that `lock_order` guards, as a fixture.
+async fn set(
+	store: &Store,
+	resource: aidash_server::database::lock_order::LockResource,
+	id: Uuid,
+	build: impl FnOnce(&mut reinhardt::query::UpdateStatement),
+) {
+	use aidash_server::database::lock_order::{LockKey, LockMode, execute_update_for_mode};
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let changed = execute_update_for_mode(
+		&mut *tx,
+		resource,
+		vec![LockKey::Uuid(id)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			build(update);
+			update.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(changed, 1);
+	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]
@@ -1185,39 +1267,132 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 		.journal_context(&run, worker)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE task_executions SET phase='FAILED', control='PAUSED' WHERE id=$1")
-		.bind(run.id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("phase"), "FAILED")
+					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
-	sqlx::query("UPDATE task_executions SET control='ACTIVE' WHERE id=$1")
-		.bind(run.id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control"), "ACTIVE")
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(released(&f.store, run.id).await);
-	let subnode = seed_or_reuse_subnode(&f, &run).await;
-	sqlx::query("UPDATE tasks SET journal_range=$2 WHERE id=$1")
-		.bind(run.task_id)
-		.bind(json!({"from_seq":1,"through_seq":3}))
-		.execute(pool)
+	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("journal_range"),
+						json!({"from_seq":1,"through_seq":3}),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.task_id)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
-	sqlx::query(
-		"UPDATE subnodes SET state='dissolved', ended_reason='dissolved', ended_at=now() WHERE id=$1",
-	)
-	.bind(subnode)
-	.execute(pool)
-	.await
-	.unwrap();
-	assert!(released(&f.store, run.id).await);
-	sqlx::query("UPDATE tasks SET work_queue_item_task_id=id WHERE id=$1")
-		.bind(run.task_id)
-		.execute(pool)
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(subnode)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("state"), "dissolved")
+					.value(reinhardt::query::Alias::new("ended_reason"), "dissolved")
+					.value_expr(
+						reinhardt::query::Alias::new("ended_at"),
+						reinhardt::query::Expr::cust("now()"),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(subnode)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert!(released(&f.store, run.id).await);
+	{
+		let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("work_queue_item_task_id"),
+						run.task_id,
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.task_id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	assert!(!released(&f.store, run.id).await);
 	sqlx::query("INSERT INTO subnode_journal_items (subnode,tenant,node,card,queue,item,child_task,status,record) SELECT thread_id,tenant,node,thread_id,'evidence','page',task_id,'running','{}' FROM task_executions WHERE id=$1")
 		.bind(run.id).execute(pool).await.unwrap();
@@ -1280,12 +1455,10 @@ async fn due_journal(f: &Federation, token: &str, n: u64) -> Run {
 	}
 	use aidash_domain::run_state::{RunState, TerminalState, encode};
 	let pending = encode(&RunState::Failed(TerminalState {}), &Default::default()).unwrap();
-	sqlx::query("UPDATE task_executions SET phase='FAILED', pending=$2 WHERE id=$1")
-		.bind(run.id)
-		.bind(pending)
-		.execute(db)
-		.await
-		.unwrap();
+	set(&f.store, LockResource::TaskExecutions, run.id, |update| {
+		update.value("phase", "FAILED").value("pending", pending);
+	})
+	.await;
 	sqlx::query(
 		"UPDATE run_context_journals SET grace_until=now(), hard_ttl_at=now() WHERE run_id=$1",
 	)
@@ -1392,14 +1565,31 @@ async fn journal_lifecycle_archive_read_revocation_and_expiration(
 		store.export(&TEST_FIXTURE, denied.id, a.id, None).await,
 		Err(aidash_application::Error::Forbidden)
 	));
-	let key: String =
-		sqlx::query_scalar("SELECT archive_digest FROM run_context_journals WHERE run_id=$1")
-			.bind(a.id)
-			.fetch_one(db)
-			.await
-			.unwrap();
 	store.erase_run_journal("acme", a.id).await.unwrap();
-	assert!(!blobs.exists("acme", key.parse().unwrap()).await.unwrap());
+	// Nothing names the archive any more, so blob collection removes it.
+	let erased: bool = sqlx::query_scalar(
+		"SELECT journal_state='Erased' AND archive_digest IS NULL AND NOT purge_pending \
+		 AND NOT erasure_pending FROM run_context_journals WHERE run_id=$1",
+	)
+	.bind(a.id)
+	.fetch_one(db)
+	.await
+	.unwrap();
+	assert!(erased);
+	assert!(matches!(
+		store.export(&TEST_FIXTURE, a.id, a.id, None).await,
+		Err(aidash_application::Error::JournalExpired)
+	));
+	// The reader holds a copy. The Run that was refused does not.
+	for (run, expected) in [(&reader, "Erased"), (&denied, "Active")] {
+		let state: String =
+			sqlx::query_scalar("SELECT journal_state FROM run_context_journals WHERE run_id=$1")
+				.bind(run.id)
+				.fetch_one(db)
+				.await
+				.unwrap();
+		assert_eq!(state, expected);
+	}
 	drop(store);
 	cleanup(f, &url, &schema).await;
 }
@@ -1463,6 +1653,7 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 	#[from(native_application)]
 	fixture: ApplicationFixture,
 ) {
+	use aidash_domain::run_state::{RunEventKind, RunState, TerminalState};
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
 	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
@@ -1472,160 +1663,87 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
+	let id = run.id;
 	let db = f.store.pool.fixture_driver();
-	let subnode = seed_or_reuse_subnode(&f, &run).await;
-	sqlx::query("UPDATE tasks SET work_queue_item_task_id=id WHERE id=$1")
-		.bind(run.task_id)
-		.execute(db)
-		.await
-		.unwrap();
+	set(&f.store, LockResource::Tasks, run.task_id, |update| {
+		update
+			.value("work_queue_item_task_id", run.task_id)
+			.value("goal_verdicts", json!([{"reason":"observation 1"}]))
+			.value("goal_history", json!([{"reason":"observation 2"}]))
+			.value("outcome_reason", "observation 3");
+	})
+	.await;
 	sqlx::query(
 		"INSERT INTO subnode_journal_items(subnode,tenant,node,card,queue,item,child_task, \
 		 status,record) SELECT thread_id,tenant,node,thread_id,'evidence','page',task_id, \
 		 'running',$2 FROM task_executions WHERE id=$1",
 	)
-	.bind(run.id)
+	.bind(id)
 	.bind(json!({"summary":"observation 2"}))
 	.execute(db)
 	.await
 	.unwrap();
-	let source = Uuid::new_v4();
-	let doc = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision, \
-		 scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1, \
-		 'personal','complete',false,0,'{}')",
-	)
-	.bind(source)
-	.bind(run.id.to_string())
-	.execute(db)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO memory_documents(id,tenant,scope_kind,virtual_path,doc_kind,title,body, \
-		 maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1, \
-		 'acme','tenant','episode.md','episode','journal','observation 1','episode', \
-		 'recorded',1,false,'{}',now(),now())",
-	)
-	.bind(doc)
-	.execute(db)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO memory_document_versions(id,tenant,document_id,revision,body,metadata, \
-		 editor_kind,reason,idempotency_key,created_at) VALUES (gen_random_uuid(),'acme',$1,1, \
-		 'observation 1','{}','host','episode','initial',now())",
-	)
-	.bind(doc)
-	.execute(db)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO memory_document_sources(id,tenant,document_id,document_revision, \
-		 source_id,source_revision) VALUES (gen_random_uuid(),'acme',$1,1,$2,1)",
-	)
-	.bind(doc)
-	.bind(source)
-	.execute(db)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO memory_amendments(id,tenant,document_id,stable_section_id,exact_wording, \
-		 applicability,author_subject,confirmed_by,confirmed_at,inherited_provenance) \
-		 VALUES(gen_random_uuid(),'acme',$1,'a','observation 2','release','alice','alice', \
-		 now(),$2)",
-	)
-	.bind(doc)
-	.bind(json!([{"source_id":source,"source_revision":1}]))
-	.execute(db)
-	.await
-	.unwrap();
-	// Hold the second-stage lock. The tombstone must already deny reads
-	// while the active execution and its bytes still exist.
-	let mut lock = db.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id=$1 FOR NO KEY UPDATE")
-		.bind(run.id)
-		.execute(&mut *lock)
-		.await
-		.unwrap();
-	let store = f.store.clone();
-	let id = run.id;
-	let erase = tokio::spawn(async move { store.erase_run_journal("acme", id).await });
-	tokio::time::timeout(std::time::Duration::from_secs(10), async {
-		loop {
-			let erased: bool = sqlx::query_scalar(
-				"SELECT journal_state='Erased' FROM run_context_journals WHERE run_id=$1",
-			)
-			.bind(id)
-			.fetch_one(db)
-			.await
-			.unwrap();
-			if erased {
-				break;
-			}
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.unwrap();
-	assert_eq!(journal_rows(&f.store, id).await.len(), 3);
+
+	// The worker still holds the Run. Its journal is closed to readers at once,
+	// and nothing is redacted that the worker could write again.
+	f.store.erase_run_journal("acme", id).await.unwrap();
 	assert!(matches!(
 		f.store.export(&TEST_FIXTURE, id, id, None).await,
 		Err(aidash_application::Error::JournalExpired)
 	));
-	lock.commit().await.unwrap();
-	erase.await.unwrap().unwrap();
-	let redacted: bool = sqlx::query_scalar(
-		"SELECT d.revoked AND d.body='' AND a.erased_at IS NOT NULL AND a.exact_wording=''
- AND NOT EXISTS(SELECT 1 FROM memory_document_versions WHERE document_id=d.id)
- FROM memory_documents d JOIN memory_amendments a ON d.id=a.document_id WHERE d.id=$1",
+	assert_eq!(journal_rows(&f.store, id).await.len(), 3);
+	let pending: (String, bool, bool) = sqlx::query_as(
+		"SELECT r.control, j.erasure_pending, j.maintenance_at > now() FROM task_executions r \
+		 JOIN run_context_journals j ON j.run_id=r.id WHERE r.id=$1",
 	)
-	.bind(doc)
+	.bind(id)
 	.fetch_one(db)
 	.await
 	.unwrap();
-	assert!(redacted);
-	assert!(
-		sqlx::query("UPDATE memory_documents SET revoked=false, body='stale' WHERE id=$1")
-			.bind(doc)
-			.execute(db)
-			.await
-			.is_err()
-	);
-	assert!(
-		sqlx::query("UPDATE task_executions SET context=$2 WHERE id=$1")
-			.bind(id)
-			.bind(serde_json::to_value(&run.context).unwrap())
-			.execute(db)
-			.await
-			.is_err()
-	);
-	let fenced: bool = sqlx::query_scalar(
-		"SELECT s.do_not_relearn AND s.status='revoked' AND s.revocation_kind='erasure' AND \
-		 EXISTS(SELECT 1 FROM memory_revocation_fences f WHERE f.source_id=s.id AND \
-		 f.fence_epoch=s.fence_epoch) FROM memory_sources s WHERE id=$1",
+	assert_eq!(pending, ("CANCELLED".into(), true, true));
+	let (status, details) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/executions/{id}"),
+		Value::Null,
 	)
-	.bind(source)
-	.fetch_one(db)
-	.await
-	.unwrap();
-	assert!(fenced);
+	.await;
+	assert_eq!(status, 200, "{details}");
+	assert_eq!(details["journal_state"], "Erased");
+	assert_eq!(details["run"]["context"], Value::Null);
+	assert!(!details.to_string().contains("observation"), "{details}");
+	let mut stale = run.clone();
+	stale.context.push(event(4));
 	assert!(
-		sqlx::query(
-			"UPDATE memory_sources SET status='pending',revocation_kind=NULL,do_not_relearn=false \
-		 WHERE id=$1",
-		)
-		.bind(source)
+		f.store
+			.save_run(&TEST_FIXTURE, &stale, worker, "execution.sources_observed")
+			.await
+			.is_err()
+	);
+
+	// The worker ends the cancelled Run, and maintenance completes the erasure.
+	run.state = RunState::Cancelled(TerminalState {});
+	f.store
+		.save_run(&TEST_FIXTURE, &run, worker, RunEventKind::Cancelled)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE run_context_journals SET maintenance_at=NULL WHERE run_id=$1")
+		.bind(id)
 		.execute(db)
 		.await
-		.is_err()
-	);
-	let state: (String, bool, Value) =
-		sqlx::query_as("SELECT phase,lease_owner IS NULL,context FROM task_executions WHERE id=$1")
-			.bind(id)
-			.fetch_one(db)
-			.await
-			.unwrap();
+		.unwrap();
+	f.store.sweep_context_journals().await.unwrap();
+	assert!(journal_rows(&f.store, id).await.is_empty());
+	let state: (String, bool, Value) = sqlx::query_as(
+		"SELECT r.phase, j.journal_state='Erased' AND NOT j.erasure_pending AND NOT \
+		 j.purge_pending AND j.provider_activity_summary IS NULL, r.context FROM \
+		 task_executions r JOIN run_context_journals j ON j.run_id=r.id WHERE r.id=$1",
+	)
+	.bind(id)
+	.fetch_one(db)
+	.await
+	.unwrap();
 	assert_eq!(
 		state,
 		(
@@ -1634,26 +1752,20 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 			serde_json::to_value(aidash_domain::context::Context::default()).unwrap()
 		)
 	);
-	let dissolved: bool = sqlx::query_scalar("SELECT state='dissolved' FROM subnodes WHERE id=$1")
-		.bind(subnode)
-		.fetch_one(db)
-		.await
-		.unwrap();
-	assert!(dissolved);
-	let item: (String, Value) =
-		sqlx::query_as("SELECT status,record FROM subnode_journal_items WHERE child_task=$1")
+	let task: (Option<Value>, Option<Value>, Option<String>) =
+		sqlx::query_as("SELECT goal_verdicts, goal_history, outcome_reason FROM tasks WHERE id=$1")
 			.bind(run.task_id)
 			.fetch_one(db)
 			.await
 			.unwrap();
-	assert_eq!(item, ("cancelled".into(), json!({"status":"cancelled"})));
-	run.context.push(event(4));
-	assert!(
-		f.store
-			.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
+	assert_eq!(task, (None, None, None));
+	let record: Value =
+		sqlx::query_scalar("SELECT record FROM subnode_journal_items WHERE child_task=$1")
+			.bind(run.task_id)
+			.fetch_one(db)
 			.await
-			.is_err()
-	);
+			.unwrap();
+	assert_eq!(record, json!({}));
 	f.store.erase_run_journal("acme", id).await.unwrap();
 	assert!(journal_rows(&f.store, id).await.is_empty());
 	cleanup(f, &url, &schema).await;
@@ -1670,11 +1782,10 @@ async fn journal_lifecycle_expiration_preserves_finalized_item(
 	let (_, token) = bootstrap_subject(&f, &fixture.application, "http://127.0.0.1:9").await;
 	let run = due_journal(&f, &token, 2).await;
 	let db = f.store.pool.fixture_driver();
-	sqlx::query("UPDATE tasks SET work_queue_item_task_id=id WHERE id=$1")
-		.bind(run.task_id)
-		.execute(db)
-		.await
-		.unwrap();
+	set(&f.store, LockResource::Tasks, run.task_id, |update| {
+		update.value("work_queue_item_task_id", run.task_id);
+	})
+	.await;
 	let proof = json!({"verified_bytes":2048,"status":"completed"});
 	sqlx::query(
 		"INSERT INTO subnode_journal_items(subnode,tenant,node,card,queue,item,child_task, \
@@ -1723,7 +1834,10 @@ mod fault_injection {
 	use super::*;
 	use aidash_application::{
 		Result,
-		ports::blob_store::{BlobReader, BlobStore, PutResult, memory::MemoryBlobStore},
+		ports::blob_store::{
+			BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+			memory::MemoryBlobStore,
+		},
 	};
 	use aidash_domain::capabilities::Digest;
 	use std::{
@@ -1759,7 +1873,37 @@ mod fault_injection {
 			k: Digest,
 			r: Option<Range<u64>>,
 		) -> Result<Option<BlobReader>> {
-			let input = self.inner.get(t, k, r).await?;
+			self.inner.get(t, k, r).await
+		}
+		async fn exists(&self, t: &str, k: Digest) -> Result<bool> {
+			self.inner.exists(t, k).await
+		}
+		async fn delete(&self, t: &str, k: Digest) -> Result<()> {
+			self.inner.delete(t, k).await
+		}
+		async fn delete_tenant(&self, t: &str) -> Result<()> {
+			self.inner.delete_tenant(t).await
+		}
+		async fn put_if_absent_at(
+			&self,
+			io: OutsideIo<'_>,
+			t: &str,
+			k: Digest,
+			n: u64,
+			g: StorageGeneration,
+			b: BlobReader,
+		) -> Result<PutResult> {
+			self.inner.put_if_absent_at(io, t, k, n, g, b).await
+		}
+		async fn get_at(
+			&self,
+			io: OutsideIo<'_>,
+			t: &str,
+			k: Digest,
+			g: StorageGeneration,
+			r: Option<Range<u64>>,
+		) -> Result<Option<BlobReader>> {
+			let input = self.inner.get_at(io, t, k, g, r).await?;
 			let index = self.reads.fetch_add(1, Ordering::SeqCst);
 			if index >= 2 {
 				return Ok(input);
@@ -1774,14 +1918,42 @@ mod fault_injection {
 			}
 			Ok(Some(Box::pin(std::io::Cursor::new(bytes))))
 		}
-		async fn exists(&self, t: &str, k: Digest) -> Result<bool> {
-			self.inner.exists(t, k).await
+		async fn exists_at(
+			&self,
+			io: OutsideIo<'_>,
+			t: &str,
+			k: Digest,
+			g: StorageGeneration,
+		) -> Result<bool> {
+			self.inner.exists_at(io, t, k, g).await
 		}
-		async fn delete(&self, t: &str, k: Digest) -> Result<()> {
-			self.inner.delete(t, k).await
+		async fn delete_at(
+			&self,
+			io: OutsideIo<'_>,
+			t: &str,
+			k: Digest,
+			g: StorageGeneration,
+		) -> Result<()> {
+			self.inner.delete_at(io, t, k, g).await
 		}
-		async fn delete_tenant(&self, t: &str) -> Result<()> {
-			self.inner.delete_tenant(t).await
+		async fn stage_stream_at(
+			&self,
+			io: OutsideIo<'_>,
+			t: &str,
+			b: BlobReader,
+		) -> Result<StagedBlob> {
+			self.inner.stage_stream_at(io, t, b).await
+		}
+		async fn publish_staged_at(
+			&self,
+			io: OutsideIo<'_>,
+			b: StagedBlob,
+			g: StorageGeneration,
+		) -> Result<PutResult> {
+			self.inner.publish_staged_at(io, b, g).await
+		}
+		async fn abort_staged_at(&self, io: OutsideIo<'_>, b: StagedBlob) -> Result<()> {
+			self.inner.abort_staged_at(io, b).await
 		}
 	}
 

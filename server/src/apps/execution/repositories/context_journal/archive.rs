@@ -1,9 +1,25 @@
-//! ADR 0219. A Closed journal can have a staged digest, but only Archived
-//! publishes it. Persist the key before I/O so a crash leaves recoverable work.
-use super::{EVENTS, HistoryEntry};
-use crate::{Error, Result, database::native, store::Store};
+//! Moves Closed journals out of PostgreSQL (ADR 0243). An archive is staged like
+//! every other Tenant blob (ADR 0255): its bytes are uploaded and read back without
+//! an open transaction, and the transaction that publishes the archive makes the
+//! journal row their owner. Expiry and erasure only clear that row. The blob
+//! collection then deletes the bytes and returns their quota.
+use super::{EVENTS, HistoryEntry, has_memory_notice};
+use crate::{
+	Error, Result,
+	apps::execution::repositories::blob_fencing::{
+		self,
+		staging::{self, Planned, Purpose, Reservations},
+	},
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native::{self, Transaction},
+		provider_io,
+	},
+	store::Store,
+};
 use aidash_application::{
-	ports::blob_store::BlobStore,
+	OutsideTx,
+	ports::blob_store::{BlobReader, BlobSource, FencedBlobs, StorageGeneration},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::{
@@ -12,23 +28,32 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Duration, Utc};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use futures_util::{StreamExt, stream};
-use reinhardt::{
-	db::backends::TransactionExecutor,
-	query::{
-		Condition, Expr, ExprTrait, Func, IntoIden as _, LockType, Order, PostgresQueryBuilder,
-		Query, QueryStatementBuilder, SimpleExpr,
-	},
+use reinhardt::query::{
+	Condition, Expr, ExprTrait, Func, IntoIden as _, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr, UpdateStatement,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::io::{BufRead, BufReader, Write};
-use tokio::io::AsyncReadExt;
+use std::{
+	collections::HashMap,
+	io::{BufRead, BufReader, Write},
+	num::NonZeroUsize,
+	sync::Arc,
+};
 use uuid::Uuid;
 
 pub(super) const JOURNALS: &str = "run_context_journals";
+/// Events deleted per transaction.
 const BATCH: u64 = 128;
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Runs handled at once.
+const WIDTH: usize = 2;
+/// Runs found per pass.
+const PAGE: u64 = 64;
+/// Hard TTL of a journal that was closed without one.
+const HARD_TTL_DAYS: i64 = 14;
+const UPLOAD: std::time::Duration = std::time::Duration::from_secs(300);
+const DOWNLOAD: std::time::Duration = std::time::Duration::from_secs(30);
+const PASS: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn corrupt() -> Error {
 	Error::Invalid("Context Journal archive integrity mismatch".into())
@@ -82,109 +107,146 @@ fn decode(run: Uuid, last: i64, bytes: Vec<u8>) -> Result<Vec<HistoryEntry>> {
 	Ok(entries)
 }
 
-async fn verified(blobs: &dyn BlobStore, tenant: &str, key: Digest, size: u64) -> Result<Vec<u8>> {
-	let input = blobs.get(tenant, key, None).await?.ok_or_else(corrupt)?;
-	let mut bytes = Vec::new();
-	input
-		.take(size.saturating_add(1))
-		.read_to_end(&mut bytes)
-		.await?;
-	if bytes.len() as u64 != size || digest(&bytes) != key {
-		return Err(corrupt());
+/// The compressed archive, held in memory for its upload.
+struct Archive(Digest, Arc<Vec<u8>>);
+
+#[async_trait::async_trait]
+impl BlobSource for Archive {
+	async fn open(&self, digest: Digest, _size: u64) -> aidash_application::Result<BlobReader> {
+		if digest != self.0 {
+			return Err(aidash_application::Error::NotFound(format!(
+				"journal archive {digest}"
+			)));
+		}
+		Ok(Box::pin(std::io::Cursor::new(self.1.as_ref().clone())))
 	}
-	Ok(bytes)
+}
+
+/// Where the archive of a journal is stored. Two reads that return the same
+/// reference saw the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Reference {
+	tenant: String,
+	run: Uuid,
+	digest: Digest,
+	generation: StorageGeneration,
+	size: u64,
+	last: i64,
 }
 
 async fn policy(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut Transaction,
 	tenant: &str,
 ) -> Result<crate::apps::identity::repositories::execution_settings::Stored> {
-	crate::apps::identity::repositories::execution_settings::get(tx, tenant).await
+	crate::apps::identity::repositories::execution_settings::get(&mut **tx, tenant).await
 }
 
-async fn due(tx: &mut dyn TransactionExecutor, row: &native::Row) -> Result<bool> {
+fn due(row: &native::Row, days: u32) -> Result<bool> {
 	let archived: DateTime<Utc> = row.try_get("archived_at")?;
-	let tenant: String = row.try_get("tenant")?;
-	let days = policy(tx, &tenant).await?.journal_archive_days;
 	Ok(archived + Duration::days(days.into()) <= Utc::now())
 }
 
-impl Store {
-	// Only called inside the existing authorized Journal and inspection paths.
-	pub(crate) async fn archived_entries(
-		&self,
-		tx: &mut dyn TransactionExecutor,
-		run: Uuid,
-	) -> Result<Option<Vec<HistoryEntry>>> {
-		let sql = Query::select()
-			.columns([
-				"tenant",
-				"journal_state",
-				"last_seq",
-				"archive_digest",
-				"archive_bytes",
-				"archived_at",
-			])
-			.from(JOURNALS)
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_owned();
-		// Pin the hot path in one round trip. Never hold this lock over a GET.
-		if native::query(
-			&sql.clone()
-				.and_where(Expr::col("journal_state").is_in(["Active", "Closed"]))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut *tx)
-		.await?
-		.is_some()
-		{
-			return Ok(None);
-		}
-		let row = native::query(&sql.to_string(PostgresQueryBuilder))
-			.fetch_one(&mut *tx)
-			.await?;
-		if row.try_get::<JournalState>("journal_state")? != JournalState::Archived
-			|| due(tx, &row).await?
-		{
-			return Err(Error::JournalExpired);
-		}
-		let key = row
-			.try_get::<String>("archive_digest")?
-			.parse()
-			.map_err(|_| corrupt())?;
-		let tenant: String = row.try_get("tenant")?;
-		let last = row.try_get("last_seq")?;
-		let size = row.try_get("archive_bytes")?;
-		let blobs = self.capabilities.blob_store().await?;
-		let result = tokio::time::timeout(TIMEOUT, verified(&*blobs, &tenant, key, size)).await;
-		// Don't hold the journal lock over external I/O. Even a concurrent delete
-		// that failed the GET must surface as journal_expired.
-		let mut sql = sql;
-		let current = native::query(&sql.lock(LockType::Share).to_string(PostgresQueryBuilder))
-			.fetch_one(&mut *tx)
-			.await?;
-		if current.try_get::<JournalState>("journal_state")? != JournalState::Archived
-			|| due(tx, &current).await?
-		{
-			return Err(Error::JournalExpired);
-		}
-		let bytes =
-			result.map_err(|_| Error::Unavailable("journal download timed out".into()))??;
-		Ok(Some(
-			tokio::task::spawn_blocking(move || decode(run, last, bytes))
+/// The archive that holds the events of this journal, or `None` while PostgreSQL
+/// has them. The row stays locked until the caller's transaction ends, so no
+/// maintenance removes the events before they are read.
+pub(super) async fn reference(tx: &mut Transaction, run: Uuid) -> Result<Option<Reference>> {
+	let row = locked(tx, run, LockMode::Share).await?;
+	match row.try_get::<JournalState>("journal_state")? {
+		JournalState::Active | JournalState::Closed => return Ok(None),
+		JournalState::Archived => {}
+		JournalState::Expired | JournalState::Erased => return Err(Error::JournalExpired),
+	}
+	let tenant: String = row.try_get("tenant")?;
+	if due(&row, policy(tx, &tenant).await?.journal_archive_days)? {
+		return Err(Error::JournalExpired);
+	}
+	let key: String = row.try_get("archive_digest")?;
+	let size: i64 = row.try_get("archive_bytes")?;
+	let Some((stored, generation)) = blob_fencing::catalogued(tx, &tenant, &key).await? else {
+		return Err(corrupt());
+	};
+	if stored != size {
+		return Err(corrupt());
+	}
+	Ok(Some(Reference {
+		run,
+		digest: key.parse().map_err(|_| corrupt())?,
+		generation,
+		size: u64::try_from(size).map_err(|_| corrupt())?,
+		last: row.try_get("last_seq")?,
+		tenant,
+	}))
+}
+
+/// Download and check an archive. The caller holds no transaction, and checks
+/// the reader's authority and the reference again before it returns anything.
+pub(super) async fn read(store: &Store, archive: Reference) -> Result<Vec<HistoryEntry>> {
+	let blobs = store.capabilities.blob_store().await?;
+	let Reference {
+		tenant,
+		run,
+		digest: key,
+		generation,
+		size,
+		last,
+	} = archive;
+	let bytes = provider_io::blob_io(move |outside| {
+		Box::pin(async move {
+			let deadline = outside.deadline(DOWNLOAD);
+			deadline
+				.run(async {
+					let mut bytes = Vec::new();
+					blobs
+						.read_generation(outside, &tenant, key, generation, None, &mut bytes)
+						.await?
+						.ok_or_else(|| Error::Unavailable("journal archive is missing".into()))?;
+					Ok::<_, Error>(bytes)
+				})
 				.await
-				.map_err(|e| Error::Internal(e.to_string()))??,
-		))
+				.map_err(|_| Error::Unavailable("journal download timed out".into()))?
+		})
+	})
+	.await?;
+	tokio::task::spawn_blocking(move || {
+		if bytes.len() as u64 != size || digest(&bytes) != key {
+			return Err(corrupt());
+		}
+		decode(run, last, bytes)
+	})
+	.await
+	.map_err(|e| Error::Internal(e.to_string()))?
+}
+
+/// What one transaction read of a journal that may leave PostgreSQL.
+struct Prepared {
+	mode: ArchiveMode,
+	hard: bool,
+	last: i64,
+	rows: Vec<native::Row>,
+}
+
+impl Store {
+	/// Runs until the server stops.
+	pub(crate) async fn run_journal_maintenance(
+		self,
+		mut stopping: tokio::sync::watch::Receiver<bool>,
+	) -> Result<()> {
+		while !*stopping.borrow() {
+			if let Err(error) = self.sweep_context_journals().await {
+				tracing::warn!(%error, "Context Journal sweep failed");
+			}
+			let _ = tokio::time::timeout(PASS, stopping.changed()).await;
+		}
+		Ok(())
 	}
 
-	/// Discovery is deployment-wide. All per-Run work re-enters the ordinary
-	/// Tenant pool so Database fair share applies to each independent batch.
+	/// Discovery is deployment-wide. All work on a Run re-enters its Tenant's
+	/// scope, so Database fair share applies to each batch.
 	pub async fn sweep_context_journals(&self) -> Result<()> {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 		let now = Utc::now();
-		// Exclude pending extraction and retained archives in discovery itself.
-		// Otherwise a full page of unexpired journals can starve newly due Runs.
+		// Pending extraction and retained archives are left out by the query.
+		// Otherwise a full page of them could hide Runs that became due.
 		let days = Func::coalesce(vec![
 			Expr::col("journal_archive_days").into(),
 			Expr::value(365).into(),
@@ -194,6 +256,27 @@ impl Store {
 			"make_interval".into_iden(),
 			vec![zero(), zero(), zero(), days],
 		);
+		let settled = Condition::all()
+			.add(Expr::col("grace_until").lte(Expr::value(now)))
+			.add(Expr::col("extraction_outcome").is_not_in(["pending", "partial"]));
+		let without_deadline = Condition::all()
+			.add(Expr::col("hard_ttl_at").is_null())
+			.add(Expr::col("closed_at").lte(Expr::value(now - Duration::days(HARD_TTL_DAYS))));
+		let closed = Condition::all()
+			.add(Expr::col("journal_state").eq("Closed"))
+			.add(
+				Condition::any()
+					.add(settled)
+					.add(Expr::col("hard_ttl_at").lte(Expr::value(now)))
+					.add(without_deadline),
+			);
+		let archived = Condition::all()
+			.add(Expr::col("journal_state").eq("Archived"))
+			.add(
+				Expr::col("archived_at")
+					.add(retention)
+					.lte(Expr::value(now)),
+			);
 		let sql = Query::select()
 			.columns([(JOURNALS, "tenant"), (JOURNALS, "run_id")])
 			.from(JOURNALS)
@@ -203,39 +286,8 @@ impl Store {
 			)
 			.cond_where(
 				Condition::any()
-					.add(
-						Condition::all()
-							.add(Expr::col("journal_state").eq("Closed"))
-							.add(
-								Condition::any()
-									.add(
-										Condition::all()
-											.add(Expr::col("grace_until").lte(Expr::value(now)))
-											.add(
-												Expr::col("extraction_outcome")
-													.is_not_in(["pending", "partial"]),
-											),
-									)
-									.add(Expr::col("hard_ttl_at").lte(Expr::value(now)))
-									.add(
-										Condition::all()
-											.add(Expr::col("hard_ttl_at").is_null())
-											.add(
-												Expr::col("closed_at")
-													.lte(Expr::value(now - Duration::days(14))),
-											),
-									),
-							),
-					)
-					.add(
-						Condition::all()
-							.add(Expr::col("journal_state").eq("Archived"))
-							.add(
-								Expr::col("archived_at")
-									.add(retention)
-									.lte(Expr::value(now)),
-							),
-					)
+					.add(closed)
+					.add(archived)
 					.add(Expr::col("purge_pending").eq(true))
 					.add(Expr::col("erasure_pending").eq(true)),
 			)
@@ -245,335 +297,414 @@ impl Store {
 					.add(Expr::col("maintenance_at").lte(Expr::value(now))),
 			)
 			.order_by("maintenance_at", Order::Asc)
-			.order_by("run_id", Order::Asc)
-			.limit(64)
+			.order_by((JOURNALS, "run_id"), Order::Asc)
+			.limit(PAGE)
 			.to_string(PostgresQueryBuilder);
 		let jobs: Vec<(String, Uuid)> = native::query_as(&sql)
 			.columns(&["tenant", "run_id"])
 			.fetch_all(self.pool.in_scope(&scope))
 			.await?;
-		let width = self.pool.usage().max.saturating_sub(1).clamp(1, 2) as usize;
-		stream::iter(jobs)
-			.for_each_concurrent(width, |(tenant, run)| async move {
-				if let Err(error) = self.maintain_journal(&tenant, run).await {
-					tracing::error!(%run,%error,"Context Journal maintenance failed; retrying");
-					if let Err(error) = self.retry_journal(&tenant, run).await {
-						tracing::error!(%run,%error,"Context Journal retry scheduling failed");
+		let results = provider_io::map_isolated_roots(jobs, WIDTH, |(tenant, run)| {
+			let store = self.clone();
+			move |outside: &mut OutsideTx| {
+				Box::pin(async move {
+					let Err(error) = store.maintain_journal(outside, &tenant, run).await else {
+						return;
+					};
+					tracing::error!(%run, %error, "Context Journal maintenance failed; retrying");
+					if outside.is_usable()
+						&& let Err(error) = store.retry_journal(outside, &tenant, run).await
+					{
+						tracing::error!(%run, %error, "Context Journal retry was not scheduled");
 					}
-				}
-			})
-			.await;
+				}) as std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>
+			}
+		})
+		.await;
+		if results.iter().any(|result| result.is_err()) {
+			tracing::debug!("Context Journal maintenance ended early: the node is draining");
+		}
 		Ok(())
 	}
 
-	async fn retry_journal(&self, tenant: &str, run: Uuid) -> Result<()> {
+	async fn retry_journal(&self, outside: &mut OutsideTx, tenant: &str, run: Uuid) -> Result<()> {
 		let scope = TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?;
-		let row = locked(&mut tx, run).await?;
-		let attempts =
-			row.try_get::<Option<i32>>("archive_failures")?
-				.unwrap_or_default()
-				.clamp(0, 7) + 1;
-		let retry = Utc::now() + Duration::seconds(30_i64 << (attempts - 1));
-		native::query(
-			&Query::update()
-				.table(JOURNALS)
-				.value("archive_failures", attempts)
-				.value("maintenance_at", retry)
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await
-	}
-
-	async fn maintain_journal(&self, tenant: &str, run: Uuid) -> Result<()> {
-		let scope = TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?;
-		let now = Utc::now();
-		let row = locked(&mut tx, run).await?;
-		if row
-			.try_get::<Option<DateTime<Utc>>>("maintenance_at")?
-			.is_some_and(|at| at > now)
-		{
-			return Ok(());
-		}
-		let state: JournalState = row.try_get("journal_state")?;
-		let mut claim = Query::update();
-		if state == JournalState::Closed
-			&& row
-				.try_get::<Option<DateTime<Utc>>>("hard_ttl_at")?
-				.is_none()
-		{
-			let closed: DateTime<Utc> = row.try_get("closed_at")?;
-			claim.value("hard_ttl_at", closed + Duration::days(14));
-		}
-		claim
-			.table(JOURNALS)
-			.value(
-				"maintenance_at",
-				now + Duration::minutes(if state == JournalState::Archived {
-					60
-				} else {
-					5
-				}),
-			)
-			.and_where(Expr::col("run_id").eq(Expr::value(run)));
-		if state == JournalState::Archived && due(&mut *tx, &row).await? {
-			claim
-				.value("journal_state", "Expired")
-				.value("expired_at", now)
-				.value("purge_pending", true);
-		}
-		native::query(&claim.to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await?;
-		tx.commit().await?;
-		if row.try_get::<Option<bool>>("erasure_pending")? == Some(true) {
-			return self.erase_run_journal(tenant, run).await;
-		}
-		if state == JournalState::Closed {
-			self.close_archive(&scope, tenant, run).await?;
-		}
-		self.prune_journal(&scope, tenant, run).await
-	}
-
-	async fn close_archive(&self, scope: &TenancyScope, tenant: &str, run: Uuid) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		let mode = policy(&mut *tx, tenant).await?.journal_archive;
-		if !Self::journal_evidence_released(&mut tx, run).await? {
-			return Ok(());
-		}
-		let row = locked(&mut tx, run).await?;
-		let last: i64 = row.try_get("last_seq")?;
-		let Some((_, hard)) = eligible(&row)? else {
-			return Ok(());
-		};
-		let rows = if mode != ArchiveMode::Disabled {
-			native::query(
-				&Query::select()
-					.columns(["seq", "origin", "event", "digest"])
-					.from(EVENTS)
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
-					.order_by("seq", Order::Asc)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_all(&mut *tx)
-			.await?
-		} else {
-			vec![]
-		};
-		tx.commit().await?;
-		let mut archive = None;
-		if mode != ArchiveMode::Disabled {
-			let bytes = tokio::task::spawn_blocking(move || compress(run, last, rows))
+		self.pool
+			.scoped_with(outside, &scope, async |tx| {
+				let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
+				let failures = row
+					.try_get::<Option<i32>>("archive_failures")?
+					.unwrap_or_default()
+					.clamp(0, 7) + 1;
+				update(tx, run, |update| {
+					update.value("archive_failures", failures).value(
+						"maintenance_at",
+						Utc::now() + Duration::seconds(30_i64 << (failures - 1)),
+					);
+				})
 				.await
-				.map_err(|e| Error::Internal(e.to_string()))??;
-			let key = digest(&bytes);
-			let size = bytes.len() as i64;
-			let mut tx = self.pool.begin(scope).await?;
-			let staged = locked(&mut tx, run).await?;
-			if staged.try_get::<JournalState>("journal_state")? != JournalState::Closed
-				|| staged.try_get::<i64>("last_seq")? != last
-			{
-				return Ok(());
-			}
-			if let Some(old) = staged.try_get::<Option<String>>("archive_digest")?
-				&& old != key.to_string()
-			{
-				self.delete_archive(tenant, &old).await?;
-			}
-			native::query(
-				&Query::update()
-					.table(JOURNALS)
-					.value("archive_digest", key.to_string())
-					.value("archive_bytes", size)
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			tx.commit().await?;
-			archive = Some((key, bytes));
-		}
-		// The Run lock serializes the actual PUT with erasure cleanup. The
-		// tombstone itself needs only the journal lock and can preempt the PUT.
-		let mut tx = self.pool.begin(scope).await?;
-		native::query(
-			&Query::select()
-				.column("id")
-				.from("task_executions")
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await?;
-		let mut uploaded = false;
-		if let Some((key, bytes)) = archive {
-			let staged = native::query(
-				&Query::select()
-					.column("run_id")
-					.from(JOURNALS)
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
-					.and_where(Expr::col("journal_state").eq("Closed"))
-					.and_where(Expr::col("archive_digest").eq(key.to_string()))
-					.and_where(Expr::col("last_seq").eq(last))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut *tx)
-			.await?;
-			if staged.is_none() {
-				return Ok(());
-			}
-			let size = bytes.len() as u64;
-			let result = tokio::time::timeout(TIMEOUT, async {
-				let blobs = self.capabilities.blob_store().await?;
-				blobs
-					.put_if_absent(tenant, key, size, Box::pin(std::io::Cursor::new(bytes)))
-					.await?;
-				verified(&*blobs, tenant, key, size).await?;
-				Ok::<_, Error>(())
 			})
 			.await
-			.unwrap_or_else(|_| Err(Error::Unavailable("journal upload timed out".into())));
-			match result {
-				Ok(()) => uploaded = true,
-				Err(error) if mode.may_expire_without_archive(hard) => {
-					tracing::warn!(%run,%error,"optional archive unavailable at hard TTL")
+	}
+
+	async fn maintain_journal(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		run: Uuid,
+	) -> Result<()> {
+		let scope = TenancyScope::tenant(tenant)?;
+		let claimed = self
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				let now = Utc::now();
+				let days = policy(tx, tenant).await?.journal_archive_days;
+				let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
+				if row
+					.try_get::<Option<DateTime<Utc>>>("maintenance_at")?
+					.is_some_and(|at| at > now)
+				{
+					return Ok(None);
 				}
-				Err(error) => return Err(error),
-			}
-		}
-		let current = policy(&mut *tx, tenant).await?.journal_archive;
-		if !Self::journal_evidence_released(&mut tx, run).await? {
-			return Ok(());
-		}
-		let row = locked(&mut tx, run).await?;
-		let Some((outcome, hard)) = eligible(&row)? else {
+				let state: JournalState = row.try_get("journal_state")?;
+				let erasing = row.try_get::<Option<bool>>("erasure_pending")? == Some(true);
+				let deadline = (state == JournalState::Closed
+					&& row
+						.try_get::<Option<DateTime<Utc>>>("hard_ttl_at")?
+						.is_none())
+				.then(|| row.try_get::<DateTime<Utc>>("closed_at"))
+				.transpose()?
+				.map(|closed| closed + Duration::days(HARD_TTL_DAYS));
+				let expires = state == JournalState::Archived && !erasing && due(&row, days)?;
+				let notice = if expires {
+					Some(summary(tx, run).await?)
+				} else {
+					None
+				};
+				update(tx, run, |update| {
+					update.value("maintenance_at", now + Duration::minutes(5));
+					if let Some(deadline) = deadline {
+						update.value("hard_ttl_at", deadline);
+					}
+					if let Some(notice) = notice {
+						update
+							.value("journal_state", "Expired")
+							.value("expired_at", now)
+							.value("purge_pending", true)
+							.value("provider_activity_summary", notice);
+					}
+				})
+				.await?;
+				Ok(Some((state, erasing)))
+			})
+			.await?;
+		let Some((state, erasing)) = claimed else {
 			return Ok(());
 		};
-		if row.try_get::<i64>("last_seq")? != last
-			|| current != mode
-			|| (!uploaded && !current.may_expire_without_archive(hard))
-		{
-			return Ok(());
+		if erasing {
+			return self.finish_erasure(outside, tenant, run).await;
 		}
-		let mut publish = Query::update();
-		publish
-			.table(JOURNALS)
-			.value("purge_pending", true)
-			.value("archive_failures", 0)
-			.value(
-				"extraction_outcome",
-				serde_json::to_value(outcome)?
-					.as_str()
-					.expect("unit variant"),
-			)
-			.and_where(Expr::col("run_id").eq(Expr::value(run)));
-		if uploaded {
-			publish
-				.value("journal_state", "Archived")
-				.value("archive_location", "blob_store")
-				.value("archived_at", Utc::now());
-		} else {
-			publish
-				.value("journal_state", "Expired")
-				.value("expired_at", Utc::now());
+		if state == JournalState::Closed {
+			self.remove_events_of_closed(outside, &scope, tenant, run)
+				.await?;
 		}
-		native::query(&publish.to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await?;
-		tx.commit().await
+		self.prune_journal(outside, &scope, run).await
 	}
 
-	async fn delete_archive(&self, tenant: &str, key: &str) -> Result<()> {
-		let key = key.parse().map_err(|_| corrupt())?;
-		tokio::time::timeout(
-			TIMEOUT,
-			self.capabilities.blob_store().await?.delete(tenant, key),
-		)
-		.await
-		.map_err(|_| Error::Unavailable("journal deletion timed out".into()))??;
-		Ok(())
-	}
-
-	pub(super) async fn prune_journal(
+	/// Publish the archive of a Closed journal, or expire it without one.
+	async fn remove_events_of_closed(
 		&self,
+		outside: &mut OutsideTx,
 		scope: &TenancyScope,
 		tenant: &str,
 		run: Uuid,
 	) -> Result<()> {
+		let prepared = self
+			.pool
+			.scoped_with(outside, scope, async |tx| {
+				let mode = policy(tx, tenant).await?.journal_archive;
+				if !Self::journal_evidence_released(tx, run).await? {
+					return Ok(None);
+				}
+				let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
+				let Some((_, hard)) = eligible(&row)? else {
+					return Ok(None);
+				};
+				let rows = if mode == ArchiveMode::Disabled {
+					vec![]
+				} else {
+					native::query(
+						&Query::select()
+							.columns(["seq", "origin", "event", "digest"])
+							.from(EVENTS)
+							.and_where(Expr::col("run_id").eq(Expr::value(run)))
+							.order_by("seq", Order::Asc)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_all(&mut **tx)
+					.await?
+				};
+				Ok(Some(Prepared {
+					mode,
+					hard,
+					last: row.try_get("last_seq")?,
+					rows,
+				}))
+			})
+			.await?;
+		let Some(Prepared {
+			mode,
+			hard,
+			last,
+			rows,
+		}) = prepared
+		else {
+			return Ok(());
+		};
+		let archive = if mode == ArchiveMode::Disabled {
+			None
+		} else {
+			match self.stage_archive(tenant, run, last, rows).await {
+				Ok(archive) => Some(archive),
+				Err(error) if mode.may_expire_without_archive(hard) => {
+					tracing::warn!(%run, %error, "optional archive unavailable at the hard TTL");
+					None
+				}
+				Err(error) => return Err(error),
+			}
+		};
+		let published = self
+			.pool
+			.scoped_with(outside, scope, async |tx| {
+				// The locks of the digest and of the Tenant precede those of the Run.
+				let current = policy(tx, tenant).await?.journal_archive;
+				if let Some((reservations, ..)) = &archive {
+					staging::lock(tx, reservations).await?;
+				}
+				if !Self::journal_evidence_released(tx, run).await? {
+					return Ok(false);
+				}
+				let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
+				let Some((outcome, hard)) = eligible(&row)? else {
+					return Ok(false);
+				};
+				if row.try_get::<i64>("last_seq")? != last
+					|| current != mode
+					|| (archive.is_none() && !mode.may_expire_without_archive(hard))
+				{
+					return Ok(false);
+				}
+				let notice = summary(tx, run).await?;
+				if let Some((reservations, ..)) = &archive {
+					staging::promote(tx, reservations)
+						.await
+						.map_err(Error::from)?;
+				}
+				let outcome = serde_json::to_value(outcome)?;
+				let outcome = outcome.as_str().expect("unit variant").to_owned();
+				update(tx, run, |update| {
+					update
+						.value("purge_pending", true)
+						.value("archive_failures", 0)
+						.value("extraction_outcome", outcome)
+						.value("provider_activity_summary", notice);
+					match &archive {
+						Some((_, digest, size)) => update
+							.value("journal_state", "Archived")
+							.value("archive_location", "blob_store")
+							.value("archive_digest", digest.to_string())
+							.value("archive_bytes", *size)
+							.value("archived_at", Utc::now()),
+						None => update
+							.value("journal_state", "Expired")
+							.value("expired_at", Utc::now()),
+					};
+				})
+				.await?;
+				Ok(true)
+			})
+			.await?;
+		if !published && let Some((reservations, ..)) = &archive {
+			staging::abandon(&self.pool, outside, reservations).await?;
+		}
+		Ok(())
+	}
+
+	/// Compress the events, store them under a reservation and read them back.
+	/// A reservation that is left behind by a failure lapses with its lease.
+	async fn stage_archive(
+		&self,
+		tenant: &str,
+		run: Uuid,
+		last: i64,
+		rows: Vec<native::Row>,
+	) -> Result<(Reservations, Digest, i64)> {
+		let (bytes, key) = tokio::task::spawn_blocking(move || {
+			let bytes = compress(run, last, rows)?;
+			let key = digest(&bytes);
+			Ok::<_, Error>((bytes, key))
+		})
+		.await
+		.map_err(|e| Error::Internal(e.to_string()))??;
+		let size = i64::try_from(bytes.len()).map_err(|_| corrupt())?;
+		let blobs = self.capabilities.blob_store().await?;
+		let (runtime, pool) = (self.capabilities.clone(), self.pool.clone());
+		let tenant = tenant.to_owned();
+		let reservations = provider_io::blob_io(move |outside| {
+			Box::pin(async move {
+				let deadline = outside.deadline(UPLOAD);
+				deadline
+					.run(async {
+						let mut reservations = staging::reserve(
+							&runtime,
+							&pool,
+							outside,
+							&tenant,
+							Purpose::JournalArchive,
+							run,
+							&[Planned {
+								digest: key,
+								size: size as u64,
+							}],
+							&HashMap::new(),
+						)
+						.await?;
+						staging::upload(
+							&pool,
+							blobs.clone(),
+							outside,
+							&mut reservations,
+							Arc::new(Archive(key, Arc::new(bytes))),
+							NonZeroUsize::MIN,
+						)
+						.await?;
+						let generation = reservations.get(key).ok_or_else(corrupt)?.generation;
+						if !blobs
+							.verify_generation(outside, &tenant, key, generation, size as u64)
+							.await?
+						{
+							return Err(Error::Unavailable("journal archive is missing".into()));
+						}
+						Ok(reservations)
+					})
+					.await
+					.map_err(|_| Error::Unavailable("journal upload timed out".into()))?
+			})
+		})
+		.await?;
+		Ok((reservations, key, size))
+	}
+
+	/// Delete the events of a journal that no longer serves them, one short
+	/// transaction per batch.
+	pub(super) async fn prune_journal(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &TenancyScope,
+		run: Uuid,
+	) -> Result<()> {
 		loop {
-			let mut tx = self.pool.begin(scope).await?;
-			let row = locked(&mut tx, run).await?;
-			let state: JournalState = row.try_get("journal_state")?;
-			if row.try_get::<Option<bool>>("purge_pending")? != Some(true)
-				|| row.try_get::<Option<bool>>("erasure_pending")? == Some(true)
-				|| !matches!(
-					state,
-					JournalState::Archived | JournalState::Expired | JournalState::Erased
-				) {
+			let more = self
+				.pool
+				.scoped_with(outside, scope, async |tx| {
+					let row = locked(tx, run, LockMode::NoKeyUpdate).await?;
+					let state: JournalState = row.try_get("journal_state")?;
+					if row.try_get::<Option<bool>>("purge_pending")? != Some(true)
+						|| row.try_get::<Option<bool>>("erasure_pending")? == Some(true)
+						|| matches!(state, JournalState::Active | JournalState::Closed)
+					{
+						return Ok(false);
+					}
+					let keys = Query::select()
+						.column("seq")
+						.from(EVENTS)
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.order_by("seq", Order::Asc)
+						.limit(BATCH)
+						.to_owned();
+					let deleted = lock_order::execute_delete_for(
+						&mut **tx,
+						LockResource::RunContextEvents,
+						vec![LockKey::Uuid(run)],
+						true,
+						|delete| {
+							delete
+								.and_where(Expr::col("run_id").eq(Expr::value(run)))
+								.and_where(Expr::col("seq").in_subquery(keys));
+						},
+					)
+					.await?;
+					if deleted > 0 {
+						return Ok(true);
+					}
+					update(tx, run, |update| {
+						update
+							.value("purge_pending", false)
+							.value("maintenance_at", Utc::now() + Duration::hours(1));
+						if state != JournalState::Archived {
+							// Nothing names the bytes any more, so they are collected.
+							update
+								.value("archive_digest", Option::<String>::None)
+								.value("archive_location", Option::<String>::None)
+								.value("archive_bytes", Option::<i64>::None);
+						}
+					})
+					.await?;
+					Ok(false)
+				})
+				.await?;
+			if !more {
 				return Ok(());
 			}
-			let keys = Query::select()
-				.column("seq")
-				.from(EVENTS)
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.order_by("seq", Order::Asc)
-				.limit(BATCH)
-				.to_owned();
-			let n = native::query(
-				&Query::delete()
-					.from_table(EVENTS)
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
-					.and_where(Expr::col("seq").in_subquery(keys))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-			.rows_affected();
-			// Commit the final PostgreSQL batch independently. A failed
-			// object delete leaves its durable key for the next attempt.
-			if n == 0 {
-				let mut finish = Query::update();
-				finish
-					.table(JOURNALS)
-					.value("purge_pending", false)
-					.value("maintenance_at", Utc::now() + Duration::hours(1))
-					.and_where(Expr::col("run_id").eq(Expr::value(run)));
-				if state != JournalState::Archived
-					&& let Some(key) = row.try_get::<Option<String>>("archive_digest")?
-				{
-					self.delete_archive(tenant, &key).await?;
-					finish
-						.value("archive_digest", Option::<String>::None)
-						.value("archive_location", Option::<String>::None)
-						.value("archive_bytes", Option::<i64>::None);
-				}
-				native::query(&finish.to_string(PostgresQueryBuilder))
-					.execute(&mut *tx)
-					.await?;
-				return tx.commit().await;
-			}
-			tx.commit().await?;
 			tokio::task::yield_now().await;
 		}
 	}
 }
 
-pub(super) async fn locked(tx: &mut native::Transaction, run: Uuid) -> Result<native::Row> {
-	native::query(
-		&Query::select()
+/// What stays known about the events once they have left PostgreSQL.
+async fn summary(tx: &mut Transaction, run: Uuid) -> Result<Value> {
+	Ok(json!({"memory_notice_received": has_memory_notice(&mut **tx, run).await?}))
+}
+
+/// The journal row, locked until the transaction ends.
+pub(super) async fn locked(tx: &mut Transaction, run: Uuid, mode: LockMode) -> Result<native::Row> {
+	lock_order::late::query_one(
+		&mut **tx,
+		LockResource::RunContextJournals,
+		vec![LockKey::Uuid(run)],
+		mode,
+		// orm-query-exception: `lock_order` adds the row lock to this query
+		Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(JOURNALS)
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut **tx)
 	.await
+}
+
+/// Change the journal row that [`locked`] holds.
+pub(super) async fn update(
+	tx: &mut Transaction,
+	run: Uuid,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<()> {
+	let changed = lock_order::execute_update_for_mode(
+		&mut **tx,
+		LockResource::RunContextJournals,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			build(update);
+			update.and_where(Expr::col("run_id").eq(Expr::value(run)));
+		},
+	)
+	.await?;
+	if changed != 1 {
+		return Err(Error::NotFound("context journal".into()));
+	}
+	Ok(())
 }
 
 fn eligible(row: &native::Row) -> Result<Option<(ExtractionOutcome, bool)>> {
@@ -582,7 +713,7 @@ fn eligible(row: &native::Row) -> Result<Option<(ExtractionOutcome, bool)>> {
 	let hard = now
 		>= row
 			.try_get::<Option<DateTime<Utc>>>("hard_ttl_at")?
-			.unwrap_or(closed + Duration::days(14));
+			.unwrap_or(closed + Duration::days(HARD_TTL_DAYS));
 	if !hard && now < row.try_get::<DateTime<Utc>>("grace_until")? {
 		return Ok(None);
 	}

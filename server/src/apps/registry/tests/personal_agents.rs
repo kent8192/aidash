@@ -365,18 +365,63 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	for (_, count, delay) in waits().await {
 		assert_eq!((count, delay), (0, None));
 	}
+	// Cancelling ends a running claim for good: after a retry the old worker's
+	// answer must not settle the extraction, whoever runs it next (#2016).
+	let mut position = 0;
+	assert!(
+		work_once(&f.store, async |_| {
+			let running: i32 = sqlx::query_scalar(
+				"SELECT document_index FROM agent_knowledge_extractions WHERE claimed_until IS NOT NULL",
+			)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+			position = usize::try_from(running).unwrap();
+			assert_eq!(act(document(position, "cancel")).await.0, 200);
+			assert_eq!(act(document(position, "retry")).await.0, 200);
+			Attempt::Unreadable("the answer of a cancelled attempt".into())
+		})
+		.await
+		.unwrap()
+	);
+	let (_, kept) = status(status_path.clone()).await;
+	assert_eq!(kept["documents"][position]["state"], "extracting", "{kept}");
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
 	// One document cannot be read; it fails with its own reason.
 	assert!(
 		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))
 			.await
 			.unwrap()
 	);
-	// The other is read without a Runner, as text.
+	// The other is read without a Runner, as text. Its row is busy when the text
+	// is to be saved, and another worker counts the claim as lapsed meanwhile:
+	// the text is still saved, once, and no wait is left behind (#2016).
+	let mut extractions = 0;
 	assert!(
-		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
-			.await
-			.unwrap()
+		work_once(&f.store, async |claimed| {
+			extractions += 1;
+			let attempt = extract(&f.store, claimed).await;
+			let mut holder = f.store.pool.fixture_driver().begin().await.unwrap();
+			let lapsed = sqlx::query("UPDATE agent_knowledge_extractions SET reason = 'worker_lost', claimed_until = NULL, waits = waits + 1, retry_at = now() + interval '60 seconds' WHERE state = 'extracting'")
+				.execute(&mut *holder)
+				.await
+				.unwrap();
+			assert_eq!(lapsed.rows_affected(), 1);
+			tokio::spawn(async move {
+				tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+				holder.commit().await.unwrap();
+			});
+			attempt
+		})
+		.await
+		.unwrap()
 	);
+	assert_eq!(extractions, 1);
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
 	assert!(
 		!work_once(&f.store, async |_| -> Attempt {
 			unreachable!("nothing waits")
@@ -663,20 +708,24 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
 	};
-	authority
-		.set_catalog(
-			"acme",
-			&aidash_domain::nodes::NodeName::derived("acme"),
-			&aidash_server::registry::EntityRef {
-				id: "reference-image-test".into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		authority
+			.set_catalog(
+				outside,
+				"acme",
+				&aidash_domain::nodes::NodeName::derived("acme"),
+				&aidash_server::registry::EntityRef {
+					id: "reference-image-test".into(),
+					version: "1.0.0".into(),
+				},
+				0,
+				true,
+				"deployment_administrator",
+			)
+			.await
+	}))
+	.await
+	.unwrap();
 	let image = upload(
 		&execution.subject,
 		"chart.png",
@@ -842,14 +891,12 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			window: 262144,
 			instructions: "",
 			tools: &tools,
-			reply_room: 4096,
 			projection: &aidash_domain::context::RequestProjection::Native(
 				aidash_domain::projection::CacheScope {
 					tenant: String::new(),
 					key_version: 1,
 				},
 			),
-			estimate: Default::default(),
 		};
 		let private = json!({"reference_documents":input["documents"]});
 		// Leave 6,000 units for the system prompt and thread: admission fits,
@@ -975,6 +1022,20 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.received
 		.try_recv()
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
+	let run: Uuid = serde_json::from_value(diagnostic_state["runs"][0]["id"].clone()).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let run = f.store.run(&scope, run).await.unwrap();
+	let borrowed =
+		aidash_server::authorization::services::execution::testing::message_limit_in_transaction(
+			f, &run,
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		borrowed,
+		f.run_message_limit(&run).await.unwrap(),
+		"private documents and Skills count the same on the caller's transaction"
+	);
 	let context: Value = crate::native_request::captured_context(&body);
 	let delivered = &context["snapshot"]["reference_documents"];
 	if large_documents {

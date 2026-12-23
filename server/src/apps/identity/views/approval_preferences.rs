@@ -130,7 +130,12 @@ pub async fn thread_mode(
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(thread): Path<Uuid>,
 ) -> ViewResult<Response> {
-	json(service.thread_mode(actor, origin, thread).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.thread_mode(outside, actor, origin, thread).await,
+		))
+		.await,
+	)
 }
 
 #[put(
@@ -145,7 +150,16 @@ pub async fn set_thread_mode(
 	Path(thread): Path<Uuid>,
 	Json(input): Json<ThreadModeUpdate>,
 ) -> ViewResult<Response> {
-	json(service.set_thread_mode(actor, origin, thread, input).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.set_thread_mode(outside, actor, origin, thread, input)
+					.await
+			},
+		))
+		.await,
+	)
 }
 
 #[get(
@@ -160,5 +174,14 @@ pub async fn decider(
 	Path(tenant): Path<String>,
 	Query(query): Query<NodeQuery>,
 ) -> ViewResult<Response> {
-	json(service.decider(actor, origin, tenant, query.node).await)
+	json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				service
+					.decider(outside, actor, origin, tenant, query.node)
+					.await
+			},
+		))
+		.await,
+	)
 }

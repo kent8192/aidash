@@ -1,4 +1,4 @@
-//! POSIX ERE subset for document search (ADR 0217).
+//! POSIX ERE subset for document search (ADR 0241).
 //!
 //! UTF-8 is preserved byte-for-byte, including width and combining characters.
 //! Optional case folding uses Unicode simple folding. POSIX named classes
@@ -233,7 +233,14 @@ impl Ere {
 	}
 
 	pub fn scan<'a>(&self, documents: impl IntoIterator<Item = &'a str>) -> Scan<'a> {
-		let start = Instant::now();
+		self.scan_since(documents, Instant::now())
+	}
+	/// Keep one deadline across separately fetched and authorized documents.
+	pub fn scan_since<'a>(
+		&self,
+		documents: impl IntoIterator<Item = &'a str>,
+		start: Instant,
+	) -> Scan<'a> {
 		let mut result = Scan::default();
 		let mut remaining = self.limits.max_total_scanned_bytes;
 		for (document, body) in documents.into_iter().enumerate() {

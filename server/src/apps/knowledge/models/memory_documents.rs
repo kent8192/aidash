@@ -118,6 +118,10 @@ pub struct MemoryAmendment {
 	pub confirmed_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub superseded_by: Option<Uuid>,
+	#[field(null = true)]
+	pub cleared_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub cleared_by: Option<String>,
 	#[field]
 	pub inherited_provenance: Json<Vec<ProvenanceRef>>,
 	#[field(null = true)]
@@ -234,4 +238,168 @@ pub struct MemoryRevocationFence {
 	pub fence_epoch: i64,
 	#[field]
 	pub created_at: DateTime<Utc>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_document_reads")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDocumentRead {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub run_id: Uuid,
+	#[field(primary_key = true)]
+	pub document_id: Uuid,
+	#[field(primary_key = true)]
+	pub revision: i64,
+	#[field]
+	pub scope: Json<aidash_domain::memory::documents::MemoryScope>,
+	#[field]
+	pub provenance: Json<Vec<ProvenanceRef>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_remote_document_reads")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryRemoteDocumentRead {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub grant_id: Uuid,
+	#[field(primary_key = true)]
+	pub document_id: Uuid,
+	#[field(primary_key = true)]
+	pub revision: i64,
+	#[field]
+	pub scope: Json<aidash_domain::memory::documents::MemoryScope>,
+	#[field]
+	pub provenance: Json<Vec<ProvenanceRef>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_synonyms")]
+#[derive(Serialize, Deserialize)]
+pub struct MemorySynonym {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true, field_type = "text")]
+	pub term: String,
+	#[field]
+	pub synonyms: Vec<String>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_dreaming_routes")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDreamingRoutes {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub owner: String,
+	#[field]
+	pub revision: i64,
+	#[field]
+	pub enabled: bool,
+	#[field(null = true)]
+	pub selection: Option<Json<Value>>,
+	#[field(null = true)]
+	pub payer: Option<Json<Value>>,
+	#[field]
+	pub daily_calls: i64,
+	#[field(field_type = "text", null = true)]
+	pub deferral: Option<String>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_dreaming_usage")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDreamingUsage {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub owner: String,
+	#[field]
+	pub day_number: i64,
+	#[field]
+	pub calls: i64,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_distilled_candidates")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDistilledCandidate {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub candidate_key: String,
+	#[field(field_type = "text")]
+	pub entry_kind: String,
+	#[field(field_type = "text")]
+	pub entry_id: String,
+	#[field(field_type = "text")]
+	pub entry_version: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidates_document_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub document: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDocument>,
+	#[field]
+	pub document_revision: i64,
+	#[field(field_type = "text")]
+	pub maturity: String,
+	#[field(field_type = "text")]
+	pub verification: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub revocation_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub suspended_reason: Option<String>,
+	#[field]
+	pub admin_notice_required: bool,
+	#[field(field_type = "text", null = true)]
+	pub notice: Option<String>,
+	#[field]
+	pub contributing_nodes: Json<Value>,
+	#[field(field_type = "text")]
+	pub content_digest: String,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+
+#[model(
+	app_label = "knowledge",
+	table_name = "memory_distilled_candidate_sources"
+)]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDistilledCandidateSource {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidate_sources_candidate_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub candidate:
+		ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDistilledCandidate>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidate_sources_source_fkey",
+		db_index = false
+	)]
+	pub source: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemorySource>,
+	#[field]
+	pub source_revision: i64,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
 }

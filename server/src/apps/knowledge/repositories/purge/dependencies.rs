@@ -1,7 +1,13 @@
 //! Erase withdrawn quotations, including old revisions and selected shared copies.
 use super::super::{access::Lease, units};
-use crate::{Error, Result, database::native};
-use aidash_domain::memory::{Bounds, Unit};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+};
+use aidash_domain::memory::{Bounds, Evidence, Unit};
 use reinhardt::query::types::PgBinOper;
 use reinhardt::query::{
 	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
@@ -15,6 +21,8 @@ struct Impact {
 	seen: BTreeSet<Uuid>,
 	graphs: BTreeMap<Uuid, BTreeSet<Uuid>>,
 	banks: BTreeSet<Uuid>,
+	/// Candidates that quote the graph, with the bank and support of each.
+	candidates: BTreeMap<Uuid, (Uuid, Vec<Evidence>)>,
 }
 impl Impact {
 	fn admit(&mut self, id: Uuid, bank: Uuid, cohort: Option<Uuid>, limit: usize) -> Result<()> {
@@ -45,6 +53,7 @@ pub(super) async fn erase(
 		seen: BTreeSet::from([root.id]),
 		graphs: BTreeMap::from([(root.id, BTreeSet::from([root.id]))]),
 		banks: BTreeSet::from([bank]),
+		candidates: BTreeMap::new(),
 	};
 	while let Some((id, graph)) = impact.pending.pop_front() {
 		discover(
@@ -139,6 +148,33 @@ pub(super) async fn erase(
 			}
 		}
 	}
+	// Checking support below shares the Units it names, and a held lock is never
+	// strengthened. Take what this purge changes for update before that.
+	units::hold_as(lease, impact.seen.iter().copied(), LockMode::Update).await?;
+	for (id, (bank, evidence)) in &impact.candidates {
+		match units::current(lease, root.bank.thread, evidence, bounds.max_graph_visits).await {
+			Ok(()) => continue,
+			// A replacement policy can make a pending candidate's old Run
+			// support oversized or otherwise unprovable. Erase its quotation.
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Conflict(_)
+				| Error::Invalid(_),
+			) => {}
+			Err(error) => return Err(error),
+		}
+		impact.banks.insert(*bank);
+		native::query(
+			&empty_body(Query::update().table(Alias::new("memory_candidates")))
+				.value(Alias::new("state"), "invalidated")
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+				.and_where(Expr::col("id").eq(Expr::value(*id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await?;
+	}
 	for id in impact.seen {
 		let unit = units::load(lease, id, true)
 			.await?
@@ -156,17 +192,22 @@ pub(super) async fn erase(
 			.await
 			{
 				Ok(()) => false,
-				Err(Error::Forbidden | Error::Conflict(_)) => true,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => true,
 				Err(error) => return Err(error),
 			};
 		if withdrawn {
-			native::query(
-				&empty_body("memory_units")
-					.value(Alias::new("stale"), !unit.deleted)
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
+			lock_order::execute_update_for_mode(
+				&mut **lease.tx(),
+				LockResource::MemoryUnits,
+				vec![LockKey::Uuid(id)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					empty_body(update)
+						.value(Alias::new("stale"), !unit.deleted)
+						.and_where(Expr::col("id").eq(Expr::value(id)));
+				},
 			)
-			.execute(&mut **lease.tx())
 			.await?;
 			let mut cleared = unit.clone();
 			cleared.content.text.clear();
@@ -306,30 +347,10 @@ async fn discover(
 		};
 		cursor = Some(last.try_get::<Uuid>("id")?);
 		for row in rows {
-			match units::current(
-				lease,
-				root.bank.thread,
-				&units::content(&row)?.evidence,
-				bounds.max_graph_visits,
-			)
-			.await
-			{
-				Ok(()) => continue,
-				// A replacement policy can make a pending candidate's old Run
-				// support oversized or otherwise unprovable. Erase its quotation.
-				Err(Error::Forbidden | Error::Conflict(_) | Error::Invalid(_)) => {}
-				Err(error) => return Err(error),
-			}
-			impact.banks.insert(row.try_get("bank_id")?);
-			native::query(
-				&empty_body("memory_candidates")
-					.value(Alias::new("state"), "invalidated")
-					.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-					.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **lease.tx())
-			.await?;
+			let evidence = units::content(&row)?.evidence;
+			impact
+				.candidates
+				.insert(row.try_get("id")?, (row.try_get("bank_id")?, evidence));
 		}
 	}
 	Ok(())
@@ -341,15 +362,16 @@ fn contains(kind: &str, id: Uuid) -> reinhardt::query::SimpleExpr {
 		Expr::value(serde_json::json!([{"kind":kind,"id":id}])),
 	)
 }
-fn contains_journal_range(run: Uuid) -> reinhardt::query::SimpleExpr {
+pub(super) fn contains_journal_range(run: Uuid) -> reinhardt::query::SimpleExpr {
 	Expr::col("evidence").binary(
 		BinOper::PgOperator(PgBinOper::Contains),
 		Expr::value(serde_json::json!([{"kind":"journal_range","run_id":run}])),
 	)
 }
-fn empty_body(table: &str) -> reinhardt::query::UpdateStatement {
-	Query::update()
-		.table(Alias::new(table))
+pub(super) fn empty_body(
+	update: &mut reinhardt::query::UpdateStatement,
+) -> &mut reinhardt::query::UpdateStatement {
+	update
 		.value(Alias::new("text"), "")
 		.value(Alias::new("mental_model"), None::<serde_json::Value>)
 		.value(
@@ -362,5 +384,4 @@ fn empty_body(table: &str) -> reinhardt::query::UpdateStatement {
 		)
 		.value(Alias::new("entities"), serde_json::json!([]))
 		.value(Alias::new("links"), serde_json::json!([]))
-		.to_owned()
 }

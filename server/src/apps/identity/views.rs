@@ -41,6 +41,7 @@ pub mod tenant_administration;
 pub mod node_registrations;
 pub mod nodes;
 pub mod tenants;
+pub mod time_zones;
 
 pub mod invitations;
 

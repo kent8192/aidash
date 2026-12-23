@@ -85,7 +85,7 @@ pub mod sharing;
 pub mod transfer;
 
 /// Canonical SHA-256 identity. Parsing rejects alternate encodings and paths.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Digest([u8; 32]);
 
 impl Digest {

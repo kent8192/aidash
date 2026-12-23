@@ -81,3 +81,21 @@ pub struct RunProviderCredential {
 	)]
 	pub provider_credential: ForeignKeyField<ProviderCredential>,
 }
+
+/// Durable per-Tenant claim serializing Provider Credential mutations and
+/// reconciliation without holding a DB transaction across validator or
+/// Secret Store I/O (ADR 0234).
+#[model(app_label = "identity", table_name = "provider_credential_claims")]
+#[derive(Serialize, Deserialize)]
+pub struct ProviderCredentialClaim {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+	#[field(null = true)]
+	pub lease_until: Option<DateTime<Utc>>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}

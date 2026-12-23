@@ -4,7 +4,7 @@
 use super::{Continuation, ToolBehavior, ToolEffect};
 use crate::capabilities::{
 	files::{FileRead, FileSearch, Representation},
-	skills::{SkillList, SkillLoad},
+	skills::{SkillList, SkillLoadCall},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,8 @@ pub enum Concurrency {
 	Sequential,
 	/// Read-only calls whose provider derives Resource Claims and an output bound.
 	SharedRead,
+	/// Idempotent edits with a provider-derived exclusive document claim.
+	MemoryEdit,
 }
 impl Concurrency {
 	pub fn is_sequential(&self) -> bool {
@@ -56,7 +58,7 @@ pub struct ResourceClaim {
 	pub access: ResourceAccess,
 }
 impl ResourceClaim {
-	/// ADR 0217 serializes amendments only within a single document.
+	/// ADR 0241 serializes amendments only within a single document.
 	pub fn memory_amend(scope: &str, path: &str) -> Self {
 		Self::exclusive(Resource::MemoryDocument {
 			scope: scope.into(),
@@ -130,11 +132,13 @@ pub struct ReadCeilings {
 	pub search_bytes: usize,
 }
 
-/// A behavior that may share a batch must be an ordinary, unapproved, unfitted read.
+/// Only provider-declared reads and idempotent, path-locked edits can share a batch.
 pub fn batchable(behavior: &ToolBehavior) -> bool {
-	behavior.concurrency == Concurrency::SharedRead
-		&& behavior.effect == ToolEffect::ReadOnly
-		&& behavior.fitting.is_none()
+	matches!(
+		(behavior.concurrency, behavior.effect),
+		(Concurrency::SharedRead, ToolEffect::ReadOnly)
+			| (Concurrency::MemoryEdit, ToolEffect::Idempotent)
+	) && behavior.fitting.is_none()
 		&& behavior.continuation == Continuation::Ordinary
 		&& !behavior.tool_call_approval
 }
@@ -162,6 +166,9 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 	}
 	match operation {
 		super::preinstalled::MEMORY_AMEND => {
+			if input["operation"] == "propose_verification" {
+				return None;
+			}
 			let scope = input["scope"].as_str()?;
 			let path = input["path"].as_str()?;
 			if !matches!(scope, "tenant" | "node" | "personal") || path.is_empty() {
@@ -217,7 +224,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			})
 		}
 		"skill_load" => {
-			SkillLoad::deserialize(input).ok()?;
+			SkillLoadCall::deserialize(input).ok()?;
 			// Loading rewrites the pinned record's loaded markers, and its
 			// transaction locks the Working Area row exclusively, so it also
 			// excludes file reads of the same Run.

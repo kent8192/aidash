@@ -8,6 +8,7 @@ import { migrationAwaitingApproval } from "./migration";
 import { TopologyFrame } from "./picture";
 import { ThreadReplay } from "./replay";
 import { TaskPlanGraph } from "./task-plan";
+import { isPlanUnconfirmed, planControlPermissions } from "./task-plan-model";
 import { SaveDraft } from "./saved";
 type Props = { id: string; exchange: () => void; canSave: boolean };
 export function ThreadTopology(props: Props) {
@@ -47,12 +48,27 @@ function LiveTopology({ id, exchange, canSave }: Props) {
   if (!live.data) return <p role="status">{t("loading")}</p>;
   const plan = live.data.task_plan;
   const hasPlan = !!plan && Object.keys(plan.plan.entries).length > 0;
+  const unconfirmed = isPlanUnconfirmed(live.data, plan);
+  const controls = planControlPermissions({
+    canWrite: !!live.data.can_write,
+    canSave: canSave && !hasPlan,
+    unconfirmed,
+  });
   const pendingMigration = migrationAwaitingApproval(
     live.data.migrations,
     live.data.migration_mode,
   );
   return (
     <>
+      {unconfirmed && !plan && (
+        <p
+          role="status"
+          data-testid="task-plan-unconfirmed"
+          className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
+        >
+          {t("planUnconfirmedWarning")}
+        </p>
+      )}
       {pendingMigration && live.data.can_write && !editing && (
         <div
           role="status"
@@ -68,7 +84,8 @@ function LiveTopology({ id, exchange, canSave }: Props) {
           <p>{pendingMigration.reason}</p>
           <button
             type="button"
-            className="mt-1 rounded border px-2 py-0.5"
+            disabled={!controls.canEditStructure}
+            className="mt-1 rounded border px-2 py-0.5 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={() => setEditing(true)}
           >
             {local({
@@ -99,19 +116,20 @@ function LiveTopology({ id, exchange, canSave }: Props) {
       {live.data.can_write && (
         <button
           className="rounded border px-2"
+          disabled={!controls.canEditStructure}
           onClick={() => setEditing(!editing)}
         >
           {t("topEdit")}
         </button>
       )}
-      {editing && live.data.can_write && (
+      {editing && controls.canEditStructure && (
         <ThreadEditor
           id={id}
           snapshot={live.data}
           done={() => setEditing(false)}
         />
       )}
-      {canSave && !hasPlan && live.data.topology && (
+      {controls.canSaveDraft && live.data.topology && (
         <SaveDraft id={id} revision={live.data.topology.revision} />
       )}
       {plan && (
@@ -120,6 +138,7 @@ function LiveTopology({ id, exchange, canSave }: Props) {
           snapshot={plan}
           canWrite={!!live.data.can_write}
           canSave={canSave && hasPlan}
+          unconfirmed={unconfirmed}
         />
       )}
       {(!hasPlan || live.data.topology) && (

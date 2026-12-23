@@ -81,6 +81,10 @@ upload_expiry_seconds = 86400
 # token-bearing request. Exchange between Nodes of this Deployment is not
 # affected.
 federation = true
+# Two-phase Conductor Request rollout gate (ADR 0240). Keep false until every
+# API, Worker and recovery process reads Conductor Request Journal shapes; a
+# Card's Conductor must also be bound to a tool set with request_reply.
+conductor_requests_enabled = false
 
 # Scratch Spaces start with public package hosts. A Tenant can add hosts or
 # select all hosts when no Deployment host policy is configured.
@@ -288,6 +292,16 @@ master_key = { env = "AIDASH_PROVIDER_STORE_MASTER_KEY" }
 # Tool call approval. Takes effect on restart.
 # [research_providers]
 # page_reading = true
+
+# Optional cross-process cache for Subnode Journal states and Binding snapshots
+# (ADR 0116). Without Redis, each process uses InMemoryCache alone.
+# [cache]
+# backend = "memory" # or "redis" with location = "redis://127.0.0.1:6379"
+# location = "redis://127.0.0.1:6379"
+# timeout = 300 # Positive seconds required to expire obsolete Journal versions.
+#
+# [journal_cache]
+# history_generation = 1
 
 # Tenant Cache Salt Keys for Native Runs (ADR 0016). Without
 # keys this node derives one from `core.secret_key` (ADR 0115). Rotate by adding

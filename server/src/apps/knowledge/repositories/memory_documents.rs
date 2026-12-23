@@ -4,12 +4,18 @@
 use crate::apps::knowledge::models::memory_documents::{
 	MemoryDocument as Document, MemoryDocumentVersion as Version,
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use aidash_domain::memory::documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner};
 use chrono::Utc;
 use reinhardt::db::{
 	associations::ForeignKeyField,
 	orm::{AtomicTransaction, Model, query::FieldAssignment},
+};
+use reinhardt::{
+	core::exception::Error as FrameworkError,
+	db::{backends::TransactionExecutor, orm::execution::convert_values},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use uuid::Uuid;
 
@@ -20,8 +26,42 @@ pub(crate) struct Address<'a> {
 }
 
 impl Address<'_> {
+	/// Load the active document and, with `lock`, keep other writers out until the
+	/// transaction ends. Readers hold a key share lock on the documents they got.
+	/// A full row lock would conflict with it, and two Runs that both read a
+	/// document and then edit it would wait for each other.
+	pub async fn find(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		lock: bool,
+	) -> Result<Option<Document>> {
+		let mut locked = None;
+		loop {
+			let Some(row) = self.load(tx).await? else {
+				return Ok(None);
+			};
+			if !lock || locked == Some(row.id) {
+				return Ok(Some(row));
+			}
+			let query = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(Document::table_name()))
+				.and_where(Expr::col("tenant").eq(self.tenant))
+				.and_where(Expr::col("id").eq(Expr::value(row.id)))
+				.to_owned();
+			lock_order::late::query_optional(
+				&mut *tx,
+				LockResource::MemoryDocuments,
+				vec![LockKey::Uuid(row.id)],
+				LockMode::NoKeyUpdate,
+				query,
+			)
+			.await?;
+			locked = Some(row.id);
+		}
+	}
 	/// All dimensions of the active path key, including Home and Duty generation.
-	pub async fn load(&self, tx: &mut AtomicTransaction) -> Result<Option<Document>> {
+	pub async fn load(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<Document>> {
 		let query = Document::objects()
 			.filter(Document::field_tenant().eq(self.tenant))
 			.filter(Document::field_virtual_path().eq(self.path.as_str()))
@@ -56,18 +96,34 @@ impl Address<'_> {
 				}
 			}
 		};
-		Ok(query.all_with_db(tx).await?.pop())
+		Ok(query
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop())
 	}
 
 	/// Start unverified. Confirmation belongs to the separate amendment path.
 	pub async fn create(
 		&self,
-		tx: &mut AtomicTransaction,
+		tx: &mut dyn TransactionExecutor,
 		kind: DocumentKind,
 		title: &str,
 		body: &str,
 		audit: Audit<'_>,
 	) -> Result<Document> {
+		let row = self.row(kind, title, body);
+		Document::objects()
+			.insert_with_executor(tx, &row)
+			.await
+			.map_err(FrameworkError::from)?;
+		snapshot(tx, &row, audit).await?;
+		Ok(row)
+	}
+	pub(crate) fn new_document(&self, kind: DocumentKind, title: &str, body: &str) -> Document {
+		self.row(kind, title, body)
+	}
+	pub(crate) fn row(&self, kind: DocumentKind, title: &str, body: &str) -> Document {
 		let now = Utc::now();
 		let mut row = Document {
 			id: Uuid::new_v4(),
@@ -127,9 +183,7 @@ impl Address<'_> {
 				row.owner_id = Some(id);
 			}
 		}
-		Document::objects().create_with_conn(tx, &row).await?;
-		snapshot(tx, &row, audit).await?;
-		Ok(row)
+		row
 	}
 }
 
@@ -143,32 +197,24 @@ pub(crate) struct Audit<'a> {
 /// Keep at most the latest 32 consecutive revisions. Retention never touches
 /// provenance or confirmed amendments, which have independent lifetimes.
 pub(crate) async fn snapshot(
-	tx: &mut AtomicTransaction,
+	tx: &mut dyn TransactionExecutor,
 	row: &Document,
 	audit: Audit<'_>,
 ) -> Result<()> {
 	const SNAPSHOTS: i64 = 32;
-	let version = Version {
-		id: Uuid::new_v4(),
-		tenant: row.tenant.clone(),
-		document: ForeignKeyField::new(),
-		document_id: row.id,
-		revision: row.revision,
-		body: row.body.clone(),
-		metadata: row.metadata.clone(),
-		editor_kind: audit.editor_kind.into(),
-		reason: audit.reason.into(),
-		idempotency_key: audit.idempotency_key.into(),
-		created_at: row.updated_at,
-	};
-	Version::objects().create_with_conn(tx, &version).await?;
+	let version = version(row, audit);
+	Version::objects()
+		.insert_with_executor(tx, &version)
+		.await
+		.map_err(FrameworkError::from)?;
 	if row.revision > SNAPSHOTS {
-		Version::objects()
-			.filter(Version::field_tenant().eq(&row.tenant))
-			.filter(Version::field_document_id().eq(row.id))
-			.filter(Version::field_revision().lte(row.revision - SNAPSHOTS))
-			.delete_with_conn(tx)
-			.await?;
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new(Version::table_name()))
+			.and_where(Expr::col("tenant").eq(row.tenant.as_str()))
+			.and_where(Expr::col("document_id").eq(Expr::value(row.id)))
+			.and_where(Expr::col("revision").lte(row.revision - SNAPSHOTS))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }
@@ -198,138 +244,19 @@ pub(crate) async fn revoke(tx: &mut AtomicTransaction, row: &Document) -> Result
 #[cfg(test)]
 mod tests;
 
-/// Journal sources are identified by the Run UUID, across all grants and
-/// document revisions. Retain the source identity as a do-not-relearn fence.
-pub(crate) async fn erase_journal(
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	run: Uuid,
-) -> Result<()> {
-	use crate::database::native;
-	use reinhardt::query::{
-		BinOper, Expr, ExprTrait, IntoIden as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SimpleExpr, types::PgBinOper,
-	};
-	use serde_json::json;
-	let rows = native::query(
-		&Query::select()
-			.columns(["id", "source_revision", "fence_epoch"])
-			.from("memory_sources")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("source_kind").is_in(["run", "context_journal"]))
-			.and_where(
-				SimpleExpr::FunctionCall("lower".into_iden(), vec![Expr::col("source_key").into()])
-					.eq(run.to_string()),
-			)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut **tx)
-	.await?;
-	for row in rows {
-		let source: Uuid = row.try_get("id")?;
-		let revision: i64 = row.try_get("source_revision")?;
-		let epoch = row
-			.try_get::<i64>("fence_epoch")?
-			.checked_add(1)
-			.ok_or_else(|| Error::Conflict("memory fence overflow".into()))?;
-		native::query(
-			&Query::update()
-				.table("memory_sources")
-				.value("status", "revoked")
-				.value("revocation_kind", "erasure")
-				.value("do_not_relearn", true)
-				.value("metadata", json!({}))
-				.value("fence_epoch", epoch)
-				.and_where(Expr::col("id").eq(Expr::value(source)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		native::query(
-			&Query::insert()
-				.into_table("memory_revocation_fences")
-				.columns([
-					"id",
-					"tenant",
-					"source_id",
-					"source_revision",
-					"revocation_kind",
-					"fence_epoch",
-					"created_at",
-				])
-				.values_panic([
-					Expr::value(Uuid::new_v4()),
-					Expr::value(tenant),
-					Expr::value(source),
-					Expr::value(revision),
-					Expr::value("erasure"),
-					Expr::value(epoch),
-					Expr::value(Utc::now()),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		native::query(
-			&Query::update()
-				.table("memory_sharing_grants")
-				.value("revoked_at", Utc::now())
-				.and_where(Expr::col("source_id").eq(Expr::value(source)))
-				.and_where(Expr::col("revoked_at").is_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		let mut docs: Vec<Uuid> = native::query_scalar(
-			&Query::select()
-				.column("document_id")
-				.from("memory_document_sources")
-				.and_where(Expr::col("source_id").eq(Expr::value(source)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **tx)
-		.await?;
-		let inherited: Vec<Uuid> = native::query_scalar(
-			&Query::update()
-				.table("memory_amendments")
-				.value("exact_wording", "")
-				.value("applicability", "")
-				.value("erased_at", Utc::now())
-				.and_where(Expr::col("inherited_provenance").binary(
-					BinOper::PgOperator(PgBinOper::Contains),
-					Expr::value(json!([{"source_id":source}])),
-				))
-				.returning(["document_id"])
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **tx)
-		.await?;
-		docs.extend(inherited);
-		if !docs.is_empty() {
-			native::query(
-				&Query::update()
-					.table("memory_documents")
-					.value("revoked", true)
-					.value("body", "")
-					.value("title", "")
-					.value("categories", Option::<serde_json::Value>::None)
-					.value("metadata", json!({}))
-					.value("updated_at", Utc::now())
-					.and_where(Expr::col("id").is_in(docs.iter().copied().map(Expr::value)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **tx)
-			.await?;
-			native::query(
-				&Query::delete()
-					.from_table("memory_document_versions")
-					.and_where(Expr::col("document_id").is_in(docs.into_iter().map(Expr::value)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **tx)
-			.await?;
-		}
+pub(crate) fn version(row: &Document, audit: Audit<'_>) -> Version {
+	Version {
+		id: Uuid::new_v4(),
+		tenant: row.tenant.clone(),
+		document: ForeignKeyField::new(),
+		document_id: row.id,
+		revision: row.revision,
+		body: row.body.clone(),
+		metadata: row.metadata.clone(),
+		editor_kind: audit.editor_kind.into(),
+		reason: audit.reason.into(),
+		idempotency_key: audit.idempotency_key.into(),
+		created_at: row.updated_at,
 	}
-	Ok(())
 }
+pub(crate) mod phase2;

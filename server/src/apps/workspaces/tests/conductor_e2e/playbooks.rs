@@ -833,6 +833,12 @@ async fn a_three_task_playbook_runs_in_order_without_a_task_plan_apply(
 		!used_tool(&run, "task_plan_apply"),
 		"the host committed every Task"
 	);
+	if conductor_confirms {
+		// Confirming starts the next Task and goes on; it announces no wait.
+		let confirm = super::root_tool_result(&run, "task_plan_confirm").unwrap();
+		assert_eq!(confirm["team_wait"], false, "{confirm}");
+		assert!(confirm.get("wait_seconds").is_none(), "{confirm}");
+	}
 	let requests = scenario.requests.lock().unwrap();
 	for id in ["a", "b", "c"] {
 		assert!(

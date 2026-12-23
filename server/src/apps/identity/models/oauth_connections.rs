@@ -91,3 +91,31 @@ pub struct OAuthDynamicClient {
 	#[field(field_type = "text")]
 	pub pinned_version: String,
 }
+
+/// Durable cross-worker OAuth refresh claim for one OAuth Connection (#2015,
+/// ADR 0100, ADR 0234). Stored separately so metadata updates never reset the
+/// monotonic fencing generation or erase an `uncertain` outcome marker.
+#[model(app_label = "identity", table_name = "oauth_connection_refresh_claims")]
+#[derive(Serialize, Deserialize)]
+pub struct OAuthConnectionRefreshClaim {
+	#[field(primary_key = true)]
+	pub oauth_connection_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub subject: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field]
+	pub generation: i64,
+	#[field(null = true)]
+	pub owner_token: Option<Uuid>,
+	#[field(null = true)]
+	pub lease_until: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub base_revision: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub intent_version: Option<String>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
